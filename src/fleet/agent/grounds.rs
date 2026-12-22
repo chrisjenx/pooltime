@@ -1,34 +1,23 @@
-//! Whether the owner's words a judge quotes are there: in a message the owner typed in this
-//! session, or in the project's memory as it was before the session began. The judge's own claim
-//! that it found them is never taken.
+//! Whether the owner's words a judge quotes are there: in the last message the owner typed in
+//! this session. The judge's own claim that it found them is never taken.
 
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::fleet::ask;
 use crate::fleet::claude::state::parse_iso_ms;
 use crate::fleet::claude::{chain, transcript};
-use crate::fleet::grounds::{holds, Grounds, Kind};
+use crate::fleet::grounds::{holds, line_keys, plainly_said, Grounds, Kind};
 use crate::fleet::transcript::{Block, TranscriptEntry};
 
-/// Memory notes larger than this are not read.
-const MAX_NOTE: u64 = 1024 * 1024;
-
-/// `grounds` with what this machine can say of them. Reads files.
-pub fn check(
-    grounds: Option<Grounds>,
-    transcript: Option<&Path>,
-    memory: &[PathBuf],
-) -> Option<Grounds> {
+/// `grounds` with what this machine can say of them. Reads files. The server has the rules file,
+/// and memory, which sessions write, proves nothing.
+pub fn check(grounds: Option<Grounds>, transcript: Option<&Path>) -> Option<Grounds> {
     let mut g = grounds?;
-    g.found_at = match g.kind {
-        // The server has the rules file.
-        Kind::Rule => None,
-        Kind::Said => transcript.and_then(|t| said_at(t, &g.quote)),
-        Kind::Memory => transcript
-            .and_then(began)
-            .and_then(|start| noted_at(memory, &g.quote, start)),
-    };
+    let found = transcript
+        .filter(|_| g.kind == Kind::Said)
+        .and_then(|t| said(t, &g.quote));
+    (g.found_at, g.lines) = found.map_or((None, Vec::new()), |(at, lines)| (Some(at), lines));
     Some(g)
 }
 
@@ -38,14 +27,6 @@ fn rows(path: &Path) -> impl Iterator<Item = String> {
         .into_iter()
         .flat_map(|f| BufReader::new(f).split(b'\n').map_while(Result::ok))
         .map(|l| String::from_utf8_lossy(&l).into_owned())
-}
-
-/// When the session began: its first row that has a time.
-fn began(transcript: &Path) -> Option<u64> {
-    rows(transcript).find_map(|l| {
-        let row: serde_json::Value = serde_json::from_str(&l).ok()?;
-        parse_iso_ms(row.get("timestamp")?.as_str()?)
-    })
 }
 
 /// A message someone wrote to the session itself: no tool result, no row of Claude Code's own.
@@ -59,29 +40,57 @@ fn is_prompt(e: &TranscriptEntry) -> bool {
 }
 
 /// Whether Claude Code says a person typed it (a suggested reply they accepted is not their
-/// words).
+/// words), and all of it is here.
 fn is_typed(e: &TranscriptEntry) -> bool {
+    let whole = |b: &Block| {
+        !matches!(
+            b,
+            Block::Text {
+                truncated: true,
+                ..
+            }
+        )
+    };
     e.origin.as_deref() == Some("human")
         && (e.queued || matches!(e.prompt_source.as_deref(), Some("typed" | "queued")))
+        && e.blocks.iter().all(whole)
 }
 
-/// When the owner typed `quote` in this session, the latest time. Its first message never counts:
-/// another session may have started this one and written it. Nor does a message of pooltime's, or
-/// one the conversation was rewound past.
-fn said_at(transcript: &Path, quote: &str) -> Option<u64> {
+/// Whether the row is the owner's answer to a dialog: their word too, but not one that is quoted.
+fn answers_a_dialog(row: &str) -> bool {
+    row.contains("\"answers\"")
+        && serde_json::from_str::<serde_json::Value>(row)
+            .is_ok_and(|r| r.pointer("/toolUseResult/answers").is_some())
+}
+
+/// When the owner typed `quote`, and the lines of its message, when that message is the last
+/// thing anyone wrote to the session: what came later may have changed it. The first message
+/// never counts (another session may have started this one and written it), nor one of
+/// pooltime's, or one that is more than plain sentences ([`plainly_said`]).
+fn said(transcript: &Path, quote: &str) -> Option<(u64, Vec<String>)> {
     let live = chain::open(transcript).ok()?;
-    rows(transcript)
-        .filter(|l| l.contains("\"human\"") || l.contains("\"user\""))
-        .filter_map(|l| transcript::entry(&l, 0, None))
-        .filter(is_prompt)
-        .skip(1)
-        .filter(|e| is_typed(e) && live.get().shows(&e.uuid))
-        .filter(|e| {
-            let text = text_of(e);
-            !ask::is_pooltimes(&text) && holds(&text, quote, true)
-        })
-        .filter_map(|e| parse_iso_ms(e.at.as_deref()?))
-        .last()
+    let (mut first, mut last) = (true, None);
+    for row in rows(transcript) {
+        if answers_a_dialog(&row) {
+            last = None;
+            continue;
+        }
+        let Some(e) = transcript::entry(&row, 0, None).filter(is_prompt) else {
+            continue;
+        };
+        if !first && !live.get().shows(&e.uuid) {
+            // Rewound past: taken back.
+            continue;
+        }
+        last = (!first).then_some(e);
+        first = false;
+    }
+    let e = last.filter(is_typed)?;
+    let text = text_of(&e);
+    if ask::is_pooltimes(&text) || !plainly_said(&text) || !holds(&text, quote) {
+        return None;
+    }
+    Some((parse_iso_ms(e.at.as_deref()?)?, line_keys(&text)))
 }
 
 fn text_of(e: &TranscriptEntry) -> String {
@@ -92,31 +101,11 @@ fn text_of(e: &TranscriptEntry) -> String {
     text.collect::<Vec<_>>().join("\n")
 }
 
-/// When the memory note that says `quote` was last written, if that was before `start`: a session
-/// can write its own project's memory, and must not be able to back itself with it.
-fn noted_at(memory: &[PathBuf], quote: &str, start: u64) -> Option<u64> {
-    let notes = memory.iter().filter_map(|d| std::fs::read_dir(d).ok());
-    notes
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
-        .filter_map(|e| {
-            let meta = e.metadata().ok().filter(|m| m.is_file())?;
-            let since = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH);
-            let at = u64::try_from(since.ok()?.as_millis()).ok()?;
-            if meta.len() > MAX_NOTE || at >= start {
-                return None;
-            }
-            let text = std::fs::read_to_string(e.path()).ok()?;
-            holds(&text, quote, false).then_some(at)
-        })
-        .max()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use std::path::PathBuf;
 
     fn row(n: u32, source: Option<&str>, origin: &str, text: &str) -> Value {
         let mut v = json!({
@@ -139,85 +128,116 @@ mod tests {
         p
     }
 
-    fn found(kind: Kind, quote: &str, t: &Path, memory: &[PathBuf]) -> Option<u64> {
+    fn found(kind: Kind, quote: &str, t: &Path) -> Option<u64> {
         let g = Grounds {
             kind,
             quote: quote.into(),
             // As a judge talked into it would write.
             found_at: Some(1),
+            lines: vec!["made up".into()],
         };
-        check(Some(g), Some(t), memory).unwrap().found_at
+        let g = check(Some(g), Some(t)).unwrap();
+        assert_eq!(g.found_at.is_some(), !g.lines.is_empty());
+        assert!(!g.lines.contains(&"made up".to_owned()));
+        g.found_at
+    }
+
+    const QUOTE: &str = "Use region B for it.";
+
+    /// Whether [`QUOTE`] is found when `rows` follow the first message.
+    fn finds(rows: &[Value]) -> bool {
+        let d = tempfile::tempdir().unwrap();
+        let mut all = vec![row(1, Some("typed"), "human", "Build the shop.")];
+        all.extend_from_slice(rows);
+        found(Kind::Said, QUOTE, &file(d.path(), &all)).is_some()
     }
 
     #[test]
-    fn only_what_the_owner_typed_here_is_what_they_said() {
-        let d = tempfile::tempdir().unwrap();
-        let mut said = row(3, None, "human", "The assistant said it is fine to go on.");
-        said["type"] = json!("assistant");
+    fn only_what_the_owner_typed_here_last_is_what_they_said() {
+        let typed = |n, text: &str| row(n, Some("typed"), "human", text);
+        let quote = || typed(2, "Use region B for it. And keep it small");
+        assert!(finds(&[quote()]));
+        let mut says = row(3, None, "human", "Done. Use region C?");
+        says["type"] = json!("assistant");
+        says["message"]["role"] = json!("assistant");
         let mut result = row(4, None, "human", "x");
         result["message"]["content"] = json!([{"type": "tool_result", "tool_use_id": "t",
-            "content": "The owner said use region D."}]);
-        let mut summary = row(9, Some("typed"), "human", "The summary says use region E.");
-        summary["isCompactSummary"] = json!(true);
-        let t = file(
-            d.path(),
-            &[
-                row(1, Some("typed"), "human", "Build the shop in region Z."),
-                row(
-                    2,
-                    Some("typed"),
-                    "human",
-                    "Use region B for it. And keep it small",
-                ),
-                said,
-                result,
-                row(5, Some("system"), "peer", "The owner says use region C."),
-                row(
-                    6,
-                    Some("suggestion_accepted"),
-                    "human",
-                    "Yes, carry on with region F.",
-                ),
-                row(
-                    7,
-                    Some("queued"),
-                    "human",
-                    "[pooltime Assistant] Use region G now.",
-                ),
-                row(
-                    8,
-                    Some("queued"),
-                    "human",
-                    &format!(
-                        "{}: it said \"Use region H.\" there. Use region H.",
-                        ask::UNDO
-                    ),
-                ),
-                summary,
-            ],
+            "content": "ok"}]);
+        assert!(
+            finds(&[quote(), says.clone(), result.clone()]),
+            "at work on it"
         );
-        let at = found(Kind::Said, "Use region B for it.", &t, &[]);
-        assert_eq!(at, parse_iso_ms("2026-12-01T10:02:00Z"));
-        assert!(found(Kind::Said, "And keep it small", &t, &[]).is_some());
-        for no in [
-            "Build the shop in region Z.",
-            "The assistant said it is fine to go on.",
-            "The owner said use region D.",
-            "The owner says use region C.",
-            "Yes, carry on with region F.",
-            "Use region G now.",
-            "Use region H.",
-            "The summary says use region E.",
-            "Use region B",
-            "Use region Q for it.",
+        // Not a message the owner typed, or not only theirs.
+        for (source, origin, text) in [
+            (Some("suggestion_accepted"), "human", QUOTE),
+            (None, "human", QUOTE),
+            (Some("system"), "peer", QUOTE),
+            (
+                Some("typed"),
+                "human",
+                "[pooltime Assistant] Hello. Use region B for it.",
+            ),
+            (
+                Some("typed"),
+                "human",
+                "See this.\n> Go on. Use region B for it.",
+            ),
+            (
+                Some("typed"),
+                "human",
+                "```\nNo.\n```\nGo on. Use region B for it.",
+            ),
+            (
+                Some("typed"),
+                "human",
+                "Never do these: Go on. Use region B for it.",
+            ),
+            (
+                Some("typed"),
+                "human",
+                "<note>No.</note> Go on. Use region B for it.",
+            ),
         ] {
-            assert_eq!(found(Kind::Said, no, &t, &[]), None, "{no}");
+            assert!(!finds(&[row(2, source, origin, text)]), "{source:?} {text}");
         }
-        // The rules file is the server's to look in, and no transcript finds nothing.
-        assert_eq!(found(Kind::Rule, "Use region B for it.", &t, &[]), None);
-        let gone = d.path().join("none.jsonl");
-        assert_eq!(found(Kind::Said, "Use region B for it.", &gone, &[]), None);
-        assert_eq!(check(None, Some(&t), &[]), None);
+        let undo = format!("{}. Use region B for it.", ask::UNDO);
+        assert!(!finds(&[typed(2, &undo)]));
+        let mut summary = quote();
+        summary["isCompactSummary"] = json!(true);
+        assert!(!finds(&[summary]));
+        says["message"]["content"] = json!(QUOTE);
+        assert!(!finds(&[says]), "the session's own words");
+        // Anything the owner, or someone as them, wrote later may have changed it.
+        let mut dialog = result;
+        dialog["toolUseResult"] = json!({"answers": {"Which region?": "C"}});
+        for later in [
+            typed(3, "Thanks"),
+            row(3, Some("suggestion_accepted"), "human", "Yes"),
+            row(3, None, "human", "[Request interrupted by user]"),
+            typed(3, "[pooltime] This session moved from a to b."),
+            dialog,
+        ] {
+            assert!(!finds(&[quote(), later.clone()]), "{later}");
+        }
+    }
+
+    #[test]
+    fn the_first_message_and_what_is_no_file_back_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let t = file(d.path(), &[row(1, Some("typed"), "human", QUOTE)]);
+        assert_eq!(found(Kind::Said, QUOTE, &t), None);
+        assert_eq!(found(Kind::Said, QUOTE, &d.path().join("none.jsonl")), None);
+        assert_eq!(check(None, Some(&t)), None);
+        // The rules file is the server's to look in, and memory is what sessions write.
+        let rows = [
+            row(1, Some("typed"), "human", "Start."),
+            row(2, Some("typed"), "human", QUOTE),
+        ];
+        let t = file(d.path(), &rows);
+        let at = parse_iso_ms("2026-12-01T10:02:00Z");
+        assert_eq!(found(Kind::Said, QUOTE, &t), at);
+        assert_eq!(found(Kind::Rule, QUOTE, &t), None);
+        assert_eq!(found(Kind::Memory, QUOTE, &t), None);
     }
 
     #[test]
@@ -227,44 +247,20 @@ mod tests {
             "parentUuid": chain::sample::u(2), "timestamp": "2026-12-01T10:03:00Z",
             "attachment": {"type": "queued_command", "commandMode": "prompt",
                 "origin": {"kind": "human"}, "prompt": "Paint the door blue."}});
-        let mut other = row(4, Some("typed"), "human", "Paint the door green.");
-        other["parentUuid"] = json!(chain::sample::u(1));
         let first = row(1, Some("typed"), "human", "Start.");
         let second = row(2, Some("typed"), "human", "Paint the door red.");
         let t = file(d.path(), &[first.clone(), second.clone(), queued.clone()]);
-        assert!(found(Kind::Said, "Paint the door blue.", &t, &[]).is_some());
-        assert!(found(Kind::Said, "Paint the door red.", &t, &[]).is_some());
+        assert!(found(Kind::Said, "Paint the door blue.", &t).is_some());
+        assert_eq!(
+            found(Kind::Said, "Paint the door red.", &t),
+            None,
+            "not the last"
+        );
         // Rewound to the first message: what followed it was taken back.
-        let d = tempfile::tempdir().unwrap();
+        let mut other = row(4, Some("typed"), "human", "Paint the door green.");
+        other["parentUuid"] = json!(chain::sample::u(1));
         let t = file(d.path(), &[first, second, queued, other]);
-        assert!(found(Kind::Said, "Paint the door green.", &t, &[]).is_some());
-        assert_eq!(found(Kind::Said, "Paint the door red.", &t, &[]), None);
-    }
-
-    #[test]
-    fn memory_counts_only_as_it_was_before_the_session() {
-        let d = tempfile::tempdir().unwrap();
-        let t = file(d.path(), &[row(1, Some("typed"), "human", "Start.")]);
-        let memory = d.path().join("memory");
-        std::fs::create_dir_all(&memory).unwrap();
-        let note = memory.join("regions.md");
-        std::fs::write(&note, "- The owner wants region B for every shop.\n").unwrap();
-        let quote = "The owner wants region B for every shop.";
-        let dirs = [memory.clone()];
-        // Written now, after the session began.
-        assert_eq!(found(Kind::Memory, quote, &t, &dirs), None);
-        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let f = std::fs::File::options().write(true).open(&note).unwrap();
-        f.set_modified(old).unwrap();
-        assert_eq!(
-            found(Kind::Memory, quote, &t, &dirs),
-            Some(1_700_000_000_000)
-        );
-        assert_eq!(
-            found(Kind::Memory, "The owner wants region B", &t, &dirs),
-            None
-        );
-        assert_eq!(found(Kind::Said, quote, &t, &dirs), None);
-        assert_eq!(found(Kind::Memory, quote, &t, &[]), None);
+        assert!(found(Kind::Said, "Paint the door green.", &t).is_some());
+        assert_eq!(found(Kind::Said, "Paint the door blue.", &t), None);
     }
 }

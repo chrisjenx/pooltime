@@ -4263,6 +4263,10 @@ fn plain_reason(reason: &str, level: Level) -> (String, bool) {
         ),
         ("no reply to send", "I had no reply to suggest".into()),
         ("low confidence", "I wasn't sure enough to answer".into()),
+        (
+            "something is missing",
+            "the session hasn't given you all you need to decide".into(),
+        ),
         ("permission prompt", "permission prompts are always yours".into()),
         (
             "not a low-risk step at safe",
@@ -4759,7 +4763,13 @@ pub fn rules_report(r: &RulesAnswer) -> String {
             };
             out.push_str(&format!("\n{title}\n"));
         }
-        out.push_str(&format!("  {:>w$}  {}\n", n + 1, rule.text));
+        let asks = rule.section.eq_ignore_ascii_case("always ask");
+        let idle = if rule.standing || asks {
+            ""
+        } else {
+            "  (backs no answer)"
+        };
+        out.push_str(&format!("  {:>w$}  {}{idle}\n", n + 1, rule.text));
     }
     if r.rules.iter().any(|r| r.standing) {
         out.push_str("\nOnly a rule that names the decision backs an answer.\n");
@@ -5176,6 +5186,7 @@ mod tests {
             "profile": "default", "path": "/srv/rules/default.md", "retired": true,
             "rules": [
                 {"section": "Never ask", "text": "Fix flaky tests.", "standing": true},
+                {"section": "Never ask", "text": "Small things.", "standing": false},
                 {"section": "Always ask", "text": "Money.", "standing": false},
                 {"section": "Per project", "project": "o/shop", "text": "Paint it blue.",
                  "standing": true}]
@@ -5184,15 +5195,15 @@ mod tests {
         assert_eq!(
             rules_report(&r),
             "Rules of profile default\n\
-             \nNever ask\n  1  Fix flaky tests.\n\
-             \nAlways ask\n  2  Money.\n\
-             \no/shop\n  3  Paint it blue.\n\
+             \nNever ask\n  1  Fix flaky tests.\n  2  Small things.  (backs no answer)\n\
+             \nAlways ask\n  3  Money.\n\
+             \no/shop\n  4  Paint it blue.\n\
              \nOnly a rule that names the decision backs an answer.\n\
              The file also says to take a session's own recommendation: I don't follow that.\n\
              On the server: /srv/rules/default.md\n"
         );
-        assert_eq!(pick_rule("3", None, &r.rules).unwrap(), r.rules[2]);
-        for no in ["0", "4"] {
+        assert_eq!(pick_rule("4", None, &r.rules).unwrap(), r.rules[3]);
+        for no in ["0", "5"] {
             assert!(pick_rule(no, None, &r.rules).is_err(), "{no}");
         }
         assert!(pick_rule("1", Some("o/shop"), &r.rules).is_err());

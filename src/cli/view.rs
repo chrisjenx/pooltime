@@ -437,7 +437,10 @@ async fn run_rules(
         eprintln!("{did}: {}", rule.text);
         let asks = rule.section.eq_ignore_ascii_case("always ask");
         if did == "added" && !rule.standing && !asks {
-            eprintln!("it backs no answer: say in a few words which decision it settles");
+            eprintln!(
+                "it backs no answer: say in a few words which decision it settles, and keep \
+                 other sentences out of its section of the file"
+            );
         }
     }
     Ok(answer)

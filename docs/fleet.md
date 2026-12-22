@@ -2305,15 +2305,22 @@ A level is how much the assistant may do. Order: `off < watch < shadow < safe < 
 **Only high confidence is ever sent, and it has to be earned.** The judge must quote what its reply rests on,
 in whole sentences, and code looks the quote up:
 
-- a **standing rule** from the profile's rules file, whole and word for word: under an `owner/repo` heading only
-  for that project, never one that says to ask, and never one of a word or two, which names no decision
-  ("Small follow-ups."). The fleet server checks it against the file as it is right
-  before sending;
-- **your own earlier words** in this session, as Claude Code records what you typed. The session's machine looks
-  them up. Its first message doesn't count (another session may have written it), nor a suggested reply you
-  accepted, a message from another session or from pooltime, or one the assistant sent itself;
-- a decision of yours in the project's **memory**, in a note last written before the session began, so a session
-  can't back itself.
+- a **standing rule** from the profile's rules file, whole and word for word: one under `## Never ask`, or under
+  a project's `### owner/repo` heading for that project alone. The fleet server checks it against the file as it
+  is right before sending;
+- **your own last words** in this session, when you typed them in the session itself. The session's machine looks
+  them up, and the fleet server checks that it didn't deliver them.
+
+What counts as your words is narrow on purpose. Only the last message of the session counts: whatever was written
+after a sentence may have changed it, a dialog you answered too. It must be plain sentences: one with a tag, a code
+block, a quoted line, quotation marks, a list or a lead-in (`:`) backs nothing at all, as part of it may be someone
+else's. The session's first message never counts (another session may have written it), nor a suggested reply you
+accepted. **Nothing pooltime delivered counts**: an answer from the Assistant or its card, `pooltime view reply`, a
+reply from any view or the phone. Claude Code shows those as typed, and the server can't tell who is behind a view.
+It keeps a hash of each line it delivers, and the time, for as long as `retention`; without that record (it was off,
+or the message is older) your words back nothing either.
+
+Something in the project's **memory** is a reason, never enough to answer: sessions write those notes.
 
 Whether the quote names this very decision is the judge's reading. A quote that isn't found, or none, makes the
 reply `medium` at most: it is held for you. The session's own recommendation is never a reason to answer (it may
@@ -2356,7 +2363,7 @@ those missing from a stall it holds for you, the assistant can ask the session f
 
 The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
-answer, or when the session stops without asking anything more.
+answer, or when the session stops without asking anything more, or on the same words.
 
 A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
 `max_level`. The global Pause caps everything at `shadow`.
@@ -2872,7 +2879,7 @@ pooltime view assistant pause
 pooltime view assistant resume
 pooltime view assistant ask 12           # have item 12's session asked for what its question lacks
 pooltime view assistant rules            # the rules it may answer on, numbered (admin view)
-pooltime view assistant rules add "Fix flaky tests without asking." --project o/shop-app
+pooltime view assistant rules add "Fix flaky tests in this repo." --project o/shop-app
 pooltime view assistant rules add "A new colour or font." --always-ask
 pooltime view assistant rules remove 3   # by number, or by its exact words
 ```
@@ -2985,7 +2992,7 @@ level ...`). What that means:
   figures. No decision in one profile reads another profile's data.
 - **No text on the server.** With `store_text` off (the default for every profile but the pooled
   one), `fleet.db` holds no session-derived text for the profile: its rows keep ids, levels, kinds
-  and outcomes, plus the project and machine names (as the fleet itself lists them). The question and suggested answers are held in the server's memory only (gone after a
+  and outcomes, short hashes of the lines delivered to sessions, plus the project and machine names (as the fleet itself lists them). The question and suggested answers are held in the server's memory only (gone after a
   restart; a view then fetches the live question from the machine with a peek), and the view shows
   "(text isn't kept for this profile)" where it has none.
 
@@ -3000,7 +3007,13 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
   made on first use: the pooled profile's with the personal starting rules, every other profile's
   with the always-ask list alone. See and change them with `pooltime view assistant rules` (an admin
   view; each change is in the activity feed, without its words for a profile that keeps no text), or in any editor; the next judge run reads the change.
-  Any session on a machine with an admin view can run that command too, so look at the feed. The
+  Any session on a machine with an admin view can run that command too, so look at the feed. A rule
+  backs an answer only in the file's own form: a list item under `## Never ask`, or under a project's
+  heading, with no other heading over it and no sentence of its own in that section (one could turn
+  the rules around). Rules in comments and code blocks, of a word or two ("Small follow-ups."), and
+  ones that speak of asking, approval or what the session recommends back nothing. `rules` marks those
+  "(backs no answer)". A change is refused when it would not read back as that rule, or when the same
+  words are both a rule and something to ask. The
   hard limits (money, going public, contacting people, secrets, destructive actions, physical or
   console steps, risky deploys) are code, not rules, and no rule loosens them. Files made before had the
   starting rule "Apply the session's own recommendation when it isn't marked ask-first.": it is no

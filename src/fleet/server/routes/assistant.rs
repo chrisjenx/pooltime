@@ -33,7 +33,7 @@ use crate::fleet::proto::{
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
-use crate::fleet::server::assistant::rules::{Rule, Rules};
+use crate::fleet::server::assistant::rules::{Change, Rule, Rules};
 use crate::fleet::server::assistant::run::{figures_since, shown_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
@@ -1740,16 +1740,15 @@ struct RuleRequest {
     always_ask: bool,
 }
 
-/// Run `f` on the rules of `profile` (`default` when not given) and answer with them as they are
-/// after it. Only of a profile a machine serves or that has a file: a mistyped one gets no file.
-/// `f`'s inner error is a refusal, `why` it is none of the server's fault.
+/// Work a change out on the rules of `profile` (`default` when not given), if `f` is one, make it
+/// and answer with the rules as they are after it. Only of a profile a machine serves or that has
+/// a file: a mistyped one gets no file. `f`'s error is a refusal, and why.
 async fn with_rules(
     state: &Shared,
     a: &Arc<Assistant>,
     profile: Option<String>,
-    f: impl FnOnce(&mut Rules) -> anyhow::Result<Result<Option<(Rule, &'static str)>, String>>
-        + Send
-        + 'static,
+    what: &'static str,
+    f: impl FnOnce(&Rules) -> Result<Option<Change>, String> + Send + 'static,
 ) -> Result<Json<RulesView>, ApiError> {
     let profile = filter_of(profile).unwrap_or_else(|| "default".into());
     let snap = state.snapshot();
@@ -1768,55 +1767,44 @@ async fn with_rules(
     let a2 = a.clone();
     let done = tokio::task::spawn_blocking(move || {
         a2.with_rules(&policy, |r| {
-            let done = match f(r)? {
-                Ok(done) => done,
+            let change = match f(r) {
+                Ok(change) => change,
                 Err(why) => return Ok(Err(why)),
             };
-            if let Some((rule, what)) = &done {
-                let at = match (&rule.project, rule.section.as_str()) {
+            let changed = change.as_ref().map(|c| c.rule.clone());
+            if let Some(c) = change {
+                let at = match (&c.rule.project, c.rule.section.as_str()) {
                     (Some(p), _) => format!(" ({p})"),
                     (None, "") => String::new(),
                     (None, s) => format!(" ({s})"),
                 };
-                a2.store().log(&ActivityEntry {
-                    at: now_ms(),
-                    profile: policy.profile.clone(),
-                    session_id: None,
-                    project: rule.project.clone(),
-                    kind: "rules".into(),
-                    text: format!("You {what} a rule{at}: {}", rule.text),
-                    item_id: None,
-                    by_owner: true,
-                    text_stored: policy.store_text,
-                })?;
-                tracing::info!(profile = %policy.profile, what, "assistant: rules changed");
+                let said = format!("You {what} a rule{at}: {}", c.rule.text);
+                a2.change_rules(&policy, r, c, true, said)?;
             }
             Ok(Ok(RulesView {
+                path: Some(r.path().to_path_buf()),
                 profile: policy.profile.clone(),
-                path: None,
                 rules: r.list(),
                 retired: r.has_retired(),
-                changed: done.map(|(rule, _)| rule),
+                changed,
             }))
         })
-        .map(|v| (v, policy.profile))
     })
     .await
     .map_err(|_| store_failed())?;
     match done {
-        Ok((Ok(mut v), profile)) => {
-            v.path = a.rules_path(&profile);
+        Ok(Ok(v)) => {
             if v.changed.is_some() {
                 changed(state, a);
             }
             Ok(Json(v))
         }
-        Ok((Err(why), _)) => Err(ApiError::new(StatusCode::BAD_REQUEST, why)),
+        Ok(Err(why)) => Err(ApiError::new(StatusCode::BAD_REQUEST, why)),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "assistant route: rules failed");
             Err(ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "the rules file could not be read or written",
+                "the rules file could not be read or written: nothing was changed",
             ))
         }
     }
@@ -1828,7 +1816,7 @@ async fn rules_show(
     Query(q): Query<RulesQuery>,
 ) -> Result<Json<RulesView>, ApiError> {
     let a = admin(&state, &headers)?;
-    with_rules(&state, &a, q.profile, |_| Ok(Ok(None))).await
+    with_rules(&state, &a, q.profile, "", |_| Ok(None)).await
 }
 
 const RULE_SHAPE: &str = r#"{"profile": "default", "rule": "...", "project": "o/repo"}"#;
@@ -1841,15 +1829,9 @@ async fn rules_add(
     let a = admin(&state, &headers)?;
     let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
     let project = filter_of(req.project);
-    if project.is_some() && req.always_ask {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "a project's rules are never-ask rules: give a project or always_ask, not both",
-        ));
-    }
-    with_rules(&state, &a, req.profile, move |r| {
-        let added = r.add(&req.rule, project.as_deref(), req.always_ask)?;
-        Ok(added.map(|r| Some((r, "added"))))
+    with_rules(&state, &a, req.profile, "added", move |r| {
+        r.add(&req.rule, project.as_deref(), req.always_ask)
+            .map(Some)
     })
     .await
 }
@@ -1862,9 +1844,8 @@ async fn rules_remove(
     let a = admin(&state, &headers)?;
     let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
     let project = filter_of(req.project);
-    with_rules(&state, &a, req.profile, move |r| {
-        let gone = r.remove(&req.rule, project.as_deref())?;
-        Ok(gone.map(|r| Some((r, "removed"))))
+    with_rules(&state, &a, req.profile, "removed", move |r| {
+        r.remove(&req.rule, project.as_deref()).map(Some)
     })
     .await
 }
@@ -3453,6 +3434,60 @@ mod tests {
             assert_eq!(send(&state, "GET", &path, &admin, None).await.0, want);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_cant_be_logged_is_not_added() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![]);
+        let admin = token(&state, Role::Admin, "laptop");
+        send(&state, "GET", "/fleet/v1/assistant/rules", &admin, None).await;
+        let file = d.path().join("assistant/rules/default.md");
+        let before = std::fs::read_to_string(&file).unwrap();
+        rusqlite::Connection::open(d.path().join("fleet.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE assistant_activity")
+            .unwrap();
+        let body = json!({"rule": "Use the blue theme."});
+        let path = "/fleet/v1/assistant/rules/add";
+        let (status, v) = send(&state, "POST", path, &admin, Some(body)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    /// Every way a view answers a session goes on record as delivered: the server can't tell who
+    /// holds a view's token.
+    #[tokio::test]
+    async fn what_a_view_sends_is_never_the_owners_typed_word() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let _f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let id = insert(
+            &state,
+            &item("default", "s1", ItemKind::WouldReply, Some("B"), true),
+        );
+        let later = now_ms() + 60 * 60_000;
+        for (path, text) in [
+            (
+                "/fleet/v1/sessions/s1/reply".to_owned(),
+                "Use region C now.",
+            ),
+            (
+                format!("/fleet/v1/assistant/items/{id}/answer"),
+                "Use region B now.",
+            ),
+        ] {
+            let lines = crate::fleet::grounds::line_keys(text);
+            let typed = || a(&state).store().was_typed("s1", later, &lines).unwrap();
+            assert!(typed());
+            let body = json!({"text": text, "force": true});
+            let (status, v) = send(&state, "POST", &path, &view, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert!(!typed(), "{path}");
+        }
     }
 
     #[tokio::test]

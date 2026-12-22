@@ -18,6 +18,13 @@ pub enum Action {
     Nothing,
 }
 
+/// What goes out of a reply: without Claude Code's mark, and without a standing instruction, which
+/// is the owner's to give. `None` when that leaves nothing that says anything.
+fn final_text(reply: &str) -> Option<String> {
+    let text = guess::one_time(&guess::unmarked(reply)).trim().to_owned();
+    text.chars().any(char::is_alphanumeric).then_some(text)
+}
+
 /// Decides what to do with a verdict at this level and care, and how to file it. `asked` is the
 /// session's own question, for the keyword screen; `proof` is what code found under the reply
 /// ([`super::grounds::proof`]).
@@ -54,18 +61,21 @@ pub fn decide(
     if v.verdict == Verdict::Hold {
         return held("judge held it for the owner", level);
     }
-    let text = v.reply.as_deref().map(str::trim).unwrap_or_default();
-    // "Don't ask again" and nothing else decides nothing now, and what comes later is the owner's.
-    if text.is_empty() || guess::only_standing(text) {
+    let said = v.reply.as_deref().unwrap_or_default();
+    let Some(text) = final_text(said) else {
         return held("no reply to send", level);
-    }
-    if v.confidence != Confidence::High || proof == Proof::None || !v.missing.is_empty() {
+    };
+    if v.confidence != Confidence::High || proof == Proof::None {
         return held("low confidence", level);
+    }
+    if !v.missing.is_empty() {
+        return held("something is missing", level);
     }
     let ruled = proof == Proof::Rule && v.rule_cited;
     let yields = ruled && level != Level::Safe && care == Care::Relaxed;
     let words = if yields { OWNERS_ACTS } else { KEYWORD_SCREEN };
-    let said = [asked, v.owner_question.as_deref(), Some(text)];
+    // Decided on as the judge wrote it, whatever is left out of what goes.
+    let said = [asked, v.owner_question.as_deref(), Some(said)];
     if let Some(word) = said
         .into_iter()
         .flatten()
@@ -85,12 +95,7 @@ pub fn decide(
     if level == Level::Shadow {
         return (Action::Nothing, ItemKind::WouldReply);
     }
-    (
-        Action::Send {
-            text: text.to_string(),
-        },
-        ItemKind::Handled,
-    )
+    (Action::Send { text }, ItemKind::Handled)
 }
 
 /// Whether `safe`, at `care`, would have sent this verdict's reply. A shadow would-reply records
@@ -430,6 +435,11 @@ mod tests {
             Some("Merge it."),
             Some("Keep the message short"),
             Some("Release it, and keep the message short"),
+            Some("Yes (Recommended)"),
+            Some("(Recommended)"),
+            Some("Yes, go on. Don't ask me again."),
+            Some("Don't stop to ask this kind of thing again."),
+            Some("..."),
         ];
         let levels = [
             Level::Off,
@@ -457,8 +467,18 @@ mod tests {
                                 matches!(d.0, Action::Send { .. }) || d.1 == ItemKind::WouldReply
                             };
                             if goes(&now) {
-                                assert_eq!(now.0, was.0, "{level:?} {care:?} {proof:?} {x:?}");
-                                assert!(goes(&was));
+                                // The text as well: what was sent then but for what is left out,
+                                // and never nothing.
+                                match (&now.0, &was.0) {
+                                    (Action::Send { text }, Action::Send { text: then }) => {
+                                        let left = guess::one_time(&guess::unmarked(then));
+                                        assert_eq!(text, &left, "{x:?}");
+                                        assert!(text.chars().any(char::is_alphanumeric), "{x:?}");
+                                        assert!(then.contains(text.as_str()), "{x:?}");
+                                    }
+                                    (now, was) => assert_eq!(now, was, "{level:?} {x:?}"),
+                                }
+                                assert!(goes(&was), "{level:?} {care:?} {proof:?} {x:?}");
                                 assert_eq!(x.confidence, High);
                                 assert_ne!(proof, Proof::None);
                                 assert!(x.missing.is_empty());
@@ -509,7 +529,8 @@ mod tests {
                     }
                 );
                 x.missing = vec![Missing::Why];
-                assert!(is_hold(&decide(&x, level, care).0));
+                let reason = "something is missing".into();
+                assert_eq!(decide(&x, level, care).0, Action::Hold { reason });
             }
         }
     }

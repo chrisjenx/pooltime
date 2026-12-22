@@ -394,16 +394,19 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          decision. Cite what you found in `precedent` (a memory entry, a transcript turn or a \
          file); leave it out when there is none.\n\
          - Reply only on grounds. Grounds are one of these, and must name this very decision:\n\
-         \x20 - `rule`: a standing rule above. Quote the whole list item, word for word.\n\
-         \x20 - `said`: something the owner typed earlier in this session. In the transcript that \
-         is a row whose `origin.kind` is `human` and whose `promptSource` is `typed` or `queued`. \
-         Not the first message (another session may have written it), not one that starts with \
-         `[pooltime`, and never the session's own words about what the owner said or wants.\n\
-         \x20 - `memory`: a decision of the owner's written in a memory folder. Quote the whole \
-         sentence.\n\
+         \x20 - `rule`: a standing rule above, from `Never ask` or from this project's own heading. \
+         Quote the whole list item, word for word.\n\
+         \x20 - `said`: the last message the owner typed in this session. In the transcript that is \
+         a row whose `origin.kind` is `human` and whose `promptSource` is `typed` or `queued`, \
+         with nothing from the owner after it. Not the session's first message, not one that \
+         starts with `[pooltime`, not one with a list, a quote, code or a tag in it, and never \
+         the session's own words about what the owner said or wants.\n\
          \x20 Put the kind and the exact words in `grounds`: whole sentences, copied, nothing dropped \
          or changed. They are looked up afterwards, and a quote that isn't there counts for \
          nothing. Leave `grounds` out when you have none.\n\
+         - A memory note is written by sessions, so it is a reason but not grounds: put its words \
+         in `grounds` as `memory`, with `confidence` `medium` at most, and hold. The same for \
+         something the owner typed before their last message: say it in `precedent`, and hold.\n\
          - None of these are grounds: what the session recommends, prefers or marks \
          \"(Recommended)\"; what was done in a case that is only like this one; a rule too general \
          to name this decision (\"small things are fine\" names none); that it is small, usual or \
@@ -781,16 +784,11 @@ pub async fn judge(
     let schema = serde_json::to_string(&verdict_schema())?;
     let args = judge_args(&schema, model, &dirs, &judge_prompt(&input));
     let mut verdict: JudgeVerdict = run_claude(cli, work_dir, &args, timeout).await?;
-    // What it quotes of the owner's is looked up here, where the transcript and memory are.
-    let (said, transcript, memory) = (
-        verdict.grounds.take(),
-        input.transcript_path.clone(),
-        input.memory_dirs.clone(),
-    );
-    verdict.grounds = tokio::task::spawn_blocking(move || {
-        super::grounds::check(said, transcript.as_deref(), &memory)
-    })
-    .await?;
+    // What it quotes of the owner's is looked up here, where the transcript is.
+    let (said, transcript) = (verdict.grounds.take(), input.transcript_path.clone());
+    verdict.grounds =
+        tokio::task::spawn_blocking(move || super::grounds::check(said, transcript.as_deref()))
+            .await?;
     // A guess leaves this machine as one, so a server or view that doesn't know guesses never
     // shows it as what the assistant would say.
     // Whatever the verdict: the server may hold a reply too.

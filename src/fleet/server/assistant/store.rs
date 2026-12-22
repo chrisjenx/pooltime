@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::repo_project;
 use crate::config::{Care, Level};
 use crate::fleet::ask::{self, Missing};
+use crate::fleet::grounds;
 use crate::fleet::proto::{
     BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
 };
@@ -366,6 +367,12 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
     judged_at, ask";
 
+/// The note of when deliveries began to be recorded without a gap.
+const DELIVERIES: &str = "deliveries_from";
+
+/// A message that shows this close to a delivery may be it: queued, or by another clock.
+const DELIVERY_NEAR_MS: u64 = 10 * 60_000;
+
 /// When an item was judged ([`Item::judged_at`]): what its level's figures go by.
 const JUDGED: &str = "COALESCE(judged_at, created_at)";
 
@@ -597,6 +604,14 @@ impl AssistantStore {
                  fingerprint TEXT PRIMARY KEY,
                  at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS assistant_delivered (
+                 session_id TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 line TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS assistant_delivered_line ON assistant_delivered (line);
+             CREATE INDEX IF NOT EXISTS assistant_delivered_at
+                 ON assistant_delivered (session_id, at);
              CREATE TABLE IF NOT EXISTS assistant_kv (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -1140,9 +1155,32 @@ impl AssistantStore {
     /// an item whose text is not stored ("held: question", "sent reply"), and by the entry's
     /// `kind` label when `text_stored` is false and there is no such item.
     pub fn log(&self, e: &ActivityEntry) -> anyhow::Result<()> {
-        let conn = self.conn();
+        Self::insert_entry(&self.conn(), e)
+    }
+
+    /// Do `f` and log it as `e`, or neither: nothing is logged when `f` fails, and it is not done
+    /// when it can't be logged (`undo` takes it back if that fails last). Neither may use the
+    /// store.
+    pub fn log_with<T>(
+        &self,
+        e: &ActivityEntry,
+        f: impl FnOnce() -> anyhow::Result<T>,
+        undo: impl FnOnce(T) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::insert_entry(&tx, e)?;
+        let done = f()?;
+        if let Err(e) = tx.commit() {
+            undo(done)?;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn insert_entry(conn: &Connection, e: &ActivityEntry) -> anyhow::Result<()> {
         let item = match e.item_id {
-            Some(id) => get_item(&conn, id)?,
+            Some(id) => get_item(conn, id)?,
             None => None,
         };
         let text = match item {
@@ -1478,21 +1516,83 @@ impl AssistantStore {
     /// When the assistant last sent session `sid` anything: a reply, by its handled and guessed
     /// items (made just after the send), or a message asking for something.
     pub fn last_sent_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
-        Ok(self.sent_times(sid)?.into_iter().max())
+        let asked = self.last_asked_at(sid)?;
+        let replied: Option<i64> = self.conn().query_row(
+            "SELECT MAX(created_at) FROM assistant_items \
+             WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
+            [sid],
+            |r| r.get(0),
+        )?;
+        Ok(asked.max(replied.map(|v| v as u64)))
     }
 
-    /// The time of everything the assistant sent session `sid`, whether or not its text is kept.
-    pub fn sent_times(&self, sid: &str) -> anyhow::Result<Vec<u64>> {
-        let asked = self.asks(sid)?;
-        let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT created_at FROM assistant_items \
-             WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
+    /// `text` is about to go to session `sid` from here, whoever wrote it. Known by its lines'
+    /// hashes, so its words are not kept.
+    pub fn note_delivery(&self, sid: &str, text: &str, at: u64) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut keys = grounds::line_keys(text);
+        if keys.is_empty() {
+            // That something went is worth knowing by itself.
+            keys.push(String::new());
+        }
+        for key in keys {
+            tx.execute(
+                "INSERT INTO assistant_delivered (session_id, at, line) VALUES (?1, ?2, ?3)",
+                params![sid, at as i64, key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deliveries are recorded without a gap from `at` on, unless they were already.
+    pub fn deliveries_from(&self, at: u64) -> anyhow::Result<()> {
+        if self.note(DELIVERIES)?.is_none() {
+            self.set_note(DELIVERIES, &at.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The server runs without recording deliveries.
+    pub fn deliveries_off(&self) -> anyhow::Result<()> {
+        self.conn().execute(
+            "DELETE FROM assistant_kv WHERE key = ?1",
+            [format!("note/{DELIVERIES}")],
         )?;
-        let rows = st.query_map([sid], |r| Ok(r.get::<_, i64>(0)? as u64))?;
-        let mut times = rows.collect::<Result<Vec<u64>, _>>()?;
-        times.extend(asked.into_iter().map(|(at, _)| at));
-        Ok(times)
+        Ok(())
+    }
+
+    /// Whether the message of these `lines` that shows in session `sid` at `at` was typed there:
+    /// nothing went to the session around then, none of its lines was in anything delivered (to
+    /// any session: one may go on under another id), and deliveries were recorded all along.
+    pub fn was_typed(&self, sid: &str, at: u64, lines: &[String]) -> anyhow::Result<bool> {
+        let from = self.note(DELIVERIES)?.and_then(|t| t.parse::<u64>().ok());
+        if lines.is_empty() || from.is_none_or(|from| at < from) {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let near: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM assistant_delivered \
+             WHERE session_id = ?1 AND at BETWEEN ?2 AND ?3)",
+            params![
+                sid,
+                at.saturating_sub(DELIVERY_NEAR_MS) as i64,
+                at.saturating_add(DELIVERY_NEAR_MS) as i64
+            ],
+            |r| r.get(0),
+        )?;
+        if near {
+            return Ok(false);
+        }
+        let mut same =
+            conn.prepare("SELECT EXISTS (SELECT 1 FROM assistant_delivered WHERE line = ?1)")?;
+        for l in lines {
+            if same.query_row([l], |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The replies the assistant sent session `sid` (its handled and guessed items, made just
@@ -1610,6 +1710,12 @@ impl AssistantStore {
         )?;
         let activity = conn.execute("DELETE FROM assistant_activity WHERE at < ?1", [before])?;
         conn.execute("DELETE FROM assistant_seen WHERE at < ?1", [before])?;
+        // A message older than the deliveries kept is no longer known to be typed.
+        conn.execute("DELETE FROM assistant_delivered WHERE at < ?1", [before])?;
+        conn.execute(
+            "UPDATE assistant_kv SET value = ?2 WHERE key = ?1 AND CAST(value AS INTEGER) < ?3",
+            params![format!("note/{DELIVERIES}"), before_ms.to_string(), before],
+        )?;
         conn.execute(
             "DELETE FROM assistant_project_summaries WHERE at < ?1",
             [before],
@@ -1851,7 +1957,6 @@ pub(crate) mod tests {
         // The message is the assistant's, not the owner's.
         assert_eq!(s.last_asked_at("s1").unwrap(), Some(70));
         assert_eq!(s.last_sent_at("s1").unwrap(), Some(70));
-        assert_eq!(s.sent_times("s1").unwrap(), [70]);
         let text = ask::message(&[Missing::Picture]).unwrap();
         assert_eq!(s.sent_replies("s1").unwrap(), [(70, text)]);
         assert_eq!(s.last_asked_at("s2").unwrap(), None);
@@ -1865,6 +1970,82 @@ pub(crate) mod tests {
         }
         s.set_ask(closed, &begun).unwrap();
         assert_eq!(read(closed), Some(ask(AskState::Offered, None)));
+    }
+
+    #[test]
+    fn only_a_message_nothing_here_delivered_was_typed() {
+        const MIN: u64 = 60_000;
+        let (s, d) = store();
+        let key = grounds::line_keys;
+        let typed = |s: &AssistantStore, sid: &str, at, text: &str| {
+            s.was_typed(sid, at, &key(text)).unwrap()
+        };
+        let at = 100 * MIN;
+        assert!(!typed(&s, "s1", at, "Use region B."), "not known yet");
+        s.deliveries_from(50 * MIN).unwrap();
+        s.deliveries_from(99 * MIN).unwrap();
+        assert!(typed(&s, "s1", at, "Use region B."));
+        assert!(!typed(&s, "s1", 49 * MIN, "Use region B."), "before that");
+        assert!(!s.was_typed("s1", at, &[]).unwrap(), "no lines to look for");
+        s.note_delivery("s1", "Use region B.\n\nAnd rest", at)
+            .unwrap();
+        s.note_delivery("s3", "\u{1F44D}", at).unwrap();
+        for s in [
+            s,
+            AssistantStore::open(&d.path().join("fleet.db"), d.path()).unwrap(),
+        ] {
+            // Its words, whenever they show and wherever the session went on; or with more.
+            for (sid, text) in [
+                ("s1", "use region B"),
+                ("s2", "Use region B."),
+                ("s1", "And rest"),
+                ("s1", "Go on.\nUse region B.\n[Image: x.png]"),
+            ] {
+                assert!(!typed(&s, sid, 900 * MIN, text), "{sid} {text}");
+            }
+            // Other words, but close to it.
+            for near in [at - 9 * MIN, at, at + 9 * MIN] {
+                assert!(!typed(&s, "s1", near, "Use region C."));
+                assert!(!typed(&s, "s3", near, "Use region C."));
+                assert!(typed(&s, "s2", near, "Use region C."));
+            }
+            assert!(typed(&s, "s1", at + 11 * MIN, "Use region C."));
+        }
+        // What is pruned is no longer known, nor is a time it ran without recording.
+        let s = AssistantStore::open(&d.path().join("fleet.db"), d.path()).unwrap();
+        s.prune(200 * MIN).unwrap();
+        assert!(!typed(&s, "s1", 199 * MIN, "Use region B."));
+        assert!(typed(&s, "s1", 201 * MIN, "Use region B."));
+        s.deliveries_off().unwrap();
+        assert!(!typed(&s, "s1", 300 * MIN, "Use region B."));
+        s.deliveries_from(301 * MIN).unwrap();
+        assert!(!typed(&s, "s1", 300 * MIN, "Use region B."));
+        let kept = std::fs::read(d.path().join("fleet.db")).unwrap();
+        assert!(!String::from_utf8_lossy(&kept).contains("region"));
+    }
+
+    #[test]
+    fn what_is_logged_is_done_and_what_is_done_is_logged() {
+        let (s, _d) = store();
+        let count = || s.activity(10, None, None).unwrap().len();
+        s.log_with(&entry(1, None), || Ok(()), |()| Ok(())).unwrap();
+        assert_eq!(count(), 1);
+        let failed = s.log_with(&entry(2, None), || anyhow::bail!("no"), |()| Ok(()));
+        assert!(failed.is_err());
+        assert_eq!(count(), 1);
+        s.conn()
+            .execute("DROP TABLE assistant_activity", [])
+            .unwrap();
+        let mut done = false;
+        let failed = s.log_with(
+            &entry(3, None),
+            || {
+                done = true;
+                Ok(())
+            },
+            |()| Ok(()),
+        );
+        assert!(failed.is_err() && !done);
     }
 
     #[test]

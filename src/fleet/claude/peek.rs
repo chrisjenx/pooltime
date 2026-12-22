@@ -327,6 +327,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut said: Vec<String> = Vec::new();
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
+    let mut asked_at: Option<u64> = None;
     for line in text.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -344,14 +345,17 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             && row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
         {
             // The assistant asking for something is not the owner typing.
-            let typed = !crate::fleet::ask::is_ask(first_text(&row));
+            let last = if crate::fleet::ask::is_ask(first_text(&row)) {
+                &mut asked_at
+            } else {
+                &mut last_user_at
+            };
             if let Some(t) = row
                 .get("timestamp")
                 .and_then(Value::as_str)
                 .and_then(super::state::parse_iso_ms)
-                .filter(|_| typed)
             {
-                last_user_at = Some(last_user_at.map_or(t, |l| l.max(t)));
+                *last = Some(last.map_or(t, |l| l.max(t)));
             }
             said.clear();
         }
@@ -424,6 +428,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         tools: tools.into_iter().skip(skip).map(|(_, t)| t).collect(),
         images,
         last_user_at,
+        asked_at,
         ..Peek::default()
     }
 }
@@ -634,6 +639,7 @@ mod tests {
             .join("\n");
             let p = parse(&text, 12);
             assert_eq!(p.last_user_at, Some(1_796_119_200_000));
+            assert_eq!(p.asked_at, Some(1_796_122_800_000));
             assert_eq!(p.said, ["Here is a picture. Blue or green?"]);
         }
     }

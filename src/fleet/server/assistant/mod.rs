@@ -16,6 +16,7 @@ pub mod summary;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -110,6 +111,8 @@ pub struct Assistant {
     /// Only its `owner_quiet` is used (the loop keeps the grace clocks).
     quiet: Gate,
     shared: Mutex<Shared>,
+    /// A delivery could not be recorded: until a restart no message counts as typed by the owner.
+    deliveries_lost: AtomicBool,
     /// Wakes the loop ([`Assistant::bump`]).
     wake: tokio::sync::Notify,
 }
@@ -225,6 +228,7 @@ impl Assistant {
     /// The assistant with its tables in the `fleet.db` beside `dir` and its files under `dir`.
     pub fn open(cfg: &AssistantCfg, dir: &Path) -> anyhow::Result<Assistant> {
         let store = AssistantStore::open(&db_path(dir), dir)?;
+        store.deliveries_from(now_ms())?;
         // Today's judge and compare runs, so a restart does not reset the daily cap.
         let counts = store.notes_under(RUNS_NOTE)?.into_iter().collect();
         let summaries = store.notes_under(SUMMARIES_NOTE)?.into_iter().collect();
@@ -249,6 +253,7 @@ impl Assistant {
                 standings,
                 ..Shared::default()
             }),
+            deliveries_lost: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -772,31 +777,49 @@ impl Assistant {
         rules.refresh()?;
         let looked = format!("rules-retired/{}", policy.profile);
         if self.store.note(&looked)?.is_none() {
+            let gone = rules.retire();
+            let kept = if gone.is_some() { "removed" } else { "none" };
+            let said = format!(
+                "Removed a starting rule I no longer follow: {}",
+                rules::RETIRED
+            );
             // A file that can't be written is still read as if the rule were gone.
-            match rules.retire() {
-                Ok(true) => {
-                    tracing::info!(profile = %policy.profile, "assistant: starting rule removed");
-                    self.store.log(&ActivityEntry {
-                        at: now_ms(),
-                        profile: policy.profile.clone(),
-                        session_id: None,
-                        project: None,
-                        kind: "rules".into(),
-                        text: format!(
-                            "Removed a starting rule I no longer follow: {}",
-                            rules::RETIRED
-                        ),
-                        item_id: None,
-                        by_owner: false,
-                        text_stored: policy.store_text,
-                    })?;
-                    self.store.set_note(&looked, "removed")?;
-                }
-                Ok(false) => self.store.set_note(&looked, "none")?,
+            match gone.map_or(Ok(()), |c| self.change_rules(policy, rules, c, false, said)) {
+                Ok(()) => self.store.set_note(&looked, kept)?,
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "assistant: rules not updated"),
             }
         }
         f(rules)
+    }
+
+    /// Make `change` in the profile's file and say so in the activity feed, or neither.
+    pub(crate) fn change_rules(
+        &self,
+        policy: &ProfilePolicy,
+        rules: &mut Rules,
+        change: rules::Change,
+        by_owner: bool,
+        text: String,
+    ) -> anyhow::Result<()> {
+        let entry = ActivityEntry {
+            at: now_ms(),
+            profile: policy.profile.clone(),
+            session_id: None,
+            project: change.rule.project.clone(),
+            kind: "rules".into(),
+            text,
+            item_id: None,
+            by_owner,
+            text_stored: policy.store_text,
+        };
+        let rules = std::cell::RefCell::new(rules);
+        self.store.log_with(
+            &entry,
+            || rules.borrow_mut().apply(&change).map(|()| change),
+            |change| rules.borrow_mut().apply(&change.back()),
+        )?;
+        tracing::info!(profile = %policy.profile, by_owner, "assistant: rules changed");
+        Ok(())
     }
 
     /// Whether the profile's rules file is there. Its path is only a name otherwise.
@@ -810,7 +833,7 @@ impl Assistant {
     }
 
     /// `v` as far as it is earned, and what was found under it ([`grounds`]), by the rules file
-    /// and the sends as they are now. Where they can't be read, nothing was found. Blocking.
+    /// and the deliveries as they are now. Where they can't be read, nothing was found. Blocking.
     pub(crate) fn earned(
         &self,
         policy: &ProfilePolicy,
@@ -819,20 +842,30 @@ impl Assistant {
     ) -> (JudgeVerdict, Proof) {
         let look = || -> anyhow::Result<Proof> {
             let rules = self.with_rules(policy, |r| Ok(r.list()))?;
-            let mut sent = self.store.sent_times(&s.info.session_id)?;
-            sent.extend(self.sent_at(&s.info.session_id));
-            Ok(grounds::proof(
-                v,
-                &rules,
-                &repo_project(&s.info.project),
-                &sent,
-            ))
+            let typed = match v.grounds.as_ref().map(|g| (g.found_at, &g.lines)) {
+                Some((Some(at), lines)) if !self.deliveries_lost.load(Ordering::SeqCst) => {
+                    self.store.was_typed(&s.info.session_id, at, lines)?
+                }
+                _ => false,
+            };
+            let project = repo_project(&s.info.project);
+            Ok(grounds::proof(v, &rules, &project, typed))
         };
         let proof = look().unwrap_or_else(|e| {
             tracing::warn!(error = %format!("{e:#}"), "assistant: grounds not checked");
             Proof::None
         });
         (grounds::earned(v, proof), proof)
+    }
+
+    /// `text` is about to go to the session, whoever wrote it: a message pooltime delivers looks
+    /// typed there, and is never the owner's word. One that can't be recorded makes nothing count
+    /// as theirs. Blocking.
+    pub(crate) fn note_delivery(&self, session_id: &str, text: &str) {
+        if let Err(e) = self.store.note_delivery(session_id, text, now_ms()) {
+            tracing::warn!(error = %e, "assistant: delivery not recorded");
+            self.deliveries_lost.store(true, Ordering::SeqCst);
+        }
     }
 
     pub(crate) fn owner_quiet(

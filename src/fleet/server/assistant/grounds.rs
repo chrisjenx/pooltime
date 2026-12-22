@@ -6,11 +6,6 @@ use super::rules::Rule;
 use crate::fleet::grounds::{is_whole, Kind};
 use crate::fleet::proto::{Confidence, JudgeVerdict};
 
-/// How long before its item was made a sent reply may show in the transcript, and how long after
-/// (the machine's clock may differ a little): what was typed then may be the assistant's own.
-const SENT_BEFORE_MS: u64 = 10 * 60_000;
-const SENT_AFTER_MS: u64 = 60_000;
-
 /// What was found under a reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proof {
@@ -18,38 +13,22 @@ pub enum Proof {
     None,
     /// A standing rule that is in the profile's file and holds for the project.
     Rule,
-    /// The owner's own earlier words.
+    /// The owner's own last words.
     Owner,
 }
 
-/// What `v` rests on: `rules` are the profile's file as it is now, `sent` when the assistant sent
-/// this session something (Unix ms).
-pub fn proof(v: &JudgeVerdict, rules: &[Rule], project: &str, sent: &[u64]) -> Proof {
+/// What `v` rests on: `rules` are the profile's file as it is now, `typed` whether the message its
+/// quote is in was really typed there, not delivered by pooltime
+/// ([`super::store::AssistantStore::was_typed`]).
+pub fn proof(v: &JudgeVerdict, rules: &[Rule], project: &str, typed: bool) -> Proof {
     let Some(g) = &v.grounds else {
         return Proof::None;
     };
-    match (g.kind, g.found_at) {
-        (Kind::Rule, _) => {
-            let there = |r: &Rule| r.backs(project) && is_whole(&r.text, &g.quote);
-            if rules.iter().any(there) {
-                Proof::Rule
-            } else {
-                Proof::None
-            }
-        }
-        (Kind::Said, Some(at)) => {
-            let ours = |made: &u64| {
-                at.saturating_add(SENT_BEFORE_MS) >= *made
-                    && at <= made.saturating_add(SENT_AFTER_MS)
-            };
-            if sent.iter().any(ours) {
-                Proof::None
-            } else {
-                Proof::Owner
-            }
-        }
-        (Kind::Memory, Some(_)) => Proof::Owner,
-        (Kind::Said | Kind::Memory, None) => Proof::None,
+    let there = |r: &Rule| r.backs(project) && is_whole(&r.text, &g.quote);
+    match g.kind {
+        Kind::Rule if rules.iter().any(there) => Proof::Rule,
+        Kind::Said if g.found_at.is_some() && typed => Proof::Owner,
+        Kind::Rule | Kind::Said | Kind::Memory => Proof::None,
     }
 }
 
@@ -75,7 +54,7 @@ mod tests {
             "stall": "question", "verdict": "reply", "ask_type": "none", "reply": "B",
             "reason": "r", "rule_cited": true, "confidence": "high", "decision_key": "k",
             "reversible": true, "private": true,
-            "grounds": Grounds { kind, quote: quote.into(), found_at },
+            "grounds": Grounds { kind, quote: quote.into(), found_at, lines: vec![] },
         }))
         .unwrap()
     }
@@ -83,10 +62,10 @@ mod tests {
     #[test]
     fn a_rule_counts_only_when_it_is_in_the_file_for_this_project() {
         let file = "## Never ask\n- Use region B.\n## Always ask\n- Use region C.\n\
-                    ## Per project\n### o/shop\n- Paint it blue.\n";
+                    ## Per project\n### O/Shop\n- Paint it blue.\n";
         let list = rules::parse(file);
         let on =
-            |q: &str, project: &str| proof(&resting(Kind::Rule, q, Some(1)), &list, project, &[]);
+            |q: &str, project: &str| proof(&resting(Kind::Rule, q, Some(1)), &list, project, true);
         assert_eq!(on("Use region B.", "o/x"), Proof::Rule);
         assert_eq!(on("Paint it blue.", "o/shop"), Proof::Rule);
         for (q, project) in [
@@ -103,34 +82,23 @@ mod tests {
         }
         let with = format!("{file}- {}\n", rules::RETIRED);
         let v = resting(Kind::Rule, rules::RETIRED, None);
-        assert_eq!(proof(&v, &rules::parse(&with), "o/shop", &[]), Proof::None);
+        assert_eq!(proof(&v, &rules::parse(&with), "o/shop", true), Proof::None);
     }
 
     #[test]
-    fn the_owners_words_count_only_when_found_and_not_the_assistants_own() {
-        let day = 24 * 3600 * 1000;
-        for kind in [Kind::Said, Kind::Memory] {
-            assert_eq!(
-                proof(&resting(kind, "Use B now.", None), &[], "o/x", &[]),
-                Proof::None
-            );
-            assert_eq!(
-                proof(
-                    &resting(kind, "Use B now.", Some(day)),
-                    &[],
-                    "o/x",
-                    &[1, 2 * day]
-                ),
-                Proof::Owner
-            );
+    fn the_owners_words_count_only_when_found_and_typed_and_memory_never() {
+        for (kind, found, typed, want) in [
+            (Kind::Said, Some(5), true, Proof::Owner),
+            (Kind::Said, Some(5), false, Proof::None),
+            (Kind::Said, None, true, Proof::None),
+            (Kind::Memory, Some(5), true, Proof::None),
+        ] {
+            let v = resting(kind, "Use B now.", found);
+            assert_eq!(proof(&v, &[], "o/x", typed), want, "{kind:?}");
         }
-        let v = resting(Kind::Said, "Use B now.", Some(day));
-        for sent in [day - 30_000, day, day + 5_000, day + 9 * 60_000] {
-            assert_eq!(proof(&v, &[], "o/x", &[sent]), Proof::None, "{sent}");
-        }
-        let mut none = v;
+        let mut none = resting(Kind::Said, "Use B now.", Some(5));
         none.grounds = None;
-        assert_eq!(proof(&none, &[], "o/x", &[]), Proof::None);
+        assert_eq!(proof(&none, &[], "o/x", true), Proof::None);
     }
 
     #[test]

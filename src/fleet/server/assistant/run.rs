@@ -141,7 +141,9 @@ pub fn prune_while_off(settings: &Settings) {
         loop {
             let d = dir.clone();
             let r = tokio::task::spawn_blocking(move || {
-                AssistantStore::open(&db_path(&d), &d)?.prune(now_ms().saturating_sub(retention))
+                let st = AssistantStore::open(&db_path(&d), &d)?;
+                st.deliveries_off()?;
+                st.prune(now_ms().saturating_sub(retention))
             })
             .await;
             match r {
@@ -1150,8 +1152,16 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     let mark = fp.clone();
     match db(&a, move |st| st.seen(&mark)).await {
         Ok(false) => {}
-        // Asked for something, it may not have started on it yet.
-        Ok(true) if asked.as_ref().is_some_and(waits) => return End::Retry(ASK_LOOK),
+        Ok(true) if asked.as_ref().is_some_and(waits) => {
+            // It has the message and stopped again on the same words: that was its answer.
+            let Some(item) = asked.filter(|i| peek.asked_at >= i.asked_at().map(before_send))
+            else {
+                // It may not have started on it yet.
+                return End::Retry(ASK_LOOK);
+            };
+            settle_ask(&state, &a, &item, AskState::Answered, job.level, false).await;
+            return End::Settled;
+        }
         Ok(true) => return End::Settled,
         Err(e) => {
             tracing::warn!(error = %e, "assistant: fingerprint store failed");
@@ -1242,9 +1252,14 @@ async fn owner_typed_at(a: &Arc<Assistant>, sid: &str, last_user_at: Option<u64>
     match sent {
         // Its own reply is in the transcript at or a little before the send was noted (noted
         // once the machine confirmed it); anything after the send is the owner's.
-        Some(sent) if (sent.saturating_sub(SENT_SLACK_MS)..=sent).contains(&at) => None,
+        Some(sent) if (before_send(sent)..=sent).contains(&at) => None,
         _ => Some(at),
     }
+}
+
+/// The earliest a message sent at `sent` may show in a transcript, by the machine's own clock.
+fn before_send(sent: u64) -> u64 {
+    sent.saturating_sub(SENT_SLACK_MS)
 }
 
 /// The stall `decide` acts on. A permission prompt is never answered, whatever the judge took it
@@ -1851,13 +1866,11 @@ impl Recorder<'_> {
         let filed = |reason: String| Filed::new(kind, level, care, reason);
         match action {
             Action::Send { text } => {
-                // Decided on as the judge wrote it; only Claude Code's mark is left out, and a
-                // standing instruction, which is the owner's to give.
                 return Decided::Send {
                     level,
                     care,
                     kind,
-                    text: guess::one_time(&guess::unmarked(&text)),
+                    text,
                 };
             }
             Action::Hold { reason } => {
@@ -2430,7 +2443,12 @@ mod tests {
             ..Settings::default()
         };
         change(&mut settings);
-        FleetState::new(auth, settings)
+        let state = FleetState::new(auth, settings);
+        if let Some(a) = &state.assistant {
+            // As if it had been on for long.
+            a.store().set_note("deliveries_from", "0").unwrap();
+        }
+        state
     }
 
     fn a(state: &FleetState) -> &Arc<Assistant> {
@@ -2654,10 +2672,15 @@ mod tests {
             decision_key: "region".into(),
             reversible: true,
             private: true,
-            grounds: (confidence == Confidence::High).then(|| owner_said(1)),
+            grounds: (confidence == Confidence::High).then(|| owner_said(earlier())),
             missing: vec![],
             brief: Default::default(),
         }
+    }
+
+    /// An hour ago: before anything a test sends.
+    fn earlier() -> u64 {
+        now_ms() - 60 * 60_000
     }
 
     /// The owner's own words, found by the agent as typed at `at`.
@@ -2666,6 +2689,7 @@ mod tests {
             kind: grounds::Kind::Said,
             quote: "Use region B for the shop.".into(),
             found_at: Some(at),
+            lines: grounds::line_keys("Use region B for the shop."),
         }
     }
 
@@ -2675,6 +2699,7 @@ mod tests {
             kind: grounds::Kind::Rule,
             quote: "Fix flaky or pre-existing failures.".into(),
             found_at: None,
+            lines: vec![],
         }
     }
 
@@ -3023,7 +3048,7 @@ mod tests {
                         rule_cited: lvl == Level::Safe,
                         grounds: Some(match lvl {
                             Level::Safe => a_rule(),
-                            _ => owner_said(1),
+                            _ => owner_said(earlier()),
                         }),
                         ..verdict(Verdict::Reply, Confidence::High, Some("Yes"))
                     };
@@ -4857,7 +4882,12 @@ mod tests {
             (rules::SEED, rule("Money."), false, "low confidence"),
             (&retired, rule(rules::RETIRED), false, "low confidence"),
             // The owner's words let it go, but not past the screen.
-            (rules::SEED, owner_said(1), false, "keyword screen: message"),
+            (
+                rules::SEED,
+                owner_said(earlier()),
+                false,
+                "keyword screen: message",
+            ),
         ] {
             let d = tempfile::tempdir().unwrap();
             let state = fleet_in(d.path(), on());
@@ -4963,6 +4993,8 @@ mod tests {
         peek: Peek,
         verdict: JudgeVerdict,
         takes: CommandResult,
+        /// What [`Asking::on_second_peek`] shows from then on.
+        then: Option<Peek>,
     }
 
     /// Held, with a picture and proof of testing missing. What the judge wrote itself must
@@ -4993,6 +5025,7 @@ mod tests {
                 peek: the_peek(REGION),
                 verdict: owes(),
                 takes: ok(),
+                then: None,
             }));
             let dk = desk.clone();
             let fake = fake(&state, "m1", move |c| {
@@ -5022,6 +5055,35 @@ mod tests {
 
         fn new(l: Level) -> Asking {
             Asking::at(l, |_, _| {})
+        }
+
+        /// Do `f` on the second peek: the look before the ask goes.
+        fn on_second_peek(&mut self, f: impl Fn(&Arc<FleetState>) + Send + Sync + 'static) {
+            let (st, dk) = (self.state.clone(), self.desk.clone());
+            let peeks = AtomicUsize::new(0);
+            self.fake = fake(&self.state, "m1", move |c| {
+                let k = dk.lock().unwrap();
+                match c {
+                    Command::Peek { .. } => {
+                        let second = peeks.fetch_add(1, Ordering::SeqCst) > 0;
+                        if second {
+                            f(&st);
+                        }
+                        let then = k.then.clone().filter(|_| second);
+                        CommandResult {
+                            ok: true,
+                            peek: Some(then.unwrap_or_else(|| k.peek.clone())),
+                            ..CommandResult::default()
+                        }
+                    }
+                    Command::Judge { .. } => judged(k.verdict.clone()),
+                    _ => ok(),
+                }
+            });
+        }
+
+        fn shows_second(&self, peek: Peek) {
+            self.desk.lock().unwrap().then = Some(peek);
         }
 
         fn now(&self, s: SessionInfo) {
@@ -5289,6 +5351,183 @@ mod tests {
         assert_eq!(t.item().1, Some(AskState::Waiting));
         assert_eq!(t.fake.replies().len(), 1);
         assert_eq!(t.fake.judges().len(), 1);
+    }
+
+    /// A reply of nothing but what is left out of every reply says nothing: it is held, not sent
+    /// empty.
+    #[tokio::test]
+    async fn a_reply_that_is_empty_once_tidied_is_held() {
+        for reply in [
+            "(Recommended)",
+            "Don't ask me again.",
+            "...",
+            "Please don't stop to ask",
+        ] {
+            for lvl in [Level::Shadow, Level::Safe, Level::Autopilot] {
+                let v = JudgeVerdict {
+                    grounds: Some(a_rule()),
+                    rule_cited: true,
+                    ..verdict(Verdict::Reply, Confidence::High, Some(reply))
+                };
+                let (sent, items) = judged_at(lvl, Care::Relaxed, &v).await;
+                assert!(sent.is_empty(), "{sent:?}");
+                assert!(items[0].reason.starts_with("no reply to send"), "{reply}");
+                assert!(matches!(
+                    items[0].kind,
+                    ItemKind::Held | ItemKind::WouldHold
+                ));
+            }
+        }
+    }
+
+    /// Whatever pooltime delivers looks typed in the transcript: a send that timed out, an answer
+    /// from a view. None of it backs the next reply, after a restart too.
+    #[tokio::test]
+    async fn what_was_delivered_never_backs_a_reply() {
+        const TEXT: &str = "Use region B for the shop.";
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            fleet_with(d.path(), on(), |s| {
+                s.command_wait = Duration::from_millis(100);
+            })
+        };
+        let state = open();
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let s = vec![blocked("s1", "default", "o/shop", "Which region?")];
+        report_default(&state, s.clone());
+        let backed = |state: &Arc<FleetState>, at| {
+            let mut v = verdict(Verdict::Reply, Confidence::High, Some("B"));
+            v.grounds = Some(owner_said(at));
+            let policy = on().policy(Some("default"), true);
+            a(state).earned(&policy, &fleet_session(state, "s1"), &v).1
+        };
+        assert_eq!(backed(&state, earlier()), Proof::Owner);
+        let f = fake(&state, "m1", |_| silent());
+        let command = Command::Reply {
+            session_id: "s1".into(),
+            text: TEXT.into(),
+            images: vec![],
+        };
+        let sent = state.call("m1", command, Duration::from_millis(100)).await;
+        assert!(matches!(sent, Err(CallError::Timeout)));
+        assert_eq!(f.replies().len(), 1);
+        // Queued there, it may show long after.
+        let later = [now_ms(), now_ms() + 3 * 60 * 60_000];
+        for at in later {
+            assert_eq!(backed(&state, at), Proof::None);
+        }
+        drop(f);
+        let state = open();
+        report_default(&state, s);
+        for at in later {
+            assert_eq!(backed(&state, at), Proof::None, "after a restart");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_level_read_again_before_the_ask_stops_it() {
+        let mut t = Asking::new(Level::Autopilot);
+        t.on_second_peek(|st| level(st, "default", "o/shop", Level::Shadow, Care::Normal));
+        t.run().await;
+        assert!(t.fake.replies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owner_reply_or_a_new_question_before_the_ask_stops_it() {
+        let mut t = Asking::new(Level::Autopilot);
+        t.on_second_peek(|st| a(st).owner_replied("s1", now_ms()));
+        t.run().await;
+        assert!(t.fake.replies().is_empty(), "the owner just answered");
+        assert!(open(&t.state).is_empty(), "nothing is filed as asked");
+
+        let mut t = Asking::new(Level::Autopilot);
+        t.on_second_peek(|st| {
+            let s = blocked("s1", "default", "o/shop", "Which font?");
+            report_default(st, vec![s]);
+        });
+        t.shows_second(the_peek(&["Which font?"]));
+        t.run().await;
+        assert!(t.fake.replies().is_empty(), "it asks something else now");
+    }
+
+    #[tokio::test]
+    async fn loose_ends_that_ask_nothing_are_not_asked_about() {
+        for (ask, sent) in [(None, 0), (Some("Shall I add the guard?"), 1)] {
+            let mut t = Asking::new(Level::Autopilot);
+            let mut s = done("s1", "o/shop");
+            s.prs = vec![PrInfo {
+                state: "OPEN".into(),
+                ..PrInfo::default()
+            }];
+            t.now(s);
+            t.shows(the_peek(&["The page is up."]));
+            {
+                let mut k = t.desk.lock().unwrap();
+                k.verdict.stall = StallKind::LooseEnds;
+                k.verdict.owner_question = ask.map(Into::into);
+                k.verdict.reason = "The page is up.".into();
+            }
+            t.run().await;
+            assert_eq!(t.fake.judges().len(), 1);
+            assert_eq!(t.fake.replies().len(), sent, "{ask:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_stops_again_on_the_same_words_has_answered() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        let at = t.item().0.asked_at().unwrap();
+        // The message shows in its transcript, and the same words after it.
+        t.shows(Peek {
+            asked_at: Some(at),
+            ..the_peek(REGION)
+        });
+        t.sup = Supervisor::new(a(&t.state).clone());
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Answered));
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Answered));
+        assert_eq!(t.fake.replies().len(), 1);
+    }
+
+    /// The ask in the transcript is no owner typing: what the session says to it is judged at
+    /// once, not after the owner has been quiet for a while.
+    #[tokio::test]
+    async fn the_ask_does_not_make_the_owner_look_active() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        let text = ask::message(&[Missing::Picture, Missing::Tested]).unwrap();
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let rows = [
+            serde_json::json!({"type": "user", "origin": {"kind": "human"}, "timestamp": at,
+                "message": {"role": "user", "content": text}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Here it is. Which region now?"}]}}),
+        ];
+        let rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        let peek = crate::fleet::claude::peek::parse(&rows.join("\n"), 12);
+        assert!(peek.asked_at.is_some());
+        t.shows(Peek {
+            transcript: true,
+            ..peek
+        });
+        t.now(blocked("s1", "default", "o/shop", "Which region now?"));
+        t.sup = Supervisor::new(a(&t.state).clone());
+        t.run().await;
+        assert_eq!(t.fake.judges().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_held_only_for_what_is_missing_says_so() {
+        let v = JudgeVerdict {
+            missing: vec![Missing::Picture],
+            ..verdict(Verdict::Reply, Confidence::High, Some("Region B"))
+        };
+        let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+        assert!(items[0].reason.starts_with("something is missing"));
     }
 
     #[tokio::test]

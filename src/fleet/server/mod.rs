@@ -1020,6 +1020,17 @@ impl FleetState {
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }
         );
+        // Before it goes, and whether or not it arrives.
+        if let (
+            Command::Reply {
+                session_id, text, ..
+            },
+            Some(a),
+        ) = (&command, &self.assistant)
+        {
+            let (a, sid, text) = (a.clone(), session_id.clone(), text.clone());
+            let _ = tokio::task::spawn_blocking(move || a.note_delivery(&sid, &text)).await;
+        }
         let (id, rx) = self
             .registry()
             .enqueue(machine, command, Instant::now())
