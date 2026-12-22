@@ -6337,6 +6337,28 @@ mod assistant {
         }
 
         #[test]
+        fn home_leaves_automated_sessions_out_of_a_projects_counts() {
+            let mut a = home(vec![]);
+            let mut snap = a.snap.clone();
+            for s in &mut snap.sessions[..2] {
+                s.info.project = "o/blog".into();
+                s.info.state = SessionState::Working;
+            }
+            a.set_snapshot(snap.clone());
+            let line = |a: &App| {
+                let lines = lines_of(a, 120, 40);
+                lines.into_iter().find(|l| l.contains("blog"))
+            };
+            assert!(line(&a).unwrap().contains("2 sessions"), "{:?}", line(&a));
+            snap.sessions[0].info.automated = Some(Default::default());
+            a.set_snapshot(snap.clone());
+            assert!(line(&a).unwrap().contains("1 session"), "{:?}", line(&a));
+            snap.sessions[1].info.automated = Some(Default::default());
+            a.set_snapshot(snap);
+            assert_eq!(line(&a), None);
+        }
+
+        #[test]
         fn home_groups_items_by_profile_and_project() {
             let mut a = on_app();
             let mut other = ask(2, "two", "B?");

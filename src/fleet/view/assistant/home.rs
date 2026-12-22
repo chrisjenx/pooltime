@@ -227,7 +227,10 @@ impl App {
             out.entry(key(i)).or_default().handled.push(i);
         }
         for s in self.snap.sessions.iter().filter(|s| {
-            s.offline_since.is_none() && !s.info.project.is_empty() && self.profile.matches(&s.info)
+            s.offline_since.is_none()
+                && s.info.automated.is_none()
+                && !s.info.project.is_empty()
+                && self.profile.matches(&s.info)
         }) {
             let k = (
                 profile_of(self, s).to_owned(),
