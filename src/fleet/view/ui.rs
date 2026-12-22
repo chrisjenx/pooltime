@@ -107,9 +107,11 @@ const LOGO_WIDTH: usize = 11;
 /// pool line after it (shortened, then left out, to fit), and the session counts.
 fn header(app: &App, width: u16) -> Vec<Line<'static>> {
     let logo = Style::new().fg(ORANGE);
-    let placement = match app.placement() {
-        Some(m) => format!("on {m}"),
-        None => "placed automatically".to_owned(),
+    let default = app.default_place();
+    let placement = match &app.place {
+        Some(p) if default.starts_with('@') => format!("{p} (default {default})"),
+        Some(p) => p.clone(),
+        None => default,
     };
     let profile = match app.profile.id() {
         Some(id) => Some(format!(" · {} ▾", app.profile_label(id))),
@@ -590,6 +592,9 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
             _ => format!("move {name}: ↑/↓ to choose · enter to move · esc to cancel"),
         };
     }
+    if app.place_pick.is_some() {
+        return "new sessions: ↑/↓ to choose · enter to set · esc to cancel".into();
+    }
     if app.peek {
         return if app.reply.is_empty() {
             "enter to open · space to close · ctrl+x to remove"
@@ -699,6 +704,7 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
         && app.armed(now).is_empty()
         && app.renaming.is_none()
         && !app.peek
+        && app.place_pick.is_none()
         && !app.finding
         && !app.esc_armed(now)
         && !app.cleared
@@ -1071,45 +1077,63 @@ fn suggestion_lines(
     lines
 }
 
-/// Where the next new session runs, for the right of the hint row: full, or without the project
-/// when that does not fit.
-fn place_spans(app: &App, with_project: bool) -> Vec<Span<'static>> {
-    // `@remote` / `@local`: the machine the server would most likely pick there.
-    let target = app.location_hint(with_project).unwrap_or_else(|| {
-        match (app.placement(), app.place_passed_over()) {
-            (Some(m), _) if app.placement_from_mention() => format!("{m} (@mention)"),
-            (Some(m), _) => m,
-            (None, Some(skipped)) => format!("any machine ({skipped} lacks the repo)"),
-            (None, None) => "any machine".to_owned(),
-        }
-    });
-    let mut spans = vec![
-        Span::styled("on ", grey()),
-        Span::styled(target, Style::new().fg(LAVENDER)),
-    ];
-    if let Some((repo, sub)) = app.target().filter(|_| with_project) {
+/// Where the next new session runs, for the right of the hint row, widest first: the place, the
+/// machine the server would most likely pick there, why, and the project; then each left out in
+/// turn.
+fn place_tiers(app: &App) -> Vec<Vec<Span<'static>>> {
+    let d = app.destination();
+    let lavender = Style::new().fg(LAVENDER);
+    let place = d
+        .place
+        .unwrap_or_else(|| super::app::ANY_MACHINE.to_owned());
+    let with_likely = match &d.likely {
+        Some(m) => format!("{place} → {m}"),
+        None => place.clone(),
+    };
+    let with_note = match &d.note {
+        Some(n) => format!("{with_likely} ({n})"),
+        None => with_likely.clone(),
+    };
+    let project = app.target().map(|(repo, sub)| {
         let short = repo.rsplit_once('/').map_or(repo.as_str(), |(_, r)| r);
-        let place = match sub {
+        match sub {
             _ if repo == super::model::FOLDER => "a new folder (@home)".to_owned(),
             Some(s) => format!("{short}/{s}"),
             None => short.to_owned(),
-        };
-        spans.push(Span::styled(" in ", grey()));
-        spans.push(Span::styled(place, Style::new().fg(LAVENDER)));
-    }
-    spans.push(Span::styled(" · ctrl+o  ", grey()));
-    spans
+        }
+    });
+    let on = |what: &str, project: Option<&String>| {
+        let mut spans = vec![
+            Span::styled("on ", grey()),
+            Span::styled(what.to_owned(), lavender),
+        ];
+        if let Some(p) = project {
+            spans.push(Span::styled(" in ", grey()));
+            spans.push(Span::styled(p.clone(), lavender));
+        }
+        spans.push(Span::styled(" · ctrl+o  ", grey()));
+        spans
+    };
+    vec![
+        on(&with_note, project.as_ref()),
+        on(&with_note, None),
+        on(&with_likely, None),
+        on(&place, None),
+    ]
 }
 
 /// The hint row, with where a new session runs on its right while the bottom input shows.
 fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'static> {
     let mut line = footer(app, now, width, head);
-    if app.peek || app.opening.is_some() || app.mode == ViewMode::Assistant {
+    if app.peek
+        || app.opening.is_some()
+        || app.mode == ViewMode::Assistant
+        || app.place_pick.is_some()
+    {
         return line;
     }
     let used = line.width();
-    for with_project in [true, false] {
-        let right = place_spans(app, with_project);
+    for right in place_tiers(app) {
         let w: usize = right.iter().map(Span::width).sum();
         if used + 2 + w <= width {
             line.spans.push(Span::raw(" ".repeat(width - used - w)));
@@ -1525,6 +1549,8 @@ struct Model {
     areas: Areas,
     assist: Option<Assist>,
     suggestions: Vec<super::model::Suggestion>,
+    /// The one picked.
+    picked: usize,
     /// None on the machines screen.
     list: Option<List>,
     peek: Option<Peek>,
@@ -1575,10 +1601,16 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let inner_w = peek_inner(area.width);
     let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
     let input = input_lines(app, area.width);
-    // The ctrl+g picker lists where it goes in the completions' place.
-    let suggestions = match &app.move_pick {
-        Some(pick) => pick
-            .choices
+    // The ctrl+g and ctrl+o pickers list where it goes in the completions' place.
+    let place_choices = app.place_choices();
+    let choices = match (&app.move_pick, &place_choices) {
+        (Some(pick), _) => Some((&pick.choices, pick.index)),
+        (None, Some((choices, index))) => Some((choices, *index)),
+        (None, None) => None,
+    };
+    let picked = choices.map_or(app.sugg_index, |(_, index)| index);
+    let suggestions = match choices {
+        Some((choices, _)) => choices
             .iter()
             .map(|c| super::model::Suggestion {
                 text: c.label.clone(),
@@ -1740,6 +1772,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         areas,
         assist,
         suggestions,
+        picked,
         list,
         peek,
         input,
@@ -1766,7 +1799,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
-                app.move_pick.as_ref().map_or(app.sugg_index, |p| p.index),
+                m.picked,
                 SUGGESTIONS_SHOWN,
                 width,
             )),
@@ -2073,7 +2106,7 @@ mod tests {
             runway: Runway::Lasts,
             ..Pool::default()
         });
-        let wide = text(&header(&app, 120)[2]);
+        let wide = text(&header(&app, 113)[2]);
         assert!(
             wide.ends_with("pool 3 subs: 3 ok · runway ok · wk 2.6 used · 2.1 left"),
             "{wide}"
@@ -2081,16 +2114,16 @@ mod tests {
         let wider = text(&header(&app, 160)[2]);
         assert!(
             wider.ends_with(
-                "placed automatically   pool 3 subs: 3 ok · runway ok · week 2.6 subs used \
+                "any machine   pool 3 subs: 3 ok · runway ok · week 2.6 subs used \
                  (on pace 2.7) · 2.1 left now"
             ),
             "{wider}"
         );
-        for width in [70, 60, 50] {
+        for width in [70, 60, 50, 43] {
             let line = text(&header(&app, width)[2]);
             assert!(line.chars().count() <= width as usize, "{width}: {line}");
         }
-        assert!(!text(&header(&app, 50)[2]).contains("pool"));
+        assert!(!text(&header(&app, 43)[2]).contains("pool"));
     }
 
     #[test]

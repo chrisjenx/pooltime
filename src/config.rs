@@ -15,6 +15,8 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 
+use crate::fleet::proto::StartOn;
+
 const SECS: fn(u64) -> Duration = Duration::from_secs;
 
 /// Locations under the pooltime data directory (`~/.pooltime`, mode 0700).
@@ -495,6 +497,9 @@ pub struct FleetCfg {
     /// is medium.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub weights: BTreeMap<String, ProjectWeight>,
+    /// Where a new session that names no machine goes: `remote` (the default), `local` or `any`.
+    #[serde(skip_serializing_if = "StartOn::is_default")]
+    pub start_on: StartOn,
     /// Profile ids no machine may hand MCP sign-ins of to the broker (other accounts'
     /// profiles), besides `claude-work`, which is always refused.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -590,6 +595,7 @@ impl Default for FleetCfg {
             push: PushCfg::default(),
             assistant: AssistantCfg::default(),
             weights: BTreeMap::new(),
+            start_on: StartOn::default(),
             mcp_adopt_refuse: Vec::new(),
         }
     }

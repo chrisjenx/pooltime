@@ -26,7 +26,7 @@ use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Automated, Command, CommandResult, FleetSession, MachineInfo,
-    MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot,
+    MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot, StartOn,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -277,6 +277,8 @@ pub struct Registry {
     server_capabilities: Vec<String>,
     /// Project weights placement uses (`[fleet.weights]`).
     weights: Weights,
+    /// Where a session that names no machine goes (`[fleet] start_on`).
+    start_on: StartOn,
     /// Why each session the server started lately went where it did, by session id.
     placements: HashMap<String, (Placement, Instant)>,
     /// The sessions tagged automated, by session id.
@@ -338,6 +340,7 @@ impl Registry {
             .map(String::from)
             .to_vec(),
             weights: Weights::new(),
+            start_on: StartOn::default(),
             placements: HashMap::new(),
             automated: HashMap::new(),
             moves: HashMap::new(),
@@ -415,6 +418,25 @@ impl Registry {
 
     pub fn automated(&self, session_id: &str) -> Option<&Automated> {
         self.automated.get(session_id)
+    }
+
+    pub fn start_on(&self) -> StartOn {
+        self.start_on
+    }
+
+    /// Where a session that names no machine goes.
+    pub fn default_target(&self) -> placement::Target<'static> {
+        placement::default_target(
+            self.start_on,
+            self.machines
+                .values()
+                .map(|e| crate::fleet::proto::effective_location(&e.report)),
+        )
+    }
+
+    pub fn set_start_on(&mut self, on: StartOn) {
+        self.start_on = on;
+        self.version = self.version.wrapping_add(1);
     }
 
     /// List `cap` in [`Snapshot::server_capabilities`] (a feature turned on at start-up).
@@ -589,6 +611,7 @@ impl Registry {
             offline_sessions: self.offline_sessions(now),
             owner_active: false,
             ssh_sessions: self.ssh_sessions.values().cloned().collect(),
+            start_on: Some(self.start_on),
         }
     }
 

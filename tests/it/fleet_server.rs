@@ -819,6 +819,69 @@ async fn a_start_goes_to_a_machine_new_to_the_repo_and_falls_back_when_its_clone
     assert_eq!(out["result"]["ok"], false, "{out}");
 }
 
+/// `[fleet] start_on`: remote unless set, for every start that names no machine.
+#[tokio::test]
+async fn a_start_that_names_no_machine_goes_where_start_on_says() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = pooltime::config::Paths::under(home.path());
+    let f = start(Settings {
+        config: Some(paths.clone()),
+        ..Default::default()
+    })
+    .await;
+    let laptop = f.join(Role::Machine, "laptop").await;
+    let mini = f.join(Role::Machine, "mini-1").await;
+    let view = f.join(Role::View, "phone").await;
+    let admin = f.join(Role::Admin, "desk").await;
+    let mut at_hand = machine("laptop", &["app"], 0);
+    at_hand.location = Some(pooltime::fleet::proto::MachineLocation::Local);
+    f.report(&laptop, &at_hand).await;
+    f.report(&mini, &machine("mini-1", &["app"], 5)).await;
+    let ok = CommandResult {
+        ok: true,
+        session_id: Some("s-new".into()),
+        ..Default::default()
+    };
+    let go = async |machine: Option<&str>, on: &str| {
+        let body = json!({"repo": "app", "name": "n", "prompt": "p", "machine": machine});
+        let token = if on == "laptop" { &laptop } else { &mini };
+        let (res, _) = tokio::join!(
+            f.req("POST", "/fleet/v1/dispatch", Some(&view), Some(body)),
+            answer_next(&f, token, &ok),
+        );
+        let out: Value = res.json().await.unwrap();
+        assert_eq!(out["machine"], on, "{machine:?}: {out}");
+    };
+    let set = async |token: &str, on: &str| {
+        let body = json!({ "start_on": on });
+        let res = f
+            .req("POST", "/fleet/v1/start-on", Some(token), Some(body))
+            .await;
+        res.status().as_u16()
+    };
+    let shown = async || {
+        let res = f.req("GET", "/fleet/v1/sessions", Some(&view), None).await;
+        res.json::<Value>().await.unwrap()["start_on"].clone()
+    };
+    assert_eq!(shown().await, "remote");
+    go(None, "mini-1").await;
+    go(Some("@local"), "laptop").await;
+    go(Some("laptop"), "laptop").await;
+
+    assert_eq!(set(&view, "local").await, 403, "admins only");
+    assert_eq!(set(&admin, "moon").await, 400);
+    assert_eq!(shown().await, "remote");
+    assert_eq!(set(&admin, "local").await, 200);
+    assert_eq!(shown().await, "local");
+    assert!(std::fs::read_to_string(&paths.config)
+        .unwrap()
+        .contains("start_on = \"local\""));
+    go(None, "laptop").await;
+    go(Some("@remote"), "mini-1").await;
+    assert_eq!(set(&admin, "any").await, 200);
+    go(None, "laptop").await;
+}
+
 #[tokio::test]
 async fn a_machine_without_the_repo_is_only_picked_when_it_serves_the_profile() {
     use pooltime::fleet::proto::ProfileInfo;

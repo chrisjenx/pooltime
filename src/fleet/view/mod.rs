@@ -263,7 +263,6 @@ pub async fn run(
     links::raise_open_files();
     app.links = links::serve(client.clone()).ok();
     let state = ViewState::load(fleet_dir);
-    app.place = state.place;
     app.assistant.since = state
         .assistant_seen
         .unwrap_or_else(|| now_ms().saturating_sub(ASSISTANT_SINCE));
@@ -288,20 +287,18 @@ pub async fn run(
         t.abort();
     }
     res?;
-    let End { place, seen, .. } = end;
+    let End { seen, .. } = end;
     ViewState {
-        place,
         assistant_seen: seen.or(state.assistant_seen),
     }
     .save(fleet_dir);
     Ok(())
 }
 
-/// What the view remembers between runs (`view-state.json`): where new sessions go, and when
-/// the assistant was last looked at.
+/// What the view remembers between runs (`view-state.json`): when the assistant was
+/// last looked at.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ViewState {
-    place: Option<String>,
     /// When the view last ran with the assistant on: what its "handled since" counts from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assistant_seen: Option<u64>,
@@ -433,7 +430,6 @@ fn ui_loop(
     drain(&mut app, &mut places, &rx, now);
     let end = End {
         unsent: app.assistant_unsent(),
-        place: app.place,
         seen: app.assistant.seen.then(now_ms),
     };
     (end, res)
@@ -908,10 +904,9 @@ fn refuse_offline(action: Action) -> Result<Action, String> {
     }
 }
 
-/// How the view ended: where new sessions go, when the assistant was last looked at, and a line
+/// How the view ended: when the assistant was last looked at, and a line
 /// for each answer of the owner's that the server did not confirm.
 struct End {
-    place: Option<String>,
     seen: Option<u64>,
     unsent: Vec<String>,
 }

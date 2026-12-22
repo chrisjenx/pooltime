@@ -585,7 +585,8 @@ otherwise (see [Targeting](#targeting-and-grouping)).
 The screen copies Claude Code's agent view: a header, the session list, a
 `❯ describe a task for a new session` input and a hint line. Sessions from other machines carry a dim
 machine tag. The right of the hint line says where the next new session runs
-(`on any machine · ctrl+o`, or a machine and project).
+(`on @remote → mini-1 in app · ctrl+o`: the place, the machine the server would most likely pick
+there, and the project).
 
 Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
 the runway forecast, this week's usage beside the rolling headroom, and the mean 5-hour usage, for
@@ -690,7 +691,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `@` | mention a repo, folder or machine (completions appear); in a quick reply, a file in the session's folder |
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
-| `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |
+| `Ctrl+O` | choose where new sessions start: the fleet's default, `@remote`, `@local` or a machine; lasts until you quit the view ([Where new sessions start](#where-new-sessions-start)) |
 | `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
@@ -865,8 +866,8 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 - `@remote` / `@local` lets the server pick among the online machines at that location (the
   agent's `location`; a machine that never set one is `remote`), by the rules below; it clones the
   repo first when it has no copy. Completions offer both while the online machines are
-  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
-  loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
+  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1`),
+  or `no remote machine online`. A machine named `remote`
   or `local` is meant by the word only while no machine is tagged with that location.
   `pooltime view start --machine @remote` does the same, and so does the phone app (`@remote` in the
   prompt, or "Any remote machine" in its Machine picker; see [mobile.md](mobile.md#where-a-session-goes)).
@@ -884,8 +885,31 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 
 If the fleet refuses the start, the prompt and its pasted images come back to the input.
 
-`Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
-over it. A session whose repo that machine doesn't have is placed automatically instead (the hint line says `any machine (laptop lacks the repo)`). When the machine a
+### Where new sessions start
+
+A session that names no machine starts on a **remote** machine, one whose agent's `location` is
+`remote`, whoever starts it: you from the view, the phone app, Slack or `pooltime view start`, or an
+agent with `fleet_start`. Change that for the whole fleet, from an admin view:
+
+```sh
+pooltime view start-on          # show it
+pooltime view start-on local    # remote, local, or any (whichever has the most headroom)
+```
+
+It is `[fleet] start_on` in the server's `config.toml`. It is a preference: when no machine at that
+location can take the session (none is online, or none has the repo or can clone it), it starts on
+another, and the hint line says so in amber before you press `Enter`
+(`no remote machine is online: this starts on laptop`). Busy machines don't count as unable. In a
+fleet with all its machines at one location it changes nothing, so tag the laptop with
+`pooltime agent set --location local`. Moves don't use it.
+
+To start one session elsewhere, put `@local`, `@remote` or `@machine` in the prompt. For several,
+`Ctrl+O` lists the fleet's default, `@remote`, `@local` and each machine that can start sessions, with
+where it would land and the load; `↑`/`↓` (or `Ctrl+O` again) choose, `Enter` sets, `Esc` cancels.
+The choice lasts until you change it or quit the view, and the header shows it beside the default
+(`New sessions: @local (default @remote)`). An `@word` in the prompt wins over it. When it can't take
+a session (offline, or without the repo and unable to clone it), that session goes to the default
+instead, said in amber. An `@word` is never swapped for another place: the start is refused. When the machine a
 session would go to doesn't serve the profile the view shows, the hint line says so in amber
 before you press `Enter`. The session is selected in the list once its machine reports it.
 
@@ -2991,7 +3015,9 @@ under the home directory (`~/…`).
 
 ## Placement and resources
 
-Without `@machine` or `Ctrl+O`, the server picks the machine. Candidates are machines that:
+Without `@machine` or `Ctrl+O`, the server picks the machine, among those at the fleet's default
+location while one of them can take it ([Where new sessions start](#where-new-sessions-start)).
+Candidates are machines that:
 
 - reported in the last 15 seconds;
 - have the repo (by name or GitHub project), or can clone it from GitHub;
@@ -3061,7 +3087,7 @@ applies the rules above among them (rule `location`).
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
 least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
 machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
-asked for, the only machine that can take it). The view's status
+asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
 
@@ -4637,7 +4663,7 @@ a call to one answers with that pointer.
   [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
-  sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
+  sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
   placed the same way among the machines at that location. The session starts in the same
   profile, shows in `ListAgents` under its name (with ` (<machine>)` added when that name isn't
   unique there, as for any stand-in), and pushes like any other session. The tool's answer

@@ -327,6 +327,54 @@ impl MachineLocation {
     }
 }
 
+/// Where a new session goes when nobody says (`[fleet] start_on`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartOn {
+    /// A machine the owner reaches over the network, while one can take it.
+    #[default]
+    Remote,
+    /// A machine the owner works at, while one can take it.
+    Local,
+    /// Whichever machine the placement rules pick.
+    Any,
+}
+
+impl StartOn {
+    pub const ALL: [StartOn; 3] = [StartOn::Remote, StartOn::Local, StartOn::Any];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartOn::Remote => "remote",
+            StartOn::Local => "local",
+            StartOn::Any => "any",
+        }
+    }
+
+    /// `remote`, `local` or `any`, with or without the `@`, any case.
+    pub fn parse(s: &str) -> Result<StartOn, String> {
+        let w = s.trim();
+        let w = w.strip_prefix('@').unwrap_or(w);
+        StartOn::ALL
+            .into_iter()
+            .find(|o| o.as_str().eq_ignore_ascii_case(w))
+            .ok_or_else(|| format!("unknown place {s:?}: use remote, local or any"))
+    }
+
+    /// The location it prefers; none for [`StartOn::Any`].
+    pub fn location(self) -> Option<MachineLocation> {
+        match self {
+            StartOn::Remote => Some(MachineLocation::Remote),
+            StartOn::Local => Some(MachineLocation::Local),
+            StartOn::Any => None,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == StartOn::default()
+    }
+}
+
 /// The location a report stands for: unset is `remote`.
 pub fn effective_location(r: &MachineReport) -> MachineLocation {
     resolve_location(r.location)
@@ -969,6 +1017,9 @@ pub mod placement_rule {
     pub const ALL_UNDER_PRESSURE: &str = "all_under_pressure";
     /// The least loaded machine at the location asked for (`@remote` / `@local`).
     pub const LOCATION: &str = "location";
+    /// No machine at the fleet's default location (`[fleet] start_on`) could take it: the pick
+    /// among the others.
+    pub const LOCATION_FALLBACK: &str = "location_fallback";
 }
 
 /// Server view of a session: the machine currently holding it plus its info.
@@ -1048,6 +1099,10 @@ pub struct Snapshot {
     /// SSH connections the server relays now (`pooltime ssh`). Empty from older servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_sessions: Vec<SshSessionInfo>,
+    /// Where a new session that names no machine goes (`[fleet] start_on`). Left out by older
+    /// servers, which place it on any machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_on: Option<StartOn>,
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
