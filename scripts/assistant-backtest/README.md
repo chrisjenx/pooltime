@@ -83,8 +83,9 @@ and `--against` refuses two runs compared by different ones.
 ## What the judge gets
 
 Only the transcript up to the stop. Not the owner's CLAUDE.md, rules or memory, nor the
-repository or its git state: today's may already hold the answer. The profile's settings are not
-loaded either, because a blanket `Read` among its permissions would open the answers themselves.
+repository or its git state: today's may already hold the answer. The judge's own `--restricted`
+keeps it to its case whatever the profile allows: a blanket `Read` among the profile's
+permissions would otherwise open the answers themselves.
 
 Before a run starts, it plants a file beside the cases and one elsewhere, and stops if the judge
 can read either. Every file a run looks at is checked too: one let through beyond its case ends

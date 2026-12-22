@@ -128,9 +128,11 @@ class Isolation(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "c")
         self.assertEqual(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", env)
-        given = ["-p", "--output-format", "json", "--settings", '{"disableAllHooks":true}', "--", "x"]
+        given = ["-p", "--output-format", "json", "--restricted", "--settings", '{"disableAllHooks":true}', "--", "x"]
         args = common.alone(given)
-        self.assertEqual(args[args.index("--setting-sources") + 1], "project")
+        self.assertIn("--restricted", args)
+        with self.assertRaisesRegex(SystemExit, "no longer keep it"):
+            common.alone([a for a in given if a != "--restricted"])
         settings = json.loads(args[args.index("--settings") + 1])
         self.assertEqual(settings, {"disableAllHooks": True, "includeGitInstructions": False})
 
