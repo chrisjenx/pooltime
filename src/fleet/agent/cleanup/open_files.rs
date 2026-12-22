@@ -256,8 +256,7 @@ mod platform {
             u32::from_str_radix(major, 16).ok()?,
             u32::from_str_radix(minor, 16).ok()?,
         );
-        #[allow(clippy::unnecessary_cast)]
-        Some(((dev as u64, f.next()?.parse().ok()?), PathBuf::from(path)))
+        Some(((dev, f.next()?.parse().ok()?), PathBuf::from(path)))
     }
 }
 
@@ -309,10 +308,7 @@ mod tests {
         assert_eq!(platform::parse_status("", 5), None);
         assert_eq!(
             platform::parse_map("7f00-7f01 r--p 00000000 08:01 77    /tmp/a b.so"),
-            Some((
-                (libc::makedev(8, 1) as u64, 77),
-                PathBuf::from("/tmp/a b.so")
-            ))
+            Some(((libc::makedev(8, 1), 77), PathBuf::from("/tmp/a b.so")))
         );
         assert_eq!(platform::parse_map("7f00-7f01 rw-p 0 00:00 0 [heap]"), None);
     }

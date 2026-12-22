@@ -99,12 +99,13 @@ pub fn system_roots(uid: u32) -> Vec<PathBuf> {
     if uid == 0 {
         return Vec::new();
     }
-    let mut out: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
-    out.extend(darwin_user_temp_dir());
-    out.push("/tmp".into());
+    let own = darwin_user_temp_dir();
+    #[cfg(not(target_os = "macos"))]
+    let own: Option<PathBuf> = None;
     let known = ["/tmp", "/private/tmp", "/private/var/folders"];
-    out.into_iter()
+    own.into_iter()
+        .chain([PathBuf::from("/tmp")])
         .filter_map(|p| p.canonicalize().ok())
         .filter(|p| known.iter().any(|k| p.starts_with(k)))
         .collect()
