@@ -5230,6 +5230,16 @@ async fn a_session_running_a_later_conversation_moves_on_and_back_home_with_it()
         .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && *p != home)
         .any(|p| read(&p) == first);
     assert!(kept, "the first conversation is lost");
+    // With its own tasks and rewind copies, none of them mixed into the session's.
+    let cfg = &w.src.cfg;
+    let tasks = |id: &str| cfg.join("tasks").join(id);
+    assert!(tasks(&w.sid).join("1.json").is_file());
+    assert!(!tasks(&w.sid).join("2.json").exists());
+    let id = back.aside.clone().unwrap().id;
+    assert!(tasks(&id).join("2.json").is_file());
+    let hist = cfg.join("file-history");
+    assert_eq!(read(&hist.join(&w.sid).join("aa@v1")), "now's copy\n");
+    assert_eq!(read(&hist.join(&id).join("aa@v1")), "first's copy\n");
 
     // And away once more, with nothing cleared since.
     let run = json!([{"id": w.job, "sessionId": w.sid, "name": "feat work", "cwd": w.folder,
@@ -5394,11 +5404,12 @@ async fn a_source_that_cannot_tell_the_conversation_is_refused_and_an_abort_puts
     write(&there, other);
     let rec = w.prepared().await;
     let aside = rec.aside.clone().expect("kept aside");
-    assert_eq!(read(&w.tgt.cfg.join(&aside.now)), other);
+    let kept = there.with_file_name(format!("{}.jsonl", aside.id));
+    assert_eq!(read(&kept), other);
     assert!(read(&there).contains("work on it"));
     abort(&w.tgt.ctx, &w.move_id()).unwrap();
     assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Aborted);
     assert_eq!(read(&there), other);
-    assert!(!w.tgt.cfg.join(&aside.now).exists());
+    assert!(!kept.exists());
     lock::clear_moving(&w.sid);
 }

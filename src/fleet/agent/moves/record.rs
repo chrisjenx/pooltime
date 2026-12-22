@@ -67,8 +67,8 @@ pub struct AgentMove {
     /// Target: the conversation files written, relative to the profile's folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub installed: Vec<PathBuf>,
-    /// Target: another conversation that was here under the session's id, kept under a new one
-    /// (an abort gives it its name back).
+    /// Target: another conversation that was here under the session's id, to be kept (or kept)
+    /// under a new one; an abort gives it its names back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aside: Option<super::conversation::Aside>,
     /// Target: a resume of the session was started (it may run here even without `started_job`).

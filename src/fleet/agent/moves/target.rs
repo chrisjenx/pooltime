@@ -509,9 +509,20 @@ async fn unpack_steps(
     let new_cwd = folder_in(&wt, &code.rel_cwd);
     std::fs::create_dir_all(&new_cwd).context("making the session's folder")?;
     let (cfg, s, nc, d) = (prof.dir.clone(), sid.clone(), new_cwd.clone(), dir.clone());
+    // Kept in the record before it is done; one an earlier try planned is carried on with.
+    if rec.aside.is_none() {
+        let (cfg, s, d) = (cfg.clone(), sid.clone(), dir.clone());
+        rec.aside =
+            tokio::task::spawn_blocking(move || conversation::Aside::plan(&cfg, &s, &d)).await??;
+        ctx.save(rec)?;
+    }
+    if let Some(a) = rec.aside.clone() {
+        let cfg = cfg.clone();
+        tokio::task::spawn_blocking(move || a.apply(&cfg)).await??;
+    }
     let installed =
         tokio::task::spawn_blocking(move || conversation::install(&cfg, &s, &nc, &d)).await??;
-    (rec.installed, rec.aside) = (installed.files, installed.aside);
+    rec.installed = installed;
     ctx.save(rec)?;
     if !manifest.durable_crons.is_empty() {
         // At the session's folder, or at the checkout's top where the source had them there.

@@ -354,15 +354,15 @@ pub fn files(config_dir: &Path, ids: &Ids) -> Conversation {
 /// Put the conversation unpacked in `pack_dir` (the folder [`super::pack::read`] unpacked into:
 /// its `conversation/` folder) into `config_dir`: the transcript and its folder under
 /// `projects/<slug(new_cwd)>/`, the others at their names. Files are written 0600, atomically;
-/// an existing copy (from an earlier move away from here) is replaced, but another conversation
-/// under the session's id (the one it began with here, before a `/clear`) is kept under an id of
-/// its own ([`Aside`]). Nothing is left written after a failure.
+/// an existing copy (from an earlier move away from here) is replaced (another conversation under
+/// the session's id was set aside first: [`Aside`]). Returns the files written, relative to
+/// `config_dir`; none is left after a failure.
 pub fn install(
     config_dir: &Path,
     session_id: &str,
     new_cwd: &Path,
     pack_dir: &Path,
-) -> Result<Installed> {
+) -> Result<Vec<PathBuf>> {
     if !valid_job_id(session_id) {
         bail!("not a session id");
     }
@@ -398,9 +398,6 @@ pub fn install(
     if !found {
         bail!("the pack has no transcript");
     }
-    let aside = keep_aside(config_dir, &project.join(&transcript), &{
-        conv.join("projects").join(&transcript)
-    })?;
     let mut written = Vec::new();
     let res = (|| -> Result<()> {
         for (rel, dest) in plan {
@@ -417,90 +414,130 @@ pub fn install(
         Ok(())
     })();
     match res {
-        Ok(()) => Ok(Installed {
-            files: written,
-            aside,
-        }),
+        Ok(()) => Ok(written),
         Err(e) => {
             // Nothing half-installed stays behind.
             for d in &written {
                 let _ = std::fs::remove_file(config_dir.join(d));
-            }
-            if let Some(a) = aside {
-                a.put_back(config_dir);
             }
             Err(e)
         }
     }
 }
 
-/// What [`install`] did, its paths relative to the profile's folder.
-#[derive(Debug, Default)]
-pub struct Installed {
-    pub files: Vec<PathBuf>,
-    pub aside: Option<Aside>,
-}
-
-/// A conversation that was here under the moved session's id and isn't in the one that came:
-/// kept beside it as `<a new id>.jsonl`, which Claude Code can still resume.
+/// Another conversation that was here under the moved session's id (the one it began with here,
+/// before a `/clear`), and isn't in the one that came: kept under a new id, with everything
+/// Claude Code keeps beside it, so it can still be resumed and nothing of it is written over
+/// or mixed into the session's. Planned ([`Aside::plan`]) and kept in the move's record before
+/// anything is renamed, so a restart in between neither loses track of it nor makes another.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Aside {
-    pub was: PathBuf,
-    pub now: PathBuf,
+    /// Its new id.
+    pub id: String,
+    /// What is renamed, from and to, relative to the profile's folder.
+    pub renames: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Aside {
-    /// Give it back its name (the move did not happen).
+    /// What must be set aside before the conversation unpacked in `pack_dir` is installed as
+    /// `session_id`'s, whichever project folder it is in (a blocking call; nothing changes).
+    pub fn plan(config_dir: &Path, session_id: &str, pack_dir: &Path) -> Result<Option<Aside>> {
+        if !valid_job_id(session_id) {
+            bail!("not a session id");
+        }
+        let name = format!("{session_id}.jsonl");
+        let coming = pack_dir.join("conversation/projects").join(&name);
+        let id = new_id();
+        let mut renames = Vec::new();
+        for e in std::fs::read_dir(config_dir.join("projects"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let slug = Path::new("projects").join(e.file_name());
+            let old = slug.join(&name);
+            let is_file =
+                std::fs::symlink_metadata(config_dir.join(&old)).is_ok_and(|m| m.is_file());
+            if is_file && !holds(&coming, &config_dir.join(&old))? {
+                renames.push((old, slug.join(format!("{id}.jsonl"))));
+                renames.push((slug.join(session_id), slug.join(&id)));
+            }
+        }
+        if renames.is_empty() {
+            return Ok(None);
+        }
+        renames.extend(SESSION_DIRS.map(|d| {
+            let d = Path::new(d);
+            (d.join(session_id), d.join(&id))
+        }));
+        renames.retain(|(was, _)| std::fs::symlink_metadata(config_dir.join(was)).is_ok());
+        Ok(Some(Aside { id, renames }))
+    }
+
+    /// The renames that are safe to make: plain names in the profile's folder.
+    fn clean(&self) -> impl Iterator<Item = &(PathBuf, PathBuf)> {
+        self.renames
+            .iter()
+            .filter(|(was, now)| clean_rel(was) && clean_rel(now))
+    }
+
+    /// Set it aside (what an earlier try did already is left).
+    pub fn apply(&self, config_dir: &Path) -> Result<()> {
+        for (was, now) in self.clean() {
+            let (was, now) = (config_dir.join(was), config_dir.join(now));
+            if std::fs::symlink_metadata(&now).is_err() && std::fs::symlink_metadata(&was).is_ok() {
+                std::fs::rename(&was, &now)
+                    .context("keeping the conversation that was here under the session's id")?;
+            }
+        }
+        tracing::info!(kept = %self.id, "another conversation was here under the moved session's id: kept under a new one");
+        Ok(())
+    }
+
+    /// Give it all back its names (the move did not happen). What is at them now came with the
+    /// move: it was set aside before anything was written there.
     pub fn put_back(&self, config_dir: &Path) {
-        if [&self.was, &self.now].iter().all(|p| clean_rel(p)) {
-            if let Err(e) = std::fs::rename(config_dir.join(&self.now), config_dir.join(&self.was))
-            {
-                tracing::warn!("putting a conversation back under its name: {e}");
+        for (was, now) in self.clean() {
+            let (was, now) = (config_dir.join(was), config_dir.join(now));
+            if std::fs::symlink_metadata(&now).is_err() {
+                continue;
+            }
+            let _ = match was.is_dir() {
+                true => std::fs::remove_dir_all(&was),
+                false => std::fs::remove_file(&was),
+            };
+            if let Err(e) = std::fs::rename(&now, &was) {
+                tracing::warn!(kept = %self.id, "putting a conversation back under its name: {e}");
             }
         }
     }
 }
 
-/// The ids of a transcript's messages, in order.
-fn message_ids(transcript: &Path) -> impl Iterator<Item = String> {
-    rows(transcript).filter_map(|r| str_of(&r, "uuid").map(str::to_owned))
-}
-
-/// Whether all of the transcript `old` is in `new`: transcripts only grow, so its last message
-/// is (one with no messages: the same bytes, or none).
-fn holds(new: &Path, old: &Path) -> Result<bool> {
-    let read = |p: &Path| std::fs::read(p).context("reading a transcript");
-    match message_ids(old).last() {
-        Some(last) => Ok(message_ids(new).any(|id| id == last)),
-        None => {
-            let old = read(old)?;
-            Ok(old.is_empty() || read(new)?.starts_with(&old))
-        }
-    }
-}
-
-/// Keep the transcript at `dest` (relative to `config_dir`) under a new id when `coming`, about
-/// to replace it, doesn't hold it. A second name for the same file: replacing `dest` leaves it.
-fn keep_aside(config_dir: &Path, dest: &Path, coming: &Path) -> Result<Option<Aside>> {
-    let at = config_dir.join(dest);
-    if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file()) || holds(coming, &at)? {
-        return Ok(None);
-    }
+/// A random UUID (version 4), as Claude Code names conversations.
+fn new_id() -> String {
     let mut b: [u8; 16] = rand::random();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex::encode(b);
-    let id = [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-");
-    let aside = Aside {
-        was: dest.to_path_buf(),
-        now: dest.with_file_name(format!("{id}.jsonl")),
+    [&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]].join("-")
+}
+
+/// Whether every message of the transcript `old` is in `new` (with no messages: whether `new`
+/// begins with it). Its last one isn't enough: a compaction can begin a conversation with a copy
+/// of only the latest.
+fn holds(new: &Path, old: &Path) -> Result<bool> {
+    let read = |p: &Path| std::fs::read(p).context("reading a transcript");
+    let ids = |p: &Path| -> BTreeSet<String> {
+        rows(p)
+            .filter_map(|r| str_of(&r, "uuid").map(str::to_owned))
+            .collect()
     };
-    let to = config_dir.join(&aside.now);
-    std::fs::hard_link(&at, &to)
-        .or_else(|_| std::fs::copy(&at, &to).map(drop))
-        .context("keeping the conversation that was here under the session's id")?;
-    tracing::info!(kept = %id, "another conversation was here under the moved session's id: kept under a new one");
-    Ok(Some(aside))
+    let had = ids(old);
+    if had.is_empty() {
+        let old = read(old)?;
+        return Ok(old.is_empty() || read(new)?.starts_with(&old));
+    }
+    Ok(had.is_subset(&ids(new)))
 }
 
 /// The transcript's rows, parsed (unreadable lines skipped).
@@ -899,7 +936,7 @@ mod tests {
         }
         let target = tmp.path().join("target-cfg");
         let new_cwd = Path::new("/Users/me/code/demo/.claude/worktrees/moved");
-        let written = install(&target, SID, new_cwd, &pack).unwrap().files;
+        let written = install(&target, SID, new_cwd, &pack).unwrap();
         let dir = target.join("projects").join(slug(new_cwd));
         assert_eq!(written.len(), 5);
         assert!(written.contains(
@@ -939,9 +976,7 @@ mod tests {
         let link = tmp.path().join("linked");
         std::os::unix::fs::symlink(real.parent().unwrap(), &link).unwrap();
         let linked_cfg = tmp.path().join("linked-cfg");
-        let written = install(&linked_cfg, SID, &link.join("app"), &pack)
-            .unwrap()
-            .files;
+        let written = install(&linked_cfg, SID, &link.join("app"), &pack).unwrap();
         assert!(written
             .iter()
             .any(|w| w.starts_with(Path::new("projects").join(slug(&real)))));
@@ -1180,10 +1215,39 @@ mod tests {
         write(&pack.join(format!("projects/{SID}.jsonl")), "{}\n");
         write(&pack.join("session-env").join(SID).join("hook.sh"), "x");
         let target = tmp.path().join("target");
-        let written = install(&target, SID, tmp.path(), &tmp.path().join("unpacked"))
-            .unwrap()
-            .files;
+        let written = install(&target, SID, tmp.path(), &tmp.path().join("unpacked")).unwrap();
         assert_eq!(written.len(), 1);
         assert!(!target.join("session-env").exists());
+    }
+
+    #[test]
+    fn a_conversation_only_partly_in_the_one_that_comes_is_set_aside_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, pack) = (tmp.path().join("cfg"), tmp.path().join("pack"));
+        let row = |id: &str| format!("{}\n", json!({"type": "user", "uuid": id}));
+        // In another project folder than the session comes back to; its tasks are per id.
+        let old = cfg.join("projects/-old").join(format!("{SID}.jsonl"));
+        write(&old, &(row("f1") + &row("f2") + &row("f3")));
+        write(&cfg.join("tasks").join(SID).join("2.json"), "first's");
+        let coming = pack.join(format!("conversation/projects/{SID}.jsonl"));
+        // All of it is there: the same conversation, further on.
+        write(&coming, &(row("f1") + &row("f2") + &row("f3") + &row("n1")));
+        assert_eq!(Aside::plan(&cfg, SID, &pack).unwrap(), None);
+        // Only its latest message (a compaction's copy): another one.
+        write(&coming, &(row("summary") + &row("f3") + &row("n1")));
+        let a = Aside::plan(&cfg, SID, &pack).unwrap().unwrap();
+        a.apply(&cfg).unwrap();
+        // Again, after a restart: nothing more happens.
+        a.apply(&cfg).unwrap();
+        assert!(!old.exists() && !cfg.join("tasks").join(SID).exists());
+        let kept = cfg.join("projects/-old").join(format!("{}.jsonl", a.id));
+        assert!(std::fs::read_to_string(kept).unwrap().contains("f1"));
+        // Put back over what a cut-off install wrote.
+        write(&cfg.join("tasks").join(SID).join("1.json"), "now's");
+        a.put_back(&cfg);
+        a.put_back(&cfg);
+        assert!(std::fs::read_to_string(&old).unwrap().contains("f1"));
+        let tasks = cfg.join("tasks").join(SID);
+        assert!(tasks.join("2.json").exists() && !tasks.join("1.json").exists());
     }
 }

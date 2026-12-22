@@ -1638,8 +1638,8 @@ Claude Code versions, a compaction. (In its job's `state.json` they are `session
   durable schedules made under either id go too.
 - The conversation from before a `/clear` is another one: its transcript stays in the source's
   profile. When a session comes back to a machine that has it under the same file name, it is kept
-  there as `<a new id>.jsonl`, never written over (the agent's log says the id;
-  `claude --resume <id>` opens it).
+  there under a new id with its tasks and rewind copies, never written over (the agent's log says
+  the id; `claude --resume <id>` opens it).
 - The ids it had before the move keep finding it on the target (kept in the job's folder, in
   `pooltime-former-ids.json`), also after the next move.
 - When the current conversation's transcript isn't on the source, or the job's file can't be read,
@@ -1649,7 +1649,8 @@ Mixed versions: an older source would send the first conversation, not the curre
 knowing, so a move from one is refused ("<machine> needs a newer pooltime (update the fleet)"), by
 the fleet server before anything starts (`move_resumed`), or by a newer target before the commit,
 and the session carries on at the source. An older target takes the move as usual; the session is
-then found there by its first id only.
+then found there by its first id only, and a conversation that machine has under the same file name
+is written over (the machine the session comes from normally has it too).
 
 **Failure notes.** Every failure says what failed and why, with the words of the command that
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
