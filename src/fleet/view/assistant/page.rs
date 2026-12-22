@@ -1217,7 +1217,7 @@ impl App {
         let Some(item) = item else {
             return;
         };
-        let force = !more && returned.is_some_and(|r| r.force);
+        let force = returned.is_some_and(|r| r.force);
         let asks = self.send_asks().filter(|_| !more);
         if !force && asks.is_none() {
             self.page_hold(item, false, now);

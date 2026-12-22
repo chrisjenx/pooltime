@@ -1273,9 +1273,10 @@ fn kept_words_never_stand_in_for_an_answer_that_came_back() {
     say(&mut a, "the green one");
     reread(&mut a, vec![calm(1, "one"), ask(2, "two", "B?")]);
     press(&mut a, KeyCode::Esc);
-    for c in ['1', '1', '1'] {
-        later(&mut a, KeyCode::Char(c));
-    }
+    say(&mut a, "the tall one");
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Char('1'));
     later(&mut a, KeyCode::Enter);
     press(&mut a, KeyCode::Up);
     reread(&mut a, vec![one(), ask(2, "two", "B?")]);
@@ -1283,10 +1284,9 @@ fn kept_words_never_stand_in_for_an_answer_that_came_back() {
     let text = sent_text(&held_out(&mut a));
     not_reached(&mut a, 1, &text);
     press(&mut a, KeyCode::Down);
-    reread(&mut a, vec![calm(1, "one"), ask(2, "two", "B?")]);
     press(&mut a, KeyCode::Up);
     let shown = screen(&a, 120, 40);
-    assert!(shown.contains("the red kettle"), "{shown}");
+    assert!(shown.contains("the tall one"), "{shown}");
     assert!(shown.contains("the green one"), "{shown}");
 }
 
@@ -1351,6 +1351,12 @@ fn a_session_that_leaves_the_fleet_takes_no_line_with_it() {
         a.set_snapshot(snap);
         reread(&mut a, vec![ask(1, "one", "A?")]);
         assert!(a.assistant.writing(), "{key}");
+        if key == ' ' {
+            row_with(
+                &lines_of(&a, 120, 40),
+                "You say    to Search index, as typed",
+            );
+        }
         type_text(&mut a, "x 1 kettles");
         let text = screen(&a, 120, 40);
         assert!(text.contains("x 1 kettles"), "{key}: {text}");
@@ -1407,4 +1413,132 @@ fn a_tick_whose_question_went_asks_no_more() {
     }
     assert!(!a.assistant.confirming());
     assert_eq!(held_out(&mut a), [answer(1, "Lid colour: teal")]);
+}
+
+/// It did arrive after all: what the owner made of it since stays, and an open line stays open.
+#[test]
+fn a_late_word_that_it_arrived_takes_nothing_from_the_owner() {
+    let on = || {
+        let mut a = paged(home(vec![ask(1, "one", "A?"), ask(2, "two", "B?")]));
+        say(&mut a, "after lunch");
+        later(&mut a, KeyCode::Enter);
+        let text = sent_text(&held_out(&mut a));
+        a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
+        held_out(&mut a);
+        press(&mut a, KeyCode::Up);
+        assert_eq!(text_of(&a), "after lunch");
+        a
+    };
+    // As it was sent: it is the session's now.
+    let mut a = on();
+    a.assistant_settled(1, Some(true), Instant::now());
+    assert!(text_of(&a).is_empty());
+    // Changed since, or being changed.
+    let mut a = on();
+    say(&mut a, " or at four");
+    press(&mut a, KeyCode::Esc);
+    a.assistant_settled(1, Some(true), Instant::now());
+    assert_eq!(text_of(&a), "after lunch or at four");
+    let mut a = on();
+    ch(&mut a, ' ');
+    let t = Instant::now() + Duration::from_secs(9000);
+    a.assistant_settled(1, Some(true), t);
+    assert!(a.assistant.writing());
+    key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(200));
+    assert_eq!(footer(&a), "your answer did arrive: look again");
+    type_text(&mut a, ", please");
+    assert_eq!(text_of(&a), "after lunch, please");
+    assert!(a.assistant_footer(120).starts_with("enter send to one"));
+}
+
+#[test]
+fn no_number_changes_an_answer_once_all_have_one() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    for c in ['1', '1', '1'] {
+        later(&mut a, KeyCode::Char(c));
+    }
+    let all = text_of(&a);
+    later(&mut a, KeyCode::Char('2'));
+    assert_eq!(text_of(&a), all);
+    assert_eq!(footer(&a), "backspace changes an answer");
+}
+
+/// That its session moved on is why it came back: said once, and `enter` needs no second press.
+#[test]
+fn an_answer_sent_back_since_its_session_moved_on_waits_no_more() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "the green one");
+    for _ in 0..2 {
+        later(&mut a, KeyCode::Enter);
+    }
+    let text = sent_text(&held_out(&mut a));
+    let mut v = calm(1, "one");
+    v["fingerprint"] = json!("another stop");
+    reread(&mut a, vec![v, ask(2, "two", "B?")]);
+    a.assistant_conflict(1, text, "it moved on".into(), Instant::now());
+    press(&mut a, KeyCode::Up);
+    let text = screen(&a, 120, 40);
+    assert!(
+        text.contains("not sent: it moved on") && !text.contains("what it asks changed"),
+        "{text}"
+    );
+    // Changed since, that is what is said when the view closes.
+    press(&mut a, KeyCode::Backspace);
+    say(&mut a, ", or the red one");
+    let said = a.assistant_unsent();
+    assert!(
+        said[0].contains("the green one, or the red one"),
+        "{said:?}"
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
+#[test]
+fn more_words_for_a_session_are_never_screened() {
+    let v = || vec![two_things(1, "one"), ask(2, "two", "B?")];
+    let mut a = paged(home(v()));
+    say(&mut a, "hold it");
+    for _ in 0..2 {
+        later(&mut a, KeyCode::Enter);
+    }
+    held_out(&mut a);
+    a.assistant_sent(1, Instant::now());
+    press(&mut a, KeyCode::Up);
+    say(&mut a, "Yes, merge it");
+    later(&mut a, KeyCode::Enter);
+    assert!(!a.assistant.confirming());
+    let sent = held_out(&mut a);
+    assert!(
+        matches!(&sent[..], [Action::AssistantSay { text, .. }] if text == "Yes, merge it"),
+        "{sent:?}"
+    );
+}
+
+/// `enter` with nothing left goes to the next project, but not from a card, nor as the row it was
+/// on goes.
+#[test]
+fn enter_leaves_the_page_only_when_it_says_so() {
+    let mut other = ask(2, "two", "B?");
+    other["project"] = json!("acme/till");
+    let row = |id: i64| ready(id, "three", "Which region?", "West");
+    let now_is = |a: &mut App, check: Vec<Value>| {
+        load(a, overview(vec![other.clone()], check, vec![]), vec![]);
+    };
+    let mut a = paged(home(vec![ask(1, "one", "A?"), other.clone()]));
+    let on = |a: &App| screen(a, 120, 40).contains(" acme/shop-app · ");
+    now_is(&mut a, vec![row(3), row(4)]);
+    for k in [KeyCode::Down, KeyCode::Right, KeyCode::Down] {
+        press(&mut a, k);
+    }
+    assert_eq!(a.assistant.card_id(), Some(3), "{}", screen(&a, 120, 40));
+    // Its card is open.
+    press(&mut a, KeyCode::Right);
+    assert!(a.assistant.card_open());
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.card_open());
+    press(&mut a, KeyCode::Left);
+    let t = Instant::now();
+    now_is(&mut a, vec![row(4)]);
+    key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(1000));
+    assert!(on(&a), "{}", footer(&a));
 }
