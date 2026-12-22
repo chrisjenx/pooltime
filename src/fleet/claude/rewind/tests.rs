@@ -1138,6 +1138,31 @@ fn files_left_out_of_a_snapshot_are_names_not_patterns() {
 }
 
 #[test]
+fn any_number_of_files_can_be_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(crate::fleet::git::git(dir.path(), &["init", "-q"])
+        .unwrap()
+        .status
+        .success());
+    // Longer in all than a command line may be.
+    let names: Vec<String> = (0..12_000)
+        .map(|i| format!("held/{i:05}-{}.pem", "n".repeat(100)))
+        .collect();
+    std::fs::create_dir(dir.path().join("held")).unwrap();
+    for n in &names {
+        std::fs::write(dir.path().join(n), "x").unwrap();
+    }
+    std::fs::write(dir.path().join("kept.txt"), "k").unwrap();
+    let name = "refs/pooltime/test/many";
+    let (_, c) = snapshot_ref_leaving(dir.path(), dir.path(), name, "test", &[], &names)
+        .unwrap()
+        .unwrap();
+    let args = ["ls-tree", "-r", "--name-only", &c];
+    let listed = crate::fleet::git::git_out(dir.path(), &args).unwrap();
+    assert_eq!(listed.trim(), "kept.txt");
+}
+
+#[test]
 fn the_safety_ref_is_skipped_outside_git_and_on_a_clean_tree() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(checkout_top(dir.path()).unwrap(), None);

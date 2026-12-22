@@ -364,6 +364,11 @@ const TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("lin_api_", 20),
     ("sntrys_", 30),
     ("xai-", 20),
+    ("whsec_", 20),
+    ("ptk_", 40),
+    ("ptf_", 40),
+    // An incoming webhook's URL is its credential: the team's id starts what follows.
+    ("hooks.slack.com/services/T", 8),
 ];
 
 fn token_char(c: char) -> bool {
@@ -384,12 +389,18 @@ fn prefixed_tokens(text: &str) -> impl Iterator<Item = &str> {
                 .chars()
                 .next_back()
                 .is_none_or(|c| !token_char(c));
+            if !starts_word {
+                return None;
+            }
             // Token characters are ASCII: a count of them is a length.
-            let run = text[at + prefix.len()..]
-                .bytes()
-                .take_while(|b| token_char(char::from(*b)))
+            let rest = &text.as_bytes()[at + prefix.len()..];
+            let run = rest
+                .iter()
+                .take_while(|b| token_char(char::from(**b)))
                 .count();
-            (starts_word && run >= *min).then(|| &text[at..at + prefix.len() + run])
+            // All zeros is a made-up one (`T00000000`, in Slack's own docs).
+            let real = run >= *min && rest[..run].iter().any(|b| *b != b'0');
+            real.then(|| &text[at..at + prefix.len() + run])
         })
     })
 }

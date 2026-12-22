@@ -21,6 +21,7 @@ use std::time::SystemTime;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
+use super::looked::{How, Looked};
 use super::pack::InFlightCmd;
 use super::{clean_rel, create_dirs, secrets};
 use crate::fleet::claude::jobfiles::valid_job_id;
@@ -112,6 +113,8 @@ pub struct Conversation {
     pub files: Vec<(PathBuf, PathBuf)>,
     /// What stays, and why.
     pub left: Vec<Skipped>,
+    /// The carried files that were looked through.
+    pub looked: Vec<Looked>,
 }
 
 /// The files the session's earlier copies are of, by the copy's name in `file-history/<sid>/`,
@@ -154,7 +157,7 @@ pub fn files(config_dir: &Path, session_id: &str) -> Conversation {
             transcript.clone(),
             projects.join(format!("{session_id}.jsonl")),
         )],
-        left: Vec::new(),
+        ..Conversation::default()
     };
     let mut dirs = Vec::new();
     if let Some(slug_dir) = transcript.parent() {
@@ -187,6 +190,7 @@ pub fn files(config_dir: &Path, session_id: &str) -> Conversation {
                 None
             };
             let looked_at = history || rel.starts_with("tool-results");
+            let before = std::fs::symlink_metadata(&at).ok();
             if looked_at && secrets::loose_secret(&at, was.as_deref()) {
                 out.left.push(Skipped {
                     path: match &was {
@@ -208,6 +212,9 @@ pub fn files(config_dir: &Path, session_id: &str) -> Conversation {
                     .to_owned(),
                 });
                 continue;
+            }
+            if let Some(m) = before.filter(|_| looked_at) {
+                out.looked.push(Looked::new(&at, &m, How::Loose(was)));
             }
             out.files.push((at, name.join(rel)));
         }

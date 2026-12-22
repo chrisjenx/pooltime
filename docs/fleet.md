@@ -1751,32 +1751,44 @@ with the commits, whatever it holds.
 - **An untracked or git-ignored secret** stays on the source and is listed.
 - **A staged secret, or an edit that adds one to a tracked file,** refuses the move before the
   session is told anything (and in `--check`), naming the files, never what they hold. Left out
-  quietly, the target would work on without the edit. Take the secret out, or unstage a new file
-  (it then stays, listed), or commit it if it is no secret. A credential the file has in the
-  session's commit already doesn't count, wherever the edit moves it. In a tracked file that is a
-  secret by its name (a committed `.env.test`), any changed line does, but blank ones and comments.
+  quietly, the target would work on without the edit. Take the value out, or unstage a new file
+  (it then stays, listed). Commit it only if the value is made up or for tests: commits move as
+  they are. A credential the file has in the session's commit already doesn't count, wherever the
+  edit moves it, nor in a file git sees as a rename of one that has it. In a tracked file that is a
+  secret by its name (a committed `.env.test` or `db_password.txt`; not code, pictures or
+  documents), any changed line does, but blank ones and comments.
 - **A staged env file** is treated like an unstaged one: it stays, and its keys must be in Deploy
   with the same values (below). So is a staged file a `-` line of `.pooltime/move` names: it stays.
-- After the WIP commit is built, the source checks that it holds only files it looked at, unchanged
-  since; if not, it looks again, and gives up after three tries.
+- **A secret that is only staged,** its file deleted or changed on disk since, is listed, and the
+  source's worktree stays, since only its index has it. When the file is marked `skip-worktree` or
+  `assume-unchanged`, git would send the staged version, so a secret in that refuses the move.
+- After the WIP commit is built, the source checks each file in it: it must be unchanged since it was
+  looked at (if not, the source looks again, and gives up after three tries), and where git stored
+  other bytes than the disk's (a clean filter, line endings), those are checked too.
+- The other files (git-ignored ones, earlier copies, tool output) are compared again right before
+  rsync sends them and after they are packed. One written to since is checked again: a log that grew
+  goes, one that holds a secret now doesn't.
 
 What counts as a secret:
 
 - **By name:** `.env*`, `secrets.yml`, `*.pem`, `*.jks`, a name with `token`, `secret`, `password`,
-  `key`, `session` and the like as a word. Not source code git doesn't ignore (a new `auth.ts`), and
+  `key`, `session` and the like as a word. Not a file of public keys only (`release.pub.pem`), nor
+  source code git doesn't ignore (a new `auth.ts`), and
   in a document (`*.md`, `*.rst`, `*.html`) `session`, `auth`, `oauth`, `cookie`, `jwt` and `pass`
   don't count alone: `2026-session-move.md` goes, `passwords.md` stays.
 - **By what it holds,** in a file of any size, as UTF-8, another ASCII-based encoding or UTF-16:
-  - what [config sync](#shared-claude-files) looks for: known token prefixes (`ghp_…`, `sk_test_…`),
+  - what [config sync](#shared-claude-files) looks for: known token prefixes (`ghp_…`, `sk_test_…`, a Slack webhook's URL),
     JWTs, passwords in URLs, and a value that looks random beside a credential's name;
-  - a private key, `Bearer` and a real token (not `Bearer <token>`), a password in a database
+  - a private key, in base64 too (a kubeconfig's `client-key-data`), `Bearer` and a real token (not `Bearer <token>`), a password in a database
     connection string;
   - in a config file, a line whose key names a credential (`storePassword`, `api_token`; not
     `max_tokens` or `secretName`) set to a real value: for a password, secret or PIN any value,
-    numbers too, but an empty one, a boolean, a whole placeholder such as `${VAR}`, `$VAR`,
-    `{{ var }}` or `${{ secrets.VAR }}` (one with a default, `${VAR:-dev}`, counts as real), or
-    exactly a stand-in word such as `changeme` or `xxxx`; for a token or key, a non-number of 12
-    characters or more. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
+    numbers of 4 digits or more too, but an empty one, a boolean, a whole placeholder such as
+    `${VAR}`, `$VAR`, `$(command)`, `{{ var }}` or `${{ secrets.VAR }}` (one with a default,
+    `${VAR:-dev}`, counts as real), a YAML tag or alias (`!vault x`, `*default`), the name of a
+    secret kept elsewhere (`my-tls-secret`), or exactly a stand-in word or well-known development
+    default such as `changeme`, `xxxx`, `postgres` or `admin`; for a token or key, a non-number of
+    12 characters or more. The first line of a YAML block (`api_key: |`) counts as its value. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
     `<add key="DbPassword" value="…"/>`) are read the same way;
   - in code, quoted text set to such a name (`dbPassword = "…"`) with letters and digits. Code and
     documents often name a marker such as `-----BEGIN`, so there it counts only with a key after it.

@@ -669,11 +669,18 @@ pub fn snapshot_ref_leaving(
     let head = git_out(&top, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .map(|h| h.trim().to_owned())
         .filter(|h| !h.is_empty());
-    let run_with = |args: &[&str], literal: bool| -> Result<String> {
+    let run_with = |args: &[&str], literal: bool, stdin: Option<&[u8]>| -> Result<String> {
         let mut cmd = command();
         if literal {
             // Paths as they are: `:foo` or `*.rs` name a file, not pathspec magic.
             cmd.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        if let Some(b) = stdin {
+            // From a file: git reads it at its own pace.
+            let mut f = tempfile::tempfile().context("a temporary list")?;
+            std::io::Write::write_all(&mut f, b).context("a temporary list")?;
+            std::io::Seek::rewind(&mut f).context("a temporary list")?;
+            cmd.stdin(f);
         }
         let out = cmd
             .arg("-C")
@@ -696,33 +703,40 @@ pub fn snapshot_ref_leaving(
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
-    let run = |args: &[&str]| run_with(args, false);
+    let run = |args: &[&str]| run_with(args, false, None);
     if !index.exists() {
         match &head {
             Some(_) => run(&["read-tree", "HEAD"])?,
             None => run(&["read-tree", "--empty"])?,
         };
     }
-    // Each a name, never a pattern (`creds[1].yml` is not `creds1.yml`).
-    let but: Vec<String> = leave
-        .iter()
-        .map(|p| format!(":(exclude,literal){p}"))
-        .collect();
-    let mut add = vec!["add", "-A", "--", "."];
-    add.extend(but.iter().map(String::as_str));
-    run(&add)?;
-    for chunk in leave.chunks(100) {
-        let specs: Vec<String> = chunk.iter().map(|p| format!(":(literal){p}")).collect();
+    if leave.is_empty() {
+        run(&["add", "-A", "--", "."])?;
+    } else {
+        // Each a name, never a pattern (`creds[1].yml` is not `creds1.yml`), and as many as
+        // there are: a list, not arguments.
+        let list = |magic: &str| -> Vec<u8> {
+            leave
+                .iter()
+                .flat_map(|p| format!(":({magic}){p}\0").into_bytes())
+                .collect()
+        };
+        let from = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        let all = [b".\0".to_vec(), list("exclude,literal")].concat();
+        run_with(&[&["add", "-A"], &from[..]].concat(), false, Some(&all))?;
         // `-f`: a staged one may differ from both its file and HEAD. Only the temporary index.
-        let mut args = vec!["rm", "--cached", "-f", "-q", "--ignore-unmatch", "--"];
-        args.extend(specs.iter().map(String::as_str));
-        run(&args)?;
+        let rm = ["rm", "--cached", "-f", "-q", "--ignore-unmatch"];
+        run_with(
+            &[&rm[..], &from[..]].concat(),
+            false,
+            Some(&list("literal")),
+        )?;
     }
     // Ignored files the restore will overwrite or delete (`.env.local`, say) go in too.
     for chunk in forced.chunks(100) {
         let mut args = vec!["add", "-f", "--"];
         args.extend(chunk.iter().map(String::as_str));
-        run_with(&args, true)?;
+        run_with(&args, true, None)?;
     }
     let tree = run(&["write-tree"])?;
     let commit = match &head {

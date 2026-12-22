@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use super::looked::Looked;
 use super::pack::Sent;
 use crate::fleet::proto::SshHost;
 use crate::fleet::ssh::client::Creds;
@@ -212,9 +213,19 @@ pub fn farm(
     Ok(sent)
 }
 
+/// The list, in the farm, of its files that were looked through for secrets ([`Looked`]).
+const LOOKED: &str = ".looked";
+
+/// Keep in `farm` how its files were looked at, for [`recheck`].
+pub fn keep_looked(farm: &Path, looked: &[Looked]) -> Result<()> {
+    crate::fsutil::atomic_write(&farm.join(LOOKED), &serde_json::to_vec(looked)?, 0o600)
+        .map_err(|e| anyhow::anyhow!("listing the files looked at: {e}"))
+}
+
 /// Check, just before rsync reads them, that every file listed in `farm` is a plain file
 /// still, not a link: one that became a folder, a link (which could point anywhere, `~/.ssh`)
-/// or anything else, or went, sends the pack instead.
+/// or anything else, or went, sends the pack instead. So does one changed since it was looked
+/// through that holds a secret now ([`Looked::may_go`]): the pack gathers again, and leaves it.
 pub fn recheck(farm: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let list = std::fs::read(farm.join(LIST))
@@ -240,6 +251,13 @@ pub fn recheck(farm: &Path) -> Result<()> {
         if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
             return Err(changed());
         }
+    }
+    let looked = std::fs::read(farm.join(LOOKED))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Looked>>(&b).ok())
+        .ok_or_else(|| Fallback("the list of files looked at can't be read".into()))?;
+    if !looked.iter().all(Looked::may_go) {
+        return Err(changed());
     }
     Ok(())
 }
@@ -742,6 +760,21 @@ mod tests {
             list,
             b"code.bundle\0ignored/notes/plan.md\0conversation/projects/s.jsonl\0conversation/tasks/s/1.json\0"
         );
+        // Without the list of what was looked at, nothing goes.
+        assert!(recheck(&farm_dir).is_err());
+        let plan = top.join("notes/plan.md");
+        let how = super::super::looked::How::Ignored("notes/plan.md".into());
+        let m = std::fs::metadata(&plan).unwrap();
+        keep_looked(&farm_dir, &[Looked::new(&plan, &m, how)]).unwrap();
+        recheck(&farm_dir).unwrap();
+        // One written since goes while it holds no secret (a log grows).
+        put(&plan, b"the plan, and more");
+        recheck(&farm_dir).unwrap();
+        let secret = format!("api_token: {}", "A1b2C3d4E5".repeat(3));
+        put(&plan, secret.as_bytes());
+        let e = recheck(&farm_dir).unwrap_err();
+        assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
+        put(&plan, b"plan");
         recheck(&farm_dir).unwrap();
         // A file that became a folder before rsync reads it: the pack goes instead, and
         // nothing of that folder.

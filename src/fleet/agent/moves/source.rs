@@ -19,6 +19,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::jobtmp::JobTmp;
+use super::looked::Looked;
 use super::record::{HeldCron, Snapshot};
 use super::{
     conversation, crons, git, gitssh, home, pack, ship, transfer, tree, AgentMove, MoveCtx,
@@ -1017,6 +1018,8 @@ fn make_pack(
     let mut left = g.left;
     left.extend(conv.left);
     let left = tree::capped(left);
+    let mut looked = g.looked;
+    looked.extend(conv.looked);
     let conv = conv.files;
     let whole = tree::Tree {
         files: g.files,
@@ -1143,6 +1146,7 @@ fn make_pack(
     };
     if let Some(farm) = farm {
         let sent = gather(farm, &top, &files, &conv, ship::RSYNC_MAX)?;
+        ship::keep_looked(farm, &looked)?;
         manifest.extra.sent = Some(sent.clone());
         pack::write_manifest(&manifest, out)?;
         return Ok(Packed {
@@ -1181,6 +1185,11 @@ fn make_pack(
     };
     let _ = std::fs::remove_file(bundle);
     written?;
+    // Written to while they were packed: what went in is not what was looked at.
+    if !looked.iter().all(Looked::may_go) {
+        let _ = std::fs::remove_file(out);
+        bail!("a file of the session's changed into one that holds a secret while it was packed");
+    }
     Ok(Packed {
         code,
         cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
