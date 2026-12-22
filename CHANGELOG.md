@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.58.1](https://github.com/chrisjenx/pooltime/compare/v1.58.0...v1.58.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **fleet:** a session that was cleared, resumed or compacted moves with the conversation it runs now ([#346](https://github.com/chrisjenx/pooltime/issues/346)) ([e815bba](https://github.com/chrisjenx/pooltime/commit/e815bba39e9a822b2e16ca275052f6352694e1fb)), refs [#342](https://github.com/chrisjenx/pooltime/issues/342)
+
+## [1.58.0](https://github.com/chrisjenx/pooltime/compare/v1.57.0...v1.58.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** new sessions start on a remote machine unless you say otherwise ([#341](https://github.com/chrisjenx/pooltime/issues/341)) ([57f8037](https://github.com/chrisjenx/pooltime/commit/57f803719d13f7b35e2071d26e66886567886c77))
+
+
+### Bug Fixes
+
+* **fleet:** a new MCP server in a repo no longer holds a started session ([#339](https://github.com/chrisjenx/pooltime/issues/339)) ([db8ca2c](https://github.com/chrisjenx/pooltime/commit/db8ca2c06a45665690073d32fabbb71119be3f2f))
+* **view:** a file path broken over lines is one link to the whole file ([#318](https://github.com/chrisjenx/pooltime/issues/318)) ([7eb7d39](https://github.com/chrisjenx/pooltime/commit/7eb7d39b0c60974fbe6fe8b474b2339fddc07008))
+
 ## [1.57.0](https://github.com/chrisjenx/pooltime/compare/v1.56.0...v1.57.0) (2026-12-22)
 
 

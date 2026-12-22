@@ -111,6 +111,11 @@ pub mod capability {
     /// the commits' bundle as one more way ([`super::Command::MoveStart`]'s `git`). Required on
     /// both ends ([`MOVE_CHECK`]).
     pub const MOVE_GIT_SSH: &str = "move_git_ssh";
+    /// Moves the conversation a session runs now, whatever its id (a `/clear`, a resume or a
+    /// compaction changes it); an agent without it can send the one the session began with
+    /// instead, without knowing. Required of the source only: any target takes the pack, which
+    /// names the conversation by the session's first id.
+    pub const MOVE_RESUMED: &str = "move_resumed";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -324,6 +329,54 @@ impl MachineLocation {
             MachineLocation::Local => "local",
             MachineLocation::Remote => "remote",
         }
+    }
+}
+
+/// Where a new session goes when nobody says (`[fleet] start_on`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartOn {
+    /// A machine the owner reaches over the network, while one can take it.
+    #[default]
+    Remote,
+    /// A machine the owner works at, while one can take it.
+    Local,
+    /// Whichever machine the placement rules pick.
+    Any,
+}
+
+impl StartOn {
+    pub const ALL: [StartOn; 3] = [StartOn::Remote, StartOn::Local, StartOn::Any];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartOn::Remote => "remote",
+            StartOn::Local => "local",
+            StartOn::Any => "any",
+        }
+    }
+
+    /// `remote`, `local` or `any`, with or without the `@`, any case.
+    pub fn parse(s: &str) -> Result<StartOn, String> {
+        let w = s.trim();
+        let w = w.strip_prefix('@').unwrap_or(w);
+        StartOn::ALL
+            .into_iter()
+            .find(|o| o.as_str().eq_ignore_ascii_case(w))
+            .ok_or_else(|| format!("unknown place {s:?}: use remote, local or any"))
+    }
+
+    /// The location it prefers; none for [`StartOn::Any`].
+    pub fn location(self) -> Option<MachineLocation> {
+        match self {
+            StartOn::Remote => Some(MachineLocation::Remote),
+            StartOn::Local => Some(MachineLocation::Local),
+            StartOn::Any => None,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == StartOn::default()
     }
 }
 
@@ -565,6 +618,11 @@ pub struct PrInfo {
 #[serde(default)]
 pub struct SessionInfo {
     pub session_id: String,
+    /// Other ids the session answers to: the transcript it runs now when that isn't
+    /// `session_id` (what `$CLAUDE_CODE_SESSION_ID` says in it), and those it ran before a move.
+    /// Empty from older agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_ids: Vec<String>,
     pub job_id: String,
     pub name: String,
     /// Where the session runs now (a worktree, say).
@@ -664,6 +722,11 @@ pub struct SessionInfo {
 pub const NOT_FINISHED: &str = "the session is not finished any more";
 
 impl SessionInfo {
+    /// Whether `id` is one of the session's ids.
+    pub fn is(&self, id: &str) -> bool {
+        self.session_id == id || self.other_ids.iter().any(|o| o == id)
+    }
+
     /// Done or stopped (not failed), with nothing running, scheduled or asked.
     pub fn finished(&self) -> bool {
         matches!(self.state, SessionState::Done | SessionState::Stopped)
@@ -685,6 +748,7 @@ impl Default for SessionInfo {
     fn default() -> Self {
         SessionInfo {
             session_id: String::new(),
+            other_ids: Vec::new(),
             job_id: String::new(),
             name: String::new(),
             cwd: String::new(),
@@ -872,6 +936,10 @@ pub struct MachineReport {
     /// admin's view. The agent enforces it; the server refuses early with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ssh_allow_from: Vec<String>,
+    /// SSH connections the agent serves now (`pooltime ssh`), which its restart ends. `None`
+    /// from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_open: Option<u32>,
 }
 
 /// One live session a machine exports as a peer (its socket path never leaves the machine).
@@ -969,6 +1037,9 @@ pub mod placement_rule {
     pub const ALL_UNDER_PRESSURE: &str = "all_under_pressure";
     /// The least loaded machine at the location asked for (`@remote` / `@local`).
     pub const LOCATION: &str = "location";
+    /// No machine at the fleet's default location (`[fleet] start_on`) could take it: the pick
+    /// among the others.
+    pub const LOCATION_FALLBACK: &str = "location_fallback";
 }
 
 /// Server view of a session: the machine currently holding it plus its info.
@@ -1019,6 +1090,9 @@ pub struct MachineInfo {
     /// [`MachineReport::update`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<MachineUpdate>,
+    /// [`MachineReport::ssh_open`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_open: Option<u32>,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.
@@ -1048,6 +1122,10 @@ pub struct Snapshot {
     /// SSH connections the server relays now (`pooltime ssh`). Empty from older servers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_sessions: Vec<SshSessionInfo>,
+    /// Where a new session that names no machine goes (`[fleet] start_on`). Left out by older
+    /// servers, which place it on any machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_on: Option<StartOn>,
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
@@ -2386,6 +2464,10 @@ pub struct ServerUpdate {
     /// Why, for `blocked` and `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// This server's restart keeps open SSH connections and port tunnels (it runs in a
+    /// supervised pool). False from older servers, whose restart cuts them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_ssh: bool,
 }
 
 /// One self-update of the server's host, as `self-update.json` keeps it.
@@ -4541,6 +4623,7 @@ mod tests {
             peers_rev: None,
             ssh_host_key: Some("ssh-ed25519 AAAAC3NzaFake".into()),
             ssh_allow_from: vec!["laptop".into()],
+            ssh_open: Some(1),
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

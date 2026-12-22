@@ -19,6 +19,7 @@ const NOW: u64 = 1_800_000_000_000;
 fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
     MachineInfo {
         update: None,
+        ssh_open: None,
         name: name.into(),
         host: host.into(),
         user: "x".into(),
@@ -159,7 +160,7 @@ fn app() -> App {
 fn list_screen_at_120x30() {
     let expected = r#"
  ▐▛███▛█   Claude Code fleet · pooltime vVERSION · Claude Code v2.1.333
-▝▜██████▀  New sessions: placed automatically
+▝▜██████▀  New sessions: any machine
  ▝▝   ▝▝   1 awaiting input · 2 working · 8 completed
 
   mini-04 offline
@@ -393,7 +394,7 @@ fn input_picks_the_placement_and_offline_machines_are_noted() {
     let mut a = app();
     a.input.set("fix it @mini-1");
     let text = screen(&a, 100, 24);
-    assert!(text.contains("New sessions: on mini-1"));
+    assert!(text.contains("on mini-1 (@mention)"));
     assert!(text.contains("❯ fix it @mini-1"));
     a.connected = false;
     assert!(screen(&a, 100, 24).contains("reconnecting…"));
@@ -798,6 +799,7 @@ fn profiled_fleet() -> Snapshot {
         offline_sessions: Vec::new(),
         owner_active: false,
         ssh_sessions: Vec::new(),
+        start_on: None,
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
         assistant: None,
@@ -10885,4 +10887,408 @@ fn the_automated_group_shows_folded_with_what_is_inside() {
         open.contains("item 1") && open.contains("asked in the thread"),
         "{open}"
     );
+}
+
+/// A laptop at hand and two minis, one of them with a repo of its own, on a server that starts
+/// sessions on remote machines.
+fn remote_first() -> App {
+    use crate::fleet::proto::{MachineLocation, StartOn};
+    let repo = |name: &str| Repo {
+        name: name.into(),
+        path: format!("/r/{name}"),
+        project: Some(format!("acme/{name}")),
+    };
+    let mut snap = fleet();
+    snap.start_on = Some(StartOn::Remote);
+    snap.machines.truncate(2);
+    snap.machines[0].location = Some(MachineLocation::Local);
+    snap.machines[0].repos = vec![repo("app"), repo("notes")];
+    snap.machines[1].repos = vec![repo("app"), repo("web")];
+    let mut two = snap.machines[1].clone();
+    two.name = "mini-2".into();
+    two.repos = vec![repo("app")];
+    snap.machines.push(two);
+    for m in &mut snap.machines {
+        m.online = true;
+        m.capabilities.push(capability::DISPATCH.into());
+    }
+    snap.sessions.clear();
+    let mut a = app();
+    a.set_snapshot(snap);
+    a
+}
+
+fn typed(a: &mut App, text: &str) {
+    a.input.clear();
+    for c in text.chars() {
+        a.handle_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            Instant::now(),
+        );
+    }
+}
+
+fn press(a: &mut App, code: KeyCode) -> Action {
+    a.handle_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+}
+
+fn ctrl_o(a: &mut App) {
+    let k = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    a.handle_key(k, Instant::now());
+}
+
+/// Where the next session goes is said the same in the header, the hint and what is sent.
+#[test]
+fn every_place_a_new_session_can_go_is_said_before_enter() {
+    use crate::fleet::proto::{MachineLocation, StartOn};
+    struct Case {
+        what: &'static str,
+        set: fn(&mut crate::fleet::proto::Snapshot),
+        place: Option<&'static str>,
+        text: &'static str,
+        header: &'static str,
+        hint: &'static str,
+        warning: Option<&'static str>,
+        sent: Option<&'static str>,
+    }
+    let base = Case {
+        what: "the default",
+        set: |_| {},
+        place: None,
+        text: "fix it @app",
+        header: "New sessions: @remote",
+        hint: "on @remote → mini-1 in app",
+        warning: None,
+        sent: None,
+    };
+    let cases = [
+        Case {
+            what: "the laptop chosen by location",
+            place: Some("@local"),
+            header: "New sessions: @local (default @remote)",
+            hint: "on @local → laptop in app",
+            sent: Some("@local"),
+            ..base
+        },
+        Case {
+            what: "a machine chosen",
+            place: Some("mini-2"),
+            header: "New sessions: mini-2 (default @remote)",
+            hint: "on mini-2 in app",
+            sent: Some("mini-2"),
+            ..base
+        },
+        Case {
+            what: "a word typed wins over the choice",
+            place: Some("mini-2"),
+            text: "fix it @app @local",
+            header: "New sessions: mini-2 (default @remote)",
+            hint: "on @local → laptop in app",
+            sent: Some("@local"),
+            ..base
+        },
+        Case {
+            what: "a machine typed",
+            text: "fix it @app @laptop",
+            hint: "on laptop (@mention) in app",
+            sent: Some("laptop"),
+            ..base
+        },
+        Case {
+            what: "no remote online",
+            set: |s| s.machines[1..].iter_mut().for_each(|m| m.online = false),
+            header: "New sessions: @remote (none online)",
+            hint: "on laptop (no remote online) in app",
+            warning: Some("no remote machine is online: this starts on laptop"),
+            ..base
+        },
+        Case {
+            what: "no remote has the repo",
+            text: "fix it @notes",
+            hint: "on laptop (no remote can take it) in notes",
+            warning: Some("no remote machine has notes or can clone it: this starts on laptop"),
+            ..base
+        },
+        Case {
+            what: "the choice lacks the repo",
+            place: Some("mini-2"),
+            text: "fix it @web",
+            header: "New sessions: mini-2 (default @remote)",
+            hint: "on @remote → mini-1 (mini-2 can't take it) in web",
+            warning: Some("mini-2 doesn't have web: this starts on mini-1"),
+            ..base
+        },
+        Case {
+            what: "the location chosen lacks the repo",
+            place: Some("@local"),
+            text: "fix it @web",
+            header: "New sessions: @local (default @remote)",
+            hint: "on @remote → mini-1 (no local can take it) in web",
+            warning: Some("no local machine has web or can clone it: this starts on mini-1"),
+            ..base
+        },
+        Case {
+            what: "the choice went offline",
+            set: |s| s.machines[0].online = false,
+            place: Some("@local"),
+            header: "New sessions: @local (default @remote)",
+            hint: "on @remote → mini-1 (no local online) in app",
+            warning: Some("no local machine is online: this starts on mini-1"),
+            ..base
+        },
+        Case {
+            what: "the default is local",
+            set: |s| s.start_on = Some(StartOn::Local),
+            header: "New sessions: @local",
+            hint: "on @local → laptop in app",
+            ..base
+        },
+        Case {
+            what: "the default is any",
+            set: |s| s.start_on = Some(StartOn::Any),
+            header: "New sessions: any machine",
+            hint: "on any machine in app",
+            ..base
+        },
+        Case {
+            what: "an older server",
+            set: |s| s.start_on = None,
+            header: "New sessions: any machine",
+            hint: "on any machine in app",
+            ..base
+        },
+        Case {
+            what: "every machine is local",
+            set: |s| {
+                for m in &mut s.machines {
+                    m.location = Some(MachineLocation::Local);
+                }
+            },
+            header: "New sessions: any machine",
+            hint: "on any machine in app",
+            ..base
+        },
+        base,
+    ];
+    for c in cases {
+        let mut a = remote_first();
+        let mut snap = a.snap.clone();
+        (c.set)(&mut snap);
+        a.set_snapshot(snap);
+        a.place = c.place.map(str::to_owned);
+        typed(&mut a, c.text);
+        let shown = screen(&a, 150, 20);
+        assert!(
+            shown.lines().any(|l| l.ends_with(c.header)),
+            "{}: {shown}",
+            c.what
+        );
+        let last = shown.lines().last().unwrap();
+        assert!(
+            last.ends_with(&format!("{} · ctrl+o", c.hint)),
+            "{}: {last}",
+            c.what
+        );
+        assert_eq!(a.placement_warning().as_deref(), c.warning, "{}", c.what);
+        if let Some(w) = c.warning {
+            assert!(last.contains(w), "{}: {last}", c.what);
+        }
+        // Narrower, the line gives up detail, never overflows.
+        for width in [80, 90, 100, 120] {
+            let narrow = screen(&a, width, 20);
+            let last = narrow.lines().last().unwrap();
+            assert!(last.chars().count() <= width as usize, "{width}: {last}");
+            if let Some(w) = c.warning {
+                assert!(last.contains(w), "{} {width}: {last}", c.what);
+            } else {
+                assert!(last.ends_with(" · ctrl+o"), "{} {width}: {last}", c.what);
+            }
+        }
+        match press(&mut a, KeyCode::Enter) {
+            Action::Dispatch { machine, .. } => {
+                assert_eq!(machine.as_deref(), c.sent, "{}", c.what)
+            }
+            other => panic!("{}: {other:?}", c.what),
+        }
+    }
+}
+
+#[test]
+fn ctrl_o_picks_remote_local_or_a_machine() {
+    let mut a = remote_first();
+    typed(&mut a, "fix it @app");
+    ctrl_o(&mut a);
+    let (rows, at) = a.place_choices().unwrap();
+    let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["@remote", "@local", "laptop", "mini-1", "mini-2"]);
+    assert_eq!(at, 0);
+    let shown = screen(&a, 120, 24);
+    for want in [
+        "❯ @remote          fleet default · → mini-1 (least loaded remote machine · busy 2/8",
+        "  @local           → laptop (least loaded local machine · busy 2/8",
+        "  laptop           local · busy 2/8",
+        "  mini-2           remote · busy 2/8",
+        "new sessions: ↑/↓ to choose · enter to set · esc to cancel",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    // Esc changes nothing, and the typed task is still there.
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Esc);
+    assert!(a.place_pick.is_none() && a.place.is_none());
+    assert_eq!(a.input.text, "fix it @app");
+    // ctrl+o again moves on, as it did when it cycled.
+    ctrl_o(&mut a);
+    ctrl_o(&mut a);
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.place.as_deref(), Some("@local"));
+    assert_eq!(
+        a.status.as_ref().unwrap().text,
+        "new sessions start on @local"
+    );
+    // It opens on the choice; a machine leaving doesn't move the row it is on.
+    ctrl_o(&mut a);
+    assert_eq!(a.place_choices().unwrap().1, 1);
+    press(&mut a, KeyCode::Up);
+    press(&mut a, KeyCode::Up);
+    assert_eq!(a.place_pick.as_ref().unwrap().on.as_deref(), Some("mini-2"));
+    let mut snap = a.snap.clone();
+    snap.machines[1].online = false;
+    a.set_snapshot(snap);
+    let (rows, at) = a.place_choices().unwrap();
+    assert_eq!(rows[at].label, "mini-2");
+    press(&mut a, KeyCode::Esc);
+    // The first row is back to the fleet's default.
+    ctrl_o(&mut a);
+    press(&mut a, KeyCode::Up);
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.place, None);
+    assert_eq!(
+        a.status.as_ref().unwrap().text,
+        "new sessions start on the fleet default, @remote"
+    );
+}
+
+#[test]
+fn the_ctrl_o_picker_fits_the_fleet() {
+    use crate::fleet::proto::StartOn;
+    let labels = |a: &mut App| {
+        ctrl_o(a);
+        let rows = a.place_choices().map(|(rows, _)| rows);
+        rows.map(|r| r.into_iter().map(|r| r.label).collect::<Vec<_>>())
+    };
+    // Any machine by default: both locations can still be picked.
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.start_on = Some(StartOn::Any);
+    a.set_snapshot(snap.clone());
+    let got = labels(&mut a).unwrap();
+    assert_eq!(got[..3], ["any machine", "@remote", "@local"]);
+    // All at one location: no locations to pick.
+    let mut a = remote_first();
+    snap.start_on = Some(StartOn::Remote);
+    snap.machines[0].location = None;
+    a.set_snapshot(snap.clone());
+    let got = labels(&mut a).unwrap();
+    assert_eq!(got, ["any machine", "laptop", "mini-1", "mini-2"]);
+    // One machine: said, nothing to pick.
+    let mut a = remote_first();
+    snap.machines.truncate(1);
+    a.set_snapshot(snap);
+    assert_eq!(labels(&mut a), None);
+    assert_eq!(
+        a.status.as_ref().unwrap().text,
+        "laptop is the only machine online"
+    );
+    // On the machines screen too.
+    let mut a = remote_first();
+    a.mode = crate::fleet::view::model::ViewMode::Machines;
+    assert!(labels(&mut a).is_some());
+    assert!(screen(&a, 120, 24).contains("❯ @remote"));
+}
+
+/// A remote machine that doesn't serve the profile shown is passed over, and that is why.
+#[test]
+fn the_default_goes_to_a_machine_that_serves_the_profile() {
+    let profile = |id: &str, label: &str| ProfileInfo {
+        id: id.into(),
+        label: label.into(),
+        ..ProfileInfo::default()
+    };
+    let (mine, work) = (profile("mine", "Mine"), profile("work", "Work"));
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.server_capabilities = vec![server_capability::PROFILES.into()];
+    for m in &mut snap.machines {
+        m.capabilities.push(capability::PROFILES.into());
+        m.profiles = vec![mine.clone()];
+    }
+    snap.machines[0].profiles.push(work.clone());
+    a.set_snapshot(snap.clone());
+    a.profile = only("work");
+    typed(&mut a, "fix it @app");
+    let d = a.destination();
+    assert_eq!(d.place.as_deref(), Some("laptop"));
+    assert_eq!(
+        d.warning.as_deref(),
+        Some("no remote machine serves profile Work: this starts on laptop")
+    );
+    ctrl_o(&mut a);
+    let (rows, _) = a.place_choices().unwrap();
+    let mini = rows.iter().find(|r| r.label == "mini-1").unwrap();
+    assert_eq!(mini.detail, "remote · doesn't serve profile Work");
+    press(&mut a, KeyCode::Esc);
+    // One remote serves it: that one, though another has the repo too.
+    snap.machines[2].profiles.push(work);
+    a.set_snapshot(snap);
+    assert_eq!(a.destination().likely.as_deref(), Some("mini-2"));
+}
+
+#[test]
+fn closing_the_ctrl_o_picker_keeps_what_was_typed() {
+    let mut a = remote_first();
+    typed(&mut a, "fix it");
+    ctrl_o(&mut a);
+    let k = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    a.handle_key(k, Instant::now());
+    assert!(a.place_pick.is_none());
+    assert_eq!(a.input.text, "fix it");
+    // A peek box comes back with its half-typed reply.
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.sessions = fleet().sessions;
+    a.set_snapshot(snap);
+    press(&mut a, KeyCode::Char(' '));
+    assert!(a.peek);
+    press(&mut a, KeyCode::Char('y'));
+    ctrl_o(&mut a);
+    assert!(a.place_pick.is_some() && !a.peek);
+    press(&mut a, KeyCode::Esc);
+    assert!(a.peek);
+    assert_eq!(a.reply.text, "y");
+    // Not on another row: the reply was for the session it was typed to.
+    ctrl_o(&mut a);
+    let was = a.selected.clone();
+    a.selected = a
+        .snap
+        .sessions
+        .iter()
+        .map(|s| super::model::RowId::session(&s.info.session_id))
+        .find(|id| Some(id) != was.as_ref());
+    press(&mut a, KeyCode::Esc);
+    assert!(!a.peek && a.reply.is_empty());
+}
+
+#[test]
+fn the_ctrl_o_choice_is_kept_between_runs() {
+    let d = tempfile::tempdir().unwrap();
+    for place in [Some("@local".to_owned()), Some("mini-1".into()), None] {
+        let state = super::ViewState {
+            place: place.clone(),
+            assistant_seen: Some(7),
+        };
+        state.save(d.path());
+        let back = super::ViewState::load(d.path());
+        assert_eq!((back.place, back.assistant_seen), (place, Some(7)));
+    }
 }

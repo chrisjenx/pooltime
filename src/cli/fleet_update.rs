@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::fleet::proto::{MachineInfo, SelfUpdateAttempt, ServerUpdate, UpdateState};
+use crate::fleet::proto::{MachineInfo, SelfUpdateAttempt, ServerUpdate, Snapshot, UpdateState};
 use crate::version::Version;
 
 /// A machine missing from the server's list this long (it restarted and the machine hasn't
@@ -152,6 +152,44 @@ impl Watch {
         out
     }
 
+    /// How many open `pooltime ssh` connections this update ends, for the owner: all of them
+    /// when the server restarts and can't keep them, else those to the machines whose agents
+    /// restart. `None` when there are none.
+    pub fn ssh_cut(&self, st: &ServerUpdate, snap: &Snapshot) -> Option<String> {
+        let relayed = snap.ssh_sessions.len();
+        if self.server_moves && !st.keeps_ssh {
+            return (relayed > 0).then(|| {
+                format!(
+                    "this ends every open `pooltime ssh` connection ({relayed}), copies included: \
+                     the fleet server's restart cuts them"
+                )
+            });
+        }
+        let target = self.agents_target(st);
+        let cut: Vec<(&str, usize)> = snap
+            .machines
+            .iter()
+            .filter(|m| matches!(self.machine(m, target.as_ref()), Machine::Waiting(_)))
+            .map(|m| {
+                // The agent's count is some seconds old (none from an older one), and the server
+                // sees only what it relays itself: the larger of the two.
+                let seen = snap.ssh_sessions.iter().filter(|s| s.machine == m.name);
+                let said = m.ssh_open.unwrap_or(0) as usize;
+                (m.name.as_str(), seen.count().max(said))
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        let total: usize = cut.iter().map(|(_, n)| n).sum();
+        (total > 0).then(|| {
+            let each: Vec<String> = cut.iter().map(|(m, n)| format!("{n} to {m}")).collect();
+            format!(
+                "this ends {total} open `pooltime ssh` connection{}, copies included: {}",
+                if total == 1 { "" } else { "s" },
+                each.join(", ")
+            )
+        })
+    }
+
     fn machine(&self, m: &MachineInfo, target: Option<&Version>) -> Machine {
         let name = &m.name;
         let version = m.pooltime_version.as_deref().and_then(Version::parse);
@@ -274,6 +312,58 @@ mod tests {
         let mut gone = m("a", "1.23.0", UpdateState::Behind);
         gone.online = false;
         assert!(matches!(st(&gone), Machine::Skipped(_)));
+    }
+
+    #[test]
+    fn it_says_which_ssh_connections_it_ends() {
+        use crate::fleet::proto::SshSessionInfo;
+        let ssh = |machine: &str| SshSessionInfo {
+            machine: machine.into(),
+            from: "machine laptop".into(),
+            since_ms: 1,
+        };
+        let mut st = ServerUpdate {
+            running: "1.23.0".into(),
+            target: Some("1.24.0".into()),
+            keeps_ssh: true,
+            ..Default::default()
+        };
+        let mut snap = Snapshot {
+            machines: vec![
+                // Two the server that serves now relays none of (an earlier one carries them).
+                m("a", "1.23.0", UpdateState::Current),
+                // An older agent doesn't say.
+                m("b", "1.23.0", UpdateState::Current),
+                // On the target already: its agent doesn't restart.
+                m("c", "1.24.0", UpdateState::Current),
+                m("off", "1.23.0", UpdateState::Off),
+            ],
+            ..Default::default()
+        };
+        let w = Watch::new(vec![], 0, true);
+        assert_eq!(w.ssh_cut(&st, &snap), None);
+        snap.machines[0].ssh_open = Some(2);
+        snap.machines[2].ssh_open = Some(5);
+        snap.machines[3].ssh_open = Some(1);
+        snap.ssh_sessions = vec![ssh("b"), ssh("c")];
+        assert_eq!(
+            w.ssh_cut(&st, &snap).unwrap(),
+            "this ends 3 open `pooltime ssh` connections, copies included: 2 to a, 1 to b"
+        );
+        // One opened since the agent's last report counts.
+        snap.machines[0].ssh_open = Some(0);
+        snap.ssh_sessions.push(ssh("a"));
+        assert!(w.ssh_cut(&st, &snap).unwrap().ends_with("1 to a, 1 to b"));
+        snap.ssh_sessions.pop();
+        snap.machines[0].ssh_open = Some(2);
+        // A server that can't keep them cuts all it relays when it restarts, and only then.
+        st.keeps_ssh = false;
+        let all = w.ssh_cut(&st, &snap).unwrap();
+        assert!(all.contains("every open") && all.contains("(2)"), "{all}");
+        st.running = "1.24.0".into();
+        st.agents_target = Some("1.24.0".into());
+        let w = Watch::new(vec![], 0, false);
+        assert!(w.ssh_cut(&st, &snap).unwrap().contains("ends 3 open"));
     }
 
     #[test]

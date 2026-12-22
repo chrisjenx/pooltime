@@ -37,6 +37,10 @@ harness against bro (needs `bun` and a bro-cli checkout; not part of CI), see `h
 cargo run -p harness -- --bro <bro-cli checkout> --scenarios all
 ```
 
+When you change the Assistant's judge (its prompt, schema, seeded rules, stall detector or send
+rules), measure it with `scripts/assistant-backtest/` (see its README; needs the owner's transcripts
+and uses the subscription, so not part of CI).
+
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, test and the docs check on macOS and Linux
 (arm64 and x86_64).
 
@@ -160,6 +164,25 @@ Design docs: `docs/specs/2026-11-07-pooltime-design.md` (§16 overrides earlier 
 - MIT license. Conventional commits and PR titles (`feat(scope): ...`, `fix(...)`, `docs: ...`; the
   squash-merged PR title becomes the changelog line, see Releasing), one commit per change; never
   commit tokens, credentials or real account emails (the leak check above enforces this).
+
+## UI changes
+
+For anything the user sees: the terminal view, the phone app, the Assistant.
+
+1. **Before designing**, read [docs/ux-rules.md](docs/ux-rules.md) and look at the current screen.
+2. **Design first.** Role-play the user, draw every state (empty, long text, many items, failure, small and large
+   screen), and show the owner pictures
+   (in the session or the app; pictures with real data never go in this public repo). A new or clearly changed screen is not built before they approve it.
+3. **Render the built screens** from the real code, in the same states and sizes as the design.
+4. **A fresh reviewer judges the pictures before reading the code**: what is said twice, what is cut or misaligned,
+   what looks tappable but isn't, what is missing to decide, what is untrue, what the old screen did that is gone, and
+   where it differs from the approved design. For anything that moves, a recording of the main action.
+5. **The owner looks before a product or feature change merges.** Fixes that change no design don't need it. Label the
+   pull request with the outcome: `ux:no-feedback` when they had nothing to say, `ux:feedback` when they did, and
+   `ux:check-missed` as well when the reviewer in step 4 had not found it. A look
+   that brings no feedback is the signal: the owner keeps checking until the record is close to perfect, and only
+   they decide when that stops.
+6. **Feedback given twice becomes a test**, written as a table over every case, not only the one reported.
 
 ## What sessions are told (keep it current)
 

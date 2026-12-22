@@ -177,6 +177,7 @@ fn one_row_per_id(rows: &mut [Row]) {
             }
             r.info.session_id = r.listed.clone();
             r.aliases.retain(|a| *a != sid && *a != r.listed);
+            r.info.other_ids = r.aliases.clone();
         }
     }
 }
@@ -200,12 +201,14 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .as_ref()
         .and_then(|j| j.session_id.clone())
         .unwrap_or_else(|| listed_id.clone());
+    let former = job.iter().flat_map(|j| j.former_ids.iter().cloned());
     let aliases: Vec<String> = [
         Some(listed_id.clone()),
         job.as_ref().and_then(|j| j.resume_session_id.clone()),
     ]
     .into_iter()
     .flatten()
+    .chain(former)
     .filter(|a| *a != session_id)
     .fold(Vec::new(), |mut v, a| {
         if !v.contains(&a) {
@@ -264,6 +267,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         claude: super::refresh::info(config_dir, pid, &job_id),
         automated: None,
         session_id,
+        other_ids: Vec::new(),
         pinned: pin_order.is_some(),
         pin_order: pin_order.map(|i| i as u32),
         order: state::read_order(config_dir, &job_id),
@@ -302,6 +306,10 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         model_info,
         pid,
         extra: serde_json::Map::new(),
+    };
+    let info = SessionInfo {
+        other_ids: aliases.clone(),
+        ..info
     };
     Some(Row {
         running: info.pid.is_some(),

@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.Placement
+import dev.pooltime.core.proto.effectiveLocation
 import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.ProfileOption
@@ -19,6 +20,7 @@ import dev.pooltime.core.drafts.removeOwnLine
 import dev.pooltime.core.sessions.NO_PROJECT
 import dev.pooltime.core.sessions.NewSessionRequest
 import dev.pooltime.core.sessions.canStartWithoutProject
+import dev.pooltime.core.sessions.defaultLocation
 import dev.pooltime.core.sessions.noProjectError
 import dev.pooltime.core.sessions.RepoChoice
 import dev.pooltime.core.sessions.Targets
@@ -67,6 +69,10 @@ data class NewSessionUi(
     val machines: List<MachineChoice> = emptyList(),
     /** `@remote` / `@local`, offered while the online machines are at both locations. */
     val locations: List<String> = emptyList(),
+    /** `@remote` / `@local`: where a session with no [machine] starts; null for any machine. */
+    val defaultPlace: String? = null,
+    /** No machine at [defaultPlace] is online, so it starts on another. */
+    val defaultOffline: Boolean = false,
     /** A profile picked in the form; null follows the list's filter. */
     val pickedProfile: String? = null,
     /** The profiles the session can start in; the picker shows when there are two or more. */
@@ -119,6 +125,8 @@ class NewSessionViewModel(
             noProject = snap?.let { canStartWithoutProject(it, l.machine) } ?: false,
             machines = snap?.machines?.map { MachineChoice(it.name, it.online, Capability.DISPATCH in it.capabilities) }.orEmpty(),
             locations = snap?.let(::locationChoices)?.map(::locationTarget).orEmpty(),
+            defaultPlace = snap?.let(::defaultLocation)?.let(::locationTarget),
+            defaultOffline = snap != null && defaultLocation(snap)?.let { l -> snap.machines.none { it.online && it.effectiveLocation == l } } == true,
             profiles = options,
             // Nothing named: the agent starts it in its default.
             profile = target?.profile ?: options.firstOrNull { it.default }?.id ?: options.firstOrNull()?.id,

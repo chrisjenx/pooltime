@@ -172,6 +172,12 @@ impl Link {
         })
     }
 
+    /// Count the SSH connections served in `shells`.
+    fn with_shells(mut self, shells: crate::fleet::ssh::host::Shells) -> Link {
+        self.shells = shells;
+        self
+    }
+
     /// A server with plain HTTP and no tunnels (tests).
     #[cfg(test)]
     pub(crate) fn plain(server: &str, token: &str) -> Link {
@@ -433,7 +439,9 @@ pub async fn run(
     cli: ClaudeCli,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    let link = Arc::new(Link::new(&cfg)?);
+    let updates = Arc::new(super::update::Shared::default());
+    // An update waits for the SSH connections in use.
+    let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
     let home = crate::config::home_dir().unwrap_or_default();
     let profiles = Arc::new(ProfileSet::new(&cfg, &cli, &home)?);
     // Refuse to mix profiles up: each must list from its own folder.
@@ -446,7 +454,6 @@ pub async fn run(
     // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
     // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
     // tried again, and profiles move to the relay once it listens.
-    let updates = Arc::new(super::update::Shared::default());
     // An update lets the answers it relays finish before the agent restarts.
     let relay = start_relay(&cfg, updates.relayed().clone()).await;
     let relay_listening = match &relay {
@@ -555,7 +562,7 @@ pub async fn run(
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
-        _ = resource_loop(&cfg, &profiles, &tracker) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::update_loop(
@@ -899,6 +906,7 @@ async fn report_loop(
                 let infos = profiles.infos(&by_id, &commands, endpoints);
                 report::add_profiles(&mut report, profiles, infos);
                 report.update = updates.status();
+                report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
                 moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
@@ -2364,7 +2372,12 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
 
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
-async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex<Tracker>) {
+async fn resource_loop(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    tracker: &Mutex<Tracker>,
+    updates: &super::update::Shared,
+) {
     let start = Instant::now();
     let mut next_scan = start;
     let mut next_size = start + SIZE_EVERY;
@@ -2381,8 +2394,17 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     let opts = cleanup::Options {
         prs: gh.clone().map(|g| g as Arc<dyn cleanup::prs::PrLookup>),
         sessions_root: sessions_root.clone(),
+        temp: cleanup::temp::setup(
+            cfg,
+            home.as_deref(),
+            profiles.all().iter().map(|p| p.dir.clone()).collect(),
+            &state_dir(cfg),
+        ),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
+    // An earlier agent may have died with temporary files set aside: they go back, whatever the
+    // settings say now.
+    let mut recover_at = Some(next_clean);
     // Every profile's sessions keep their worktrees.
     let clis = || -> Vec<ClaudeCli> {
         profiles
@@ -2506,7 +2528,17 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
             }
             next_scan = Instant::now() + WORKTREE_SCAN_EVERY;
         }
+        if recover_at.is_some_and(|at| Instant::now() >= at) {
+            recover_at = None;
+            let _ = tokio::task::spawn_blocking(cleanup::temp::recover_left).await;
+        }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
+            // An update restarts the agent: not while entries are set aside.
+            let deletes = opts
+                .temp
+                .as_ref()
+                .is_some_and(|t| t.mode == super::config::CleanupMode::On);
+            let _hold = deletes.then(|| updates.command());
             let sizes = lock(tracker).sizes();
             if let Some(g) = &gh {
                 g.new_pass();
@@ -3435,6 +3467,12 @@ async fn handle(
     profiles: &ProfileSet,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
+    if matches!(
+        command,
+        Command::Judge { .. } | Command::Compare { .. } | Command::Summarise { .. }
+    ) {
+        super::profiles::assistant_folder(cfg)?;
+    }
     let routed = match session_of(command) {
         Some(sid) => Some(profiles.route(sid).await?),
         None => None,
@@ -4916,6 +4954,40 @@ esac
             let other = t.f.dir(0).to_string_lossy().into_owned();
             assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
             assert!(!b[0].args.contains(&other), "A's memory is never named");
+        }
+
+        #[tokio::test]
+        async fn a_wrapper_whose_folder_isnt_named_runs_nothing_for_the_assistant() {
+            let mut t = two();
+            std::fs::write(t.f.dir(1).join("judge-out.json"), VERDICT).unwrap();
+            t.cfg.claude_profiles.clear();
+            t.cfg.claude = vec!["my-wrapper".into()];
+            let profile = t.set.all()[1].id.clone();
+            for cmd in [
+                judge_cmd(SB),
+                Command::Compare {
+                    session_id: SB.into(),
+                    question: "q".into(),
+                    owner_text: "a".into(),
+                    would_text: "b".into(),
+                    model: None,
+                    timeout_secs: None,
+                },
+                Command::Summarise {
+                    profile,
+                    project: "acme/shop-app".into(),
+                    input: Default::default(),
+                    model: None,
+                    timeout_secs: None,
+                },
+            ] {
+                let e = handle(&t.cfg, &t.set, &cmd).await.unwrap_err();
+                assert!(e.to_string().contains("--claude-config-dir"), "{e}");
+            }
+            assert!(!t.f.calls().iter().any(|c| c.args.starts_with("-p ")));
+            // Once it is named, they run.
+            t.cfg.claude_config_dir = Some(t.f.dir(1));
+            assert!(handle(&t.cfg, &t.set, &judge_cmd(SB)).await.unwrap().ok);
         }
 
         #[tokio::test]

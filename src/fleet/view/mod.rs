@@ -11,11 +11,18 @@ pub mod escapes;
 pub mod input;
 pub mod links;
 pub mod marks;
+mod mirror;
 pub mod model;
 pub mod pool;
 pub mod presence;
 pub mod relay;
+pub mod relink;
+#[cfg(test)]
+mod relink_terms;
+#[cfg(test)]
+mod testterm;
 pub mod ui;
+mod wrapped;
 
 use std::io::{self, Stdout, Write};
 use std::path::Path;
@@ -301,6 +308,8 @@ pub async fn run(
 /// the assistant was last looked at.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ViewState {
+    /// ctrl+o's choice ([`App::place`]).
+    #[serde(default)]
     place: Option<String>,
     /// When the view last ran with the assistant on: what its "handled since" counts from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,8 +441,8 @@ fn ui_loop(
     // What came of them, for the lines printed once the screen is restored.
     drain(&mut app, &mut places, &rx, now);
     let end = End {
+        place: app.place.clone(),
         unsent: app.assistant_unsent(),
-        place: app.place,
         seen: app.assistant.seen.then(now_ms),
     };
     (end, res)
@@ -1277,9 +1286,14 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
         if l.underlined {
             crossterm::queue!(out, SetAttribute(Attribute::Underlined))?;
         }
+        // The same `id` on each row of one broken over rows: the terminal takes them for one.
+        let id = links.iter().position(|o| o.url == l.url).unwrap_or(0);
         crossterm::queue!(
             out,
-            Print(format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", l.url, l.text)),
+            Print(format!(
+                "\x1b]8;id=pt{id};{}\x1b\\{}\x1b]8;;\x1b\\",
+                l.url, l.text
+            )),
             SetAttribute(Attribute::Reset),
             ResetColor
         )?;

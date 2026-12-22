@@ -69,6 +69,7 @@ pub fn build(
         } else {
             Vec::new()
         },
+        ssh_open: None,
     }
 }
 
@@ -136,6 +137,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         caps.push(capability::MOVE_TREE.into());
         // The git remote works without shells; ssh only where they are on.
         caps.push(capability::MOVE_GIT_SSH.into());
+        caps.push(capability::MOVE_RESUMED.into());
         if cfg.shell.enabled && super::moves::ship::tools_found() {
             caps.push(capability::MOVE_RSYNC.into());
         }
@@ -230,6 +232,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         peers_rev,
         ssh_host_key,
         ssh_allow_from,
+        // The next heartbeat says it soon enough.
+        ssh_open: _,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine

@@ -395,10 +395,7 @@ impl ClaudeCli {
         let of = job.clone();
         let task = tokio::spawn(async move {
             let _held = (turn, marked);
-            let args = ["respawn", job.as_str()];
-            cli.run_for(&args, None, super::actions::RESTART_TIMEOUT)
-                .await
-                .map(drop)
+            cli.respawn(&job).await
         });
         Ok(Tried::Respawning { job: of, task })
     }

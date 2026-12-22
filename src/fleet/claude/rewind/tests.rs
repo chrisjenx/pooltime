@@ -329,7 +329,7 @@ async fn a_backup_a_move_held_back_only_stops_the_code_rewinds_that_need_it() {
         .join(sid)
         .join("aaaaaaaaaaaaaaaa@v2");
     std::fs::write(&backup, "API_TOKEN=VALUE-A-FAKE\n").unwrap();
-    let conv = conversation::files(&cfg, sid);
+    let conv = conversation::files(&cfg, &conversation::Ids::of(&cfg, None, sid).unwrap());
     assert_eq!(conv.left.len(), 1);
     assert_eq!(conv.left[0].path, "a.txt");
     assert!(conv.files.iter().all(|(p, _)| *p != backup));

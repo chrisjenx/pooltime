@@ -107,6 +107,7 @@ fn placement() -> Placement {
 
 fn snapshot() -> Snapshot {
     let mini1 = MachineInfo {
+        ssh_open: None,
         update: None,
         location: None,
         name: "mini-1".into(),
@@ -435,6 +436,8 @@ fn snapshot() -> Snapshot {
         owner_active: false,
         // Left out while empty.
         ssh_sessions: vec![],
+        // As an older server sends it.
+        start_on: None,
     }
 }
 

@@ -296,7 +296,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
-| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
+| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (set `--claude-config-dir` too: the [Assistant](#profiles-are-separate-tenants) needs it) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
@@ -320,11 +320,19 @@ it never takes a trust back. A fleet dir with no record yet (a first pass, or a 
 fleet dir) starts it with every repo trusted at that moment, since the agent's earlier grants
 can't be told from yours; run `pooltime agent trust NAME` to claim one as yours, and it syncs.
 
+A session the agent starts, or resumes after a move, also uses the MCP servers of the repo's
+`.mcp.json` without asking (`--settings={"enableAllProjectMcpServers":true}`): Claude Code's "New
+MCP server found in this project" would hold it before it reads its prompt, with nobody there to
+answer. A session started any other way gets the same when the agent restarts it, unless it was
+started with a `--settings` of its own. To keep a server off, name it in `disabledMcpjsonServers` in the repo's
+`.claude/settings.local.json` or your user settings.
+
 `pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
 inference from the default profile's `settings.json`, and that the default profile's id is one the
-other machines serve. On a machine that isn't `light` it warns when config sync is off or secrets
+other machines serve. It warns when no [Assistant](#profiles-are-separate-tenants) run can work in a profile
+because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
 go nowhere (or into another profile than the default); it says whether the
 [pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
 values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
@@ -491,7 +499,7 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 enabled = true                    # automatic cleanup on or off
 mode = "on"                       # on | report (plan and log only, delete nothing) | off
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
-                                  # session-folders
+                                  # session-folders, temp-folders
 report_only = []                  # cleaners that only plan and log here
 worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
@@ -505,6 +513,9 @@ builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Saf
 sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
 folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
 folder_trash_days = 2             # and is deleted from the trash this much later
+# temp_folders = "on"             # delete old leftovers in $TMPDIR and /tmp; unset: "report" (log
+                                  # only) on a remote machine, "off" on a local one
+temp_days = 7                     # a leftover there is old once nothing in it changed this long
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -585,7 +596,8 @@ otherwise (see [Targeting](#targeting-and-grouping)).
 The screen copies Claude Code's agent view: a header, the session list, a
 `❯ describe a task for a new session` input and a hint line. Sessions from other machines carry a dim
 machine tag. The right of the hint line says where the next new session runs
-(`on any machine · ctrl+o`, or a machine and project).
+(`on @remote → mini-1 in app · ctrl+o`: the place, the machine the server would most likely pick
+there, and the project).
 
 Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
 the runway forecast, this week's usage beside the rolling headroom, and the mean 5-hour usage, for
@@ -690,7 +702,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `@` | mention a repo, folder or machine (completions appear); in a quick reply, a file in the session's folder |
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
-| `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |
+| `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); remembered for the next run ([Where new sessions start](#where-new-sessions-start)) |
 | `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
@@ -865,8 +877,8 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 - `@remote` / `@local` lets the server pick among the online machines at that location (the
   agent's `location`; a machine that never set one is `remote`), by the rules below; it clones the
   repo first when it has no copy. Completions offer both while the online machines are
-  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
-  loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
+  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1`),
+  or `no remote machine online`. A machine named `remote`
   or `local` is meant by the word only while no machine is tagged with that location.
   `pooltime view start --machine @remote` does the same, and so does the phone app (`@remote` in the
   prompt, or "Any remote machine" in its Machine picker; see [mobile.md](mobile.md#where-a-session-goes)).
@@ -884,8 +896,32 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 
 If the fleet refuses the start, the prompt and its pasted images come back to the input.
 
-`Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
-over it. A session whose repo that machine doesn't have is placed automatically instead (the hint line says `any machine (laptop lacks the repo)`). When the machine a
+### Where new sessions start
+
+A session that names no machine starts on a **remote** machine, one whose agent's `location` is
+`remote`, whoever starts it: you from the view, the phone app, Slack or `pooltime view start`, or an
+agent with `fleet_start`. Change that for the whole fleet, from an admin view:
+
+```sh
+pooltime view start-on          # show it
+pooltime view start-on local    # remote, local, or any (whichever has the most headroom)
+```
+
+It is `[fleet] start_on` in the server's `config.toml`. It is a preference: when no machine at that
+location can take the session (none is online, none has the repo or can clone it, or none serves the profile), it starts on
+another, and the hint line says so in amber before you press `Enter`
+(`no remote machine is online: this starts on laptop`). Busy machines don't count as unable. In a
+fleet with all its machines at one location it changes nothing, so tag the laptop with
+`pooltime agent set --location local`. Moves don't use it.
+
+To start one session elsewhere, put `@local`, `@remote` or `@machine` in the prompt. For several,
+`Ctrl+O` lists `@remote`, `@local` (the fleet's default first, marked) and each machine that can start sessions, with
+where it would land and the load; `↑`/`↓` (or `Ctrl+O` again) choose, `Enter` sets, `Esc` cancels.
+The choice is this view's own, remembered for its next run: it never changes the fleet's default, which
+agents, the phone app and other views keep following. The header shows it beside the default
+(`New sessions: @local (default @remote)`). An `@word` in the prompt wins over it. When it can't take
+a session (offline, or without the repo and unable to clone it), that session goes to the default
+instead, said in amber. An `@word` is never swapped for another place: the start is refused. When the machine a
 session would go to doesn't serve the profile the view shows, the hint line says so in amber
 before you press `Enter`. The session is selected in the list once its machine reports it.
 
@@ -967,8 +1003,28 @@ on a port of that session's own:
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
 the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
-images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
-pane) is not linked.
+images, HTML mocks, PDFs and text show in place.
+
+A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
+file on each of them, in answers, lists, quotes, tables, tool calls and their output, and the
+prompt. The view takes the end of one line and the start of the next for one path only when the
+first ends exactly where a full line of that kind of text does (Claude Code leaves 1 column free in
+your messages and in tables, 2 in the prompt, 5 in a tool's output, none elsewhere), the next
+starts where that text wraps to, and the two together would not have fit on a line (Claude Code
+breaks no word that does). Where it can't tell (a whole file name that ends right at the edge over
+a line that starts with another, or text whose first line is scrolled away), it links neither
+rather than the wrong file. The same goes for the rest of a path whose first line is scrolled off
+the top: it keeps its link if you scrolled there from the whole path a few lines at a time, else it
+stays text. One case can't be told apart and links wrongly: a folder's path that happens to fill
+its line exactly, with nothing after it, over a line that starts with a file name of its own
+(`/Users/you/docs/onboarding` over `README.md is new` then links to `…/onboardingREADME.md`). A web
+address broken over lines is linked only when Claude Code links it itself, which it does in
+terminals it knows to show links.
+
+To add a link the view draws those characters again in place, so it does that only where it is
+sure what your terminal shows. After a resize links are back once Claude Code has redrawn the
+screen, and text on the same line after a character that terminals disagree on the width of (some
+emoji) may stay unlinked.
 
 **Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
 picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked
@@ -1360,7 +1416,8 @@ pooltime fleet move --abort fix-login     # give the move up, until it is commit
 pooltime fleet move --abort m0123456789abcdef   # ... by the move's id (its source is offline)
 ```
 
-The session is its id, the start of its id, or its name. `--abort` also takes the move's id (`m`
+The session is its id (or another id it goes by: [below](#a-session-with-more-than-one-id)), the
+start of its id, or its name. `--abort` also takes the move's id (`m`
 and 16 hex digits, printed when the move starts): a session's row is gone while its machine is
 offline. With no target, the server picks the machine by the placement rules
 ([Targeting and grouping](#targeting-and-grouping)) among all online machines that can move
@@ -1407,7 +1464,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    (`409`, with the reason) when the target is the session's own machine, is offline, doesn't serve
    the session's Claude profile, or has an agent without the `move` capability; when either
    machine's agent is too old to move with (it lacks `move_check`, `move_tree` or
-   `move_git_ssh`): "<machine> needs a newer pooltime (update the fleet)", which is also the
+   `move_git_ssh`), or the source's lacks `move_resumed`
+   ([why](#a-session-with-more-than-one-id)): "<machine> needs a newer pooltime (update the fleet)", which is also the
    answer when no machine can take it (no target, `@remote` or `@local`) but such older ones
    could; when either machine's
    Claude Code is outside rewind's tested range (2.1.346 up to, not including, 2.2.0), or the
@@ -1477,8 +1535,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
-4. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
-   Claude Code keeps under the session's id in the profile), the code, the schedules, the
+4. **Stop and pack.** `claude stop`, then one pack file: the conversation the session runs now (its transcript and what
+   Claude Code keeps with it in the profile), the code, the schedules, the
    git-ignored files, and the session's pin, colour and place in its group. From here a failure restarts the
    session on the source. From the stop until the session runs on the target, replies to it are
    refused ("the session is stopped while it moves to mini-1"): one would start it again on the
@@ -1619,6 +1677,36 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    removed"), the marker goes, and the record is forgotten a week later like any other. The server
    also lets go of the copy when the source reports without that move any more (its agent's state
    was wiped) or leaves the fleet (its token revoked).
+
+#### A session with more than one id
+
+A session keeps the id it started with, and the fleet, its job, the refs and a move's records all go
+by that one. The conversation it runs can get another id: after a `/clear`, a resume or, in some
+Claude Code versions, a compaction. (In its job's `state.json` they are `sessionId` and
+`resumeSessionId`; `$CLAUDE_CODE_SESSION_ID` in the session is the second.)
+
+- `pooltime fleet move`, the fleet tools (`fleet_move`, `fleet_stop`, `fleet_remove`, `fleet_tag`)
+  and the session actions of the HTTP API find the session by either.
+- The move takes the conversation the session runs when it stops, with its rewind copies, tasks and
+  tool results, and the rewind copies and tool results kept under the first id (its tasks only when
+  the current conversation has none). On the target it is all filed under the first id, so the
+  session resumes there with the same id and job, whatever it had been cleared or resumed to. The
+  durable schedules made under either id go too.
+- The conversation from before a `/clear` is another one: its transcript stays in the source's
+  profile. When a session comes back to a machine that has it under the same file name, it is kept
+  there under a new id with its tasks and rewind copies, never written over (the agent's log says
+  the id; `claude --resume <id>` opens it).
+- The ids it had before the move keep finding it on the target (kept in the job's folder, in
+  `pooltime-former-ids.json`), also after the next move.
+- When the current conversation's transcript isn't on the source, or the job's file can't be read,
+  the check blocks the move and says so. The first conversation never goes in its place.
+
+Mixed versions: an older source would send the first conversation, not the current one, without
+knowing, so a move from one is refused ("<machine> needs a newer pooltime (update the fleet)"), by
+the fleet server before anything starts (`move_resumed`), or by a newer target before the commit,
+and the session carries on at the source. An older target takes the move as usual; the session is
+then found there by its first id only, and a conversation that machine has under the same file name
+is written over (the machine the session comes from normally has it too).
 
 **Failure notes.** Every failure says what failed and why, with the words of the command that
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
@@ -1763,7 +1851,9 @@ with the commits, whatever it holds.
   quietly, the target would work on without the edit. Take the value out, or unstage a new file
   (it then stays, listed). Commit it only if the value is made up or for tests: commits move as
   they are. A credential the file has in the session's commit already doesn't count, wherever the
-  edit moves it, nor in a file git sees as a rename of one that has it. In a tracked file that is a
+  edit moves it, nor in a file git sees as a rename of one that has it. A rename to a secret's name
+  (`notes.md` to `passwords.md`) with any line added is refused as a new file of that name would be;
+  code, pictures and a JSON, YAML, TOML or XML file (`auth.yml`) are checked by what they hold. In a tracked file that is a
   secret by its name (a committed `.env.test` or `db_password.txt`; not code, pictures, documents
   or test snapshots, nor a JSON, YAML, TOML or XML file such as `locales/en/auth.json`, whose values
   are checked instead), any changed line does, but blank ones and comments.
@@ -1771,7 +1861,9 @@ with the commits, whatever it holds.
   with the same values (below). So is a staged file a `-` line of `.pooltime/move` names: it stays.
 - **A secret that is only staged,** its file deleted or changed on disk since, is listed, and the
   source's worktree stays, since only its index has it. That checkout is then no home for the
-  session: a move back gets a new worktree and leaves the index alone. When the file is marked `skip-worktree` or
+  session: a move back gets a new worktree and leaves the index alone. The same goes for any
+  checkout with a staged version of a file, secret or not, that neither its commit nor the disk
+  has: a return would drop it. When the file is marked `skip-worktree` or
   `assume-unchanged`, git would send the staged version, so a secret in that refuses the move.
 - After the WIP commit is built, the source checks each file in it: it must be unchanged since it was
   looked at (if not, the source looks again, and gives up after three tries), and where git stored
@@ -1797,12 +1889,24 @@ What counts as a secret:
     numbers of 4 digits or more too, but an empty one, a boolean, a whole placeholder such as
     `${VAR}`, `$VAR`, `$(command)` (one with a value written out in it, as in `$(echo …)`, counts),
     `{{ var }}` or `${{ secrets.VAR }}` (one with a default,
-    `${VAR:-dev}`, counts as real), a YAML tag or alias (`!vault x`, `*default`), the name of a
-    secret kept elsewhere (`my-tls-secret`), or exactly a stand-in word or well-known development
-    default such as `changeme`, `xxxx`, `postgres` or `admin`; for a token or key, a non-number of
-    12 characters or more. The first line of a YAML block (`api_key: |`) counts as its value. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
-    `<add key="DbPassword" value="…"/>`) are read the same way;
-  - in code, quoted text set to such a name (`dbPassword = "…"`) with letters and digits. Code and
+    `${VAR:-dev}`, counts as real), a YAML tag or alias (`!vault x`, `!Ref DBPassword2`, `*default`), the name of a
+    secret kept elsewhere (`my-tls-secret`, an `arn:aws:…`, or in YAML `db-password` where the key's name ends in
+    `secret`), or exactly a stand-in word or well-known development
+    default such as `changeme`, `xxxx`, `postgres`, `app` or `admin`; for a token or key, a non-number of
+    12 characters or more. A command that only joins references (`$(echo -n "$USER:$PASS" | base64)`) or
+    names a 1Password item (`$(op read op://…)`) is a placeholder. A value goes on past a `;`
+    (`Password=abc;one`), and a word like a value in the comment beside it counts too. The first line
+    of a YAML block (`api_key: |`) counts as its value. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
+    `<add key="DbPassword" value="…"/>`) are read the same way, but in a translation (in a folder such as
+    `locales`, or named by its language, `de.json`) one word with a capital at its start is the label of a
+    `password` or `new_password` field;
+  - in a Kubernetes `kind: Secret` manifest, any value under `data:` or `stringData:`, whatever its key.
+    Not a certificate, a stand-in, what a template fills in (`{{ .Values.x }}`, a URL without a password of
+    its own) or a value SOPS encrypted. In a manifest over 1 MiB one can be missed;
+  - in a `.txt`, a line that is only such a name and one word (`password: hunter2`; not `PASS: test_login` or
+    `password: required`);
+  - in code, a notebook's (`.ipynb`) too, quoted text set to such a name (`dbPassword = "…"`,
+    `define('DB_PASSWORD', '…')`, `os.Setenv("DB_PASSWORD", "…")`) with letters and digits. Code and
     documents often name a marker such as `-----BEGIN`, so there it counts only with a key after it.
 - **As nothing but a key,** whatever its name or mode: one random-looking word of 32 characters or
   more, or exactly 16, 24, 32, 48 or 64 bytes that are not text. Checksums and ids look the same, so
@@ -1827,7 +1931,7 @@ done, and in the session's first message on the target (its first five).
 **Env files and Deploy.** An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
 file in the checkout. Deploy's keys are shared by name, so before the session is told anything
 the source reads Deploy itself: every key of every such env file must be there with the same
-value as here. A key that is missing or different refuses the move up front, naming the files
+value as here (spaces and line endings at its ends count). A key that is missing or different refuses the move up front, naming the files
 and keys (never a value): save the missing ones in Deploy (`pooltime secrets add Deploy
 --env <file>:<keys>` in the session's checkout; it exits 1 naming those Deploy holds with a
 different value), change a different one in Bitwarden or in the env file, or add a line `-<file>` to `.pooltime/move`
@@ -2325,6 +2429,27 @@ two profiles has two, each written in its own profile. A work profile runs on it
 
 So a profile that does not use the pool stays at `off` until its `max_level` is raised here, and keeps no
 session text unless `store_text = true`.
+
+**What a run may read.** A judge run can only read: files in its own work folder, the session's folder, and
+that session's project folder in the profile (its transcript and memory). Compare and summary runs have no
+tools at all. Every run starts Claude Code with `--restricted`, which refuses a path outside those folders
+even when your settings allow `Read` everywhere, and loads neither your nor the project's settings files,
+and not your own `CLAUDE.md`. No hook of yours runs. From the profile's `settings.json` the agent passes on
+only `env`, what picks the model and the sign-in, `cleanupPeriodDays`, and your `permissions.deny` and `permissions.ask` rules, so what you deny
+stays denied inside those folders too. With a `settings.json` it can't make sense of, or a Claude Code too old
+for `--restricted` (tested with 2.1.355), the run fails and the stall is held for you with "couldn't judge".
+A profile folder whose path has a `..`, a `[` or a backslash fails it too when a rule starts with a single `/`
+(`Read(/x)`, a path beside the settings file): name the folder by a plain path. What is passed on, other than
+`env` without its `PATH`, is in the run's arguments, which other users of the machine can see in its process
+list: the rules, and commands such as `apiKeyHelper`, so keep keys out of those commands themselves.
+An organization's managed settings are not yours to leave out: they, their hooks included, may still apply.
+
+When the agent's `claude` command is a wrapper (a program by another name, or `env` with options such as
+`-u NAME`), runs work only with its folder named by `pooltime agent set --claude-config-dir DIR`, and only when
+the script keeps the `CLAUDE_CONFIG_DIR` it is given (each run checks this for any script, one named `claude`
+too): otherwise a run could sign in as one profile with the rules of another. The rest of the agent needs
+neither. `pooltime agent doctor` names each profile where no run can work for such a reason, or for its
+`settings.json`.
 
 ### What the config does not hold
 
@@ -2991,7 +3116,9 @@ under the home directory (`~/…`).
 
 ## Placement and resources
 
-Without `@machine` or `Ctrl+O`, the server picks the machine. Candidates are machines that:
+Without `@machine` or `Ctrl+O`, the server picks the machine, among those at the fleet's default
+location while one of them can take it ([Where new sessions start](#where-new-sessions-start)).
+Candidates are machines that:
 
 - reported in the last 15 seconds;
 - have the repo (by name or GitHub project), or can clone it from GitHub;
@@ -3061,7 +3188,7 @@ applies the rules above among them (rule `location`).
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
 least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
 machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
-asked for, the only machine that can take it). The view's status
+asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
 
@@ -3150,11 +3277,58 @@ changed for that long. It stays while its session is pinned or not finished, whi
 (the checks above), and while it holds a git repository with commits no remote has. After
 `folder_trash_days` (2) in the trash it is deleted.
 
+**Temporary folders.** What sessions, tests and tools left in `/tmp`, and on macOS in the user's own
+`$TMPDIR` too, long ago. **By default the agent only reports here:** on a remote machine every pass
+logs how many entries it would remove and their size, and deletes nothing. Deleting is a setting of
+its own, `[cleanup] temp_folders = "on"` in that machine's `agent.toml` (restart the agent);
+`mode = "on"` doesn't turn it on. On a `local` machine it is off unless `temp_folders` is set (a
+machine with no `location` counts as remote). The folders are the system's own (`$TMPDIR` as macOS
+defines it, whatever the environment says), and an agent running as root cleans none.
+
+An entry directly in one of them goes only as a whole, and only when all of this holds for it and
+for everything in it:
+
+- it belongs to this user, and for `temp_days` (7, at least 1) nothing in it was written or changed
+  (a time in the future counts as recent). A recent read time keeps it too, but reads often leave
+  none: macOS stamps only the first read after a write, and a `noatime` volume none;
+- no process of this user has it open, mapped or as its working folder (by inode, so another name
+  of the same file counts), no running process has its name anywhere on its command line, and no
+  listed session or transcript written in the last 3 hours works in it;
+- it holds no socket, pipe or device, no lock or pid file, no mount point (on Linux not in any
+  container or sandbox either), no folder a container has mounted (seen on Linux only), no disk image, no git
+  (or jj, hg, svn) checkout or bare repository, nothing marked protected (macOS marks its services'
+  folders so), and no folder that can't be read or changed;
+- it isn't itself a link or a hidden name (but for `.tmpXXXXXX`, the Rust `tempfile` crate's), its
+  name isn't one pooltime, Claude Code, ssh, tmux, launchd, systemd, Docker, emulators or simulators
+  use (nor, while a Gradle or Kotlin daemon runs, one of theirs), and it holds no folder pooltime
+  uses (its data, profiles, repos, the home folder).
+
+Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
+everything. Some uses can't be seen: another user's process (root's too) that has a file of this
+user open without naming it, a program that only remembers a path, and one that only reads a file
+now and then and closes it again; on macOS also a folder given to a container or
+virtual machine, on Linux one that only backs an overlay or a loop device. On
+Linux the few processes the kernel hides from their own user
+(`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over (`sshd` may be
+writing a file someone uploads with `sftp`, which is then recent); any other one keeps everything, and
+so does a `/proc` that hides processes (`hidepid`, `ProtectProc`).
+
+To delete, the agent samples the machine again, checks the entry again and moves it into a private
+`.pooltime-cleanup-…` folder beside it, where no path leads any more. Then it samples and checks once
+more, and deletes it from there or puts it back. Links are never followed. An update waits until
+the pass is done; if the agent is killed in between, the next one puts back what was left there soon
+after it starts, whatever its settings (an entry whose name is taken by then stays in that folder,
+which is never deleted, only counted). What is left of an entry it was already deleting is not put back:
+the next pass that deletes finishes it. A pass spends about a minute looking and two deleting, and a
+little longer to settle what it already moved (one huge entry can take longer); the rest waits for the next one. The cleanup log has
+one line per folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
+with the last report's counts, and `pooltime agent cleanup --dry-run` lists every entry.
+
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
-`build-output`, `caches`, `session-folders`). Every removal and failure is written to
+`build-output`, `caches`, `session-folders`, `temp-folders`). Every removal and failure is written to
 `~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
-that counts what each cleaner kept, by reason.
+that counts what each cleaner kept, by reason, and what one in report mode would have removed.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
@@ -3177,7 +3351,7 @@ Built in (`[cleanup] builtin_caches`, on by default), each only when it exists: 
 `~/Library/Developer/Xcode/DerivedData` (40 GB), Gradle's `~/.gradle/caches/build-cache-1` and each
 transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and cargo's
 `~/.cargo/registry/cache/<registry>` (10 GB). A `[[cleanup.caches]]` entry with the same path sets
-another cap. Nothing else is deleted.
+another cap.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
@@ -3217,10 +3391,13 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   wait for session turns (sessions keep running; only a command changing sessions still holds it
   for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
   Before it restarts, an agent lets the answers its inference relay carries finish (up to 5
-  minutes; new requests wait meanwhile). Restarting an agent does cut its open port tunnels,
-  `pooltime ssh` connections (an `rsync` or `scp` over one stops: use `rsync --partial`
-  for large files, so running it again carries on), uploads in flight and transcript watches; the fleet server's restart cuts every
-  tunnel and ssh connection and briefly breaks brokered MCP calls.
+  minutes; new requests wait meanwhile). Restarting an agent does cut the port tunnels and
+  `pooltime ssh` connections to its machine (an `rsync` or `scp` over one stops), uploads in
+  flight and transcript watches. The command says how many ssh connections it ends and to which
+  machines, `--check` too: to spare a long copy, wait for it, or leave the update to the agents,
+  which [wait for it themselves](#how-an-agent-updates). The fleet server's restart briefly
+  breaks brokered MCP calls; whether it cuts connections depends on how it runs
+  ([below](#ssh-connections-and-restarts)).
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
@@ -3281,6 +3458,11 @@ whenever the server's target changes, and every hour:
   minutes. It looks again just before the restart too: a turn that started during the install
   holds the restart (the new binary stays installed). After 6 hours of waiting it goes ahead
   anyway: restarting the agent never stops a session.
+- **Not mid-copy.** An ssh connection to this machine that is in use holds the update the same
+  way, within the same 6 hours: one running a command without a terminal (`rsync`, `scp`,
+  `sftp`, a build), or a terminal with something typed or shown in the last 10 minutes. A
+  terminal left open doesn't hold it, and neither does a port tunnel. `pooltime fleet update`
+  doesn't wait for any of them.
 - **Not mid-answer.** Last, it lets the answers its inference relay still carries finish (a
   subagent's, or any session's after `pooltime fleet update`), for up to 5 minutes. New requests
   wait in the relay until the agent has restarted. A command or a move that starts meanwhile puts
@@ -3866,7 +4048,9 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   user settings and its `.claude.json` entry alone, so a cloned repo can't approve its own
   servers; trusted, also its shared settings, and its local settings unless git tracks them. For
   `enableAllProjectMcpServers` the most specific of those that sets it decides, the managed
-  settings above all. A server turned off for a project with `/mcp` (`disabledMcpServers`)
+  settings above all. The approval sessions the agent starts get
+  ([above](#2-each-agent)) isn't looked at: approve a server in Claude Code to have it signed in
+  here. A server turned off for a project with `/mcp` (`disabledMcpServers`)
   doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
   `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
   any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
@@ -4637,7 +4821,7 @@ a call to one answers with that pointer.
   [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
-  sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
+  sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
   placed the same way among the machines at that location. The session starts in the same
   profile, shows in `ListAgents` under its name (with ` (<machine>)` added when that name isn't
   unique there, as for any stand-in), and pushes like any other session. The tool's answer
@@ -4697,8 +4881,8 @@ tag of a session no machine has listed for 90 days is forgotten.
 - `fleet_move { to, session }`: moves a session in the same profile to `to` (a machine,
   `@remote` or `@local`; left out, the machine the fleet picks by load), exactly as
   `pooltime fleet move` without `--force`
-  ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
-  moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
+  ([Moving a session](#moving-a-session)). `session` is its id (or another it goes by), job id or
+  exact name; a session moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
   it is left out). It answers once the machines have checked the move (45 seconds for each at
   most; when the call is cancelled before its answer is out and the move is still checking, the
   move is aborted; once the check passed the move is on, and the session hears so from the
@@ -4940,6 +5124,27 @@ agent starts. The server logs open and close as for tunnels. `pooltime view`'s m
 **Revoking.** `pooltime server revoke NAME` also closes NAME's open shells, port tunnels and
 attach streams within 15 seconds, both those it opened and those to it. The commands they ran are
 hung up.
+
+<a id="ssh-connections-and-restarts"></a>**Restarts.** What an update or a restart does to open
+connections:
+
+- **The fleet server in the pool's daemon** (`[fleet] enabled`, run as the service) keeps them:
+  the generation that hands off stays until its last ssh connection or port tunnel ends, for up
+  to 12 hours, while the new one serves everything else. `pooltime service status` counts such
+  generations. They cost only memory; tokens you revoke still close their connections; the
+  machines screen lists only connections the new generation opened. Stopping the service (or
+  its supervisor crashing) ends them.
+- **A standalone fleet server** cuts them all when it restarts: nothing takes over from it.
+- **An agent** ends the connections to its machine when it restarts, so its update
+  [waits for those in use](#how-an-agent-updates). Restarting it by hand
+  (`pooltime agent service`) doesn't wait. The machine a connection comes from may restart its
+  agent freely.
+- **A session move** tries its `rsync` three times, then sends the files through the server.
+- The fleet server and each agent need this version: the first update to it still cuts connections, as the versions
+  before did.
+
+For a copy that must get through, run `rsync --partial` again until it succeeds: it skips the files
+that arrived.
 
 **Large copies.** SSH's own flow control, the agent's pipe (which waits for a slow reader instead
 of dropping it) and the server's splice (one frame of at most 1 MiB held each way) keep memory
@@ -5284,15 +5489,17 @@ pooltime agent set --claude-config-dir /Users/me/.claude-fleet --ssh me@mini-1 \
 pooltime agent run
 ```
 
-Instead of `--claude-config-dir`, a wrapper script works too:
+A wrapper script works too. Name its folder with `--claude-config-dir` all the same, and have the script keep
+the folder it is given, or the Assistant can't run on this machine:
 
 ```sh
 cat > ~/bin/claude-fleet <<'EOF'
 #!/bin/sh
-exec env CLAUDE_CONFIG_DIR="$HOME/.claude-fleet" claude "$@"
+export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude-fleet}"
+exec claude "$@"
 EOF
 chmod +x ~/bin/claude-fleet
-pooltime agent set --claude /Users/me/bin/claude-fleet
+pooltime agent set --claude /Users/me/bin/claude-fleet --claude-config-dir /Users/me/.claude-fleet
 ```
 
 Trust the repo once: `cd ~/git/app`, run Claude Code with that config dir and accept the workspace

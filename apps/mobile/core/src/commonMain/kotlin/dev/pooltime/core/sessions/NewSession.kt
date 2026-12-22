@@ -49,6 +49,13 @@ fun locationChoices(snap: Snapshot): List<String> {
     return MachineLocation.ALL.filter { l -> online.count { it.effectiveLocation == l }.let { it > 0 && it < online.size } }
 }
 
+/**
+ * The location sessions that name no machine start at (`remote` or `local`), or null for any machine.
+ * As on the server, only in a fleet with machines at both, offline ones too.
+ */
+fun defaultLocation(snap: Snapshot): String? =
+    snap.startOn?.takeIf { on -> on in MachineLocation.ALL && MachineLocation.ALL.all { l -> snap.machines.any { it.effectiveLocation == l } } }
+
 /** What `@words` can name: machines, locations, and repos by folder name or GitHub project. */
 class Targets private constructor(
     val machines: List<String>,

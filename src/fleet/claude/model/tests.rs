@@ -1,4 +1,5 @@
 use super::*;
+use crate::fleet::claude::actions::APPROVE_PROJECT_MCP;
 use serde_json::json;
 
 fn strs(v: &[Value]) -> Vec<&str> {
@@ -322,7 +323,10 @@ async fn an_idle_running_session_is_stopped_patched_and_restarted() {
         .set_model(&f.sid, Some("default"), Some("max"))
         .await;
     assert_eq!(got.unwrap(), model_change::APPLIED);
-    assert_eq!(f.flags(), ["--name=n", "--effort", "max"]);
+    assert_eq!(
+        f.flags(),
+        ["--name=n", "--effort", "max", APPROVE_PROJECT_MCP]
+    );
     assert_eq!(
         f.calls_after(2).await,
         ["stop b1b2c3d4", "respawn b1b2c3d4"]
@@ -363,7 +367,10 @@ async fn a_change_mid_turn_waits_for_the_turn_to_end() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(pending_of(&f.sid), None);
-    assert_eq!(f.flags(), ["--name=n", "--model", "opus"]);
+    assert_eq!(
+        f.flags(),
+        ["--name=n", "--model", "opus", APPROVE_PROJECT_MCP]
+    );
     assert_eq!(
         f.calls_after(2).await,
         ["stop c1b2c3d4", "respawn c1b2c3d4"]

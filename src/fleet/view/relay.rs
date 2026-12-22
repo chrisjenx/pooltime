@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use super::escapes::{
     early_query, pieces, reply_kind, whole_len, without_screen_switches, Queries, Replies,
 };
-use super::links::{tail_len, Rewrite, Target};
+use super::links::Target;
 use super::marks::{Mark, Piece, Scanner};
+use super::relink::Relink;
 use crate::fleet::attach::pty::{cloexec_pipe, open_pty, spawn_in_pty, spawn_locked};
 use crate::util::shell_quote;
 
@@ -795,7 +796,7 @@ fn wait_readable(fds: &mut [libc::pollfd], timeout_ms: i32) {
 /// Run `argv` in a fresh PTY, copying `input` to it and its output to `output` until the user
 /// detaches, `←` returns to agent view, or the child ends. `size_from` is the terminal whose size
 /// the PTY follows (re-read when `winch` is set). `links` is where a remote session's file paths
-/// point ([`super::links::Rewrite`]).
+/// point ([`super::relink::Relink`]).
 pub fn run_pty(
     argv: &[String],
     cwd: Option<&Path>,
@@ -1389,6 +1390,8 @@ fn pump(
     let mut left = LeftWatch::default();
     let mut out = Shown::new(output, lead, links);
     out.on_view_screen = on_view_screen;
+    let (rows, cols) = screen.screen().size();
+    out.resize(rows, cols);
     let mut queries = Queries::default();
     let mut replies = Replies::new();
     let mut gate = Gate::default();
@@ -1424,7 +1427,9 @@ fn pump(
         if winch.is_some_and(|w| w.swap(false, Ordering::Relaxed)) {
             if let Some(ws) = size_from.and_then(winsize) {
                 set_size(m, &ws);
-                screen.set_size(dim(ws.ws_row, 24), dim(ws.ws_col, 80));
+                let (rows, cols) = (dim(ws.ws_row, 24), dim(ws.ws_col, 80));
+                screen.set_size(rows, cols);
+                out.resize(rows, cols);
             }
         }
         let mut fds = [
@@ -1444,13 +1449,12 @@ fn pump(
         if notice.is_some() {
             wait = wait.min(NOTICE_EVERY.as_millis() as i32);
         }
-        for due in [replies.due(), out.word_due()].into_iter().flatten() {
+        if let Some(due) = replies.due() {
             let ms = due.saturating_duration_since(Instant::now()).as_millis();
             wait = wait.min(ms.max(1) as i32);
         }
         wait_readable(&mut fds, wait);
         let now = Instant::now();
-        out.flush_word(Some(now))?;
         // An unfinished sequence typed in that waited long enough (a lone Esc) goes on, unless
         // the link is down.
         if let Some(keys) = replies.flush(now, &queries).filter(|_| !unlinked) {
@@ -1920,22 +1924,17 @@ impl LeftWatch {
 /// a synchronized frame of ours is open, the child's own frame markers dropped (they would end
 /// ours early). Only whole escape sequences and UTF-8 characters are passed on: a read that
 /// ends inside one keeps that tail for the next, so a marker of ours always lands between
-/// two (inside one, the terminal would cut it short and print the rest as text). With links,
-/// the word a read ends in is held back too, for [`WORD_WAIT`] at most, so a path cut by a read
-/// is linked whole.
+/// two (inside one, the terminal would cut it short and print the rest as text).
 struct Shown {
     fd: RawFd,
     holding: bool,
     /// While the session is not shown yet: our frame's start and its output so far, written
     /// all at once when the first hold ends.
     pending: Option<Vec<u8>>,
-    /// An unfinished escape sequence or UTF-8 character held back from the last read, or the
-    /// word it ended in (see `word_since`).
+    /// An unfinished escape sequence or UTF-8 character held back from the last read.
     carry: Vec<u8>,
-    /// Since when `carry` is a word held back for the links.
-    word_since: Option<Instant>,
     cap: Capture,
-    links: Option<Rewrite>,
+    links: Option<Relink>,
     /// See [`Hold::on_view_screen`].
     on_view_screen: bool,
 }
@@ -1948,9 +1947,8 @@ impl Shown {
             holding: hold.is_some(),
             pending: hold.map(|lead| [SYNC_BEGIN, lead].concat()),
             carry: Vec::new(),
-            word_since: None,
             cap: Capture::open(),
-            links: links.cloned().map(Rewrite::new),
+            links: links.map(|t| Relink::new(t.clone(), dim(24, 24), dim(80, 80))),
             on_view_screen: false,
         }
     }
@@ -1962,20 +1960,10 @@ impl Shown {
         }
     }
 
-    /// When a word held back must go out unfinished.
-    fn word_due(&self) -> Option<Instant> {
-        self.word_since.map(|t| t + WORD_WAIT)
-    }
-
-    /// Show a held-back word that no read finished in time (`now` none: whatever its age).
-    fn flush_word(&mut self, now: Option<Instant>) -> io::Result<()> {
-        match self.word_due() {
-            Some(due) if now.is_none_or(|now| now >= due) => {
-                self.word_since = None;
-                let word = std::mem::take(&mut self.carry);
-                self.show(word)
-            }
-            _ => Ok(()),
+    /// The terminal's size.
+    fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
+        if let Some(r) = self.links.as_mut() {
+            r.resize(rows, cols);
         }
     }
 
@@ -2010,7 +1998,9 @@ impl Shown {
         self.pending = Some([SYNC_BEGIN, lead].concat());
         self.holding = true;
         self.carry.clear();
-        self.word_since = None;
+        if let Some(r) = self.links.as_mut() {
+            r.restart();
+        }
     }
 
     /// Draw `bytes` of our own over what is on the terminal now (not into a frame held back),
@@ -2031,17 +2021,6 @@ impl Shown {
         if buf.len() - whole <= CARRY_MAX {
             self.carry = buf.split_off(whole);
         }
-        // A word still growing keeps the time it was first held: output that dribbles in
-        // without a space waits [`WORD_WAIT`] at most, not until it stops.
-        let held = self.word_since.take();
-        if self.carry.is_empty() && self.links.is_some() {
-            let word = tail_len(&buf);
-            if word > 0 {
-                let growing = held.is_some() && word == buf.len();
-                self.carry = buf.split_off(buf.len() - word);
-                self.word_since = Some(held.filter(|_| growing).unwrap_or_else(Instant::now));
-            }
-        }
         self.show(buf)
     }
 
@@ -2055,7 +2034,8 @@ impl Shown {
             buf
         };
         let shown = if self.holding {
-            self.point(&strip_seqs(&buf, &[SYNC_BEGIN, SYNC_END]))
+            // After: the child's markers say when its frame is whole.
+            strip_seqs(&self.point(&buf), &[SYNC_BEGIN, SYNC_END])
         } else {
             self.point(&buf)
         };
@@ -2086,17 +2066,8 @@ impl Shown {
     }
 }
 
-impl Drop for Shown {
-    /// However the relay ends (the child leaving, a detach, `←`), a word held back is shown.
-    fn drop(&mut self) {
-        let _ = self.flush_word(None);
-    }
-}
-
 /// Longest unfinished escape sequence [`Shown`] holds back for the next read.
 const CARRY_MAX: usize = 64 * 1024;
-/// Longest [`Shown`] holds back the word a read ended in, waiting for the rest of it.
-const WORD_WAIT: Duration = Duration::from_millis(15);
 
 /// Whether a synchronized frame was open and `until` no longer keeps it open; records the close.
 fn hold_ended(holding: &mut bool, until: Option<Instant>) -> bool {
@@ -3481,9 +3452,8 @@ mod tests {
         assert_eq!(w.phase, Phase::Attaching);
     }
 
-    /// A remote session's path cut by a read is linked whole: the word a read ends in waits for
-    /// the next read, or goes out as it is after [`WORD_WAIT`]. A local session's output (no
-    /// links) is never held back or changed.
+    /// A remote session's path cut by a read is linked once the rest is there, and nothing of it
+    /// waits for that. A local session's output (no links) is never held back or changed.
     #[test]
     fn a_path_cut_between_reads_is_linked_whole() {
         let p = pipe();
@@ -3493,28 +3463,22 @@ mod tests {
         };
         let mut out = Shown::new(p.w.as_raw_fd(), None, Some(&target));
         out.pass(b"see /Users/me/no").unwrap();
-        assert!(out.word_due().is_some());
-        out.pass(b"tes.md and \x1b]8;id=1;docs/").unwrap();
-        out.pass(b"x.md\x07x\x1b]8;;\x07 then ").unwrap();
-        out.pass(b"to\x1b[3Gsummary.m").unwrap();
-        out.flush_word(Some(Instant::now())).unwrap();
-        assert!(out.word_due().is_some(), "not yet due");
-        out.flush_word(Some(Instant::now() + WORD_WAIT)).unwrap();
-        assert!(out.word_due().is_none());
+        out.pass(b"tes.md \xe2\x80").unwrap();
+        out.pass(b"\xa6 and").unwrap();
+        out.pass(b" more").unwrap();
         drop(out);
         drop(p.w);
         assert_eq!(
             String::from_utf8(read_all(p.r)).unwrap(),
-            "see \x1b]8;;http://127.0.0.1:9/t/mini/s/Users/me/notes.md\x1b\\/Users/me/notes.md\
-             \x1b]8;;\x1b\\ and \x1b]8;id=1;http://127.0.0.1:9/t/mini/s/Users/me/app/docs/x.md\x07x\
-             \x1b]8;;\x07 then to\x1b[3Gsummary.m"
+            "see /Users/me/notes.md \x1b[?2026h\x1b[1;5H\x1b[0m\
+             \x1b]8;id=pt0;http://127.0.0.1:9/t/mini/s/Users/me/notes.md\x1b\\/Users/me/notes.md\
+             \x1b]8;;\x1b\\\x1b[1;24H\x1b[0m\x1b[?2026l… and more"
         );
 
         let p = pipe();
         let mut out = Shown::new(p.w.as_raw_fd(), None, None);
         let raw = b"see /Users/me/no\x1b]8;;file:///Users/me/x.md\x1b\\x\x1b]8;;\x1b\\ docs/a.md";
         out.pass(&raw[..16]).unwrap();
-        assert!(out.word_due().is_none(), "nothing held back without links");
         out.pass(&raw[16..]).unwrap();
         drop(out);
         drop(p.w);
@@ -3525,35 +3489,41 @@ mod tests {
         );
     }
 
-    /// Output that dribbles in without a space is held [`WORD_WAIT`] from its first byte, not
-    /// from its latest.
+    /// While a session is held back its frames' ends still say when to link, but no marker of
+    /// theirs or of the links ends our own frame; an attach got back starts on a clear screen.
     #[test]
-    fn a_word_that_keeps_growing_is_not_held_longer() {
+    fn a_held_session_is_linked_inside_our_frame() {
         let p = pipe();
         let target = Target {
             base: Some("http://127.0.0.1:9/t/mini/s".into()),
             cwd: "/Users/me/app".into(),
         };
-        let mut out = Shown::new(p.w.as_raw_fd(), None, Some(&target));
-        out.pass(b"progress .").unwrap();
-        let first = out.word_due().unwrap();
-        out.pass(b"..").unwrap();
-        assert_eq!(out.word_due(), Some(first), "still growing: same deadline");
-        out.pass(b" a.b").unwrap();
-        assert!(out.word_due().unwrap() >= first, "a new word: held anew");
+        let mut out = Shown::new(p.w.as_raw_fd(), Some(b"<lead>"), Some(&target));
+        out.pass(b"\x1b[?2026h/tmp/a").unwrap();
+        out.pass(b".md\x1b[?2026l").unwrap();
+        out.pass(b"\r\n/tmp/b.md").unwrap();
+        out.end_unless(None).unwrap();
+        out.rehold(b"<again>");
+        out.pass(b"/tmp/a.md").unwrap();
+        out.end_unless(None).unwrap();
         drop(out);
         drop(p.w);
-        assert_eq!(
-            read_all(p.r),
-            b"progress ... a.b",
-            "the drop shows what was held"
+        let got = String::from_utf8(read_all(p.r)).unwrap();
+        let (first, again) = got.split_once("<again>").unwrap();
+        assert_eq!(first.matches("\x1b[?2026h").count(), 2, "{first:?}");
+        assert_eq!(first.matches("\x1b[?2026l").count(), 1, "{first:?}");
+        assert_eq!(first.matches("\x1b]8;id=").count(), 2, "{first:?}");
+        assert!(
+            again.starts_with("/tmp/a.md\x1b[1;1H\x1b[0m\x1b]8;id=pt0;"),
+            "linked anew: {again:?}"
         );
+        assert!(again.ends_with("\x1b[?2026l"));
     }
 
     /// End to end through a PTY: a path the child prints and then stops on is shown within a
     /// moment, with nothing more from the child or the user.
     #[test]
-    fn a_held_word_reaches_the_terminal_without_more_output() {
+    fn an_unfinished_path_reaches_the_terminal_without_more_output() {
         let target = Target {
             base: Some("http://127.0.0.1:9/t/mini/s".into()),
             cwd: "/Users/me/app".into(),

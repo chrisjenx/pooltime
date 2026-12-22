@@ -2431,6 +2431,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 sessions_root: cfg
                     .cleanup
                     .sessions_root_in(crate::config::home_dir().as_deref()),
+                temp: agent::cleanup::temp::setup(
+                    &cfg,
+                    Some(&home),
+                    profiles.all().iter().map(|p| p.dir.clone()).collect(),
+                    &agent::runner::state_dir(&cfg),
+                ),
                 log: Some(log_path),
             };
             let pass = agent::cleanup::run_once(

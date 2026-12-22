@@ -23,7 +23,7 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
-use crate::fleet::proto::{capability, effective_location, Automated, Command};
+use crate::fleet::proto::{capability, effective_location, placement_rule, Automated, Command};
 use crate::fleet::server::peers;
 use crate::fleet::server::FleetState;
 
@@ -126,7 +126,8 @@ fn initialize(params: &Value) -> Value {
         "serverInfo": { "name": "pooltime-fleet", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "The pooltime fleet: fleet_machines lists the machines serving this \
             Claude Code profile (role, load, whether they take starts); fleet_start starts a new \
-            session in a project on one of them (or one the fleet server picks). A started \
+            session in a project, where the user's setting says (a remote machine unless they \
+            changed it) or on the machine you name. A started \
             session shows in ListAgents and takes SendMessage like any other: address a session \
             on another machine by the exact name ListAgents prints (it adds the machine in \
             brackets only when the name isn't unique), and after a \"not delivered\" notice list \
@@ -144,14 +145,14 @@ fn tools() -> Value {
     json!({ "tools": [
         {
             "name": "fleet_start",
-            "description": "Start a new Claude Code session on a fleet machine (in this same profile): what the user means by a new, another, different or separate session (a subagent, worker or background agent is an agent inside your own session instead: not this tool). It runs `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the session's name (ListAgents adds the machine in brackets when that name isn't unique).",
+            "description": "Start a new Claude Code session on a fleet machine (in this same profile): what the user means by a new, another, different or separate session (a subagent, worker or background agent is an agent inside your own session instead: not this tool). It runs `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out: the session then starts where the user's setting says (a remote machine unless they changed it). Pass @local only when the user asks for their own machine or wants to watch it there, and a machine's name only when they name one or the work needs that machine (your own included). Answers the machine, the session id and the session's name (ListAgents adds the machine in brackets when that name isn't unique).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "The project as owner/repo[/subdir] (from `git remote get-url origin`), or a repo name the fleet knows" },
                     "prompt": { "type": "string", "description": "What the new session should do" },
                     "name": { "type": "string", "description": "A short name for the session (default: from the prompt)" },
-                    "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the server picks. An automated session takes only a remote one" },
+                    "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the user's setting (remote unless they changed it). An automated session takes only a remote one" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
                     "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
                     "automated": { "type": "boolean", "description": "Tag it automated (see fleet_tag): for a session you start on a schedule or for an outside event, not because the user asked for it" },
@@ -398,7 +399,7 @@ fn is_local(state: &FleetState, machine: &str) -> bool {
             .registry()
             .report_of(m)
             .is_some_and(|r| effective_location(r) == MachineLocation::Local),
-        Target::Auto => false,
+        Target::Auto | Target::Prefer(_) => false,
     }
 }
 
@@ -544,6 +545,13 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         .map(|s| s.name.trim().to_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or(name);
+    let fallback = match &out.placement {
+        Some(p) if p.rule == placement_rule::LOCATION_FALLBACK => {
+            let at = state.registry().start_on().as_str();
+            format!(", since no {at} machine could take it")
+        }
+        _ => String::new(),
+    };
     // Whether another machine's session shows with its machine depends on the names on the
     // caller's machine, which the server doesn't know: no promise of the exact form.
     let shown = if out.machine == caller {
@@ -557,7 +565,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     };
     text(
         format!(
-            "Started \"{name}\" on {} (session {id}). {shown}{tagged}",
+            "Started \"{name}\" on {} (session {id}){fallback}. {shown}{tagged}",
             out.machine
         ),
         false,
@@ -607,22 +615,26 @@ impl From<Missing> for String {
     }
 }
 
-/// The live session in `profile` that `name` names: its session id, its job id, or its exact
+/// The live session in `profile` that `name` names: its session id (or another it goes by, such
+/// as `$CLAUDE_CODE_SESSION_ID` in one that was cleared or resumed), its job id, or its exact
 /// name (one session only).
 fn find_session(
     state: &FleetState,
     profile: &str,
     name: &str,
 ) -> Result<crate::fleet::proto::FleetSession, Missing> {
-    let rows: Vec<_> = state
-        .snapshot()
+    let snap = state.snapshot();
+    let rows: Vec<_> = snap
         .sessions
         .into_iter()
         .filter(|s| in_profile(state, s, profile))
         .collect();
-    if let Some(s) = rows
-        .iter()
-        .find(|s| s.info.session_id == name || (!s.info.job_id.is_empty() && s.info.job_id == name))
+    let by_job = || {
+        rows.iter()
+            .find(|s| !s.info.job_id.is_empty() && s.info.job_id == name)
+    };
+    if let Some(s) =
+        crate::fleet::server::registry::named(&rows, &snap.offline_sessions, name).or_else(by_job)
     {
         return Ok(s.clone());
     }
@@ -1220,6 +1232,7 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();
@@ -2014,12 +2027,15 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();
         let mut m1 = machine(&caps, true);
         let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
         s.cwd = "/Users/me/git/app".into();
+        // It was cleared since it started: its $CLAUDE_CODE_SESSION_ID is another one.
+        s.other_ids = vec!["s-now".into()];
         m1.sessions = vec![s];
         m1.cc_version = Some(version.clone());
         let mut m2 = machine(&caps, true);
@@ -2036,8 +2052,8 @@ mod tests {
         m3.cc_version = Some(version);
         {
             let mut reg = state.registry();
-            reg.report("mini-1", m1, Instant::now());
-            reg.report("mini-2", m2, Instant::now());
+            reg.report("mini-1", m1.clone(), Instant::now());
+            reg.report("mini-2", m2.clone(), Instant::now());
             reg.report("mini-3", m3, Instant::now());
         }
         // To a machine too old to move with: refused, naming it (an error when moving; a
@@ -2055,6 +2071,23 @@ mod tests {
                 "{r}"
             );
         }
+        // From a machine that can't tell which conversation a session runs: refused too, as it
+        // may send an old one. The other way round is fine: any target takes the pack.
+        let all = m1.capabilities.clone();
+        m1.capabilities.retain(|c| c != capability::MOVE_RESUMED);
+        state
+            .registry()
+            .report("mini-1", m1.clone(), Instant::now());
+        let r = move_call(&state, &laptop, json!({"to": "mini-2", "session": "s-now"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).contains("mini-1 needs a newer pooltime (update the fleet)"),
+            "{r}"
+        );
+        m1.capabilities = all;
+        m2.capabilities.retain(|c| c != capability::MOVE_RESUMED);
+        state.registry().report("mini-1", m1, Instant::now());
+        state.registry().report("mini-2", m2, Instant::now());
         // Both minis answer the survey and the check (nothing blocks), so the move starts.
         {
             use crate::fleet::proto::{Command, CommandResult, MoveSurvey};
@@ -2075,13 +2108,16 @@ mod tests {
                 ..Default::default()
             });
         }
-        let r = move_call(
-            &state,
-            &laptop,
-            json!({"to": "mini-2", "session": "s-1111"}),
-        )
-        .await;
+        let r = move_call(&state, &laptop, json!({"to": "mini-2", "session": "s-now"})).await;
         assert_eq!(r["isError"], false, "{r}");
+        let moved: Vec<String> = state
+            .moves()
+            .by_session("s-1111")
+            .iter()
+            .map(|m| m.session_id.clone())
+            .collect();
+        // (Its refused dry run above, and this one.)
+        assert_eq!(moved.len(), 2, "the move goes by the session's first id");
         let t = result_text(&r);
         assert!(
             t.starts_with("Moving \"watch slack\" from mini-1 to mini-2 (move m"),
@@ -2135,6 +2171,7 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();
@@ -2210,6 +2247,7 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();
@@ -2291,6 +2329,7 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();

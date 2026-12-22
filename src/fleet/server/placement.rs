@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::fleet::proto::{
     capability, effective_location, placement_rule, valid_github_project, ActivityKind,
-    MachineLocation, MachineReport, MachineRole, Placement, SessionInfo, SessionState,
+    MachineLocation, MachineReport, MachineRole, Placement, SessionInfo, SessionState, StartOn,
 };
 
 /// Capacity of a machine whose agent says neither `capacity` nor `max_sessions`.
@@ -56,6 +56,9 @@ pub enum Target<'a> {
     Machine(&'a str),
     /// The rules pick among the machines at this location (`@remote` / `@local`).
     Location(MachineLocation),
+    /// The rules pick at this location while a machine there can take it, else among them all
+    /// (the fleet's default, `[fleet] start_on`).
+    Prefer(MachineLocation),
 }
 
 /// The target a request's `machine` names: `@remote` or `@local` (any case) is a location,
@@ -66,6 +69,26 @@ pub fn parse_target(s: Option<&str>) -> Target<'_> {
         Some(m) if m.eq_ignore_ascii_case("@remote") => Target::Location(MachineLocation::Remote),
         Some(m) if m.eq_ignore_ascii_case("@local") => Target::Location(MachineLocation::Local),
         Some(m) => Target::Machine(m),
+    }
+}
+
+/// Where a session that names no machine goes under `on`, in a fleet whose machines (offline
+/// ones too) are at `known`. A preference needs machines at both locations: with all of them at
+/// one there is nothing to prefer, and nothing to say about it.
+pub fn default_target(
+    on: StartOn,
+    known: impl IntoIterator<Item = MachineLocation>,
+) -> Target<'static> {
+    let (mut local, mut remote) = (false, false);
+    for l in known {
+        match l {
+            MachineLocation::Local => local = true,
+            MachineLocation::Remote => remote = true,
+        }
+    }
+    match on.location() {
+        Some(l) if local && remote => Target::Prefer(l),
+        _ => Target::Auto,
     }
 }
 
@@ -421,6 +444,18 @@ fn explain(
             );
             &location_what
         }
+        placement_rule::LOCATION_FALLBACK => {
+            // It only lands on the other location's machine.
+            location_what = format!(
+                "no {} machine can take it",
+                match effective_location(c.report) {
+                    MachineLocation::Local => MachineLocation::Remote,
+                    MachineLocation::Remote => MachineLocation::Local,
+                }
+                .as_str()
+            );
+            &location_what
+        }
         placement_rule::ONLY_CHOICE => "the only machine that can take it",
         placement_rule::KEPT_OFF_LIGHT => "heavy project kept off the light machines",
         placement_rule::LIGHT_PREFERRED => "light project on a light machine",
@@ -494,7 +529,8 @@ fn explain(
 /// Pick the machine for `req.repo`, and say why. A requested machine is used as is when it
 /// qualifies (online, has the repo, can dispatch), with a warning when it is over capacity or
 /// short of memory. A location (`@remote` / `@local`) keeps only the online machines there,
-/// then follows the rules below with the rule `location`. Otherwise, among the online machines
+/// then follows the rules below with the rule `location`. A preferred location does the same
+/// while a machine there can take it, and is no limit when none can. Otherwise, among the online machines
 /// that can dispatch and have the repo or can clone it (a machine new to the fleet takes work
 /// before anyone sets its repos up):
 ///
@@ -509,6 +545,24 @@ fn explain(
 pub fn choose(
     candidates: &[Candidate<'_>],
     req: &Request<'_>,
+) -> Result<Placement, PlacementError> {
+    if let Target::Prefer(location) = req.requested {
+        let at = |requested| choose(candidates, &Request { requested, ..*req });
+        return match at(Target::Location(location)) {
+            Err(PlacementError::NoLocation { .. } | PlacementError::NoLocationRepo { .. }) => {
+                choose_by_rules(candidates, req, Some(placement_rule::LOCATION_FALLBACK))
+            }
+            placed => placed,
+        };
+    }
+    choose_by_rules(candidates, req, None)
+}
+
+/// [`choose`] by the rules; `rule` is said to be why when given.
+fn choose_by_rules(
+    candidates: &[Candidate<'_>],
+    req: &Request<'_>,
+    rule: Option<&str>,
 ) -> Result<Placement, PlacementError> {
     let repo = req.repo;
     let clonable = clone_source(candidates, repo).is_some();
@@ -561,7 +615,7 @@ pub fn choose(
             }
             able
         }
-        Target::Auto => {
+        Target::Auto | Target::Prefer(_) => {
             let takers: Vec<&Candidate<'_>> = candidates
                 .iter()
                 .filter(|c| c.online && takes(c.report))
@@ -636,7 +690,9 @@ pub fn choose(
     let mut tied: Vec<&Scored<'_>> = scored.iter().filter(|s| s.score - best < 1e-9).collect();
     tied.sort_by(|a, b| a.c.name.cmp(b.c.name));
     let won = tied[req.round_robin % tied.len()];
-    let rule = if matches!(req.requested, Target::Location(_)) {
+    let rule = if let Some(rule) = rule {
+        rule
+    } else if matches!(req.requested, Target::Location(_)) {
         placement_rule::LOCATION
     } else if all_pressed && !only {
         placement_rule::ALL_UNDER_PRESSURE
@@ -1372,6 +1428,77 @@ mod tests {
         let plain = report(&["app"], &["dispatch"]);
         let m = [("laptop", &laptop, true), ("mini-1", &plain, true)];
         assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-1");
+    }
+
+    #[test]
+    fn the_default_prefers_a_location_only_in_a_fleet_with_both() {
+        use MachineLocation::{Local, Remote};
+        assert_eq!(
+            default_target(StartOn::Remote, [Local, Remote]),
+            Target::Prefer(Remote)
+        );
+        assert_eq!(
+            default_target(StartOn::Local, [Remote, Local]),
+            Target::Prefer(Local)
+        );
+        for (on, known) in [
+            (StartOn::Any, vec![Local, Remote]),
+            (StartOn::Remote, vec![Local, Local]),
+            (StartOn::Remote, vec![Remote]),
+            (StartOn::Local, vec![Remote]),
+            (StartOn::Remote, vec![]),
+        ] {
+            assert_eq!(default_target(on, known.clone()), Target::Auto, "{known:?}");
+        }
+    }
+
+    #[test]
+    fn a_preferred_location_is_used_while_a_machine_there_can_take_it() {
+        let laptop = at(&report(&["app"], &["dispatch"]), MachineLocation::Local);
+        let mut mini = at(&report(&["app"], &["dispatch"]), MachineLocation::Remote);
+        run(&mut mini, "app", 9);
+        let elsewhere = report(&["other"], &["dispatch"]);
+        let too_old = report(&["app"], &[]);
+        let prefer = |mini: &MachineReport, online| {
+            let c = [("laptop", &laptop, true), ("mini-1", mini, online)].map(
+                |(name, report, online)| Candidate {
+                    name,
+                    report,
+                    online,
+                    pending: 0.0,
+                },
+            );
+            choose(
+                &c,
+                &Request {
+                    repo: "app",
+                    requested: Target::Prefer(MachineLocation::Remote),
+                    weights: &Weights::new(),
+                    round_robin: 0,
+                },
+            )
+            .unwrap()
+        };
+        // Also over capacity, next to an idle laptop.
+        let p = prefer(&mini, true);
+        assert_eq!(
+            (p.machine.as_str(), p.rule.as_str()),
+            ("mini-1", "location")
+        );
+        // Offline, without the repo (and no way to clone it), or unable to start one.
+        for (m, online) in [(&mini, false), (&elsewhere, true), (&too_old, true)] {
+            let p = prefer(m, online);
+            assert_eq!(
+                (p.machine.as_str(), p.rule.as_str()),
+                ("laptop", "location_fallback")
+            );
+            assert!(
+                p.summary
+                    .starts_with("laptop: no remote machine can take it · "),
+                "{}",
+                p.summary
+            );
+        }
     }
 
     #[test]

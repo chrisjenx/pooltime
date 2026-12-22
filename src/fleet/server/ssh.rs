@@ -6,7 +6,7 @@
 //!
 //! [`Command::OpenShell`]: crate::fleet::proto::Command::OpenShell
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use axum::extract::ws::WebSocketUpgrade;
@@ -150,7 +150,7 @@ pub async fn hosts(
 
 /// An SSH connection shown in snapshots while this lives.
 pub struct Shown {
-    state: Arc<FleetState>,
+    state: Weak<FleetState>,
     id: String,
 }
 
@@ -165,7 +165,7 @@ impl Shown {
             },
         );
         Shown {
-            state: state.clone(),
+            state: Arc::downgrade(state),
             id: id.to_owned(),
         }
     }
@@ -173,7 +173,9 @@ impl Shown {
 
 impl Drop for Shown {
     fn drop(&mut self) {
-        self.state.registry().ssh_closed(&self.id);
+        if let Some(state) = self.state.upgrade() {
+            state.registry().ssh_closed(&self.id);
+        }
     }
 }
 
