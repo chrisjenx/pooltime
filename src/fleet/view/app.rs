@@ -197,8 +197,9 @@ pub struct MovePick {
 pub struct PlacePick {
     /// As [`App::place`].
     pub on: Option<String>,
-    /// A peek box was open: it opens again, with its half-typed reply, once this closes.
-    peek: bool,
+    /// The session whose peek box was open: it opens again, with its half-typed reply, once
+    /// this closes, while that session is still the selected one.
+    peek: Option<String>,
 }
 
 /// Where the next new session goes ([`App::destination`]).
@@ -2583,8 +2584,12 @@ impl App {
         }
         self.place_pick = Some(PlacePick {
             on: self.place.clone(),
-            peek: std::mem::take(&mut self.peek),
+            peek: self
+                .selected_session()
+                .filter(|_| self.peek)
+                .map(|s| s.info.session_id.clone()),
         });
+        self.peek = false;
         self.help = false;
     }
 
@@ -2700,7 +2705,13 @@ impl App {
 
     fn close_place_pick(&mut self) {
         if let Some(pick) = self.place_pick.take() {
-            self.peek = pick.peek;
+            let selected = self.selected_session().map(|s| &s.info.session_id);
+            self.peek = pick.peek.is_some() && pick.peek.as_ref() == selected;
+            if pick.peek.is_some() && !self.peek {
+                // Written to another session than the one selected now.
+                self.reply.clear();
+                self.reply_images.clear();
+            }
         }
     }
 

@@ -11265,4 +11265,15 @@ fn closing_the_ctrl_o_picker_keeps_what_was_typed() {
     press(&mut a, KeyCode::Esc);
     assert!(a.peek);
     assert_eq!(a.reply.text, "y");
+    // Not on another row: the reply was for the session it was typed to.
+    ctrl_o(&mut a);
+    let was = a.selected.clone();
+    a.selected = a
+        .snap
+        .sessions
+        .iter()
+        .map(|s| super::model::RowId::session(&s.info.session_id))
+        .find(|id| Some(id) != was.as_ref());
+    press(&mut a, KeyCode::Esc);
+    assert!(!a.peek && a.reply.is_empty());
 }
