@@ -155,6 +155,23 @@ class ProfilesTest {
     }
 
     @Test
+    fun automated_sessions_are_in_no_count_and_start_folded_but_a_search_opens_them() = runTest {
+        val tagged = twoProfiles.copy(sessions = twoProfiles.sessions.map { it.copy(automated = dev.pooltime.core.proto.Automated()) })
+        assertEquals(listOf(0 to 0, 0 to 0), profileCounts(tagged).map { it.needYou to it.working })
+        val vm = sessionsVm(tagged)
+        assertEquals(0, vm.needYouBadge.value)
+        val key = "group:Automated"
+        assertEquals(listOf(key), vm.ui.value.sections.map { it.key })
+        assertTrue(key in vm.ui.value.collapsed)
+        vm.setQuery("s:working")
+        runCurrent()
+        assertTrue(key !in vm.ui.value.collapsed)
+        vm.setQuery("")
+        runCurrent()
+        assertTrue(key in vm.ui.value.collapsed)
+    }
+
+    @Test
     fun counts_per_profile() = runTest {
         // The old agent's waiting session shows under both filters, so both count it.
         assertEquals(

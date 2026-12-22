@@ -262,6 +262,10 @@ class FleetApi(
     suspend fun pin(sessionId: String, pinned: Boolean) =
         command("/sessions/${seg(sessionId)}/pin", buildJsonObject { put("pinned", pinned) }.toString())
 
+    /** Tag the session automated, or untag it (servers with [dev.pooltime.core.proto.ServerCapability.AUTOMATED]). */
+    suspend fun setAutomated(sessionId: String, automated: Boolean): CommandOutcome =
+        command("/sessions/${seg(sessionId)}/automated", buildJsonObject { put("automated", automated) }.toString())
+
     suspend fun rename(sessionId: String, name: String): CommandOutcome {
         require(name.isNotBlank()) { "a session name cannot be empty" }
         return command("/sessions/${seg(sessionId)}/rename", buildJsonObject { put("name", name.trim()) }.toString())

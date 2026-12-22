@@ -72,12 +72,20 @@ class ProtocolFixturesTest {
     fun snapshotGroupsLikeTheTerminalView() {
         val secs = sections(snap)
         assertEquals(
-            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Offline),
+            listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Automated, Group.Offline),
             secs.map { it.group },
         )
         assertEquals(snap.sessions.size + snap.offlineSessions.size, secs.sumOf { it.sessions.size })
         assertTrue(secs[0].sessions.all { groupOf(it) == Group.Pinned })
         assertTrue(snap.sessions.all { prsOf(it).size >= it.prs.size })
+    }
+
+    @Test
+    fun snapshotAutomatedTagParses() {
+        val tagged = snap.sessions.single { it.automated != null }
+        assertEquals("feedback item", tagged.name)
+        assertEquals("chat", tagged.automated?.waitingOn)
+        assertEquals(null, tagged.automated?.kept)
     }
 
     @Test

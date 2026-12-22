@@ -6,7 +6,7 @@ decisions: [the spec](specs/2026-12-11-mobile-app.md).
 
 | Tab | What | Needs |
 |---|---|---|
-| Sessions | every Claude Code session on every machine, live; start, stop, remove, pin, rename | a view token |
+| Sessions | every Claude Code session on every machine, live; start, stop, remove, pin, rename, mark automated (those list in a folded group of their own) | a view token |
 | Session | its whole conversation, streamed live: tool calls as cards (commands and output, edit diffs, todos, subagents), questions and plans answered with taps, a composer with `/` commands, `@` files and photos, linked files opened in place | a view token; the session's machine on pooltime with transcripts (older ones show the peek) |
 | Chat | Claude-app style chat through your pool: answers stream in as markdown with code blocks, a model picker, stop, photos, copy and share, regenerate, edit and resend; conversations stay on the phone | an admin token (`add-view --admin`); the fleet server running inside `pooltime serve` |
 | Pool | the pool at a glance: will it last the week, what needs you, each account's 5-hour and 7-day use | an admin token; the fleet server running inside `pooltime serve` |

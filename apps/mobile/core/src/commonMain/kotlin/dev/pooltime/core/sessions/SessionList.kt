@@ -22,6 +22,8 @@ enum class Group(val title: String) {
     Idle("Idle"),
     /** Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed. */
     Scheduled("Scheduled"),
+    /** Tagged automated, whatever it is doing: apart from the owner's own sessions. */
+    Automated("Automated"),
     /** On a machine that went offline ([Snapshot.offlineSessions]): last, in either view. */
     Offline("Offline"),
 }
@@ -78,8 +80,27 @@ fun activityLabel(s: FleetSession): String? {
     }
 }
 
-/** The group a session is listed in: pinned ones first whatever their state. */
-fun groupOf(s: FleetSession): Group = if (s.pinned) Group.Pinned else stateGroup(s)
+/**
+ * The group a session is listed in: pinned ones first whatever their state, and automated ones
+ * together, even while they wait for an answer (it comes from elsewhere).
+ */
+fun groupOf(s: FleetSession): Group = when {
+    s.pinned -> Group.Pinned
+    s.automated != null -> Group.Automated
+    else -> stateGroup(s)
+}
+
+/** How many of [rows] are in each state (`2 waiting · 5 working`), for the Automated group's header. */
+fun inside(rows: List<FleetSession>): String {
+    val by = rows.groupingBy { stateGroup(it) }.eachCount()
+    return listOf(
+        Group.NeedsInput to "waiting",
+        Group.Working to "working",
+        Group.Completed to "completed",
+        Group.Idle to "idle",
+        Group.Scheduled to "scheduled",
+    ).mapNotNull { (g, what) -> by[g]?.let { "$it $what" } }.joinToString(" · ")
+}
 
 data class Counts(
     val blocked: Int = 0,
@@ -87,6 +108,8 @@ data class Counts(
     val completed: Int = 0,
     val idle: Int = 0,
     val scheduled: Int = 0,
+    /** Listed under Automated, and in none of the others. */
+    val automated: Int = 0,
 )
 
 fun counts(snap: Snapshot): Counts {
@@ -95,7 +118,12 @@ fun counts(snap: Snapshot): Counts {
     var c = 0
     var i = 0
     var sc = 0
+    var auto = 0
     for (s in snap.sessions) {
+        if (groupOf(s) == Group.Automated) {
+            auto++
+            continue
+        }
         when (stateGroup(s)) {
             Group.NeedsInput -> b++
             Group.Working, Group.Pinned -> w++
@@ -103,10 +131,10 @@ fun counts(snap: Snapshot): Counts {
             Group.Completed -> c++
             Group.Scheduled -> sc++
             // Never from stateGroup: offline sessions are not in `sessions`, so not counted.
-            Group.Offline -> {}
+            Group.Automated, Group.Offline -> {}
         }
     }
-    return Counts(b, w, c, i, sc)
+    return Counts(b, w, c, i, sc, auto)
 }
 
 /** Search terms: plain words match name or summary; `s:<state>` and `n:<text>` narrow. */
@@ -155,8 +183,8 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
 fun summary(s: FleetSession): String {
     val raw = if (needsInput(s)) s.needs ?: s.detail else s.detail
     val text = (raw ?: "").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
-    val why = activityLabel(s) ?: return text
-    return if (text.isEmpty()) why else "$why · $text"
+    val held = s.automated?.let { t -> t.waitingOn?.let { "waiting on $it" } ?: t.kept?.let { "not removed: $it" } }
+    return listOfNotNull(held, activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
 }
 
 /** When the session was created; the start time stands in for older reports. */
@@ -188,7 +216,7 @@ data class Section(
 fun groupKey(g: Group): String = "group:${g.title}"
 
 private val stateOrder =
-    listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Offline)
+    listOf(Group.Pinned, Group.NeedsInput, Group.Working, Group.Completed, Group.Idle, Group.Scheduled, Group.Automated, Group.Offline)
 
 /** Order inside a group: pinned follow the pin list; the rest Claude Code's `stateOrder`, then newest. */
 private val listOrder: Comparator<FleetSession> = Comparator { a, b ->
@@ -215,8 +243,9 @@ private data class SectionOf(val key: String, val title: String, val removable: 
 
 private fun sectionOf(s: FleetSession, mode: ViewMode): SectionOf {
     val g = groupOf(s)
-    if (mode != ViewMode.Folder || g == Group.Pinned) {
-        return SectionOf(groupKey(g), g.title, mode != ViewMode.Folder, g)
+    if (mode != ViewMode.Folder || g == Group.Pinned || g == Group.Automated) {
+        // Removing every automated session would take the one that starts them too.
+        return SectionOf(groupKey(g), g.title, mode != ViewMode.Folder && g != Group.Automated, g)
     }
     val key = if (s.project.isEmpty()) "folder:${s.machine}:${startDir(s)}" else "project:${s.project}"
     return SectionOf(key, tilde(startDir(s)), false, null)
@@ -242,8 +271,9 @@ fun sections(
         order.getOrPut(sec.key) { sec to mutableListOf() }.second += s
     }
     val pinnedKey = groupKey(Group.Pinned)
+    val automatedKey = groupKey(Group.Automated)
     var out = order.values.map { (sec, list) ->
-        val cmp = if (mode == ViewMode.Folder && sec.key != pinnedKey) folderOrder else listOrder
+        val cmp = if (mode == ViewMode.Folder && sec.key != pinnedKey && sec.key != automatedKey) folderOrder else listOrder
         val sorted = list.sortedWith(cmp)
         val title = if (mode == ViewMode.Folder && sec.key.startsWith("project:")) commonTitle(sorted) else sec.title
         Section(sec.key, title, sorted, sec.removable, sec.group)
@@ -252,7 +282,7 @@ fun sections(
         ViewMode.State -> out.sortedBy { s -> stateOrder.indexOfFirst { groupKey(it) == s.key } }
         ViewMode.Folder -> {
             val sorted = out.sortedWith(
-                compareBy<Section> { it.key != pinnedKey }.thenBy { it.title }.thenBy { it.key },
+                compareBy<Section> { it.key != pinnedKey }.thenBy { it.key == automatedKey }.thenBy { it.title }.thenBy { it.key },
             )
             val seen = sorted.groupingBy { it.title }.eachCount()
             sorted.map { if ((seen[it.title] ?: 0) > 1) it.copy(title = "${it.title} · ${it.sessions[0].machine}") else it }

@@ -176,6 +176,14 @@ class FleetApiTest {
     }
 
     @Test
+    fun setAutomatedPostsToTheSession() = runTest {
+        val a = api { respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json) }
+        a.setAutomated("s1", true)
+        assertEquals("/fleet/v1/sessions/s1/automated", seen[0].first.url.encodedPath)
+        assertEquals("""{"automated":true}""", seen[0].second)
+    }
+
+    @Test
     fun eventsStreamSnapshotsAndSkipsOtherEvents() = runTest {
         val body = "event: snapshot\ndata: {\"machines\":[],\"sessions\":[{\"session_id\":\"a\",\"machine\":\"m\",\"state\":\"blocked\"}]}\n\n" +
             ": keepalive\n\nevent: other\ndata: {}\n\nevent: snapshot\ndata: {\"machines\":[],\"sessions\":[]}\n\n"
