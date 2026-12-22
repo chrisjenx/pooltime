@@ -9,6 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 
 use crate::fleet::agent::doctor::{Check, Mark};
+use crate::fleet::agent::guard_rules::served;
 use crate::secrets::store::{creds_path, NEEDS_MACOS};
 use crate::secrets::{bw, guard, BwSource, CredStore, Creds, FileStore, Secret, SecretSource};
 
@@ -274,8 +275,14 @@ fn dispatch(paths: &crate::config::Paths, cmd: SecretsCmd) -> Result<i32> {
 
 /// `guard`: the profiles named, else the ones this machine's fleet agent serves.
 fn guard_cmd(paths: &crate::config::Paths, profiles: &[String], check: bool) -> Result<i32> {
+    let mut shown = Vec::new();
     let dirs = if profiles.is_empty() {
-        let dirs = served_profiles(paths);
+        let dir = paths.fleet_dir();
+        let all = crate::fleet::agent::config::AgentConfig::load(&dir)
+            .map(|cfg| served(&cfg, &dir))
+            .unwrap_or_default();
+        let (dirs, rest) = split_served(all);
+        shown = rest;
         if dirs.is_empty() {
             bail!(
                 "no fleet agent on this machine to say which profiles it serves: pass \
@@ -295,7 +302,11 @@ fn guard_cmd(paths: &crate::config::Paths, profiles: &[String], check: bool) -> 
         machines: &machines,
         locals: locals.as_deref(),
     };
-    Ok(guard(&dirs, check, &fleet, &mut std::io::stdout().lock()))
+    let mut out = std::io::stdout().lock();
+    for d in &shown {
+        writeln!(out, "{}", skipped_line(d))?;
+    }
+    Ok(guard(&dirs, check, &fleet, &mut out))
 }
 
 /// What `setup` ends with on a machine that takes the fleet server's login.
@@ -713,22 +724,33 @@ fn checks(bw: Option<PathBuf>, dir: &Path, store: &dyn CredStore, origin: Origin
     out
 }
 
-/// The Claude Code profile folders the fleet agent serves here; none without an agent.
+/// The profiles the fleet agent serves here that the guard rules are for; none without an agent.
 pub fn served_profiles(paths: &crate::config::Paths) -> Vec<PathBuf> {
     served_profiles_in(&paths.fleet_dir())
 }
 
 fn served_profiles_in(fleet_dir: &Path) -> Vec<PathBuf> {
     crate::fleet::agent::config::AgentConfig::load(fleet_dir)
-        .map(|cfg| served_dirs(&cfg))
+        .map(|cfg| split_served(served(&cfg, fleet_dir)).0)
         .unwrap_or_default()
 }
 
-/// The profiles the agent's service serves, resolved as the service does: from agent.toml (its
-/// profiles, its config dir, the `claude` command's `env CLAUDE_CONFIG_DIR=` prefix), else
-/// `~/.claude`. Never from the caller's `CLAUDE_CONFIG_DIR`, which the service doesn't inherit.
-pub fn served_dirs(cfg: &crate::fleet::agent::config::AgentConfig) -> Vec<PathBuf> {
-    cfg.profile_dirs(None)
+/// The served profiles the guard rules are for, and those only shown
+/// ([`crate::fleet::agent::guard_rules::kept`]).
+pub fn split_served(all: Vec<(PathBuf, bool)>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (ours, shown): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, kept)| *kept);
+    let dirs = |v: Vec<(PathBuf, bool)>| v.into_iter().map(|(d, _)| d).collect();
+    (dirs(ours), dirs(shown))
+}
+
+/// What `guard` and `ssh setup` say of a served profile they leave alone.
+pub fn skipped_line(dir: &Path) -> String {
+    format!(
+        "{}: left alone (the agent shows it, but it doesn't use the pool; to add the guard rules \
+         anyway: {})",
+        settings_of(dir).display(),
+        guard_command(dir)
+    )
 }
 
 fn settings_of(dir: &Path) -> PathBuf {
@@ -1644,6 +1666,40 @@ mod tests {
             String::from_utf8_lossy(&st.stderr)
         );
         assert!(out.contains("1 passed"), "{out}");
+    }
+
+    /// A second served profile that doesn't use the pool is shown, not guarded.
+    #[test]
+    fn guard_takes_the_served_profiles_used_with_pooltime() {
+        let home = tempfile::tempdir().unwrap();
+        let (a, b, c) = (
+            home.path().join(".claude-a"),
+            home.path().join(".claude-b"),
+            home.path().join(".claude-c"),
+        );
+        let fleet = home.path().join(".pooltime/fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        let mut cfg = crate::fleet::agent::config::AgentConfig::new(
+            "s".into(),
+            "t".into(),
+            "m".into(),
+            "/c".into(),
+        );
+        cfg.gateway_url = Some("https://pool.example".into());
+        cfg.claude_profiles = [&a, &b, &c].map(|d| d.display().to_string()).to_vec();
+        cfg.save(&fleet).unwrap();
+        for d in [&a, &b, &c] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            settings_of(&c),
+            r#"{"env": {"ANTHROPIC_BASE_URL": "https://pool.example"}}"#,
+        )
+        .unwrap();
+        assert_eq!(served_profiles_in(&fleet), [a, c]);
+        let (_, shown) = split_served(served(&cfg, &fleet));
+        assert_eq!(shown, std::slice::from_ref(&b));
+        assert!(skipped_line(&b).contains(&guard_command(&b)));
     }
 
     #[test]

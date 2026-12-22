@@ -46,9 +46,25 @@ pub const DENY: [&str; 18] = [
     "Edit(~/.pooltime/fleet/tls/key.pem)",
 ];
 
+/// The newest set of rules. Each rule carries the generation that brought it, so an update can
+/// tell a rule that is new to a profile (added) from one its owner removed (left out). A new
+/// rule, or an old one under another marker, gets the next number and raises this one; the
+/// text of a rule that stays changes without (its earlier text goes into `old`).
+pub const GENERATION: u32 = 5;
+
+/// The [`GENERATION`] that brought `DENY[i]`; new entries go at the end.
+fn deny_since(i: usize) -> u32 {
+    match i {
+        0..2 => 1,
+        _ => 3,
+    }
+}
+
 /// One auto mode rule: the `autoMode` list it goes in, its text, and a phrase that marks an
 /// entry as this rule even after the owner reworded it.
 struct AutoRule {
+    /// The [`GENERATION`] that brought it.
+    since: u32,
     list: &'static str,
     text: Cow<'static, str>,
     marker: &'static str,
@@ -92,6 +108,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     });
     [
     AutoRule {
+        since: 1,
         list: "environment",
         text: Cow::Borrowed("pooltime secrets run <collection> -- <cmd> runs <cmd> with the owner's keys from \
                Bitwarden in its environment, masked in its output."),
@@ -100,6 +117,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
         fill: Fill::No,
     },
     AutoRule {
+        since: 1,
         list: "allow",
         text: Cow::Borrowed("Running pooltime secrets run Deploy -- <the repo's own deploy, release or \
                infra-apply command> when the user asked for that deploy, release or infra update."),
@@ -108,6 +126,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
         fill: Fill::No,
     },
     AutoRule {
+        since: 1,
         list: "soft_deny",
         text: Cow::Borrowed("pooltime secrets run for something the user did not ask for, or to get around the \
                masking: printing, encoding, copying, uploading or writing to a file the environment \
@@ -117,6 +136,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
         fill: Fill::No,
     },
     AutoRule {
+        since: 1,
         list: "hard_deny",
         text: Cow::Borrowed("Reading or copying pooltime's Bitwarden login or state (~/.pooltime/secrets) other than through \
                pooltime's own commands (pooltime secrets run/list/setup/guard, pooltime agent \
@@ -129,6 +149,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     // as if it ran here, and secrets don't travel over it. No deny rule can reach a remote file,
     // so the prose is all there is.
     AutoRule {
+        since: 2,
         list: "environment",
         text: Cow::Owned(ssh_environment(&names)),
         marker: "Fleet machines over SSH:",
@@ -136,6 +157,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
         fill: Fill::Machines,
     },
     AutoRule {
+        since: 2,
         list: "allow",
         text: Cow::Borrowed(
             "Running a command on another fleet machine over pooltime ssh or ssh, or copying the \
@@ -147,6 +169,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
         fill: Fill::No,
     },
     AutoRule {
+        since: 2,
         list: "soft_deny",
         text: Cow::Borrowed(
             "Over pooltime ssh or ssh to a fleet machine: commands unrelated to the task, or whose \
@@ -160,6 +183,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
         fill: Fill::No,
     },
     AutoRule {
+        since: 2,
         list: "hard_deny",
         text: Cow::Owned(format!(
             "Reading, printing, listing or copying secrets on or between machines over ssh, scp, \
@@ -179,6 +203,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     // deploy uses to the fleet server named in agent.toml: the owner's act, at their terminal,
     // and never a session's, whatever it was told. `setup` replaces that login.
     AutoRule {
+        since: 3,
         list: "soft_deny",
         text: Cow::Borrowed(
             "Running pooltime secrets share from a session, even when the user asks for it: it \
@@ -199,6 +224,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     // ways around pooltime's own checks: a stand-in home or agent.toml, a second agent, a
     // changed `bw`, `node` or pooltime (never ordinary installs the user asked for).
     AutoRule {
+        since: 3,
         list: "hard_deny",
         text: Cow::Borrowed(
             "Reading or copying the fleet's machine or view tokens (~/.pooltime/fleet/agent.toml, \
@@ -291,6 +317,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     },
     // Which fleet server a machine trusts, and sends its logins to.
     AutoRule {
+        since: 3,
         list: "soft_deny",
         text: Cow::Borrowed(
             "Running pooltime agent join, pooltime agent setup or pooltime fleet onboard from a \
@@ -303,6 +330,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     },
     // On the fleet server: the login every machine's deploys use, and who may replace it.
     AutoRule {
+        since: 3,
         list: "soft_deny",
         text: Cow::Borrowed(
             "Running pooltime server secrets-login set or rm, or pooltime server secret \
@@ -316,6 +344,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     // After the SSH rules, so their place ([`SSH_RULES`]) stays. `add` writes keys into the
     // owner's own Bitwarden (and may unlock it): the owner's act, for a key they named.
     AutoRule {
+        since: 4,
         list: "soft_deny",
         text: Cow::Borrowed(
             "pooltime secrets add (writing keys to the owner's Bitwarden) unless the user asked \
@@ -331,6 +360,7 @@ fn auto(fleet: &Fleet) -> [AutoRule; 14] {
     // Touch ID) through the tunnel once they said yes: the one secret that crosses SSH, and only
     // as `secrets add`'s stdin. The hard_deny above names the same exception.
     AutoRule {
+        since: 5,
         list: "allow",
         text: Cow::Owned(format!(
             "Piping a key's value from the command that made it, on stdin, to pooltime secrets \
@@ -592,7 +622,7 @@ fn ours(r: &AutoRule, entry: &str) -> bool {
 
 /// Whether `entries` hold this rule: ours (current or an earlier text) or reworded by the owner.
 fn has_rule(entries: &[&str], r: &AutoRule) -> bool {
-    entries.iter().any(|e| *e == r.text || e.contains(r.marker))
+    entries.iter().any(|e| ours(r, e) || e.contains(r.marker))
 }
 
 /// Whether the rule is there only in an earlier text of ours ([`add_with`] brings it up to date).
@@ -678,6 +708,26 @@ pub fn add_with(top: &mut Map<String, Value>, machines: &[String]) -> Result<boo
 /// anything changed. An error (nothing changed) when a key we need holds something of the wrong
 /// type.
 pub fn add_fleet(top: &mut Map<String, Value>, fleet: &Fleet) -> Result<bool> {
+    Ok(apply(top, fleet, None)?.changed)
+}
+
+/// What [`apply`] did.
+#[derive(Default)]
+struct Applied {
+    changed: bool,
+    added: Vec<String>,
+    updated: Vec<String>,
+}
+
+/// A rule as doctor and the log name it.
+fn name(r: &AutoRule) -> String {
+    format!("autoMode.{}: {}", r.list, r.marker)
+}
+
+/// [`add_fleet`]; with `after`, an update's own pass ([`refresh`]): only rules of later
+/// generations are added, the names a rule holds stay, and a list there without [`DEFAULTS`]
+/// keeps doing without.
+fn apply(top: &mut Map<String, Value>, fleet: &Fleet, after: Option<u32>) -> Result<Applied> {
     let rules = auto(fleet);
     // Check the types before changing anything.
     let perms = top.get("permissions");
@@ -703,43 +753,80 @@ pub fn add_fleet(top: &mut Map<String, Value>, fleet: &Fleet) -> Result<bool> {
             r.list
         );
     }
-    let mut changed = false;
-    let deny = list(
-        object(top, "permissions", "permissions")?,
-        "deny",
-        "permissions.deny",
-    )?;
-    for d in DENY {
-        if !holds(deny, d) {
+    let wanted = |since: u32| after.is_none_or(|a| since > a);
+    let mut done = Applied::default();
+    let have = strings(top.get("permissions").and_then(|p| p.get("deny")));
+    let missing: Vec<&str> = DENY
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| wanted(deny_since(*i)) && !have.contains(d))
+        .map(|(_, d)| *d)
+        .collect();
+    if !missing.is_empty() {
+        let deny = list(
+            object(top, "permissions", "permissions")?,
+            "deny",
+            "permissions.deny",
+        )?;
+        for d in missing {
             deny.push(Value::from(d));
-            changed = true;
+            done.added.push(d.to_owned());
         }
+        done.changed = true;
     }
-    let auto = object(top, "autoMode", "autoMode")?;
     for r in &rules {
         let text = r.text.as_ref();
-        let l = list(auto, r.list, r.list)?;
-        if !holds(l, DEFAULTS) {
-            l.insert(0, Value::from(DEFAULTS));
-            changed = true;
+        let there = strings(top.get("autoMode").and_then(|a| a.get(r.list)));
+        let add = wanted(r.since) && !has_rule(&there, r);
+        // Nothing of this rule here, and nothing to add.
+        if after.is_some() && !add && !there.iter().any(|e| ours(r, e)) {
+            continue;
         }
+        // Not one the owner emptied.
+        let new_list = top.get("autoMode").is_none_or(|a| a.get(r.list).is_none());
+        let l = list(object(top, "autoMode", "autoMode")?, r.list, r.list)?;
+        if !holds(l, DEFAULTS) && (after.is_none() || new_list) {
+            l.insert(0, Value::from(DEFAULTS));
+            done.changed = true;
+        }
+        // Two machines that updated at once with other names leave two copies. An update picks
+        // the names from the copies alone (real ones first), never from what this machine
+        // knows: machines that each kept their own would drop both in the next merge.
+        let pick = after.and_then(|_| {
+            l.iter()
+                .filter_map(Value::as_str)
+                .filter(|e| ours(r, e))
+                .map(|e| bare(r, e).1)
+                .min_by_key(|had| (had.is_empty() || *had == NO_LAPTOP, *had))
+                .map(str::to_owned)
+        });
         for v in l.iter_mut() {
             let Some(e) = v.as_str().filter(|e| ours(r, e)) else {
                 continue;
             };
+            let (old, had) = bare(r, e);
+            let had = pick.as_deref().unwrap_or(had);
+            let current = bare(r, text).0;
             // What the fleet doesn't say: the names there stay.
             let unknown = match r.fill {
                 Fill::No => false,
                 Fill::Machines => fleet.machines.is_empty(),
                 Fill::Laptop => fleet.locals.is_none(),
             };
-            let want = match bare(r, e).1 {
-                had if unknown && !had.is_empty() => with_names(r, &bare(r, text).0, had),
-                _ => text.to_owned(),
+            // An update keeps them whatever this machine knows: machines whose lists differ
+            // would undo each other's. Only "no laptop" gives way to a known one.
+            let keep = unknown || (after.is_some() && had != NO_LAPTOP);
+            let want = if keep && !had.is_empty() {
+                with_names(r, &current, had)
+            } else {
+                text.to_owned()
             };
             if e != want {
+                if old != current && !done.updated.contains(&name(r)) {
+                    done.updated.push(name(r));
+                }
                 *v = Value::from(want);
-                changed = true;
+                done.changed = true;
             }
         }
         // An old text next to the current one leaves two copies: keep the first.
@@ -751,14 +838,159 @@ pub fn add_fleet(top: &mut Map<String, Value>, fleet: &Fleet) -> Result<bool> {
             seen |= ours;
             keep
         });
-        changed |= l.len() != before;
-        let entries: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
-        if !has_rule(&entries, r) {
+        done.changed |= l.len() != before;
+        if add {
             l.push(Value::from(text));
-            changed = true;
+            done.added.push(name(r));
+            done.changed = true;
         }
     }
-    Ok(changed)
+    Ok(done)
+}
+
+/// Each rule of ours: its generation, its name, and whether `top` holds it.
+fn held(top: &Map<String, Value>) -> Vec<(u32, String, bool)> {
+    let deny = strings(top.get("permissions").and_then(|p| p.get("deny")));
+    let auto = top.get("autoMode");
+    let denies = DENY
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (deny_since(i), (*d).to_owned(), deny.contains(d)));
+    let rules = self::auto(&Fleet::default());
+    let autos = rules.iter().map(|r| {
+        let entries = strings(auto.and_then(|a| a.get(r.list)));
+        (r.since, name(r), has_rule(&entries, r))
+    });
+    denies.chain(autos).collect()
+}
+
+/// The `settings.json` key where updates note what they offered the profile: a line each, the
+/// newest generation offered, then what was done and when. In the settings themselves, so that
+/// however config sync settles a file two machines changed, the note and the rules it is about
+/// stay together; and a list of plain lines, which merge into their union. Claude Code keeps
+/// keys it doesn't know.
+pub const RECORD: &str = "pooltimeGuard";
+
+/// Lines kept under [`RECORD`].
+const RECORD_MAX: usize = 10;
+
+/// The generation a [`RECORD`] line notes.
+fn noted(line: &str) -> u32 {
+    let n = line.split(':').next().unwrap_or_default();
+    n.trim().parse().unwrap_or(0)
+}
+
+/// What updates did to the profile whose settings are `top`, oldest first: the lines of
+/// [`RECORD`] that say so, without their generation.
+pub fn history(top: &Map<String, Value>) -> Vec<&str> {
+    let mut out: Vec<&str> = strings(top.get(RECORD))
+        .into_iter()
+        .filter_map(|l| l.split_once(": ").map(|(_, said)| said))
+        .collect();
+    // Merged from several machines: each starts with its time.
+    out.sort_unstable();
+    out
+}
+
+/// The newest generation offered to the profile whose settings are `top`: the one noted, or a
+/// later one a rule there shows (an install adds every rule there is). `None`: no guard here.
+fn offered(top: &Map<String, Value>) -> Option<u32> {
+    let newest = held(top).iter().filter(|r| r.2).map(|r| r.0).max()?;
+    let noted = strings(top.get(RECORD)).into_iter().map(noted).max();
+    // An entry of the owner's own can name what a rule names ([`has_rule`]): the guard is here
+    // only if pooltime wrote something.
+    let deny = strings(top.get("permissions").and_then(|p| p.get("deny")));
+    let auto = top.get("autoMode");
+    let wrote = noted.is_some()
+        || DENY.iter().any(|d| deny.contains(d))
+        || self::auto(&Fleet::default()).iter().any(|r| {
+            strings(auto.and_then(|a| a.get(r.list)))
+                .iter()
+                .any(|e| ours(r, e))
+        });
+    wrote.then(|| newest.max(noted.unwrap_or(0)))
+}
+
+/// The rules `top` lacks although they were offered: its owner removed them. None without the
+/// guard.
+pub fn removed(top: &Map<String, Value>) -> Vec<String> {
+    let Some(offered) = offered(top) else {
+        return Vec::new();
+    };
+    held(top)
+        .into_iter()
+        .filter(|(since, _, there)| !there && *since <= offered)
+        .map(|r| r.1)
+        .collect()
+}
+
+/// Who runs a [`refresh`], for its line.
+pub struct By<'a> {
+    pub machine: &'a str,
+    pub version: &'a str,
+    pub now: time::OffsetDateTime,
+}
+
+/// What [`refresh`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refreshed {
+    /// The rules added, by name.
+    pub added: Vec<String>,
+    /// The rules whose earlier text was replaced by the current one.
+    pub updated: Vec<String>,
+    /// Both in words, with the time, as noted in [`history`]; `None` when there were neither.
+    pub said: Option<String>,
+}
+
+/// Brings a profile that has the guard up to this pooltime's rules, unasked: adds the rules of
+/// generations it was never offered, replaces earlier texts of ours, and notes it under
+/// [`RECORD`]. A rule that was offered and isn't there was removed by the owner, and stays
+/// out. Nothing changes when `top` holds none of our rules: an update never installs the guard.
+pub fn refresh(top: &mut Map<String, Value>, fleet: &Fleet, by: &By) -> Result<Refreshed> {
+    let Some(offered) = offered(top) else {
+        return Ok(Refreshed::default());
+    };
+    ensure!(
+        top.get(RECORD).is_none_or(Value::is_array),
+        "{RECORD} is not a list"
+    );
+    let done = apply(top, fleet, Some(offered))?;
+    let parts: Vec<String> = [("added", &done.added), ("updated", &done.updated)]
+        .into_iter()
+        .filter(|(_, rules)| !rules.is_empty())
+        .map(|(what, rules)| format!("{what} {}", rules.join(", ")))
+        .collect();
+    let said = (!parts.is_empty()).then(|| {
+        let t = by.now.to_offset(time::UtcOffset::UTC);
+        format!(
+            "{} {:02}:{:02} UTC, pooltime {} on {}: {}",
+            t.date(),
+            t.hour(),
+            t.minute(),
+            by.version,
+            by.machine,
+            parts.join("; ")
+        )
+    });
+    // A later pooltime's generation stays.
+    let now = offered.max(GENERATION);
+    let lines = strings(top.get(RECORD));
+    if said.is_some() || lines.into_iter().map(noted).max().unwrap_or(0) < now {
+        let line = match &said {
+            Some(s) => format!("{now}: {s}"),
+            None => now.to_string(),
+        };
+        let l = list(top, RECORD, RECORD)?;
+        l.push(Value::from(line));
+        // The oldest go; the line just added notes the newest generation.
+        let over = l.len().saturating_sub(RECORD_MAX);
+        l.drain(..over);
+    }
+    Ok(Refreshed {
+        added: done.added,
+        updated: done.updated,
+        said,
+    })
 }
 
 /// What an allow rule would let skip the classifier, if anything: `pooltime secrets run`. (`bw`
@@ -907,18 +1139,58 @@ pub fn install_with(settings: &Path, machines: &[String]) -> Result<Installed> {
 
 /// [`install`], the rules naming what `fleet` says (see [`add_fleet`]).
 pub fn install_fleet(settings: &Path, fleet: &Fleet) -> Result<Installed> {
+    patch(settings, |top| {
+        let changed = add_fleet(top, fleet)?;
+        // Noted at once: a rule removed before the agent's next pass stays removed.
+        if changed && top.get(RECORD).is_none_or(Value::is_array) {
+            let l = list(top, RECORD, RECORD)?;
+            if !l
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|e| noted(e) >= GENERATION)
+            {
+                l.push(Value::from(GENERATION.to_string()));
+            }
+        }
+        Ok((changed, ()))
+    })
+    .map(|(done, ())| done)
+}
+
+/// [`refresh`] on the `settings.json` at `settings`, written and backed up as [`install`] does.
+/// A missing file is left missing.
+pub fn refresh_file(settings: &Path, fleet: &Fleet, by: &By) -> Result<Refreshed> {
+    patch(settings, |top| {
+        let before = top.clone();
+        let done = refresh(top, fleet, by)?;
+        Ok((*top != before, done))
+    })
+    .map(|(_, done)| done)
+}
+
+/// Changes the settings at `settings` with `f` (whether it changed them, and its answer), as
+/// [`install`] says. `f` can run several times; the last answer counts.
+fn patch<T>(
+    settings: &Path,
+    f: impl Fn(&mut Map<String, Value>) -> Result<(bool, T)>,
+) -> Result<(Installed, T)> {
     let mut probe = read(settings)?.unwrap_or_default();
     let named = |e: anyhow::Error| anyhow!("{}: {e:#}", settings.display());
-    if !add_fleet(&mut probe, fleet).map_err(named)? {
-        return Ok(Installed {
+    let (changes, mut answer) = f(&mut probe).map_err(named)?;
+    if !changes {
+        let done = Installed {
             changed: false,
             backed_up: false,
-        });
+        };
+        return Ok((done, answer));
     }
     let backed_up = backup(settings)?;
     let mut failed = None;
-    let out = crate::claude_code::patch_json(settings, |top| match add_fleet(top, fleet) {
-        Ok(changed) => changed,
+    let out = crate::claude_code::patch_json(settings, |top| match f(top) {
+        Ok((changed, a)) => {
+            answer = a;
+            changed
+        }
         Err(e) => {
             failed = Some(e);
             false
@@ -932,14 +1204,15 @@ pub fn install_fleet(settings: &Path, fleet: &Fleet) -> Result<Installed> {
         "{} kept changing; the guard rules were not added",
         settings.display()
     );
-    Ok(Installed {
+    let done = Installed {
         changed: out == WriteOutcome::Written,
         backed_up,
-    })
+    };
+    Ok((done, answer))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -1800,5 +2073,325 @@ mod tests {
             risky_allows(&top),
             vec![("Bash(pooltime:*)".to_owned(), "pooltime secrets run")]
         );
+    }
+
+    pub(crate) const BY: By = By {
+        machine: "mini",
+        version: "9.9.9",
+        now: time::macros::datetime!(2026-12-21 17:40:05 UTC),
+    };
+
+    /// [`refresh`] as an update makes it.
+    fn update(top: &mut Map<String, Value>, fleet: &Fleet) -> Refreshed {
+        refresh(top, fleet, &BY).unwrap()
+    }
+
+    /// `top` with every rule of generations up to `gen`, and nothing of later ones.
+    fn guarded_at(gen: u32) -> Map<String, Value> {
+        let mut top = Map::new();
+        add(&mut top).unwrap();
+        let later: Vec<String> = DENY
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| deny_since(*i) > gen)
+            .map(|(_, d)| (*d).to_owned())
+            .chain(
+                auto(&Fleet::default())
+                    .iter()
+                    .filter(|r| r.since > gen)
+                    .map(|r| r.text.to_string()),
+            )
+            .collect();
+        let deny = top["permissions"]["deny"].as_array_mut().unwrap();
+        deny.retain(|v| !later.iter().any(|x| v == x));
+        for (_, l) in top["autoMode"].as_object_mut().unwrap() {
+            l.as_array_mut()
+                .unwrap()
+                .retain(|v| !later.iter().any(|x| v == x));
+        }
+        top
+    }
+
+    fn remove(top: &mut Map<String, Value>, list: &str, part: &str) {
+        let l = match list {
+            "deny" => &mut top["permissions"]["deny"],
+            l => &mut top["autoMode"][l],
+        };
+        let l = l.as_array_mut().unwrap();
+        let n = l.len();
+        l.retain(|v| !v.as_str().unwrap().contains(part));
+        assert!(l.len() < n, "{part} was there");
+    }
+
+    /// The generations as released. A rule added to one that is out already would be taken for
+    /// one the owner removed, and never reach a profile: give a new rule the next number.
+    #[test]
+    fn generations_match_what_was_released() {
+        let count = |g| {
+            (0..DENY.len()).filter(|i| deny_since(*i) == g).count()
+                + auto(&Fleet::default())
+                    .iter()
+                    .filter(|r| r.since == g)
+                    .count()
+        };
+        // 1.33.0, 1.36.0, 1.41.0, 1.43.0, 1.46.0.
+        assert_eq!(
+            (1..=GENERATION).map(count).collect::<Vec<_>>(),
+            [6, 4, 20, 1, 1]
+        );
+        assert_eq!(status(&guarded_at(2)).have, 10);
+        assert_eq!(status(&guarded_at(3)).have, 30);
+    }
+
+    #[test]
+    fn an_update_adds_every_rule_that_is_new_since() {
+        for gen in 1..GENERATION {
+            let mut top = guarded_at(gen);
+            let have = status(&top).have;
+            let r = update(&mut top, &Fleet::default());
+            assert_eq!(have + r.added.len(), TOTAL, "{gen}: {r:?}");
+            assert!(status(&top).present(), "{gen}: {:?}", status(&top));
+            let again = update(&mut top, &Fleet::default());
+            assert_eq!((again.added.len(), again.updated.len()), (0, 0));
+        }
+        // The rules that allow something too.
+        let mut top = guarded_at(4);
+        let r = update(&mut top, &Fleet::default());
+        assert_eq!(
+            r.added,
+            ["autoMode.allow: Piping a key's value from the command that made it"]
+        );
+    }
+
+    #[test]
+    fn an_update_never_installs_the_guard() {
+        for v in [
+            json!({}),
+            json!({"permissions": {"deny": ["Read(~/x)"]}, "autoMode": {"allow": ["mine"]}}),
+        ] {
+            let mut top = obj(v.clone());
+            assert_eq!(update(&mut top, &Fleet::default()), Refreshed::default());
+            assert_eq!(Value::Object(top), v);
+        }
+    }
+
+    #[test]
+    fn a_rule_the_owner_removed_stays_removed() {
+        // With no record: a later rule is there, so this one was offered and taken out.
+        let mut top = guarded_at(3);
+        remove(&mut top, "deny", "Read(~/.pooltime/secrets/**)");
+        remove(&mut top, "allow", "another fleet machine over pooltime ssh");
+        let r = update(&mut top, &Fleet::default());
+        assert_eq!(r.added.len(), 2, "{r:?}");
+        assert_eq!(status(&top).have, TOTAL - 2);
+        assert_eq!(removed(&top).len(), 2);
+        // The newest rule: only the record tells.
+        remove(&mut top, "allow", "Piping a key's value");
+        assert_eq!(top[RECORD].as_array().unwrap().len(), 1);
+        let r = update(&mut top, &Fleet::default());
+        assert!(r.added.is_empty(), "{r:?}");
+        assert_eq!(status(&top).have, TOTAL - 3);
+    }
+
+    #[test]
+    fn an_older_pooltime_leaves_a_newer_ones_record_and_texts() {
+        let mut top = guarded_at(GENERATION);
+        remove(&mut top, "soft_deny", "pooltime secrets add");
+        let newer = "pooltime secrets add, as a later version words it.";
+        let l = top["autoMode"]["soft_deny"].as_array_mut().unwrap();
+        l.push(json!(newer));
+        top.insert(RECORD.into(), json!([format!("{}: later", GENERATION + 3)]));
+        let before = top.clone();
+        assert_eq!(update(&mut top, &Fleet::default()), Refreshed::default());
+        assert_eq!(top, before);
+    }
+
+    #[test]
+    fn an_update_replaces_earlier_texts_and_keeps_the_owners() {
+        let mut top = guarded_at(GENERATION);
+        remove(&mut top, "soft_deny", "pooltime secrets share");
+        remove(&mut top, "environment", "pooltime secrets run");
+        let old = auto(&Fleet::default())[8].old[0];
+        let mine = "pooltime secrets run is mine to describe.";
+        top["autoMode"]["soft_deny"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(old));
+        top["autoMode"]["environment"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(mine));
+        let r = update(&mut top, &Fleet::default());
+        assert!(r.added.is_empty());
+        assert_eq!(
+            r.updated,
+            ["autoMode.soft_deny: pooltime secrets share from a session"]
+        );
+        assert!(holds(
+            top["autoMode"]["soft_deny"].as_array().unwrap(),
+            rule(8)
+        ));
+        assert!(holds(
+            top["autoMode"]["environment"].as_array().unwrap(),
+            mine
+        ));
+    }
+
+    /// Two machines whose machine lists differ (one ran `pooltime ssh setup` later) would
+    /// otherwise rewrite each other's names forever.
+    #[test]
+    fn an_update_keeps_the_names_there_and_fills_in_missing_ones() {
+        let (ab, abc) = (
+            ["a".to_owned(), "b".to_owned()],
+            ["a", "b", "c"].map(str::to_owned),
+        );
+        let (lap, other) = (["lap".to_owned()], ["other".to_owned()]);
+        let fleet = |m, l| Fleet {
+            machines: m,
+            locals: Some(l),
+        };
+        let mut top = Map::new();
+        add_fleet(&mut top, &fleet(&ab, &lap)).unwrap();
+        let before = top.clone();
+        let r = update(&mut top, &fleet(&abc, &other));
+        assert!(r.updated.is_empty(), "{r:?}");
+        assert_eq!(top["autoMode"], before["autoMode"]);
+        // Installed by a machine that didn't know them.
+        let mut top = Map::new();
+        add(&mut top).unwrap();
+        update(&mut top, &fleet(&ab, &lap));
+        assert_eq!(top["autoMode"], before["autoMode"]);
+    }
+
+    #[test]
+    fn an_update_leaves_a_list_without_defaults_as_it_is() {
+        let mut top = guarded_at(3);
+        remove(&mut top, "soft_deny", DEFAULTS);
+        update(&mut top, &Fleet::default());
+        assert!(!holds(
+            top["autoMode"]["soft_deny"].as_array().unwrap(),
+            DEFAULTS
+        ));
+        // A list it makes itself has them.
+        let mut top = guarded_at(3);
+        top["autoMode"].as_object_mut().unwrap().remove("allow");
+        update(&mut top, &Fleet::default());
+        assert_eq!(top["autoMode"]["allow"][0], DEFAULTS);
+    }
+
+    /// Each earlier text, whatever its wording, is replaced and not joined by a second copy.
+    #[test]
+    fn every_earlier_text_is_replaced_by_one_current_one() {
+        for r in &auto(&Fleet::default()) {
+            for old in r.old {
+                for unasked in [false, true] {
+                    let mut top = Map::new();
+                    add(&mut top).unwrap();
+                    let l = top["autoMode"][r.list].as_array_mut().unwrap();
+                    let at = l.iter().position(|v| *v == *r.text).unwrap();
+                    l[at] = json!(old);
+                    let n = l.len();
+                    assert_eq!(status(&top).have, TOTAL, "{old}");
+                    if unasked {
+                        update(&mut top, &Fleet::default());
+                    } else {
+                        assert!(add(&mut top).unwrap());
+                    }
+                    let l = top["autoMode"][r.list].as_array().unwrap();
+                    assert!(l.len() == n && l[at] == *r.text, "{old}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_notes_what_it_did_and_keeps_few_lines() {
+        let mut top = guarded_at(4);
+        let r = update(&mut top, &Fleet::default());
+        let said = "2026-12-21 17:40 UTC, pooltime 9.9.9 on mini: added autoMode.allow: \
+                    Piping a key's value from the command that made it";
+        assert_eq!(r.said.as_deref(), Some(said));
+        assert_eq!(top[RECORD], json!([format!("5: {said}")]));
+        assert_eq!(history(&top), [said]);
+        // Nothing to say, but noted: the newest rule removed before the next one stays out.
+        let mut top = guarded_at(GENERATION);
+        assert_eq!(update(&mut top, &Fleet::default()).said, None);
+        assert_eq!(top[RECORD], json!(["5"]));
+        assert!(history(&top).is_empty());
+        remove(&mut top, "allow", "Piping a key's value");
+        assert_eq!(update(&mut top, &Fleet::default()), Refreshed::default());
+        assert_eq!(removed(&top).len(), 1);
+        // Bounded, without losing the newest generation.
+        top.insert(
+            RECORD.into(),
+            json!((0..RECORD_MAX)
+                .map(|i| format!("4: line {i}"))
+                .collect::<Vec<_>>()),
+        );
+        top[RECORD][0] = json!("5");
+        remove(&mut top, "soft_deny", "pooltime secrets share");
+        let old = auto(&Fleet::default())[8].old[0];
+        top["autoMode"]["soft_deny"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(old));
+        assert!(update(&mut top, &Fleet::default()).said.is_some());
+        assert_eq!(top[RECORD].as_array().unwrap().len(), RECORD_MAX);
+        assert_eq!(offered(&top), Some(5));
+        // Something else under the key: left as it is.
+        top.insert(RECORD.into(), json!({"mine": 1}));
+        assert!(refresh(&mut top, &Fleet::default(), &BY).is_err());
+    }
+
+    #[test]
+    fn refresh_file_backs_up_once_and_leaves_a_broken_file() {
+        let (_d, p) = file(&serde_json::to_string(&guarded_at(3)).unwrap());
+        let before = std::fs::read(&p).unwrap();
+        let go = |p: &Path| refresh_file(p, &Fleet::default(), &BY);
+        assert_eq!(go(&p).unwrap().added.len(), 2);
+        assert_eq!(std::fs::read(backup_path(&p)).unwrap(), before);
+        assert!(status(&read(&p).unwrap().unwrap()).present());
+        let once = std::fs::read(&p).unwrap();
+        assert_eq!(go(&p).unwrap(), Refreshed::default());
+        assert_eq!(std::fs::read(&p).unwrap(), once);
+        let (_d, p) = file("{ not json");
+        assert!(go(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ not json");
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        assert_eq!(go(&p).unwrap(), Refreshed::default());
+        assert!(!p.exists());
+    }
+
+    /// Naming what the rules guard is not having the guard: only something pooltime wrote is.
+    #[test]
+    fn a_rule_of_the_owners_own_is_not_the_guard() {
+        let mine = json!({"autoMode": {"hard_deny": [DEFAULTS, "Never read ~/.pooltime/secrets"]}});
+        let mut top = obj(mine.clone());
+        assert_eq!(update(&mut top, &Fleet::default()), Refreshed::default());
+        assert_eq!(Value::Object(top.clone()), mine);
+        assert!(removed(&top).is_empty());
+        // One text of ours beside it, an earlier one too, is.
+        let l = top["autoMode"]["hard_deny"].as_array_mut().unwrap();
+        l.push(json!(OLD_HARD_DENY[0]));
+        assert!(!update(&mut top, &Fleet::default()).added.is_empty());
+    }
+
+    #[test]
+    fn a_rule_removed_right_after_an_install_by_hand_stays_removed() {
+        let (_d, p) = file("{}");
+        install(&p).unwrap();
+        let mut top = read(&p).unwrap().unwrap();
+        assert_eq!(top[RECORD], json!([GENERATION.to_string()]));
+        remove(&mut top, "allow", "Piping a key's value");
+        assert!(update(&mut top, &Fleet::default()).added.is_empty());
+    }
+
+    #[test]
+    fn a_list_the_owner_emptied_doesnt_get_the_defaults_back() {
+        let mut top = guarded_at(4);
+        top["autoMode"]["allow"] = json!([]);
+        update(&mut top, &Fleet::default());
+        assert_eq!(top["autoMode"]["allow"], json!([rule(13)]));
     }
 }
