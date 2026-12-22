@@ -2089,7 +2089,7 @@ esac
             assert!(item["notes"] == value.as_str(), "{name}'s notes");
             assert_eq!(
                 item["fields"],
-                json!([{"name": "pooltime key", "value": "true", "type": 2}])
+                json!([{"name": "pooltime-key", "value": "true", "type": 2}])
             );
             assert!(item.get("login").is_none());
         }
@@ -2201,7 +2201,7 @@ esac
     fn a_long_key_already_there_is_compared_like_any_other() {
         let long = fake_value(5000);
         let note = json!([{"name": "K", "type": 2, "notes": long,
-            "fields": [{"name": "pooltime key", "value": "true", "type": 2}]}]);
+            "fields": [{"name": "pooltime-key", "value": "true", "type": 2}]}]);
         let out = said_with(note.clone(), &long);
         assert!(
             out.starts_with("K is in Deploy already; left as it is\n"),
@@ -2220,7 +2220,7 @@ esac
             out.contains("a note named K") && out.contains("not marked as a key"),
             "{out}"
         );
-        assert!(out.contains("pooltime key"), "{out}");
+        assert!(out.contains("pooltime-key"), "{out}");
         assert!(!out.contains(&long[..12]), "the value is shown");
         // The key itself is there too: that is what is compared, whichever comes first.
         let key = json!({"name": "K", "type": 1, "login": {"password": "v-FAKE"}});

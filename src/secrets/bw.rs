@@ -1079,15 +1079,15 @@ esac
                 "notes": long, "fields": fields})
         };
         let all = serde_json::json!([
-            note("LONG_KEY", mark("pooltime key", "true".into(), 2)),
+            note("LONG_KEY", mark("pooltime-key", "true".into(), 2)),
             note("PLAIN_NOTE", serde_json::json!(null)),
-            note("UNTICKED", mark("pooltime key", "false".into(), 2)),
-            note("NO_VALUE", mark("pooltime key", serde_json::json!(null), 2)),
+            note("UNTICKED", mark("pooltime-key", "false".into(), 2)),
+            note("NO_VALUE", mark("pooltime-key", serde_json::json!(null), 2)),
             note("OTHER_BOX", mark("something else", "true".into(), 2)),
-            note("file:~/.st/signing", mark("pooltime key", "true".into(), 2)),
-            note("not a name", mark("pooltime key", "true".into(), 2)),
+            note("file:~/.st/signing", mark("pooltime-key", "true".into(), 2)),
+            note("not a name", mark("pooltime-key", "true".into(), 2)),
             {"name": "EMPTY", "type": 2, "notes": null,
-             "fields": mark("pooltime key", "true".into(), 2)},
+             "fields": mark("pooltime-key", "true".into(), 2)},
         ]);
         let s = items(&all.to_string());
         let (keys, skipped) = s.source().keys("Deploy").unwrap();
@@ -1100,7 +1100,7 @@ esac
         assert_eq!(e.files.len(), 1);
         // Twice in the collection: refused by name.
         let twice = serde_json::json!([
-            note("LONG_KEY", mark("pooltime key", "true".into(), 2)),
+            note("LONG_KEY", mark("pooltime-key", "true".into(), 2)),
             {"name": "LONG_KEY", "type": 1, "login": {"password": "x-FAKE"}},
         ]);
         let e = format!(

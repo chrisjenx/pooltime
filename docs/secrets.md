@@ -245,7 +245,7 @@ How items become keys:
 - Each custom field of type text or hidden gives `<field name>=<value>`. Boolean and linked
   fields are ignored.
 - A Secure Note gives `<item name>=<notes>` only when it is marked as a key: a custom field of
-  type checkbox (boolean) named `pooltime key`, ticked. `add` makes one for a value too long for a
+  type checkbox (boolean) named `pooltime-key`, ticked. `add` makes one for a value too long for a
   password ([what fits](#what-fits)). Any other note is never a variable. An older pooltime
   doesn't know these notes: to it the key is missing (`--only` says so, and a move refuses), never
   a wrong value, so update a machine before it needs one.
@@ -347,7 +347,7 @@ notes. In bytes of the value (one per character, for base64 and most tokens):
 | Value | Kept as |
 |---|---|
 | up to 3,695 bytes | a Login item, the value as its password |
-| 3,696 to 7,439 bytes | a Secure Note named as the key, the value as its notes, with a ticked checkbox field `pooltime key` |
+| 3,696 to 7,439 bytes | a Secure Note named as the key, the value as its notes, with a ticked checkbox field `pooltime-key` |
 | over 7,439 bytes | refused before Bitwarden is unlocked, with its length and the limit |
 
 So a file kept as a base64 key can be up to 5,577 bytes, such as an Android upload keystore:
