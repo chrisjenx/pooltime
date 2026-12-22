@@ -234,13 +234,15 @@ class Run:
                 verdict, failed, looks = claude(made["args"], (folder,))
                 if verdict:
                     break
+            if not verdict:
+                return failed
+            # While the transcript is still there: the judge's quotes are looked up in it.
+            request = {"op": "decide", "verdict": verdict, "stall": case["stall"]}
+            request.update(asked=case["own_question"], rules_dir=self.rules)
+            request.update(transcript=str(transcript), project=case["project"])
+            acts = ask(self.helper, [request])[0]
         finally:
             shutil.rmtree(folder, ignore_errors=True)
-        if not verdict:
-            return failed
-        request = {"op": "decide", "verdict": verdict, "stall": case["stall"]}
-        request.update(asked=case["own_question"], rules_dir=self.rules)
-        acts = ask(self.helper, [request])[0]
         if "error" in acts:
             return "the verdict could not be read"
         self.append("verdicts.jsonl", [{"id": case["id"], "verdict": verdict, "acts": acts, "looks": len(looks)}])

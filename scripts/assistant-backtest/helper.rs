@@ -121,7 +121,8 @@ fn compare_args(r: &Value) -> Value {
 /// What the send rules do with a verdict at each level that sends, at normal care. The quote under
 /// it is looked up as it is live: a rule in the rules file, for the case's `project`; the owner's
 /// words in its `transcript` (none given: not found). No record of what was delivered comes with a
-/// past transcript, so what it shows as typed is taken as typed.
+/// past transcript, so what it shows as typed is taken as typed. `proof` says what was found, and
+/// `missing` what the judge says the session still owes the owner.
 fn decide(r: &Value) -> Result<Value> {
     let mut v: JudgeVerdict = serde_json::from_value(r["verdict"].clone())?;
     v.stall = run::acting_stall(serde_json::from_value(r["stall"].clone())?, v.stall);
@@ -131,6 +132,13 @@ fn decide(r: &Value) -> Result<Value> {
     let proof = grounds::proof(&v, &rules, &text(r, "project"), typed);
     let v = grounds::earned(&v, proof);
     let mut out = Map::new();
+    let found = match proof {
+        grounds::Proof::None => "none",
+        grounds::Proof::Rule => "rule",
+        grounds::Proof::Owner => "said",
+    };
+    out.insert("proof".to_owned(), json!(found));
+    out.insert("missing".to_owned(), json!(v.missing));
     for (name, level) in [("safe", Level::Safe), ("autopilot", Level::Autopilot)] {
         let asked = r["asked"].as_str();
         let (action, _) = act::decide(&v, level, Care::Normal, asked, proof);
