@@ -578,7 +578,7 @@ impl Gathered {
                 continue;
             }
             let base = (!old.bytes().all(|c| c == b'0')).then_some(old.as_str());
-            if blob_adds_secret(top, rel, new, base) {
+            if blob_adds_secret(top, rel, new, base.map(Base::here)) {
                 bad.push(rel.clone());
             }
         }
@@ -614,20 +614,43 @@ fn named(paths: &[PathBuf]) -> String {
     list.join(", ")
 }
 
-/// Whether the blob `blob`, git's version of the file `rel`, holds a secret that the blob
-/// `base` (what HEAD has) does not; one that can't be read counts.
-fn blob_adds_secret(top: &Path, rel: &Path, blob: &str, base: Option<&str>) -> bool {
-    let read = |b: &str| verify::git(top, None, &["cat-file", "blob", b], None);
-    let Ok(now) = read(blob) else {
+/// HEAD's version of a file.
+#[derive(Clone, Copy)]
+struct Base<'a> {
+    blob: &'a str,
+    /// The path HEAD has it at, when that is another.
+    was: Option<&'a Path>,
+}
+
+impl<'a> Base<'a> {
+    /// At the same path.
+    fn here(blob: &'a str) -> Base<'a> {
+        Base { blob, was: None }
+    }
+
+    /// Whether `now`, the file `rel`, holds a secret that this version does not; one that can't be
+    /// read counts.
+    fn added(self, top: &Path, now: &secrets::Body<'_>, rel: &Path) -> bool {
+        let named = self.was.is_some_and(|w| secrets::newly_named(rel, w));
+        // HEAD's version is read only for a file that may add one.
+        (named || secrets::edit_adds_secret(now, rel, b""))
+            && verify::git(top, None, &["cat-file", "blob", self.blob], None).map_or(true, |b| {
+                secrets::edit_adds_secret(now, rel, &b)
+                    || (named && secrets::renamed_adds_secret(now, &b))
+            })
+    }
+}
+
+/// Whether the blob `blob`, git's version of the file `rel`, holds a secret that `base` (what HEAD
+/// has) does not; one that can't be read counts.
+fn blob_adds_secret(top: &Path, rel: &Path, blob: &str, base: Option<Base<'_>>) -> bool {
+    let Ok(now) = verify::git(top, None, &["cat-file", "blob", blob], None) else {
         return true;
     };
     let now = secrets::Body::bytes(&now);
     match base {
         None => secrets::new_secret(&now, rel, false).is_some(),
-        Some(base) => {
-            secrets::edit_adds_secret(&now, rel, b"")
-                && read(base).map_or(true, |b| secrets::edit_adds_secret(&now, rel, &b))
-        }
+        Some(base) => base.added(top, &now, rel),
     }
 }
 
@@ -755,11 +778,11 @@ impl Walk<'_> {
         }
     }
 
-    /// The file `rel` of the index, a version of the blob `base` (HEAD's, by its path or as a
+    /// The file `rel` of the index, a version of `base` (HEAD's, by its path or as a
     /// rename; `None`: new), when the work tree has another: one that is or adds a secret
     /// refuses the move, but for a new env file, held back like an untracked one, and a new
     /// file a `-` line leaves.
-    fn changed(&mut self, rel: &Path, base: Option<&str>) {
+    fn changed(&mut self, rel: &Path, base: Option<Base<'_>>) {
         let abs = self.top.join(rel);
         let Ok(m) = std::fs::symlink_metadata(&abs) else {
             return;
@@ -775,13 +798,7 @@ impl Walk<'_> {
             return;
         }
         let secret = match base {
-            Some(blob) => {
-                let now = secrets::Body::file(&abs, &m);
-                // HEAD's version is read only for a file that may add one.
-                secrets::edit_adds_secret(&now, rel, b"")
-                    && verify::git(self.top, None, &["cat-file", "blob", blob], None)
-                        .map_or(true, |b| secrets::edit_adds_secret(&now, rel, &b))
-            }
+            Some(base) => base.added(self.top, &secrets::Body::file(&abs, &m), rel),
             None if self.rules.leaves(rel, false) || self.env_file(rel, &m).is_some() => {
                 self.plain(rel, &m, false);
                 false
@@ -797,7 +814,7 @@ impl Walk<'_> {
     /// `sent`: git carries it all the same (`rel` is marked skip-worktree or assume-unchanged),
     /// so a secret in it refuses the move. Else it is only here, staged: with a secret it is
     /// listed, and the worktree stays, its index the one place that has it.
-    fn index_only(&mut self, rel: &Path, blob: &str, base: Option<&str>, sent: bool) {
+    fn index_only(&mut self, rel: &Path, blob: &str, base: Option<Base<'_>>, sent: bool) {
         if sent && base.is_none() && self.rules.leaves(rel, false) {
             self.g.unsent.push(rel.to_path_buf());
             self.leave(rel, 0, LEFT_BY_RULE, false);
@@ -975,8 +992,8 @@ fn head_blobs(top: &Path) -> Result<BTreeMap<PathBuf, String>> {
 }
 
 /// The staged files that are one of HEAD's under another name and much alike (git's own rename
-/// detection), with the blob HEAD has.
-fn renames(top: &Path, commits: bool) -> Result<BTreeMap<PathBuf, String>> {
+/// detection), with the blob HEAD has and its name there.
+fn renames(top: &Path, commits: bool) -> Result<BTreeMap<PathBuf, (String, PathBuf)>> {
     let mut out = BTreeMap::new();
     if !commits {
         return Ok(out);
@@ -998,9 +1015,9 @@ fn renames(top: &Path, commits: bool) -> Result<BTreeMap<PathBuf, String>> {
     .context("listing the checkout's renamed files")?;
     // `:<mode> <mode> <blob> <blob> R<like>`, the old path, the new one.
     let mut f = verify::nul_split(&raw);
-    while let (Some(info), Some(_), Some(new)) = (f.next(), f.next(), f.next()) {
+    while let (Some(info), Some(was), Some(new)) = (f.next(), f.next(), f.next()) {
         if let Some(old) = String::from_utf8_lossy(info).split(' ').nth(2) {
-            out.insert(rel_of(new), old.to_owned());
+            out.insert(rel_of(new), (old.to_owned(), rel_of(was)));
         }
     }
     Ok(out)
@@ -1033,7 +1050,10 @@ pub fn gather(top: &Path) -> Result<Gathered> {
     let cached = verify::git(top, None, &["ls-files", "-z", "-s"], None)
         .context("listing the checkout's files")?;
     let head = head_blobs(top)?;
-    let blobs: BTreeSet<&str> = head.values().map(String::as_str).collect();
+    let blobs: BTreeMap<&str, &Path> = head
+        .iter()
+        .map(|(path, blob)| (blob.as_str(), path.as_path()))
+        .collect();
     let edited = verify::git(top, None, &["ls-files", "-z", "-m"], None)
         .context("listing the checkout's changed files")?;
     let edited: BTreeSet<PathBuf> = verify::nul_split(&edited).map(rel_of).collect();
@@ -1061,13 +1081,23 @@ pub fn gather(top: &Path) -> Result<Gathered> {
             // `<mode> <blob> <stage>`. What HEAD has as it is moves with the commits.
             let info = String::from_utf8_lossy(&entry[..tab]);
             let blob = info.split(' ').nth(1).unwrap_or_default();
-            let base = head.get(&rel).map(String::as_str);
+            let base = head.get(&rel).map(|b| Base::here(b));
             // A new file may be one of HEAD's under another name: git says which, or it has
             // its very content.
             let base = base
-                .or_else(|| renamed.get(&rel).map(String::as_str))
-                .or_else(|| blobs.get(blob).copied())
-                .filter(|b| !EMPTY_BLOBS.contains(b) || head.contains_key(&rel));
+                .or_else(|| {
+                    renamed.get(&rel).map(|(blob, was)| Base {
+                        blob,
+                        was: Some(was),
+                    })
+                })
+                .or_else(|| {
+                    blobs.get_key_value(blob).map(|(blob, was)| Base {
+                        blob,
+                        was: Some(was),
+                    })
+                })
+                .filter(|b| !EMPTY_BLOBS.contains(&b.blob) || head.contains_key(&rel));
             let staged = head.get(&rel).map(String::as_str) != Some(blob);
             let edited = edited.contains(&rel);
             if hidden.contains(&rel) {
@@ -1106,7 +1136,7 @@ pub fn gather(top: &Path) -> Result<Gathered> {
             w.g.seen.insert(rel.clone(), stamp(&m));
             if let Some(base) = head.get(&rel) {
                 // Taken out of the index only: git carries it as an edit.
-                w.changed(&rel, Some(base));
+                w.changed(&rel, Some(Base::here(base)));
             } else if m.is_file() && !schedule_file(&rel) {
                 w.plain(&rel, &m, false);
             }
@@ -2519,6 +2549,51 @@ mod tests {
         assert_eq!(gather(&top).unwrap().refusal(), None);
         put(&top, "old_db_token.txt", "other horse\n");
         assert!(refused("old_db_token.txt"), "edited");
+    }
+
+    #[test]
+    fn a_rename_to_a_secrets_name_is_judged_as_a_new_file_is() {
+        let (_t, top) = repo("");
+        let notes = "one line of notes\nand another line\nand a third line of them\n";
+        put(&top, "notes.md", notes);
+        put(&top, "token-guide.md", notes);
+        put(
+            &top,
+            "session.rs",
+            &format!("// {notes}").replace("\nand", "\n// and"),
+        );
+        git(&top, &["add", "-A"]);
+        git(&top, &["commit", "-qm", "two"]);
+        let refusal = || {
+            git(&top, &["add", "-A"]);
+            gather(&top).unwrap().refusal()
+        };
+        // As it is, it holds nothing HEAD does not.
+        git(&top, &["mv", "notes.md", "passwords.md"]);
+        assert_eq!(refusal(), None);
+        put(&top, "passwords.md", &format!("{notes}battery staple\n"));
+        let renames = git(&top, &["diff", "-M", "--name-status", "HEAD"]);
+        assert!(renames.contains("R"), "{renames}");
+        assert!(refusal().is_some_and(|w| w.contains("passwords.md")));
+        // Staged as it was, then edited.
+        put(&top, "passwords.md", notes);
+        assert_eq!(refusal(), None);
+        put(&top, "passwords.md", &format!("{notes}battery staple\n"));
+        let why = gather(&top).unwrap().refusal();
+        assert!(why.is_some_and(|w| w.contains("passwords.md")));
+        git(&top, &["reset", "-q", "--hard"]);
+        // A document named so already, and code: edits like any other.
+        std::fs::create_dir_all(top.join("docs")).unwrap();
+        git(&top, &["mv", "token-guide.md", "docs/token-guide.md"]);
+        put(
+            &top,
+            "docs/token-guide.md",
+            &format!("{notes}more on them\n"),
+        );
+        git(&top, &["mv", "session.rs", "token.rs"]);
+        let code = std::fs::read_to_string(top.join("token.rs")).unwrap();
+        put(&top, "token.rs", &format!("{code}fn more() {{}}\n"));
+        assert_eq!(refusal(), None);
     }
 
     #[test]

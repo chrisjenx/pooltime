@@ -1134,20 +1134,28 @@ pub fn home_misfit(
     }
     if staged_only(top)? {
         return Ok(Some(
-            "its old checkout has a staged file that is nowhere else".into(),
+            "its old checkout has a staged version of a file that is nowhere else".into(),
         ));
     }
     Ok(None)
 }
 
-/// Whether the index of `top` has a version of a file that HEAD does not have, and whose file
-/// is gone: a return there would lose it.
+/// Whether the index of `top` has a version of a file that neither HEAD nor the disk has (the file
+/// is gone, or changed since it was staged): a return there would lose it.
 fn staged_only(top: &Path) -> Result<bool> {
     let list = |args: &[&str]| super::verify::git(top, None, args, None);
     let staged = list(&["diff-index", "--cached", "--name-only", "-z", "HEAD"])?;
-    let gone = list(&["ls-files", "-z", "--deleted"])?;
-    let gone: std::collections::BTreeSet<&[u8]> = super::verify::nul_split(&gone).collect();
-    let found = super::verify::nul_split(&staged).any(|p| gone.contains(p));
+    // `diff`, not `diff-files`: a file only touched since is read, and is no change.
+    let other = list(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+    ])?;
+    let other: std::collections::BTreeSet<&[u8]> = super::verify::nul_split(&other).collect();
+    let found = super::verify::nul_split(&staged).any(|p| other.contains(p));
     Ok(found)
 }
 
@@ -2130,6 +2138,24 @@ mod tests {
             std::fs::read_to_string(w.src.join("notes/new.txt")).unwrap(),
             "untracked\n"
         );
+    }
+
+    #[test]
+    fn a_staged_version_that_is_nowhere_else_keeps_the_session_away() {
+        let w = World::new();
+        let (mut home, st2, _b2) = left_and_coming_back(&w);
+        // It was staged when the session left, and the file changed since.
+        write(&w.src, "a.txt", "only staged\n");
+        git(&w.src, &["add", "a.txt"]);
+        write(&w.src, "a.txt", "left\n");
+        home.index_tree = Some(git(&w.src, &["write-tree"]));
+        let why = home_misfit(&w.src, &home, &st2, SID).unwrap();
+        assert!(why.is_some_and(|w| w.contains("nowhere else")));
+        // Staged as the file is, or not at all: nothing to lose. Touched since, too.
+        git(&w.src, &["add", "a.txt"]);
+        home.index_tree = Some(git(&w.src, &["write-tree"]));
+        write(&w.src, "a.txt", "left\n");
+        assert_eq!(home_misfit(&w.src, &home, &st2, SID).unwrap(), None);
     }
 
     #[test]

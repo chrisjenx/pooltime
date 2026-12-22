@@ -1651,8 +1651,9 @@ enum Stays {
     Changed(String),
     /// Another clone or worktree inside it (how many).
     Nested(usize),
-    /// Files the move left here, which the target can't get back ([`tree::Gathered::stays`]).
-    Files(usize),
+    /// Files the move left here, which the target can't get back ([`tree::Gathered::stays`]);
+    /// `staged`: only the index has one of them.
+    Files { count: usize, staged: bool },
     /// An older pooltime made the move, and what it left here is not listed
     /// ([`Carried::whole`]).
     Older,
@@ -1662,7 +1663,7 @@ impl Stays {
     /// The worktree is as the session left it, and what may not go in a commit is known: a move
     /// back can return the session there.
     fn as_left(&self) -> bool {
-        matches!(self, Stays::Nested(_) | Stays::Files(_))
+        matches!(self, Stays::Nested(_) | Stays::Files { .. })
     }
 
     /// What the move's row says: why, and how to remove the folder `rel` (relative to the
@@ -1671,9 +1672,15 @@ impl Stays {
         let why = match self {
             Stays::Changed(why) => format!("it changed after the move ({why})"),
             Stays::Nested(n) => format!("it holds another checkout ({n})"),
-            Stays::Files(n) => format!(
-                "it holds files the move did not carry ({n}: secrets, notes in build output, or \
-                 what .pooltime/move leaves)"
+            Stays::Files { count, staged } => format!(
+                "it holds files the move did not carry ({count}: secrets, notes in build output, \
+                 or what .pooltime/move leaves){}",
+                match staged {
+                    true =>
+                        ", one of them only staged, where ls doesn't show it (git diff --cached \
+                         --name-only does)",
+                    false => "",
+                }
             ),
             Stays::Older => {
                 "an older pooltime made the move, so what it left there is not known".to_owned()
@@ -1812,7 +1819,10 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         } else if nested > 0 {
             left = Some(Stays::Nested(nested));
         } else if files > 0 {
-            left = Some(Stays::Files(files));
+            left = Some(Stays::Files {
+                count: files,
+                staged: index_only,
+            });
         } else {
             // The whole work tree moved and was verified there: the worktree goes with git,
             // once it is looked at again as it is now (the job's record goes after, with

@@ -1847,7 +1847,9 @@ with the commits, whatever it holds.
   quietly, the target would work on without the edit. Take the value out, or unstage a new file
   (it then stays, listed). Commit it only if the value is made up or for tests: commits move as
   they are. A credential the file has in the session's commit already doesn't count, wherever the
-  edit moves it, nor in a file git sees as a rename of one that has it. In a tracked file that is a
+  edit moves it, nor in a file git sees as a rename of one that has it. A rename to a secret's name
+  (`notes.md` to `passwords.md`) with any line added is refused as a new file of that name would be;
+  code is not. In a tracked file that is a
   secret by its name (a committed `.env.test` or `db_password.txt`; not code, pictures, documents
   or test snapshots, nor a JSON, YAML, TOML or XML file such as `locales/en/auth.json`, whose values
   are checked instead), any changed line does, but blank ones and comments.
@@ -1855,7 +1857,9 @@ with the commits, whatever it holds.
   with the same values (below). So is a staged file a `-` line of `.pooltime/move` names: it stays.
 - **A secret that is only staged,** its file deleted or changed on disk since, is listed, and the
   source's worktree stays, since only its index has it. That checkout is then no home for the
-  session: a move back gets a new worktree and leaves the index alone. When the file is marked `skip-worktree` or
+  session: a move back gets a new worktree and leaves the index alone. The same goes for any
+  checkout with a staged version of a file, secret or not, that neither its commit nor the disk
+  has: a return would drop it. When the file is marked `skip-worktree` or
   `assume-unchanged`, git would send the staged version, so a secret in that refuses the move.
 - After the WIP commit is built, the source checks each file in it: it must be unchanged since it was
   looked at (if not, the source looks again, and gives up after three tries), and where git stored
@@ -1881,12 +1885,21 @@ What counts as a secret:
     numbers of 4 digits or more too, but an empty one, a boolean, a whole placeholder such as
     `${VAR}`, `$VAR`, `$(command)` (one with a value written out in it, as in `$(echo …)`, counts),
     `{{ var }}` or `${{ secrets.VAR }}` (one with a default,
-    `${VAR:-dev}`, counts as real), a YAML tag or alias (`!vault x`, `*default`), the name of a
-    secret kept elsewhere (`my-tls-secret`), or exactly a stand-in word or well-known development
-    default such as `changeme`, `xxxx`, `postgres` or `admin`; for a token or key, a non-number of
-    12 characters or more. The first line of a YAML block (`api_key: |`) counts as its value. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
-    `<add key="DbPassword" value="…"/>`) are read the same way;
-  - in code, quoted text set to such a name (`dbPassword = "…"`) with letters and digits. Code and
+    `${VAR:-dev}`, counts as real), a YAML tag or alias (`!vault x`, `!Ref DBPassword2`, `*default`), the name of a
+    secret kept elsewhere (`my-tls-secret`, an `arn:aws:…`, or `db-password` where the key's name ends in
+    `secret`), or exactly a stand-in word or well-known development
+    default such as `changeme`, `xxxx`, `postgres`, `app` or `admin`; for a token or key, a non-number of
+    12 characters or more. A command that only joins references (`$(echo -n "$USER:$PASS" | base64)`) or
+    names a 1Password item (`$(op read op://…)`) is a placeholder. A value goes on past a `;`
+    (`Password=abc;one`), and a word like a value in the comment beside it counts too. The first line
+    of a YAML block (`api_key: |`) counts as its value. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
+    `<add key="DbPassword" value="…"/>`) are read the same way, but in a translation (in a folder such as
+    `locales`, or named by its language, `de.json`, where it must start with a capital) one plain word is a label;
+  - in a Kubernetes `kind: Secret` manifest, any value under `data:` or `stringData:`, whatever its key.
+    Not a certificate, a stand-in, a template or a value SOPS encrypted;
+  - in a `.txt`, a line that is only such a name and one word (`password: hunter2`);
+  - in code, a notebook's (`.ipynb`) too, quoted text set to such a name (`dbPassword = "…"`,
+    `define('DB_PASSWORD', '…')`, `os.Setenv("DB_PASSWORD", "…")`) with letters and digits. Code and
     documents often name a marker such as `-----BEGIN`, so there it counts only with a key after it.
 - **As nothing but a key,** whatever its name or mode: one random-looking word of 32 characters or
   more, or exactly 16, 24, 32, 48 or 64 bytes that are not text. Checksums and ids look the same, so
