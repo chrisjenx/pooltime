@@ -3,127 +3,35 @@
 //! Claude Code draws a screen, not a text: it places words with cursor moves, breaks a long path
 //! over rows, and on a redraw sends only the cells that changed, so what looks like a file name
 //! in the bytes may be the middle of one. So the output goes on as it is, a model of the screen
-//! follows it, and at the end of each frame the file references are looked for on that screen
-//! ([`super::wrapped`]). Cells whose link should change are then drawn again as they are, with
-//! the new link, inside the same frame: before its end marker, or in one of our own.
+//! follows it ([`super::mirror`]), and at the end of each frame the file references are looked
+//! for on that screen ([`super::wrapped`]). Cells whose link should change are then drawn again
+//! as they are, with the new link, inside the same frame: before its end marker, or in one of our
+//! own. Where the model isn't sure of the screen, nothing is.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
 use std::num::NonZeroU16;
-
-use unicode_width::UnicodeWidthChar;
 
 use super::escapes::pieces;
 use super::links::{link_path, osc8_uri, terminator_len, Target};
+use super::mirror::{coded, Link, Mirror, Pen};
 use super::relay::{SYNC_BEGIN, SYNC_END};
-use super::wrapped::{self, Row, FENCE, MARGIN};
+use super::wrapped::{self, Row, FENCE};
 
 const CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
 
 /// A session's output on its way to the terminal, its file references pointed at a [`Target`]:
 /// `file://` hyperlinks and hyperlinks to relative or absolute paths are pointed at it, and file
 /// paths on screen become hyperlinks to it, the rows of a broken one a single link (OSC 8's
-/// `id`). Everything else, and the text of the session's own links, stays as it is.
+/// `id`). Everything else, and the text of the session's own links, stays as it is (a "repeat
+/// the last character" is sent as those characters: the last one may be ours).
 pub struct Relink {
     target: Target,
-    /// The terminal's screen. Colours stand for what a cell really carries: the foreground is
-    /// its link (an index into `links`), the background its look (into `styles`).
-    model: vt100::Parser,
-    pen: Pen,
-    /// The pen kept by a cursor save, on the main and the alternate screen.
-    saved: [Pen; 2],
-    styles: Table<Style>,
-    links: Table<Link>,
+    mirror: Mirror,
     /// The session's own synchronized frame is open.
     in_frame: bool,
-    /// Something was drawn since the links were last looked at.
-    dirty: bool,
-    /// The session wrote something.
-    written: bool,
-    /// The terminal was resized and not cleared since: what it shows is not known.
-    stale: bool,
-    modes: Modes,
-}
-
-/// Modes under which drawing a cell again would not give the same cell.
-#[derive(Default)]
-struct Modes {
-    origin: bool,
-    insert: bool,
-    margins: bool,
-    /// Line drawing characters chosen, or shifted to.
-    charset: bool,
-    shifted: bool,
-}
-
-impl Modes {
-    fn plain(&self) -> bool {
-        !(self.origin || self.insert || self.margins || self.charset || self.shifted)
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Pen {
-    style: u32,
-    link: u32,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Link {
-    None,
-    /// The session's own: the sequence that opens it.
-    Theirs(Vec<u8>),
-    Ours {
-        url: String,
-        text: String,
-        /// Tells references to the same file apart.
-        n: usize,
-    },
-}
-
-/// Values by number, each kept once; 0 is the first.
-struct Table<T> {
-    all: Vec<T>,
-    at: HashMap<T, u32>,
-}
-
-impl<T: Clone + Eq + Hash> Table<T> {
-    fn new(zero: T) -> Table<T> {
-        Table {
-            all: vec![zero.clone()],
-            at: HashMap::from([(zero, 0)]),
-        }
-    }
-
-    fn id(&mut self, v: T) -> u32 {
-        if let Some(&i) = self.at.get(&v) {
-            return i;
-        }
-        let i = self.all.len() as u32;
-        self.all.push(v.clone());
-        self.at.insert(v, i);
-        i
-    }
-
-    fn get(&self, i: u32) -> &T {
-        self.all.get(i as usize).unwrap_or(&self.all[0])
-    }
-}
-
-fn number(c: vt100::Color) -> u32 {
-    match c {
-        vt100::Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
-        _ => 0,
-    }
-}
-
-impl Pen {
-    /// The colours that stand for it in the model.
-    fn coded(self) -> Vec<u8> {
-        let [_, r, g, b] = self.link.to_be_bytes();
-        let [_, x, y, z] = self.style.to_be_bytes();
-        format!("\x1b[0;38;2;{r};{g};{b};48;2;{x};{y};{z}m").into_bytes()
-    }
+    /// The screen's rows as last read, and our links on each.
+    rows: Vec<Row>,
+    placed: Vec<Vec<u32>>,
 }
 
 /// Cells of a row to draw again, all with the same look and link.
@@ -138,41 +46,35 @@ impl Relink {
     pub fn new(target: Target, rows: NonZeroU16, cols: NonZeroU16) -> Relink {
         Relink {
             target,
-            model: vt100::Parser::new(rows, cols, 0),
-            pen: Pen::default(),
-            saved: Default::default(),
-            styles: Table::new(Style::default()),
-            links: Table::new(Link::None),
+            mirror: Mirror::new(rows, cols),
             in_frame: false,
-            dirty: false,
-            written: false,
-            stale: false,
-            modes: Modes::default(),
+            rows: Vec::new(),
+            placed: Vec::new(),
         }
     }
 
-    /// The terminal has another size now. Its rows may have moved in a way of its own, so nothing
-    /// is linked until the session clears the screen (Claude Code does so on every resize).
+    /// The terminal has another size now. It may have moved its rows in a way of its own, so a
+    /// row is linked again once the session erased or drew all of it.
     pub fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
-        if self.model.screen().size() != (rows, cols) {
-            self.model.set_size(rows, cols);
-            self.stale = self.written;
-        }
+        self.mirror.resize(rows, cols);
+        self.rows.clear();
     }
 
     /// The screen was cleared and its modes reset, for another attach.
     pub fn restart(&mut self) {
-        let (rows, cols) = self.model.screen().size();
+        let (rows, cols) = self.mirror.size();
         *self = Relink::new(self.target.clone(), rows, cols);
     }
 
     /// `out` (whole escape sequences and characters) as it goes to the terminal.
     pub fn apply(&mut self, out: &[u8]) -> Vec<u8> {
-        self.written |= !out.is_empty();
         let mut res = Vec::with_capacity(out.len() + 64);
         for piece in pieces(out) {
             if piece[0] != 0x1b {
-                self.text(piece);
+                self.mirror.text(piece);
+                res.extend_from_slice(piece);
+            } else if piece == SYNC_BEGIN {
+                self.in_frame = true;
                 res.extend_from_slice(piece);
             } else if piece == SYNC_END {
                 if std::mem::take(&mut self.in_frame) {
@@ -181,16 +83,17 @@ impl Relink {
                 res.extend_from_slice(piece);
             } else if let Some(uri) = osc8_uri(piece) {
                 let seq = self.pointed(piece, uri);
-                self.pen.link = if uri.is_empty() {
-                    0
+                self.mirror.set_link(if uri.is_empty() {
+                    Link::None
                 } else {
-                    self.links.id(Link::Theirs(seq.clone()))
-                };
-                self.code_pen();
+                    Link::Theirs(seq.clone())
+                });
                 res.extend(seq);
             } else {
-                self.escape(piece);
-                res.extend_from_slice(piece);
+                match self.mirror.escape(piece) {
+                    Some(instead) => res.extend(instead),
+                    None => res.extend_from_slice(piece),
+                }
             }
         }
         if !self.in_frame {
@@ -218,274 +121,198 @@ impl Relink {
         .concat()
     }
 
-    fn code_pen(&mut self) {
-        self.model.process(&self.pen.coded());
-    }
-
-    fn set_style(&mut self, change: impl FnOnce(&mut Style)) {
-        let mut style = self.styles.get(self.pen.style).clone();
-        change(&mut style);
-        let id = self.styles.id(style);
-        if id != self.pen.style {
-            self.pen.style = id;
-            self.code_pen();
-        }
-    }
-
-    /// Text and control characters. After a character terminals don't agree on the width of, the
-    /// columns of what follows are not known until the cursor is placed again.
-    fn text(&mut self, text: &[u8]) {
-        self.dirty = true;
-        let Ok(chars) = std::str::from_utf8(text) else {
-            self.model.process(text);
-            self.set_style(|s| s.adrift = true);
-            return;
-        };
-        let mut from = 0;
-        for (i, c) in chars.char_indices() {
-            match c {
-                '\x0e' => self.modes.shifted = true,
-                '\x0f' => self.modes.shifted = false,
-                _ => {}
-            }
-            let adrift = self.styles.get(self.pen.style).adrift;
-            let odd = (!c.is_control() && c.width() == Some(0))
-                || matches!(c, '\u{1f1e6}'..='\u{1f1ff}' | '\u{1f3fb}'..='\u{1f3ff}');
-            if (odd && !adrift) || (c == '\r' && adrift) {
-                let end = i + c.len_utf8();
-                self.model.process(&text[from..end]);
-                from = end;
-                self.set_style(|s| s.adrift = odd);
-            }
-        }
-        self.model.process(&text[from..]);
-    }
-
-    fn escape(&mut self, seq: &[u8]) {
-        if let Some(params) = sgr_params(seq) {
-            self.set_style(|s| s.apply(params));
-            return;
-        }
-        let alt = usize::from(self.model.screen().alternate_screen());
-        match seq {
-            SYNC_BEGIN => self.in_frame = true,
-            b"\x1b7" | b"\x1b[s" => {
-                self.saved[alt] = self.pen;
-                self.model.process(b"\x1b7");
-                return;
-            }
-            b"\x1b8" | b"\x1b[u" => {
-                self.model.process(b"\x1b8");
-                self.restore_pen(alt);
-                return;
-            }
-            b"\x1bc" => {
-                let target = std::mem::take(&mut self.target);
-                let (rows, cols) = self.model.screen().size();
-                *self = Relink::new(target, rows, cols);
-            }
-            b"\x1b[!p" => {
-                self.modes = Modes::default();
-                self.pen.style = 0;
-                self.code_pen();
-            }
-            b"\x1b[2J" => self.stale = false,
-            b"\x1b[4h" => self.modes.insert = true,
-            b"\x1b[4l" => self.modes.insert = false,
-            [0x1b, b'(', set] => self.modes.charset = *set != b'B',
-            _ => {}
-        }
-        let mode = seq
-            .strip_prefix(b"\x1b[?")
-            .and_then(|m| m.split_last())
-            .filter(|(end, _)| matches!(end, b'h' | b'l'));
-        if let Some((end, numbers)) = mode {
-            let on = *end == b'h';
-            for m in numbers.split(|&b| b == b';') {
-                match m {
-                    b"6" => self.modes.origin = on,
-                    b"69" => self.modes.margins = on,
-                    b"1049" if on => {
-                        self.saved[0] = self.pen;
-                        self.stale = false;
-                    }
-                    b"1049" => {
-                        self.model.process(seq);
-                        self.restore_pen(0);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        self.dirty = true;
-        self.model.process(seq);
-        // The cursor was placed: its column is known again.
-        let placed =
-            seq.starts_with(b"\x1b[") && matches!(seq.last(), Some(b'G' | b'H' | b'f' | b'`'));
-        if placed && self.styles.get(self.pen.style).adrift {
-            self.set_style(|s| s.adrift = false);
-        }
-    }
-
-    fn restore_pen(&mut self, screen: usize) {
-        self.pen.style = self.saved[screen].style;
-        self.code_pen();
-    }
-
-    fn pen_at(&self, row: u16, col: u16) -> Pen {
-        let cell = self.model.screen().cell(row, col);
-        cell.map_or_else(Pen::default, |c| Pen {
-            style: number(c.bgcolor()),
-            link: number(c.fgcolor()),
-        })
-    }
-
     /// Draw again the cells whose link is not what it should be; nothing when all are right.
     fn paint(&mut self) -> Vec<u8> {
-        if !self.dirty || self.stale || !self.modes.plain() {
+        if !self.mirror.touched() || !self.mirror.steady() {
             return Vec::new();
         }
-        self.dirty = false;
+        let (row, col) = self.mirror.cursor();
+        let cols = self.mirror.size().1.get();
+        // Past the last column, where the next character starts a new row, the cursor only gets
+        // back by drawing that column's.
+        let mut last = None;
+        if col >= cols {
+            let at = (0..2).find_map(|n| {
+                let c = self.mirror.cell(row, cols - 1 - n)?;
+                (c.sure && c.width == n + 1 && !c.text.is_empty()).then_some(cols - 1 - n)
+            });
+            last = at;
+            if at.is_none() {
+                return Vec::new();
+            }
+        }
         let runs = self.runs();
         if runs.is_empty() {
             return Vec::new();
         }
-        let (rows, cols) = self.model.screen().size();
-        let (row, col) = self.model.screen().cursor_position();
         // The same again in the model, in its colours.
         let mut coded = Vec::new();
         let mut out = Vec::new();
-        if self.pen.link != 0 {
+        let pen = self.mirror.pen();
+        if pen.link != 0 {
             out.extend_from_slice(CLOSE);
         }
         for r in &runs {
             self.draw(r, &mut out, &mut coded);
         }
-        self.model.process(&coded);
+        self.mirror.drawn(&coded);
         coded.clear();
-        // The cursor goes back. Past the last column, where the next character starts a new row,
-        // it only gets by drawing that column's.
-        let row = row.min(rows.get() - 1);
-        if col >= cols.get() {
-            let mut at = cols.get() - 1;
-            let screen = self.model.screen();
-            if at > 0
-                && screen
-                    .cell(row, at)
-                    .is_some_and(|c| c.is_wide_continuation())
-            {
-                at -= 1;
+        match last.and_then(|at| Some((at, self.mirror.cell(row, at)?))) {
+            Some((at, cell)) => {
+                let last = Run {
+                    row,
+                    col: at,
+                    text: cell.text.to_owned(),
+                    pen: cell.pen,
+                };
+                self.draw(&last, &mut out, &mut coded);
             }
-            let text = screen.cell(row, at).map_or("", |c| c.contents());
-            let last = Run {
-                row,
-                col: at,
-                text: if text.is_empty() { " " } else { text }.to_owned(),
-                pen: self.pen_at(row, at),
-            };
-            self.draw(&last, &mut out, &mut coded);
-        } else {
-            let place = format!("\x1b[{};{}H", row + 1, col + 1);
-            out.extend_from_slice(place.as_bytes());
-            coded.extend_from_slice(place.as_bytes());
+            None => {
+                let place = format!("\x1b[{};{}H", row + 1, col + 1);
+                out.extend_from_slice(place.as_bytes());
+                coded.extend_from_slice(place.as_bytes());
+            }
         }
-        out.extend(self.styles.get(self.pen.style).sequence());
-        if let Link::Theirs(open) = self.links.get(self.pen.link) {
+        self.mirror.drawn(&coded);
+        self.mirror.tidy();
+        if let Some(style) = self.mirror.styles.get(pen.style) {
+            out.extend(style.sequence());
+        }
+        if let Some(Link::Theirs(open)) = self.mirror.links.get(pen.link) {
             out.extend_from_slice(open);
         }
-        coded.extend(self.pen.coded());
-        self.model.process(&coded);
         out
     }
 
-    fn draw(&self, r: &Run, out: &mut Vec<u8>, coded: &mut Vec<u8>) {
+    fn draw(&self, r: &Run, out: &mut Vec<u8>, model: &mut Vec<u8>) {
         let place = format!("\x1b[{};{}H", r.row + 1, r.col + 1);
         out.extend_from_slice(place.as_bytes());
-        out.extend(self.styles.get(r.pen.style).sequence());
-        match self.links.get(r.pen.link) {
-            Link::None => out.extend_from_slice(r.text.as_bytes()),
-            Link::Theirs(open) => {
+        if let Some(style) = self.mirror.styles.get(r.pen.style) {
+            out.extend(style.sequence());
+        }
+        match self.mirror.links.get(r.pen.link) {
+            None | Some(Link::None) => out.extend_from_slice(r.text.as_bytes()),
+            Some(Link::Theirs(open)) => {
                 out.extend([open, r.text.as_bytes(), CLOSE].concat());
             }
-            Link::Ours { url, n, .. } => {
+            Some(Link::Ours { url, n, .. }) => {
                 out.extend(format!("\x1b]8;id=pt{n};{url}\x1b\\{}", r.text).into_bytes());
                 out.extend_from_slice(CLOSE);
             }
         }
-        coded.extend_from_slice(place.as_bytes());
-        coded.extend(r.pen.coded());
-        coded.extend_from_slice(r.text.as_bytes());
+        model.extend_from_slice(place.as_bytes());
+        model.extend(coded(r.pen));
+        model.extend_from_slice(r.text.as_bytes());
+    }
+
+    /// Read the rows that changed; the rows (first, last) whose links that can change.
+    fn read(&mut self) -> Option<(usize, usize)> {
+        let (rows, cols) = self.mirror.size();
+        let mut touched = self.mirror.take_touched();
+        let rows = usize::from(rows.get());
+        if self.rows.len() != rows {
+            self.rows = (0..rows).map(|_| Row::default()).collect();
+            self.placed = vec![Vec::new(); rows];
+            touched.fill(true);
+        }
+        for (r, _) in touched.iter().enumerate().filter(|(_, t)| **t) {
+            self.rows[r] = self.row(r as u16, cols.get());
+        }
+        let first = touched.iter().position(|&t| t)?;
+        let last = touched.iter().rposition(|&t| t)?;
+        Some(wrapped::around(&self.rows, first, last))
+    }
+
+    fn row(&self, row: u16, cols: u16) -> Row {
+        let mut out = Row::default();
+        for cell in (0..cols).filter_map(|c| self.mirror.cell(row, c)) {
+            let theirs = matches!(self.mirror.links.get(cell.pen.link), Some(Link::Theirs(_)));
+            let fence = !cell.sure || (theirs && !cell.text.is_empty());
+            out.push(if fence { FENCE } else { cell.text }, cell.width);
+        }
+        out.finish(cols, self.mirror.wrapped(row));
+        out
     }
 
     /// The cells whose link should change, with the one they should have.
     fn runs(&mut self) -> Vec<Run> {
-        let (rows, cols) = self.model.screen().size();
-        let cols = cols.get();
-        let found = {
-            let screen = self.model.screen();
-            let grid: Vec<Row> = (0..rows.get()).map(|r| self.row(screen, r, cols)).collect();
-            let kept = |at: &[(usize, u16, u16)]| match self.links.get(self.link_of(at)?) {
-                Link::Ours { url, text, .. } => Some((text.clone(), url.clone())),
-                _ => None,
-            };
-            wrapped::refs(&grid, cols, MARGIN, true, &self.target, &kept)
+        let Some((first, last)) = self.read() else {
+            return Vec::new();
         };
+        let kept = |at: &[(usize, u16, u16)]| match self.mirror.links.get(self.link_of(at)?)? {
+            Link::Ours { url, text, .. } => Some((text.clone(), url.clone())),
+            _ => None,
+        };
+        let found = wrapped::refs(&self.rows, (first, last), true, &self.target, &kept);
+        let mut used: HashSet<u32> = self
+            .placed
+            .iter()
+            .enumerate()
+            .filter(|(r, _)| !(first..=last).contains(r))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
         // A reference already linked right keeps its link, whichever number that has.
-        let mut used = HashSet::new();
         let ids: Vec<Option<u32>> = found
             .iter()
             .map(|r| {
                 let id = self.link_of(&r.at)?;
-                let same = matches!(self.links.get(id),
-                    Link::Ours { url, text, .. } if *url == r.url && *text == r.text);
+                let same = matches!(self.mirror.links.get(id),
+                    Some(Link::Ours { url, text, .. }) if *url == r.url && *text == r.text);
                 (same && used.insert(id)).then_some(id)
             })
             .collect();
-        let mut want: HashMap<(u16, u16), u32> = HashMap::new();
+        for placed in &mut self.placed[first..=last] {
+            placed.clear();
+        }
+        let cols = usize::from(self.mirror.size().1.get());
+        let mut want = vec![0u32; (last + 1 - first) * cols];
+        // Where to go on looking for a number of its own, for each file.
+        let mut next: HashMap<(String, String), usize> = HashMap::new();
         for (r, id) in found.into_iter().zip(ids) {
             let id = id.unwrap_or_else(|| {
-                (0..)
-                    .map(|n| {
-                        self.links.id(Link::Ours {
-                            url: r.url.clone(),
-                            text: r.text.clone(),
-                            n,
-                        })
-                    })
-                    .find(|&id| used.insert(id))
-                    .unwrap_or_default()
+                let n = next.entry((r.url.clone(), r.text.clone())).or_default();
+                loop {
+                    let id = self.mirror.links.id(Link::Ours {
+                        url: r.url.clone(),
+                        text: r.text.clone(),
+                        n: *n,
+                    });
+                    *n += 1;
+                    if used.insert(id) {
+                        break id;
+                    }
+                }
             });
             for (row, from, to) in r.at {
-                want.extend((from..to).map(|c| ((row as u16, c), id)));
+                self.placed[row].push(id);
+                let at = (row - first) * cols;
+                want[at + usize::from(from)..at + usize::from(to)].fill(id);
             }
         }
-        let screen = self.model.screen();
         let mut runs: Vec<Run> = Vec::new();
-        for row in 0..rows.get() {
+        for row in first..=last {
             let mut next = None;
             for col in 0..cols {
-                let Some(cell) = screen.cell(row, col).filter(|c| c.has_contents()) else {
+                let cell = self.mirror.cell(row as u16, col as u16);
+                let Some(cell) = cell.filter(|c| c.sure && !c.text.is_empty()) else {
                     continue;
                 };
-                let now = self.pen_at(row, col);
-                let link = want.get(&(row, col)).copied().unwrap_or(0);
-                if now.link == link || matches!(self.links.get(now.link), Link::Theirs(_)) {
+                let link = want[(row - first) * cols + col];
+                let theirs = matches!(self.mirror.links.get(cell.pen.link), Some(Link::Theirs(_)));
+                if cell.pen.link == link || theirs {
                     continue;
                 }
-                let pen = Pen { link, ..now };
+                let pen = Pen { link, ..cell.pen };
                 match runs.last_mut() {
-                    Some(r) if next == Some(col) && r.pen == pen => {
-                        r.text.push_str(cell.contents())
-                    }
+                    Some(r) if next == Some(col) && r.pen == pen => r.text.push_str(cell.text),
                     _ => runs.push(Run {
-                        row,
-                        col,
-                        text: cell.contents().to_owned(),
+                        row: row as u16,
+                        col: col as u16,
+                        text: cell.text.to_owned(),
                         pen,
                     }),
                 }
-                next = Some(col + if cell.is_wide() { 2 } else { 1 });
+                next = Some(col + usize::from(cell.width));
             }
         }
         runs
@@ -494,173 +321,16 @@ impl Relink {
     /// The link all the cells `at` (row, from, to) carry.
     fn link_of(&self, at: &[(usize, u16, u16)]) -> Option<u32> {
         let mut links = at.iter().flat_map(|&(row, from, to)| {
-            (from..to).filter_map(move |c| {
-                let cell = self.model.screen().cell(row as u16, c)?;
-                (!cell.is_wide_continuation()).then(|| number(cell.fgcolor()))
-            })
+            (from..to).filter_map(move |c| Some(self.mirror.cell(row as u16, c)?.pen.link))
         });
         let first = links.next()?;
         links.all(|l| l == first).then_some(first)
-    }
-
-    fn row(&self, screen: &vt100::Screen, row: u16, cols: u16) -> Row {
-        let mut out = Row::default();
-        out.wrapped = screen.row_wrapped(row);
-        for col in 0..cols {
-            let Some(cell) = screen.cell(row, col).filter(|c| !c.is_wide_continuation()) else {
-                continue;
-            };
-            let theirs = cell.has_contents()
-                && (matches!(self.links.get(number(cell.fgcolor())), Link::Theirs(_))
-                    || self.styles.get(number(cell.bgcolor())).adrift);
-            let text = if theirs { FENCE } else { cell.contents() };
-            out.push(text, if cell.is_wide() { 2 } else { 1 });
-        }
-        out
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-enum Colour {
-    #[default]
-    Default,
-    Indexed(u8),
-    Rgb(u8, u8, u8),
-}
-
-/// How a cell looks: every attribute a terminal knows, so a cell drawn again looks the same.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-struct Style {
-    /// SGR 1 to 9 (4 aside) as bits, and 53 (overline) as bit 0.
-    on: u16,
-    /// 0 none, 1 plain, 2 double, 3 curly, 4 dotted, 5 dashed.
-    underline: u8,
-    fg: Colour,
-    bg: Colour,
-    under: Colour,
-    /// Not a look: the terminal may show the cell in another column ([`Relink::text`]).
-    adrift: bool,
-}
-
-/// The parameters of a colour and look sequence (`CSI … m`).
-fn sgr_params(seq: &[u8]) -> Option<&str> {
-    let p = seq.strip_prefix(b"\x1b[")?.strip_suffix(b"m")?;
-    let plain = p
-        .iter()
-        .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'));
-    std::str::from_utf8(p).ok().filter(|_| plain)
-}
-
-impl Style {
-    fn apply(&mut self, params: &str) {
-        let mut it = params.split(';');
-        while let Some(p) = it.next() {
-            let (code, sub) = p.split_once(':').unwrap_or((p, ""));
-            let code: u16 = if code.is_empty() {
-                0
-            } else {
-                code.parse().unwrap_or(u16::MAX)
-            };
-            match code {
-                0 => {
-                    *self = Style {
-                        adrift: self.adrift,
-                        ..Style::default()
-                    }
-                }
-                4 if !sub.is_empty() => self.underline = sub.parse().unwrap_or(1),
-                4 => self.underline = 1,
-                1..=9 => self.on |= 1 << code,
-                21 => self.underline = 2,
-                22 => self.on &= !(1 << 1 | 1 << 2),
-                24 => self.underline = 0,
-                25 => self.on &= !(1 << 5 | 1 << 6),
-                23 | 27..=29 => self.on &= !(1 << (code - 20)),
-                53 => self.on |= 1,
-                55 => self.on &= !1,
-                30..=37 => self.fg = Colour::Indexed((code - 30) as u8),
-                90..=97 => self.fg = Colour::Indexed((code - 82) as u8),
-                40..=47 => self.bg = Colour::Indexed((code - 40) as u8),
-                100..=107 => self.bg = Colour::Indexed((code - 92) as u8),
-                39 => self.fg = Colour::Default,
-                49 => self.bg = Colour::Default,
-                59 => self.under = Colour::Default,
-                38 | 48 | 58 => {
-                    let colour = if sub.is_empty() {
-                        colour(&mut it)
-                    } else {
-                        // `2::r:g:b` names a colour space (usually empty) before the colour.
-                        let parts: Vec<&str> = sub.split(':').collect();
-                        if parts.len() > 4 {
-                            colour(&mut [&parts[..1], &parts[2..]].concat().into_iter())
-                        } else {
-                            colour(&mut parts.into_iter())
-                        }
-                    };
-                    if let Some(c) = colour {
-                        match code {
-                            38 => self.fg = c,
-                            48 => self.bg = c,
-                            _ => self.under = c,
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// The sequence that sets exactly this look.
-    fn sequence(&self) -> Vec<u8> {
-        let mut s = String::from("\x1b[0");
-        for n in (1..=9).filter(|n| self.on & (1 << n) != 0) {
-            s.push_str(&format!(";{n}"));
-        }
-        if self.on & 1 != 0 {
-            s.push_str(";53");
-        }
-        match self.underline {
-            0 => {}
-            1 => s.push_str(";4"),
-            n => s.push_str(&format!(";4:{n}")),
-        }
-        for (base, c) in [(30, self.fg), (40, self.bg), (50, self.under)] {
-            match c {
-                Colour::Default => {}
-                Colour::Indexed(n @ 0..=7) if base < 50 => {
-                    s.push_str(&format!(";{}", base + i32::from(n)))
-                }
-                Colour::Indexed(n @ 8..=15) if base < 50 => {
-                    s.push_str(&format!(";{}", base + 52 + i32::from(n)));
-                }
-                Colour::Indexed(n) => s.push_str(&format!(";{};5;{n}", base + 8)),
-                Colour::Rgb(r, g, b) => s.push_str(&format!(";{};2;{r};{g};{b}", base + 8)),
-            }
-        }
-        s.push('m');
-        s.into_bytes()
-    }
-}
-
-fn colour<'a>(it: &mut impl Iterator<Item = &'a str>) -> Option<Colour> {
-    let mut n = || {
-        it.next().and_then(|p| {
-            if p.is_empty() {
-                Some(0)
-            } else {
-                p.parse().ok()
-            }
-        })
-    };
-    match n()? {
-        5u8 => n().map(Colour::Indexed),
-        2 => Some(Colour::Rgb(n()?, n()?, n()?)),
-        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::testterm::{n, Linked, Term};
     use super::*;
 
     const BASE: &str = "http://127.0.0.1:9/t/mini/s-1";
@@ -670,10 +340,6 @@ mod tests {
     /// How Claude Code starts and ends a frame (its cursor parked on the bottom rows).
     const BEGIN: &str = "\x1b[?2026h\x1b[H";
     const END: &str = "\x1b[30;1H\x1b[28;3H\x1b[?2026l";
-
-    fn n(v: u16) -> NonZeroU16 {
-        NonZeroU16::new(v).unwrap()
-    }
 
     fn target() -> Target {
         Target {
@@ -686,126 +352,18 @@ mod tests {
         format!("{BASE}{path}")
     }
 
-    /// A terminal, kept apart from the code under test: what it shows, and each cell's link.
-    struct Term {
-        look: vt100::Parser,
-        links: vt100::Parser,
-        /// (parameters, URL) of the links, by number less one.
-        all: Vec<(String, String)>,
-        /// Cells painted outside a synchronized frame would flicker.
-        in_frame: bool,
-    }
-
-    /// A link's text on each of its rows, and its URL.
-    type Linked = (Vec<String>, String);
-
-    /// A link on screen: its URL, `id`, and text on each row it is on.
-    #[derive(Clone, Debug, PartialEq)]
-    struct On {
-        url: String,
-        id: String,
-        rows: Vec<(u16, u16, String)>,
-    }
-
-    impl Term {
-        fn new(rows: u16, cols: u16) -> Term {
-            Term {
-                look: vt100::Parser::new(n(rows), n(cols), 0),
-                links: vt100::Parser::new(n(rows), n(cols), 0),
-                all: Vec::new(),
-                in_frame: false,
-            }
-        }
-
-        fn feed(&mut self, bytes: &[u8]) {
-            self.look.process(bytes);
-            for p in pieces(bytes) {
-                if p == SYNC_BEGIN {
-                    assert!(!self.in_frame, "a frame inside a frame ends it early");
-                    self.in_frame = true;
-                } else if p == SYNC_END {
-                    self.in_frame = false;
-                }
-                if let Some(uri) = osc8_uri(p) {
-                    let i = if uri.is_empty() {
-                        0
-                    } else {
-                        let p = String::from_utf8(p.to_vec()).unwrap();
-                        let id = p[4..].split(';').next().unwrap().to_owned();
-                        self.all
-                            .push((id, String::from_utf8(uri.to_vec()).unwrap()));
-                        self.all.len()
-                    };
-                    let code = format!("\x1b[38;2;0;{};{}m", i / 256, i % 256);
-                    self.links.process(code.as_bytes());
-                } else if sgr_params(p).is_none() {
-                    self.links.process(p);
-                }
-            }
-        }
-
-        fn links(&self) -> Vec<On> {
-            let (rows, cols) = self.links.screen().size();
-            let mut out: Vec<On> = Vec::new();
-            for r in 0..rows.get() {
-                let mut last: Option<(u32, u16)> = None;
-                for c in 0..cols.get() {
-                    let Some(cell) = self.links.screen().cell(r, c) else {
-                        continue;
-                    };
-                    let i = number(cell.fgcolor());
-                    if !cell.has_contents() || i == 0 {
-                        continue;
-                    }
-                    let (id, url) = self.all[i as usize - 1].clone();
-                    let joined = last.is_some_and(|(_, next)| next == c);
-                    let same = |o: &On| o.url == url && o.id == id;
-                    let next = c + if cell.is_wide() { 2 } else { 1 };
-                    last = Some((i, next));
-                    match out.iter_mut().rev().find(|o| same(o)) {
-                        Some(o) if joined && o.rows.last().unwrap().0 == r => {
-                            o.rows.last_mut().unwrap().2.push_str(cell.contents());
-                        }
-                        Some(o) if !id.is_empty() => o.rows.push((r, c, cell.contents().into())),
-                        _ => out.push(On {
-                            url,
-                            id,
-                            rows: vec![(r, c, cell.contents().into())],
-                        }),
-                    }
-                }
-            }
-            out
-        }
-
-        /// Each link's text on its rows, and its URL.
-        fn texts(&self) -> Vec<Linked> {
-            self.links()
-                .into_iter()
-                .map(|l| (l.rows.into_iter().map(|r| r.2).collect(), l.url))
-                .collect()
-        }
-    }
-
     /// The session's output `reads` through a [`Relink`] on a terminal, whose picture and cursor
     /// are checked against the same output without it after each read.
     fn run(rows: u16, cols: u16, reads: &[&[u8]]) -> Term {
         let mut r = Relink::new(target(), n(rows), n(cols));
         let mut t = Term::new(rows, cols);
-        let mut plain = vt100::Parser::new(n(rows), n(cols), 0);
+        let mut plain = Term::new(rows, cols);
         for read in reads {
             t.feed(&r.apply(read));
-            plain.process(read);
-            same_picture(t.look.screen(), plain.screen());
+            plain.feed(read);
+            assert_eq!(t.picture(), plain.picture());
         }
         t
-    }
-
-    fn same_picture(got: &vt100::Screen, want: &vt100::Screen) {
-        assert_eq!(got.cursor_position(), want.cursor_position());
-        assert_eq!(got.hide_cursor(), want.hide_cursor());
-        assert_eq!(got.attributes_formatted(), want.attributes_formatted());
-        assert_eq!(got.contents_formatted(), want.contents_formatted());
     }
 
     fn link(rows: &[&str], url: &str) -> Linked {
@@ -841,7 +399,7 @@ mod tests {
             assert_eq!(links.len(), 1, "{links:?}");
             assert_eq!(links[0].url, at(&format!("{a}{rest}")));
             assert_eq!(links[0].rows, [(14, 2, a.clone()), (15, 2, rest.into())]);
-            assert!(links[0].id.starts_with("id="), "one link to the terminal");
+            assert!(links[0].id.starts_with("pt"), "one link to the terminal");
             // The same from any two reads, and never a wrong link between them.
             for cut in 0..s.len() {
                 let whole = super::super::escapes::whole_len(&s.as_bytes()[..cut]);
@@ -1151,17 +709,18 @@ mod tests {
             (
                 "a tool's output: 5 columns from the edge",
                 &[
-                    "  ⎿  /Users/me/git/app/docs/superpowers/mocks/navigator-",
-                    "     card/paywall-light.png",
+                    "  ⎿  /Users/me/git/app/docs/superpowers/mocks/navigator",
+                    "     -card/paywall-light.png",
                 ],
                 &[
-                    "/Users/me/git/app/docs/superpowers/mocks/navigator-",
-                    "card/paywall-light.png",
+                    "/Users/me/git/app/docs/superpowers/mocks/navigator",
+                    "-card/paywall-light.png",
                 ],
             ),
             (
                 "the prompt box: 2 columns from the edge",
                 &[
+                    "────────────────────────────────────────────────────────────",
                     "❯\u{a0}look at /Users/me/git/app/docs/superpowers/mocks/navigat",
                     "  or-card/paywall-light.png",
                 ],
@@ -1498,6 +1057,48 @@ mod tests {
                 b"\x1bc/tmp/b.md",
             ],
         );
+    }
+
+    /// Links and looks no cell has any more are dropped, the session's and ours.
+    #[test]
+    fn links_gone_from_the_screen_are_forgotten() {
+        let mut r = Relink::new(target(), n(4), n(60));
+        let long = "x".repeat(4096);
+        for i in 0..5000 {
+            let s = format!(
+                "\x1b[1;1H\x1b[38;5;{}m\x1b[48;2;1;{};{}m\x1b]8;;https://example.com/{i}/{long}\x1b\\here\
+                 \x1b]8;;\x1b\\\x1b[2;1H/tmp/{i}.md\x1b[K",
+                i % 256,
+                i / 256,
+                i % 256
+            );
+            r.apply(s.as_bytes());
+            assert!(r.mirror.links.len() <= 1025 && r.mirror.styles.len() <= 1025);
+        }
+    }
+
+    /// Only the rows that a change may matter to are looked at again.
+    #[test]
+    fn rows_that_did_not_change_are_not_searched() {
+        let mut r = Relink::new(target(), n(40), n(80));
+        let mut rows = vec![(0, 0, "⏺ Files:")];
+        rows.extend((2..30).map(|i| (i, 2, "/tmp/a.md and /tmp/b.md")));
+        rows.extend([(31, 0, "✻ Thinking…"), (33, 0, "──────"), (34, 0, "❯ hm")]);
+        r.apply(frame(&rows).as_bytes());
+        let mut seen = |s: &str| {
+            for p in pieces(s.as_bytes()) {
+                match p[0] {
+                    0x1b => drop(r.mirror.escape(p)),
+                    _ => r.mirror.text(p),
+                }
+            }
+            r.read()
+        };
+        assert_eq!(seen("\x1b[H"), None);
+        assert_eq!(seen("\x1b[32;1H✶"), Some((31, 32)));
+        assert_eq!(seen("\x1b[35;5Hx"), Some((33, 39)));
+        // The whole block, for the rows of one say how wide its text is.
+        assert_eq!(seen("\x1b[20;5Hx"), Some((2, 30)));
     }
 
     /// Where a cell drawn again could land in another column or look otherwise, none is.

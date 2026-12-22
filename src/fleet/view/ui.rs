@@ -383,15 +383,12 @@ fn file_links(
     let rows: Vec<Row> = lines
         .iter()
         .map(|l| {
-            Row::of(
-                &l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>(),
-            )
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            Row::of(&text, width)
         })
         .collect();
-    wrapped::refs(&rows, width, 0, false, target, &|_| None)
+    let all = (0, rows.len().saturating_sub(1));
+    wrapped::refs(&rows, all, false, target, &|_| None)
         .into_iter()
         .flat_map(|r| r.at.into_iter().map(move |at| (at, r.url.clone())))
         .filter(|((row, ..), _)| *row < usize::from(height))

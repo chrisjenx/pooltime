@@ -4,8 +4,9 @@
 //! only a word longer than a whole row, at the right edge of its text. So the end of one row and
 //! the start of the next are taken for one broken word only when ([`joint`]):
 //!
-//! - the first runs to the right edge (its margin is 0 to 5 columns, or a table's border), and
-//!   no row of the same block runs further;
+//! - the first ends exactly at the right edge of the text it is in ([`Screen::margin`]: that
+//!   differs between an answer, a message, a tool's output, the prompt and a table's cell), and no
+//!   row of the same block runs further;
 //! - the next row starts where that text wraps to: under the text after any bullet or marker,
 //!   or under the `(` of a tool call;
 //! - the two together are longer than a row, or the word would have moved down whole.
@@ -17,11 +18,6 @@ use unicode_width::UnicodeWidthChar;
 
 use super::links::{file_ref, is_stop, named_ext, starts_abs, starts_ref, Found, Target};
 
-/// Widest right margin of Claude Code's text (a tool's output; 2 in the prompt box, 1 in the
-/// user's messages, 0 in answers).
-pub const MARGIN: u16 = 5;
-/// The same inside a table's or box's cell.
-const CELL_MARGIN: u16 = 2;
 /// What stands in for a cell no reference may use: no path holds it, and it is no blank.
 pub const FENCE: &str = "\0";
 
@@ -30,8 +26,25 @@ pub const FENCE: &str = "\0";
 pub struct Row {
     text: String,
     cells: Vec<Cell>,
+    parts: Vec<Part>,
     /// The terminal itself went on to the next row in the middle of this one's text.
-    pub wrapped: bool,
+    wrapped: bool,
+    head: Head,
+}
+
+/// What a row starts, by its first sign.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Head {
+    #[default]
+    None,
+    /// `❯`: the user's message, or the prompt.
+    User,
+    /// `⎿`: what a tool gave back.
+    Output,
+    /// `⏺` and the like: an answer, a tool call, a status line.
+    Other,
+    /// A line across the screen.
+    Rule,
 }
 
 #[derive(Clone, Copy)]
@@ -56,8 +69,21 @@ impl Row {
         });
     }
 
-    /// A row holding `line`.
-    pub fn of(line: &str) -> Row {
+    /// All its cells are there: work out what it is, on a screen `cols` wide.
+    pub fn finish(&mut self, cols: u16, wrapped: bool) {
+        self.wrapped = wrapped;
+        self.parts = self.find_parts(cols);
+        self.head = match self.text.trim_start().chars().next() {
+            Some('❯') => Head::User,
+            Some('⎿') => Head::Output,
+            Some('⏺' | '●' | '✻' | '✳' | '✶' | '✽' | '✢' | '·') => Head::Other,
+            Some('─' | '╌') => Head::Rule,
+            _ => Head::None,
+        };
+    }
+
+    /// A row holding `line`, in a box `cols` wide.
+    pub fn of(line: &str, cols: u16) -> Row {
         let mut row = Row::default();
         for c in line.chars() {
             match c.width().unwrap_or(0) {
@@ -66,6 +92,7 @@ impl Row {
                 w => row.push(c.encode_utf8(&mut [0; 4]), w as u16),
             }
         }
+        row.finish(cols, false);
         row
     }
 
@@ -90,7 +117,7 @@ impl Row {
 
     /// Its text between vertical borders (a table's cells, a box, a quote's bar), blank parts
     /// left out.
-    fn parts(&self, cols: u16) -> Vec<Part> {
+    fn find_parts(&self, cols: u16) -> Vec<Part> {
         let mut out = Vec::new();
         let mut start = 0;
         for i in 0..=self.cells.len() {
@@ -105,6 +132,7 @@ impl Row {
                     left: self.cells[start].col,
                     right: if border { self.cells[i].col } else { cols },
                     bordered: border,
+                    barred: start > 0 && self.cell(start - 1) == "│",
                     first,
                     end: last + 1,
                     first_col: self.cells[first].col,
@@ -134,7 +162,9 @@ impl Row {
 struct Part {
     left: u16,
     right: u16,
+    /// A border on its right, and one (not a quote's bar) on its left.
     bordered: bool,
+    barred: bool,
     first: usize,
     end: usize,
     first_col: u16,
@@ -197,23 +227,80 @@ enum Joint {
 
 struct Screen<'a> {
     rows: &'a [Row],
-    parts: Vec<Vec<Part>>,
-    margin: u16,
+    /// The rows are a session's screen, not a box of the view's own.
+    session: bool,
+}
+
+/// How far from the right edge a text's rows end when they are full.
+struct Margin {
+    is: &'static [u16],
+    /// It may be one of these too: what the text is part of isn't on screen.
+    may_be: &'static [u16],
 }
 
 impl Screen<'_> {
     fn part_below(&self, r: usize, p: &Part) -> Option<usize> {
-        self.parts.get(r + 1)?.iter().position(|q| q.same_column(p))
+        self.rows
+            .get(r + 1)?
+            .parts
+            .iter()
+            .position(|q| q.same_column(p))
     }
 
-    /// Whether the text of `p` runs to the right edge.
-    fn at_edge(&self, p: &Part) -> bool {
-        let margin = if p.bordered {
-            CELL_MARGIN.min(self.margin)
+    /// The right margin of the text `p` in row `r` is part of, as recorded from Claude Code
+    /// 2.1 at widths from 60 to 140: none in answers, lists, quotes, code and tool calls; 1 in the
+    /// user's messages, in a table's cells (a blank before the border) and in the command a
+    /// permission question shows; 2 in the prompt; 5 in a tool's output, or none in its errors.
+    fn margin(&self, r: usize, p: &Part) -> Margin {
+        let sure = |is| Margin { is, may_be: &[] };
+        if !self.session {
+            return sure(&[0]);
+        }
+        if p.bordered || p.barred {
+            return sure(&[1]);
+        }
+        for q in (0..=r).rev() {
+            match self.rows[q].head {
+                Head::None => {}
+                Head::User => {
+                    let prompt = q > 0 && self.rows[q - 1].head == Head::Rule;
+                    return sure(if prompt { &[2] } else { &[1] });
+                }
+                Head::Output if q == r || p.first_col >= 5 => return sure(&[0, 5]),
+                Head::Output => {}
+                Head::Other => return sure(&[0]),
+                // A long prompt scrolled inside, or a question.
+                Head::Rule => {
+                    return Margin {
+                        is: &[0],
+                        may_be: &[2],
+                    }
+                }
+            }
+        }
+        Margin {
+            is: &[0],
+            may_be: if p.first_col >= 5 { &[1, 5] } else { &[1] },
+        }
+    }
+
+    /// Whether the text of `p` in row `r` ends where a full row does, `next` the width of what
+    /// would have come next (a wide character that doesn't fit leaves a column free); Unsure when
+    /// that isn't known.
+    fn full(&self, r: usize, p: &Part, next: u16) -> Joint {
+        let free = p.right.saturating_sub(p.end_col);
+        if free > 6 {
+            return Joint::Apart;
+        }
+        let margin = self.margin(r, p);
+        let fits = |m: &&[u16]| m.iter().any(|&m| (m..m + next.max(1)).contains(&free));
+        if fits(&margin.is) {
+            Joint::Broken
+        } else if fits(&margin.may_be) {
+            Joint::Unsure
         } else {
-            self.margin
-        };
-        p.right.saturating_sub(p.end_col) <= margin
+            Joint::Apart
+        }
     }
 
     /// Whether a row of the block that `a` (in row `r`) and `b` below it are in runs past
@@ -227,11 +314,11 @@ impl Screen<'_> {
         let block = text(r, a);
         let in_block = |r: usize, p: &Part| text(r, p) == block;
         let up = (0..r).rev().map_while(|q| {
-            let p = self.parts[q].iter().find(|p| p.same_column(a))?;
+            let p = self.rows[q].parts.iter().find(|p| p.same_column(a))?;
             in_block(q, p).then_some(p)
         });
         let down = (r + 1..self.rows.len()).map_while(|q| {
-            let p = self.parts[q].iter().find(|p| p.same_column(a))?;
+            let p = self.rows[q].parts.iter().find(|p| p.same_column(a))?;
             (p.first_col == b.first_col).then_some(p)
         });
         up.chain(down).any(|p| p.end_col > edge)
@@ -246,11 +333,15 @@ impl Screen<'_> {
             !s.chars()
                 .any(|c| matches!(c, '\u{2500}'..='\u{259f}' | '…' | '\0'))
         };
-        if !self.at_edge(a) || !solid(ra.cell(a.end - 1)) || !solid(rb.cell(b.first)) {
+        if !solid(ra.cell(a.end - 1)) || !solid(rb.cell(b.first)) {
             return Joint::Apart;
         }
         if ra.wrapped && !a.bordered && a.end_col >= a.right && b.first_col == b.left {
             return Joint::Broken;
+        }
+        let full = self.full(r, a, rb.cells[b.first].width);
+        if full == Joint::Apart {
+            return Joint::Apart;
         }
         if word_b_end < b.end && is_sign(rb.slice(b.first, word_b_end)) {
             return Joint::Apart; // A new item.
@@ -281,7 +372,7 @@ impl Screen<'_> {
             .chain([word_a])
             .chain((a.first + 1..a.end).filter(|&i| ra.cell(i) == "(" && !ra.blank(i - 1)))
             .any(|i| ra.cells[i].col == b.first_col);
-        if under {
+        if under && full == Joint::Broken {
             Joint::Broken
         } else if word.contains(&b'/') && !named_ext(ext_of(word), false) {
             Joint::Unsure
@@ -304,58 +395,71 @@ pub struct Ref {
 /// The text and URL of the link of ours that all the cells (row, from, to) carry already.
 pub type Kept<'a> = &'a dyn Fn(&[(usize, u16, u16)]) -> Option<(String, String)>;
 
-/// The file references in `rows`, `cols` wide, whose text ends at most `margin` columns before
-/// the right edge. `scrolls`: the rows are a window on a longer text, which may start in the
-/// middle of a word; `kept` then says what its rest was linked to while all of it showed.
+/// The rows (first, last) whose references may change when the rows `first..=last` do: those
+/// they may be broken over, and those whose margin depends on them.
+pub fn around(rows: &[Row], first: usize, last: usize) -> (usize, usize) {
+    let blank = |r: usize| rows[r].parts.is_empty();
+    let from = (0..first).rev().find(|&r| blank(r)).map_or(0, |r| r + 1);
+    let mut to = last;
+    while to + 1 < rows.len() {
+        let next = rows[to + 1].head;
+        // A `❯` is the prompt or a message by the row above it.
+        if next == Head::None || (to == last && next == Head::User) || to < 1 {
+            to += 1;
+        } else {
+            break;
+        }
+    }
+    (from, to)
+}
+
+/// The file references in the rows `first..=last` of `rows` (a session's screen, or a box of the
+/// view's own, which wraps at its full width). A session's rows are a window on a longer text,
+/// which may start in the middle of a word; `kept` then says what its rest was linked to while
+/// all of it showed.
 pub fn refs(
     rows: &[Row],
-    cols: u16,
-    margin: u16,
-    scrolls: bool,
+    (first, last): (usize, usize),
+    session: bool,
     target: &Target,
     kept: Kept,
 ) -> Vec<Ref> {
-    let screen = Screen {
-        rows,
-        parts: rows.iter().map(|r| r.parts(cols)).collect(),
-        margin,
-    };
+    let screen = Screen { rows, session };
     // Whether each part is the rest of the one above it, or may be.
-    let mut above: Vec<Vec<Joint>> = screen
-        .parts
+    let mut above: Vec<Vec<Joint>> = rows
         .iter()
-        .map(|p| vec![Joint::Apart; p.len()])
+        .map(|r| vec![Joint::Apart; r.parts.len()])
         .collect();
-    for (r, parts) in screen.parts.iter().enumerate() {
-        for a in parts {
+    for r in first..last {
+        for a in &rows[r].parts {
             if let Some(k) = screen.part_below(r, a) {
-                above[r + 1][k] = screen.joint(r, a, &screen.parts[r + 1][k]);
+                above[r + 1][k] = screen.joint(r, a, &rows[r + 1].parts[k]);
             }
         }
     }
     // Claude Code keeps the last message in view above scrolled text, as `❯ …`.
-    let pinned = rows.first().is_some_and(|r| r.text.starts_with('❯'));
+    let pinned = rows.first().is_some_and(|r| r.head == Head::User);
     let mut out = Vec::new();
-    for (r, parts) in screen.parts.iter().enumerate() {
-        for (k, part) in parts.iter().enumerate() {
+    for r in first..=last {
+        for (k, part) in rows[r].parts.iter().enumerate() {
             if above[r][k] == Joint::Broken {
                 continue; // Taken with the row it goes on from.
             }
             let mut text = Text::default();
             text.add(r, &rows[r], part);
-            let (mut r2, mut last) = (r, *part);
-            while let Some(k2) = screen.part_below(r2, &last) {
+            let (mut r2, mut end) = (r, *part);
+            while let Some(k2) = screen.part_below(r2, &end) {
                 if above[r2 + 1][k2] != Joint::Broken {
                     break;
                 }
                 r2 += 1;
-                last = screen.parts[r2][k2];
-                text.add(r2, &rows[r2], &last);
+                end = rows[r2].parts[k2];
+                text.add(r2, &rows[r2], &end);
             }
-            let clipped = scrolls && (r == 0 || (r == 1 && pinned));
+            let clipped = session && (r == 0 || (r == 1 && pinned));
             text.refs(
                 clipped || above[r][k] == Joint::Unsure,
-                screen.at_edge(&last),
+                screen.full(r2, &end, 1) != Joint::Apart,
                 target,
                 kept,
                 &mut out,

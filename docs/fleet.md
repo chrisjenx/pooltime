@@ -962,13 +962,23 @@ images, HTML mocks, PDFs and text show in place.
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
 file on each of them, in answers, lists, quotes, tables, tool calls and their output, and the
 prompt. The view takes the end of one line and the start of the next for one path only when the
-first runs to the right edge of its text, the next starts where that text wraps to, and the two
-together would not have fit on a line (Claude Code breaks no word that does). Where it can't tell
-(a whole file name that ends right at the edge over a line that starts with another), it links
-neither rather than the wrong file. The same goes for the rest of a path whose first line is
-scrolled off the top: it keeps its link if you scrolled there from the whole path a few lines at a
-time, else it stays text. A web address broken over lines is linked only when Claude Code links it
-itself, which it does in terminals it knows to show links.
+first ends exactly where a full line of that kind of text does (Claude Code leaves 1 column free in
+your messages and in tables, 2 in the prompt, 5 in a tool's output, none elsewhere), the next
+starts where that text wraps to, and the two together would not have fit on a line (Claude Code
+breaks no word that does). Where it can't tell (a whole file name that ends right at the edge over
+a line that starts with another, or text whose first line is scrolled away), it links neither
+rather than the wrong file. The same goes for the rest of a path whose first line is scrolled off
+the top: it keeps its link if you scrolled there from the whole path a few lines at a time, else it
+stays text. One case can't be told apart and links wrongly: a folder's path that happens to fill
+its line exactly, with nothing after it, over a line that starts with a file name of its own
+(`/Users/you/docs/onboarding` over `README.md is new` then links to `…/onboardingREADME.md`). A web
+address broken over lines is linked only when Claude Code links it itself, which it does in
+terminals it knows to show links.
+
+To add a link the view draws those characters again in place, so it does that only where it is
+sure what your terminal shows. After a resize links are back once Claude Code has redrawn the
+screen, and text on the same line after a character that terminals disagree on the width of (some
+emoji) may stay unlinked.
 
 **Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
 picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked

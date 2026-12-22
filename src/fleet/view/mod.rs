@@ -10,11 +10,16 @@ pub mod escapes;
 pub mod input;
 pub mod links;
 pub mod marks;
+mod mirror;
 pub mod model;
 pub mod pool;
 pub mod presence;
 pub mod relay;
 pub mod relink;
+#[cfg(test)]
+mod relink_terms;
+#[cfg(test)]
+mod testterm;
 pub mod ui;
 mod wrapped;
 
