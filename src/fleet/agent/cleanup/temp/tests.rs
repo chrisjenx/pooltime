@@ -812,7 +812,7 @@ fn entries_set_aside_go_back_when_the_pass_dies() {
     aside.take(c"entry", id).unwrap();
     assert!(!f.root.join("entry").exists());
     // Held: a recovery meanwhile leaves it alone.
-    recover(&root, crate::fsutil::uid());
+    recover(&root, crate::fsutil::uid(), true);
     assert!(!f.root.join("entry").exists());
     drop(aside);
     assert_eq!(f.names(), ["entry"]);
@@ -919,4 +919,80 @@ fn setup_follows_the_machine_and_its_settings() {
     for p in ["/tmp/p", "/tmp/app", "/home/user", "/home/user/.pooltime"] {
         assert!(s.keep.contains(&PathBuf::from(p)), "{p}: {:?}", s.keep);
     }
+}
+
+#[test]
+fn folders_mounted_into_a_container_are_found_by_their_source() {
+    let own = "30 1 8:1 / / rw - ext4 /dev/a rw\n31 30 0:40 / /tmp rw - tmpfs t rw\n";
+    let container = "90 80 0:50 / / rw - overlay o rw\n\
+        91 90 0:40 /site /data rw - tmpfs t rw\n\
+        92 90 0:40 /two\\040w/in /more rw - tmpfs t rw\n\
+        93 90 8:1 /srv/other /other rw - ext4 /dev/a rw\n";
+    let tmp = Path::new("/tmp");
+    assert_eq!(
+        mounted_elsewhere(own, container, tmp),
+        Some(vec!["/tmp/site".into(), "/tmp/two w/in".into()])
+    );
+    assert_eq!(
+        mounted_elsewhere(own, own, tmp),
+        Some(vec![]),
+        "/tmp itself"
+    );
+    // /tmp as a plain folder of the root volume.
+    let plain = "30 1 8:1 /@ / rw - btrfs /dev/a rw\n";
+    let container = "91 90 8:1 /@/tmp/site /data rw - btrfs /dev/a rw\n";
+    assert_eq!(
+        mounted_elsewhere(plain, container, tmp),
+        Some(vec!["/tmp/site".into()])
+    );
+    assert_eq!(mounted_elsewhere("", container, tmp), None);
+}
+
+#[test]
+fn what_is_left_of_a_deletion_is_never_put_back() {
+    let f = Fix::new();
+    let left = format!("{ASIDE}1-1");
+    let part = f.file(&format!("{left}/{DOOMED}77/half.txt"));
+    f.file(&format!("{left}/entry/a.txt"));
+    let c = f.cleaner(&open_files::sample);
+    recover_left_in(&c.roots);
+    assert_eq!(
+        f.names(),
+        [left.as_str(), "entry"],
+        "only the whole one goes back"
+    );
+    assert!(part.exists(), "nothing is deleted without the setting");
+    f.run(&c, CleanupMode::Report, &quiet());
+    assert!(part.exists());
+    f.recent(&f.root.join("entry/a.txt"));
+    f.clean();
+    assert_eq!(f.names(), ["entry"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deletion_refused_midway_is_reported_and_not_passed_off_as_whole() {
+    let f = Fix::new();
+    f.file("entry/a.txt");
+    let held = f.file("entry/sub/b.txt");
+    let acl = |arg: &[&str], p: &Path| {
+        let ok = std::process::Command::new("chmod")
+            .args(arg)
+            .arg(p)
+            .status();
+        assert!(ok.unwrap().success());
+    };
+    acl(&["+a", "everyone deny delete"], &held);
+    acl(
+        &["+a", "everyone deny delete_child"],
+        held.parent().unwrap(),
+    );
+    let ds = f.clean();
+    let left = f.names();
+    acl(&["-R", "-N"], &f.root);
+    let (action, why) = of(&ds, "entry");
+    assert_eq!(action, Action::Failed);
+    let why = ds[0].why.join(", ") + why;
+    assert!(why.contains("what is left of it is in"), "{why}");
+    assert!(!left.contains(&"entry".to_owned()), "{left:?}");
 }

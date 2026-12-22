@@ -854,6 +854,9 @@ fn clean_temp(
     live: &dyn Live,
     report: &mut PassReport,
 ) {
+    if !dry_run {
+        temp::recover_left_in(&setup.roots);
+    }
     let fresh = || live.last_look();
     let cx = registry::Pass {
         now,

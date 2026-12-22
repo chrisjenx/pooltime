@@ -17,13 +17,14 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
 
 use super::live::{self, Snapshot};
 use super::log::{Action, Decision};
-use super::open_files::{Id, OpenFiles};
+use super::open_files::{timed, Id, OpenFiles};
 use super::registry::{Candidate, Cleaner, Outcome, Pass};
 use super::CacheTool;
 use crate::fleet::agent::config::{AgentConfig, CleanupMode};
@@ -35,6 +36,10 @@ pub const ID: &str = "temp-folders";
 /// folder they came from. The pass that made it holds it locked (`flock`), so one nobody holds
 /// was left by a pass that died, or by an agent that restarted itself (its process id stays).
 pub const ASIDE: &str = ".pooltime-cleanup-";
+
+/// What an entry set aside is called once its deletion began (`<DOOMED><random>`): what is left of
+/// one that was interrupted is no longer the entry, so it is never put back.
+pub const DOOMED: &str = ".pooltime-cleanup-deleting-";
 
 /// Entries moved aside at a time: each batch samples the machine twice.
 const BATCH: usize = 1000;
@@ -295,25 +300,61 @@ pub struct TempFolders<'a> {
     pub apply_for: Duration,
 }
 
+/// Spaces and the like are written as `\\040` in `mountinfo`.
+fn unescape(field: &str) -> PathBuf {
+    let (b, mut out, mut i) = (field.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let code = (b[i] == b'\\')
+            .then(|| b.get(i + 1..i + 4))
+            .flatten()
+            .and_then(|o| std::str::from_utf8(o).ok())
+            .and_then(|o| u8::from_str_radix(o, 8).ok());
+        out.push(code.unwrap_or(b[i]));
+        i += if code.is_some() { 4 } else { 1 };
+    }
+    PathBuf::from(OsStr::from_bytes(&out))
+}
+
+/// One line of `mountinfo`: a folder of a volume and where it is mounted.
+struct Mount<'a> {
+    volume: &'a str,
+    folder: PathBuf,
+    at: PathBuf,
+}
+
+fn parse_mounts(text: &str) -> impl Iterator<Item = Mount<'_>> {
+    text.lines().filter_map(|l| {
+        let mut f = l.split(' ').skip(2);
+        Some(Mount {
+            volume: f.next()?,
+            folder: unescape(f.next()?),
+            at: unescape(f.next()?),
+        })
+    })
+}
+
 /// Paths of the mount points in `/proc/self/mountinfo`.
 pub fn mount_points(text: &str) -> Vec<PathBuf> {
-    text.lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .map(|p| {
-            // Spaces and the like are written as `\040`.
-            let (b, mut out, mut i) = (p.as_bytes(), Vec::new(), 0);
-            while i < b.len() {
-                let code = (b[i] == b'\\')
-                    .then(|| b.get(i + 1..i + 4))
-                    .flatten()
-                    .and_then(|o| std::str::from_utf8(o).ok())
-                    .and_then(|o| u8::from_str_radix(o, 8).ok());
-                out.push(code.unwrap_or(b[i]));
-                i += if code.is_some() { 4 } else { 1 };
-            }
-            PathBuf::from(OsStr::from_bytes(&out))
-        })
-        .collect()
+    parse_mounts(text).map(|m| m.at).collect()
+}
+
+/// Folders inside `root` that are mounted somewhere else (`docker run -v /tmp/site:/data`), as
+/// paths in `root`: `own` is this process' `mountinfo`, `all` every process'. `None` when the
+/// volume `root` lies on can't be found.
+pub fn mounted_elsewhere(own: &str, all: &str, root: &Path) -> Option<Vec<PathBuf>> {
+    // The last of the mounts at the longest path is the one that shows.
+    let on = parse_mounts(own)
+        .filter(|m| root.starts_with(&m.at))
+        .max_by_key(|m| m.at.components().count())?;
+    let here = on.folder.join(root.strip_prefix(&on.at).ok()?);
+    let mut out: Vec<PathBuf> = parse_mounts(all)
+        .filter(|m| m.volume == on.volume)
+        .filter_map(|m| Some(root.join(m.folder.strip_prefix(&here).ok()?)))
+        .filter(|p| p != root)
+        .collect();
+    out.sort();
+    out.dedup();
+    Some(out)
 }
 
 /// A mount point is `dir/name` or lies in it.
@@ -323,16 +364,49 @@ pub fn in_mounts(mounts: &[PathBuf], dir: &Path, name: &OsStr) -> bool {
 }
 
 /// The mount points now, without asking the volumes (one may be dead). A mount of another device
-/// shows by its device number too; on Linux a bind mount of the same one shows only here.
+/// shows by its device number too; on Linux a bind mount of the same one shows only here. There
+/// it also has the folders of `root` that a container, say, has mounted elsewhere: such a mount
+/// shows only to the processes in it.
 #[cfg(target_os = "linux")]
-fn mounts() -> std::io::Result<Vec<PathBuf>> {
-    Ok(mount_points(&std::fs::read_to_string(
-        "/proc/self/mountinfo",
-    )?))
+fn mounts(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let own = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let mut all: HashSet<String> = HashSet::new();
+    for e in std::fs::read_dir("/proc")? {
+        let dir = e?.path();
+        let is_pid = |n: &OsStr| n.as_bytes().iter().all(u8::is_ascii_digit);
+        if !dir.file_name().is_some_and(is_pid) {
+            continue;
+        }
+        match std::fs::read_to_string(dir.join("mountinfo")) {
+            // Most processes share one.
+            Ok(text) => {
+                all.insert(text);
+            }
+            Err(e) => {
+                // One that ended has none.
+                let ended = std::fs::read_to_string(dir.join("status")).map_or(true, |s| {
+                    s.lines()
+                        .filter_map(|l| l.strip_prefix("State:"))
+                        .any(|s| s.trim_start().starts_with(['Z', 'X']))
+                });
+                if !ended {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let mut out = mount_points(&own);
+    for text in &all {
+        out.extend(
+            mounted_elsewhere(&own, text, root)
+                .ok_or_else(|| std::io::Error::other("the folder's own volume isn't listed"))?,
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(target_os = "macos")]
-fn mounts() -> std::io::Result<Vec<PathBuf>> {
+fn mounts(_: &Path) -> std::io::Result<Vec<PathBuf>> {
     // Room for mounts that appear meanwhile; a full buffer means it may miss some.
     const SPARE: usize = 16;
     // SAFETY: a null buffer only asks for the number of mounts.
@@ -641,6 +715,15 @@ fn entry_of(forms: &[PathBuf], path: &Path) -> Option<OsString> {
     Some(first.to_owned())
 }
 
+/// `paths` with their links resolved; those that don't exist are left out. Limited in time: one
+/// on a dead network volume may never answer.
+fn resolve(paths: Vec<PathBuf>) -> anyhow::Result<Vec<PathBuf>> {
+    static STUCK: AtomicUsize = AtomicUsize::new(0);
+    timed(&STUCK, Duration::from_secs(20), move || {
+        Ok(paths.iter().filter_map(|p| p.canonicalize().ok()).collect())
+    })
+}
+
 impl InUse {
     fn new(
         root: &Path,
@@ -650,16 +733,6 @@ impl InUse {
         open: anyhow::Result<OpenFiles>,
     ) -> InUse {
         let forms = forms(root);
-        // As given and resolved: a path may lead here through a link.
-        let entries = |paths: &mut dyn Iterator<Item = &Path>| -> HashSet<OsString> {
-            paths
-                .flat_map(|p| {
-                    let real = p.canonicalize().ok();
-                    [entry_of(&forms, p), real.and_then(|r| entry_of(&forms, &r))]
-                })
-                .flatten()
-                .collect()
-        };
         let mut unknown = None;
         let mut need = |ok: bool, what: &str| {
             if !ok && unknown.is_none() {
@@ -679,7 +752,7 @@ impl InUse {
                 OpenFiles::default()
             }
         };
-        let mounts = mounts();
+        let mounts = mounts(root);
         need(mounts.is_ok(), "mount points");
         need(snap.processes.is_some(), "running processes");
         need(snap.commands.is_some(), "process command lines");
@@ -690,35 +763,44 @@ impl InUse {
             "transcripts",
         );
         let transcripts = transcripts.unwrap_or_default();
-        // The open files' paths are already resolved.
-        let mut processes: HashSet<OsString> = open
+        // Processes' folders come resolved.
+        let processes = open
             .paths
             .iter()
+            .chain(snap.processes.iter().flatten())
             .filter_map(|p| entry_of(&forms, p))
             .collect();
-        processes.extend(entries(
-            &mut snap.processes.iter().flatten().map(PathBuf::as_path),
-        ));
-        let sessions = entries(
-            &mut snap
-                .sessions
+        let at_work: Vec<PathBuf> = snap
+            .sessions
+            .iter()
+            .flatten()
+            .flat_map(|s| [s.cwd.as_str(), s.project_dir.as_str()])
+            .map(PathBuf::from)
+            .chain(
+                transcripts
+                    .iter()
+                    .flat_map(|t| t.cwds.iter().flatten())
+                    .cloned(),
+            )
+            .collect();
+        // As given and resolved: a path may lead here through a link.
+        let mut entries = |paths: &[PathBuf], what: &str| -> HashSet<OsString> {
+            let real = resolve(paths.to_vec());
+            need(real.is_ok(), what);
+            paths
                 .iter()
-                .flatten()
-                .flat_map(|s| [s.cwd.as_str(), s.project_dir.as_str()])
-                .map(Path::new)
-                .chain(
-                    transcripts
-                        .iter()
-                        .flat_map(|t| t.cwds.iter().flatten())
-                        .map(PathBuf::as_path),
-                ),
-        );
+                .chain(real.iter().flatten())
+                .filter_map(|p| entry_of(&forms, p))
+                .collect()
+        };
+        let sessions = entries(&at_work, "sessions' folders");
+        let own = entries(keep, "pooltime's folders");
         let commands = snap.commands.as_deref().unwrap_or_default();
         InUse {
             unknown,
             processes,
             sessions,
-            own: entries(&mut keep.iter().map(PathBuf::as_path)),
+            own,
             gradle: commands.iter().any(|c| CacheTool::Gradle.runs_in(c)),
             commands: commands.join("\n").to_lowercase(),
             projects: transcripts.iter().map(|t| t.project_dir.clone()).collect(),
@@ -861,11 +943,21 @@ impl<'a> Aside<'a> {
             .map_err(|e| format!("can't be put back ({e}); it is in {}", self.path.display()))
     }
 
-    /// Delete `name`, which was just looked at.
-    fn delete(&mut self, name: &CStr) -> std::io::Result<()> {
-        delete(self.fd.as_fd(), name, self.root.id.0)?;
+    /// Delete `name`, which was just looked at. An error before anything of it is gone leaves it
+    /// among those to put back.
+    fn delete(&mut self, name: &CStr) -> Result<(), Outcome> {
+        let n: u64 = rand::random();
+        let doomed = CString::new(format!("{DOOMED}{n:016x}"))
+            .map_err(|e| Outcome::Failed(format!("delete: {e}")))?;
+        rustix::fs::renameat_with(&self.fd, name, &self.fd, &doomed, RenameFlags::NOREPLACE)
+            .map_err(|e| Outcome::Failed(format!("delete: {e}")))?;
         self.holds.retain(|n| n.as_c_str() != name);
-        Ok(())
+        delete(self.fd.as_fd(), &doomed, self.root.id.0).map_err(|e| {
+            Outcome::Failed(format!(
+                "delete: {e}; what is left of it is in {}",
+                self.path.display()
+            ))
+        })
     }
 }
 
@@ -904,16 +996,20 @@ fn delete(dir: BorrowedFd<'_>, name: &CStr, device: u64) -> std::io::Result<()> 
 /// Put back what passes that died left aside in the system's temporary folders, whatever the
 /// settings say now. Blocking.
 pub fn recover_left() {
-    let uid = crate::fsutil::uid();
-    for path in system_roots(uid) {
-        if let Ok(root) = Root::open(&path) {
-            recover(&root, uid);
+    recover_left_in(&system_roots(crate::fsutil::uid()));
+}
+
+pub(super) fn recover_left_in(roots: &[PathBuf]) {
+    for path in roots {
+        if let Ok(root) = Root::open(path) {
+            recover(&root, crate::fsutil::uid(), false);
         }
     }
 }
 
-/// Put back what a pass that died (the agent was killed) had moved aside in `root`.
-fn recover(root: &Root, uid: u32) {
+/// Put back what a pass that died (the agent was killed) had moved aside in `root`, and
+/// with `finish` delete what is left of what it was deleting.
+fn recover(root: &Root, uid: u32, finish: bool) {
     for name in list(&root.fd).unwrap_or_default() {
         let text = name.to_string_lossy();
         if !text.starts_with(ASIDE) {
@@ -932,6 +1028,14 @@ fn recover(root: &Root, uid: u32) {
             continue;
         }
         for n in list(&fd).unwrap_or_default() {
+            if n.to_bytes().starts_with(DOOMED.as_bytes()) {
+                if finish {
+                    if let Err(e) = delete(fd.as_fd(), &n, root.id.0) {
+                        tracing::warn!("cleanup: what is left in {text}: {e}");
+                    }
+                }
+                continue;
+            }
             if let Err(e) = put_back(fd.as_fd(), root.fd.as_fd(), &n) {
                 tracing::warn!("cleanup: {} stays in {text}: {e}", n.to_string_lossy());
             }
@@ -1007,7 +1111,8 @@ impl TempFolders<'_> {
         } else {
             sample()
         };
-        let look = self.look(cx, root, &used.open, deadline + SETTLE, true);
+        let settle = deadline.max(Instant::now()) + SETTLE;
+        let look = self.look(cx, root, &used.open, settle, true);
         names
             .iter()
             .zip(taken)
@@ -1031,13 +1136,7 @@ impl TempFolders<'_> {
                 }
                 match aside.delete(n) {
                     Ok(()) => Outcome::Done(found.size.bytes),
-                    Err(e) => {
-                        let e = format!("delete: {e}");
-                        Outcome::Failed(match aside.put_back(n) {
-                            Ok(()) => e,
-                            Err(more) => format!("{e}; {more}"),
-                        })
-                    }
+                    Err(o) => o,
                 }
             })
             .collect()
@@ -1121,7 +1220,7 @@ impl Cleaner for TempFolders<'_> {
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            recover(&root, crate::fsutil::uid());
+            recover(&root, crate::fsutil::uid(), true);
             let here: Vec<(usize, CString)> = go
                 .iter()
                 .enumerate()

@@ -3256,7 +3256,8 @@ for everything in it:
 - no process of this user has it open, mapped or as its working folder (by inode, so another name
   of the same file counts), no running process has its name anywhere on its command line, and no
   listed session or transcript written in the last 3 hours works in it;
-- it holds no socket, pipe or device, no lock or pid file, no mount point, no disk image, no git
+- it holds no socket, pipe or device, no lock or pid file, no mount point, no folder a container has
+  mounted (seen on Linux only), no disk image, no git
   (or jj, hg, svn) checkout or bare repository, nothing marked protected (macOS marks its services'
   folders so), and no folder that can't be read or changed;
 - it isn't itself a link or a hidden name (but for `.tmpXXXXXX`, the Rust `tempfile` crate's), its
@@ -3265,19 +3266,22 @@ for everything in it:
   uses (its data, profiles, repos, the home folder).
 
 Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
-everything. Three uses can't be seen: another user's process (root's too) that has a file of this
+everything. Some uses can't be seen: another user's process (root's too) that has a file of this
 user open without naming it, a program that only remembers a path, and one that only reads a file
-now and then and closes it again. On Linux the few processes the kernel hides from their own user
-(`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over; any other one
-keeps everything.
+now and then and closes it again; on macOS also a folder given to a container or virtual machine. On
+Linux the few processes the kernel hides from their own user
+(`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over (`sshd` may be
+writing a file someone uploads with `sftp`, which is then recent); any other one keeps everything, and
+so does a `/proc` that hides processes (`hidepid`, `ProtectProc`).
 
 To delete, the agent samples the machine again, checks the entry again and moves it into a private
 `.pooltime-cleanup-…` folder beside it, where no path leads any more. Then it samples and checks once
 more, and deletes it from there or puts it back. Links are never followed. An update waits until
 the pass is done; if the agent is killed in between, the next one puts back what was left there soon
 after it starts, whatever its settings (an entry whose name is taken by then stays in that folder,
-which is never deleted, only counted). A pass spends about a minute looking and two deleting, and a
-little longer to settle what it already moved; the rest waits for the next one. The cleanup log has
+which is never deleted, only counted). What is left of an entry it was already deleting is not put back:
+the next pass that deletes finishes it. A pass spends about a minute looking and two deleting, and a
+little longer to settle what it already moved (one huge entry can take longer); the rest waits for the next one. The cleanup log has
 one line per folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
 with the last report's counts, and `pooltime agent cleanup --dry-run` lists every entry.
 

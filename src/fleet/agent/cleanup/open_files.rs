@@ -33,7 +33,7 @@ pub fn sample() -> anyhow::Result<OpenFiles> {
 
 /// Run `f` on a thread of its own for at most `limit`. One that takes longer is left behind and
 /// counted in `stuck`; until it ends no other is started, so they can't pile up.
-fn timed<T: Send + 'static>(
+pub(super) fn timed<T: Send + 'static>(
     stuck: &'static AtomicUsize,
     limit: Duration,
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -43,32 +43,39 @@ fn timed<T: Send + 'static>(
         done: bool,
         late: bool,
     }
+    /// Says the look ended, however it did.
+    struct Ends(Arc<Mutex<State>>, &'static AtomicUsize);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.done = true;
+            if s.late {
+                self.1.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
     if stuck.load(Ordering::SeqCst) > 0 {
-        bail!("an earlier look at the open files still hangs");
+        bail!("an earlier look still hangs");
     }
     let state = Arc::new(Mutex::new(State::default()));
     let (tx, rx) = std::sync::mpsc::channel();
-    let theirs = state.clone();
+    let ends = Ends(state.clone(), stuck);
     std::thread::Builder::new()
-        .name("open-files".into())
+        .name("cleanup-look".into())
         .spawn(move || {
+            let _ends = ends;
             let _ = tx.send(f());
-            let mut s = theirs.lock().unwrap_or_else(|e| e.into_inner());
-            s.done = true;
-            if s.late {
-                stuck.fetch_sub(1, Ordering::SeqCst);
-            }
         })?;
     match rx.recv_timeout(limit) {
         Ok(r) => r,
-        Err(RecvTimeoutError::Disconnected) => bail!("looking at the open files panicked"),
+        Err(RecvTimeoutError::Disconnected) => bail!("it panicked"),
         Err(RecvTimeoutError::Timeout) => {
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             if !s.done {
                 s.late = true;
                 stuck.fetch_add(1, Ordering::SeqCst);
             }
-            bail!("looking at the open files took too long")
+            bail!("it took too long")
         }
     }
 }
@@ -217,6 +224,10 @@ mod platform {
 
     pub fn sample() -> anyhow::Result<OpenFiles> {
         let uid = crate::fsutil::uid();
+        // `/proc` can be mounted (`hidepid`), or the agent's service set (`ProtectProc`), to leave
+        // out processes that can't be read, which must not pass for none. Then the first process,
+        // root's, is left out too.
+        std::fs::read_to_string("/proc/1/status").context("/proc hides processes")?;
         let mut open = OpenFiles::default();
         for e in std::fs::read_dir("/proc")? {
             let e = e?;
@@ -258,7 +269,10 @@ mod platform {
                     .and_then(|s| parse_status(&s, uid))
                     .is_none_or(|s| s.dead);
                 let gone = gone && live_threads(&dir, uid).is_empty();
-                if !gone && !HIDDEN_OK.contains(&st.name.as_str()) && !user_manager(&dir, &st, uid)
+                if !gone
+                    && st.runs_as
+                    && !HIDDEN_OK.contains(&st.name.as_str())
+                    && !user_manager(&dir, &st, uid)
                 {
                     return Err(e).with_context(|| format!("process {:?} can't be read", st.name));
                 }
@@ -273,6 +287,9 @@ mod platform {
         pub name: String,
         /// This user's: its real or effective one.
         pub ours: bool,
+        /// It runs as this user. One this user only started (`sudo`) runs as another, whose
+        /// processes can't be seen; it is read when that works.
+        pub runs_as: bool,
         /// Only a zombie.
         pub dead: bool,
         pub parent: u32,
@@ -284,12 +301,16 @@ mod platform {
                 .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
                 .map(str::trim)
         };
+        // Real, effective, saved, file system.
+        let ids: Vec<u32> = field("Uid")?
+            .split_whitespace()
+            .take(2)
+            .map(|u| u.parse().ok())
+            .collect::<Option<_>>()?;
         Some(Status {
             name: field("Name")?.to_owned(),
-            ours: field("Uid")?
-                .split_whitespace()
-                .take(2)
-                .any(|u| u.parse() == Ok(uid)),
+            ours: ids.contains(&uid),
+            runs_as: ids.get(1) == Some(&uid),
             dead: field("State")?.starts_with(['Z', 'X']),
             parent: field("PPid")?.parse().ok()?,
         })
@@ -441,7 +462,11 @@ mod tests {
         let status = "Name:\tsleep\nState:\tS (sleeping)\nPPid:\t7\nUid:\t1000\t1000\t1000\t1000\n";
         let st = platform::parse_status(status, 1000).unwrap();
         assert!(st.ours && !st.dead && st.name == "sleep" && st.parent == 7);
+        assert!(st.runs_as);
         assert!(!platform::parse_status(status, 5).unwrap().ours);
+        let sudo = status.replace("Uid:\t1000\t1000", "Uid:\t1000\t0");
+        let st = platform::parse_status(&sudo, 1000).unwrap();
+        assert!(st.ours && !st.runs_as);
         assert_eq!(platform::parse_status("", 5), None);
         let cgroup = "0::/user.slice/user-5.slice/user@5.service/init.scope\n";
         assert!(platform::in_manager_cgroup(cgroup, 5));
