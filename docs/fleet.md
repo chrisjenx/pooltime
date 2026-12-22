@@ -401,7 +401,8 @@ started with, else `~/.claude`. A profile's id is its folder's name without the 
   protected.
 - Writes go to the default profile only: shared Claude files (`[share]`), plugin installs and the
   pool settings `agent join` writes. The others are only read and driven through their own Claude
-  Code. The one exception: a profile already using the fleet's pool has its base URL moved to the
+  Code. The exceptions: a profile that uses the pool and has the [guard rules](secrets.md#guard-rules)
+  has them kept current, and a profile already using the fleet's pool has its base URL moved to the
   agent's inference relay and back (see
   [Inference over the fleet server's TLS](#inference-over-the-fleet-servers-tls)).
 
@@ -4825,10 +4826,10 @@ reachable from the others at all, turn its shells off.
 
 ### Sessions and the classifier
 
-Sessions use `ssh` like any command, so Claude Code's auto mode classifier decides each
-remote command as it would a local one. `pooltime ssh setup` (on a machine with an agent, for
-every profile it serves) and `pooltime secrets guard` add these `autoMode` rules to the profiles'
-`settings.json`, next to the [secrets rules](secrets.md):
+Sessions use `ssh` like any command, so Claude Code's auto mode classifier decides each remote
+command as it would a local one. `pooltime ssh setup` (on a machine with an agent, for its default
+profile and any other it serves that uses the pool) and `pooltime secrets guard` add these
+`autoMode` rules to the profiles' `settings.json`, next to the [secrets rules](secrets.md):
 
 - **environment:** the owner's fleet machines, by name (written in when `pooltime ssh setup`
   runs: every fleet machine, so the text is the same on each and config sync carries one), reached
@@ -4859,7 +4860,8 @@ When a machine joins or leaves, or another is marked `local`, `pooltime ssh setu
 environment rule's machine list and the laptop the `secrets add` rules name up to date in
 place, if the entry is still the text pooltime wrote; one you reworded is left as it is (and not
 added a second time). `pooltime agent doctor` and `pooltime secrets guard --check` count these
-with the other guard rules.
+with the other guard rules. Updates [keep them current](secrets.md#guard-rules) too, but not the
+names in them.
 
 **Secrets don't travel over SSH.** Deploy keys and other secrets still come from
 `pooltime secrets` and the Bitwarden Deploy collection on each machine (see

@@ -556,7 +556,7 @@ pub async fn run(
         _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
-        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker, peers.as_ref()) => {}
+        _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::update_loop(
             cfg.auto_update,
             updates.clone(),
@@ -1047,15 +1047,17 @@ fn start_session_watches(
 
 /// Keep the shared Claude Code files linked and in step, through a mounted folder or the fleet
 /// server, and the fleet server's secrets in the settings. Never returns. Only the default
-/// profile is ever linked, synced, given secrets or plugins; the others are only read. `link`
-/// is the fleet server (`None` in tests that use the folder only).
+/// profile is ever linked, synced, given secrets or plugins; the others are only read, except
+/// that one using the pool has its guard rules kept current (`guard_rules`). `link` is the
+/// fleet server (`None` in tests that use the folder only).
 async fn share_loop(
     cfg: &AgentConfig,
-    default: &super::profiles::ProfileCli,
+    profiles: &super::profiles::ProfileSet,
     link: Option<&Link>,
     tracker: &Mutex<Tracker>,
     peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
+    let default = profiles.default();
     let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
     let state_dir = state_dir(cfg);
@@ -1128,6 +1130,8 @@ async fn share_loop(
     let mut next_repo_lines = Instant::now();
     let mut next_login = Instant::now();
     let mut login_said: Option<super::secrets_login::Said> = None;
+    let mut next_guard = Instant::now();
+    let mut guard_said: HashMap<String, String> = HashMap::new();
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -1499,6 +1503,16 @@ async fn share_loop(
         } else {
             None
         };
+        // Right after a pass that reached the others (or with nothing shared): the settings,
+        // and what they say was offered, are then the fleet's latest.
+        let in_step = match &status {
+            Some(st) => st.online && st.error.is_none(),
+            None => !current.enabled() && !current.server,
+        };
+        if in_step && Instant::now() >= next_guard {
+            next_guard = Instant::now() + SECRETS_EVERY;
+            keep_guard_rules(&fresh, profiles.all(), &state_dir, &mut guard_said).await;
+        }
         if let Some(st) = status {
             let now = (st.conflicts.len(), st.problems.len(), st.online);
             if reported != Some(now) {
@@ -1532,6 +1546,61 @@ async fn share_loop(
             lock(tracker).set_share(st);
         }
         tokio::time::sleep(SHARE_EVERY).await;
+    }
+}
+
+/// Bring the guard rules up to date in the profiles kept current (`guard_rules`). `said`: each
+/// profile's last failure, logged once.
+async fn keep_guard_rules(
+    cfg: &AgentConfig,
+    profiles: &[super::profiles::ProfileCli],
+    state_dir: &Path,
+    said: &mut HashMap<String, String>,
+) {
+    use crate::secrets::guard;
+    let home = state_dir
+        .parent()
+        .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
+    let (cfg, all) = (cfg.clone(), profiles.to_vec());
+    let done = tokio::task::spawn_blocking(move || {
+        let endpoints = super::profiles::pool_endpoints(&cfg, &home);
+        let paths = crate::config::Paths::under(&home);
+        let machines = crate::cli::ssh::known_machines(&paths);
+        let locals = crate::cli::ssh::known_locals(&paths);
+        let fleet = guard::Fleet {
+            machines: &machines,
+            locals: locals.as_deref(),
+        };
+        let by = guard::By {
+            machine: &cfg.machine,
+            version: env!("CARGO_PKG_VERSION"),
+            now: time::OffsetDateTime::now_utc(),
+        };
+        all.iter()
+            .filter(|p| super::guard_rules::kept(&p.dir, p.default, &endpoints))
+            .map(|p| {
+                let file = p.dir.join("settings.json");
+                (p.id.clone(), guard::refresh_file(&file, &fleet, &by))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    for (id, r) in done.unwrap_or_default() {
+        match r {
+            Ok(done) => {
+                said.remove(&id);
+                if let Some(l) = done.said {
+                    tracing::info!("guard rules in {id}: {l}");
+                }
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if said.get(&id) != Some(&e) {
+                    tracing::warn!("guard rules in {id}: not brought up to date: {e}");
+                    said.insert(id, e);
+                }
+            }
+        }
     }
 }
 
@@ -5315,7 +5384,9 @@ esac
                 std::fs::write(d.join("skills/mine/SKILL.md"), format!("skill {i}")).unwrap();
                 std::fs::write(
                     d.join("settings.json"),
-                    r#"{"enabledPlugins":{"tool@market":true}}"#,
+                    // And an old guard, one rule of it: only the default profile's is kept current.
+                    r#"{"enabledPlugins":{"tool@market":true},
+                        "permissions":{"deny":["Read(~/.pooltime/secrets/**)"]}}"#,
                 )
                 .unwrap();
                 std::fs::write(d.join("CLAUDE.md"), format!("profile {i}")).unwrap();
@@ -5361,7 +5432,7 @@ esac
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     };
                     tokio::select! {
-                        _ = share_loop(&cfg, t.set.default(), None, &tracker, None) => {}
+                        _ = share_loop(&cfg, &t.set, None, &tracker, None) => {}
                         _ = wait => {}
                     }
                 }};
@@ -5374,6 +5445,10 @@ esac
                 .is_symlink());
             assert!(share.join("config/CLAUDE.md").is_file());
             assert!(user_installed(), "{:?}", t.f.calls());
+            let top = crate::secrets::guard::read(&t.f.dir(0).join("settings.json"));
+            let st = crate::secrets::guard::status(&top.unwrap().unwrap());
+            // Every later rule; the others of its own first version count as removed.
+            assert_eq!(st.have, crate::secrets::guard::TOTAL - 5);
             // ...but neither trusted the repo by itself nor installed what the repo enables...
             let cj = super::super::super::trust::claude_json(
                 &t.f.dir(0),

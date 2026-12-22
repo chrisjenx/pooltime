@@ -2365,10 +2365,12 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             );
             let home = crate::config::home_dir();
             // As the service resolves them, not from this shell's CLAUDE_CONFIG_DIR.
-            let served = super::secrets::served_dirs(&cfg);
+            let all = agent::guard_rules::served(&cfg, &dir);
+            let (served, _) = super::secrets::split_served(all.clone());
             report
                 .lines
                 .extend(super::secrets::guard_checks(home.as_deref(), &served));
+            report.lines.extend(agent::guard_rules::checks(&all));
             report
                 .lines
                 .extend(super::secrets::shell_guard_checks(&cfg, &served));

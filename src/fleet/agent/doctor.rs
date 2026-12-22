@@ -31,13 +31,13 @@ pub struct Check {
 }
 
 impl Check {
-    fn ok(text: impl Into<String>) -> Check {
+    pub(super) fn ok(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Ok,
             text: text.into(),
         }
     }
-    fn warn(text: impl Into<String>) -> Check {
+    pub(super) fn warn(text: impl Into<String>) -> Check {
         Check {
             mark: Mark::Warn,
             text: text.into(),

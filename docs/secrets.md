@@ -373,23 +373,23 @@ them to. They also mean a session can't read or change `agent.toml`, even when y
 change it at your own terminal, or with `pooltime agent` commands, which a session may run.
 
 ```sh
-pooltime secrets guard                       # every profile the fleet agent serves here
+pooltime secrets guard                       # the profiles the agent here serves, if used with pooltime
 pooltime secrets guard --profile ~/.claude   # just this one (repeatable)
 pooltime secrets guard --check               # only report (exit 1: see below)
 ```
 
-With no `--profile`, `guard` takes the profiles the agent's service serves, resolved the way the
-service does (agent.toml's profiles or config dir, else `~/.claude`), never from your shell's
-`CLAUDE_CONFIG_DIR`, which the service doesn't see. `guard` says for each profile whether it
-added the rules or found them already present, and exits 1 when a profile lacks them after or
-its `settings.json` can't be read or written. `guard --check` changes nothing, and also exits 1
-when a profile has an allow rule that lets `pooltime secrets run` skip auto mode's check (see
-below); `guard` itself reports that rule but doesn't fail on it, since the rules can't fix it.
-`pooltime secrets setup` ends with a line suggesting `pooltime secrets guard` when a served
-profile lacks the rules; it doesn't add them itself. `pooltime agent doctor` checks them on any
-fleet machine (Linux too; `guard`, like `add`, runs off macOS), and on a Mac with a login;
-`--fix` asks per profile, and with no terminal to ask on, it prints the
-`pooltime secrets guard --profile …` command instead.
+With no `--profile`, `guard` takes the profiles the agent's service serves (its default one and any
+that uses the pool; it names the others and leaves them alone), resolved the way the service does
+(agent.toml's profiles or config dir, else `~/.claude`), never from your shell's
+`CLAUDE_CONFIG_DIR`, which the service doesn't see. `guard` says for each profile whether it added
+the rules or found them already present, and exits 1 when a profile lacks them after or its
+`settings.json` can't be read or written. `guard --check` changes nothing, and also exits 1 when a
+profile has an allow rule that lets `pooltime secrets run` skip auto mode's check (see below);
+`guard` itself reports that rule but doesn't fail on it, since the rules can't fix it. `pooltime
+secrets setup` ends with a line suggesting `pooltime secrets guard` when a served profile lacks the
+rules; it doesn't add them itself. `pooltime agent doctor` checks them on any fleet machine (Linux
+too; `guard`, like `add`, runs off macOS), and on a Mac with a login; `--fix` asks per profile, and
+with no terminal to ask on, it prints the `pooltime secrets guard --profile …` command instead.
 
 **Deny rules** (`permissions.deny`). Claude Code applies these before anything else, and a deny
 is absolute:
@@ -485,8 +485,8 @@ How they are added:
   `pooltime server secrets-login set or rm` for the newer ones; each SSH rule has its own
   phrase, such as `over ssh, scp, sftp or rsync`), so a re-run doesn't add a second copy.
   Earlier texts of pooltime's own rules still count, and are replaced in place by the current
-  ones when `pooltime secrets guard` (or `pooltime ssh setup`, or `pooltime agent doctor --fix`)
-  runs; until then doctor reports them as present in an earlier text.
+  ones by the next update (below), or when `pooltime secrets guard` (or `pooltime ssh setup`, or
+  `pooltime agent doctor --fix`) runs; until then doctor reports them as present in an earlier text.
 - **Safely.** The file is written atomically, 2-space indented as Claude Code writes it. The
   first time pooltime changes it, the file as it was is kept as `settings.json.pooltime-bak`
   (never overwritten later). The backup can hold secrets, such as the pool key config sync writes
@@ -496,6 +496,31 @@ How they are added:
 - **On every machine.** Config sync shares a profile's `settings.json`, so rules added on one
   machine reach that profile on the others, the laptop included. That is harmless there: see
   "Why the files, not `bw`" above.
+
+**Kept current by updates.** The rules change with pooltime, and the fleet agent brings them up to
+date by itself: after an update it adds every rule that is new, the ones that allow something
+included, and replaces earlier texts of pooltime's own. You don't need to run
+`pooltime secrets guard` again.
+
+- **Only where the guard is.** A profile without any of the rules gets none: the first install is
+  always yours (`pooltime secrets guard`, `pooltime ssh setup` or `pooltime agent doctor --fix`).
+- **Only profiles used with pooltime:** the agent's default profile, and any other it serves that
+  uses the pool. A profile the agent only shows (a work profile on its own account, say) is left
+  alone, whatever rules it holds. `pooltime secrets guard`, `pooltime ssh setup` and
+  `pooltime agent doctor` leave it out too, unless you name it (`--profile`).
+- **What you removed stays removed.** The rules are numbered by the version that brought them, and
+  pooltime notes the newest number offered to a profile in its `settings.json`, under
+  `pooltimeGuard`. A rule up to that number that isn't there counts as taken out by you, and no
+  update adds it again; `pooltime secrets guard` puts it back. Without the note (the first update
+  that writes it), a rule there of the same version or a later one says the same. A rule you
+  reworded, or a list you took `"$defaults"` out of, stays as you left it.
+- **One answer for the fleet.** Config sync carries the note with the rules, in the same file, and
+  the agent looks only right after a sync pass, so a rule removed on one machine isn't added back
+  by another. A machine on an older pooltime leaves a newer one's rules and texts alone, and the
+  machine names in a rule stay as they are (`pooltime ssh setup` changes those).
+- **On record.** The note also says what each update added or changed, when, and on which machine;
+  `pooltime agent doctor` shows the last of it, and which rules were removed and so are left out.
+  The agent's log has the same lines. The file is written, and backed up the first time, as above.
 
 Check what auto mode reads in a profile:
 

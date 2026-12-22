@@ -2728,3 +2728,167 @@ fn fleet_entry_is_machine_local_for_config_sync() {
     );
     assert_eq!(json(&cj(1))["mcpServers"][mcp::FLEET_MCP_NAME], e);
 }
+
+/// Machine `i`'s profile settings.
+fn settings_at(f: &Fx, i: usize) -> PathBuf {
+    f.homes[i].join(".claude-personal/settings.json")
+}
+
+/// How many guard rules machine `i` has.
+fn guard_have(f: &Fx, i: usize) -> usize {
+    use crate::secrets::guard;
+    guard::status(&guard::read(&settings_at(f, i)).unwrap().unwrap()).have
+}
+
+fn edit_settings(f: &Fx, i: usize, change: impl FnOnce(&mut Value)) {
+    let mut v: Value = serde_json::from_str(&read(&settings_at(f, i))).unwrap();
+    change(&mut v);
+    write(
+        &settings_at(f, i),
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
+}
+
+/// Take the guard's newest rule out, as before the update that brought it (or by its owner).
+fn drop_newest_rule(f: &Fx, i: usize) {
+    edit_settings(f, i, |v| {
+        let l = v["autoMode"]["allow"].as_array_mut().unwrap();
+        let n = l.len();
+        l.retain(|r| !r.as_str().unwrap().starts_with("Piping a key's value"));
+        assert!(l.len() < n);
+    });
+}
+
+/// The agent's guard pass on machine `i`, which knows the laptop as `locals`.
+fn guard_pass(f: &Fx, i: usize, locals: Option<&[String]>) {
+    use crate::secrets::guard;
+    let fleet = guard::Fleet {
+        machines: locals.unwrap_or_default(),
+        locals,
+    };
+    guard::refresh_file(&settings_at(f, i), &fleet, &guard::tests::BY).unwrap();
+}
+
+/// Two machines in step, with all the guard but its newest rule.
+fn guarded_pair(f: &Fx) -> (Engine, Engine) {
+    write(&settings_at(f, 0), "{}");
+    crate::secrets::guard::install(&settings_at(f, 0)).unwrap();
+    drop_newest_rule(f, 0);
+    let (mut a, mut b) = (engine(f, 0, true), engine(f, 1, false));
+    pass(f, &mut a);
+    pass(f, &mut b);
+    assert_eq!(guard_have(f, 1), crate::secrets::guard::TOTAL - 1);
+    (a, b)
+}
+
+#[test]
+fn a_guard_rule_removed_on_one_machine_isnt_brought_back_by_another() {
+    let f = fx();
+    let all = crate::secrets::guard::TOTAL;
+    let (mut a, mut b) = guarded_pair(&f);
+    // One machine updates; the other gets the rule through sync.
+    guard_pass(&f, 0, None);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    assert_eq!(guard_have(&f, 1), all);
+    drop_newest_rule(&f, 0);
+    pass(&f, &mut a);
+    pass(&f, &mut b);
+    for _ in 0..2 {
+        guard_pass(&f, 1, None);
+        guard_pass(&f, 0, None);
+        pass(&f, &mut b);
+        pass(&f, &mut a);
+    }
+    assert_eq!((guard_have(&f, 0), guard_have(&f, 1)), (all - 1, all - 1));
+}
+
+/// Both update before either syncs, and know different laptops (or none): one copy is left,
+/// the same on both, however the later passes and syncs fall.
+#[test]
+fn guard_rules_added_twice_with_other_names_settle_on_one() {
+    let all = crate::secrets::guard::TOTAL;
+    let (lap, other) = (["lap".to_owned()], ["other".to_owned()]);
+    type Knows<'a> = Option<&'a [String]>;
+    let ways: [(Knows, Knows); 4] = [
+        (None, Some(&lap)),
+        (Some(&lap), None),
+        (Some(&lap), Some(&other)),
+        (Some(&[]), Some(&lap)),
+    ];
+    for (knows_a, knows_b) in ways {
+        let f = fx();
+        let (mut a, mut b) = guarded_pair(&f);
+        for round in 0..4 {
+            guard_pass(&f, 0, knows_a);
+            guard_pass(&f, 1, knows_b);
+            for _ in 0..2 {
+                pass(&f, &mut a);
+                pass(&f, &mut b);
+            }
+            let have = (guard_have(&f, 0), guard_have(&f, 1));
+            assert_eq!(have, (all, all), "round {round}, {knows_a:?} {knows_b:?}");
+        }
+        let v: Value = serde_json::from_str(&read(&settings_at(&f, 1))).unwrap();
+        assert_eq!(v["autoMode"]["allow"].as_array().unwrap().len(), 4);
+        assert!(v["autoMode"]["allow"].to_string().contains("(lap, "));
+        let (one, two) = (settings_at(&f, 0), settings_at(&f, 1));
+        guard_pass(&f, 0, knows_a);
+        guard_pass(&f, 1, knows_b);
+        let parsed = |p| serde_json::from_str::<Value>(&read(p)).unwrap();
+        assert_eq!(parsed(&one)["autoMode"], parsed(&two)["autoMode"]);
+    }
+}
+
+/// The settings copy that loses a conflict takes what it says was offered with it, so the rule
+/// is added again rather than taken for removed.
+#[test]
+fn a_settings_conflict_doesnt_lose_a_new_guard_rule() {
+    let f = fx();
+    let all = crate::secrets::guard::TOTAL;
+    let (mut a, mut b) = guarded_pair(&f);
+    guard_pass(&f, 0, None);
+    edit_settings(&f, 0, |v| v["model"] = "opus".into());
+    std::thread::sleep(Duration::from_millis(20));
+    edit_settings(&f, 1, |v| v["model"] = "sonnet".into());
+    for _ in 0..2 {
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    for _ in 0..2 {
+        guard_pass(&f, 0, None);
+        pass(&f, &mut a);
+        pass(&f, &mut b);
+    }
+    assert_eq!((guard_have(&f, 0), guard_have(&f, 1)), (all, all));
+}
+
+#[test]
+fn a_machine_joining_with_a_newer_guard_doesnt_mark_the_fleets_rule_removed() {
+    let f = fx();
+    let all = crate::secrets::guard::TOTAL;
+    // Not synced yet: the whole guard, noted as offered.
+    write(&settings_at(&f, 1), "{}");
+    crate::secrets::guard::install(&settings_at(&f, 1)).unwrap();
+    guard_pass(&f, 1, None);
+    let (mut a, mut b) = guarded_pair(&f);
+    guard_pass(&f, 1, None);
+    pass(&f, &mut b);
+    pass(&f, &mut a);
+    assert_eq!((guard_have(&f, 0), guard_have(&f, 1)), (all, all));
+}
+
+#[test]
+fn what_was_offered_stays_here_when_the_rules_do() {
+    let f = fx();
+    let key = crate::secrets::guard::RECORD;
+    let (mut a, _) = guarded_pair(&f);
+    guard_pass(&f, 0, None);
+    let shared = |e: &mut Engine| {
+        String::from_utf8(e.collect()["config/settings.json"].body.clone()).unwrap()
+    };
+    assert!(shared(&mut a).contains(key));
+    let mut c = engine(&f, 0, true);
+    c.ctx.cfg.machine_keys = vec!["autoMode".into()];
+    assert!(!shared(&mut c).contains(key));
+}

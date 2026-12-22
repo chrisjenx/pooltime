@@ -283,6 +283,11 @@ impl ShareConfig {
                 keys.push(k);
             }
         }
+        // What updates offered (`guard::RECORD`) says nothing about rules that stay local.
+        let rules = |k: &&str| k.starts_with("autoMode") || k.starts_with("permissions");
+        if keys.iter().any(rules) {
+            keys.push(crate::secrets::guard::RECORD);
+        }
         keys
     }
 }
