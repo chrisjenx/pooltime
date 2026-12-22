@@ -107,7 +107,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                 Some(r) = sup.summaries.jobs.join_next_with_id(),
                     if !sup.summaries.jobs.is_empty() =>
                 {
-                    sup.summaries.finish(&a, r);
+                    sup.summaries.finish(&a, r).await;
                     None
                 }
             };
@@ -162,6 +162,8 @@ pub(super) struct Row {
 /// What a pass reads up front: the fleet, the settings and the open items.
 pub(super) struct Survey {
     pub(super) rows: Vec<Row>,
+    /// The sessions listed offline: nothing is asked of them.
+    pub(super) offline: Vec<Row>,
     pub(super) lookup: Lookup,
     pub(super) open: Vec<Item>,
     /// Names of the machines online now.
@@ -595,7 +597,7 @@ impl Supervisor {
             self.finish(r);
         }
         while let Some(r) = self.summaries.jobs.join_next_with_id().await {
-            self.summaries.finish(&self.a, r);
+            self.summaries.finish(&self.a, r).await;
         }
         if let Some(survey) = self.survey(state).await {
             self.publish(state, &survey, Vec::new()).await;
@@ -680,6 +682,7 @@ impl Supervisor {
         let sids: Vec<String> = snap
             .sessions
             .iter()
+            .chain(&snap.offline_sessions)
             .map(|s| s.info.session_id.clone())
             .collect();
         let loaded = db(&self.a, move |st| {
@@ -706,23 +709,21 @@ impl Supervisor {
                 .find(|m| m.name == machine)
                 .is_some_and(|m| m.capabilities.iter().any(|c| c == cap))
         };
-        let rows = snap
-            .sessions
-            .iter()
-            .map(|s| {
-                let policy = self.a.policy_for(s, &snap);
-                let (level, care) = lookup.resolve(s, &policy);
-                Row {
-                    driving: driving.contains(&s.info.session_id),
-                    peeks: caps(&s.machine, capability::PEEK),
-                    judges: caps(&s.machine, capability::JUDGE),
-                    session: s.clone(),
-                    policy,
-                    level,
-                    care,
-                }
-            })
-            .collect();
+        let row = |s: &FleetSession| {
+            let policy = self.a.policy_for(s, &snap);
+            let (level, care) = lookup.resolve(s, &policy);
+            Row {
+                driving: driving.contains(&s.info.session_id),
+                peeks: caps(&s.machine, capability::PEEK),
+                judges: caps(&s.machine, capability::JUDGE),
+                session: s.clone(),
+                policy,
+                level,
+                care,
+            }
+        };
+        let rows = snap.sessions.iter().map(row).collect();
+        let offline = snap.offline_sessions.iter().map(row).collect();
         let online = snap
             .machines
             .iter()
@@ -731,6 +732,7 @@ impl Supervisor {
             .collect();
         Some(Survey {
             rows,
+            offline,
             lookup,
             open,
             online,
@@ -6865,7 +6867,7 @@ mod tests {
             run(&mut sup, &state).await;
         }
         let n = summaries(&f).len();
-        assert!((6..=8).contains(&n), "{n} runs in 73 minutes");
+        assert!((6..=7).contains(&n), "{n} runs in 73 minutes");
     }
 
     #[tokio::test]
@@ -7126,6 +7128,13 @@ mod tests {
         run(&mut sup, &state).await;
         until(&mut sup, &state, 30).await;
         assert!(summaries(&f).is_empty());
+        // Both are due and none is left: one look at the budget a pass, and no prompt made.
+        let more = |id: &str, p: &str| with_pr(ask(id, p), 9, "open", 0);
+        report_shop(&state, vec![more("s1", "o/shop"), more("s2", "o/site")]);
+        until(&mut sup, &state, 60).await;
+        let before = sup.summaries.asked;
+        run(&mut sup, &state).await;
+        assert_eq!(sup.summaries.asked, (before.0 + 1, 0));
     }
 
     #[tokio::test]
@@ -7151,5 +7160,249 @@ mod tests {
         assert_eq!(after.iter().find(|i| i.session_id == "s1"), before.first());
         let two = after.iter().find(|i| i.session_id == "s2").unwrap();
         assert_eq!((two.kind, &two.reason), (before[0].kind, &before[0].reason));
+    }
+
+    /// `m2` as it last reported, 90 s ago: offline, where a minute is enough.
+    fn gone(state: &FleetState, profiles: Vec<ProfileInfo>, sessions: Vec<SessionInfo>) {
+        let quiet = MachineReport {
+            machine: "m2".into(),
+            capabilities: WITH_SUMMARIES.iter().map(|c| c.to_string()).collect(),
+            profiles,
+            sessions,
+            ..MachineReport::default()
+        };
+        let then = Instant::now() - Duration::from_secs(90);
+        state.registry().report("m2", quiet, then);
+    }
+
+    fn told(r: &SummaryInput) -> String {
+        serde_json::to_string(r).unwrap()
+    }
+
+    #[tokio::test]
+    async fn two_accounts_under_one_name_never_share_a_prompt() {
+        // One is on the pool, one on its own account and, in the first two, kept out by its
+        // policy; whichever is listed first.
+        let caps = [(None, "m1", "m2"), (None, "m2", "m1")];
+        let caps = caps.into_iter().chain([(Some(Level::Shadow), "m2", "m1")]);
+        for (max, pooled, own) in caps {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), max.map_or_else(on, work_raised));
+            level(&state, "claude-work", "o/shop", Level::Shadow, Care::Normal);
+            let named = |id: &str, name: &str| {
+                let mut s = blocked(id, "claude-work", "o/shop", "Which region?");
+                s.name = name.into();
+                s
+            };
+            let of = |on_pool| vec![profile("claude-work", on_pool)];
+            let pool_row = vec![named("s1", "POOLWORDS")];
+            report(&state, pooled, WITH_SUMMARIES, of(true), pool_row);
+            let own_row = vec![named("s2", "OWNWORDS")];
+            report(&state, own, WITH_SUMMARIES, of(false), own_row);
+            let f = fake(&state, pooled, standing_agent("Pool line."));
+            let g = fake(&state, own, standing_agent("Own line."));
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            until(&mut sup, &state, 3).await;
+            let runs = summaries(&f);
+            assert_eq!((runs.len(), summaries(&g).len()), (1, 0), "{max:?} {own}");
+            let input = &runs[0].2;
+            assert_eq!((input.items.len(), input.sessions.len()), (1, 1));
+            assert!(told(input).contains("POOLWORDS") && !told(input).contains("OWNWORDS"));
+            assert_eq!(overall(&state, "claude-work").unwrap().0, "Pool line.");
+            // The pooled one has nothing there any more: the other gets its own lines, where
+            // it may, and is told nothing of what was said for the first.
+            report(&state, pooled, WITH_SUMMARIES, of(true), vec![]);
+            run(&mut sup, &state).await;
+            assert!(overall(&state, "claude-work").unwrap().1);
+            until(&mut sup, &state, 20).await;
+            let runs = summaries(&g);
+            assert_eq!(runs.len(), usize::from(max.is_some()));
+            if let Some(r) = runs.first() {
+                assert!(!told(&r.2).contains("POOLWORDS") && r.2.previous.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_kept_out_stays_out_when_its_machine_goes_offline() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_with(d.path(), on(), |s| s.stale_after = Duration::from_secs(60));
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let named = |id: &str, name: &str| {
+            let mut s = blocked(id, "default", "o/shop", "Which region?");
+            s.name = name.into();
+            s
+        };
+        let mine = || vec![profile("default", true)];
+        let here = || vec![named("s1", "HERE")];
+        let there = || {
+            vec![
+                named("s2", "TAKEN"),
+                named("s3", "OFFLEVEL"),
+                named("s4", "AWAY"),
+            ]
+        };
+        report(&state, "m1", WITH_SUMMARIES, mine(), here());
+        report(&state, "m2", WITH_SUMMARIES, mine(), there());
+        let f = fake(&state, "m1", standing_agent("Regions wait on you."));
+        let g = fake(&state, "m2", standing_agent("Regions wait on you."));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state).len(), 4);
+        let st = a(&state).store();
+        st.set_driving("s2", true).unwrap();
+        let off = Setting {
+            level: Some(Level::Off),
+            care: None,
+            set_at: 1,
+        };
+        st.set(&Scope::Session("s3".into()), &off).unwrap();
+        gone(&state, mine(), there());
+        let open_of_m2 = open(&state).iter().filter(|i| i.machine == "m2").count();
+        assert!(open_of_m2 >= 1);
+        until(&mut sup, &state, 3).await;
+        let runs = summaries(&f);
+        assert_eq!((runs.len(), summaries(&g).len()), (1, 0));
+        let mut said: Vec<&str> = runs[0].2.items.iter().map(|i| i.session.as_str()).collect();
+        said.sort();
+        assert_eq!(said, ["AWAY", "HERE"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_stops_working_dates_the_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let f = fake(&state, "m1", standing_agent("The cart is being built."));
+        let mut sup = Supervisor::new(a(&state).clone());
+        report_shop(&state, vec![working("s1", "default", "o/shop")]);
+        run(&mut sup, &state).await;
+        until(&mut sup, &state, 2).await;
+        assert!(!overall(&state, "default").unwrap().1);
+        let mut idle = working("s1", "default", "o/shop");
+        idle.activity = Some(crate::fleet::proto::Activity {
+            kind: ActivityKind::Idle,
+            ..Default::default()
+        });
+        report_shop(&state, vec![idle]);
+        run(&mut sup, &state).await;
+        assert!(overall(&state, "default").unwrap().1);
+        until(&mut sup, &state, 12).await;
+        assert_eq!(summaries(&f).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_busy_project_leaves_the_others_their_share() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = AssistantCfg {
+            daily_summary_cap: 8,
+            ..on()
+        };
+        let state = fleet_in(d.path(), cfg);
+        for p in ["o/shop", "o/site"] {
+            level(&state, "default", p, Level::Shadow, Care::Normal);
+        }
+        let f = fake(&state, "m1", standing_agent("Cart totals are open."));
+        let mut sup = Supervisor::new(a(&state).clone());
+        let one = || working("s1", "default", "o/shop");
+        let mut at = Vec::new();
+        for n in 0..300 {
+            report_shop(&state, vec![with_pr(one(), 100 + n, "open", 0)]);
+            sup.summaries.ahead += MIN;
+            run(&mut sup, &state).await;
+            if summaries(&f).len() > at.len() {
+                at.push(sup.summaries.ahead / MIN);
+            }
+        }
+        assert_eq!(at.len(), 6, "the last quarter is not its own: {at:?}");
+        // A project with none yet today still gets its own.
+        let other = working("s2", "default", "o/site");
+        report_shop(&state, vec![one(), other]);
+        run(&mut sup, &state).await;
+        until(&mut sup, &state, 305).await;
+        let runs = summaries(&f);
+        assert_eq!((runs.len(), runs[6].1.as_str()), (7, "o/site"));
+    }
+
+    #[tokio::test]
+    async fn a_project_that_changes_all_day_is_written_about_less_and_less() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let f = fake(&state, "m1", standing_agent("Cart totals are open."));
+        let mut sup = Supervisor::new(a(&state).clone());
+        let mut at = Vec::new();
+        for n in 0..450 {
+            let one = working("s1", "default", "o/shop");
+            report_shop(&state, vec![with_pr(one, 100 + n, "open", 0)]);
+            sup.summaries.ahead += MIN;
+            run(&mut sup, &state).await;
+            if summaries(&f).len() > at.len() {
+                at.push(sup.summaries.ahead / MIN);
+            }
+        }
+        let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps[..5].iter().all(|g| (10..13).contains(g)), "{gaps:?}");
+        assert!(gaps[5..11].iter().all(|g| (30..33).contains(g)), "{gaps:?}");
+        assert!(
+            gaps.len() > 12 && gaps[11..].iter().all(|g| (60..63).contains(g)),
+            "{gaps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_waited_out_over_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let fail = |c: &Command| match c {
+            Command::Summarise { .. } => CommandResult::err("claude reported an error"),
+            Command::Peek { .. } => peeked(&["Working on it."]),
+            _ => ok(),
+        };
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            report_shop(&state, vec![working("s1", "default", "o/shop")]);
+            let f = fake(&state, "m1", fail);
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            until(&mut sup, &state, 15).await;
+            runs.push(summaries(&f).len());
+        }
+        assert_eq!(runs, [1, 0, 0], "20 minutes after the first failure");
+    }
+
+    #[tokio::test]
+    async fn no_summary_runs_while_everything_is_paused() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        a(&state).store().set_paused(true).unwrap();
+        report_shop(&state, vec![working("s1", "default", "o/shop")]);
+        let f = fake(&state, "m1", standing_agent("x"));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        until(&mut sup, &state, 30).await;
+        assert!(summaries(&f).is_empty());
+        a(&state).store().set_paused(false).unwrap();
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(summaries(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_only_denies_what_waits_is_dropped_and_no_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let f = fake(&state, "m1", standing_agent("No decisions wait on you."));
+        let mut sup = Supervisor::new(a(&state).clone());
+        let ask = blocked("s1", "default", "o/shop", "Which region?");
+        report_shop(&state, vec![ask]);
+        run(&mut sup, &state).await;
+        until(&mut sup, &state, 120).await;
+        assert_eq!(overall(&state, "default"), None);
+        assert_eq!(summaries(&f).len(), 1, "asked again only after a change");
     }
 }

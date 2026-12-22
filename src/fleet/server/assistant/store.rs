@@ -294,6 +294,19 @@ pub struct StoredSummary {
     pub facts: Option<String>,
 }
 
+/// When a project may next be written about, for a restart to go by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredTry {
+    pub profile: String,
+    pub project: String,
+    /// Unix ms.
+    pub not_before: u64,
+    /// Runs that failed since the last that worked.
+    pub fails: u32,
+    /// Its runs of the last day it had any, as the budget keeps its own.
+    pub day: String,
+}
+
 /// What [`AssistantStore::reopen_dismissed`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reopen {
@@ -556,6 +569,14 @@ impl AssistantStore {
                  moving TEXT,
                  at INTEGER NOT NULL,
                  facts TEXT,
+                 PRIMARY KEY (profile, project)
+             );
+             CREATE TABLE IF NOT EXISTS assistant_summary_tries (
+                 profile TEXT NOT NULL,
+                 project TEXT NOT NULL,
+                 not_before INTEGER NOT NULL,
+                 fails INTEGER NOT NULL,
+                 day TEXT NOT NULL,
                  PRIMARY KEY (profile, project)
              );",
         )?;
@@ -1319,6 +1340,32 @@ impl AssistantStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    pub fn set_summary_try(&self, t: &StoredTry) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO assistant_summary_tries
+                 (profile, project, not_before, fails, day) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![t.profile, t.project, t.not_before as i64, t.fails, t.day],
+        )?;
+        Ok(())
+    }
+
+    pub fn summary_tries(&self) -> anyhow::Result<Vec<StoredTry>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT profile, project, not_before, fails, day FROM assistant_summary_tries",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(StoredTry {
+                profile: r.get(0)?,
+                project: r.get(1)?,
+                not_before: r.get::<_, i64>(2)? as u64,
+                fails: r.get(3)?,
+                day: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Every note whose key starts with `prefix`, keyed by the rest of the key.
     pub fn notes_under(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         let full = format!("note/{prefix}");
@@ -1462,6 +1509,10 @@ impl AssistantStore {
         conn.execute("DELETE FROM assistant_seen WHERE at < ?1", [before])?;
         conn.execute(
             "DELETE FROM assistant_project_summaries WHERE at < ?1",
+            [before],
+        )?;
+        conn.execute(
+            "DELETE FROM assistant_summary_tries WHERE not_before < ?1",
             [before],
         )?;
         if let Err(e) = self.prune_decisions(before_ms) {
@@ -2036,8 +2087,18 @@ pub(crate) mod tests {
                 assert!(!found, "{}", f.display());
             }
         }
-        // They go with the retention.
+        // They go with the retention, as do the tries.
+        let tried = |project: &str, not_before| StoredTry {
+            profile: "default".into(),
+            project: project.into(),
+            not_before,
+            fails: 2,
+            day: "2461390 9".into(),
+        };
+        s.set_summary_try(&tried("a", 6)).unwrap();
+        s.set_summary_try(&tried("b", 7)).unwrap();
         s.prune(7).unwrap();
+        assert_eq!(s.summary_tries().unwrap(), [tried("b", 7)]);
         assert_eq!(s.summaries().unwrap(), [of("default", "Open", 7)]);
     }
 

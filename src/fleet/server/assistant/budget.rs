@@ -1,9 +1,10 @@
 //! What the assistant may spend on judge and compare runs, and on project summaries.
 //!
-//! Every profile has a daily cap on runs, and another on summaries: neither uses up the other's. The pooled profile also has an allowance: a share of
-//! the pool's 7-day usage the assistant's own runs (the pool attributes them to the project named
-//! [`WORK_DIR_NAME`]) may use, and it pauses while the pool's capacity is low. A profile on its
-//! own account has the cap only: pool figures are never applied to it.
+//! Every profile has a daily cap on runs, and another on summaries: neither uses up
+//! the other's. The pooled profile also has an allowance: a share of the pool's 7-day usage the
+//! assistant's own runs (the pool attributes them to the project named [`WORK_DIR_NAME`]) may
+//! use, and it pauses while the pool's capacity is low. A profile on its own account has the cap
+//! only: pool figures are never applied to it.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -106,13 +107,13 @@ impl Reading {
 
 /// How many runs one UTC day had.
 #[derive(Clone, Copy, Debug, Default)]
-struct Daily {
+pub(super) struct Daily {
     day: Option<Date>,
     runs: u32,
 }
 
 impl Daily {
-    fn ran(&mut self, now: OffsetDateTime) {
+    pub(super) fn ran(&mut self, now: OffsetDateTime) {
         let today = utc_day(now);
         if self.day != Some(today) {
             *self = Daily {
@@ -123,13 +124,13 @@ impl Daily {
         self.runs += 1;
     }
 
-    fn refund(&mut self, now: OffsetDateTime) {
+    pub(super) fn refund(&mut self, now: OffsetDateTime) {
         if self.day == Some(utc_day(now)) {
             self.runs = self.runs.saturating_sub(1);
         }
     }
 
-    fn on(&self, now: OffsetDateTime) -> u32 {
+    pub(super) fn on(&self, now: OffsetDateTime) -> u32 {
         if self.day == Some(utc_day(now)) {
             self.runs
         } else {
@@ -138,7 +139,7 @@ impl Daily {
     }
 
     /// `"<julian day> <runs>"`, to keep in the store.
-    fn kept(&self) -> String {
+    pub(super) fn kept(&self) -> String {
         match self.day {
             Some(day) => format!("{} {}", day.to_julian_day(), self.runs),
             None => String::new(),
@@ -146,7 +147,7 @@ impl Daily {
     }
 
     /// What [`Daily::kept`] gave; `None` for anything else.
-    fn of(kept: &str) -> Option<Daily> {
+    pub(super) fn of(kept: &str) -> Option<Daily> {
         let mut parts = kept.split(' ');
         let day = parts.next()?.parse::<i32>().ok()?;
         let runs = parts.next()?.parse::<u32>().ok()?;
@@ -256,6 +257,13 @@ impl Budget {
     /// Whether a project summary may start at `now`: within the same allowance, by its own cap.
     pub fn check_summary(&self, now: OffsetDateTime) -> Allowance {
         self.check_of(self.summaries.on(now), self.summary_cap)
+    }
+
+    /// Whether the summaries left at `now` are for other projects: the last quarter of the cap
+    /// is kept for those with fewer than three of their `own` today.
+    pub(super) fn kept_for_others(&self, now: OffsetDateTime, own: u32) -> bool {
+        let left = self.summary_cap.saturating_sub(self.summaries.on(now));
+        own >= 3 && left <= self.summary_cap / 4
     }
 
     fn check_of(&self, runs: u32, cap: u32) -> Allowance {
@@ -509,6 +517,20 @@ mod tests {
         assert_eq!(b.check(now()), Allowance::Ok);
         let tomorrow = now() + time::Duration::days(1);
         assert_eq!(b.check_summary(tomorrow), Allowance::Ok);
+    }
+
+    #[test]
+    fn the_last_summaries_of_a_day_are_for_projects_that_had_few() {
+        let mut b = Budget::new(0.15, 1);
+        b.summary_cap = 8;
+        for _ in 0..5 {
+            b.summarised(now());
+        }
+        assert!(!b.kept_for_others(now(), 5));
+        b.summarised(now());
+        assert!(b.kept_for_others(now(), 3));
+        assert!(!b.kept_for_others(now(), 2));
+        assert_eq!(b.check_summary(now()), Allowance::Ok);
     }
 
     #[test]

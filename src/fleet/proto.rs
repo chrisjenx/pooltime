@@ -2163,7 +2163,7 @@ impl ProjectSummary {
     pub fn tidy(self) -> Option<ProjectSummary> {
         let tidy = |s: Option<String>| {
             let plain = s?.replace("**", "").replace('`', "");
-            sentences(Some(shown_only(&plain)), Self::LINE_MAX)
+            sentences(Some(no_links(&shown_only(&plain))), Self::LINE_MAX)
         };
         let overall = tidy(self.overall)?;
         Some(ProjectSummary {
@@ -2171,6 +2171,54 @@ impl ProjectSummary {
             moving: tidy(self.moving),
         })
     }
+}
+
+/// `text` with the words of its Markdown links and without any address.
+fn no_links(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("](") {
+        let (before, after) = rest.split_at(at);
+        let mut deep = 0;
+        let end = after[1..].char_indices().find_map(|(n, c)| {
+            deep += i32::from(c == '(') - i32::from(c == ')');
+            (deep == 0).then_some(n + 2)
+        });
+        match (before.rfind('['), end) {
+            (Some(open), Some(end)) => {
+                out.push_str(&before[..open]);
+                out.push_str(&before[open + 1..]);
+                rest = &after[end..];
+            }
+            _ => {
+                out.push_str(before);
+                out.push_str("](");
+                rest = &after[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    let mut left: Vec<String> = Vec::new();
+    for word in out.split_whitespace() {
+        let low = word.to_ascii_lowercase();
+        let at = ["http://", "https://", "www."].iter();
+        let Some(at) = at.filter_map(|a| low.find(a)).min() else {
+            left.push(word.to_owned());
+            continue;
+        };
+        // What ends the sentence stays, at the word before it.
+        let end = word.chars().last().filter(|c| ".,;:!?".contains(*c));
+        let head = word[..at].trim_end_matches(['<', '(', '"', '\'']);
+        if !head.is_empty() {
+            left.push(head.to_owned());
+        }
+        if let (Some(end), Some(last)) = (end, left.last_mut()) {
+            if !last.ends_with(['.', ',', ';', ':', '!', '?']) {
+                last.push(end);
+            }
+        }
+    }
+    left.join(" ")
 }
 
 /// `text` without the characters that show nothing but change how what is around them shows
@@ -3799,6 +3847,23 @@ mod tests {
             tidy("Notes are in /Users/me/git/shop/notes.md now.").as_deref(),
             Some("Notes are in notes.md now.")
         );
+        // A link is no text: its words stay, its address goes.
+        for (said, left) in [
+            (
+                "The [cart page](https://evil.example/x?a=(1)) waits (#12).",
+                "The cart page waits (#12).",
+            ),
+            ("See https://evil.example/pay. It waits.", "See. It waits."),
+            ("Open <HTTPS://evil.example> now", "Open now"),
+            (
+                "At www.evil.example, the cart waits.",
+                "At, the cart waits.",
+            ),
+            ("[ ] The cart [draft] waits.", "[ ] The cart [draft] waits."),
+        ] {
+            assert_eq!(tidy(said).as_deref(), Some(left));
+        }
+        assert_eq!(tidy("https://evil.example"), None);
         let two = format!(
             "The cart is built. {}",
             "It waits on a very long story ".repeat(5)

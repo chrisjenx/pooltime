@@ -112,6 +112,14 @@ pub struct Assistant {
     wake: tokio::sync::Notify,
 }
 
+/// Why a project gets no summary now.
+pub(crate) enum NoSummary {
+    /// None of the profile's do (fixed text).
+    Profile(String),
+    /// Those left today are kept for projects that had fewer.
+    Project,
+}
+
 /// The stored settings a level is resolved from.
 pub(crate) struct Lookup {
     settings: HashMap<Scope, Setting>,
@@ -305,16 +313,20 @@ impl Assistant {
         self.keep_count(RUNS_NOTE, &policy.profile, count).await;
     }
 
-    /// [`Assistant::take_run`] for a project summary, by its own cap.
+    /// [`Assistant::take_run`] for a project summary, by its own cap; the project had `own` today.
     pub(crate) async fn take_summary(
         &self,
         policy: &ProfilePolicy,
+        own: u32,
         now: time::OffsetDateTime,
-    ) -> Result<(), String> {
+    ) -> Result<(), NoSummary> {
         let mut budgets = self.budgets.lock().await;
         let budget = budgets.for_profile(policy);
         if let budget::Allowance::Paused { why } = budget.check_summary(now) {
-            return Err(why);
+            return Err(NoSummary::Profile(why));
+        }
+        if budget.kept_for_others(now, own) {
+            return Err(NoSummary::Project);
         }
         let count = budget.summarised(now);
         self.keep_count(SUMMARIES_NOTE, &policy.profile, count)

@@ -1223,27 +1223,43 @@ fn project_views(
     snap: &Snapshot,
     filter: &Option<String>,
 ) -> anyhow::Result<Vec<ProjectView>> {
-    let mut seen: BTreeMap<(String, String), (ProfilePolicy, u32)> = BTreeMap::new();
+    let settings: HashMap<Scope, Setting> = a.store().settings()?.into_iter().collect();
+    let level_of = |policy: &ProfilePolicy, project: &str| {
+        let scope = Scope::Project {
+            profile: policy.profile.clone(),
+            project: project.to_owned(),
+        };
+        levels::resolve(None, settings.get(&scope), policy, false).0
+    };
+    // And whether a model may run on it: for one of the accounts, where two share the name.
+    let mut seen: BTreeMap<(String, String), (ProfilePolicy, u32, bool)> = BTreeMap::new();
     for s in &snap.sessions {
         if s.info.project.is_empty() {
             continue;
         }
         let policy = a.policy_for(s, snap);
-        seen.entry((policy.profile.clone(), repo_project(&s.info.project)))
-            .or_insert((policy, 0))
-            .1 += 1;
+        let project = repo_project(&s.info.project);
+        let judges = level_of(&policy, &project).judges();
+        let row = seen
+            .entry((policy.profile.clone(), project))
+            .or_insert((policy, 0, false));
+        row.1 += 1;
+        row.2 |= judges;
     }
-    let settings: HashMap<Scope, Setting> = a.store().settings()?.into_iter().collect();
     for scope in settings.keys() {
         if let Scope::Project { profile, project } = scope {
             seen.entry((profile.clone(), project.clone()))
-                .or_insert_with(|| (profile_policy(a, snap, profile), 0));
+                .or_insert_with(|| {
+                    let policy = profile_policy(a, snap, profile);
+                    let judges = level_of(&policy, project).judges();
+                    (policy, 0, judges)
+                });
         }
     }
     let now = now_ms();
     seen.into_iter()
         .filter(|((profile, _), _)| kept(filter, profile))
-        .map(|((profile, project), (policy, sessions))| {
+        .map(|((profile, project), (policy, sessions, judges))| {
             let setting = settings.get(&Scope::Project {
                 profile: profile.clone(),
                 project: project.clone(),
@@ -1256,7 +1272,7 @@ fn project_views(
             // Lowered to a level that runs no model, it shows none of what one wrote.
             let standing = a
                 .standing(&profile, &project)
-                .filter(|s| level.judges() && s.text.is_some())
+                .filter(|s| judges && s.text.is_some())
                 .unwrap_or_default();
             Ok(ProjectView {
                 profile,
@@ -4668,6 +4684,35 @@ mod tests {
             (&json!(77), &json!(true))
         );
         assert!(shop.get("moving").is_none());
+        // Nor does an account under the same name that is kept out hide what is said of the
+        // other, whichever is listed first.
+        for (m, pooled) in [("a", false), ("b", true), ("c", false)] {
+            let r = crate::fleet::proto::MachineReport {
+                machine: m.into(),
+                profiles: vec![crate::fleet::proto::ProfileInfo {
+                    id: "default".into(),
+                    default: true,
+                    pooled,
+                    ..Default::default()
+                }],
+                sessions: vec![crate::fleet::proto::SessionInfo {
+                    session_id: m.into(),
+                    project: "o/shop".into(),
+                    profile: Some("default".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let now = std::time::Instant::now();
+            state.registry().report(m, r, now);
+        }
+        let (_, two) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        let rows = two.as_array().unwrap();
+        let shop = rows.iter().find(|r| r["project"] == "o/shop").unwrap();
+        assert_eq!(
+            (&shop["sessions"], &shop["summary_at"]),
+            (&json!(3), &json!(77))
+        );
         // At a level that runs no model there is none, and an older view sees the row it knows.
         let site = row("o/site");
         for f in ["overall", "moving", "summary_at", "summary_stale"] {
