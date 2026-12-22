@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::parts::Picks;
 use super::{clock, item_label, AItem, App, Confirm, State, ViewMode};
 use crate::fleet::view::app::Action;
 use crate::fleet::view::model::move_under_way;
@@ -19,6 +20,8 @@ pub(super) struct Words {
     pub text: String,
     pub agreed: Option<String>,
     pub agreed_confirm: Option<String>,
+    /// What was picked of several questions, when the reply is built from them.
+    pub picks: Picks,
 }
 
 /// How far an answer has got.

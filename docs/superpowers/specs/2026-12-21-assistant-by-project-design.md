@@ -25,10 +25,12 @@ project, and nothing said where a project stood.
   brief.
 - **A reply that matters is asked about.** Nothing is suggested from a rule of thumb, a habit or a
   guess where the question or the reply names an act that can't be taken back (`CANT_UNDO` in
-  `assistant/brief.rs`). The card's own check decides what asks y/n, before anything
+  `src/fleet/guess.rs`). The card's own check decides what asks y/n, before anything
   else. The recommendation asks when the item is always the owner's or the keyword screen names it;
-  another numbered pick asks only when the screen names it. Words the owner typed are never
-  screened.
+  another numbered pick asks when the screen names its words, or when it only says yes ("Yes", "Go
+  ahead", "OK", "Do it") and the screen names the question. One that declines or waits is never asked
+  about for what the question names. That holds on an item that is always the owner's too, on the page
+  and on the card alike. Words the owner typed are never screened.
 - **One key, one answer.** No key agrees to or sends more than one. No click agrees, picks or sends.
 - **An answer is never lost quietly, and never reads "sent" before the server confirmed it.**
 - **Profiles are separate tenants.** No count, list, sentence or model call spans two.
@@ -113,8 +115,8 @@ Projects, a project's page, an item's card, the session. `→` goes one step in 
 2. The decision closes to one line and the answer is **held for 5 seconds**. `u` takes the newest one
    back, with its words on the line again.
 3. Then it is sent, one request per answer: `sending…`, and `sent 13:53` once the server confirms.
-4. After the owner's own answer or `x` moved the cursor on, `tab`, `enter` and the keys that act at
-   once are dropped for 600 ms. After a move the owner didn't cause, `tab` and `enter` are for 400 ms
+4. After the owner's own answer or `x` moved the cursor on, `enter` and the keys that act at once are
+   dropped for 600 ms, and `tab`, which can only fill the line, for 150 ms. After a move the owner didn't cause, `tab` and `enter` are for 400 ms
    and the others for 1.5 seconds. A dropped key says so and puts the end off to 150 ms after it, so a
    key held down acts once and a steady hand never sticks.
 5. Words that came back wait for `tab` when the cursor lands on them by itself.
@@ -142,8 +144,8 @@ working:
 | Field | Limit | What |
 |---|---|---|
 | `topic` | 24 characters | What is being decided, as a noun phrase: "Empty-cart copy". It becomes the title. |
-| `parts` | 2 to 4 | Only when the session asks more than one thing: `label`, `ask`, `options`, an optional `pick` and its `basis`. |
-| `look_first` | 40 characters | What the owner must see before answering ("the new layout in PR #88"). No guess on that sign-off. |
+| `parts` | 2 to 4 | Only when the session asks more than one thing: `label`, `ask`, `options`, an optional `pick` and its `basis`. An option over 120 characters is left out, never cut: it is what a number sends, and the question says how many aren't listed. `sign_off` says whether the question asks for an approval. Without the judge's, a dialog of the session's own that asks several things is taken apart the same way, with no picks. |
+| `look_first` | 40 characters | What the owner must see before answering ("the new layout in PR #88"). No guess on that sign-off; one on another question beside it stays. |
 
 **A suggestion is grounded or a guess, and looks it.** The difference is the label, the weight and
 the word "guess", so it survives a monochrome terminal:
@@ -151,29 +153,53 @@ the word "guess", so it survives a monochrome terminal:
 | Place | Grounded (a rule, a habit, a precedent) | Guess (`guess`, `session`) |
 |---|---|---|
 | Label | `I'd say`, the words in bold | `My guess`, normal weight |
-| Why | starts with the ground | starts "A guess: no rule or past answer of yours covers this." |
+| Why | starts with the ground | starts "No rule or past answer of yours covers this.", and never says "guess" a second time |
 | Reply line | `tab to say: Keep the short one` | `tab to say my guess: Keep the short one` |
-| The y/n | `physical step: send "Later"?` | `your product call, my guess: send "…"?` |
+| The y/n | `physical step: send "Later"?` | `your product call, my guess: send "…"?`; for a reply built from several questions `…: send these 3 answers?` |
 
 - Guesses are for taste and product calls and ordinary questions with no ground. Never for an act
   that can't be taken back, a permission prompt, secrets, money, going public, contacting someone,
   deleting, a physical step, or a sign-off of something the owner hasn't opened.
 - The judge settles the verdict, the reply and how sure it is first, as if it would not guess.
 - The server keeps a guess only on a held item, only when it is one of the item's answers, and never
-  where the question or the reply names an act that can't be taken back. The view drops such a guess
-  too, for an older server.
+  where the kind of decision, or the words of the question, of what it needs or of the reply, are the
+  owner's alone. The words come in two tiers. An act that can't be taken back, a sign-off and a step
+  in person bar a guess. The softer words of the keyword screen ("message", "key") don't: agreeing to
+  such a guess asks y/n. A payment word in the question of a decision about direction is what the
+  decision is about, and bars nothing, unless the question asks to make the payment; in the answer it
+  does. A bare "yes" is also read against what was said around the question. The judge's own `reversible: false` bars a guess too. With something to look
+  at first, a question keeps its guess only when the judge says it asks for no sign-off and it doesn't
+  read as one. The view drops such a guess too, for an older server.
+- `act::decide` reads the judge's text as it was written. Only what is filed and shown is cleaned, so no
+  cleaning can take away a word that would have held a reply.
+- A suggestion that doesn't say what it rests on counts as a guess, and so does a "habit" when none of
+  the owner's own answers was shown to the judge.
+- A guess travels as `recommend_action: "guess"`, set by the agent and again by the server. An older
+  view shows every `reply` as "I'd say"; it doesn't know this action and shows nothing, and an older
+  server drops it. One thing is left to an update: the reply a server from before this files with a held
+  item (one the judge wasn't sure of) shows as "I'd say" in a view from before this, as it always did.
+  A new view marks it as a guess.
 - Tests pin that the same verdict with and without a guess gives the same decision at every level and
   care.
 
 **Several questions** show one under the other, one of them marked. A number answers the marked
-question and moves on; `tab` agrees to the marked question only; `backspace` goes back one. The reply
-is built from the labels and the picks ("Colour: green. Size: not yet."), is
+question and moves on; `tab` agrees to the marked question only; `backspace` goes back one. With all
+answered the last one stays marked: a number changes it, `tab` does nothing. The same key is ignored
+for 250 ms after it answered one, and after an ignored press every key that answers is, until 250 ms
+without one: `1 1 2` puts the 2 on no other question at any speed. A key held down may answer
+two; it never sends. The reply
+is built from the labels and the picks ("Colour: green. Size: not yet."; a label that is empty, only
+punctuation or used twice gives way to the question's own words), is
 screened as a whole, and goes with one `enter` once every question is answered.
 
 The judge also stops writing answers that state a result nobody has produced (a physical step offers
 "Done", "Not now", "Can't: …"), adds no standing instruction to a reply on an always-ask item, and
 writes no question where the session asked nothing concrete. Open items without a brief are looked at
-again, within the budget.
+again, once after a start, within the budget, and never at a level that sends.
+
+At the source: the question and its options come from the session's open dialog (the keyword screen
+still reads Claude Code's one line with the options); no home folder's path in a question; no
+"(Recommended)" in a reply; loose ends that ask the owner something need them.
 
 ## Step 3: where each project stands
 
