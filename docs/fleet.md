@@ -4619,7 +4619,7 @@ An automated session runs only on machines whose `--location` is
 `remote`, since the one you work at may go offline: `fleet_start` places it among those and refuses a
 `local` machine, and so does a move that a session asks for or that names no machine. With no remote
 machine to take it, it doesn't start. You can still move one to a local machine from the view. A
-session tagged only after it started stays where it is.
+session tagged only after it started (with `claude --bg`, say) stays where it is.
 
 A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
 
