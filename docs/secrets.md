@@ -555,7 +555,9 @@ included, and replaces earlier texts of pooltime's own. You don't need to run
 - **One answer for the fleet.** Config sync carries the note with the rules, in the same file, and
   the agent looks only right after a sync pass, so a rule removed on one machine isn't added back
   by another. A machine on an older pooltime leaves a newer one's rules and texts alone, and the
-  machine names in a rule stay as they are (`pooltime ssh setup` changes those).
+  machine names in a rule stay as they are (`pooltime ssh setup` changes those). A machine that
+  keeps `permissions` or `autoMode` to itself (`machine_keys` under `[share]`) shares the note but
+  not those rules: run `pooltime secrets guard` there for new ones.
 - **On record.** The note also says what each update added or changed, when, and on which machine;
   `pooltime agent doctor` shows the last of it, and which rules were removed and so are left out.
   The agent's log has the same lines. The file is written, and backed up the first time, as above.

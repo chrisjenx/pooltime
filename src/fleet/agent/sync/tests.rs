@@ -2878,17 +2878,39 @@ fn a_machine_joining_with_a_newer_guard_doesnt_mark_the_fleets_rule_removed() {
     assert_eq!((guard_have(&f, 0), guard_have(&f, 1)), (all, all));
 }
 
+/// A machine that keeps some settings to itself never takes the note of what was offered from
+/// the others: a removal holds, and nothing goes back and forth.
 #[test]
-fn what_was_offered_stays_here_when_the_rules_do() {
-    let f = fx();
-    let key = crate::secrets::guard::RECORD;
-    let (mut a, _) = guarded_pair(&f);
-    guard_pass(&f, 0, None);
-    let shared = |e: &mut Engine| {
-        String::from_utf8(e.collect()["config/settings.json"].body.clone()).unwrap()
-    };
-    assert!(shared(&mut a).contains(key));
-    let mut c = engine(&f, 0, true);
-    c.ctx.cfg.machine_keys = vec!["autoMode".into()];
-    assert!(!shared(&mut c).contains(key));
+fn a_machine_with_keys_of_its_own_leaves_the_guards_note_shared() {
+    use crate::secrets::guard;
+    for key in ["permissions.defaultMode", "permissions", "autoMode"] {
+        let f = fx();
+        let (mut a, mut b) = guarded_pair(&f);
+        a.ctx.cfg.machine_keys = vec![key.into()];
+        a.keys_gen += 1;
+        guard_pass(&f, 1, None);
+        for _ in 0..2 {
+            pass(&f, &mut b);
+            pass(&f, &mut a);
+        }
+        let noted = |i| read(&settings_at(&f, i)).contains(guard::RECORD);
+        assert!(noted(0) && noted(1), "{key}");
+        if key == "permissions.defaultMode" {
+            assert_eq!(guard_have(&f, 0), guard::TOTAL);
+            drop_newest_rule(&f, 1);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            guard_pass(&f, 1, None);
+            guard_pass(&f, 0, None);
+            pass(&f, &mut b);
+            pass(&f, &mut a);
+            seen.push((guard_have(&f, 0), guard_have(&f, 1), b.state.seq));
+        }
+        assert_eq!(seen[1], seen[3], "{key}: {seen:?}");
+        if key == "permissions.defaultMode" {
+            let one_less = guard::TOTAL - 1;
+            assert_eq!((seen[3].0, seen[3].1), (one_less, one_less));
+        }
+    }
 }
