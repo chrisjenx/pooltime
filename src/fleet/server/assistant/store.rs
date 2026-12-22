@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use super::repo_project;
 use crate::config::{Care, Level};
-use crate::fleet::proto::{Confidence, ItemBrief, JudgeExample, StallKind};
+use crate::fleet::proto::{
+    BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
+};
 
 /// Longest reason copied into a `decisions.md` line.
 const REASON_MAX: usize = 160;
@@ -195,9 +197,11 @@ fn agreed_to_guess(i: &Item) -> bool {
             .as_deref()
             .is_some_and(|r| answer_key(r) == said);
     // A reply built of several answers: "Colour: green. Size: large."
-    let part = b.parts.iter().filter(|p| p.guessed()).any(|p| {
+    let labels = BriefPart::labels(&b.parts);
+    let mut guessed = b.parts.iter().zip(&labels).filter(|(p, _)| p.guessed());
+    let part = guessed.any(|(p, label)| {
         let pick = p.pick.and_then(|n| p.options.get(n));
-        pick.is_some_and(|o| said.contains(&answer_key(&format!("{}: {o}", p.label))))
+        pick.is_some_and(|o| said.contains(&answer_key(&format!("{label}: {o}"))))
     });
     whole || part
 }
@@ -275,6 +279,32 @@ pub struct Figures {
     /// Would-replies `safe` would have sent too, whose owner answer was of an always-ask type,
     /// matched or not: any one blocks the raise to `safe`.
     pub safe_always_ask: u32,
+}
+
+/// Where a project was said to stand, as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSummary {
+    pub profile: String,
+    pub project: String,
+    /// `None` for a profile that keeps no text.
+    pub text: Option<ProjectSummary>,
+    /// When what it was written from was read (Unix ms).
+    pub at: u64,
+    /// What it was written from, to tell whether that changed since. `None` as `text`.
+    pub facts: Option<String>,
+}
+
+/// When a project may next be written about, for a restart to go by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredTry {
+    pub profile: String,
+    pub project: String,
+    /// Unix ms.
+    pub not_before: u64,
+    /// Runs that failed since the last that worked.
+    pub fails: u32,
+    /// Its runs of the last day it had any, as the budget keeps its own.
+    pub day: String,
 }
 
 /// What [`AssistantStore::reopen_dismissed`] did.
@@ -531,6 +561,23 @@ impl AssistantStore {
              CREATE TABLE IF NOT EXISTS assistant_kv (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS assistant_project_summaries (
+                 profile TEXT NOT NULL,
+                 project TEXT NOT NULL,
+                 overall TEXT,
+                 moving TEXT,
+                 at INTEGER NOT NULL,
+                 facts TEXT,
+                 PRIMARY KEY (profile, project)
+             );
+             CREATE TABLE IF NOT EXISTS assistant_summary_tries (
+                 profile TEXT NOT NULL,
+                 project TEXT NOT NULL,
+                 not_before INTEGER NOT NULL,
+                 fails INTEGER NOT NULL,
+                 day TEXT NOT NULL,
+                 PRIMARY KEY (profile, project)
              );",
         )?;
         // Columns added after the first release: older databases get them, empty.
@@ -1249,6 +1296,76 @@ impl AssistantStore {
             .optional()?)
     }
 
+    /// Keep where a project stands, in place of what was kept before. Without `store_text` only
+    /// when it was written is.
+    pub fn set_summary(&self, s: &StoredSummary, store_text: bool) -> anyhow::Result<()> {
+        let text = s.text.as_ref().filter(|_| store_text);
+        self.conn().execute(
+            "INSERT OR REPLACE INTO assistant_project_summaries
+                 (profile, project, overall, moving, at, facts) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                s.profile,
+                s.project,
+                text.and_then(|t| t.overall.as_deref()),
+                text.and_then(|t| t.moving.as_deref()),
+                s.at as i64,
+                s.facts.as_deref().filter(|_| store_text),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Where every project was last said to stand.
+    pub fn summaries(&self) -> anyhow::Result<Vec<StoredSummary>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT profile, project, overall, moving, at, facts FROM assistant_project_summaries",
+        )?;
+        let rows = st.query_map([], |r| {
+            let overall: Option<String> = r.get(2)?;
+            Ok(StoredSummary {
+                profile: r.get(0)?,
+                project: r.get(1)?,
+                text: match overall {
+                    None => None,
+                    overall => Some(ProjectSummary {
+                        overall,
+                        moving: r.get(3)?,
+                    }),
+                },
+                at: r.get::<_, i64>(4)? as u64,
+                facts: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_summary_try(&self, t: &StoredTry) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO assistant_summary_tries
+                 (profile, project, not_before, fails, day) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![t.profile, t.project, t.not_before as i64, t.fails, t.day],
+        )?;
+        Ok(())
+    }
+
+    pub fn summary_tries(&self) -> anyhow::Result<Vec<StoredTry>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT profile, project, not_before, fails, day FROM assistant_summary_tries",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(StoredTry {
+                profile: r.get(0)?,
+                project: r.get(1)?,
+                not_before: r.get::<_, i64>(2)? as u64,
+                fails: r.get(3)?,
+                day: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Every note whose key starts with `prefix`, keyed by the rest of the key.
     pub fn notes_under(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         let full = format!("note/{prefix}");
@@ -1390,6 +1507,14 @@ impl AssistantStore {
         )?;
         let activity = conn.execute("DELETE FROM assistant_activity WHERE at < ?1", [before])?;
         conn.execute("DELETE FROM assistant_seen WHERE at < ?1", [before])?;
+        conn.execute(
+            "DELETE FROM assistant_project_summaries WHERE at < ?1",
+            [before],
+        )?;
+        conn.execute(
+            "DELETE FROM assistant_summary_tries WHERE not_before < ?1",
+            [before],
+        )?;
         if let Err(e) = self.prune_decisions(before_ms) {
             tracing::warn!(error = %e, "assistant decision log prune failed");
         }
@@ -1931,6 +2056,52 @@ pub(crate) mod tests {
         id
     }
 
+    #[test]
+    fn no_summary_text_is_stored_for_a_profile_that_keeps_no_text() {
+        let (s, d) = store();
+        let of = |profile: &str, words: &str, at| StoredSummary {
+            profile: profile.into(),
+            project: "acme/shop-app".into(),
+            text: Some(ProjectSummary {
+                overall: Some(format!("{words} overall")),
+                moving: Some(format!("{words} moving")),
+            }),
+            at,
+            facts: Some(format!("{words} facts")),
+        };
+        // Kept before, then not any more: what was there is gone too.
+        s.set_summary(&of("claude-work", "SECRETWORDS", 5), true)
+            .unwrap();
+        s.set_summary(&of("claude-work", "SECRETWORDS", 6), false)
+            .unwrap();
+        s.set_summary(&of("default", "Open", 7), true).unwrap();
+        let mut all = s.summaries().unwrap();
+        all.sort_by_key(|x| x.at);
+        assert_eq!((all[0].at, &all[0].text, &all[0].facts), (6, &None, &None));
+        assert_eq!(all[1], of("default", "Open", 7));
+        for f in std::fs::read_dir(d.path()).unwrap() {
+            let f = f.unwrap().path();
+            if f.is_file() {
+                let bytes = std::fs::read(&f).unwrap();
+                let found = bytes.windows(11).any(|w| w == b"SECRETWORDS");
+                assert!(!found, "{}", f.display());
+            }
+        }
+        // They go with the retention, as do the tries.
+        let tried = |project: &str, not_before| StoredTry {
+            profile: "default".into(),
+            project: project.into(),
+            not_before,
+            fails: 2,
+            day: "2461390 9".into(),
+        };
+        s.set_summary_try(&tried("a", 6)).unwrap();
+        s.set_summary_try(&tried("b", 7)).unwrap();
+        s.prune(7).unwrap();
+        assert_eq!(s.summary_tries().unwrap(), [tried("b", 7)]);
+        assert_eq!(s.summaries().unwrap(), [of("default", "Open", 7)]);
+    }
+
     /// Going along with a guess is no habit, and the judge is told what it was.
     #[test]
     fn an_agreed_guess_is_neither_a_habit_nor_the_owners_own_answer() {
@@ -1978,11 +2149,24 @@ pub(crate) mod tests {
         // Their own pick, or their own words, are theirs.
         assert_eq!(answered(&whole, "The blue one"), "answered");
         assert_eq!(answered(&several, "Colour: blue. Trim: red."), "answered");
+        // As the reply was built: under the question's own words where two labels are the same.
+        let ask = |ask: &str, pick| BriefPart {
+            ask: ask.into(),
+            ..part(if pick == Some(0) { "Page" } else { "page" }, pick)
+        };
+        let twins = ItemBrief {
+            parts: vec![ask("Which cover?", Some(0)), ask("Which back?", None)],
+            ..ItemBrief::default()
+        };
+        let labels = BriefPart::labels(&twins.parts);
+        let said = |a: &str, b: &str| format!("{}: {a}. {}: {b}.", labels[0], labels[1]);
+        assert_eq!(answered(&twins, &said("Red", "Blue")), AGREED_GUESS);
+        assert_eq!(answered(&twins, &said("Blue", "Red")), "answered");
         let shown = s
             .judge_examples("default", "o/shop-app", StallKind::Question, 0, 100)
             .unwrap();
         let agreed = shown.iter().filter(|e| e.owner == AGREED_GUESS).count();
-        assert_eq!((shown.len(), agreed), (6, 4));
+        assert_eq!((shown.len(), agreed), (6, 3));
         assert_eq!(
             s.figures("default", "o/shop-app", 0).unwrap(),
             Figures::default()

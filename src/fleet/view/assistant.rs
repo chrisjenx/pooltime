@@ -14,6 +14,7 @@ mod page;
 mod parts;
 pub(super) mod rich;
 mod sends;
+mod standing;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pooltime_plugin::Peek;
@@ -342,6 +343,17 @@ pub struct ProjectRow {
     pub figures: Figures,
     #[serde(default)]
     pub suggestion: Option<Suggest>,
+    /// Where it stands and what moves in it, in a line each (a newer server and agent).
+    #[serde(default)]
+    pub overall: Option<String>,
+    #[serde(default)]
+    pub moving: Option<String>,
+    /// When what they were written from was read (Unix ms).
+    #[serde(default)]
+    pub summary_at: Option<u64>,
+    /// Something they would say changed since.
+    #[serde(default)]
+    pub summary_stale: bool,
 }
 
 /// What a fetch brought back.
@@ -1558,6 +1570,26 @@ pub fn clock(ms: u64) -> String {
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     let at = at.to_offset(crate::analytics::local_offset(at));
     format!("{:02}:{:02}", at.hour(), at.minute())
+}
+
+/// `as of 13:40`, with the day where that is not today.
+pub fn as_of(ms: u64, now_ms: u64) -> String {
+    let day = |ms: u64| {
+        let at = time::OffsetDateTime::from_unix_timestamp((ms / 1000) as i64)
+            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        at.to_offset(crate::analytics::local_offset(at)).date()
+    };
+    let (then, today) = (day(ms), day(now_ms));
+    let when = clock(ms);
+    if then == today {
+        format!("as of {when}")
+    } else if Some(then) == today.previous_day() {
+        format!("as of yesterday {when}")
+    } else {
+        let month = then.month().to_string();
+        let month: String = month.chars().take(3).collect();
+        format!("as of {} {month} {when}", then.day())
+    }
 }
 
 fn one_line(text: &str) -> String {
@@ -4759,6 +4791,8 @@ mod tests {
         assert_eq!(item.resolution.as_deref(), Some("undone"));
         assert_eq!(item_text(&item), "Deploy now? Really? · I'd say \"yes\"");
         let budget = BudgetView {
+            summaries_today: 0,
+            summary_cap: 60,
             profile: "default".into(),
             used_share: Some(0.04),
             allowance: 0.15,

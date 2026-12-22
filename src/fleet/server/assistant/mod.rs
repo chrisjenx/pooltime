@@ -11,6 +11,7 @@ pub mod run;
 pub mod sent;
 pub mod stall;
 pub mod store;
+pub mod summary;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,8 @@ use self::store::{AssistantStore, Scope, Setting};
 use super::Settings;
 use crate::config::{AssistantCfg, Care, Level, ProfilePolicy};
 use crate::fleet::proto::{
-    server_capability, AssistantBrief, FleetSession, MachineAssistant, SessionSetting, Snapshot,
+    server_capability, AssistantBrief, FleetSession, MachineAssistant, ProjectSummary,
+    SessionSetting, Snapshot,
 };
 use crate::util::now_ms;
 
@@ -48,6 +50,17 @@ pub struct ItemText {
     pub created_at: u64,
 }
 
+/// Where a project was last said to stand.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Standing {
+    /// `None` after a restart for a profile that keeps no text.
+    pub text: Option<ProjectSummary>,
+    /// When what it was written from was read (Unix ms).
+    pub at: u64,
+    /// Something it would say changed since.
+    pub stale: bool,
+}
+
 /// What the loop last worked out, plus the live state the routes and pushes read.
 #[derive(Default)]
 struct Shared {
@@ -65,6 +78,8 @@ struct Shared {
     /// When the assistant last sent a reply to a session (Unix ms).
     sent: HashMap<String, u64>,
     texts: HashMap<i64, ItemText>,
+    /// By profile and project.
+    standings: BTreeMap<(String, String), Standing>,
     /// Items an owner action is sending a reply for now ([`Assistant::claim`]).
     acting: HashSet<i64>,
     /// Sessions whose generic needs-input push is held back ([`claims`]).
@@ -76,6 +91,8 @@ struct Shared {
 
 /// The store notes the day's run count of each profile is kept under (`runs/<profile>`).
 const RUNS_NOTE: &str = "runs/";
+/// The same for its project summaries.
+const SUMMARIES_NOTE: &str = "summaries/";
 
 /// How much longer than `grace` a claim holds a push back.
 const CLAIM_SLACK_MS: u64 = 60_000;
@@ -93,6 +110,14 @@ pub struct Assistant {
     shared: Mutex<Shared>,
     /// Wakes the loop ([`Assistant::bump`]).
     wake: tokio::sync::Notify,
+}
+
+/// Why a project gets no summary now.
+pub(crate) enum NoSummary {
+    /// None of the profile's do (fixed text).
+    Profile(String),
+    /// Those left today are kept for projects that had fewer.
+    Project,
 }
 
 /// The stored settings a level is resolved from.
@@ -200,14 +225,26 @@ impl Assistant {
         let store = AssistantStore::open(&db_path(dir), dir)?;
         // Today's judge and compare runs, so a restart does not reset the daily cap.
         let counts = store.notes_under(RUNS_NOTE)?.into_iter().collect();
+        let summaries = store.notes_under(SUMMARIES_NOTE)?.into_iter().collect();
+        // Not current until the loop has looked.
+        let standings = store.summaries()?.into_iter().map(|s| {
+            let standing = Standing {
+                text: s.text,
+                at: s.at,
+                stale: true,
+            };
+            ((s.profile, s.project), standing)
+        });
+        let standings = standings.collect();
         Ok(Assistant {
             cfg: cfg.clone(),
             store,
             rules: Mutex::new(RulesSet::new(dir)),
-            budgets: tokio::sync::Mutex::new(Budgets::with_counts(cfg, counts)),
+            budgets: tokio::sync::Mutex::new(Budgets::with_counts(cfg, counts, summaries)),
             quiet: Gate::new(cfg.grace, cfg.owner_quiet),
             shared: Mutex::new(Shared {
                 claim_slack_ms: CLAIM_SLACK_MS,
+                standings,
                 ..Shared::default()
             }),
             wake: tokio::sync::Notify::new(),
@@ -265,7 +302,7 @@ impl Assistant {
         }
         let count = budget.ran(now);
         // Written under the lock, so the counts reach the store in order.
-        self.keep_count(&policy.profile, count).await;
+        self.keep_count(RUNS_NOTE, &policy.profile, count).await;
         Ok(())
     }
 
@@ -273,11 +310,40 @@ impl Assistant {
     pub(crate) async fn refund_run(&self, policy: &ProfilePolicy, now: time::OffsetDateTime) {
         let mut budgets = self.budgets.lock().await;
         let count = budgets.for_profile(policy).refund(now);
-        self.keep_count(&policy.profile, count).await;
+        self.keep_count(RUNS_NOTE, &policy.profile, count).await;
     }
 
-    async fn keep_count(&self, profile: &str, count: String) {
-        let (store, key) = (self.store.clone(), format!("{RUNS_NOTE}{profile}"));
+    /// [`Assistant::take_run`] for a project summary, by its own cap; the project had `own` today.
+    pub(crate) async fn take_summary(
+        &self,
+        policy: &ProfilePolicy,
+        own: u32,
+        now: time::OffsetDateTime,
+    ) -> Result<(), NoSummary> {
+        let mut budgets = self.budgets.lock().await;
+        let budget = budgets.for_profile(policy);
+        if let budget::Allowance::Paused { why } = budget.check_summary(now) {
+            return Err(NoSummary::Profile(why));
+        }
+        if budget.kept_for_others(now, own) {
+            return Err(NoSummary::Project);
+        }
+        let count = budget.summarised(now);
+        self.keep_count(SUMMARIES_NOTE, &policy.profile, count)
+            .await;
+        Ok(())
+    }
+
+    /// Give back a run [`Assistant::take_summary`] counted at `now` that never went out.
+    pub(crate) async fn refund_summary(&self, policy: &ProfilePolicy, now: time::OffsetDateTime) {
+        let mut budgets = self.budgets.lock().await;
+        let count = budgets.for_profile(policy).refund_summary(now);
+        self.keep_count(SUMMARIES_NOTE, &policy.profile, count)
+            .await;
+    }
+
+    async fn keep_count(&self, note: &str, profile: &str, count: String) {
+        let (store, key) = (self.store.clone(), format!("{note}{profile}"));
         let kept = tokio::task::spawn_blocking(move || store.set_note(&key, &count)).await;
         if !matches!(kept, Ok(Ok(()))) {
             tracing::warn!("assistant: the day's run count was not kept");
@@ -591,13 +657,61 @@ impl Assistant {
         self.shared().texts.get(&id).cloned()
     }
 
+    /// The item with its in-memory text when its profile keeps none in the db.
+    pub(crate) fn with_text(&self, mut item: store::Item) -> store::Item {
+        if item.text_stored {
+            return item;
+        }
+        if let Some(t) = self.item_text(item.id) {
+            item.name = t.name;
+            item.question = t.question;
+            item.steps = t.steps;
+            item.suggested_answers = t.suggested_answers;
+            item.reply = t.reply;
+            item.reason = t.reason;
+            item.precedent = t.precedent;
+            item.decision_key = t.decision_key;
+            item.brief = t.brief;
+        }
+        item
+    }
+
+    /// Where a project was last said to stand.
+    pub(crate) fn standing(&self, profile: &str, project: &str) -> Option<Standing> {
+        let key = (profile.to_owned(), project.to_owned());
+        self.shared().standings.get(&key).cloned()
+    }
+
+    pub(crate) fn keep_standing(&self, key: (String, String), s: Standing) {
+        let mut sh = self.shared();
+        sh.standings.insert(key, s);
+        sh.version = sh.version.wrapping_add(1);
+    }
+
+    /// Mark which standings no longer hold; true when that changed for any (the version bumps).
+    pub(crate) fn mark_standings(&self, stale: impl Fn(&(String, String)) -> bool) -> bool {
+        let mut sh = self.shared();
+        let mut changed = false;
+        for (key, s) in &mut sh.standings {
+            let now = stale(key);
+            changed |= s.stale != now;
+            s.stale = now;
+        }
+        if changed {
+            sh.version = sh.version.wrapping_add(1);
+        }
+        changed
+    }
+
     pub(crate) fn keep_text(&self, id: i64, text: ItemText) {
         self.shared().texts.insert(id, text);
     }
 
     /// Drop in-memory texts made before `before_ms`, as the store prunes its rows.
     pub(crate) fn forget_texts_before(&self, before_ms: u64) {
-        self.shared().texts.retain(|_, t| t.created_at >= before_ms);
+        let mut sh = self.shared();
+        sh.texts.retain(|_, t| t.created_at >= before_ms);
+        sh.standings.retain(|_, s| s.at >= before_ms);
     }
 
     pub(crate) fn set_judging(&self, session_id: &str, level: Option<Level>) {
