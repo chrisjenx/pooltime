@@ -140,7 +140,7 @@ fn tools() -> Value {
     json!({ "tools": [
         {
             "name": "fleet_start",
-            "description": "Start a new Claude Code session on a fleet machine (in this same profile), running `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the session's name (ListAgents adds the machine in brackets when that name isn't unique).",
+            "description": "Start a new Claude Code session on a fleet machine (in this same profile): what the user means by a new, another, different or separate session (a subagent, worker or background agent is an agent inside your own session instead: not this tool). It runs `prompt` in `project`, or with `folder: true` in a new folder of its own (no project; the folder is cleaned up a while after the session finishes). Leave `machine` out to let the fleet server place it. Answers the machine, the session id and the session's name (ListAgents adds the machine in brackets when that name isn't unique).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

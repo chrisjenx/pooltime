@@ -4400,7 +4400,9 @@ a call to one answers with that pointer.
 
 - `fleet_machines`: the online machines that serve the profile, with location, role, load and whether each
   accepts `fleet_start`.
-- `fleet_start`: starts a session. `prompt` is required, and `project` or `folder: true`; `name`,
+- `fleet_start`: starts a session. The tool and the fleet rule tell sessions that when you say a
+  new, different or separate session you mean this, and that a subagent, subworker or background
+  agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
   `machine` and `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new

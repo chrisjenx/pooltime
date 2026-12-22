@@ -83,7 +83,10 @@ add it), on stdin only, to their laptop (`local` in `fleet_machines`; none or se
 **Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
-**Sessions.** The `pooltime-fleet` tools (when this profile has them) start, move
+**Sessions and agents.** When the user says a new, different or separate session, start one in the
+fleet (`fleet_start`), never an agent. A subagent, subworker or background agent or worker is an
+agent inside this session (your Agent tool), never a fleet session.
+The `pooltime-fleet` tools (when this profile has them) start, move
 (`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
 machine: ask it for something or hand it work.
 
@@ -125,6 +128,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "b666d6a2c782b400da52370345b6bacdd6a8655f021630db3ea0fa37816e6ffe",
     // Before it said how to show the user a file.
     "c4712c57ad51ceaff065fdb5d9b750851f26f771bc4b68ea39b5183480329f71",
+    // Before it said what a new session is, and what an agent inside this one.
+    "4ace45a32cff49b9facaf2c6c8cc74575417b964e262bdd8e5482402deed7be4",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1093,9 +1098,10 @@ mod tests {
     fn the_fleet_rule_stays_short_and_keeps_its_old_text() {
         // Every session reads it: raise this only on purpose (3400 until a missing key was
         // added through the tunnel, 3800 until every file had to stay in the worktree,
-        // 4000 until it said how to show the user a file).
+        // 4000 until it said how to show the user a file, 4900 until it told a new session
+        // from an agent inside this one).
         assert!(
-            FLEET_RULE_TEXT.len() < 4900,
+            FLEET_RULE_TEXT.len() < 5200,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1103,7 +1109,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "4ace45a32cff49b9facaf2c6c8cc74575417b964e262bdd8e5482402deed7be4"
+            "f65731771bc42581c1591fe545a29aa71de5151d2fe739a39ab2c3a1f6b9f765"
         );
     }
 
