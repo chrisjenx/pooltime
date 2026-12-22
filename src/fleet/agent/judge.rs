@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::config::Care;
 use crate::fleet::claude::actions::valid_model;
-use crate::fleet::claude::ClaudeCli;
+use crate::fleet::claude::{ClaudeCli, CLI_TIMEOUT};
 use crate::fleet::proto::{CompareVerdict, JudgeExample, JudgeVerdict, StallKind};
 
 /// Name of the work folder (last path component), which the pool reports as the project.
@@ -71,6 +71,9 @@ const KEPT_SETTINGS: &[&str] = &[
 ];
 /// The tools whose permission rules name a path.
 const PATH_RULE_TOOLS: &[&str] = &["Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"];
+/// The settings of every run: no hook fires. [`run_claude`] puts what the profile adds in their
+/// place.
+const NO_HOOKS: &str = r#"{"disableAllHooks":true}"#;
 /// Variables that pick the profile: a run's is picked already, whatever its settings say.
 const PROFILE_VARS: &[&str] = &["CLAUDE_CONFIG_DIR", "HOME"];
 
@@ -513,7 +516,7 @@ pub fn compare_prompt_fenced(
 
 /// The arguments of a read-only, stateless run: `-p`, only the read-only tools, no MCP server or
 /// tool, JSON out, the schema, the model if given, one `--add-dir` per folder, and the prompt
-/// after `--`. [`run_claude`] adds the settings.
+/// after `--`. [`run_claude`] adds what it needs of the profile's settings.
 ///
 /// `--restricted` keeps reads inside the work folder and the `--add-dir` folders: Claude Code then
 /// loads no user, project or local settings file and refuses a path outside those folders even
@@ -557,6 +560,8 @@ fn run_args(
         // starts.
         "--strict-mcp-config",
         "--restricted",
+        "--settings",
+        NO_HOOKS,
         "--no-session-persistence",
     ]
     .map(String::from)
@@ -627,12 +632,12 @@ pub fn memory_dirs_for(cli: &ClaudeCli, session_cwd: &Path) -> Vec<PathBuf> {
 }
 
 /// What a run is given of its profile's settings, which `--restricted` keeps it from loading.
-#[derive(Default)]
-struct RunSettings {
+pub(super) struct RunSettings {
     /// For `--settings`.
     json: String,
     /// The settings' `env`, for the process: it may hold a key, which must not show in the
-    /// arguments or be copied to a file.
+    /// arguments or be copied to a file. All but `PATH`, which is in `json`: Claude Code gives it
+    /// to what it starts, while in the process it would pick which `claude` runs.
     env: Vec<(String, String)>,
 }
 
@@ -671,19 +676,29 @@ fn run_settings(config_dir: &Path) -> Result<RunSettings> {
         Some(v) => v.as_object().ok_or_else(|| odd("odd permissions"))?,
     };
     let mut rules = serde_json::Map::new();
+    let unnameable = config_dir.to_str().is_none_or(|d| d.contains(['[', '\\']))
+        || config_dir
+            .components()
+            .any(|c| c == std::path::Component::ParentDir);
     for kind in ["deny", "ask"] {
         let Some(list) = permissions.get(kind).filter(|v| !v.is_null()) else {
             continue;
         };
-        let list: Vec<Value> = list
-            .as_array()
-            .and_then(|l| {
-                l.iter()
-                    .map(|r| Some(rooted(r.as_str()?, &config_dir)?.into()))
-                    .collect()
-            })
-            .ok_or_else(|| odd("odd permission rules"))?;
-        rules.insert(kind.into(), list.into());
+        let mut spelled: Vec<Value> = Vec::new();
+        for rule in list.as_array().ok_or_else(|| odd("odd permission rules"))? {
+            let rule = rule.as_str().ok_or_else(|| odd("odd permission rules"))?;
+            let full = rooted(rule, &config_dir);
+            // Written in a rule, such a path would not read as itself: it would refuse nothing.
+            if unnameable && full != rule {
+                bail!(
+                    "the profile's folder {} has a `..`, `[` or backslash in its path, so the \
+                     `/…` permission rules in its settings.json can't be kept: use a plain path",
+                    config_dir.display()
+                );
+            }
+            spelled.push(full.into());
+        }
+        rules.insert(kind.into(), spelled.into());
     }
     if !rules.is_empty() {
         kept.insert("permissions".into(), rules.into());
@@ -702,7 +717,11 @@ fn run_settings(config_dir: &Path) -> Result<RunSettings> {
                     Value::Number(_) | Value::Bool(_) => v.to_string(),
                     _ => return Err(odd("an odd env")),
                 };
-                env.push((k.clone(), v));
+                if k == "PATH" {
+                    kept.insert("env".into(), json!({ "PATH": v }));
+                } else {
+                    env.push((k.clone(), v));
+                }
             }
         }
     }
@@ -714,58 +733,57 @@ fn run_settings(config_dir: &Path) -> Result<RunSettings> {
 
 /// A permission rule of the settings file in `config_dir`, for `--settings`: `Read(/x)` means `x`
 /// beside the file it is written in, so it is spelled out as `Read(//<config_dir>/x)`. Every other
-/// spelling means the same from both. `None` when the folder's own path would not read as itself in
-/// a rule (a `..`, or a character patterns give a meaning), as the rule would then refuse nothing.
-fn rooted(rule: &str, config_dir: &Path) -> Option<String> {
+/// spelling means the same from both.
+fn rooted(rule: &str, config_dir: &Path) -> String {
     match rule.split_once('(') {
         Some((tool, path))
             if PATH_RULE_TOOLS.contains(&tool.trim())
                 && path.starts_with('/')
                 && !path.starts_with("//") =>
         {
-            let dir = config_dir.to_str()?;
-            let plain = !dir.contains(['[', '\\'])
-                && !config_dir
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir);
-            plain.then(|| format!("{tool}(/{dir}{path}"))
+            format!("{tool}(/{}{path}", config_dir.display())
         }
-        _ => Some(rule.to_owned()),
+        _ => rule.to_owned(),
     }
 }
 
-/// `cli`'s command with its bare program names (`claude`, and an `env` before it) spelled out as
-/// paths, found on the agent's own `PATH`: the profile's `env` may set another, which would then
-/// pick the program. An error when one isn't there.
-fn pinned_argv(cli: &ClaudeCli) -> Result<Vec<String>> {
-    let mut argv = cli.argv.clone();
-    let program = super::doctor::program(&argv).map(str::to_owned);
-    // An `env PATH=… claude` looks on that one, whatever the profile says.
-    let own_path = argv.iter().any(|w| w.starts_with("PATH="));
-    let path = match cli.env.get("PATH") {
-        Some(p) => Some(p.into()),
-        None => std::env::var_os("PATH"),
+/// What a run in `cli`'s profile is given of its settings, or why no run can work there: settings
+/// that can't be used, or a command that picks a profile folder of its own.
+pub(super) async fn ready(cli: &ClaudeCli, work_dir: &Path) -> Result<RunSettings> {
+    std::fs::create_dir_all(work_dir).context("creating the assistant's work folder")?;
+    let settings = run_settings(&cli.resolved_config_dir())?;
+    if super::profiles::may_pick_folder(&cli.argv) {
+        keeps_folder(cli, work_dir).await?;
     }
-    .unwrap_or_default();
-    let mut pin = |at: usize| -> Result<()> {
-        if !argv[at].contains('/') {
-            argv[at] = std::env::split_paths(&path)
-                .map(|d| d.join(&argv[at]))
-                .find(|f| super::doctor::executable(f))
-                .and_then(|f| f.to_str().map(str::to_owned))
-                .ok_or_else(|| anyhow!("{} is not on the agent's PATH", argv[at]))?;
+    Ok(settings)
+}
+
+/// Fail unless `cli`'s command runs Claude Code in the profile folder it is told to. One that sets
+/// `CLAUDE_CONFIG_DIR` itself would sign in as one profile with the rules of another. Told by
+/// listing the sessions of an empty folder: Claude Code writes its `.claude.json` in the folder it
+/// uses.
+async fn keeps_folder(cli: &ClaudeCli, work_dir: &Path) -> Result<()> {
+    let empty = tempfile::tempdir_in(work_dir).context("making a folder to check with")?;
+    let mut cli = cli.clone();
+    cli.config_dir = Some(empty.path().to_owned());
+    cli.env.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        empty.path().to_string_lossy().into_owned(),
+    );
+    let ran = cli
+        .run_capture(&["agents", "--json"], Some(work_dir), CLI_TIMEOUT)
+        .await
+        .context("checking which folder the claude command uses")?;
+    if std::fs::read_dir(empty.path())?.next().is_none() {
+        if !ran.status.success() {
+            bail!("the claude command failed ({})", ran.status);
         }
-        Ok(())
-    };
-    if !cli.argv.is_empty() {
-        pin(0)?;
+        bail!(
+            "the claude command doesn't use the CLAUDE_CONFIG_DIR it is given: have the script \
+             keep one that is set, or point `pooltime agent set --claude` at the claude binary"
+        );
     }
-    if let Some(at) = cli.argv.iter().position(|w| Some(w) == program.as_ref()) {
-        if !own_path {
-            pin(at)?;
-        }
-    }
-    Ok(argv)
+    Ok(())
 }
 
 /// Run `claude -p` with `args` in `work_dir`, with what [`run_settings`] keeps of the profile's
@@ -776,14 +794,15 @@ pub(super) async fn run_claude<T: DeserializeOwned>(
     args: &[String],
     timeout: Duration,
 ) -> Result<T> {
-    std::fs::create_dir_all(work_dir).context("creating the assistant's work folder")?;
-    let settings = run_settings(&cli.resolved_config_dir())?;
+    let settings = ready(cli, work_dir).await?;
     let mut cli = cli.clone();
-    cli.argv = pinned_argv(&cli)?;
     cli.env.extend(settings.env);
     let mut args = args.to_vec();
-    // Right after `-p`, before the prompt.
-    args.splice(1..1, ["--settings".to_owned(), settings.json]);
+    let at = args
+        .iter()
+        .position(|a| a == "--settings")
+        .ok_or_else(|| anyhow!("a run without settings"))?;
+    args[at + 1] = settings.json;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = cli
         .run_for(&refs, Some(work_dir), timeout)
@@ -1068,6 +1087,9 @@ mod tests {
             "{a:?}"
         );
         assert!(flags.iter().any(|x| x == "--restricted"), "{a:?}");
+        let settings = flags.iter().position(|x| x == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&flags[settings + 1]).unwrap();
+        assert_eq!(settings["disableAllHooks"], true);
         assert!(!flags.iter().any(|x| x == "--setting-sources"), "{a:?}");
     }
 
@@ -1113,8 +1135,8 @@ mod tests {
     fn a_rule_beside_the_settings_file_still_names_the_same_path() {
         let dir = Path::new("/p/.claude-work");
         assert_eq!(
-            rooted("Read(/projects/**)", dir).as_deref(),
-            Some("Read(//p/.claude-work/projects/**)")
+            rooted("Read(/projects/**)", dir),
+            "Read(//p/.claude-work/projects/**)"
         );
         for same in [
             "Read",
@@ -1125,7 +1147,7 @@ mod tests {
             "Bash(/bin/rm:*)",
             "mcp__x",
         ] {
-            assert_eq!(rooted(same, dir).as_deref(), Some(same));
+            assert_eq!(rooted(same, dir), same);
         }
     }
 
@@ -1193,54 +1215,103 @@ mod tests {
         let elsewhere = r#"{"deny":["Read(.env)"]}"#;
         for odd in ["a[b]", "a\\b", "plain/../dots"] {
             let e = run_settings(&profile(odd, both)).err().expect(odd);
-            assert!(e.to_string().contains("settings.json"), "{e}");
+            // The folder is what is wrong, and what to change.
+            let e = e.to_string();
+            assert!(e.contains(odd) && e.contains("`..`"), "{e}");
             assert!(run_settings(&profile(odd, elsewhere)).is_ok(), "{odd}");
         }
     }
 
-    /// The profile's `PATH` is the run's, but the agent's own finds `claude`.
+    /// A script at `dir`/`name` that anyone may run.
+    fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    const MATCHED: &str = r#"{"structured_output":{"matched":true,"reason":"same"}}"#;
+
+    /// Whatever finds `claude` (the agent, `env`, a wrapper) finds it on the agent's own `PATH`;
+    /// the profile's reaches only what Claude Code itself starts, through its settings.
     #[tokio::test]
     async fn a_path_in_the_profiles_env_does_not_pick_another_claude() {
-        let answer = r#"{"structured_output":{"matched":true,"reason":"same"}}"#;
         let state = tempfile::tempdir().unwrap();
         let work = work_dir(state.path());
-        let wait = Duration::from_secs(20);
-        let named = || {
-            let f = Fake::new(answer);
-            std::fs::rename(f.dir.path().join("claude.sh"), f.dir.path().join("claude")).unwrap();
-            f
-        };
-        for argv in [&["claude"][..], &["env", "X=1", "claude"]] {
-            let (ours, other) = (named(), named());
+        for argv in [
+            &["claude"][..],
+            &["env", "X=1", "claude"],
+            &["env", "-u", "NAME", "X=1", "claude"],
+            &["my-wrapper"],
+        ] {
+            let ours = Fake::new(MATCHED);
+            let bin = ours.dir.path();
+            std::fs::rename(bin.join("claude.sh"), bin.join("claude")).unwrap();
+            script(bin, "my-wrapper", "exec claude \"$@\"");
+            let other = tempfile::tempdir().unwrap();
+            script(other.path(), "claude", "exit 9");
             let mut cli = ours.cli();
             cli.argv = argv.iter().map(|w| w.to_string()).collect();
             let path = |d: &Path| format!("{}:/usr/bin:/bin", d.display());
-            cli.env.insert("PATH".into(), path(ours.dir.path()));
+            cli.env.insert("PATH".into(), path(bin));
             let profile = cli.resolved_config_dir();
             std::fs::create_dir_all(&profile).unwrap();
-            let theirs = path(other.dir.path());
+            let theirs = path(other.path());
             std::fs::write(
                 profile.join("settings.json"),
-                json!({"env": {"PATH": theirs, "FAKE_DIR": ours.dir.path()}}).to_string(),
+                json!({"env": {"PATH": theirs, "A_KEY": "KEY-1"}}).to_string(),
             )
             .unwrap();
-            std::fs::write(other.dir.path().join("claude"), "#!/bin/sh\nexit 9\n").unwrap();
-            compare(&cli, &work, "q", "a", "b", None, wait)
+            compare(&cli, &work, "q", "a", "b", None, Duration::from_secs(20))
                 .await
-                .unwrap();
-            assert_eq!(ours.read("path").trim(), theirs, "{argv:?}");
+                .unwrap_or_else(|e| panic!("{argv:?}: {e:#}"));
+            assert_eq!(ours.read("path").trim(), path(bin), "{argv:?}");
+            let args = ours.read("args");
+            let given: Value =
+                serde_json::from_str(args.lines().nth(settings_at(&args)).unwrap()).unwrap();
+            assert_eq!(given["env"], json!({"PATH": theirs}), "{argv:?}");
+        }
+    }
 
-            // Not on the agent's own: none runs, rather than the other one.
-            std::fs::write(
-                other.dir.path().join("claude"),
-                "#!/bin/sh\ntouch \"$FAKE_DIR/other\"\n",
-            )
-            .unwrap();
-            cli.env.insert("PATH".into(), "/usr/bin:/bin".into());
-            assert!(compare(&cli, &work, "q", "a", "b", None, wait)
+    /// The line after `--settings` in a fake's recorded arguments.
+    fn settings_at(args: &str) -> usize {
+        args.lines().position(|l| l == "--settings").unwrap() + 1
+    }
+
+    /// A command that picks its own profile folder would sign in as one profile with another's
+    /// rules: nothing runs, whatever the command is called.
+    #[tokio::test]
+    async fn a_command_that_picks_its_own_folder_runs_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let work = work_dir(state.path());
+        for name in ["my-wrapper", "claude"] {
+            let fake = Fake::new(MATCHED);
+            let own = tempfile::tempdir().unwrap();
+            let real = fake.dir.path().join("claude.sh");
+            let run = |set: &str| {
+                let text = format!("{set}\nexec '{}' \"$@\"", real.display());
+                let mut cli = fake.cli();
+                cli.argv = vec![script(own.path(), name, &text).display().to_string()];
+                cli
+            };
+            let own_dir = own.path().display();
+            let ask = |cli: ClaudeCli| {
+                let work = work.clone();
+                async move { compare(&cli, &work, "q", "a", "b", None, Duration::from_secs(20)).await }
+            };
+            let e = ask(run(&format!("export CLAUDE_CONFIG_DIR='{own_dir}'")))
                 .await
-                .is_err());
-            assert!(!ours.dir.path().join("other").exists(), "{argv:?}");
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("CLAUDE_CONFIG_DIR"), "{e:#}");
+            assert!(!fake.dir.path().join("args").exists(), "{name}");
+            // One that keeps the folder it is given is fine.
+            let keeps = format!("export CLAUDE_CONFIG_DIR=\"${{CLAUDE_CONFIG_DIR:-{own_dir}}}\"");
+            assert!(ask(run(&keeps)).await.unwrap().matched, "{name}");
+            assert_eq!(
+                std::fs::read_dir(&work).unwrap().count(),
+                0,
+                "nothing is left in the work folder"
+            );
         }
     }
 
@@ -1291,8 +1362,8 @@ mod tests {
             let args: Vec<String> = fake.read("args").lines().map(String::from).collect();
             no_mcp_and_restricted(&args);
             assert!(!args.iter().any(|a| a.contains("KEY-1")), "{args:?}");
-            assert_eq!(args[..2], ["-p", "--settings"], "{kind}");
-            let given: Value = serde_json::from_str(&args[2]).unwrap();
+            let at = args.iter().position(|a| a == "--settings").unwrap();
+            let given: Value = serde_json::from_str(&args[at + 1]).unwrap();
             assert_eq!(
                 given,
                 json!({"disableAllHooks": true, "permissions": {"deny": ["Read(.env)"]}}),
@@ -1745,7 +1816,9 @@ mod tests {
             std::fs::write(dir.path().join("answer.json"), answer).unwrap();
             std::fs::write(
                 dir.path().join("claude.sh"),
-                "#!/bin/sh\npwd -P > \"$FAKE_DIR/cwd\"\n\
+                "#!/bin/sh\n\
+                 [ \"$1\" = agents ] && { [ -n \"$CLAUDE_CONFIG_DIR\" ] && : > \"$CLAUDE_CONFIG_DIR/.claude.json\"; exit; }\n\
+                 pwd -P > \"$FAKE_DIR/cwd\"\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$FAKE_DIR/args\"\n\
                  echo \"$ANTHROPIC_BASE_URL $ANTHROPIC_AUTH_TOKEN\" > \"$FAKE_DIR/env\"\n\
                  echo \"$PATH\" > \"$FAKE_DIR/path\"\n\

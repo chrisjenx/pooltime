@@ -296,7 +296,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
-| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
+| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (set `--claude-config-dir` too: the [Assistant](#profiles-are-separate-tenants) needs it) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
@@ -331,7 +331,8 @@ started with a `--settings` of its own. To keep a server off, name it in `disabl
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
 inference from the default profile's `settings.json`, and that the default profile's id is one the
-other machines serve. On a machine that isn't `light` it warns when config sync is off or secrets
+other machines serve. It warns when no [Assistant](#profiles-are-separate-tenants) run can work in a profile
+because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
 go nowhere (or into another profile than the default); it says whether the
 [pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
 values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
@@ -2413,14 +2414,23 @@ session text unless `store_text = true`.
 **What a run may read.** A judge run can only read: files in its own work folder, the session's folder, and
 that session's project folder in the profile (its transcript and memory). Compare and summary runs have no
 tools at all. Every run starts Claude Code with `--restricted`, which refuses a path outside those folders
-even when your settings allow `Read` everywhere, and loads neither your nor the project's
-settings files, and not your own `CLAUDE.md`. No hook runs. From the profile's `settings.json` the agent passes on only `env`, what picks the model and
-the sign-in, `cleanupPeriodDays`, and your `permissions.deny` and `permissions.ask` rules, so what you deny
+even when your settings allow `Read` everywhere, and loads neither your nor the project's settings files,
+and not your own `CLAUDE.md`. No hook of yours runs. From the profile's `settings.json` the agent passes on
+only `env`, what picks the model and the sign-in, `cleanupPeriodDays`, and your `permissions.deny` and `permissions.ask` rules, so what you deny
 stays denied inside those folders too. With a `settings.json` it can't make sense of, or a Claude Code too old
 for `--restricted` (tested with 2.1.355), the run fails and the stall is held for you with "couldn't judge".
-What is passed on, other than `env`, is in the run's arguments, which other users of the machine can see in its
-process list: the rules, and commands such as `apiKeyHelper`, so keep keys out of those commands themselves.
+A profile folder whose path has a `..`, a `[` or a backslash fails it too when a rule starts with a single `/`
+(`Read(/x)`, a path beside the settings file): name the folder by a plain path. What is passed on, other than
+`env` without its `PATH`, is in the run's arguments, which other users of the machine can see in its process
+list: the rules, and commands such as `apiKeyHelper`, so keep keys out of those commands themselves.
 An organization's managed settings are not yours to leave out: they, their hooks included, may still apply.
+
+When the agent's `claude` command is a wrapper (a script by another name, or `env` with options such as
+`-u NAME`), runs work only with its folder named by `pooltime agent set --claude-config-dir DIR`, and only when
+the script keeps the `CLAUDE_CONFIG_DIR` it is given (each run checks this for any script, one named `claude`
+too): otherwise a run could sign in as one profile with the rules of another. The rest of the agent needs
+neither. `pooltime agent doctor` names each profile where no run can work for such a reason, or for its
+`settings.json`.
 
 ### What the config does not hold
 
@@ -5378,15 +5388,17 @@ pooltime agent set --claude-config-dir /Users/me/.claude-fleet --ssh me@mini-1 \
 pooltime agent run
 ```
 
-Instead of `--claude-config-dir`, a wrapper script works too:
+A wrapper script works too. Name its folder with `--claude-config-dir` all the same, and have the script keep
+the folder it is given, or the Assistant can't run on this machine:
 
 ```sh
 cat > ~/bin/claude-fleet <<'EOF'
 #!/bin/sh
-exec env CLAUDE_CONFIG_DIR="$HOME/.claude-fleet" claude "$@"
+export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude-fleet}"
+exec claude "$@"
 EOF
 chmod +x ~/bin/claude-fleet
-pooltime agent set --claude /Users/me/bin/claude-fleet
+pooltime agent set --claude /Users/me/bin/claude-fleet --claude-config-dir /Users/me/.claude-fleet
 ```
 
 Trust the repo once: `cd ~/git/app`, run Claude Code with that config dir and accept the workspace

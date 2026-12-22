@@ -124,6 +124,7 @@ pub async fn run(cfg: &AgentConfig) -> Report {
     ) {
         lines.push(c);
     }
+    lines.extend(check_assistant(cfg, &cc, &home).await);
     lines.extend(check_repos(cfg, &dirs, &home));
     let default_dir = dirs
         .first()
@@ -168,6 +169,33 @@ pub async fn run(cfg: &AgentConfig) -> Report {
         }
     }
     Report { lines }
+}
+
+/// The profiles in which every Assistant run would fail for how this machine is set up, and why.
+/// Nothing when all is well: the agent doesn't know whether the fleet uses the Assistant.
+async fn check_assistant(
+    cfg: &AgentConfig,
+    base: &crate::fleet::claude::ClaudeCli,
+    home: &Path,
+) -> Vec<Check> {
+    if let Err(e) = super::profiles::assistant_folder(cfg) {
+        return vec![Check::warn(format!("the Assistant can't run here: {e:#}"))];
+    }
+    // A set that can't be made stops the agent itself, which says why.
+    let Ok(set) = super::profiles::ProfileSet::new(cfg, base, home) else {
+        return Vec::new();
+    };
+    let work = super::judge::work_dir(&super::runner::state_dir(cfg));
+    let mut out = Vec::new();
+    for p in set.all().iter().filter(|p| p.dir.is_dir()) {
+        if let Err(e) = super::judge::ready(&p.cli, &work).await {
+            out.push(Check::warn(format!(
+                "the Assistant can't run in profile {}: {e:#}",
+                p.id
+            )));
+        }
+    }
+    out
 }
 
 /// Claude memory folders whose project folder is gone (a moved repo): names and file counts.
@@ -363,7 +391,7 @@ pub(crate) fn program(argv: &[String]) -> Option<&str> {
     words.find(|w| !w.contains('=') && !w.starts_with('-'))
 }
 
-pub(crate) fn executable(p: &Path) -> bool {
+fn executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
@@ -630,6 +658,7 @@ pub fn check_processes(pids: &[u32]) -> Option<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::agent::profiles::fake::FakeProfiles;
 
     #[test]
     fn the_service_and_extra_agents_are_checked() {
@@ -712,6 +741,34 @@ mod tests {
             inference_settings(&f),
             Some(("http://pool.example.lan:3460".into(), "k".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_says_why_no_assistant_run_can_work() {
+        let f = FakeProfiles::new(&[".claude-a", ".claude-b"]);
+        let (mut cfg, home) = (f.cfg(), f.home());
+        assert_eq!(check_assistant(&cfg, &f.base(), &home).await, []);
+        std::fs::write(f.dir(1).join("settings.json"), "{SECRET").unwrap();
+        let said = check_assistant(&cfg, &f.base(), &home).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].mark, Mark::Warn);
+        assert!(said[0].text.contains("claude-b") && said[0].text.contains("settings.json"));
+        assert!(!said[0].text.contains("SECRET"));
+
+        cfg.claude_profiles.clear();
+        cfg.claude = vec!["sh".into(), "/opt/my-wrapper".into()];
+        let said = check_assistant(&cfg, &f.base(), &home).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].text.contains("--claude-config-dir"), "{said:?}");
+
+        // Told the folder, but the script picks its own.
+        cfg.claude = vec![f.pinning_wrapper(0)];
+        cfg.claude_config_dir = Some(f.dir(0));
+        let mut base = f.base();
+        base.argv = cfg.claude.clone();
+        let said = check_assistant(&cfg, &base, &home).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].text.contains("CLAUDE_CONFIG_DIR"), "{said:?}");
     }
 
     #[test]
