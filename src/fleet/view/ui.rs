@@ -31,6 +31,20 @@ pub const ROSE: Color = Color::Rgb(0xff, 0x6b, 0x80);
 const NAME_MAX: usize = 50;
 const AGE_WIDTH: usize = 3;
 const HEAD_HEIGHT: u16 = 5;
+/// Under this many rows the header goes without the blank row above it.
+const HEAD_ROOMY: u16 = 30;
+
+/// The header's rows on a screen `height` tall.
+fn head_height(height: u16) -> u16 {
+    HEAD_HEIGHT - u16::from(height < HEAD_ROOMY)
+}
+
+/// Draw the header in `area`, without its blank first row where that has no room.
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let skip = HEAD_HEIGHT.saturating_sub(area.height);
+    let head = Paragraph::new(header(app, area.width)).scroll((skip.min(1), 0));
+    frame.render_widget(head, area);
+}
 const INPUT_MAX_LINES: usize = 6;
 const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
@@ -550,7 +564,7 @@ fn rule(width: u16) -> Line<'static> {
 /// The hint line under the input, as Claude Code words it for each state.
 fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
     if app.mode == ViewMode::Assistant {
-        return truncate(&app.assistant_footer(), width.saturating_sub(2));
+        return truncate(&app.assistant_footer(width), width.saturating_sub(2));
     }
     if !app.armed(now).is_empty() {
         return "ctrl+x to confirm".into();
@@ -664,6 +678,12 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
     {
         return Line::styled(format!("  {w}"), Style::new().fg(AMBER));
     }
+    if let Some(line) = app
+        .assistant_footer_line(width)
+        .filter(|_| app.mode == ViewMode::Assistant)
+    {
+        return line;
+    }
     Line::styled(format!("  {}", footer_text(app, now, width, head)), grey())
 }
 
@@ -683,7 +703,7 @@ fn new_session_footer(app: &App, now: Instant) -> bool {
 /// row for the move key when the fleet server moves sessions.
 fn help_cells(app: &App) -> Vec<&'static str> {
     if app.mode == ViewMode::Assistant {
-        return super::assistant::help_cells().to_vec();
+        return app.assistant_help_cells().to_vec();
     }
     let pin = match app.selected_session() {
         Some(s) if s.info.pinned => "ctrl+t to unpin",
@@ -1374,20 +1394,23 @@ fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
 /// The peek box's tallest height in `area` (see [`layout`]).
 fn peek_room(area: Rect, help: u16) -> u16 {
     let foot = help.max(1);
-    area.height.saturating_sub(HEAD_HEIGHT + foot + 3).max(5)
+    area.height
+        .saturating_sub(head_height(area.height) + foot + 3)
+        .max(5)
 }
 
 /// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
 /// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
+/// An `input` of no lines takes its rules with it (the Assistant's first screen has none).
 fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
     let foot = help.max(1);
     // The peek box takes the input's place, as in Claude Code.
     let (peek, input, rules) = match peek {
         Some(wanted) => (wanted.min(peek_room(area, help)), 0, 0),
-        None => (0, input.min(INPUT_MAX_LINES) as u16, 1),
+        None => (0, input.min(INPUT_MAX_LINES) as u16, input.min(1) as u16),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
-        Constraint::Length(HEAD_HEIGHT),
+        Constraint::Length(head_height(area.height)),
         Constraint::Min(1),
         Constraint::Length(peek),
         Constraint::Length(rules),
@@ -1432,12 +1455,13 @@ struct List {
     selected_head: Option<Head>,
 }
 
-/// The Assistant mode as drawn: its list (from `offset`), or a card's body (from `offset`, in
-/// `body`), with "more" marks above and below when it scrolls.
+/// The Assistant mode as drawn: its projects or a project's page, with what the open decision's
+/// session said beside it on a wide screen; or a card's body (from `offset`, in `body`), with
+/// "more" marks above and below when it scrolls.
 enum Assist {
-    List {
+    Screen {
         lines: Vec<Line<'static>>,
-        offset: usize,
+        side: Option<(Rect, Vec<Line<'static>>)>,
     },
     Card {
         lines: Vec<Line<'static>>,
@@ -1462,6 +1486,29 @@ fn card_window(area: Rect, total: usize, scroll: usize) -> (Rect, usize, bool, b
     }
 }
 
+/// A card's links where they are on screen: its lines from `offset` on, in `body`.
+fn card_links(
+    links: Vec<super::assistant::rich::CardLink>,
+    body: Rect,
+    offset: usize,
+) -> impl Iterator<Item = Link> {
+    links.into_iter().filter_map(move |l| {
+        let y = l
+            .line
+            .checked_sub(offset)
+            .filter(|y| *y < body.height as usize)?;
+        Some(Link {
+            x: body.x + l.col as u16,
+            y: body.y + y as u16,
+            text: l.text,
+            url: l.url,
+            fg: l.fg,
+            bold: l.bold,
+            underlined: true,
+        })
+    })
+}
+
 /// One frame, worked out once: what goes where, for drawing and for [`Hit`].
 struct Model {
     areas: Areas,
@@ -1480,6 +1527,8 @@ pub struct Hit {
     list: Rect,
     offset: usize,
     ids: Vec<Option<RowId>>,
+    /// What each line of the Assistant's screen is, and how wide the screen is.
+    assistant: (Vec<Option<super::assistant::Sel>>, u16),
     pub links: Vec<Link>,
 }
 
@@ -1493,7 +1542,11 @@ impl Hit {
         if y < self.list.y || y >= self.list.bottom() {
             return Pointer::Nothing;
         }
-        match self.ids.get(self.offset + (y - self.list.y) as usize) {
+        let line = (y - self.list.y) as usize;
+        if let Some(Some(sel)) = self.assistant.0.get(line).filter(|_| x < self.assistant.1) {
+            return Pointer::Assistant(sel.clone());
+        }
+        match self.ids.get(self.offset + line) {
             Some(Some(id)) => Pointer::Row(id.clone()),
             _ => Pointer::Nothing,
         }
@@ -1541,7 +1594,11 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         area,
         foot_rows(app),
         wanted,
-        input.0.len(),
+        if app.mode == ViewMode::Assistant && !app.assistant.has_line() {
+            0
+        } else {
+            input.0.len()
+        },
         suggestions.len(),
     );
     let mut hit = Hit {
@@ -1637,24 +1694,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             let (body, offset, up, down) =
                 card_window(areas.list, card.lines.len(), app.assistant.card_scroll());
             // Its links, where they are on screen.
-            for l in card.links {
-                let Some(y) = l
-                    .line
-                    .checked_sub(offset)
-                    .filter(|y| *y < body.height as usize)
-                else {
-                    continue;
-                };
-                hit.links.push(Link {
-                    x: body.x + l.col as u16,
-                    y: body.y + y as u16,
-                    text: l.text,
-                    url: l.url,
-                    fg: l.fg,
-                    bold: l.bold,
-                    underlined: true,
-                });
-            }
+            hit.links.extend(card_links(card.links, body, offset));
             Assist::Card {
                 lines: card.lines,
                 body,
@@ -1663,9 +1703,26 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 down,
             }
         } else {
-            let (lines, selected) = app.assistant_lines(width, now_ms);
-            let offset = scroll_offset(selected, lines.len(), areas.list.height as usize);
-            Assist::List { lines, offset }
+            let drawn = app.assistant_screen(width, areas.list.height as usize, now_ms, now);
+            let mut lines = drawn.out.lines;
+            for (line, sel) in lines.iter_mut().zip(&drawn.rows) {
+                if sel.is_some() && *sel == app.assistant.hover && !app.assistant_at(sel.as_ref()) {
+                    line.style = Style::new().bg(HOVER);
+                }
+            }
+            hit.links.extend(card_links(drawn.out.links, areas.list, 0));
+            let side = drawn.side.map(|(x, out)| {
+                let at = Rect::new(
+                    areas.list.x + x,
+                    areas.list.y,
+                    areas.list.width.saturating_sub(x),
+                    areas.list.height,
+                );
+                hit.links.extend(card_links(out.links, at, 0));
+                (at, out.lines)
+            });
+            hit.assistant = (drawn.rows, side.as_ref().map_or(area.width, |(r, _)| r.x));
+            Assist::Screen { lines, side }
         }
     });
     let model = Model {
@@ -1692,7 +1749,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let (m, hit) = model(app, area, now, now_ms);
     let a = &m.areas;
 
-    frame.render_widget(Paragraph::new(header(app, a.head.width)), a.head);
+    draw_header(frame, app, a.head);
 
     if !m.suggestions.is_empty() {
         frame.render_widget(
@@ -1739,8 +1796,15 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                     mark(frame, "↓ more", a.list.bottom() - 1);
                 }
             }
-            Some(Assist::List { lines, offset }) => {
-                frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), a.list);
+            Some(Assist::Screen { lines, side }) => {
+                frame.render_widget(Paragraph::new(lines), a.list);
+                if let Some((at, lines)) = side {
+                    let bar =
+                        vec![Line::styled("│", Style::new().fg(DARK_GREY)); at.height as usize];
+                    let x = at.x.saturating_sub(2);
+                    frame.render_widget(Paragraph::new(bar), Rect::new(x, at.y, 1, at.height));
+                    frame.render_widget(Paragraph::new(lines), at);
+                }
             }
             None => {}
         },
@@ -1791,7 +1855,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             let (lines, (cl, cc)) = m.input;
             let skip = (cl + 1).saturating_sub(a.input.height as usize);
             frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-            if !renaming_shown {
+            if !renaming_shown && a.input.height > 0 {
                 let cursor_x = a.input.x + cc as u16;
                 let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
                 frame.set_cursor_position((
@@ -1891,9 +1955,12 @@ pub fn render_opening(
     waiting: &super::relay::Waiting,
 ) {
     let area = frame.area();
-    let [head, body] =
-        Layout::vertical([Constraint::Length(HEAD_HEIGHT), Constraint::Min(0)]).areas(area);
-    frame.render_widget(Paragraph::new(header(app, head.width)), head);
+    let [head, body] = Layout::vertical([
+        Constraint::Length(head_height(area.height)),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    draw_header(frame, app, head);
     let lines = opening_lines(s, waiting, area.width as usize);
     let top = body
         .height

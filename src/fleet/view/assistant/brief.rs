@@ -33,7 +33,7 @@ pub(super) enum Rec {
     Leave(&'static str),
     /// Keep the reply the assistant sent.
     Keep,
-    /// No lean, and why.
+    /// No suggestion, and why.
     NoLean(String),
 }
 
@@ -285,7 +285,7 @@ fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
     match reply {
         Some((r, n)) => {
             if let Some(word) = cant_undo(question.as_deref(), &r) {
-                // Not a lean: what they did, as a fact beside "No lean".
+                // Not a lean: what they did, as a fact beside "No suggestion".
                 if let Rec::NoLean(text) = &mut b.rec {
                     let count = if h.top_count == h.of {
                         format!("the last {}", h.of)
@@ -399,8 +399,8 @@ fn from_judge(b: &mut Brief, i: &AItem, jb: &ItemBrief) {
         Some("open") => Some(Rec::Open),
         Some("wait") => Some(Rec::Leave("Leave it: it clears by itself.")),
         Some("none") => Some(Rec::NoLean(why.clone().map_or_else(
-            || "No lean.".to_owned(),
-            |w| format!("No lean: {}", lower_first(&w)),
+            || "No suggestion.".to_owned(),
+            |w| format!("No suggestion: {}", lower_first(&w)),
         ))),
         _ => None,
     };
@@ -425,7 +425,7 @@ pub(super) fn after_colon(s: &str) -> String {
     }
 }
 
-/// `s` with its first letter lower-cased, to follow "No lean: ".
+/// `s` with its first letter lower-cased, to follow "No suggestion: ".
 fn lower_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -551,7 +551,10 @@ fn rule_of_thumb(i: &AItem, f: &BriefIn) -> Rule {
     if let Rec::Say(reply) = &r.rec {
         let question = question_text(i, f.peek);
         if let Some(word) = cant_undo(question.as_deref(), reply) {
-            r.rec = Rec::NoLean(format!("No lean: {} is yours to decide.", act(word).noun));
+            r.rec = Rec::NoLean(format!(
+                "No suggestion: {} is yours to decide.",
+                act(word).noun
+            ));
             r.why = None;
         }
     }
@@ -579,7 +582,7 @@ fn rule_by_stall(i: &AItem, f: &BriefIn) -> Rule {
             )
         };
     }
-    let always = || Rec::NoLean("No lean: this one is always yours.".into());
+    let always = || Rec::NoLean("No suggestion: this one is always yours.".into());
     match i.stall.as_str() {
         "permission" => {
             let what = permission_what(question.as_deref(), f.peek);
@@ -658,7 +661,7 @@ fn rule_by_stall(i: &AItem, f: &BriefIn) -> Rule {
                 return rule(
                     needs,
                     true,
-                    Rec::NoLean("No lean: it kept working without your answer.".into()),
+                    Rec::NoLean("No suggestion: it kept working without your answer.".into()),
                     None,
                 );
             }
@@ -692,7 +695,7 @@ fn rule_by_stall(i: &AItem, f: &BriefIn) -> Rule {
             rule(
                 needs,
                 true,
-                Rec::NoLean("No lean: this one is yours to pick.".into()),
+                Rec::NoLean("No suggestion: this one is yours to pick.".into()),
                 None,
             )
         }
@@ -705,7 +708,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
         return rule(
             "Nothing I can see: the session isn't in the fleet now.",
             false,
-            Rec::NoLean("No lean: I can't see the session.".into()),
+            Rec::NoLean("No suggestion: I can't see the session.".into()),
             None,
         );
     };
@@ -754,7 +757,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
                 format!("Nothing was asked. #{} is ready and not merged.", p.number),
                 false,
                 // A merge is never a rule of thumb: only the owner's habit or the judge.
-                Rec::NoLean("No lean: merging is yours to decide.".into()),
+                Rec::NoLean("No suggestion: merging is yours to decide.".into()),
                 None,
             );
         }
@@ -762,7 +765,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
             return rule(
                 "Nothing was asked. Its pull requests are ready and not merged.",
                 false,
-                Rec::NoLean("No lean: merging is yours to decide.".into()),
+                Rec::NoLean("No suggestion: merging is yours to decide.".into()),
                 None,
             )
         }
@@ -804,7 +807,7 @@ fn waiting(i: &AItem, f: &BriefIn) -> Rule {
         return rule(
             "A nudge, when what it waits on is done.",
             true,
-            Rec::NoLean("No lean: this one is always yours.".into()),
+            Rec::NoLean("No suggestion: this one is always yours.".into()),
             None,
         );
     }
@@ -841,7 +844,7 @@ fn waiting(i: &AItem, f: &BriefIn) -> Rule {
         _ => rule(
             "A nudge, when what it waits on is done.",
             true,
-            Rec::NoLean("No lean: tell it to carry on once that is done.".into()),
+            Rec::NoLean("No suggestion: tell it to carry on once that is done.".into()),
             None,
         ),
     }

@@ -1,0 +1,197 @@
+//! `pooltime view` ended from outside while an answer of the owner's is still held: the terminal
+//! window closed, or a `SIGTERM`. The answer is sent before the view goes.
+
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::Path;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use pooltime::fleet::attach::pty;
+use serde_json::{json, Value};
+
+type Answers = Arc<Mutex<Vec<(i64, String)>>>;
+
+/// A fleet server with one decision waiting; what it was answered lands in the list.
+async fn fake_server() -> (String, Answers) {
+    let answers: Answers = Arc::default();
+    let item = json!({
+        "id": 1, "profile": "default", "text_stored": true, "session_id": "s-one",
+        "machine": "desk", "project": "acme/shop-app", "name": "one", "level": "shadow",
+        "care": "normal", "kind": "held", "stall": "question", "question": "Which region?",
+        "steps": [], "suggested_answers": [], "reply": null, "reason": "",
+        "created_at": 1, "fingerprint": "f1",
+    });
+    let overview = json!({
+        "enabled": true, "paused": false, "needs_you": [item], "to_check": [], "handled": [],
+        "judging": [], "budgets": [], "rules_paths": {},
+    });
+    let snapshot = json!({
+        "machines": [], "sessions": [], "server_capabilities": ["assistant"],
+        "assistant": {"version": 1, "needs_you": 1},
+    });
+    let got = answers.clone();
+    let events = move || async move {
+        use futures_util::StreamExt;
+        let first = format!("event: snapshot\ndata: {snapshot}\n\n");
+        let stream = futures_util::stream::once(async { Ok::<_, std::io::Error>(first) })
+            .chain(futures_util::stream::pending());
+        axum::body::Body::from_stream(stream)
+    };
+    let app = Router::new()
+        .route("/fleet/v1/events", get(events))
+        .route(
+            "/fleet/v1/assistant",
+            get(move || async move { Json(overview) }),
+        )
+        .route(
+            "/fleet/v1/assistant/projects",
+            get(async || Json(json!([]))),
+        )
+        .route(
+            "/fleet/v1/assistant/items/{id}/answer",
+            post(async move |Path(id): Path<i64>, Json(body): Json<Value>| {
+                let text = body["text"].as_str().unwrap_or_default().to_owned();
+                got.lock().unwrap().push((id, text));
+                Json(json!({}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, answers)
+}
+
+/// The built `pooltime view` on a terminal of its own.
+struct View {
+    child: std::process::Child,
+    terminal: Option<std::fs::File>,
+    screen: vt100::Parser,
+    _home: tempfile::TempDir,
+}
+
+impl View {
+    fn start(server: &str) -> View {
+        let home = tempfile::tempdir().unwrap();
+        let fleet = home.path().join("fleet");
+        std::fs::create_dir(&fleet).unwrap();
+        let cert = fleet.join("cert.pem");
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        std::fs::write(&cert, key.cert.pem()).unwrap();
+        std::fs::write(
+            fleet.join("view.toml"),
+            format!(
+                "server = \"{server}\"\ntoken = \"t\"\nname = \"desk\"\ncert = \"{}\"\n",
+                cert.display()
+            ),
+        )
+        .unwrap();
+        let (master, slave): (OwnedFd, OwnedFd) =
+            pty::open_pty(Some(pty::winsize(120, 40))).unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pooltime"));
+        cmd.env("POOLTIME_HOME", home.path())
+            .env("HOME", home.path())
+            .env("TERM", "xterm-256color")
+            // No release check: nothing leaves this machine.
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .arg("view");
+        let child = crate::support::procs::gated(|| pty::spawn_in_pty(&mut cmd, slave)).unwrap();
+        drop(cmd);
+        // SAFETY: plain fcntl on a descriptor this test owns.
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        View {
+            child,
+            terminal: Some(master.into()),
+            screen: vt100::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 0),
+            _home: home,
+        }
+    }
+
+    fn read(&mut self) {
+        let mut buf = [0u8; 8192];
+        while let Some(n) = self
+            .terminal
+            .as_mut()
+            .and_then(|t| t.read(&mut buf).ok())
+            .filter(|n| *n > 0)
+        {
+            self.screen.process(&buf[..n]);
+        }
+    }
+
+    async fn shows(&mut self, needle: &str) {
+        for _ in 0..750 {
+            self.read();
+            if self.screen.screen().contents().contains(needle) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no {needle:?} on:\n{}", self.screen.screen().contents());
+    }
+
+    fn keys(&mut self, bytes: &[u8]) {
+        self.terminal.as_mut().unwrap().write_all(bytes).unwrap();
+    }
+
+    /// It ends by itself; whether with success.
+    async fn ends(&mut self) -> bool {
+        for _ in 0..300 {
+            self.read();
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s.success();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("still running");
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        // A process can't be reaped while its terminal holds output nobody reads.
+        drop(self.terminal.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The view with `West` given to the decision, a moment into its hold.
+async fn holding(server: &str) -> View {
+    let mut v = View::start(server);
+    v.shows("1 needs you").await;
+    v.keys(b"\x0e");
+    v.shows("1 decision").await;
+    v.keys(b"\r");
+    v.shows("space write").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    v.keys(b" West");
+    v.shows("❯ West").await;
+    v.keys(b"\r");
+    v.shows("sends in").await;
+    v
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_terminal_sends_what_is_held() {
+    let (server, answers) = fake_server().await;
+    let mut v = holding(&server).await;
+    assert!(answers.lock().unwrap().is_empty(), "held");
+    drop(v.terminal.take());
+    v.ends().await;
+    assert_eq!(*answers.lock().unwrap(), [(1, "West".to_owned())]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sigterm_sends_what_is_held() {
+    let (server, answers) = fake_server().await;
+    let mut v = holding(&server).await;
+    assert!(answers.lock().unwrap().is_empty(), "held");
+    // SAFETY: plain kill of our own child.
+    unsafe { libc::kill(v.child.id() as libc::pid_t, libc::SIGTERM) };
+    assert!(v.ends().await);
+    assert_eq!(*answers.lock().unwrap(), [(1, "West".to_owned())]);
+}
