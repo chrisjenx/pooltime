@@ -2150,6 +2150,8 @@ reversible and private; finish loose ends on its own branch; "continue" after a 
 only when a standing rule answers it word for word. Never at `safe`: merges to a shared branch, releases,
 deploys, anything that leaves the machine or the repo.
 
+A guess shown beside a held item is not a reply the assistant may send at any level.
+
 On top of the judge's own answer, a fixed **keyword screen** reads the session's question, the
 judge's question and the reply. If any of them has one of these words (whole words, any case,
 simple endings such as "merged", "keys", "deployment", "migration" or "publication"), the reply
@@ -2271,19 +2273,20 @@ list modes. It goes one step in at a time: the projects, a project's page, an it
 `→` goes in, `←` comes back.
 
 **The first screen lists projects**, one line each. Under "Needs you" are the ones with something for
-you to decide: how many decisions (in amber), how many have an answer ready to agree with, what is to
-check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
+you to decide: how many decisions (in amber), how many have an answer ready to agree with, how many
+only a guess (`· 2 guesses`, never counted as ready), what is to check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
 the figures argue for it) and the longest wait. A project with one decision names its always-ask risk
 in red instead ("deletes data", "spends money", "goes public", "contacts someone", "physical step",
 "secrets", "risky deploy"). Under "Nothing needs you" are the rest, with what they are doing. The line
-under the cursor's project is its first decision, with what the assistant would say to it:
+under the cursor's project is its first decision, with what the assistant would say to it, then the
+topics of the next ones while they fit:
 
 ```
  Assistant · 5 decisions in 2 projects                                  budget 4% of 15% this week
 
  Needs you                                                       sessions          level      wait
 ❯ acme/shop-app             4 decisions · 2 answers ready        12, 5 working     safe         3h
-    Pick the empty-cart line: I'd say "Keep the short one" · 3 more
+    Empty-cart copy: I'd say "Keep the short one" · Flag rollout: I'd say "Start at 5%" · 2 more
 
   acme/homelab              1 decision · physical step           1, none working   shadow       9h
 
@@ -2318,22 +2321,26 @@ opening a session:
  Open      #88 open, checks passed · #91 draft
 
  Decisions                                                   enter sends · u takes it back for 5s
-❯ Pick the short or the friendly empty-cart line.                              checkout-copy · 2h
+❯ Empty-cart copy                                                              checkout-copy · 2h
     Going on   The empty-cart screen has two drafts in PR #88. Both passed review.
+    Needs you  Pick the short or the friendly empty-cart line.
     I'd say    1  "Keep the short one"                                                  tab agree
                You said this the last 3 times a shop-app session asked you something.
       1  Keep the short one  ← I'd say
       2  Use the friendly one
 
-  Decide whether two coupons stack.                                                  coupons · 1h
-    Coupons work on one order.                                         no suggestion · 2 options
+  Coupon stacking                                                                    coupons · 1h
+    Decide whether two coupons stack.                              guess "One coupon per order"
 ```
+
+A decision is called by its topic when the judge wrote one, else by what it needs of you.
 
 The decision under the cursor is open: the card's brief (below) and its answers, each in full; its
 "Needs you" shows only when the title couldn't hold all of it. On an answered line the cursor shows
 the whole reply. The others are two
 lines each, or one line when there are many (`Decisions · 3 of 12`), before the page scrolls. An
-answer ready to agree with comes first, then the longest wait; the order holds while the page is
+answer ready to agree with comes first, then those with a guess, then the rest, each by the longest
+wait; the order holds while the page is
 open, and what arrives meanwhile goes last (`· 1 new`). Below them are the project's other sections,
 folded: Working, To check and Handled since you last looked. From 158 columns the right side shows
 what the open decision's session said and its recent lines (and, on the first screen, the decisions of
@@ -2343,7 +2350,8 @@ the project under the cursor).
 |---|---|
 | `↑` `↓`, the wheel, a click | move between the decisions and the sections; a click never agrees, picks or sends |
 | `tab` | agree: the suggested reply goes on the reply line (`❯ tab to say: Keep the short one` shows it dim until then); a suggested action is done at once. It never sends |
-| `1`-`9` | put that answer on the line |
+| `1`-`9` | put that answer on the line; of several questions, answer the marked one |
+| `backspace` | of several questions, back to the one before |
 | `space`, `r` | write your own words; on an answered decision, say more to its session |
 | `enter` | send what is on the line (see below). On an empty line it does nothing; with nothing left to decide it opens the next project of the profile |
 | `u` | take the newest held answer back; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
@@ -2368,13 +2376,16 @@ starts after `y`:
 - the suggested reply (agreed with `tab`, or picked by its number) asks when the item is one you
   always decide, or when the keyword screen names what was asked or the reply (or the judge held it
   for the screen);
+- a reply built from several questions asks when the item is one you always decide, or when the screen
+  names any of the questions or of the answers you picked: it is screened as a whole;
 - any other numbered answer asks only when the keyword screen names the answer's own words;
 - words you type yourself never ask.
 
 **No key sends more than one answer**, and none agrees to more than one. After the cursor moved on by
 itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
-`tab`, `enter` and the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
-assistant sent) are ignored for 600 ms. When the page changed under you instead (the row was answered
+`enter` and the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
+assistant sent) are ignored for 600 ms, and `tab`, which only fills the line, for 150 ms: `tab` and
+`enter` in turn answer one decision after another without a wait. When the page changed under you instead (the row was answered
 elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
 ends the wait of the keys that act at once. An ignored key says so in the footer and is ignored for
 150 ms more, so a key held down does nothing until it is let go, and one pressed again soon works.
@@ -2451,7 +2462,7 @@ price, going public): the suggestion stays, but `enter` after `tab` asks first, 
 would do (`sends a message: send "Yes, go ahead"? y send · n cancel`), and the why-line says so
 ("This one sends a message: I'll ask before sending."). The question is settled when `tab` puts
 the reply on the line, so a brief that changes before `enter` doesn't drop it, and an answer picked
-by number whose words the screen names asks too; words you type yourself go as they are. Only what
+by number asks too when the screen names its words, or it only says yes to a question the screen names; words you type yourself go as they are. Only what
 was asked and the reply count,
 never the rest of what the session said. A reply the judge read itself may be suggested even for an act that
 can't be taken back, but when it or the question hits the keyword screen, or the judge held it for
@@ -2461,16 +2472,99 @@ same run that judges the item (no extra cost): what is going on, what the owner 
 it would do in their place (a reply, take it off the list, open the session, wait, or no suggestion) and
 why, and what that rests on (a standing rule, your past answers, a precedent in memory, the repo or
 the transcript, the session's own recommendation, or a guess; Notes says so, with how sure it was).
+It also names the decision in a few words (its topic), takes several questions apart, and says what
+you should look at first.
 The server tidies it before keeping it (one line each, cut to length; on a held item a reply to
 agree to must be one of its suggested answers, and on a shadow reply it is that reply, word for
 word) and keeps it like the item's other text: not at all
 for a profile that keeps no text, where it lives in memory only. A permission prompt is still
 opened, whatever the judge says, and an agreed reply to an item you always decide asks once more
-before it goes (the why-line ends "This one is always yours: I'll ask before sending.", and `enter`
+before it goes (the why-line ends "Always yours: I'll ask y/n before it goes.", and `enter`
 asks `deletes data: send "…"? y send · n cancel`; `n` or `esc` sends nothing). An older server or agent writes no
 brief, and the card shows the rule of thumb; a shadow reply from one is still the recommendation.
 Sending a shadow reply as it was (`tab` then `enter`) counts as "I'd have been right", as `k` does,
 and runs no compare.
+
+**A guess** is a suggestion that rests on no rule, past answer or precedent of yours: the judge's own
+best guess, or the session's recommendation. It is for taste and product calls and ordinary questions,
+and it is marked wherever it shows, by its words and not by a colour: `My guess` in normal weight
+instead of a bold `I'd say`, `← my guess` beside the answer, `guess "…"` on a closed decision and the
+first screen, `tab to say my guess: …` on the reply line, `my guess, not your rule` in the footer once
+it is there, and in the question before it goes (`your product call, my guess: send "The red
+kettle"? y send · n cancel`). The why-line starts "No rule or past answer of yours covers this." `tab` agrees to it like to any suggestion, and an agreed guess on an item you always decide
+still asks y/n. A design call is one about something seen (a layout, a colour, a screen); taste alone
+is a product call.
+
+**An answer you pick by its number** (not the suggestion) asks y/n when its own words hit the keyword
+screen, or when it only says yes ("Yes", "Go ahead", "OK", "Do it") and the question hits the screen:
+"Yes" to "Shall I deploy it now?" asks, "Not yet" doesn't. An answer that declines or waits is never asked
+about for what the question names. This holds for an item you always decide too, on the page and on the
+card alike.
+
+There is never a guess for an act that can't be taken back, a permission prompt, secrets, money, going
+public, contacting someone, deleting, a physical step, a risky deploy, or a sign-off of something you
+haven't opened. The judge is told so, and the server checks what it can itself: by the kind of decision
+the judge named and whether it can be undone, and by the words of the question, of what it needs and of
+the answer (for a bare "yes", of what was said around it too): an act that can't be taken back, an
+approval, a step only you can take. A softer word of the keyword screen ("message", "key") bars nothing,
+but agreeing to that guess asks y/n. A question about direction may name a payment ("Who pays the late
+fee?"), but not ask to make one ("Pay the invoice now?"). A
+guess that hits one becomes "No suggestion", with why; the view checks the same again, for a server from
+before this. A guess changes nothing the assistant does by itself: the judge settles its verdict, reply
+and confidence first, and what is sent is decided from those.
+
+**Look first.** When a decision is about something you have to see (a mock, a screenshot) and nothing
+shows that you opened it, the closed decision says `look first · 3 options`, the open one names it
+(`Look first the new layout in PR #88 · no suggestion until you've seen it`, with `b look at #88`), and
+there is no guess. With several questions only the sign-off waits; the others keep their guesses.
+
+**Several questions** at once are answered one by one, on the page and on the card:
+
+```
+❯ Kettle page                                                                         kettles · 1h
+    Needs you  Settle the photo, its size and the caption.
+    My guess   on 2 of the 3 questions; none on caption
+               No rule or past answer of yours covers these.
+      1 of 3   Which kettle leads?
+                 1  The red kettle  ← my guess      2  The blue kettle
+    ▸ 2 of 3   How large is it?                                                          tab agree
+                 1  Half the width      2  All of it  ← my guess
+      3 of 3   Does it have a caption?
+                 1  Yes      2  No
+```
+
+A number answers the marked question (`▸`) and marks the next; `tab` agrees to the marked question only,
+and does nothing where there is no suggestion. A question without one says `no guess` and what to press.
+The same key counts again after 250 ms. After a press that came too fast, every key that answers is
+ignored until you pause for as long, and the footer says so: what you typed on was meant for a later
+question. A key held down answers two at most and never sends. `backspace` goes back one and keeps the
+other picks; once all are answered the last one stays marked and a number changes it. An answer too long
+to list is counted under its question (`1 longer answer not listed: o opens the session`). The reply line shows the reply
+as it is built ("Photo: the red kettle. Size: all of it."): one text, each answer under its label, since a
+session whose dialog asks several things gets all of it as the answer to the first and the dialog closes.
+A label that is empty, only punctuation or used twice gives way to the question's own words. The footer says how many guesses it includes.
+`enter` sends it once every question has an answer (asking `send these 3 answers? y send · n cancel`
+when it asks); `space` edits it; `esc` gives the picks up. The
+questions come from the judge, or from the session's own dialog when that asks several (then without
+suggestions, also at `watch`).
+
+The question on an item is the open dialog's own, without Claude Code's `answer:` and its list of
+options, which are the numbered answers instead. A path in a home folder is cut to the file's name.
+"(Recommended)" is no part of an answer, and an answer to something you always decide carries no
+standing instruction ("don't ask again"): the server takes both off. A loose end that turns out to ask
+you something is under Needs you, not To check. An item that was judged before briefs existed is looked
+at again once after the fleet server starts, within the budget and only at `shadow`.
+
+**Mixed versions.** A guess travels as its own action, which an older server or view doesn't know:
+
+| Agent | Server | View | A guess shows as |
+|---|---|---|---|
+| any | new | new | `My guess` (or "No suggestion" where none may be) |
+| any | new | old | not at all: the older view's own rule of thumb, or "No suggestion"; several questions have no numbered answers |
+| new | old | new | `My guess`; no topic, no separate questions, nothing to look at first |
+| new | old | old | not at all; but the reply an old server files with an item it held because the judge wasn't sure shows as `I'd say`, as before |
+| old | old | new | `My guess`, for a reply that rests on a guess, on the session's own pick or on nothing it names, the held one above too |
+| old | old | old | unmarked: nothing there knows a guess |
 
 Where the card has a rule of thumb, **your habit** takes its place, without a model: each open
 item carries what you did with the last 5 like items (same profile, repo, kind of stall and
@@ -2502,7 +2596,7 @@ A recommended reply that is none of the numbered answers comes first, as `1  <re
 the ready-made replies after it (without the ready-made one it stands in for: the judge's "Stop the
 2 background shells." leaves out "Stop what you left running, …").
 Options with descriptions take a line each, the description beside the label in grey; Claude Code's
-"(Recommended)" mark is left off, since `← I'd pick` says it. Several questions, a question with
+"(Recommended)" mark is left off, since `← I'd pick` says it. A question with
 several answers to pick, or assistant answers that aren't among the options list the session's
 questions and options with `·` above it, and the numbers pick the assistant's answers.
 

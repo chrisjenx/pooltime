@@ -10,7 +10,8 @@ use super::{
     stall_label, strip_question, AItem, Habit, Open, NOT_KEPT, SENT_KINDS,
 };
 use crate::config::Level;
-use crate::fleet::proto::ItemBrief;
+use crate::fleet::guess::{self, act, cant_undo};
+use crate::fleet::proto::{BriefPart, ItemBrief};
 
 /// The ready-made reply for work left running after the session seemed finished.
 pub(super) const STOP_LEFT_RUNNING: &str =
@@ -35,13 +36,15 @@ pub(super) enum Rec {
     Keep,
     /// No suggestion, and why.
     NoLean(String),
+    /// It asks several things: each has its own ([`Brief::parts`]).
+    Parts,
 }
 
 impl Rec {
     /// The words after "I'd do" (none for a reply).
     pub(super) fn words(&self) -> Option<String> {
         Some(match self {
-            Rec::Say(_) => return None,
+            Rec::Say(_) | Rec::Parts => return None,
             Rec::TakeOff => "Take it off the list.".to_owned(),
             Rec::Open => "Open the session and answer there.".to_owned(),
             Rec::Leave(w) => (*w).to_owned(),
@@ -50,9 +53,9 @@ impl Rec {
         })
     }
 
-    /// Whether `tab` acts on it.
-    pub(super) fn acts(&self) -> bool {
-        !matches!(self, Rec::NoLean(_))
+    /// Whether `tab` acts on it (on one of several questions: [`Brief::acts`]).
+    fn acts(&self) -> bool {
+        !matches!(self, Rec::NoLean(_) | Rec::Parts)
     }
 }
 
@@ -84,6 +87,112 @@ pub(super) struct Brief {
     /// (`deletes data`, `sends a message`): an item the owner always decides, or a reply or
     /// question the keyword screen hits.
     pub confirm: Option<String>,
+    /// The reply is only a guess: it rests on no rule or past answer. Shown as `My guess`
+    /// wherever it shows.
+    pub guess: bool,
+    /// What is being decided, in a few words.
+    pub topic: Option<String>,
+    /// The separate things it asks (none, or two and more).
+    pub parts: Vec<BriefPart>,
+    /// What to look at before answering.
+    pub look_first: Option<String>,
+}
+
+impl Brief {
+    /// Whether `tab` acts here: on question `at`, where it asks several.
+    pub(super) fn acts(&self, at: usize) -> bool {
+        match self.rec {
+            Rec::Parts => self.parts.get(at).is_some_and(|p| p.pick.is_some()),
+            _ => self.rec.acts(),
+        }
+    }
+
+    /// The questions with a pick, and how many of them are guesses.
+    pub(super) fn picks_of(&self) -> (usize, usize) {
+        let some = self.parts.iter().filter(|p| p.pick.is_some()).count();
+        (some, self.parts.iter().filter(|p| p.guessed()).count())
+    }
+
+    /// Whether there is an answer ready on the owner's own ground: the reply, or one to every
+    /// question.
+    pub(super) fn ready(&self) -> bool {
+        match self.rec {
+            Rec::Say(_) => !self.guess,
+            Rec::Parts => self.picks_of() == (self.parts.len(), 0),
+            _ => false,
+        }
+    }
+
+    /// Whether what it suggests, or some of it, is a guess.
+    pub(super) fn guesses(&self) -> bool {
+        match self.rec {
+            Rec::Say(_) => self.guess,
+            Rec::Parts => self.picks_of().1 > 0,
+            _ => false,
+        }
+    }
+
+    /// The label of a line that gives no suggestion, when there is something to look at first.
+    pub(super) fn looks(&self) -> Option<&'static str> {
+        let none = matches!(self.rec, Rec::NoLean(_));
+        (none && self.look_first.is_some()).then_some("Look first")
+    }
+
+    /// What a recommended reply is called: grounded, or not.
+    pub(super) fn says(&self) -> &'static str {
+        if self.guess {
+            "My guess"
+        } else {
+            "I'd say"
+        }
+    }
+}
+
+/// The reply to several questions, from the option picked for each (`None`: not yet):
+/// "Colour: green. Size: not yet."
+pub(super) fn built(parts: &[BriefPart], picks: &[Option<usize>]) -> String {
+    parts
+        .iter()
+        .zip(BriefPart::labels(parts))
+        .zip(picks)
+        .filter_map(|((p, label), n)| {
+            let option = p.options.get((*n)?)?;
+            let end = if option.ends_with(['.', '!', '?', '…']) {
+                ""
+            } else {
+                "."
+            };
+            Some(format!("{label}: {}{end}", after_colon(option)))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How many of `picks` are what the assistant guessed.
+pub(super) fn guessed_in(parts: &[BriefPart], picks: &[Option<usize>]) -> usize {
+    parts
+        .iter()
+        .zip(picks)
+        .filter(|(p, n)| n.is_some() && **n == p.pick && p.guessed())
+        .count()
+}
+
+/// What sending the reply built from `picks` would do, when it must be asked first: screened as
+/// a whole, every question and every option picked.
+pub(super) fn confirm_built(
+    i: &AItem,
+    peek: Option<&Peek>,
+    b: &Brief,
+    picks: &[Option<usize>],
+) -> Option<String> {
+    let mut whole = vec![built(&b.parts, picks)];
+    whole.extend(b.parts.iter().map(|p| p.ask.clone()));
+    let does = confirm(i, question_text(i, peek), &whole.join("\n"))?;
+    Some(match guessed_in(&b.parts, picks) {
+        0 => does,
+        1 => format!("{does}, 1 guess of mine"),
+        n => format!("{does}, {n} guesses of mine"),
+    })
 }
 
 /// What a brief is made from, besides the item.
@@ -121,15 +230,34 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
         rule_say: None,
         always_ask: i.always_ask,
         confirm: None,
+        guess: false,
+        topic: None,
+        parts: Vec::new(),
+        look_first: None,
     };
     if let Rec::Say(s) = &b.rec {
         b.rule_say = Some(s.clone());
     }
     if let Some((rec, why)) = judged(i) {
+        // A held item's reply with nothing of the owner's under it: an older server files one
+        // as it files any.
+        let basis = i
+            .brief
+            .as_ref()
+            .and_then(|jb| jb.recommend_basis.as_deref());
+        b.guess = i.kind == "would_hold" && !ItemBrief::grounded(basis);
         b.why_is_reason = why.is_some();
         b.rec = rec;
         b.why = why;
         b.rule = false;
+        if let Rec::Say(r) = b.rec.clone() {
+            let none = ItemBrief::default();
+            let no = no_guess(i, i.brief.as_deref().unwrap_or(&none), &r).filter(|_| b.guess);
+            if let Some(no) = no {
+                (b.rec, b.guess, b.why) =
+                    (Rec::NoLean(format!("No suggestion: {no}")), false, None);
+            }
+        }
     }
     if !SENT_KINDS.contains(&i.kind.as_str()) {
         if let Some(jb) = &i.brief {
@@ -141,8 +269,16 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
             }
         }
     }
-    if let Rec::Say(r) = &b.rec {
-        b.confirm = confirm(i, f, r);
+    if let Rec::Say(r) = &mut b.rec {
+        // Claude Code's mark is no part of what is sent.
+        *r = guess::plain(r);
+        b.confirm = confirm(i, question_text(i, f.peek), r).map(|does| {
+            if b.guess {
+                format!("{does}, my guess")
+            } else {
+                does
+            }
+        });
     }
     b
 }
@@ -150,12 +286,15 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
 /// What sending `reply` to item `i` would do, when it must be asked once more: the item's
 /// always-ask risk, else the act the keyword screen finds in what was asked or the reply, else
 /// the one a judge held it for.
-fn confirm(i: &AItem, f: &BriefIn, reply: &str) -> Option<String> {
+fn confirm(i: &AItem, question: Option<String>, reply: &str) -> Option<String> {
     use crate::fleet::server::assistant::act::screened_word;
     if i.always_ask {
-        return Some(super::risk_tag(i).map_or_else(|| "always yours".to_owned(), |(r, _)| r));
+        return Some(match super::risk_tag(i) {
+            Some((t, _)) if t == "your call" => your_call(i).to_owned(),
+            Some((t, _)) => t,
+            None => "always yours".to_owned(),
+        });
     }
-    let question = question_text(i, f.peek);
     let held_for = i
         .reason
         .trim()
@@ -169,78 +308,135 @@ fn confirm(i: &AItem, f: &BriefIn, reply: &str) -> Option<String> {
         .map(|w| act(w).does.to_owned())
 }
 
-/// What a reply whose words the keyword screen hits would do ("sends a message").
-pub(super) fn screened_act(reply: &str) -> Option<String> {
-    crate::fleet::server::assistant::act::screened_word(reply).map(|w| act(w).does.to_owned())
-}
-
-/// Acts that can't be taken back: a rule of thumb or a habit never leans on a reply where what
-/// was asked or the reply names one. The rest of the keyword screen keeps the lean, and the send
-/// asks first ([`confirm`]).
-const CANT_UNDO: &[&str] = &[
-    "merge",
-    "release",
-    "deploy",
-    "publish",
-    "delete",
-    "purge",
-    "migrate",
-    "force-push",
-    "push --force",
-    "push -f",
-    "pay",
-    "paid",
-    "rm -rf",
-    "rm -fr",
-    "drop table",
-    "drop database",
-];
-
-/// A screened word in words: the act as a noun ("a merge"), what the owner did ("merged") and
-/// what a reply does ("merges").
-struct Act {
-    noun: &'static str,
-    past: &'static str,
-    does: &'static str,
-}
-
-fn act(word: &str) -> Act {
-    let (noun, past, does) = match word {
-        "merge" => ("a merge", "merged", "merges"),
-        "release" => ("a release", "released", "releases"),
-        "deploy" => ("a deploy", "deployed", "deploys"),
-        "publish" => ("publishing", "published", "publishes"),
-        "delete" => ("deleting", "deleted", "deletes"),
-        "purge" => ("a purge", "purged", "purges data"),
-        "migrate" => ("a migration", "migrated", "migrates data"),
-        "force-push" | "push --force" | "push -f" => {
-            ("a force-push", "force-pushed", "force-pushes")
-        }
-        "pay" | "paid" | "purchase" | "invoice" | "price" => ("paying", "paid", "spends money"),
-        "tag" => ("a tag", "tagged", "tags a release"),
-        "public" => ("going public", "went public", "goes public"),
-        "drop table" => ("dropping a table", "dropped a table", "drops a table"),
-        "drop database" => (
-            "dropping a database",
-            "dropped a database",
-            "drops a database",
-        ),
-        "drop" => ("a drop", "dropped", "drops data"),
-        "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
-        "email" | "message" | "slack" | "tweet" | "post" => {
-            ("a message out", "sent a message", "sends a message")
-        }
-        _ => ("a secret", "used a secret", "uses a secret"),
+/// What kind of call a decision about the direction of the work is, from the judge's reason
+/// and the question: what is at stake, where "your call" would only say whose it is. A design call
+/// only where something seen is named; taste alone is the product's.
+fn your_call(i: &AItem) -> &'static str {
+    let reason = i.reason.to_lowercase();
+    let reason = reason
+        .strip_prefix("hard limit: direction")
+        .unwrap_or(&reason);
+    let asked = i.question.as_deref().unwrap_or_default().to_lowercase();
+    let said = format!("{reason} {asked}");
+    let has = |words: &[&str]| {
+        said.split(|c: char| !c.is_alphanumeric())
+            .any(|w| words.contains(&w))
     };
-    Act { noun, past, does }
+    if has(&[
+        "visual", "design", "designs", "look", "looks", "colour", "colours", "color", "layout",
+        "mock", "mocks", "screen", "copy",
+    ]) {
+        "your design call"
+    } else if has(&[
+        "product",
+        "taste",
+        "scope",
+        "quality",
+        "rule",
+        "policy",
+        "feature",
+        "customers",
+        "users",
+    ]) {
+        "your product call"
+    } else {
+        "your call"
+    }
 }
 
-/// The act that can't be taken back in what was asked or in the reply.
-fn cant_undo(asked: Option<&str>, reply: &str) -> Option<&'static str> {
-    use crate::fleet::server::assistant::act::first_word;
-    asked
-        .and_then(|a| first_word(a, CANT_UNDO))
-        .or_else(|| first_word(reply, CANT_UNDO))
+/// Why no guess may stand on item `i`, whatever a server said ("belt and braces"): what the
+/// server drops ([`ItemBrief::tidy`]), for one that doesn't.
+fn no_guess(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
+    if i.stall == "permission" || (i.always_ask && !about_direction(i)) {
+        return Some("this one is always yours.".into());
+    }
+    if let Some(look) = &jb.look_first {
+        return Some(format!("look at {look} first."));
+    }
+    let asked: Vec<&str> = [i.question.as_deref(), jb.needs.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    guess::barred(&guess::Asked {
+        asked: &asked,
+        reply,
+        around: &around(i, jb),
+        direction: about_direction(i),
+    })
+}
+
+/// What is said around a question, for a bare yes to it.
+fn around<'a>(i: &'a AItem, jb: &'a ItemBrief) -> Vec<&'a str> {
+    let said = [
+        jb.summary.as_deref(),
+        jb.needs.as_deref(),
+        Some(i.reason.as_str()),
+    ];
+    said.into_iter().flatten().collect()
+}
+
+fn about_direction(i: &AItem) -> bool {
+    i.reason.trim().starts_with("hard limit: direction")
+}
+
+/// The questions of `jb` as the view shows them: whole ones only, with no guess where none may
+/// be.
+fn parts_of(i: &AItem, jb: &ItemBrief) -> Vec<BriefPart> {
+    let always = i.stall == "permission" || (i.always_ask && !about_direction(i));
+    let parts: Vec<BriefPart> = jb
+        .parts
+        .iter()
+        .take(4)
+        .filter_map(|p| {
+            let options: Vec<String> = p
+                .options
+                .iter()
+                .map(|o| guess::plain(&one_line(o)))
+                .collect();
+            let mut p = BriefPart {
+                label: clean(Some(&p.label), 40).unwrap_or_default(),
+                ask: clean(Some(&p.ask), 200)?,
+                pick: p.pick.filter(|n| *n < options.len()),
+                basis: p.basis.clone(),
+                sign_off: p.sign_off,
+                left_out: p.left_out,
+                options,
+            };
+            if p.guessed() {
+                let reply = p.pick.map_or("", |n| p.options[n].as_str());
+                let barred = guess::barred(&guess::Asked {
+                    asked: &[p.ask.as_str(), p.label.as_str()],
+                    reply,
+                    around: &around(i, jb),
+                    direction: about_direction(i),
+                });
+                if always || barred.is_some() || !p.guessable(jb.look_first.is_some(), reply) {
+                    p.pick = None;
+                }
+            }
+            (p.options.len() > 1).then_some(p)
+        })
+        .collect();
+    if parts.len() == jb.parts.len() && parts.len() > 1 {
+        parts
+    } else {
+        Vec::new()
+    }
+}
+
+/// What picking the answer `reply` to item `i` would do, when it must be asked first: the act
+/// the keyword screen finds in its words, or, for one that only says yes, in the question it says
+/// yes to. One that declines or waits asks nothing.
+pub(super) fn picked_act(i: &AItem, peek: Option<&Peek>, reply: &str) -> Option<String> {
+    screened_act(reply).or_else(|| {
+        let asked = question_text(i, peek).filter(|_| guess::bare_yes(reply))?;
+        screened_act(&asked)
+    })
+}
+
+/// What a reply whose words the keyword screen hits would do ("sends a message").
+fn screened_act(reply: &str) -> Option<String> {
+    crate::fleet::server::assistant::act::screened_word(reply).map(|w| act(w).does.to_owned())
 }
 
 /// How many times the owner must have done the same for it to be the recommendation.
@@ -250,7 +446,7 @@ const HABIT_AT: u32 = 3;
 /// or taking it off the list as they did, in place of what the rule would do. Never for a
 /// permission prompt, an item they always decide or checks that failed; for a question only a
 /// reply that is one of its answers now. A reply for an act that can't be taken back
-/// ([`CANT_UNDO`]) is no lean, only a fact on the no-lean line ("You merged the last 4 like this
+/// ([`crate::fleet::guess::CANT_UNDO`]) is no lean, only a fact on the no-lean line ("You merged the last 4 like this
 /// (1).").
 fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
     if i.stall == "permission" || i.always_ask {
@@ -326,7 +522,7 @@ fn from_habit(b: &mut Brief, i: &AItem, f: &BriefIn, h: &Habit) {
     b.basis = Some("habit".into());
 }
 
-/// Whether `word` (one of [`CANT_UNDO`]) is in `text`.
+/// Whether `word` (one that can't be taken back) is in `text`.
 fn first_in(text: &str, word: &'static str) -> bool {
     crate::fleet::server::assistant::act::first_word(text, &[word]).is_some()
 }
@@ -362,6 +558,7 @@ fn like_phrase(i: &AItem) -> String {
 /// characters (the server cuts too; the view doesn't count on it).
 fn clean(s: Option<&str>, max: usize) -> Option<String> {
     let s: String = one_line(s?).chars().filter(|c| !c.is_control()).collect();
+    let s = guess::plain(&s);
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -383,31 +580,85 @@ fn from_judge(b: &mut Brief, i: &AItem, jb: &ItemBrief) {
         b.needs_amber = !n.starts_with("Nothing");
         b.needs = n;
     }
+    b.topic = clean(jb.topic.as_deref(), 24).map(|t| t.trim_end_matches('.').to_owned());
+    b.look_first = clean(jb.look_first.as_deref(), 40);
     let why = clean(jb.recommend_why.as_deref(), 160).map(|w| after_colon(&w));
+    let would = i.kind == "would_reply";
+    let permission = i.stall == "permission";
+    if !would && !permission {
+        b.parts = parts_of(i, jb);
+    }
+    if !b.parts.is_empty() {
+        // One whole reply of the judge's own stands over questions it picked nothing for.
+        let whole = b.picks_of().0 == 0 && !b.rule && matches!(b.rec, Rec::Say(_));
+        if whole {
+            b.parts.clear();
+            if !matches!(
+                jb.recommend_action.as_deref(),
+                Some("reply" | ItemBrief::GUESS)
+            ) {
+                return;
+            }
+        } else {
+            b.rec = Rec::Parts;
+            b.guess = false;
+            b.why = why;
+            b.why_is_reason = false;
+            b.rule = false;
+            b.rule_say = None;
+            return;
+        }
+    }
     // A would-reply recommends the reply it would have sent, word for word: that is the one
     // that passed the screen, and agreeing to it counts as right.
-    let reply = if i.kind == "would_reply" {
+    let reply = if would {
         clean(i.reply.as_deref(), 500)
     } else {
         clean(jb.recommend_reply.as_deref(), 500)
     };
-    let permission = i.stall == "permission";
+    let guess = !would && jb.is_guess();
+    // What to look at has its own label, and says why there is no suggestion.
+    let look = |l: &str| {
+        Some(Rec::NoLean(format!(
+            "{l} · no suggestion until you've seen it"
+        )))
+    };
+    let no_lean = |w: Option<String>| {
+        Some(Rec::NoLean(w.map_or_else(
+            || "No suggestion.".to_owned(),
+            |w| format!("No suggestion: {}", lower_first(&w)),
+        )))
+    };
     let rec = match jb.recommend_action.as_deref() {
         _ if permission => Some(Rec::Open),
-        Some("reply") => reply.map(Rec::Say),
+        _ if guess => match reply {
+            Some(r) => match no_guess(i, jb, &r) {
+                Some(_) if b.look_first.is_some() => look(b.look_first.as_deref().unwrap_or("")),
+                Some(why) => no_lean(Some(why)),
+                None => {
+                    b.guess = true;
+                    Some(Rec::Say(r))
+                }
+            },
+            None => None,
+        },
+        Some("reply" | ItemBrief::GUESS) => reply.map(Rec::Say),
         Some("dismiss") => Some(Rec::TakeOff),
         Some("open") => Some(Rec::Open),
         Some("wait") => Some(Rec::Leave("Leave it: it clears by itself.")),
-        Some("none") => Some(Rec::NoLean(why.clone().map_or_else(
-            || "No suggestion.".to_owned(),
-            |w| format!("No suggestion: {}", lower_first(&w)),
-        ))),
+        Some("none") => match &b.look_first {
+            Some(l) => look(l),
+            None => no_lean(why.clone()),
+        },
         _ => None,
     };
     let Some(rec) = rec else {
         return;
     };
     let no_lean = matches!(rec, Rec::NoLean(_));
+    if !guess {
+        b.guess = false;
+    }
     b.rec = rec;
     b.why = if no_lean { None } else { why };
     b.why_is_reason = false;
@@ -434,14 +685,16 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-/// The Notes line on what the judge's recommendation rests on and how sure it was.
+/// The Notes line on what the judge's recommendation rests on and how sure it was. None for a
+/// guess: the judge was sure about leaving the item to the owner, not about its guess.
 pub(super) fn rests_on(b: &Brief, confidence: Option<&str>) -> Option<String> {
+    if b.guesses() {
+        return None;
+    }
     let on = match b.basis.as_deref()? {
         "rule" => "a standing rule of yours",
         "habit" => "your past answers",
         "precedent" => "what I found in memory, the repo or the transcript",
-        "session" => "the session's own recommendation",
-        "guess" => "a guess",
         _ => return None,
     };
     // Only with how sure it was: alone it repeats the why-line.
@@ -451,37 +704,70 @@ pub(super) fn rests_on(b: &Brief, confidence: Option<&str>) -> Option<String> {
     }
 }
 
-/// The why-line: why, and (for a rule of thumb) that it is one. None for no lean.
-pub(super) fn why_line(b: &Brief, level_now: Level) -> Option<String> {
+/// The why-line: why, and (for a rule of thumb or a guess) that it is one. None for no lean.
+/// `wide`: room for the long wording.
+pub(super) fn why_line(b: &Brief, level_now: Level, wide: bool) -> Option<String> {
     if matches!(b.rec, Rec::NoLean(_)) {
         return None;
     }
-    // Opening the session and keeping a sent reply are no guess: no tail for them.
-    let guess = b.rule && !matches!(b.rec, Rec::Open | Rec::Keep);
-    let tail = guess.then_some(if level_now == Level::Watch {
-        "A rule of thumb: at watch I haven't read it."
-    } else {
-        "A rule of thumb."
-    });
-    let line = match (&b.why, tail) {
-        (Some(w), Some(t)) => Some(format!("Why: {} {t}", sentence(w))),
-        (Some(w), None) => Some(format!("Why: {}", sentence(w))),
-        (None, Some(t)) => Some(t.to_owned()),
-        (None, None) => None,
-    };
-    // A reply sent only after `y` (an item the owner always decides, or a screened act): say
-    // so.
-    let asks = match (&b.rec, &b.confirm) {
-        (Rec::Say(_), Some(_)) if b.always_ask => {
-            Some("This one is always yours: I'll ask before sending.".to_owned())
+    let mut out: Vec<String> = Vec::new();
+    let several = matches!(b.rec, Rec::Parts);
+    if several && b.picks_of().0 == 0 {
+        return None;
+    }
+    let lead = match (b.guesses(), several) {
+        (true, false) => Some("No rule or past answer of yours covers this."),
+        (true, true) if b.picks_of().0 == b.picks_of().1 => {
+            Some("No rule or past answer of yours covers these.")
         }
-        (Rec::Say(_), Some(does)) => Some(format!("This one {does}: I'll ask before sending.")),
+        (true, true) => Some("The guesses rest on no rule or past answer of yours."),
         _ => None,
     };
-    match (line, asks) {
-        (Some(l), Some(a)) => Some(format!("{l} {a}")),
-        (l, a) => l.or(a),
+    out.extend(lead.map(str::to_owned));
+    if let Some(w) = &b.why {
+        out.push(if lead.is_some() {
+            // The label says it is a guess already.
+            let w = w.trim_start();
+            let bare = ["a guess: ", "guess: "].iter().find_map(|g| {
+                let lead = w.get(..g.len())?;
+                lead.eq_ignore_ascii_case(g).then(|| &w[g.len()..])
+            });
+            super::capitalized(&sentence(bare.unwrap_or(w)))
+        } else {
+            format!("Why: {}", sentence(w))
+        });
     }
+    // Opening the session and keeping a sent reply are no guess: no tail for them.
+    if b.rule && !matches!(b.rec, Rec::Open | Rec::Keep) {
+        out.push(
+            if level_now == Level::Watch {
+                "A rule of thumb: at watch I haven't read it."
+            } else {
+                "A rule of thumb."
+            }
+            .to_owned(),
+        );
+    }
+    // A reply sent only after `y` (an item the owner always decides, or a screened act): say
+    // so.
+    match (&b.rec, &b.confirm) {
+        (Rec::Say(_), Some(_)) | (Rec::Parts, _) if b.always_ask => {
+            out.push(
+                if wide {
+                    "Always yours: I'll ask y/n before it goes."
+                } else {
+                    "Always yours: y/n first."
+                }
+                .to_owned(),
+            );
+        }
+        (Rec::Say(_), Some(does)) => {
+            let does = does.trim_end_matches(", my guess");
+            out.push(format!("This one {does}: I'll ask before sending."));
+        }
+        _ => {}
+    }
+    (!out.is_empty()).then(|| out.join(" "))
 }
 
 /// What the judge would have said, for an item it read (filed at shadow or above): its reply.
@@ -529,7 +815,7 @@ pub(super) fn question_text(i: &AItem, peek: Option<&Peek>) -> Option<String> {
     let qs = asked(peek);
     if let [q] = qs {
         if !q.question.trim().is_empty() {
-            return Some(one_line(&q.question));
+            return Some(guess::plain(&one_line(&q.question)));
         }
     }
     let labels: Vec<&str> = match qs {
@@ -540,11 +826,11 @@ pub(super) fn question_text(i: &AItem, peek: Option<&Peek>) -> Option<String> {
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty())
-        .map(|q| strip_question(q, &labels))
+        .map(|q| guess::plain(&strip_question(q, &labels)))
 }
 
 /// The rule of thumb, by the kind of stall and what is open (design table 3.2), with no lean
-/// where what was asked or the reply names an act that can't be taken back ([`CANT_UNDO`]). Only
+/// where what was asked or the reply names an act that can't be taken back ([`crate::fleet::guess::CANT_UNDO`]). Only
 /// those two: never the rest of what the session said.
 fn rule_of_thumb(i: &AItem, f: &BriefIn) -> Rule {
     let mut r = rule_by_stall(i, f);

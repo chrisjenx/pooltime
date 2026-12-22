@@ -5,6 +5,7 @@ pub mod agent;
 pub mod attach;
 pub mod claude;
 pub mod git;
+pub(crate) mod guess;
 pub mod join;
 pub mod onboard;
 pub mod peers;

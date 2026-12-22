@@ -97,6 +97,7 @@ pub struct Item {
     pub always_ask: bool,
     pub decision_key: Option<String>,
     pub fingerprint: String,
+    /// Since when the owner has waited: when the stall was first filed.
     pub created_at: u64,
     pub resolved_at: Option<u64>,
     pub resolution: Option<Resolution>,
@@ -122,9 +123,18 @@ pub struct Item {
     /// stores text). `None`: not judged, or by an older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brief: Option<ItemBrief>,
+    /// When it was judged, at the level it has: later than `created_at` for a stall read again.
+    /// `None`: when it was filed (older rows).
+    #[serde(skip)]
+    pub judged_at: Option<u64>,
 }
 
 impl Item {
+    /// When it was judged: when it was filed, where nothing says otherwise.
+    pub fn judged(&self) -> u64 {
+        self.judged_at.unwrap_or(self.created_at)
+    }
+
     /// Whether this open item waits on the owner (Needs you), as opposed to being there to
     /// check. A would-reply waits while it is open: the loop closes it once its session moves
     /// on from the stall it was made for.
@@ -170,8 +180,30 @@ pub fn answer_key(text: &str) -> String {
         .to_lowercase()
 }
 
+/// How [`owner_settled`] names an answer that is the assistant's own guess, agreed with. The
+/// owner went along with it once: that is no habit, and nothing they said themselves.
+pub const AGREED_GUESS: &str = "agreed_guess";
+
+/// Whether the owner's answer to `i` is the guess it was shown with, or has one of several.
+fn agreed_to_guess(i: &Item) -> bool {
+    let (Some(b), Some(said)) = (&i.brief, &i.owner_text) else {
+        return false;
+    };
+    let said = answer_key(said);
+    let whole = b.is_guess()
+        && b.recommend_reply
+            .as_deref()
+            .is_some_and(|r| answer_key(r) == said);
+    // A reply built of several answers: "Colour: green. Size: large."
+    let part = b.parts.iter().filter(|p| p.guessed()).any(|p| {
+        let pick = p.pick.and_then(|n| p.options.get(n));
+        pick.is_some_and(|o| said.contains(&answer_key(&format!("{}: {o}", p.label))))
+    });
+    whole || part
+}
+
 /// How the owner settled a closed item, for the habit and the judge's examples: `answered`,
-/// `agreed`, `dismissed`, `wrong` or `undone`. `None` when they didn't (it resolved without
+/// `agreed`, [`AGREED_GUESS`], `dismissed`, `wrong` or `undone`. `None` when they didn't (it resolved without
 /// them, or is open).
 pub fn owner_settled(i: &Item) -> Option<&'static str> {
     match (i.outcome, i.resolution) {
@@ -179,6 +211,7 @@ pub fn owner_settled(i: &Item) -> Option<&'static str> {
         (Some(Outcome::Undone), _) | (_, Some(Resolution::Undone)) => Some("undone"),
         (_, Some(Resolution::Dismissed)) => Some("dismissed"),
         (Some(Outcome::Matched | Outcome::Kept), _) => Some("agreed"),
+        (_, Some(Resolution::Answered)) if agreed_to_guess(i) => Some(AGREED_GUESS),
         (_, Some(Resolution::Answered)) if i.owner_text.is_some() || !i.text_stored => {
             Some("answered")
         }
@@ -264,7 +297,11 @@ pub struct AssistantStore {
 const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project, name, level, \
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
-    safe_would_send, owner_always_ask, to_check, wrong_note, brief";
+    safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
+    judged_at";
+
+/// When an item was judged ([`Item::judged_at`]): what its level's figures go by.
+const JUDGED: &str = "COALESCE(judged_at, created_at)";
 
 /// Which settled items are like one: [`AssistantStore::settled_items`].
 struct Like<'a> {
@@ -351,6 +388,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         brief: row
             .get::<_, Option<String>>(30)?
             .and_then(|s| serde_json::from_str(&s).ok()),
+        judged_at: row.get::<_, Option<i64>>(31)?.map(|v| v as u64),
     })
 }
 
@@ -502,6 +540,7 @@ impl AssistantStore {
             ("to_check", "INTEGER NOT NULL DEFAULT 0"),
             ("wrong_note", "TEXT"),
             ("brief", "TEXT"),
+            ("judged_at", "INTEGER"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -551,7 +590,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -589,6 +628,7 @@ impl AssistantStore {
                     .filter(|_| keep)
                     .map(serde_json::to_string)
                     .transpose()?,
+                item.judged_at.map(|v| v as i64),
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -605,7 +645,7 @@ impl AssistantStore {
         if keep && !item.reason.trim().is_empty() {
             line.push_str(&format!(" reason={}", one_line(&item.reason)));
         }
-        self.append_decision(item.created_at, &line);
+        self.append_decision(item.judged(), &line);
         Ok(id)
     }
 
@@ -645,7 +685,7 @@ impl AssistantStore {
     ) -> anyhow::Result<Vec<Item>> {
         let mut sql = format!(
             "SELECT {ITEM_COLS} FROM assistant_items WHERE profile = ?1 AND stall = ?2 \
-             AND created_at >= ?3 AND resolved_at IS NOT NULL"
+             AND {JUDGED} >= ?3 AND resolved_at IS NOT NULL"
         );
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
             Box::new(like.profile.to_owned()),
@@ -714,7 +754,8 @@ impl AssistantStore {
             .filter(|i| owner_settled(i) == Some("dismissed"))
             .count() as u32;
         // The answers in the owner's own words, newest first: the most frequent wins, a tie goes
-        // to the newest. A reply of the assistant's they let stand is no words of theirs.
+        // to the newest. A reply of the assistant's they let stand is no words of theirs, nor a
+        // guess of its they agreed with.
         let words: Vec<&str> = like
             .iter()
             .filter(|i| matches!(owner_settled(i), Some("answered" | "agreed")))
@@ -723,7 +764,7 @@ impl AssistantStore {
             .collect();
         let answered = like
             .iter()
-            .filter(|i| matches!(owner_settled(i), Some("answered" | "agreed")))
+            .filter(|i| matches!(owner_settled(i), Some("answered" | "agreed" | AGREED_GUESS)))
             .count() as u32;
         let mut top: Option<(&str, u32)> = None;
         for w in &words {
@@ -934,6 +975,18 @@ impl AssistantStore {
             params![id, enc(&level)?, reason],
         )?;
         Ok(n == 1)
+    }
+
+    /// Open item `id`, filed as only to check, asks the owner `question` after all: it needs
+    /// them. The question is kept only for a profile that stores text.
+    pub fn asks_after_all(&self, id: i64, question: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET to_check = 0, \
+             question = CASE WHEN text_stored = 1 THEN ?2 ELSE question END \
+             WHERE id = ?1 AND resolution IS NULL",
+            params![id, question],
+        )?;
+        Ok(())
     }
 
     /// What the owner said about item `id`. A no-op for an item whose text is not stored.
@@ -1283,11 +1336,11 @@ impl AssistantStore {
 
     // ---- figures, prune ----
 
-    /// The track record of `project` under `profile` for items created at or after `since_ms`.
+    /// The track record of `project` under `profile` for items judged at or after `since_ms`.
     /// A sent reply counts as kept only once the owner confirmed it; until then it is unreviewed.
     pub fn figures(&self, profile: &str, project: &str, since_ms: u64) -> anyhow::Result<Figures> {
         let n = |v: i64| u32::try_from(v).unwrap_or(u32::MAX);
-        Ok(self.conn().query_row(
+        let sql = format!(
             "SELECT
                  COALESCE(SUM(kind = 'would_reply' AND outcome = 'matched'), 0),
                  COALESCE(SUM(kind = 'would_reply' AND outcome = 'differed'), 0),
@@ -1304,9 +1357,11 @@ impl AssistantStore {
                      AND outcome = 'differed'), 0),
                  COALESCE(SUM(kind = 'would_reply' AND safe_would_send = 1
                      AND owner_always_ask = 1), 0)
-             FROM assistant_items WHERE profile = ?1 AND project = ?2 AND created_at >= ?3",
-            params![profile, project, since_ms as i64],
-            |r| {
+             FROM assistant_items WHERE profile = ?1 AND project = ?2 AND {JUDGED} >= ?3"
+        );
+        Ok(self
+            .conn()
+            .query_row(&sql, params![profile, project, since_ms as i64], |r| {
                 Ok(Figures {
                     shadow_matched: n(r.get(0)?),
                     shadow_differed: n(r.get(1)?),
@@ -1320,18 +1375,17 @@ impl AssistantStore {
                     safe_differed: n(r.get(9)?),
                     safe_always_ask: n(r.get(10)?),
                 })
-            },
-        )?)
+            })?)
     }
 
-    /// Drop items and activity created before `before_ms`, the fingerprints marked before it, and
+    /// Drop items judged and activity made before `before_ms`, the fingerprints marked before it, and
     /// the lines of `decisions.md` older than it. Settings stay. Returns how many items and
     /// activity entries went.
     pub fn prune(&self, before_ms: u64) -> anyhow::Result<usize> {
         let conn = self.conn();
         let before = before_ms as i64;
         let items = conn.execute(
-            "DELETE FROM assistant_items WHERE created_at < ?1",
+            &format!("DELETE FROM assistant_items WHERE {JUDGED} < ?1"),
             [before],
         )?;
         let activity = conn.execute("DELETE FROM assistant_activity WHERE at < ?1", [before])?;
@@ -1441,6 +1495,7 @@ pub(crate) mod tests {
             to_check: false,
             wrong_note: None,
             brief: None,
+            judged_at: None,
         }
     }
 
@@ -1578,6 +1633,13 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(s.item(id).unwrap().unwrap().safe_would_send, Some(true));
+        // An older row was judged when it was filed.
+        assert_eq!((old[0].judged_at, old[0].judged()), (None, 1));
+        s.set_outcome(old[0].id, Outcome::Matched).unwrap();
+        for (since, matched) in [(1, 1), (2, 0)] {
+            let f = s.figures("default", "o/a", since).unwrap();
+            assert_eq!(f.shadow_matched, matched);
+        }
     }
 
     #[test]
@@ -1867,6 +1929,64 @@ pub(crate) mod tests {
             _ => unreachable!(),
         }
         id
+    }
+
+    /// Going along with a guess is no habit, and the judge is told what it was.
+    #[test]
+    fn an_agreed_guess_is_neither_a_habit_nor_the_owners_own_answer() {
+        use crate::fleet::proto::BriefPart;
+        let (s, _d) = store();
+        let open = s.insert_item(&held("s-now", "f-now")).unwrap();
+        let open = s.item(open).unwrap().unwrap();
+        let whole = ItemBrief {
+            recommend_action: Some("guess".into()),
+            recommend_reply: Some("The red one".into()),
+            recommend_basis: Some("guess".into()),
+            ..ItemBrief::default()
+        };
+        let part = |label: &str, pick| BriefPart {
+            label: label.into(),
+            ask: "Which?".into(),
+            options: vec!["Red".into(), "Blue".into()],
+            pick,
+            ..BriefPart::default()
+        };
+        let several = ItemBrief {
+            parts: vec![part("Colour", Some(0)), part("Trim", None)],
+            ..ItemBrief::default()
+        };
+        let mut at = 10;
+        let mut answered = |brief: &ItemBrief, said: &str| {
+            at += 1;
+            let id = s
+                .insert_item(&Item {
+                    created_at: at,
+                    brief: Some(brief.clone()),
+                    ..held(&format!("s{at}"), &format!("f{at}"))
+                })
+                .unwrap();
+            s.resolve(id, Resolution::Answered, at).unwrap();
+            s.set_owner_text(id, said).unwrap();
+            owner_settled(&s.item(id).unwrap().unwrap()).unwrap()
+        };
+        for _ in 0..3 {
+            assert_eq!(answered(&whole, "the red one."), AGREED_GUESS);
+        }
+        let h = s.habit(&open, 0).unwrap().unwrap();
+        assert_eq!((h.answered, h.top_reply, h.top_count), (3, None, 0));
+        assert_eq!(answered(&several, "Colour: red. Trim: blue."), AGREED_GUESS);
+        // Their own pick, or their own words, are theirs.
+        assert_eq!(answered(&whole, "The blue one"), "answered");
+        assert_eq!(answered(&several, "Colour: blue. Trim: red."), "answered");
+        let shown = s
+            .judge_examples("default", "o/shop-app", StallKind::Question, 0, 100)
+            .unwrap();
+        let agreed = shown.iter().filter(|e| e.owner == AGREED_GUESS).count();
+        assert_eq!((shown.len(), agreed), (6, 4));
+        assert_eq!(
+            s.figures("default", "o/shop-app", 0).unwrap(),
+            Figures::default()
+        );
     }
 
     #[test]

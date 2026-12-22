@@ -314,12 +314,20 @@ impl App {
         after.iter().chain(before).next().cloned()
     }
 
-    /// The reply the assistant would give to `i`, when it is an answer to agree with.
-    pub(super) fn assistant_ready(&self, i: &AItem, now_ms: u64) -> Option<String> {
-        match self.assistant_brief_of(i, None, now_ms).rec {
-            Rec::Say(t) => Some(t),
-            _ => None,
-        }
+    /// How many of `items` have an answer ready on the owner's own ground, and how many have a
+    /// guess: never counted as one.
+    pub(super) fn assistant_answers<'a>(
+        &self,
+        items: impl Iterator<Item = &'a AItem>,
+        now_ms: u64,
+    ) -> (usize, usize) {
+        items.fold((0, 0), |(ready, guesses), i| {
+            let b = self.assistant_brief_of(i, None, now_ms);
+            (
+                ready + usize::from(b.ready()),
+                guesses + usize::from(b.guesses()),
+            )
+        })
     }
 
     /// The level as a project's line shows it: under the pause, and from what it was while a
@@ -362,11 +370,7 @@ impl App {
         let grey = Style::new().fg(GREY);
         let amber = Style::new().fg(AMBER);
         let mut out = vec![Span::styled(decisions(h.decisions.len()), amber)];
-        let ready = h
-            .decisions
-            .iter()
-            .filter(|i| self.assistant_ready(i, now_ms).is_some())
-            .count();
+        let (ready, guesses) = self.assistant_answers(h.decisions.iter().copied(), now_ms);
         let tag = match h.decisions.as_slice() {
             [one] => real_risk(one),
             _ => None,
@@ -385,6 +389,10 @@ impl App {
             };
             if let Some(s) = said {
                 out.push(Span::styled(format!(" · {s}"), grey));
+            }
+            if guesses > 0 {
+                let s = if guesses == 1 { "guess" } else { "guesses" };
+                out.push(Span::styled(format!(" · {guesses} {s}"), grey));
             }
         }
         if !h.to_check.is_empty() {
@@ -422,39 +430,69 @@ impl App {
         }
     }
 
-    /// Under the cursor: the project's first decision, with what the assistant would say.
+    /// Under the cursor: the project's first decision, with what the assistant would say or its
+    /// guess, then the topics of the next ones while they fit.
     fn home_preview(&self, h: &Has, width: usize, now_ms: u64) -> Option<Line<'static>> {
         let grey = Style::new().fg(GREY);
-        // As the page has them: an answer ready first.
-        let first = self.assistant_page_order(h, now_ms);
-        let i = *first.first()?;
-        let more = match h.decisions.len() - 1 {
+        // As the page has them.
+        let order = self.assistant_page_order(h, now_ms);
+        let w = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
+        let more = |left: usize| match left {
             0 => String::new(),
             n => format!(" · {n} more"),
         };
-        let room = width.saturating_sub(4 + more.chars().count());
-        let title = self.assistant_title(i, now_ms);
-        let mut spans = vec![Span::raw("    ")];
-        match self.assistant_ready(i, now_ms) {
-            Some(say) => {
-                let mut lead = ": I'd say \"";
-                let title = title.trim_end_matches(['.', '?', '!']);
-                let words = clip(&first_sentence(&option_label(&say)).0, 44.min(room / 2));
-                let used = |lead: &str| lead.chars().count() + words.chars().count() + 1;
-                let mut title = clip(title, room.saturating_sub(used(lead)));
-                // Cut short, a colon would hang on half a sentence.
-                if title.ends_with('…') {
-                    lead = " · I'd say \"";
-                    title = clip(&title, room.saturating_sub(used(lead)));
-                }
-                spans.push(Span::styled(format!("{title}{lead}"), grey));
-                spans.push(Span::raw(words));
-                spans.push(Span::styled("\"", grey));
+        let room = width.saturating_sub(4);
+        let first = room.saturating_sub(more(order.len().saturating_sub(1)).chars().count());
+        let mut spans = self.home_said(order.first()?, first, now_ms);
+        let mut shown = 1;
+        for i in &order[1..] {
+            let b = self.assistant_brief_of(i, None, now_ms);
+            if b.topic.is_none() {
+                break;
             }
-            None => spans.push(Span::styled(clip(&title, room), grey)),
+            let next = self.home_said(i, 72, now_ms);
+            let tail = more(order.len() - shown - 1).chars().count();
+            if w(&spans) + 3 + w(&next) + tail > room {
+                break;
+            }
+            spans.push(Span::styled(" · ", grey));
+            spans.extend(next);
+            shown += 1;
         }
-        spans.push(Span::styled(more, grey));
+        spans.push(Span::styled(more(order.len() - shown), grey));
+        spans.insert(0, Span::raw("    "));
         Some(Line::from(spans))
+    }
+
+    /// A decision in at most `room` characters: what it is about, and `I'd say "…"` or
+    /// `guess "…"`.
+    fn home_said(&self, i: &AItem, room: usize, now_ms: u64) -> Vec<Span<'static>> {
+        let grey = Style::new().fg(GREY);
+        let title = self.assistant_title(i, now_ms);
+        let b = self.assistant_brief_of(i, None, now_ms);
+        let Rec::Say(say) = &b.rec else {
+            return vec![Span::styled(clip(&title, room), grey)];
+        };
+        let (says, words_style) = if b.guess {
+            ("guess", grey)
+        } else {
+            ("I'd say", Style::new())
+        };
+        let mut lead = format!(": {says} \"");
+        let title = title.trim_end_matches(['.', '?', '!']);
+        let words = clip(&first_sentence(&option_label(say)).0, 44.min(room / 2));
+        let used = |lead: &str| lead.chars().count() + words.chars().count() + 1;
+        let mut title = clip(title, room.saturating_sub(used(&lead)));
+        // Cut short, a colon would hang on half a sentence.
+        if title.ends_with('…') {
+            lead = format!(" · {says} \"");
+            title = clip(&title, room.saturating_sub(used(&lead)));
+        }
+        vec![
+            Span::styled(format!("{title}{lead}"), grey),
+            Span::styled(words, words_style),
+            Span::styled("\"", grey),
+        ]
     }
 
     /// The home screen in `height` lines.
