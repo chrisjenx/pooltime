@@ -194,7 +194,8 @@ fn report_handover(
     if !sup.draining.iter().all(|p| sup.lingering.contains(p)) {
         writeln!(
             out,
-            "the previous generation finishes its in-flight requests, then exits"
+            "the previous generation finishes its in-flight requests, and any ssh connection or \
+             port tunnel its fleet server carries, then exits"
         )?;
     }
     if sup

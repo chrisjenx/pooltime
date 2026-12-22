@@ -237,7 +237,8 @@ pub async fn run_daemon(paths: Paths, flags: ServeFlags) -> anyhow::Result<()> {
     if !flush_store(&app.store, flush_bound).await {
         tracing::warn!("database writes still queued at exit");
     }
-    // Last, with nothing left to lose: killed from here on, only those connections end.
+    // Last: killed from here on, only those connections end (and, after a drain that timed out,
+    // the pool's requests that outlasted it, which go on meanwhile).
     if let Some(ctl) = handed_off {
         linger(&app, &ctl).await;
     }

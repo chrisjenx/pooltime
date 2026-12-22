@@ -171,10 +171,11 @@ impl Watch {
             .iter()
             .filter(|m| matches!(self.machine(m, target.as_ref()), Machine::Waiting(_)))
             .map(|m| {
-                // An older agent doesn't say: what the server relays to it now.
-                let seen = || snap.ssh_sessions.iter().filter(|s| s.machine == m.name);
-                let open = m.ssh_open.map_or_else(|| seen().count(), |n| n as usize);
-                (m.name.as_str(), open)
+                // The agent's count is some seconds old (none from an older one), and the server
+                // sees only what it relays itself: the larger of the two.
+                let seen = snap.ssh_sessions.iter().filter(|s| s.machine == m.name);
+                let said = m.ssh_open.unwrap_or(0) as usize;
+                (m.name.as_str(), seen.count().max(said))
             })
             .filter(|(_, n)| *n > 0)
             .collect();
@@ -349,6 +350,12 @@ mod tests {
             w.ssh_cut(&st, &snap).unwrap(),
             "this ends 3 open `pooltime ssh` connections, copies included: 2 to a, 1 to b"
         );
+        // One opened since the agent's last report counts.
+        snap.machines[0].ssh_open = Some(0);
+        snap.ssh_sessions.push(ssh("a"));
+        assert!(w.ssh_cut(&st, &snap).unwrap().ends_with("1 to a, 1 to b"));
+        snap.ssh_sessions.pop();
+        snap.machines[0].ssh_open = Some(2);
         // A server that can't keep them cuts all it relays when it restarts, and only then.
         st.keeps_ssh = false;
         let all = w.ssh_cut(&st, &snap).unwrap();

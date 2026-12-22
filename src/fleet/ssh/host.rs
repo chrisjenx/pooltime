@@ -1531,8 +1531,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let shells = Shells::default();
         let (h, gone, server) = connected_in(shells.place(2).unwrap(), opts(d.path())).await;
-        let quiet = Duration::from_millis(200);
-        assert_eq!(shells.in_use_within(quiet), 1, "just opened");
+        let quiet = Duration::from_secs(1);
+        assert_eq!(shells.in_use(), 1, "just opened");
         // A terminal left alone is not in use; typing in it is.
         let mut tty = h.channel_open_session().await.unwrap();
         tty.request_pty(true, "xterm", 80, 24, 0, 0, &[])
@@ -1542,22 +1542,22 @@ mod tests {
             .await
             .unwrap();
         assert!(first_line(&mut tty).await.contains("up"));
-        tokio::time::sleep(quiet * 3).await;
+        tokio::time::sleep(quiet * 3 / 2).await;
         assert_eq!(shells.in_use_within(quiet), 0, "idle");
         assert_eq!(shells.open_count(), 1);
         tty.data(&b"x\n"[..]).await.unwrap();
-        tokio::time::sleep(quiet / 4).await;
+        tokio::time::sleep(quiet / 20).await;
         assert_eq!(shells.in_use_within(quiet), 1, "typed in");
         // A command without a terminal (rsync, scp, a build) is, however quiet, until it ends.
         let mut c = h.channel_open_session().await.unwrap();
         c.exec(true, "echo on; read x").await.unwrap();
         assert_eq!(first_line(&mut c).await.trim(), "on");
-        tokio::time::sleep(quiet * 3).await;
+        tokio::time::sleep(quiet * 3 / 2).await;
         assert_eq!(shells.in_use_within(quiet), 1, "a command runs");
         c.data(&b"x\n"[..]).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while shells.in_use_within(quiet) > 0 {
-                tokio::time::sleep(quiet / 4).await;
+                tokio::time::sleep(quiet / 20).await;
             }
         })
         .await

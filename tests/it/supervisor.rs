@@ -978,6 +978,15 @@ fn restarted(h: &Home, sup: &Supervised, signal: &str, count: u64) -> u64 {
     old
 }
 
+/// Wait until exactly the generations `pids` stay for their connections alone.
+fn lingers(h: &Home, pids: &[u64]) {
+    tokio::task::block_in_place(|| {
+        wait_for("the old generations to linger", || {
+            h.state().is_some_and(|s| s["lingering"] == json!(pids))
+        })
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ssh_connection_through_the_fleet_server_outlasts_restarts() {
     let fake = upstream(Duration::from_millis(100)).await;
@@ -989,10 +998,8 @@ async fn an_ssh_connection_through_the_fleet_server_outlasts_restarts() {
 
     let gen1 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
     // Past the handoff's grace, when generation 1 has nothing else left to do.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    lingers(&f.h, &[gen1]);
     carries(&mut a, &mut b, "after the restart").await;
-    let st = f.h.state().unwrap();
-    assert_eq!(st["lingering"], json!([gen1]), "{st}");
 
     // The fleet server itself is the new generation's: new connections go there.
     let (mut c, mut d) = f.ssh(&laptop, &mini).await;
@@ -1000,11 +1007,9 @@ async fn an_ssh_connection_through_the_fleet_server_outlasts_restarts() {
 
     // The supervisor replaced in place (`pooltime update`) keeps both generations' connections.
     let gen2 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-USR2", 2));
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    lingers(&f.h, &[gen1, gen2]);
     carries(&mut a, &mut b, "after the upgrade").await;
     carries(&mut c, &mut d, "after the upgrade").await;
-    let st = f.h.state().unwrap();
-    assert_eq!(st["lingering"], json!([gen1, gen2]), "{st}");
 
     // Its connection over, a generation exits; the other's goes on.
     drop((a, b));
@@ -1024,8 +1029,8 @@ async fn stopping_the_service_doesnt_wait_for_ssh_connections() {
     let mut sup = tokio::task::block_in_place(|| f.h.supervise());
     let (laptop, mini) = (f.machine("laptop").await, f.machine("mini").await);
     let (mut a, mut b) = f.ssh(&laptop, &mini).await;
-    tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    let gen1 = tokio::task::block_in_place(|| restarted(&f.h, &sup, "-HUP", 1));
+    lingers(&f.h, &[gen1]);
     carries(&mut a, &mut b, "after the restart").await;
     let code = tokio::task::block_in_place(|| {
         kill("-TERM", sup.pid());

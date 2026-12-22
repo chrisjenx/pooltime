@@ -1539,7 +1539,7 @@ mod tests {
                 crate::fleet::proto::VERSION_HEADER,
                 crate::fleet::proto::PROTOCOL_VERSION.to_string(),
             )
-            .bearer_auth(token)
+            .bearer_auth(&token)
             .send()
             .await
             .unwrap()
@@ -1547,8 +1547,48 @@ mod tests {
             .unwrap()
             .bytes_stream();
         events.next().await.unwrap().unwrap();
-        // The table outlives the state: a pairing the generation carries.
         let pairings = hosted.pairings().clone();
+        // A real tunnel, joined through the server: what the generation carries.
+        let machine = hosted.auth.issue_internal("m:test", Role::Machine).unwrap();
+        let report = crate::fleet::proto::MachineReport {
+            machine: "m:test".into(),
+            capabilities: vec!["tunnel".into()],
+            ..Default::default()
+        };
+        tls::pinned_client(&pem)
+            .unwrap()
+            .post(format!("https://{addr}/fleet/v1/report"))
+            .header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+            )
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&report).unwrap())
+            .bearer_auth(&machine)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let port = tunnel::Kind::Port {
+            port: 5173,
+            any_port: false,
+        };
+        let id = pairings
+            .lock()
+            .grant("v:test", "m:test", port, Instant::now())
+            .unwrap();
+        let dial = |token: &str, half: &str| {
+            let cert = dir.path().join("tls/cert.pem");
+            let url = format!("https://{addr}");
+            let dialer =
+                crate::fleet::tunnel::client::Dialer::new(&url, tls::Trust::Pinned, &cert, token)
+                    .unwrap();
+            let path = format!("/fleet/v1/tunnels/{id}/{half}");
+            async move { dialer.dial(&path).await.unwrap() }
+        };
+        let mut view = dial(&token, "view").await;
+        let mut agent = dial(&machine, "agent").await;
         let join = |kind| {
             let mut t = pairings.lock();
             let id = t.grant("v", "m", kind, Instant::now()).unwrap();
@@ -1556,7 +1596,6 @@ mod tests {
             t.claim_agent(&id, "m").unwrap();
             id
         };
-        let ssh = join(tunnel::Kind::Ssh);
         join(tunnel::Kind::Attach);
         assert_eq!(pairings.carried(), 1, "an attach stream is not waited for");
 
@@ -1584,7 +1623,15 @@ mod tests {
         .await
         .expect("nothing keeps the old generation's state");
         assert!(!lingering.is_finished());
-        pairings.lock().remove(&ssh);
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        view.send(Message::Binary(b"still".to_vec().into()))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), agent.next());
+        let got = got.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.into_data().as_ref(), b"still");
+        drop((view, agent));
         assert_eq!(lingering.await.unwrap(), 0);
     }
 
