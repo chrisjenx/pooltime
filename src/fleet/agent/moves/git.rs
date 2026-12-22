@@ -1144,7 +1144,15 @@ pub fn home_misfit(
 /// is gone, or changed since it was staged): a return there would lose it.
 fn staged_only(top: &Path) -> Result<bool> {
     let list = |args: &[&str]| super::verify::git(top, None, args, None);
-    let staged = list(&["diff-index", "--cached", "--name-only", "-z", "HEAD"])?;
+    // A file only announced (`add -N`) is no version of one.
+    let staged = list(&[
+        "diff-index",
+        "--cached",
+        "--ita-invisible-in-index",
+        "--name-only",
+        "-z",
+        "HEAD",
+    ])?;
     // `diff`, not `diff-files`: a file only touched since is read, and is no change.
     let other = list(&[
         "diff",
@@ -2156,6 +2164,18 @@ mod tests {
         home.index_tree = Some(git(&w.src, &["write-tree"]));
         write(&w.src, "a.txt", "left\n");
         assert_eq!(home_misfit(&w.src, &home, &st2, SID).unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_only_announced_to_the_index_is_no_staged_version() {
+        let w = World::new();
+        write(&w.src, "new.txt", "all of it is on disk\n");
+        assert!(!staged_only(&w.src).unwrap());
+        git(&w.src, &["add", "-N", "new.txt"]);
+        assert!(!staged_only(&w.src).unwrap());
+        git(&w.src, &["add", "new.txt"]);
+        write(&w.src, "new.txt", "changed\n");
+        assert!(staged_only(&w.src).unwrap());
     }
 
     #[test]

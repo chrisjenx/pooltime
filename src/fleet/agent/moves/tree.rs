@@ -2594,6 +2594,43 @@ mod tests {
         let code = std::fs::read_to_string(top.join("token.rs")).unwrap();
         put(&top, "token.rs", &format!("{code}fn more() {{}}\n"));
         assert_eq!(refusal(), None);
+        // Nor files whose values are read by their kind, but for a value in one.
+        let many = |line: &str| {
+            (0..9)
+                .map(|n| line.replace('N', &n.to_string()))
+                .collect::<String>()
+        };
+        let moved = [
+            ("login.yml", "auth.yml", many("aN: b\n"), "c: d\n"),
+            (
+                "theme.css",
+                "tokens.css",
+                many(".aN { color: red }\n"),
+                ".c { top: 0 }\n",
+            ),
+            (
+                "run.sh",
+                "refresh-token.sh",
+                many("echo N\n"),
+                "echo more\n",
+            ),
+        ];
+        for (was, _, body, _) in &moved {
+            put(&top, was, body);
+        }
+        git(&top, &["add", "-A"]);
+        git(&top, &["commit", "-qm", "three"]);
+        for (was, now, body, more) in &moved {
+            git(&top, &["mv", was, now]);
+            put(&top, now, &format!("{body}{more}"));
+        }
+        assert_eq!(refusal(), None);
+        put(
+            &top,
+            "auth.yml",
+            &format!("{}password: hunter2\n", moved[0].2),
+        );
+        assert!(refusal().is_some_and(|w| w.contains("auth.yml")));
     }
 
     #[test]

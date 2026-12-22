@@ -430,7 +430,7 @@ impl Labels {
             "translations",
             "messages",
         ];
-        const NAMES: &[&str] = &["i18n", "translation", "translations", "messages", "strings"];
+        const NAMES: &[&str] = &["i18n", "translation", "translations"];
         // Not the codes that are as often a word or a short name (`id`, `is`, `my`, `no`, `to`).
         const LANGUAGES: &[&str] = &[
             "ar", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "et", "fa", "fi", "fr",
@@ -460,15 +460,37 @@ impl Labels {
         }
     }
 
-    /// Whether `v` is a label.
-    fn label(self, v: &str) -> bool {
-        let word = v.chars().all(char::is_alphabetic);
+    /// Whether `v` beside `key` is a label.
+    fn label(self, key: &str, v: &str) -> bool {
         match self {
             Labels::No => false,
-            Labels::Titled => word && !v.starts_with(|c: char| c.is_ascii_lowercase()),
-            Labels::Any => word,
+            Labels::Titled => titled(key, v),
+            Labels::Any => v.chars().all(char::is_alphabetic),
         }
     }
+}
+
+/// Whether `v` is a label as one is written for a form's password field, `key`: one word with a
+/// capital at its start only, or all in capitals (`Passwort`; not `swordfish`, nor letters at
+/// random). A key that names more than the field (`db_password`, `client_secret`) has none.
+fn titled(key: &str, v: &str) -> bool {
+    const FIELD: &[&str] = &["password", "passwd", "passphrase", "pin", "passcode"];
+    const ABOUT: &[&str] = &[
+        "new", "old", "current", "confirm", "repeat", "your", "forgot", "reset", "enter", "login",
+        "user", "change", "show", "hide",
+    ];
+    let parts = name_parts(key);
+    let field = parts.last().is_some_and(|l| FIELD.contains(&l.as_str()))
+        && parts[..parts.len() - 1]
+            .iter()
+            .all(|p| ABOUT.contains(&p.as_str()));
+    let small = |c: char| c.is_ascii_lowercase();
+    let inner = v.chars().skip(1);
+    field
+        && v.chars().count() <= 20
+        && v.chars().all(char::is_alphabetic)
+        && !v.starts_with(small)
+        && (inner.clone().all(|c| !c.is_uppercase()) || !v.contains(small))
 }
 
 /// The [`Shape`] of a file named `rel`.
@@ -561,12 +583,18 @@ fn text_credentials(text: &str, shape: Shape, take: &mut dyn FnMut(&str) -> bool
         }
         Shape::Json { labels } => {
             rules::json_pairs(text).any(|(k, v)| {
-                let word = !v.contains(char::is_whitespace) && !labels.label(v);
+                let word = !v.contains(char::is_whitespace) && !labels.label(k, v);
                 word && sets(k, v) && take(v)
             }) || json_manifest(text, take)
+                // Written over several lines it reads as YAML, with comments or cut short too.
+                || secret_manifest(text, take)
         }
         Shape::Notebook => {
-            json_strings(text).any(|s| text_credentials(&s, Shape::Source, &mut *take))
+            // No string goes over a line's end, so one cut at the start of `text` spoils its line
+            // alone.
+            text.lines()
+                .flat_map(json_strings)
+                .any(|s| text_credentials(&s, Shape::Source, &mut *take))
         }
         Shape::Xml => xml_credential(text, take),
         Shape::Source => text.lines().any(|l| assigned(l, take)),
@@ -575,12 +603,25 @@ fn text_credentials(text: &str, shape: Shape, take: &mut dyn FnMut(&str) -> bool
     }
 }
 
-/// The value of a line of notes that is only a credential's name and one word (`password:
-/// hunter2`; not `password: see the wiki`, nor a pinned `django-secret==1.0`).
+/// The value of a line of notes that is only a credential's name, of three words at most, and one
+/// word (`db password: hunter2`; not `password: see the wiki` or `password: required`, a pinned
+/// `django-secret==1.0`, nor a test's `PASS: test_login`). A token has a digit.
 fn noted(line: &str) -> Option<&str> {
-    let (name, value, _) = setting(line)?;
+    const SAYS: &[&str] = &[
+        "required", "optional", "missing", "invalid", "hidden", "unset",
+    ];
+    let line = line.trim().trim_start_matches(['-', '*', ' ']);
+    let at = line.find(['=', ':'])?;
+    let (name, value) = (line[..at].trim(), line[at + 1..].trim());
+    let words: Vec<&str> = name.split_whitespace().collect();
     let word = !value.starts_with('=') && !value.contains(char::is_whitespace);
-    (word && names_credential(name).is_some_and(|k| credential_value(value, k))).then_some(value)
+    let bare = ["pass", "pin"].iter().any(|n| name.eq_ignore_ascii_case(n));
+    if !word || bare || words.len() > 3 || SAYS.contains(&value.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    let kind = names_credential(&words.join("_"))?;
+    let digit = kind == CredentialName::Password || value.contains(|c: char| c.is_ascii_digit());
+    (digit && credential_value(value, kind)).then_some(value)
 }
 
 /// The strings written out in JSON text (whole or a part of it), without their escapes.
@@ -623,7 +664,16 @@ fn secret_manifest(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
     if !text.contains("Secret") {
         return false;
     }
-    let lines: Vec<&str> = text.lines().collect();
+    // A template's own lines (`{{- if … }}`) are in no mapping, wherever they start.
+    let action = |l: &str| {
+        let l = l.trim();
+        l.starts_with("{{") && l.find("}}").is_some_and(|n| n + 2 == l.len())
+    };
+    let lines: Vec<&str> = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|l| !action(l))
+        .collect();
     let indent = |l: &str| l.len() - l.trim_start().len();
     let blank = |l: &str| l.trim().is_empty() || l.trim_start().starts_with('#');
     // The mappings a line is in, by indent, each numbered: which are a Secret's, and where its
@@ -654,10 +704,9 @@ fn secret_manifest(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
             count += 1;
             open.push((at, count));
         }
-        let Some((key, value)) = t.split_once(':') else {
+        let Some((key, value)) = yaml_pair(t) else {
             continue;
         };
-        let value = yaml_scalar(value);
         match key.trim().trim_matches(['"', '\'']) {
             "kind" if value == "Secret" => {
                 secrets.insert(count_of(&open));
@@ -676,12 +725,21 @@ fn secret_manifest(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
         .iter()
         .filter(|v| secrets.contains(&v.mapping))
         .any(|v| {
-            // `data: {a: b}`.
-            if let Some(flow) = v.value.strip_prefix('{') {
-                return flow.trim_end_matches('}').split(',').any(|pair| {
-                    pair.split_once(':')
-                        .is_some_and(|(_, x)| manifest_value(yaml_scalar(x), v.encoded, take))
-                });
+            // `data: {a: b}`, over several lines maybe.
+            if let Some(flow) = v.value.strip_prefix('{').filter(|f| !f.starts_with('{')) {
+                let more = lines[v.line + 1..].iter().map(|l| l.trim());
+                let mut open = true;
+                return std::iter::once(flow)
+                    .chain(more)
+                    .take_while(|l| {
+                        let own = open;
+                        open &= !l.trim_end_matches(',').ends_with('}') || l.ends_with("}}");
+                        own
+                    })
+                    .flat_map(|l| l.trim_end_matches(['}', ',']).split(','))
+                    .any(|pair| {
+                        yaml_pair(pair).is_some_and(|(_, x)| manifest_value(x, v.encoded, take))
+                    });
             }
             // Each key's value, with the lines below it that go deeper.
             let mut values: Vec<String> = Vec::new();
@@ -703,7 +761,7 @@ fn secret_manifest(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
                     continue;
                 }
                 keys_at = Some(at);
-                let value = l.split_once(':').map_or(l.trim(), |(_, x)| yaml_scalar(x));
+                let value = yaml_pair(l).map_or(l.trim(), |(_, x)| x);
                 values.push(match value.is_empty() || block_start(value) {
                     true => String::new(),
                     false => format!("{value}\n"),
@@ -718,6 +776,45 @@ fn secret_manifest(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
 /// The number of the innermost of the mappings `open`.
 fn count_of(open: &[(usize, usize)]) -> usize {
     open.last().map_or(0, |(_, n)| *n)
+}
+
+/// The key and the value ([`yaml_scalar`]) on a YAML line, the key maybe a template's (`{{ $k }}: x`).
+fn yaml_pair(l: &str) -> Option<(&str, &str)> {
+    let l = l.trim();
+    let from = match l.starts_with("{{") {
+        true => l.find("}}")? + 2,
+        false => 0,
+    };
+    let at = from + l[from..].find(':')?;
+    // JSON's comma.
+    let value = l[at + 1..].trim().trim_end_matches(',');
+    Some((&l[..at], yaml_scalar(value)))
+}
+
+/// Whether `v`, with parts a template fills in, has nothing of a secret in the rest: only what
+/// joins them, or an address without a password.
+fn filled_in(v: &str) -> bool {
+    let (mut rest, mut own) = (v, String::new());
+    while let Some((before, after)) = rest.split_once("{{") {
+        let Some((_, after)) = after.split_once("}}") else {
+            return false;
+        };
+        own += before;
+        rest = after;
+    }
+    if rest.len() == v.len() {
+        return false;
+    }
+    own += rest;
+    let literal = |s: &str| s.contains(char::is_alphanumeric);
+    match own.split_once("://") {
+        Some((_, address)) => {
+            let user = address.rsplit_once('@').map_or("", |(u, _)| u);
+            let password = user.split_once(':').map_or("", |(_, p)| p);
+            !literal(password) && !rules::word_has_secret(&own)
+        }
+        None => !literal(&own),
+    }
 }
 
 /// A YAML value on its key's line, without its quotes and the comment after it.
@@ -757,12 +854,16 @@ fn json_manifest(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
             _ => false,
         }
     }
+    // One document after another, until one that can't be read.
     text.contains("\"Secret\"")
-        && serde_json::from_str(text).is_ok_and(|v: serde_json::Value| walk(&v, take))
+        && serde_json::Deserializer::from_str(text)
+            .into_iter::<serde_json::Value>()
+            .map_while(std::result::Result::ok)
+            .any(|v| walk(&v, take))
 }
 
 /// Whether `v`, a value of a Kubernetes Secret (`encoded`: in base64), counts: `take` says so of
-/// any that is not a stand-in ([`credential_value`]), a public key or certificate, or encrypted
+/// any that is not a stand-in ([`credential_value`]), [`filled_in`] by a template, a public key or certificate, or encrypted
 /// by SOPS.
 fn manifest_value(v: &str, encoded: bool, take: &mut dyn FnMut(&str) -> bool) -> bool {
     let plain = match encoded {
@@ -772,9 +873,11 @@ fn manifest_value(v: &str, encoded: bool, take: &mut dyn FnMut(&str) -> bool) ->
         }
         false => v.into(),
     };
-    let stand_in = |t: &str| !credential_value(t, CredentialName::Password);
+    // Here the name of a secret (`dev-signing-secret`) is a value like any other.
+    let stand_in = |t: &str| !credential_value(t, CredentialName::Password) && !secret_ref(t);
     let sops = v.starts_with("ENC[AES256_GCM,data:") && v.ends_with(']');
     let harmless = sops
+        || filled_in(v)
         || stand_in(v)
         || std::str::from_utf8(&plain).is_ok_and(stand_in)
         || Body::bytes(&plain).public_key();
@@ -893,7 +996,14 @@ fn attributes(tag: &str) -> Vec<(&str, &str)> {
 /// The quoted name `left` ends with when it is the first argument of a call that sets it to the
 /// next one: `define('DB_PASSWORD',`, `os.Setenv("DB_PASSWORD",`.
 fn setter(left: &str) -> Option<&str> {
-    const CALLS: &[&str] = &["define", "setenv", "set_var", "setproperty", "setdefault"];
+    const CALLS: &[&str] = &[
+        "define",
+        "setenv",
+        "set_var",
+        "setproperty",
+        "setdefault",
+        "setenvironmentvariable",
+    ];
     let name = left.strip_suffix(',')?.trim_end();
     let quote = name.chars().next_back().filter(|c| "\"'`".contains(*c))?;
     let (before, name) = name[..name.len() - 1].rsplit_once(quote)?;
@@ -1134,11 +1244,13 @@ fn credentials(
             _ => text.len(),
         };
         let prose = !binary && matches!(shape, Shape::Source | Shape::Doc);
-        // `"password": "Passwort` in a translation: what a mark of a JSON key ends with.
+        // `"password": "Passwort` in a translation: how the mark of a JSON key reads.
         let mut marked = |m: &str| {
             let label = match shape {
-                Shape::Json { labels } if m.starts_with('"') => {
-                    m.rsplit('"').next().is_some_and(|v| labels.label(v))
+                Shape::Json { labels } if labels != Labels::No && m.starts_with('"') => {
+                    let mut parts = m.split('"').skip(1);
+                    let key = parts.next().unwrap_or_default();
+                    parts.nth(1).is_some_and(|v| titled(key, v))
                 }
                 _ => false,
             };
@@ -1445,10 +1557,10 @@ fn new_line(now: &[u8], base: &[u8], counts: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Whether `rel`, HEAD's file `was` under another name, is named like a secret only now: a new
-/// file of that name would be held back for it (code is not), so any line added counts
-/// ([`renamed_adds_secret`]).
+/// file of that name would be held back for it, so any line added counts
+/// ([`renamed_adds_secret`]). Not code, or data whose values are read by their names.
 pub(super) fn newly_named(rel: &Path, was: &Path) -> bool {
-    key_like(rel) && !key_like(was) && !source_code(rel)
+    key_like(rel) && !key_like(was) && !code_or_picture(rel) && !by_kind(rel)
 }
 
 /// Whether `body`, a file [`newly_named`], holds anything that `base`, what HEAD has, does not.
@@ -1841,7 +1953,9 @@ fn literal_in(c: &str) -> bool {
             run = w;
         } else if run == "op" {
             let starts = w.strip_prefix("op://");
-            if (reference || starts.is_some()) && op_path(starts.unwrap_or(w)) {
+            // A vault, an item and a field at least; a space in a name cuts it.
+            let whole = |r: &str| double || r.split('/').filter(|p| !p.is_empty()).count() >= 3;
+            if (reference || starts.is_some_and(whole)) && op_path(starts.unwrap_or(w)) {
                 reference = double;
                 continue;
             }
@@ -1902,7 +2016,7 @@ fn secret_ref(v: &str) -> bool {
             .all(|w| !w.is_empty() && w.bytes().all(|c| c.is_ascii_lowercase()))
 }
 
-/// Whether `v`, set to `name`, names a secret kept elsewhere by what it is: only a name that ends
+/// Whether `v`, set to `name` in YAML, names a secret kept elsewhere by what it is: only a name that ends
 /// in `secret` takes such a value, `db-password` or `stripe-api-key`. `blue-horse-key` is a
 /// passphrase.
 fn named_secret(name: &str, v: &str) -> bool {
@@ -1930,7 +2044,7 @@ fn named_secret(name: &str, v: &str) -> bool {
     words.iter().all(plain)
         && match words[..] {
             [_, last] => KINDS.contains(&last),
-            [_, a, b] | [_, _, a, b] => TWO.contains(&[a, b]),
+            [_, a, b] => TWO.contains(&[a, b]),
             _ => false,
         }
 }
@@ -2051,6 +2165,7 @@ fn config_line(line: &str, whole: bool, take: &mut dyn FnMut(&str) -> bool) -> b
             };
             let elsewhere = colon
                 && (stack_ref(value)
+                    || (whole && named_secret(name, value))
                     || (value.starts_with('!')
                         && value.contains(' ')
                         && !value.split_whitespace().any(rules::assigned_value))
@@ -2066,11 +2181,17 @@ fn config_line(line: &str, whole: bool, take: &mut dyn FnMut(&str) -> bool) -> b
             match next {
                 Next::More(r) if !value.is_empty() => {
                     let at = value.as_ptr() as usize - l.as_ptr() as usize;
+                    // Not to the end of a long line, for each value in it.
+                    let mut end = l.len().min(at + value.len() + LINE);
+                    while !l.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let from = &l[at..end];
                     let glued = !r.is_empty() && !r.starts_with([' ', '\t', ';']);
                     // `$X;hunter2` may be one value where no shell reads it.
                     let more = match real {
-                        true => goes_on(&l[at..], value.len(), whole, glued),
-                        false if glued => l[at..].split_whitespace().next(),
+                        true => goes_on(from, value.len(), whole, glued),
+                        false if glued => from.split_whitespace().next(),
                         false => None,
                     };
                     if more.is_some_and(|m| m != value && sets(name, m) && take(m)) {
@@ -2129,7 +2250,8 @@ fn stack_ref(v: &str) -> bool {
 
 /// Whether a word of the comment beside a credential's name looks like its value: 7 characters
 /// or more with letters and digits. Not the name of an algorithm or a standard, nor of another
-/// credential's variable (`GH_TOKEN2`). An address or a path counts by its parts.
+/// credential's variable (`GH_TOKEN2`). An address, or a path with digits in one part at most, counts
+/// by its parts.
 fn commented_value(w: &str) -> bool {
     const TERMS: &[&str] = &[
         "base64",
@@ -2163,7 +2285,8 @@ fn commented_value(w: &str) -> bool {
     }
     // Base64 has capitals.
     let path = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"/._-".contains(&c);
-    if w.contains('/') && w.bytes().all(path) {
+    let digits = |p: &&str| p.contains(|c: char| c.is_ascii_digit());
+    if w.contains('/') && w.bytes().all(path) && w.split('/').filter(digits).count() <= 1 {
         return w.split('/').any(commented_value);
     }
     let name = w.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -2232,7 +2355,7 @@ fn sets(name: &str, value: &str) -> bool {
     if plain && names_credential(name).is_none() {
         return false;
     }
-    !named_secret(name, value) && credential_name(name).is_some_and(|k| credential_value(value, k))
+    credential_name(name).is_some_and(|k| credential_value(value, k))
 }
 
 #[cfg(test)]
@@ -3257,18 +3380,146 @@ mod tests {
         for (rel, body) in [
             ("assets/de.json", "{\"password\": \"Passwort\"}"),
             ("src/pt-BR.json", "{\"password\": \"Senha\"}"),
-            ("src/i18n.json", "{\"password\": \"Kennwort\"}"),
+            ("src/i18n.json", "{\"new_password\": \"Kennwort\"}"),
             ("app/ja.json", "{\"password\": \"パスワード\"}"),
+            ("locales/de.json", "{\"password\": \"Passwort\"}"),
+            ("app/de.json", "{\"confirmPassword\": \"PASSWORT\"}"),
         ] {
             assert!(!says(rel, body), "{rel}: {body}");
         }
+        let small = "xkqwzplmrtyvbnhsjdfg";
+        let mixed = ["XkqWzPlmRt", "YvBnHsJdFgQw"].concat();
         for (rel, body) in [
-            ("assets/de.json", "{\"password\": \"swordfish\"}"),
-            ("assets/de.json", "{\"password\": \"Hunter2\"}"),
-            ("config/app.json", "{\"password\": \"Kennwort\"}"),
-            ("config/db.json", "{\"password\": \"Kennwort\"}"),
+            ("assets/de.json", "{\"password\": \"swordfish\"}".to_owned()),
+            ("assets/de.json", "{\"password\": \"Hunter2\"}".into()),
+            ("assets/de.json", "{\"db_password\": \"Swordfish\"}".into()),
+            ("config/app.json", "{\"password\": \"Kennwort\"}".into()),
+            ("config/db.json", "{\"password\": \"Kennwort\"}".into()),
+            ("config/strings.json", "{\"password\": \"Kennwort\"}".into()),
+            ("messages/s.json", "{\"password\": \"swordfish\"}".into()),
+            (
+                "messages/s.json",
+                format!("{{\"client_secret\": \"{small}\"}}"),
+            ),
+            ("messages/s.json", format!("{{\"api_key\": \"{small}\"}}")),
+            ("messages/s.json", format!("{{\"id_token\": \"{small}\"}}")),
+            ("en.json", format!("{{\"client_secret\": \"{mixed}\"}}")),
+            ("en.json", format!("{{\"api_key\": \"{mixed}\"}}")),
+            ("en.json", format!("{{\"password\": \"{mixed}\"}}")),
+            ("en.json", format!("{{\"token\": \"{mixed}\"}}")),
         ] {
-            assert!(says(rel, body), "{rel}: {body}");
+            assert!(says(rel, &body), "{rel}: {body}");
         }
+    }
+
+    #[test]
+    fn a_helm_template_of_a_secret_counts_only_with_a_value_written_out() {
+        for data in [
+            "data:\n  {{- range $k, $v := .Values.secrets }}\n  {{ $k }}: {{ $v | b64enc }}\n  {{- end }}\n",
+            "data:\n{{- range $k, $v := .Values.secrets }}\n  {{ $k }}: {{ $v | b64enc }}\n{{- end }}\n",
+            "data:\n  {{- toYaml .Values.data | nindent 2 }}\n",
+            "stringData:\n  url: \"postgres://{{ .Values.user }}:{{ .Values.pw }}@{{ .Values.host }}/db\"\n",
+            "stringData:\n  url: postgres://app:{{ .Values.pw }}@db:5432/app\n",
+            "stringData:\n  cfg: \"{{ .Values.a }}:{{ .Values.b }}\"\n",
+        ] {
+            assert!(!says("t/app.yaml", &format!("kind: Secret\n{data}")), "{data}");
+        }
+        let r = run();
+        for data in [
+            "stringData:\n{{- if .Values.x }}\n  config: hunter2x9\n{{- end }}\n".to_owned(),
+            "{{- if .Values.x }}\nstringData:\n  {{- if .Values.y }}\n  config: hunter2x9\n  {{- end }}\n{{- end }}\n".into(),
+            "stringData:\n  {{ .Values.name }}: hunter2x9\n".into(),
+            "stringData:\n  url: postgres://{{ .Values.user }}:hunter2@{{ .Values.host }}/db\n".into(),
+            format!("stringData:\n  url: https://{{{{ .Values.host }}}}/{r}\n"),
+            "stringData:\n  config: \"{{ .Values.a }}hunter2\"\n".into(),
+            "stringData:\n  jwt: dev-signing-secret\n".into(),
+        ] {
+            assert!(says("t/app.yaml", &format!("kind: Secret\n{data}")), "{data}");
+        }
+    }
+
+    #[test]
+    fn a_secret_manifest_is_found_however_it_is_written() {
+        for (rel, body) in [
+            ("a.yaml", "\u{feff}kind: Secret\nstringData:\n  config: hunter2x9\n"),
+            ("a.yaml", "kind: Secret\nstringData: {\n  config: hunter2x9,\n}\n"),
+            (
+                "a.yaml",
+                "{\n  \"kind\": \"Secret\",\n  \"stringData\": {\n    \"config\": \"hunter2x9\"\n  }\n}\n",
+            ),
+            (
+                "a.jsonc",
+                "{\n  // ours\n  \"kind\": \"Secret\",\n  \"stringData\": {\n    \"config\": \"hunter2x9\"\n  }\n}\n",
+            ),
+            (
+                "a.json",
+                "{\"kind\": \"ConfigMap\"}\n{\"kind\": \"Secret\", \"stringData\": {\"config\": \"hunter2x9\"}}\n",
+            ),
+        ] {
+            assert!(says(rel, body), "{body}");
+            assert!(!says(rel, &body.replace("Secret", "ConfigMap")), "{body}");
+        }
+    }
+
+    #[test]
+    fn test_output_and_notes_in_a_text_file_go() {
+        for body in [
+            "PASS: test_login\nPASS: tests/foo.sh\nPASS: 1234\n",
+            "Password: required\n",
+            "Token: authentication-token\n",
+            "Pin: 1.2.3\n",
+        ] {
+            assert!(!says("a.txt", body), "{body}");
+        }
+        for body in [
+            "* password: hunter2\n",
+            "db password: hunter2\n",
+            "Token: abcd1234efgh5\n",
+            "db_pass: hunter2\n",
+        ] {
+            assert!(says("a.txt", body), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_notebook_past_a_big_picture_is_still_read() {
+        let picture = "iVBORw0KGgo".repeat(480 << 10);
+        let body = format!(
+            "{{\n \"image/png\": \"{picture}\",\n \"source\": [\n  \"DB_PASSWORD = \\\"hunter2\\\"\\n\"\n ]\n}}\n"
+        );
+        assert!(body.len() > LINE_MAX + PIECE);
+        assert!(says("a.ipynb", &body));
+        assert!(!says("a.ipynb", &body.replace("hunter2", "")));
+    }
+
+    #[test]
+    fn names_of_secrets_only_where_yaml_sets_them_and_whole_references() {
+        for (rel, body) in [
+            ("a.sh", "JWT_SECRET=monkey-token\n"),
+            ("a.toml", "jwt_secret = \"monkey-password\"\n"),
+            ("a.yml", "client_secret: horse-battery-access-key\n"),
+            ("a.sh", "TOKEN=$(op read op://hunter2x9abcd1)\n"),
+            ("a.sh", "TOKEN=$X # ab12cd/ef34gh/ij56kl\n"),
+            (
+                "a.cs",
+                "Environment.SetEnvironmentVariable(\"DB_PASSWORD\", \"hunter2\");\n",
+            ),
+        ] {
+            assert!(says(rel, body), "{body}");
+        }
+        // Cut inside the value a tag gives: no panic.
+        let _ = says("a.yml", "password: !!str ;x\n");
+        assert!(says("a.yml", "password: !!str hunter2;x\n"));
+    }
+
+    #[test]
+    fn a_long_line_of_settings_takes_no_longer_for_each() {
+        let start = std::time::Instant::now();
+        for one in ["pass=a1;", "pass=a&&", "pass=$X;"] {
+            let line = one.repeat((128 << 10) / one.len());
+            let _ = adds("a.ini", &line, &format!("{line}x"));
+        }
+        // Minutes, were each value read to the line's end.
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 }

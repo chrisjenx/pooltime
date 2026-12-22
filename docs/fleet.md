@@ -1849,7 +1849,7 @@ with the commits, whatever it holds.
   they are. A credential the file has in the session's commit already doesn't count, wherever the
   edit moves it, nor in a file git sees as a rename of one that has it. A rename to a secret's name
   (`notes.md` to `passwords.md`) with any line added is refused as a new file of that name would be;
-  code is not. In a tracked file that is a
+  code, pictures and a JSON, YAML, TOML or XML file (`auth.yml`) are checked by what they hold. In a tracked file that is a
   secret by its name (a committed `.env.test` or `db_password.txt`; not code, pictures, documents
   or test snapshots, nor a JSON, YAML, TOML or XML file such as `locales/en/auth.json`, whose values
   are checked instead), any changed line does, but blank ones and comments.
@@ -1886,7 +1886,7 @@ What counts as a secret:
     `${VAR}`, `$VAR`, `$(command)` (one with a value written out in it, as in `$(echo …)`, counts),
     `{{ var }}` or `${{ secrets.VAR }}` (one with a default,
     `${VAR:-dev}`, counts as real), a YAML tag or alias (`!vault x`, `!Ref DBPassword2`, `*default`), the name of a
-    secret kept elsewhere (`my-tls-secret`, an `arn:aws:…`, or `db-password` where the key's name ends in
+    secret kept elsewhere (`my-tls-secret`, an `arn:aws:…`, or in YAML `db-password` where the key's name ends in
     `secret`), or exactly a stand-in word or well-known development
     default such as `changeme`, `xxxx`, `postgres`, `app` or `admin`; for a token or key, a non-number of
     12 characters or more. A command that only joins references (`$(echo -n "$USER:$PASS" | base64)`) or
@@ -1894,10 +1894,13 @@ What counts as a secret:
     (`Password=abc;one`), and a word like a value in the comment beside it counts too. The first line
     of a YAML block (`api_key: |`) counts as its value. JSON pairs (`"db_password": "…"`) and XML (`<password>…</password>`,
     `<add key="DbPassword" value="…"/>`) are read the same way, but in a translation (in a folder such as
-    `locales`, or named by its language, `de.json`, where it must start with a capital) one plain word is a label;
+    `locales`, or named by its language, `de.json`) one word with a capital at its start is the label of a
+    `password` or `new_password` field;
   - in a Kubernetes `kind: Secret` manifest, any value under `data:` or `stringData:`, whatever its key.
-    Not a certificate, a stand-in, a template or a value SOPS encrypted;
-  - in a `.txt`, a line that is only such a name and one word (`password: hunter2`);
+    Not a certificate, a stand-in, what a template fills in (`{{ .Values.x }}`, a URL without a password of
+    its own) or a value SOPS encrypted. In a manifest over 1 MiB one can be missed;
+  - in a `.txt`, a line that is only such a name and one word (`password: hunter2`; not `PASS: test_login` or
+    `password: required`);
   - in code, a notebook's (`.ipynb`) too, quoted text set to such a name (`dbPassword = "…"`,
     `define('DB_PASSWORD', '…')`, `os.Setenv("DB_PASSWORD", "…")`) with letters and digits. Code and
     documents often name a marker such as `-----BEGIN`, so there it counts only with a key after it.
