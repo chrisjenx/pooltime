@@ -7,6 +7,9 @@ They come from user feedback on pooltime itself. "Evidence" counts separate piec
 the change had shipped. The strongest rules come first: feedback after shipping counts double. A low count means the
 evidence is thin, not that the rule matters less. New feedback changes this file: update the rule it touches, or add one.
 
+The owner checks UI work themselves until reviews with no feedback have become the norm; these rules are there to get to
+that point, not to replace the look. "User" below is whoever uses the screen.
+
 "Automatic test" says whether a machine can check the rule. "Partly" means a person still has to look.
 
 ## Always
@@ -68,84 +71,84 @@ These three hold for every screen.
    - Automatic test: Yes. Assert the selection and the screen after each action.
 
 10. **Text fields are roomy and behave normally: they wrap, show a cursor, insert at it, and open the keyboard only when tapped.**
-   - Check: Screenshot with a three-line message and an image tag in the middle.
-   - Evidence: 7 (4 after shipping)
-   - Automatic test: Yes. Assert wrapping, the cursor, the insert position and that the keyboard stays closed until a tap; compare the field's width with a stored picture.
+    - Check: Screenshot with a three-line message and an image tag in the middle.
+    - Evidence: 7 (4 after shipping)
+    - Automatic test: Yes. Assert wrapping, the cursor, the insert position and that the keyboard stays closed until a tap; compare the field's width with a stored picture.
 
 11. **Show only what belongs to the open session, project or profile, and keep out internal workers, unrelated ports and rarely used switches.**
-   - Check: Screenshot: name what each row or chip has to do with what is open. No answer means it goes.
-   - Evidence: 5 (4 after shipping)
-   - Automatic test: Partly. Test that internal workers and other profiles never appear; relevance needs a person.
+    - Check: Screenshot: name what each row or chip has to do with what is open. No answer means it goes.
+    - Evidence: 5 (4 after shipping)
+    - Automatic test: Partly. Test that internal workers and other profiles never appear; relevance needs a person.
 
 12. **The first screen leads with what needs the user, never hides live sessions behind "more", and keeps the rest one quiet step away.**
-   - Check: Screenshot with many sessions: everything in the top half is either waiting for the user or running.
-   - Evidence: 8 (1 after shipping)
-   - Automatic test: Partly. Test the group order and that live rows never fold; focus needs a person.
+    - Check: Screenshot with many sessions: everything in the top half is either waiting for the user or running.
+    - Evidence: 8 (1 after shipping)
+    - Automatic test: Partly. Test the group order and that live rows never fold; focus needs a person.
 
 13. **Text, answers and edits in progress survive an error, a switch of session or app, and an update from elsewhere.**
-   - Check: Recording: type, leave, come back; type, make it fail; type a name while it changes on another device.
-   - Evidence: 4 (4 after shipping)
-   - Automatic test: Yes. Assert the text is still there after each.
+    - Check: Recording: type, leave, come back; type, make it fail; type a name while it changes on another device.
+    - Evidence: 4 (4 after shipping)
+    - Automatic test: Yes. Assert the text is still there after each.
 
 14. **A question shows in full with real choices and readable formatting, takes the composer's place, and leaves the conversation in view.**
-   - Check: Screenshot with a long question, four choices and the keyboard open.
-   - Evidence: 4 (4 after shipping)
-   - Automatic test: Yes. Assert each choice can be picked, text typed elsewhere is never taken as the answer, and part of the transcript stays visible.
+    - Check: Screenshot with a long question, four choices and the keyboard open.
+    - Evidence: 4 (4 after shipping)
+    - Automatic test: Yes. Assert each choice can be picked, text typed elsewhere is never taken as the answer, and part of the transcript stays visible.
 
 15. **Notify once, on one channel, only when the user must act, and never about the session already on screen.**
-   - Check: Screenshot of every device after one event, with the app open and closed.
-   - Evidence: 4 (4 after shipping)
-   - Automatic test: Yes. Count messages per event for each mix of channels and app state.
+    - Check: Screenshot of every device after one event, with the app open and closed.
+    - Evidence: 4 (4 after shipping)
+    - Automatic test: Yes. Count messages per event for each mix of channels and app state.
 
 16. **Every input offers the same completions for mentions, commands and files, wherever the cursor is.**
-   - Check: Screenshot of the suggestions in each input, at the start and in the middle of the text.
-   - Evidence: 5 (3 after shipping)
-   - Automatic test: Yes. Run the same completion test on every input.
+    - Check: Screenshot of the suggestions in each input, at the start and in the middle of the text.
+    - Evidence: 5 (3 after shipping)
+    - Automatic test: Yes. Run the same completion test on every input.
 
 17. **Clicks, taps and gestures work the first time, do exactly one thing, and leave text selectable.**
-   - Check: Recording: click a row in an unfocused window, drag to select text, swipe once.
-   - Evidence: 6 (2 after shipping)
-   - Automatic test: Yes. Send the events and assert one result each.
+    - Check: Recording: click a row in an unfocused window, drag to select text, swipe once.
+    - Evidence: 6 (2 after shipping)
+    - Automatic test: Yes. Send the events and assert one result each.
 
 18. **Colour carries one meaning: status colours match the wrapped tool, and a user's own session or project colour is easy to see.**
-   - Check: Screenshot of the list from arm's length: sort the sessions by colour.
-   - Evidence: 6 (2 after shipping)
-   - Automatic test: Partly. Test the colour of each state; visibility needs a person.
+    - Check: Screenshot of the list from arm's length: sort the sessions by colour.
+    - Evidence: 6 (2 after shipping)
+    - Automatic test: Partly. Test the colour of each state; visibility needs a person.
 
 19. **Titles, code and content are readable: titles are not cut to a few words, code scrolls instead of wrapping, nothing is clipped at an edge.**
-   - Check: Screenshots with a long title and a long code line, at normal and double text size.
-   - Evidence: 3 (3 after shipping)
-   - Automatic test: Yes. Stored pictures at both text sizes, plus a check for clipped text.
+    - Check: Screenshots with a long title and a long code line, at normal and double text size.
+    - Evidence: 3 (3 after shipping)
+    - Automatic test: Yes. Stored pictures at both text sizes, plus a check for clipped text.
 
 20. **Layouts use the space they have: phone, unfolded and wide screens each get their own, and navigation never narrows the content.**
-   - Check: Screenshots of the same session on a phone, unfolded and on a tablet.
-   - Evidence: 3 (3 after shipping)
-   - Automatic test: Yes. Stored pictures at each size.
+    - Check: Screenshots of the same session on a phone, unfolded and on a tablet.
+    - Evidence: 3 (3 after shipping)
+    - Automatic test: Yes. Stored pictures at each size.
 
 21. **A reply reaches a sleeping session and wakes it, and the screen shows at once that it was accepted.**
-   - Check: Recording: reply to a sleeping session; something changes within a second.
-   - Evidence: 4 (2 after shipping)
-   - Automatic test: Yes. Send to a stopped session and assert it wakes and the reply shows straight away.
+    - Check: Recording: reply to a sleeping session; something changes within a second.
+    - Evidence: 4 (2 after shipping)
+    - Automatic test: Yes. Send to a stopped session and assert it wakes and the reply shows straight away.
 
 22. **Say what an action will affect before it runs: which machine, project, account and model.**
-   - Check: Screenshot of the prompt before sending: the target is next to where you type.
-   - Evidence: 4 (2 after shipping)
-   - Automatic test: Partly. Test that the target is shown and correct; clear wording needs a person.
+    - Check: Screenshot of the prompt before sending: the target is next to where you type.
+    - Evidence: 4 (2 after shipping)
+    - Automatic test: Partly. Test that the target is shown and correct; clear wording needs a person.
 
 23. **Running work is visible, background work included, with a live sign and a way to see what is running.**
-   - Check: Recording of a session with one background job and no text output.
-   - Evidence: 3 (2 after shipping)
-   - Automatic test: Partly. Test that the sign and the list appear; whether it reads as alive needs a person.
+    - Check: Recording of a session with one background job and no text output.
+    - Evidence: 3 (2 after shipping)
+    - Automatic test: Partly. Test that the sign and the list appear; whether it reads as alive needs a person.
 
 24. **Leaving a view never stops the work in it, and stopping or deleting is never a single swipe.**
-   - Check: Recording: leave a running session, then check it is still running.
-   - Evidence: 2 (2 after shipping)
-   - Automatic test: Yes. Assert the work continues after leaving, and that no single gesture ends a session.
+    - Check: Recording: leave a running session, then check it is still running.
+    - Evidence: 2 (2 after shipping)
+    - Automatic test: Yes. Assert the work continues after leaving, and that no single gesture ends a session.
 
 25. **A dropped connection stays in place: sessions remain listed as offline and an open one reconnects by itself.**
-   - Check: Recording: cut the network for ten seconds with a session open.
-   - Evidence: 2 (2 after shipping)
-   - Automatic test: Yes. Drop the connection in a test and assert the same screen, then a reconnect.
+    - Check: Recording: cut the network for ten seconds with a session open.
+    - Evidence: 2 (2 after shipping)
+    - Automatic test: Yes. Drop the connection in a test and assert the same screen, then a reconnect.
 
 ## An example
 
