@@ -565,8 +565,8 @@ pub struct CardLines {
     pub keep: Option<(usize, usize)>,
     /// The lines of each answer: none is broken off at the end of a screen.
     pub whole: Vec<(usize, usize)>,
-    /// How many of the last lines stay on screen however long the rest is.
-    pub pinned: usize,
+    /// The lines that stay on screen under the rest, however long that is; the y/n is the last.
+    pub pinned: Vec<(usize, usize)>,
     /// Where the cursor is (line, column), in what is being typed.
     pub cursor: Option<(usize, usize)>,
 }
@@ -593,6 +593,42 @@ impl CardLines {
             l.line += at;
             l
         }));
+    }
+
+    /// Take the title (the first line) and the pinned lines out, for a screen of `rows`. One too
+    /// small for them has the y/n alone.
+    pub fn unpin(&mut self, rows: usize) -> (Option<CardLines>, Vec<Line<'static>>) {
+        // The rows that say how much is cut, and some of the text.
+        const REST: usize = 4;
+        let mut pins = std::mem::take(&mut self.pinned);
+        let Some(yn) = pins.last().copied() else {
+            return (None, Vec::new());
+        };
+        let of = |pins: &[(usize, usize)]| pins.iter().map(|(a, b)| b - a).sum::<usize>();
+        if 1 + of(&pins) + REST > rows {
+            pins = vec![yn];
+        }
+        let titled = 1 + of(&pins) + REST <= rows;
+        let mut out = Vec::new();
+        for (from, end) in pins.into_iter().rev() {
+            out.splice(0..0, self.lines.drain(from..end));
+        }
+        let title = titled.then(|| {
+            let (own, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.links)
+                .into_iter()
+                .partition(|l| l.line == 0);
+            rest.iter_mut().for_each(|l| l.line -= 1);
+            self.links = rest;
+            CardLines {
+                lines: vec![self.lines.remove(0)],
+                links: own,
+                ..CardLines::default()
+            }
+        });
+        let up = usize::from(titled);
+        let len = self.lines.len();
+        self.keep = (self.keep).map(|(from, end)| (from.saturating_sub(up), end.min(len)));
+        (title, out)
     }
 
     /// The lines to have in sight on a screen of `rows`: those of [`CardLines::keep`], but where

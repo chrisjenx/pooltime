@@ -2596,7 +2596,8 @@ sends nothing. When what is asked changes while you answer, the decision's title
 `enter` does nothing for 400 ms.
 
 What you gave and did not send stays with its decision when you move on, leave the page or the mode, or when the
-lists change (`2 answers, not sent`, `your words, not sent`). Ticks go when the decision closes, your words never do;
+lists change (`2 answers, not sent`, `your words, not sent`; one that was sent and did not arrive says `2 answers came
+back`, or why). Ticks go when the decision closes, your words never do;
 quitting prints them. `esc` on words that are not sent says so, and a second one leaves the page with the words kept.
 
 **Words to a session.** `space` on a session's row (under Working, say) writes to that session: the footer names it, and
@@ -2605,7 +2606,8 @@ the words are held like an answer.
 **New work.** The line at the bottom of a project's page (and of its cards) belongs to that project. `/` writes on it, and
 `enter` starts a new session there with the words as its task, in the page's profile, on the machine an
 `@machine` names, `ctrl+o` chose or the fleet picks. The footer says so before (`enter start a new session in
-acme/shop-app, on any machine`), and `started in acme/shop-app, on mini-1 · under Working` after; with several profiles
+acme/shop-app, on any machine`; in less room `enter start in acme/shop-app, any machine`, then without the machine, and
+`esc back` always stays), and `started in acme/shop-app, on mini-1 · under Working` after; with several profiles
 on screen both name the page's (`acme/shop-app (Personal)`). Any other `@word` is part of
 the task, so the line never starts work in another project, and where the profile can't be honoured it starts nothing. The words
 stay on their project's line until they are started, and come back to it when the start fails. A page of sessions with no
@@ -2625,11 +2627,13 @@ built from several questions. It asks when:
   (or the judge held the item for the screen).
 
 An answer that declines asks as well: "No" lets it happen where the question was "Any objection?". Words you type
-yourself never ask.
+yourself never ask; a tick does also when it goes as further words, since the answer before it did arrive after all.
 
 The y/n is the last line of the decision, right under the answers as they go out, and no other key acts while it
-asks. Answers longer than the screen show from their first line, `↑` `↓` scroll them, and the y/n stays in sight under
-how much is left (`↓ 6 more lines`). It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`
+asks. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
+y/n stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed are
+ever cut when it comes: what is ticked further on, and a question that goes without an answer, stay above the y/n.
+It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`
 goes back to the answers as they were.
 
 **No key sends more than one answer**, and none agrees to more than one. After the cursor moved on by
@@ -2820,8 +2824,9 @@ next question without an answer (the footer says `enter next question`) and send
 In the reply they follow the question's label word for word (`Size: as wide as the text`).
 When the questions change while you answer (a new look at the item), an answer stays only where the question and its
 answers are the same. Words to one that is no longer asked are kept beside it (`Kept "…" for "Size", no longer
-asked · not sent`), also after the rest was sent (`your words kept`): they go only when you put them in what you write
-(`ctrl+y`), clear them, or it is asked again. A y/n that was open is called off.
+asked · space then ctrl+y puts it in`), also after the rest was sent (`1 kept, not sent`): they go only when you put them
+in what you write, clear them (`ctrl+c`, which leaves an answer that came back alone), or it is asked again.
+A y/n that was open is called off.
 The same key counts again after 250 ms. After a press that came too fast, every key that answers is
 ignored until you pause for as long, and the footer says so: what you typed on was meant for a later
 question. A key held down answers two at most and never sends. `backspace` goes back one and keeps the

@@ -255,7 +255,7 @@ impl App {
             }
         } else {
             let right = match &b.rec {
-                _ if shown.reply.answers() > 0 || shown.writing => Vec::new(),
+                _ if shown.reply.answers() > 0 || shown.writing || shown.noting => Vec::new(),
                 Rec::Open => key("tab", "open"),
                 Rec::Keep => key("tab", "keep"),
                 Rec::NoLean(_) | Rec::Parts => look,
@@ -289,7 +289,7 @@ impl App {
             let from = out.keep.map_or(out.len(), |(from, _)| from);
             let reply = out.len();
             self.asked_lines(&mut out, f.indent, f.edge);
-            out.pinned = out.len() - reply;
+            out.pinned.push((reply, out.len()));
             out.keep = Some((from, out.len()));
         }
         if let Some(why) = why.take() {
@@ -454,6 +454,7 @@ impl App {
                 _ if on => (lavender, said),
                 _ => (lavender, Style::new()),
             };
+            let num = if shown.noting { grey } else { num };
             let mark = if picked == Some(n) && !own {
                 "✓".to_owned()
             } else {

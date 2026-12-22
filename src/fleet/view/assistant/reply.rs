@@ -179,6 +179,11 @@ impl Reply {
         self.of.iter().any(|g| g.typed().is_some())
     }
 
+    /// How many questions have the owner's own words, kept ones too.
+    pub fn words(&self) -> usize {
+        self.of.iter().filter(|g| g.typed().is_some()).count()
+    }
+
     pub fn has_typed(&self) -> bool {
         self.asked().iter().any(|g| g.typed().is_some())
     }
@@ -320,6 +325,8 @@ pub(super) struct Shown {
     pub waiting: bool,
     /// Words are being typed at the marked question.
     pub writing: bool,
+    /// The note of a "that was wrong" is being typed: no number or `tab` answers.
+    pub noting: bool,
     /// The y/n under them, while it is asked.
     pub asked: bool,
 }
@@ -579,6 +586,7 @@ impl App {
         Shown {
             waiting: waiting.is_some(),
             writing,
+            noting: st.compose.as_ref().is_some_and(|c| c.id == i.id),
             asked: st.confirm.as_ref().is_some_and(|c| c.id == i.id),
             reply,
         }

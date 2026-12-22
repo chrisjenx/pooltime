@@ -327,6 +327,21 @@ fn with_several_profiles_on_screen_the_line_names_its_own() {
     on_line(&mut a, "add gift cards");
     let whole = "enter start a new session in acme/shop-app (Personal), on any machine";
     assert!(footer(&a).starts_with(whole), "{}", footer(&a));
+    // Where there is less room the way out stays: the sentence gets shorter, then the machine goes.
+    let foot = |a: &App, w| a.assistant_footer(w);
+    assert_eq!(
+        foot(&a, 80),
+        "enter start in acme/shop-app (Personal), any machine · esc back"
+    );
+    assert_eq!(
+        foot(&a, 60),
+        "enter start in acme/shop-app (Personal) · esc back"
+    );
+    for w in 24..140 {
+        let foot = foot(&a, w);
+        assert!(foot.contains("esc back"), "{w}: {foot}");
+        assert!(foot.chars().count() + 3 <= w, "{w}: {foot}");
+    }
     // The header leaves a version out before it cuts one.
     let text = screen(&a, 80, 24);
     assert!(text.contains("All profiles · pooltime v"), "{text}");
@@ -429,4 +444,23 @@ fn completions_where_words_are_typed() {
 fn say(a: &mut App, text: &str) {
     ch(a, ' ');
     type_text(a, text);
+}
+
+/// While a note is typed its item's numbers and `tab` are text.
+#[test]
+fn a_note_takes_the_keys_from_the_answers() {
+    use crate::fleet::view::ui::{GREY, LAVENDER};
+    let mut v = taste(1, "one", "The red kettle");
+    v["kind"] = json!("would_reply");
+    v["reply"] = json!("The red kettle");
+    let mut a = paged(home(vec![v, ask(2, "two", "B?")]));
+    let number = |a: &App| fg_at(&rendered(a, 120, 40), "1  The red").0;
+    assert_eq!(number(&a), LAVENDER);
+    assert!(screen(&a, 120, 40).contains("tab agree"));
+    ch(&mut a, 'w');
+    assert_eq!(footer(&a), "enter mark it wrong · esc drop it");
+    assert_eq!(number(&a), GREY);
+    assert!(!screen(&a, 120, 40).contains("tab agree"));
+    press(&mut a, KeyCode::Esc);
+    assert_eq!(number(&a), LAVENDER);
 }

@@ -449,7 +449,7 @@ fn a_returned_answer_is_at_its_questions() {
     row_with(&lines, "2 answers kept");
     row_with(&lines, "not sent: one has moved on");
     row_with(&lines, "1 not sent");
-    row_with(&lines_of(&a, 80, 24), "2 answers, not sent · 12m");
+    row_with(&lines_of(&a, 80, 24), "2 answers came back · 12m");
     press(&mut a, KeyCode::Up);
     assert_eq!(text_of(&a), all);
     let lines = lines_of(&a, 120, 40);
@@ -600,7 +600,7 @@ fn an_answer_never_lands_under_another_question() {
     press(&mut a, KeyCode::Esc);
     let lines = lines_of(&a, 120, 40);
     let at = row_with(&lines, "    Kept       my own y");
-    assert!(lines[at + 1].contains("for \"Y\", no longer asked · not sent"));
+    assert!(lines[at + 1].contains("for \"Y\", no longer asked · space then ctrl+y"));
     // Put in by hand where the owner writes, they are kept once.
     press(&mut a, KeyCode::Esc);
     let mut a = half();
@@ -876,7 +876,7 @@ fn words_whose_question_went_outlive_the_answer_that_is_sent() {
     // Taken back or sent, they are still there.
     a.assistant_sent(1, Instant::now());
     let lines = lines_of(&a, 120, 40);
-    row_with(&lines, "your words kept");
+    row_with(&lines, "· 1 kept, not sent");
     press(&mut a, KeyCode::Up);
     row_with(&lines_of(&a, 120, 40), "wait for the audit");
     let said = a.assistant_unsent();
@@ -1741,4 +1741,85 @@ fn the_yn_shows_the_answers_from_their_first_line() {
     let text = screen(&a, 80, 16);
     let first = text.contains("✓ 1 of 2   Merge #12") && text.contains("line 1.");
     assert!(first, "{text}");
+}
+
+#[test]
+fn at_a_long_yn_the_title_stays_and_the_rows_say_how_much_is_cut() {
+    let mut a = long_yn(24);
+    later(&mut a, KeyCode::Enter);
+    let lines = lines_of(&a, 80, 24);
+    let title = row_with(&lines, "❯ Merge and lid");
+    row_with(&lines, "↑ more");
+    assert!(lines[title + 1].contains("✓ 1 of 2"), "{lines:#?}");
+    press(&mut a, KeyCode::Down);
+    let lines = lines_of(&a, 80, 24);
+    let title = row_with(&lines, "❯ Merge and lid");
+    assert!(lines[title + 1].ends_with("↑ 1 line"), "{lines:#?}");
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Down);
+    let lines = lines_of(&a, 80, 24);
+    let title = row_with(&lines, "❯ Merge and lid");
+    assert!(lines[title + 1].ends_with("↑ 3 lines"), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains(" above")), "{lines:#?}");
+    row_with(&lines, "y merge and send · n cancel");
+}
+
+/// Only typed lines are ever below the fold at the y/n: what is ticked at a later question, and
+/// that one goes without an answer, stay in sight.
+#[test]
+fn a_long_yn_never_hides_what_is_ticked_further_on() {
+    let mut v = two_things(1, "one");
+    v["brief"]["parts"].as_array_mut().unwrap().reverse();
+    add_box(&mut v);
+    for box_ in [true, false] {
+        let mut a = paged(home(vec![v.clone(), ask(2, "two", "B?")]));
+        a.width = 80;
+        a.page = 15;
+        ch(&mut a, ' ');
+        a.paste(&long_text(24), Instant::now());
+        later(&mut a, KeyCode::Enter);
+        later(&mut a, KeyCode::Tab);
+        if box_ {
+            later(&mut a, KeyCode::Char('2'));
+        }
+        later(&mut a, KeyCode::Enter);
+        assert!(a.assistant.confirming(), "{}", screen(&a, 80, 24));
+        let mut seen = std::collections::BTreeSet::new();
+        for n in 0..40 {
+            let text = screen(&a, 80, 24);
+            assert!(text.contains("✓ 2 of 3   Merge #12"), "{n} {text}");
+            let last = match box_ {
+                true => "✓ 3 of 3   Box: B.",
+                false => "goes without an answer",
+            };
+            assert!(text.contains(last), "{n} {text}");
+            assert!(text.contains("n cancel"), "{n} {text}");
+            seen.extend((1..=24).filter(|n| text.contains(&format!("line {n}."))));
+            press(&mut a, KeyCode::Down);
+        }
+        assert_eq!(seen.len(), 24, "{seen:?}");
+        // Too small for all of them, the y/n stays.
+        for h in 13..24 {
+            let text = screen(&a, 80, h);
+            assert!(text.contains("n cancel"), "{h} {text}");
+        }
+    }
+}
+
+#[test]
+fn kept_words_say_the_keys_that_put_them_in() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "no");
+    reread(&mut a, vec![calm_less(1, "one"), ask(2, "two", "B?")]);
+    press(&mut a, KeyCode::Esc);
+    row_with(
+        &lines_of(&a, 120, 40),
+        "for \"Photo\", no longer asked · space then ctrl+y puts it in",
+    );
+    // `space` is text there.
+    say(&mut a, "x");
+    row_with(
+        &lines_of(&a, 120, 40),
+        "for \"Photo\", no longer asked · ctrl+y puts it in",
+    );
 }

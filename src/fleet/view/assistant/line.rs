@@ -11,6 +11,7 @@ use super::page::fit_keys;
 use super::{App, Field, State, ViewMode, OWN_MOVE_FOR};
 use crate::fleet::view::app::{Action, ANY_MACHINE};
 use crate::fleet::view::input::Input;
+use crate::fleet::view::model::truncate;
 
 impl State {
     /// Whether the line is being written.
@@ -139,15 +140,24 @@ impl App {
         let place = self.destination().place;
         let place = place.as_deref().unwrap_or(ANY_MACHINE);
         let (project, of) = (&key.1, self.line_of(&key));
-        let keys = vec![
-            (
-                format!("enter start a new session in {project}{of}, on {place}"),
-                0,
-            ),
-            ("ctrl+o machine".into(), 3),
-            ("esc back".into(), 1),
-            ("ctrl+c clear".into(), 2),
+        const BACK: &str = "esc back";
+        let room = width.saturating_sub(3);
+        let left = room.saturating_sub(BACK.len() + 3);
+        // The way out stays: the sentence gets shorter, then the machine goes.
+        let short = format!("enter start in {project}{of}");
+        let enter = [
+            format!("enter start a new session in {project}{of}, on {place}"),
+            format!("{short}, {place}"),
         ];
-        fit_keys(keys, width.saturating_sub(3))
+        let enter = (enter.into_iter())
+            .find(|t| t.chars().count() <= left)
+            .unwrap_or_else(|| truncate(&short, left));
+        let keys = vec![
+            (enter, 0),
+            ("ctrl+o machine".into(), 2),
+            (BACK.into(), 0),
+            ("ctrl+c clear".into(), 1),
+        ];
+        fit_keys(keys, room)
     }
 }

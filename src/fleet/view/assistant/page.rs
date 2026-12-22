@@ -1675,11 +1675,13 @@ impl App {
             .iter()
             .position(|b| b.sel.is_some() && b.sel == p.cursor)
             .unwrap_or(0);
-        // The y/n stays in sight under a reply that is longer than the screen.
-        let mut pinned = Vec::new();
+        // At a reply that is longer than the screen the decision's title stays above it, and
+        // under it what is ticked further on and the y/n.
+        let (mut title, mut pinned) = (None, Vec::new());
         if let Some(b) = blocks.get_mut(at).filter(|b| b.out.len() >= room) {
-            pinned = b.out.lines.split_off(b.out.len() - b.out.pinned);
-            room = room.saturating_sub(pinned.len()).max(1);
+            (title, pinned) = b.out.unpin(room);
+            let taken = pinned.len() + usize::from(title.is_some());
+            room = room.saturating_sub(taken).max(1);
         }
         let tall = |b: &[Block]| b.iter().map(|b| b.out.len()).sum::<usize>();
         let less = room.saturating_sub(1).max(1);
@@ -1689,9 +1691,7 @@ impl App {
         let wanted = match (p.scroll, keep) {
             (Some(scroll), _) => scroll,
             // The whole reply is to be read: from its first line.
-            (None, Some((from, end))) if !pinned.is_empty() => {
-                from.min(end.saturating_sub(pinned.len() + less))
-            }
+            (None, Some((from, end))) if !pinned.is_empty() => from.min(end.saturating_sub(less)),
             (None, Some((_, end))) if end > less => end - less,
             _ => 0,
         };
@@ -1719,10 +1719,24 @@ impl App {
         d.at = scroll;
         d.step = less.saturating_sub(1).max(1);
         let above = count(&blocks[..from]);
-        if above > 0 {
+        // Lines of the reply itself.
+        let cut = match keep.filter(|_| !pinned.is_empty()) {
+            Some((from, _)) => scroll.saturating_sub(from),
+            None => 0,
+        };
+        let s = if cut == 1 { "" } else { "s" };
+        if cut > 0 {
+            if let Some(t) = title.take() {
+                d.block(t, p.cursor.as_ref());
+            }
+            d.line(mark(format!("↑ {cut} line{s}")), None);
+        } else if above > 0 {
             d.line(mark(format!("↑ {above} above")), None);
         } else if scroll > 0 {
             d.line(mark("↑ more".into()), None);
+        }
+        if let Some(t) = title {
+            d.block(t, p.cursor.as_ref());
         }
         let below = count(&blocks[to..]);
         let more = to < blocks.len();
@@ -2003,10 +2017,9 @@ impl App {
                     } else {
                         " · u take it back"
                     };
-                    let kept = if self.assistant.has_words(*id) {
-                        " · your words kept"
-                    } else {
-                        ""
+                    let kept = match self.assistant.replies.get(id).map_or(0, Reply::words) {
+                        0 => String::new(),
+                        n => format!(" · {n} kept, not sent"),
                     };
                     let after = 3
                         + tail.chars().count()
@@ -2214,7 +2227,7 @@ impl App {
         if asked {
             let yn = out.len();
             self.asked_lines(out, INDENT, edge);
-            out.pinned = out.len() - yn;
+            out.pinned.push((yn, out.len()));
         }
         if out.len() > from {
             out.keep = Some((from, out.len()));
@@ -2390,7 +2403,11 @@ impl App {
         let unsent = match returned.filter(|r| r.unconfirmed) {
             // It may have arrived: that is what is said.
             Some(r) => Some(r.said()),
-            None => count.as_ref().map(|c| format!("{c}, not sent")),
+            // One that never went is told from one that came back.
+            None => count.as_ref().map(|c| match returned {
+                Some(_) => format!("{c} came back"),
+                None => format!("{c}, not sent"),
+            }),
         };
         let whole = self.assistant_whole_title(i, now_ms);
         let row = |title: &str, right: Vec<Span<'static>>| {

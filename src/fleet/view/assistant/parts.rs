@@ -215,8 +215,10 @@ pub(super) fn part_lines(
             .map(|(n, _)| n)
     });
     let all = out.len();
+    let mut long = false;
     for (n, p) in b.parts.iter().enumerate() {
         let from = out.len();
+        let typed = r.typed(n).is_some();
         // While y/n is asked, only what goes out: nothing answers a question then.
         let on = r.at == Some(n) && !shown.asked && !shown.waiting;
         let number = |mark: &str, style: Style| {
@@ -249,6 +251,11 @@ pub(super) fn part_lines(
                 }
             }
             out.whole.push((from, out.len()));
+            // Only typed lines are ever out of sight when the y/n comes.
+            if shown.asked && long && !typed {
+                out.pinned.push((from, out.len()));
+            }
+            long |= typed;
             continue;
         }
         let picked = r.of[n].ticked().filter(|_| r.typed(n).is_none());
@@ -297,6 +304,9 @@ pub(super) fn part_lines(
             }
         }
         if shown.asked {
+            if long {
+                out.pinned.push((from, out.len()));
+            }
             continue;
         }
         // The answers, as many to a line as fit; none is ever cut: it is what is sent.
@@ -462,6 +472,11 @@ pub(super) fn note_lines(out: &mut CardLines, text: &Input, place: &Place) {
 
 /// The words of `r` whose question is no longer asked. `writing`: the owner is at one of them.
 pub(super) fn gone_lines(out: &mut CardLines, r: &Reply, writing: bool, place: &Place) {
+    // While words are typed `space` is one of them.
+    let keys = match writing {
+        true => "ctrl+y puts it in",
+        false => "space then ctrl+y puts it in",
+    };
     let room = place.edge.saturating_sub(place.text).max(8);
     let asked = r.asked().len();
     for (n, g) in r.of.iter().enumerate().skip(asked) {
@@ -475,16 +490,12 @@ pub(super) fn gone_lines(out: &mut CardLines, r: &Reply, writing: bool, place: &
             ),
             (Some(q), _) => (
                 "Kept",
-                format!(
-                    "for \"{}\", no longer asked · not sent · while you write, ctrl+y puts it in",
-                    q.label
-                ),
+                format!("for \"{}\", no longer asked · {keys}", q.label),
                 GREY,
             ),
             _ => (
                 "Kept",
-                "from before it asked several things · not sent · while you write, ctrl+y puts it in"
-                    .to_owned(),
+                format!("from before it asked several things · {keys}"),
                 GREY,
             ),
         };
