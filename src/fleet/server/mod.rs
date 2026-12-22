@@ -67,6 +67,8 @@ pub struct Settings {
     pub uploads: Option<uploads::UploadSettings>,
     /// `[fleet.weights]` as the server started.
     pub weights: placement::Weights,
+    /// `[fleet] start_on` as the server started.
+    pub start_on: crate::fleet::proto::StartOn,
     /// `fleet.db`, where what projects cost is sampled for weight suggestions. `None`: none.
     pub fleet_db: Option<PathBuf>,
     /// The pool's paths, whose `config.toml` holds `[fleet.weights]` (re-read when it changes,
@@ -241,6 +243,7 @@ impl Default for Settings {
             assistant_dir: None,
             uploads: None,
             weights: placement::Weights::new(),
+            start_on: Default::default(),
             fleet_db: None,
             config: None,
             join: None,
@@ -470,6 +473,7 @@ impl FleetState {
             });
         let mut registry = Registry::new(settings.stale_after);
         registry.set_weights(settings.weights.clone());
+        registry.set_start_on(settings.start_on);
         let weight_store = settings.fleet_db.as_deref().and_then(|db| {
             weights::WeightStore::open(db)
                 .map_err(|e| {
@@ -495,7 +499,8 @@ impl FleetState {
         let weights_file = weights::WeightsFile::new(
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
-        );
+        )
+        .starting_on(settings.start_on);
         if uploads.is_some() {
             registry.advertise(crate::fleet::proto::server_capability::UPLOADS);
         }
@@ -634,20 +639,42 @@ impl FleetState {
             .as_ref()
             .context("this fleet server has no config.toml to write")?;
         weights::write(paths, project, weight)?;
-        let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
-        f.forget();
-        let (w, _) = f.current();
-        self.registry().set_weights(w.clone());
+        self.reread_config();
         Ok(())
     }
 
-    /// Bring the registry's project weights up to date with `config.toml`.
+    /// Set `[fleet] start_on` in `config.toml` and use it at once.
+    pub fn set_start_on(&self, on: crate::fleet::proto::StartOn) -> anyhow::Result<()> {
+        let paths = self
+            .settings
+            .config
+            .as_ref()
+            .context("this fleet server has no config.toml to write")?;
+        weights::write_start_on(paths, on)?;
+        self.reread_config();
+        self.bump();
+        Ok(())
+    }
+
+    /// [`FleetState::refresh_weights`] of a file just written, whatever its modification time.
+    fn reread_config(&self) {
+        self.weights_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget();
+        self.refresh_weights();
+    }
+
+    /// Bring the registry's project weights and `start_on` up to date with `config.toml`.
     pub fn refresh_weights(&self) {
         let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
         let (w, changed) = f.current();
         if changed {
-            tracing::info!(projects = w.len(), "fleet weights reloaded");
-            self.registry().set_weights(w.clone());
+            tracing::info!(projects = w.len(), "fleet weights and start_on reloaded");
+            let w = w.clone();
+            let mut reg = self.registry();
+            reg.set_weights(w);
+            reg.set_start_on(f.start_on());
         }
     }
 
@@ -1248,6 +1275,7 @@ impl Hosted {
                     fleet_dir,
                 ))),
                 weights: crate::config::weight_map(&cfg.weights),
+                start_on: cfg.start_on,
                 fleet_db: Some(fleet_dir.join("fleet.db")),
                 sync_dir: Some(fleet_dir.to_path_buf()),
                 mcp_dir: Some(fleet_dir.to_path_buf()),

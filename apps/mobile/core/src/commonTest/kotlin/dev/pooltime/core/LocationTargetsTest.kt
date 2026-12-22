@@ -6,6 +6,7 @@ import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.proto.effectiveLocation
 import dev.pooltime.core.sessions.NewSessionRequest
 import dev.pooltime.core.sessions.Targets
+import dev.pooltime.core.sessions.defaultLocation
 import dev.pooltime.core.sessions.locationChoices
 import dev.pooltime.core.sessions.pickRepo
 import dev.pooltime.core.sessions.repoChoices
@@ -62,6 +63,18 @@ class LocationTargetsTest {
         assertEquals("remote", machine("a", null).effectiveLocation)
         assertEquals("remote", machine("a", "elsewhere").effectiveLocation)
         assertEquals("local", machine("a", "local").effectiveLocation)
+    }
+
+    @Test
+    fun theDefaultIsALocationOnlyInAFleetWithBoth() {
+        assertEquals("remote", defaultLocation(fleet.copy(startOn = "remote")))
+        assertEquals("local", defaultLocation(fleet.copy(startOn = "local")))
+        // Offline ones count: the session then starts on another machine.
+        val asleep = fleet.copy(startOn = "remote", machines = listOf(fleet.machines[0], fleet.machines[1].copy(online = false)))
+        assertEquals("remote", defaultLocation(asleep))
+        // `any`, an older server, a value this app doesn't know, and a fleet all at one place.
+        for (on in listOf("any", null, "moon")) assertEquals(null, defaultLocation(fleet.copy(startOn = on)))
+        assertEquals(null, defaultLocation(Snapshot(machines = listOf(machine("mini-1", null, "app")), startOn = "remote")))
     }
 
     @Test

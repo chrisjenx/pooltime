@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.sessions.NO_PROJECT
+import dev.pooltime.core.sessions.targetLocation
 import dev.pooltime.core.vm.NewSessionViewModel
 import dev.pooltime.ui.components.Gap
 import dev.pooltime.ui.components.rememberHaptics
@@ -117,13 +118,12 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
             Gap(12)
             Picker(
                 label = "Machine",
-                value = ui.machine?.let { m -> if (m in ui.locations) "Any ${m.removePrefix("@")} machine" else m }
-                    ?: "Automatic (most headroom)",
-                options = (
-                    listOf("Automatic (most headroom)" to null) +
-                        ui.locations.map { "Any ${it.removePrefix("@")} machine" to it } +
-                        ui.machines.filter { it.online && it.canDispatch }.map { it.name to it.name }
-                    ).map { (text, v) -> PickerOption(text, v) },
+                value = ui.machine?.let(::placeLabel) ?: defaultLabel(ui.defaultPlace),
+                options = listOf(
+                    PickerOption<String?>(defaultLabel(ui.defaultPlace), null, if (ui.defaultOffline) "none online: starts on another machine" else null),
+                ) +
+                    ui.locations.filter { it != ui.defaultPlace }.map { PickerOption<String?>(placeLabel(it), it) } +
+                    ui.machines.filter { it.online && it.canDispatch }.map { PickerOption<String?>(it.name, it.name) },
                 onPick = vm::setMachine,
             )
             // Only where the server and the machine's agent take a profile, and there is a choice.
@@ -188,6 +188,12 @@ fun NewSessionScreen(onClose: () -> Unit, onStarted: (dev.pooltime.core.vm.Start
         }
     }
 }
+
+/** `Any remote machine` for `@remote`, or a machine's name. */
+private fun placeLabel(machine: String): String = targetLocation(machine)?.let { "Any $it machine" } ?: machine
+
+/** What the Machine picker says with nothing picked: where the fleet starts such a session. */
+private fun defaultLabel(place: String?): String = place?.let { "${placeLabel(it)} (default)" } ?: "Any machine"
 
 private const val NO_PROJECT_LABEL = "No project"
 private const val PROFILE_DEFAULT = "Profile default"

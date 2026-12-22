@@ -308,6 +308,8 @@ pub async fn run(
 /// the assistant was last looked at.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ViewState {
+    /// ctrl+o's choice ([`App::place`]).
+    #[serde(default)]
     place: Option<String>,
     /// When the view last ran with the assistant on: what its "handled since" counts from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,8 +441,8 @@ fn ui_loop(
     // What came of them, for the lines printed once the screen is restored.
     drain(&mut app, &mut places, &rx, now);
     let end = End {
+        place: app.place.clone(),
         unsent: app.assistant_unsent(),
-        place: app.place,
         seen: app.assistant.seen.then(now_ms),
     };
     (end, res)

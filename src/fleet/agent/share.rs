@@ -84,7 +84,8 @@ add it), on stdin only, to their laptop (`local` in `fleet_machines`; none or se
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
 **Sessions and agents.** When the user says a new, different or separate session, start one in the
-fleet (`fleet_start`), never an agent. A subagent, subworker or background agent or worker is an
+fleet (`fleet_start`), never an agent; it starts where their setting says (a remote machine unless
+they changed it), so name a machine or `@local` only when they ask for one. A subagent, subworker or background agent or worker is an
 agent inside this session (your Agent tool), never a fleet session.
 The `pooltime-fleet` tools (when this profile has them) start, move
 (`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
@@ -133,6 +134,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "4ace45a32cff49b9facaf2c6c8cc74575417b964e262bdd8e5482402deed7be4",
     // Before it said to tag automated sessions.
     "f65731771bc42581c1591fe545a29aa71de5151d2fe739a39ab2c3a1f6b9f765",
+    // Before it said a new session runs on a remote machine.
+    "5debb75feb04de46b343534f73c165dd02ad0c6b0ce5dfcfe28ae24893963454",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1112,7 +1115,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "5debb75feb04de46b343534f73c165dd02ad0c6b0ce5dfcfe28ae24893963454"
+            "f77651a4ded75a6bd38e0750025bc25c3e31f6e6ef5077ec35d4a1cad77ee15a"
         );
     }
 

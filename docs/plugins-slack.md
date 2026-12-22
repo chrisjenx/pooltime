@@ -188,8 +188,8 @@ Escalation timers live in memory: after a plugin restart, a session that still w
   **Reply…**, **Watch** and **Stop**. It refreshes when a session's state changes; activity
   changes at most every 15 s.
 - **Start a job…** on the Home tab: prompt, repo, model and an optional name. The repo picker
-  lists `machine · repo` for every machine, plus "any machine" entries that let the fleet place
-  the session. A confirmation only you can see says where it started.
+  lists `machine · repo` for every machine, plus "the fleet picks" entries that start it where the
+  fleet's `start_on` says (a remote machine unless you changed it). A confirmation only you can see says where it started.
 
 ## Self-check
 

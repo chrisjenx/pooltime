@@ -15,7 +15,11 @@ use super::model::{
 };
 use crate::config::{Care, Level};
 use crate::fleet::proto::{
-    capability, server_capability, Automated, FleetSession, SessionInfo, SessionState, Snapshot,
+    capability, placement_rule, server_capability, Automated, FleetSession, MachineLocation,
+    Placement, SessionInfo, SessionState, Snapshot, StartOn,
+};
+use crate::fleet::server::placement::{
+    choose, default_target, parse_target, Candidate, PlacementError, Request, Target, Weights,
 };
 use crate::util::now_ms;
 
@@ -187,13 +191,42 @@ pub struct MovePick {
     pub index: usize,
 }
 
-/// One line of the [`MovePick`]: what it says and does.
+/// The ctrl+o picker: where new sessions go. It holds the row it is on by what it sets, so a
+/// machine coming or going while it is open doesn't move it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacePick {
+    /// As [`App::place`].
+    pub on: Option<String>,
+    /// The session whose peek box was open: it opens again, with its half-typed reply, once
+    /// this closes, while that session is still the selected one.
+    peek: Option<String>,
+}
+
+/// Where the next new session goes ([`App::destination`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Destination {
+    /// What is sent: a machine, `@remote` or `@local`; `None` leaves it to the fleet's default.
+    pub sent: Option<String>,
+    /// How it is said: a machine, `@remote` or `@local`; `None` is any machine.
+    pub place: Option<String>,
+    /// The machine the server would most likely pick, when `place` doesn't name one.
+    pub likely: Option<String>,
+    /// Why it goes there, in brackets.
+    pub note: Option<String>,
+    /// It isn't where the owner would expect: said before Enter.
+    pub warning: Option<String>,
+    /// From an `@word` in the typed text.
+    pub mention: bool,
+}
+
+/// One line of the [`MovePick`] or the [`PlacePick`]: what it says and does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MoveChoice {
     pub label: String,
     /// Where it would land and how loaded that is (the placement summary), or why not.
     pub detail: String,
-    /// The target sent (`mini-1`, `@remote`), or `None` for the abort.
+    /// The target sent (`mini-1`, `@remote`), or `None` for the abort (in the ctrl+o picker, for
+    /// the fleet's default).
     pub to: Option<String>,
 }
 
@@ -402,6 +435,7 @@ pub struct App {
     pub renaming: Option<(String, Input)>,
     /// The ctrl+g picker, while open.
     pub move_pick: Option<MovePick>,
+    pub place_pick: Option<PlacePick>,
     /// The name the rename started from: Enter on it unchanged renames nothing.
     rename_from: String,
     pub help: bool,
@@ -428,7 +462,8 @@ pub struct App {
     /// The link server for remote sessions' files ([`super::links::serve`]); none when it could
     /// not start.
     pub links: Option<super::links::Links>,
-    /// Where new sessions go (ctrl+o); `None` lets the server place them.
+    /// Where new sessions go (ctrl+o): a machine, `@remote` or `@local`; `None` is the fleet's
+    /// default. Kept between runs; the header shows it beside the default.
     pub place: Option<String>,
     /// The GitHub project (and folder in it) the view was started in: where new sessions go
     /// when the prompt names no repo.
@@ -502,6 +537,7 @@ impl App {
             reply_images: Vec::new(),
             renaming: None,
             move_pick: None,
+            place_pick: None,
             rename_from: String::new(),
             help: false,
             mode: ViewMode::default(),
@@ -1669,6 +1705,11 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            // An open picker closes first; what is typed stays.
+            KeyCode::Char('c') if ctrl && self.place_pick.is_some() => {
+                self.close_place_pick();
+                return Action::None;
+            }
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             // Claude Code's agent view closes on ctrl+z too, rather than suspending.
             KeyCode::Char('z') if ctrl => return Action::Quit,
@@ -1685,6 +1726,10 @@ impl App {
         }
         if self.move_pick.is_some() {
             return self.move_pick_key(key, now);
+        }
+        if self.place_pick.is_some() {
+            self.place_pick_key(key, now);
+            return Action::None;
         }
         if ctrl && key.code == KeyCode::Char('n') {
             self.toggle_assistant(now);
@@ -2084,7 +2129,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('o') if ctrl => {
-                self.cycle_place();
+                self.open_place_pick(now);
                 Action::None
             }
             KeyCode::Char('x') if ctrl => self.ctrl_x(now),
@@ -2494,17 +2539,180 @@ impl App {
             .collect()
     }
 
-    /// Ctrl+O: automatic → each machine → automatic.
-    fn cycle_place(&mut self) {
-        let all = self.placeable();
-        let next = match &self.place {
-            None => all.first().cloned(),
-            Some(cur) => all
+    /// Whether the fleet has machines at both locations (offline ones too).
+    fn both_locations(&self) -> bool {
+        let at = |l| {
+            self.snap
+                .machines
                 .iter()
-                .position(|m| m == cur)
-                .and_then(|i| all.get(i + 1).cloned()),
+                .any(|m| m.effective_location() == l)
         };
-        self.place = next;
+        at(MachineLocation::Local) && at(MachineLocation::Remote)
+    }
+
+    /// Where a session that names no machine goes, by the server's own rule. An older server has
+    /// no default: any machine.
+    fn default_target(&self) -> Target<'static> {
+        default_target(
+            self.snap.start_on.unwrap_or(StartOn::Any),
+            self.snap.machines.iter().map(|m| m.effective_location()),
+        )
+    }
+
+    /// The fleet's default in words: `@remote`, `@local` or `any machine`.
+    pub fn default_place(&self) -> String {
+        match self.default_target() {
+            Target::Prefer(l) => at_word(l),
+            _ => ANY_MACHINE.to_owned(),
+        }
+    }
+
+    /// No machine is online at the location the fleet's default prefers.
+    pub fn default_offline(&self) -> bool {
+        matches!(self.default_target(), Target::Prefer(l) if !self.online_at(l))
+    }
+
+    /// Ctrl+O: the picker for where new sessions go, on the current choice.
+    fn open_place_pick(&mut self, now: Instant) {
+        match self.placeable().as_slice() {
+            [] => return self.set_status("no machine online", true, now),
+            [only] if self.place.is_none() => {
+                let text = format!("{only} is the only machine online");
+                return self.set_status(text, false, now);
+            }
+            _ => {}
+        }
+        self.place_pick = Some(PlacePick {
+            on: self.place.clone(),
+            peek: self
+                .selected_session()
+                .filter(|_| self.peek)
+                .map(|s| s.info.session_id.clone()),
+        });
+        self.peek = false;
+        self.help = false;
+    }
+
+    /// The ctrl+o picker's rows and the one it is on: the fleet's default, the locations (when
+    /// the fleet has both), then each online machine that starts sessions.
+    pub fn place_choices(&self) -> Option<(Vec<MoveChoice>, usize)> {
+        let pick = self.place_pick.as_ref()?;
+        let repo = self.target().map(|(r, _)| r);
+        let both = self.both_locations();
+        let location = |l: MachineLocation| {
+            let Some(repo) = &repo else {
+                return "the server picks the machine".to_owned();
+            };
+            match self.pick(repo, Target::Location(l)) {
+                Ok(p) => format!("→ {} ({})", p.machine, why(&p)),
+                Err(e) => e.to_string(),
+            }
+        };
+        let default = self.default_target();
+        let mut out = vec![MoveChoice {
+            label: self.default_place(),
+            detail: match default {
+                Target::Prefer(l) => format!("fleet default · {}", location(l)),
+                _ => "fleet default · the server picks the machine".into(),
+            },
+            to: None,
+        }];
+        for l in [MachineLocation::Remote, MachineLocation::Local] {
+            if both && default != Target::Prefer(l) {
+                out.push(MoveChoice {
+                    label: at_word(l),
+                    detail: location(l),
+                    to: Some(at_word(l)),
+                });
+            }
+        }
+        let profile = self.dispatch_profile(None);
+        for name in self.placeable() {
+            let machine = self.snap.machines.iter().find(|m| m.name == name);
+            let lacks = profile
+                .as_ref()
+                .filter(|p| machine.is_some_and(|m| !m.profiles.is_empty() && !serves(m, p)));
+            let detail = match &repo {
+                _ if lacks.is_some() => {
+                    let label = self.profile_label(lacks.map_or("", |p| p));
+                    format!("doesn't serve profile {label}")
+                }
+                None => String::new(),
+                Some(repo) => {
+                    match (self.clones(&name, repo), self.lacks_repo(Some(&name), repo)) {
+                        (Some(project), _) => format!("will clone {project} first"),
+                        (None, Some(_)) => format!("doesn't have {}", short(repo)),
+                        (None, None) => match self.pick(repo, Target::Machine(&name)) {
+                            // `mini-1: asked for · busy 2/8 · …`: the load, after who picked it.
+                            Ok(p) => p
+                                .summary
+                                .split(" · ")
+                                .skip(1)
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                            Err(e) => e.to_string(),
+                        },
+                    }
+                }
+            };
+            let at = machine
+                .filter(|_| both)
+                .map(|m| m.effective_location().as_str());
+            let parts: Vec<&str> = at
+                .into_iter()
+                .chain(Some(detail.as_str()).filter(|d| !d.is_empty()))
+                .collect();
+            out.push(MoveChoice {
+                detail: parts.join(" · "),
+                to: Some(name.clone()),
+                label: name,
+            });
+        }
+        let index = out.iter().position(|c| c.to == pick.on).unwrap_or(0);
+        Some((out, index))
+    }
+
+    /// Keys while the ctrl+o picker is open.
+    fn place_pick_key(&mut self, key: KeyEvent, now: Instant) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some((choices, index)) = self.place_choices() else {
+            return;
+        };
+        let n = choices.len();
+        let to = match key.code {
+            KeyCode::Up => (index + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => (index + 1) % n,
+            KeyCode::Char('o') if ctrl => (index + 1) % n,
+            KeyCode::Enter => {
+                self.close_place_pick();
+                let chosen = &choices[index];
+                self.place = chosen.to.clone();
+                let on = match &chosen.to {
+                    None if chosen.label.starts_with('@') => {
+                        format!("the fleet default, {}", chosen.label)
+                    }
+                    _ => chosen.label.clone(),
+                };
+                return self.set_status(format!("new sessions start on {on}"), false, now);
+            }
+            KeyCode::Esc => return self.close_place_pick(),
+            _ => return,
+        };
+        if let Some(pick) = &mut self.place_pick {
+            pick.on = choices[to].to.clone();
+        }
+    }
+
+    fn close_place_pick(&mut self) {
+        if let Some(pick) = self.place_pick.take() {
+            let selected = self.selected_session().map(|s| &s.info.session_id);
+            self.peek = pick.peek.is_some() && pick.peek.as_ref() == selected;
+            if pick.peek.is_some() && !self.peek {
+                // Written to another session than the one selected now.
+                self.reply.clear();
+                self.reply_images.clear();
+            }
+        }
     }
 
     /// Keys on the machines screen: typing a task still works; session keys do not apply.
@@ -2513,7 +2721,7 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('s') if ctrl => self.switch_view(),
-            KeyCode::Char('o') if ctrl => self.cycle_place(),
+            KeyCode::Char('o') if ctrl => self.open_place_pick(now),
             KeyCode::Esc if self.input.is_empty() && !self.help => {
                 self.mode = ViewMode::State;
                 self.fix_selection();
@@ -2535,6 +2743,7 @@ impl App {
             self.set_status("describe the task first", true, now);
             return Action::None;
         }
+        let destination = self.destination();
         match pick_repo(&req, &self.snap, self.here.as_ref()) {
             Ok((repo, _)) if self.lacks_repo(req.machine.as_deref(), &repo).is_some() => {
                 let why = self.lacks_repo(req.machine.as_deref(), &repo);
@@ -2545,12 +2754,8 @@ impl App {
                 let draft = (self.input.text.clone(), self.input_images.clone());
                 self.input.clear();
                 self.set_status("starting…", false, now);
-                // `@remote` / `@local` leaves the pick to the server (and ctrl+o's choice aside).
-                let machine = match req.location {
-                    Some(_) => None,
-                    None => req.machine.clone().or_else(|| self.sticky_place(&repo)),
-                };
-                let sent = machine.clone().or_else(|| req.machine_field());
+                let sent = destination.sent;
+                let machine = sent.clone().filter(|m| !m.starts_with('@'));
                 let client_ref = format!("{}-{}", self.ref_prefix, self.next_ref);
                 self.next_ref += 1;
                 let profile = self.dispatch_profile(machine.as_deref());
@@ -2638,30 +2843,190 @@ impl App {
         pick_repo(&self.new_session(), &self.snap, self.here.as_ref()).ok()
     }
 
-    /// Where the next new session goes, for the header: none when the server picks (also for
-    /// `@remote` / `@local`, see [`App::location_hint`]).
+    /// The machine the next new session is sent to by name; none when the server picks.
     pub fn placement(&self) -> Option<String> {
+        self.destination().sent.filter(|m| !m.starts_with('@'))
+    }
+
+    /// Where the next new session goes: an `@word` in the text, else ctrl+o's choice while it
+    /// can take the session, else the fleet's default.
+    pub fn destination(&self) -> Destination {
         let req = self.new_session();
-        if req.machine.is_some() || req.location.is_some() {
-            return req.machine;
+        let repo = self.target().map(|(r, _)| r);
+        let likely = |l| {
+            let p = self.pick(repo.as_deref()?, Target::Location(l)).ok()?;
+            Some(p.machine)
+        };
+        if let Some(l) = req.location {
+            let likely = likely(l);
+            let nobody = likely.is_none() && !self.online_at(l);
+            return Destination {
+                sent: req.machine_field(),
+                place: Some(at_word(l)),
+                likely,
+                note: nobody.then(|| format!("no {} machine online", l.as_str())),
+                warning: None,
+                mention: true,
+            };
         }
-        match self.target() {
-            Some((repo, _)) => self.sticky_place(&repo),
-            None => self.place.clone(),
+        if let Some(m) = req.machine {
+            return Destination {
+                sent: Some(m.clone()),
+                place: Some(m),
+                note: Some("@mention".into()),
+                mention: true,
+                ..Default::default()
+            };
+        }
+        let Some(place) = &self.place else {
+            return self.default_destination(repo.as_deref());
+        };
+        let refused = self.refuses(place, repo.as_deref());
+        let Some((why, note)) = refused else {
+            return Destination {
+                sent: Some(place.clone()),
+                place: Some(place.clone()),
+                likely: location_word(place).and_then(likely),
+                ..Default::default()
+            };
+        };
+        // Passed over, as when nothing is chosen; the choice stays for the next session.
+        let d = self.default_destination(repo.as_deref());
+        let on = d.likely.as_ref().or(d.place.as_ref());
+        let on = on.map_or_else(|| ANY_MACHINE.to_owned(), Clone::clone);
+        Destination {
+            note: Some(note),
+            warning: Some(format!("{why}: this starts on {on}")),
+            ..d
         }
     }
 
-    /// The machine chosen with ctrl+o, when it can take a session in `repo`: one that lacks the
-    /// repo is passed over and the server places the session, as when nothing is chosen.
-    fn sticky_place(&self, repo: &str) -> Option<String> {
-        let place = self.place.as_deref()?;
-        let lacks = self
+    /// Where a session in `repo` goes when nobody says.
+    fn default_destination(&self, repo: Option<&str>) -> Destination {
+        let Target::Prefer(l) = self.default_target() else {
+            return Destination::default();
+        };
+        let at = || Destination {
+            place: Some(at_word(l)),
+            ..Default::default()
+        };
+        let Some(repo) = repo else {
+            return at();
+        };
+        let placed = match self.pick(repo, Target::Prefer(l)) {
+            Ok(p) => p,
+            Err(_) => return at(),
+        };
+        if placed.rule != placement_rule::LOCATION_FALLBACK {
+            return Destination {
+                likely: Some(placed.machine),
+                ..at()
+            };
+        }
+        let m = placed.machine;
+        let (why, note) = self.nobody_at(l, repo);
+        Destination {
+            place: Some(m.clone()),
+            note: Some(note),
+            warning: Some(format!("{why}: this starts on {m}")),
+            ..Default::default()
+        }
+    }
+
+    /// Why no machine at `l` takes a session in `repo` (in full, and in brackets).
+    fn nobody_at(&self, l: MachineLocation, repo: &str) -> (String, String) {
+        let word = l.as_str();
+        if !self.online_at(l) {
+            return (
+                format!("no {word} machine is online"),
+                format!("no {word} online"),
+            );
+        }
+        if let Some(p) = self.dispatch_profile(None) {
+            let mut there = self.snap.machines.iter().filter(|m| m.online);
+            if !there.any(|m| m.effective_location() == l && serves(m, &p)) {
+                let label = self.profile_label(&p);
+                return (
+                    format!("no {word} machine serves profile {label}"),
+                    format!("no {word} serves {label}"),
+                );
+            }
+        }
+        let why = match repo {
+            super::model::FOLDER => {
+                format!("no {word} machine can start a session without a project")
+            }
+            _ => format!("no {word} machine has {} or can clone it", short(repo)),
+        };
+        (why, format!("no {word} can take it"))
+    }
+
+    fn online_at(&self, l: MachineLocation) -> bool {
+        self.snap
+            .machines
+            .iter()
+            .any(|m| m.online && m.effective_location() == l)
+    }
+
+    /// Why ctrl+o's choice `place` can't take a session in `repo` (in full, and in brackets).
+    fn refuses(&self, place: &str, repo: Option<&str>) -> Option<(String, String)> {
+        if let Some(l) = location_word(place) {
+            let able = match repo {
+                Some(repo) => self.pick(repo, Target::Location(l)).is_ok(),
+                None => self.online_at(l),
+            };
+            return (!able).then(|| self.nobody_at(l, repo.unwrap_or_default()));
+        }
+        let Some(m) = self.snap.machines.iter().find(|m| m.name == place) else {
+            return Some((format!("{place} is gone"), format!("{place} is gone")));
+        };
+        if !m.online {
+            let why = format!("{place} is offline");
+            return Some((why.clone(), why));
+        }
+        self.lacks_repo(Some(place), repo?)?;
+        let what = match repo? {
+            super::model::FOLDER => "can't start a session without a project".to_owned(),
+            repo => format!("doesn't have {}", short(repo)),
+        };
+        Some((format!("{place} {what}"), format!("{place} can't take it")))
+    }
+
+    /// The server's placement run on what the view knows: every project counts as medium, since
+    /// the view doesn't know the server's weights.
+    fn pick(&self, repo: &str, requested: Target<'_>) -> Result<Placement, PlacementError> {
+        let reports = self.machine_reports();
+        let profile = self.dispatch_profile(None);
+        let candidates: Vec<Candidate<'_>> = self
             .snap
             .machines
             .iter()
-            .find(|m| m.name == place)
-            .is_some_and(|m| !super::model::machine_has_repo(m, repo));
-        (!lacks).then(|| place.to_owned())
+            .zip(&reports)
+            .filter(|(m, _)| match (&profile, requested) {
+                (None, _) | (_, Target::Machine(_)) => true,
+                (Some(p), _) => {
+                    serves(m, p)
+                        || (m.profiles.is_empty()
+                            && m.capabilities.iter().any(|c| c == capability::PROFILES)
+                            && super::model::machine_has_repo(m, repo))
+                }
+            })
+            .map(|(m, report)| Candidate {
+                name: &m.name,
+                report,
+                online: m.online,
+                pending: 0.0,
+            })
+            .collect();
+        choose(
+            &candidates,
+            &Request {
+                repo,
+                requested,
+                weights: &Weights::new(),
+                round_robin: 0,
+            },
+        )
     }
 
     /// Why `machine` (named with `@machine`) can't take a session in `repo`: it is listed and
@@ -2722,18 +3087,14 @@ impl App {
             .flatten()
     }
 
-    /// The machine chosen with ctrl+o when the next session passes it over (it lacks the repo).
-    pub fn place_passed_over(&self) -> Option<String> {
-        if self.placement_from_mention() {
-            return None;
-        }
-        let place = self.place.clone()?;
-        (self.placement().is_none()).then_some(place)
-    }
-
-    /// Why the next session would fail on the machine it is sent to, said before Enter: the
-    /// machine doesn't serve the profile the view shows.
+    /// What to know before Enter: the session goes elsewhere than the owner would expect, or
+    /// the machine it is sent to would clone the repo first, lacks it, or doesn't serve the
+    /// profile the view shows.
     pub fn placement_warning(&self) -> Option<String> {
+        let d = self.destination();
+        if d.warning.is_some() {
+            return d.warning;
+        }
         let m = self.placement()?;
         if let Some((repo, _)) = self.target() {
             if let Some(why) = self.lacks_repo(Some(&m), &repo) {
@@ -2752,74 +3113,6 @@ impl App {
         Some(format!(
             "{m} doesn't serve profile {label}: ctrl+o or @machine to pick another"
         ))
-    }
-
-    /// Whether the placement comes from an `@machine` (or `@remote` / `@local`) in the typed
-    /// text.
-    pub fn placement_from_mention(&self) -> bool {
-        let req = self.new_session();
-        req.machine.is_some() || req.location.is_some()
-    }
-
-    /// Where a typed `@remote` / `@local` would most likely send the next session, for the hint:
-    /// `@remote → mini-1 (least loaded remote machine · busy 2/8 …)` by the server's rule run on
-    /// what the view knows (`detail` false: without the parenthesis), just `@remote` when that
-    /// can't say, or `no remote machine online`.
-    pub fn location_hint(&self, detail: bool) -> Option<String> {
-        use crate::fleet::proto::MachineReport;
-        use crate::fleet::server::placement::{choose, Candidate, Request, Target, Weights};
-        let location = self.new_session().location?;
-        let word = location.as_str();
-        if !self
-            .snap
-            .machines
-            .iter()
-            .any(|m| m.online && m.effective_location() == location)
-        {
-            return Some(format!("no {word} machine online"));
-        }
-        let at = format!("@{word}");
-        let Some((repo, _)) = self.target() else {
-            return Some(at);
-        };
-        let reports: Vec<MachineReport> = self.machine_reports();
-        let candidates: Vec<Candidate<'_>> = self
-            .snap
-            .machines
-            .iter()
-            .zip(&reports)
-            .map(|(m, report)| Candidate {
-                name: &m.name,
-                report,
-                online: m.online,
-                pending: 0.0,
-            })
-            .collect();
-        // The view doesn't know the server's project weights: every project counts as medium.
-        let weights = Weights::new();
-        let picked = choose(
-            &candidates,
-            &Request {
-                repo: &repo,
-                requested: Target::Location(location),
-                weights: &weights,
-                round_robin: 0,
-            },
-        );
-        Some(match picked {
-            Ok(p) => {
-                let why = p
-                    .summary
-                    .strip_prefix(&format!("{}: ", p.machine))
-                    .unwrap_or(&p.summary);
-                if detail {
-                    format!("{at} → {} ({why})", p.machine)
-                } else {
-                    format!("{at} → {}", p.machine)
-                }
-            }
-            Err(_) => at,
-        })
     }
 }
 
@@ -3085,6 +3378,38 @@ impl App {
         }
         Action::None
     }
+}
+
+/// How a session with no preferred place is said.
+pub const ANY_MACHINE: &str = "any machine";
+
+fn at_word(l: MachineLocation) -> String {
+    format!("@{}", l.as_str())
+}
+
+/// The location `@remote` / `@local` names.
+fn location_word(place: &str) -> Option<MachineLocation> {
+    match parse_target(Some(place)) {
+        Target::Location(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// Whether `m` lists `profile` among those it serves.
+fn serves(m: &crate::fleet::proto::MachineInfo, profile: &str) -> bool {
+    m.profiles.iter().any(|x| x.id == profile)
+}
+
+/// `repo` without its owner.
+fn short(repo: &str) -> &str {
+    repo.rsplit_once('/').map_or(repo, |(_, r)| r)
+}
+
+/// A placement's reason, without the machine's name before it.
+fn why(p: &Placement) -> &str {
+    p.summary
+        .strip_prefix(&format!("{}: ", p.machine))
+        .unwrap_or(&p.summary)
 }
 
 /// The images whose `[Image #id]` tag is still in `text`.
@@ -4107,28 +4432,6 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_picks_where_new_sessions_go() {
-        let (mut a, now) = (app(), Instant::now());
-        assert_eq!(a.placement(), None);
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement().as_deref(), Some("a"));
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement().as_deref(), Some("b"));
-        type_text(&mut a, "fix it", now);
-        assert!(matches!(
-            a.handle_key(key(KeyCode::Enter), now),
-            Action::Dispatch { machine: Some(m), .. } if m == "b"
-        ));
-        // An @machine in the text wins; ctrl+o past the last machine is automatic again.
-        type_text(&mut a, "go @a", now);
-        assert_eq!(a.placement().as_deref(), Some("a"));
-        assert!(a.placement_from_mention());
-        a.input.clear();
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement(), None);
-    }
-
-    #[test]
     fn at_remote_sends_the_location_and_hints_the_likely_machine() {
         use crate::fleet::proto::MachineLocation;
         let (mut a, now) = (app(), Instant::now());
@@ -4136,18 +4439,13 @@ mod tests {
         snap.machines[0].location = Some(MachineLocation::Local);
         a.set_snapshot(snap);
         // ctrl+o's choice is set aside by the location.
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.placement().as_deref(), Some("a"));
+        a.place = Some("a".into());
         type_text(&mut a, "@remote fix it", now);
         assert_eq!(a.placement(), None);
-        assert!(a.placement_from_mention());
-        assert_eq!(a.place_passed_over(), None);
-        let hint = a.location_hint(true).unwrap();
-        assert!(
-            hint.starts_with("@remote → b (least loaded remote machine · busy 2/8"),
-            "{hint}"
-        );
-        assert_eq!(a.location_hint(false).as_deref(), Some("@remote → b"));
+        let d = a.destination();
+        assert!(d.mention);
+        assert_eq!(d.place.as_deref(), Some("@remote"));
+        assert_eq!(d.likely.as_deref(), Some("b"));
         assert!(matches!(
             a.handle_key(key(KeyCode::Enter), now),
             Action::Dispatch { machine: Some(ref m), .. } if m == "@remote"
@@ -4157,12 +4455,9 @@ mod tests {
         snap.machines[1].location = Some(MachineLocation::Local);
         a.set_snapshot(snap);
         type_text(&mut a, "@remote go", now);
-        assert_eq!(
-            a.location_hint(true).as_deref(),
-            Some("no remote machine online")
-        );
-        a.input.clear();
-        assert_eq!(a.location_hint(true), None);
+        let d = a.destination();
+        assert_eq!(d.note.as_deref(), Some("no remote machine online"));
+        assert_eq!(d.sent.as_deref(), Some("@remote"), "asked for: not swapped");
     }
 
     #[test]
@@ -4175,17 +4470,16 @@ mod tests {
             project: None,
         });
         a.set_snapshot(snap);
-        a.handle_key(ctrl('o'), now);
-        assert_eq!(a.place.as_deref(), Some("a"));
+        a.place = Some("a".into());
         // `a` has app: it takes the session.
         type_text(&mut a, "fix it @app", now);
         assert_eq!(a.placement().as_deref(), Some("a"));
-        assert_eq!(a.place_passed_over(), None);
         a.input.clear();
         // `a` lacks demo: placed automatically (on a machine that has it), not refused.
         type_text(&mut a, "fix it @demo", now);
         assert_eq!(a.placement(), None);
-        assert_eq!(a.place_passed_over().as_deref(), Some("a"));
+        let w = a.placement_warning().unwrap();
+        assert_eq!(w, "a doesn't have demo: this starts on any machine");
         assert!(matches!(
             a.handle_key(key(KeyCode::Enter), now),
             Action::Dispatch { machine: None, ref repo, .. } if repo == "demo"
@@ -4196,7 +4490,6 @@ mod tests {
         // Enter keeps the prompt instead of sending it to be refused.
         type_text(&mut a, "fix it @demo @a ", now);
         assert_eq!(a.placement().as_deref(), Some("a"));
-        assert_eq!(a.place_passed_over(), None);
         let w = a.placement_warning().unwrap();
         assert_eq!(w, "a doesn't have demo: drop @a or use @b");
         let started = a.starting.len();
