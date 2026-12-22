@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "harness"
-version = "1.59.0"
+version = "1.60.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3140,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime"
-version = "1.59.0"
+version = "1.60.0"
 dependencies = [
  "age",
  "alacritty_terminal",
@@ -3166,6 +3166,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "libc",
+ "memchr",
  "notify",
  "pooltime-plugin",
  "pooltime-plugin-slack",
@@ -3206,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin"
-version = "1.59.0"
+version = "1.60.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3215,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-plugin-slack"
-version = "1.59.0"
+version = "1.60.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3238,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "pooltime-release-sign"
-version = "1.59.0"
+version = "1.60.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",

@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.60.0](https://github.com/chrisjenx/pooltime/compare/v1.59.0...v1.60.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** automated sessions run only on remote machines ([#340](https://github.com/chrisjenx/pooltime/issues/340)) ([0de7bb5](https://github.com/chrisjenx/pooltime/commit/0de7bb5ad5888d4dfd7d9f3d0ca5c6f2d9d1a77e))
+* **fleet:** cleanup deletes old leftovers in $TMPDIR and /tmp on every machine ([#368](https://github.com/chrisjenx/pooltime/issues/368)) ([0b8a304](https://github.com/chrisjenx/pooltime/commit/0b8a30421d4b7da3b0057d95e300fd7fde728620))
+
+
+### Bug Fixes
+
+* **view:** a link finds a file named long ago, and every file opens in the browser ([#371](https://github.com/chrisjenx/pooltime/issues/371)) ([d024cb4](https://github.com/chrisjenx/pooltime/commit/d024cb472113bf6c988d89a54931571c3c5eb5aa))
+
 ## [1.59.0](https://github.com/chrisjenx/pooltime/compare/v1.58.1...v1.59.0) (2026-12-22)
 
 
