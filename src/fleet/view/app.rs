@@ -3968,13 +3968,22 @@ mod tests {
             Pointer::Link(l.url.clone()),
             "a click opens it"
         );
-        // A name too long for the box is cut onto the next line: neither part is linked.
-        let long = format!("see /tmp/{}.md", "a".repeat(400));
+        // A name too long for the box goes on in the next line: each part opens the whole file.
+        let name = format!("/tmp/{}.md", "a".repeat(200));
+        let long = format!("see {name} and then b.md");
         for s in &mut a.snap.sessions {
             s.info.needs = Some(long.clone());
             s.info.detail = Some(long.clone());
         }
-        assert!(urls(&a).is_empty(), "{:?}", urls(&a));
+        let parts = urls(&a);
+        let (b, parts) = parts.split_last().unwrap();
+        assert!(
+            b.0 == "b.md" && b.1.ends_with("/Users/me/app/b.md"),
+            "{b:?}"
+        );
+        assert!(parts.len() > 1, "{parts:?}");
+        assert!(parts.iter().all(|p| p.1.ends_with(&name)), "{parts:?}");
+        assert_eq!(parts.iter().map(|p| &p.0[..]).collect::<String>(), name);
         a.links = None;
         assert!(urls(&a).is_empty(), "no link server, no remote links");
     }

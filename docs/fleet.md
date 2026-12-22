@@ -957,8 +957,18 @@ on a port of that session's own:
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
 the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
-images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
-pane) is not linked.
+images, HTML mocks, PDFs and text show in place.
+
+A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
+file on each of them, in answers, lists, quotes, tables, tool calls and their output, and the
+prompt. The view takes the end of one line and the start of the next for one path only when the
+first runs to the right edge of its text, the next starts where that text wraps to, and the two
+together would not have fit on a line (Claude Code breaks no word that does). Where it can't tell
+(a whole file name that ends right at the edge over a line that starts with another), it links
+neither rather than the wrong file. The same goes for the rest of a path whose first line is
+scrolled off the top: it keeps its link if you scrolled there from the whole path a few lines at a
+time, else it stays text. A web address broken over lines is linked only when Claude Code links it
+itself, which it does in terminals it knows to show links.
 
 **Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
 picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked
