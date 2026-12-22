@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 
 use super::brief::{self, Brief, Rec};
 use super::home::{clip, ends};
-use super::parts;
+use super::parts::{self, SAY_MOST};
 use super::reply::Shown;
 use super::rich::{CardLines, Linker};
 use super::{
@@ -89,12 +89,8 @@ impl App {
             Rec::Parts => {
                 // The owner's own words are in no suggestion's place.
                 let done = self.shown_of(i, b).reply;
-                let screened = done.screened();
-                let picks: Vec<Option<usize>> = (b.parts.iter().enumerate())
-                    .map(|(n, p)| match done.given(n) {
-                        true => screened.get(n).copied().flatten(),
-                        false => p.pick,
-                    })
+                let picks: Vec<Option<usize>> = (b.parts.iter().zip(done.asked()))
+                    .map(|(p, g)| if g.any() { g.screened() } else { p.pick })
                     .collect();
                 picks.iter().any(Option::is_some) && {
                     let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
@@ -236,15 +232,17 @@ impl App {
         let look = look
             .map(|p| key("b", &format!("look at #{}", p.number)))
             .unwrap_or_default();
+        let shown = self.shown_of(i, b);
         let place = parts::Place {
             indent: f.indent,
             text: f.text,
             edge: f.edge,
+            // All of what goes out can be read before it does.
+            most: if shown.asked { usize::MAX } else { SAY_MOST },
         };
-        let shown = self.shown_of(i, b);
         let mut why = brief::why_line(b, self.assistant_level_of(i))
             .filter(|_| f.fit.why && !several && !shown.asked);
-        if several && !shown.reply.of.is_empty() {
+        if several && shown.reply.several() {
             let whys = if f.fit.why && !shown.waiting {
                 brief::why_of_parts(b)
             } else {
@@ -257,7 +255,7 @@ impl App {
             }
         } else {
             let right = match &b.rec {
-                _ if !shown.reply.is_empty() || shown.writing => Vec::new(),
+                _ if shown.reply.answers() > 0 || shown.writing => Vec::new(),
                 Rec::Open => key("tab", "open"),
                 Rec::Keep => key("tab", "keep"),
                 Rec::NoLean(_) | Rec::Parts => look,
@@ -274,27 +272,24 @@ impl App {
                     out.push(Line::from(vec![lead, Span::styled(l, grey)]));
                 }
                 self.take_up_line(&mut out, from, f);
-            } else if r.typed(0).is_some() || shown.writing {
-                let mut own = r.clone();
-                own.gone.clear();
-                parts::row_words(&mut out, &own, shown.writing, &place);
+            } else if r.typed(0).is_some() || (shown.writing && !r.at_gone()) {
+                parts::row_words(&mut out, r, shown.writing, &place);
             }
             if shown.writing || shown.asked || shown.waiting {
                 out.keep = Some((from, out.len()));
             }
         }
-        if !shown.waiting {
-            parts::gone_lines(&mut out, &shown.reply, &place);
-        }
+        parts::gone_lines(&mut out, &shown.reply, shown.writing, &place);
         if let Some(c) = self.assistant.compose.as_ref().filter(|c| c.id == i.id) {
             let from = out.len();
-            let hint = "what was wrong? (optional)";
-            parts::typed_lines(&mut out, "Note", &c.text, Some(hint), &place);
+            parts::note_lines(&mut out, &c.text, &place);
             out.keep = Some((from, out.len()));
         }
         if shown.asked {
             let from = out.keep.map_or(out.len(), |(from, _)| from);
+            let reply = out.len();
             self.asked_lines(&mut out, f.indent, f.edge);
+            out.pinned = out.len() - reply;
             out.keep = Some((from, out.len()));
         }
         if let Some(why) = why.take() {
@@ -372,8 +367,8 @@ impl App {
         // Once there is an answer, only that is bold.
         let r = &shown.reply;
         let own = r.typed(0).is_some() || shown.writing;
-        let one = r
-            .one
+        let one = r.of[0]
+            .pick
             .as_deref()
             .filter(|_| r.typed(0).is_none() && !shown.waiting);
         let said = match one {

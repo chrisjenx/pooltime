@@ -565,6 +565,8 @@ pub struct CardLines {
     pub keep: Option<(usize, usize)>,
     /// The lines of each answer: none is broken off at the end of a screen.
     pub whole: Vec<(usize, usize)>,
+    /// How many of the last lines stay on screen however long the rest is.
+    pub pinned: usize,
     /// Where the cursor is (line, column), in what is being typed.
     pub cursor: Option<(usize, usize)>,
 }

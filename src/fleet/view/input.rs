@@ -210,9 +210,9 @@ impl Input {
         true
     }
 
-    /// Have [`Self::yank`] insert `text`.
-    pub fn offer(&mut self, text: &str) {
-        self.killed = text.to_owned();
+    /// What [`Self::yank`] would insert, once.
+    pub fn take_killed(&mut self) -> String {
+        std::mem::take(&mut self.killed)
     }
 
     /// Insert what was last deleted or cleared at the cursor.

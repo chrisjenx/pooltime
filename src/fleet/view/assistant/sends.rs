@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use super::reply::Reply;
-use super::{clock, item_label, AItem, App, Confirm, Field, State, ViewMode};
+use super::{clock, item_label, AItem, App, State, ViewMode, AGREE_AFTER};
 use crate::fleet::view::app::Action;
 use crate::fleet::view::model::move_under_way;
 
@@ -163,16 +163,8 @@ impl State {
 }
 
 impl App {
-    /// Put an answer on its way: held for [`HOLD`], or (`held` false: from the full card, which
-    /// has no hold) sent by the caller now.
-    pub(super) fn assistant_give(
-        &mut self,
-        item: AItem,
-        words: Words,
-        force: bool,
-        held: bool,
-        now: Instant,
-    ) {
+    /// Put an answer on its way, held for [`HOLD`].
+    pub(super) fn assistant_give(&mut self, item: AItem, words: Words, force: bool, now: Instant) {
         let st = &mut self.assistant;
         let id = item.id;
         let returned = st.returned.remove(&id).map(Box::new);
@@ -191,14 +183,10 @@ impl App {
             words,
             force,
             more,
-            way: if held {
-                Way::Held {
-                    due: now + HOLD,
-                    now: false,
-                    waits: false,
-                }
-            } else {
-                Way::Sending
+            way: Way::Held {
+                due: now + HOLD,
+                now: false,
+                waits: false,
             },
             before,
             returned,
@@ -334,25 +322,21 @@ impl App {
             // Session text: nothing in it may reach the terminal as a control.
             l.chars().filter(|c| !c.is_control()).collect::<String>()
         };
-        st.returned
-            .values()
-            .map(|r| {
+        // As they are now, where they were taken up again.
+        let up = |id: &i64| (st.replies.get(id)).filter(|r| r.answers() > 0);
+        (st.returned.iter())
+            .map(|(id, r)| {
                 let why = (!r.unconfirmed).then_some(r.reason.as_str());
-                line(&r.item, &r.words.text, why)
+                let text = up(id).map_or_else(|| r.words.text.clone(), Reply::text);
+                line(&r.item, &text, why)
             })
-            .chain(
-                (st.replies.iter())
-                    .filter(|(id, r)| r.has_words() && !st.returned.contains_key(id))
-                    .map(|(_, r)| {
-                        let gone = r.gone.iter().map(|(_, t)| t.clone());
-                        let text: Vec<String> = Some(r.text())
-                            .filter(|t| !t.is_empty())
-                            .into_iter()
-                            .chain(gone)
-                            .collect();
-                        line(&r.item, &text.join(" "), Some("you had not sent it"))
-                    }),
-            )
+            .chain((st.replies.iter()).filter_map(|(id, r)| {
+                let own = r.has_typed() && !st.returned.contains_key(id);
+                let kept = r.kept().iter().filter_map(|g| g.typed()).map(str::to_owned);
+                let text: Vec<String> = own.then(|| r.text()).into_iter().chain(kept).collect();
+                let why = Some("you had not sent it");
+                (!text.is_empty()).then(|| line(&r.item, &text.join(" "), why))
+            }))
             .chain(
                 (st.starts.iter())
                     .filter(|(_, i)| !i.text.trim().is_empty())
@@ -401,25 +385,9 @@ impl App {
     }
 
     /// The server refused an answer in a way `force` gets past: the words go back to their
-    /// decision with why, and `enter` there asks before it sends them anyway. On the item's own
-    /// card, with nothing typed, it asks now.
+    /// decision with why, and `enter` there asks before it sends them anyway.
     pub fn assistant_conflict(&mut self, id: i64, text: String, reason: String, now: Instant) {
-        self.assistant_returned(id, &text, reason.clone(), true, false);
-        let st = &self.assistant;
-        let on_card = st.card.as_ref().is_some_and(|c| c.full && c.id == id);
-        if self.mode == ViewMode::Assistant && on_card && !st.typed_over() && !st.confirming() {
-            self.assistant.take_up(id);
-            self.assistant.confirm = Some(Confirm {
-                id,
-                label: self.assistant_label(id),
-                text,
-                reason,
-                force: true,
-                asks: None,
-                fingerprint: String::new(),
-            });
-            return;
-        }
+        self.assistant_returned(id, &text, reason, true, false);
         self.assistant_came_back(id, &text, now);
     }
 
@@ -472,7 +440,7 @@ impl App {
     }
 
     /// Say that the answer to `id` came back: on its own line of its page, which takes neither
-    /// the footer nor the reply line from what is being written; elsewhere in the status line.
+    /// the footer nor the keys from what is being written; elsewhere in the status line.
     fn assistant_came_back(&mut self, id: i64, text: &str, now: Instant) {
         let Some(r) = self.assistant.returned.get(&id) else {
             // Nothing here knows the item: the words are said once at least.
@@ -515,18 +483,16 @@ impl App {
                     return;
                 };
                 let st = &mut self.assistant;
-                // Taken up again and as they were: they are the session's now.
-                if st
-                    .replies
-                    .get(&id)
-                    .is_some_and(|x| x.text() == r.words.text)
-                {
-                    st.replies.remove(&id);
-                    if st.field == Some(Field::Say(id)) {
-                        st.field = None;
-                    }
+                let same = (st.replies.get(&id)).is_some_and(|x| x.text() == r.words.text);
+                if st.says_at(id) {
+                    // More words for its session from now on: seen first.
+                    st.enter_after =
+                        Some((now + AGREE_AFTER, "your answer did arrive: look again"));
+                } else if same {
+                    // Taken up again and as they were: they are the session's now.
+                    self.reply_words(id);
                 }
-                st.answered.push(Answered {
+                self.assistant.answered.push(Answered {
                     item: r.item,
                     words: r.words,
                     force: false,

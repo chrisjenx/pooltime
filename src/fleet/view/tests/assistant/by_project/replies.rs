@@ -307,7 +307,6 @@ fn picks_alone_never_go_without_the_rest() {
     ch(&mut a, ' ');
     later(&mut a, KeyCode::Enter);
     assert!(!a.assistant.writing() && held_out(&mut a).is_empty());
-    assert_eq!(footer(&a), "1 question left to answer");
 }
 
 #[test]
@@ -447,7 +446,7 @@ fn a_returned_answer_is_at_its_questions() {
     let all = came_back(&mut a);
     // The cursor is elsewhere: its row says so.
     let lines = lines_of(&a, 120, 40);
-    row_with(&lines, "2 answers, not sent");
+    row_with(&lines, "2 answers kept");
     row_with(&lines, "not sent: one has moved on");
     row_with(&lines, "1 not sent");
     row_with(&lines_of(&a, 80, 24), "2 answers, not sent · 12m");
@@ -487,7 +486,9 @@ fn a_returned_answer_the_cursor_landed_on_waits_for_tab() {
     assert!(!a.assistant.confirming() && text_of(&a).is_empty());
     later(&mut a, KeyCode::Tab);
     assert_eq!(text_of(&a), all);
-    // `ctrl+c` gives it up.
+    // `ctrl+c` gives it up, a question at a time.
+    a.assistant_interrupt(Instant::now());
+    assert_eq!(text_of(&a), MERGE);
     a.assistant_interrupt(Instant::now());
     assert!(text_of(&a).is_empty());
     assert!(!screen(&a, 120, 40).contains("not sent"));
@@ -594,17 +595,17 @@ fn an_answer_never_lands_under_another_question() {
     // Its question went: the words are kept apart, and never sent for another.
     let mut a = half();
     reread(&mut a, vec![with(vec![x.clone(), z.clone()])]);
-    assert!(!a.assistant.writing());
-    assert_eq!(footer(&a), "the questions changed: look again");
+    assert!(a.assistant.writing(), "the line stays open on them");
     assert_eq!(text_of(&a), "X: A.");
+    press(&mut a, KeyCode::Esc);
     let lines = lines_of(&a, 120, 40);
     let at = row_with(&lines, "    Kept       my own y");
     assert!(lines[at + 1].contains("for \"Y\", no longer asked · not sent"));
-    type_text(&mut a, "junk goes nowhere");
     // Put in by hand where the owner writes, they are kept once.
     press(&mut a, KeyCode::Esc);
     let mut a = half();
     reread(&mut a, vec![with(vec![x.clone(), z.clone()])]);
+    press(&mut a, KeyCode::Esc);
     ch(&mut a, ' ');
     a.handle_key(
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
@@ -626,6 +627,7 @@ fn an_answer_never_lands_under_another_question() {
     // And a brief without questions of its own takes neither.
     let mut a = half();
     reread(&mut a, vec![ask(1, "one", "Which kettle?")]);
+    press(&mut a, KeyCode::Esc);
     assert!(text_of(&a).is_empty());
     row_with(&lines_of(&a, 120, 40), "    Kept       my own y");
 }
@@ -722,12 +724,12 @@ fn the_card_has_the_same_answers_in_the_same_places() {
     press(&mut a, KeyCode::Right);
     later(&mut a, KeyCode::Enter);
     let lines = lines_of(&a, 120, 40);
-    let at = row_with(&lines, "✓ 2 of 2    Lid colour: teal");
+    // Asked on its page, like any other.
+    let at = row_with(&lines, "✓ 2 of 2   Lid colour: teal");
     assert!(lines[at + 1].contains("merges #12: send these 2 answers?"));
-    assert_eq!(
-        ch(&mut a, 'y'),
-        answer(1, "Merge #12: yes, merge it.\nLid colour: teal")
-    );
+    ch(&mut a, 'y');
+    let all = "Merge #12: yes, merge it.\nLid colour: teal";
+    assert_eq!(held_out(&mut a), [answer(1, all)]);
 }
 
 #[test]
@@ -818,4 +820,355 @@ fn words_to_a_working_session_go_from_its_row() {
     a.set_snapshot(snap);
     assert!(row(&a).contains("no longer in the fleet"), "{}", row(&a));
     row_with(&lines_of(&a, 120, 40), "You say    skip the archive");
+}
+
+/// Three questions of `calm`, without the first.
+fn calm_less(id: i64, name: &str) -> Value {
+    let mut v = calm(id, name);
+    v["brief"]["parts"].as_array_mut().unwrap().remove(0);
+    v
+}
+
+/// The one answer that went, and it came back as `reason`.
+fn sent_text(sent: &[Action]) -> String {
+    let [Action::AssistantAnswer { text, .. }] = sent else {
+        panic!("{sent:?}");
+    };
+    text.clone()
+}
+
+fn not_reached(a: &mut App, id: i64, text: &str) {
+    let why = "can't reach the fleet server".to_owned();
+    a.assistant_restore(id, text.to_owned(), why, false, Instant::now());
+}
+
+/// `text` typed a key at a time, as fast as fingers do.
+fn type_fast(a: &mut App, text: &str, t: &mut Instant) -> Vec<Action> {
+    let mut acts = Vec::new();
+    for c in text.chars() {
+        *t += Duration::from_millis(80);
+        acts.push(a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), *t));
+    }
+    acts.retain(|a| *a != Action::None);
+    acts
+}
+
+#[test]
+fn words_whose_question_went_outlive_the_answer_that_is_sent() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "wait for the audit");
+    later(&mut a, KeyCode::Enter);
+    say(&mut a, "teal");
+    reread(&mut a, vec![calm_less(1, "one"), ask(2, "two", "B?")]);
+    assert!(a.assistant.writing(), "the second question is still asked");
+    press(&mut a, KeyCode::Esc);
+    row_with(&lines_of(&a, 120, 40), "Kept       wait for the audit");
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Enter);
+    let text = sent_text(&held_out(&mut a));
+    assert!(text.contains("teal") && !text.contains("audit"), "{text}");
+    // Taken back or sent, they are still there.
+    a.assistant_sent(1, Instant::now());
+    let lines = lines_of(&a, 120, 40);
+    row_with(&lines, "your words kept");
+    press(&mut a, KeyCode::Up);
+    row_with(&lines_of(&a, 120, 40), "wait for the audit");
+    let said = a.assistant_unsent();
+    assert!(said.iter().any(|l| l.contains("audit")), "{said:?}");
+}
+
+#[test]
+fn kept_words_that_are_part_of_an_answer_stay() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "no");
+    reread(&mut a, vec![calm_less(1, "one"), ask(2, "two", "B?")]);
+    press(&mut a, KeyCode::Esc);
+    say(&mut a, "not now");
+    row_with(&lines_of(&a, 120, 40), "Kept       no");
+    // Put in, they are there once.
+    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    a.handle_key(y, Instant::now());
+    assert!(text_of(&a).ends_with("not nowno"), "{}", text_of(&a));
+    assert!(!screen(&a, 120, 40).contains("Kept"));
+}
+
+#[test]
+fn enter_on_an_empty_line_closes_it_and_the_footer_says_so() {
+    let mut a = paged(home(vec![two_things(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "after lunch");
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Char(' '));
+    assert!(a.assistant.writing());
+    assert!(
+        footer(&a).starts_with("enter or esc stop writing"),
+        "{}",
+        footer(&a)
+    );
+    let t = Instant::now() + Duration::from_secs(5000);
+    // Held down, it closes the line and no more.
+    hold_key(&mut a, KeyCode::Enter, t, 90);
+    assert!(!a.assistant.writing());
+    assert!(held_out(&mut a).is_empty());
+    assert_eq!(text_of(&a), "Merge #12: after lunch");
+    let foot = a.assistant_footer(120);
+    assert!(foot.starts_with("enter send without question 2"), "{foot}");
+}
+
+#[test]
+fn all_of_a_long_answer_can_be_read_above_the_yn() {
+    let mut a = paged(home(vec![ask(1, "one", "A?"), ask(2, "two", "B?")]));
+    a.width = 80;
+    a.page = 15;
+    ch(&mut a, ' ');
+    let text: String = (1..=24).map(|n| format!("line {n}.\n")).collect();
+    a.paste(&text, Instant::now());
+    later(&mut a, KeyCode::Enter);
+    let text = sent_text(&held_out(&mut a));
+    let why = "the session has moved on".to_owned();
+    a.assistant_conflict(1, text, why, Instant::now());
+    while a.assistant.card_id() != Some(1) {
+        press(&mut a, KeyCode::Up);
+    }
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.confirming());
+    // From its first line, with how much is left, and the question in sight all along.
+    let first = screen(&a, 80, 24);
+    assert!(first.contains("line 1."), "{first}");
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..30 {
+        let text = screen(&a, 80, 24);
+        assert!(text.contains("y send · n cancel"), "{text}");
+        seen.extend((1..=24).filter(|n| text.contains(&format!("line {n}."))));
+        let end = text.contains("line 24.");
+        assert_eq!(!end, text.contains(" more line"), "{text}");
+        press(&mut a, KeyCode::Down);
+    }
+    assert_eq!(seen.len(), 24, "{seen:?}");
+}
+
+#[test]
+fn tab_on_the_card_takes_the_answer_that_came_back() {
+    for own in [false, true] {
+        let mut a = paged(home(vec![taste(1, "one", "The red kettle")]));
+        if own {
+            say(&mut a, "The green one");
+        } else {
+            ch(&mut a, '2');
+        }
+        later(&mut a, KeyCode::Enter);
+        if a.assistant.confirming() {
+            ch(&mut a, 'y');
+        }
+        let text = sent_text(&held_out(&mut a));
+        not_reached(&mut a, 1, &text);
+        press(&mut a, KeyCode::Right);
+        assert!(a.assistant.card_open());
+        later(&mut a, KeyCode::Tab);
+        assert_eq!(text_of(&a), text);
+        later(&mut a, KeyCode::Enter);
+        if a.assistant.confirming() {
+            ch(&mut a, 'y');
+        }
+        assert_eq!(held_out(&mut a), [answer(1, &text)]);
+    }
+}
+
+#[test]
+fn typing_goes_on_when_its_question_goes() {
+    let part = |label: &str, ask: &str| json!({"label": label, "ask": ask, "options": ["A", "B"]});
+    let with = |parts: &[&Value]| {
+        let mut v = calm(1, "one");
+        v["brief"]["parts"] = json!(parts);
+        vec![v, ask(2, "two", "B?")]
+    };
+    let (x, y, z) = (
+        &part("X", "Which x?"),
+        &part("Y", "Which y?"),
+        &part("Z", "Which z?"),
+    );
+    for rest in ["d with red dots", "t", "x", "2", "/", " "] {
+        let mut a = paged(home(with(&[x, y])));
+        later(&mut a, KeyCode::Char('1'));
+        say(&mut a, "bordere");
+        reread(&mut a, with(&[x, z]));
+        let mut t = Instant::now() + Duration::from_secs(9000);
+        assert!(type_fast(&mut a, rest, &mut t).is_empty());
+        assert!(a.assistant.writing());
+        assert_eq!(a.assistant.card_id(), Some(1));
+        assert_eq!(text_of(&a), "X: A.");
+        let lines = lines_of(&a, 120, 40);
+        let at = row_with(
+            &lines,
+            format!("You say    bordere{rest}").trim_end().trim_start(),
+        );
+        assert!(
+            lines[at + 1].contains("that question is gone, not sent"),
+            "{lines:#?}"
+        );
+        // `enter` sends nothing and leaves the words where they are.
+        for _ in 0..2 {
+            t += Duration::from_secs(2);
+            key_at(&mut a, KeyCode::Enter, t);
+        }
+        assert!(a.assistant.writing());
+        assert!(a.assistant_tick(t + Duration::from_secs(60)).is_empty());
+        // Asked again, it is an answer again.
+        reread(&mut a, with(&[z, y]));
+        assert_eq!(text_of(&a), format!("Y: bordere{rest}").trim_end());
+        assert!(a.assistant.writing());
+    }
+}
+
+#[test]
+fn an_answer_that_came_back_is_taken_up_at_the_questions_of_now() {
+    let mut a = paged(home(vec![two_things(1, "one")]));
+    say(&mut a, "after lunch");
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Enter);
+    let text = sent_text(&held_out(&mut a));
+    not_reached(&mut a, 1, &text);
+    let mut v = two_things(1, "one");
+    v["brief"]["parts"][0] = json!({"label": "Box", "ask": "Which box?", "options": ["A", "B"]});
+    reread(&mut a, vec![v]);
+    let mut t = Instant::now() + Duration::from_secs(9000);
+    key_at(&mut a, KeyCode::Char(' '), t);
+    assert!(type_fast(&mut a, "xy", &mut t).is_empty());
+    assert_eq!(text_of(&a), "Lid colour: xy");
+    row_with(&lines_of(&a, 120, 40), "Kept       after lunch");
+}
+
+#[test]
+fn enter_on_a_decision_that_closed_leaves_the_line_open() {
+    for v in [ask(1, "one", "A?"), two_things(1, "one")] {
+        let mut a = paged(home(vec![v, ask(2, "two", "B?")]));
+        say(&mut a, "after lunch");
+        reread(&mut a, vec![ask(2, "two", "B?")]);
+        later(&mut a, KeyCode::Enter);
+        assert!(a.assistant.writing());
+        type_text(&mut a, " and more");
+        assert!(text_of(&a).ends_with("after lunch and more"));
+        assert!(!footer(&a).contains("enter send"), "{}", footer(&a));
+        assert!(held_out(&mut a).is_empty());
+    }
+}
+
+#[test]
+fn enter_waits_after_what_is_asked_changed() {
+    // A tick that went, a question that came, and a stop of the session that is another one.
+    let ticks = |a: &mut App| {
+        for c in ['1', '1', '1'] {
+            later(a, KeyCode::Char(c));
+        }
+    };
+    let one = |a: &mut App| {
+        ch(a, '2');
+    };
+    let mut other = calm(1, "one");
+    other["brief"]["parts"][2]["options"] = json!(["No", "Yes", "Later"]);
+    let mut moved = taste(1, "one", "The red kettle");
+    moved["fingerprint"] = json!("another stop");
+    type Case<'a> = (Value, &'a dyn Fn(&mut App), Value);
+    let cases: [Case; 3] = [
+        (calm(1, "one"), &ticks, other),
+        (calm_less(1, "one"), &ticks, calm(1, "one")),
+        (taste(1, "one", "The red kettle"), &one, moved),
+    ];
+    for (n, (was, give, now)) in cases.into_iter().enumerate() {
+        let mut a = paged(home(vec![was, ask(2, "two", "B?")]));
+        give(&mut a);
+        reread(&mut a, vec![now, ask(2, "two", "B?")]);
+        let title = |a: &App| screen(a, 120, 40).contains("what it asks changed");
+        assert!(title(&a), "{n}: {}", screen(&a, 120, 40));
+        let t = Instant::now();
+        key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(350));
+        assert_eq!(a.assistant.card_id(), Some(1), "{n}");
+        assert!(a.assistant_tick(t + Duration::from_secs(60)).is_empty());
+        assert_eq!(footer(&a), "what it asks changed: look again");
+        // Seen, it does what it says again.
+        later(&mut a, KeyCode::Enter);
+        assert!(!title(&a), "{n}");
+        if a.assistant.confirming() {
+            ch(&mut a, 'y');
+        }
+        let sent = held_out(&mut a);
+        assert_eq!(
+            sent.len(),
+            usize::from(n == 2),
+            "{n}: {}",
+            screen(&a, 120, 40)
+        );
+    }
+}
+
+/// `enter` held down closes, holds or goes on once: it never does the next thing too.
+#[test]
+fn an_enter_that_did_something_waits() {
+    let mut s = done_session("s-x", vec![], None);
+    s.info.project = SHOP.into();
+    s.info.state = crate::fleet::proto::SessionState::Working;
+    s.info.status = Some(crate::fleet::proto::SessionStatus::Busy);
+    let mut a = paged(open_app(vec![s], vec![ask(1, "one", "A?")], vec![]));
+    for k in [KeyCode::Down, KeyCode::Right, KeyCode::Down] {
+        press(&mut a, k);
+    }
+    say(&mut a, "use the short list");
+    let t = Instant::now() + Duration::from_secs(5000);
+    key_at(&mut a, KeyCode::Enter, t);
+    key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(300));
+    assert_eq!(footer(&a), "held: press again");
+    // The same after a note.
+    let mut v = ready(1, "one", "Which region?", "West");
+    v["kind"] = json!("would_reply");
+    let mut a = paged(home(vec![v]));
+    later(&mut a, KeyCode::Tab);
+    ch(&mut a, 'w');
+    let t = Instant::now() + Duration::from_secs(5000);
+    let act = a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t);
+    assert!(matches!(act, Action::AssistantWrong { .. }));
+    key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(300));
+    assert!(a.assistant_tick(t + Duration::from_secs(60)).is_empty());
+}
+
+#[test]
+fn ctrl_c_clears_one_question_and_ctrl_y_brings_it_back() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    say(&mut a, "the green one");
+    later(&mut a, KeyCode::Enter);
+    say(&mut a, "a third");
+    assert!(a.assistant_interrupt(Instant::now()));
+    assert_eq!(text_of(&a), "Photo: the green one");
+    ch(&mut a, ' ');
+    let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    a.handle_key(y, Instant::now());
+    assert_eq!(text_of(&a), "Photo: the green one\nSize: a third");
+    // With nothing at the marked question, the one before it; then there is nothing left.
+    press(&mut a, KeyCode::Esc);
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant_interrupt(Instant::now()));
+    assert_eq!(text_of(&a), "Photo: the green one");
+    assert!(a.assistant_interrupt(Instant::now()));
+    assert!(text_of(&a).is_empty());
+    assert!(!a.assistant_interrupt(Instant::now()));
+    // The only words there were come back too.
+    ch(&mut a, ' ');
+    a.handle_key(y, Instant::now());
+    assert_eq!(text_of(&a), "Photo: the green one");
+}
+
+#[test]
+fn an_answer_from_the_card_is_held_like_one_from_the_page() {
+    let mut a = paged(home(vec![calm(1, "one"), calm(2, "two")]));
+    press(&mut a, KeyCode::Right);
+    for c in ['1', '1', '1'] {
+        later(&mut a, KeyCode::Char(c));
+    }
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.on_page());
+    assert_eq!(a.assistant.card_id(), Some(2));
+    assert!(screen(&a, 120, 40).contains("sends in"));
+    ch(&mut a, 'u');
+    assert!(held_out(&mut a).is_empty());
+    assert_eq!(a.assistant.card_id(), Some(1));
+    assert!(text_of(&a).starts_with("Photo: the red kettle."));
 }

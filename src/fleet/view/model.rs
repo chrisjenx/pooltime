@@ -1113,11 +1113,7 @@ impl NewSession {
     /// A session in `project` whatever `text` names: only `@machine` (or `@remote` / `@local`)
     /// is taken out of it, and the rest stays as typed, lines and all.
     pub fn in_project(text: &str, snap: &Snapshot, project: &str) -> NewSession {
-        let t = Targets {
-            repos: Vec::new(),
-            owners: Vec::new(),
-            ..Targets::of(snap)
-        };
+        let t = Targets::of(snap);
         let named = text
             .split_whitespace()
             .find_map(|w| Some((w, t.place(w.strip_prefix('@')?)?)));

@@ -759,6 +759,7 @@ impl State {
     /// followed.
     pub fn reset(&mut self) {
         self.give_back_held();
+        self.stop_writing();
         *self = State {
             answered: std::mem::take(&mut self.answered),
             returned: std::mem::take(&mut self.returned),
@@ -794,7 +795,7 @@ impl State {
         self.card = None;
         self.compose = None;
         self.confirm = None;
-        self.field = None;
+        self.stop_writing();
         self.guard_until = None;
     }
 
@@ -811,7 +812,7 @@ impl State {
         };
         if let Some(asks) = &c.asks {
             // The whole reply is right above.
-            let several = self.replies.get(&c.id).filter(|r| !r.of.is_empty());
+            let several = self.replies.get(&c.id).filter(|r| r.several());
             let sends = match several {
                 Some(r) => asks::Sends::Answers(r.answers()),
                 None => asks::Sends::Reply(&c.text),
@@ -842,11 +843,6 @@ impl State {
     /// Whether something is being typed: every key is text then.
     pub fn writing(&self) -> bool {
         self.field.is_some()
-    }
-
-    /// Whether the owner has answers here that a late question must not take over.
-    fn typed_over(&self) -> bool {
-        self.compose.is_some() || self.writing() || self.reply().is_some()
     }
 
     /// Whether an item card is open, over its project's page.
@@ -919,7 +915,7 @@ fn asked(peek: Option<&Peek>) -> &[pooltime_plugin::Question] {
         .map_or(&[], |q| q.questions.as_slice())
 }
 
-/// Where the answers the numbers put on the card's reply line come from.
+/// Where the answers that the numbers tick come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     /// The session's own options, listed as the session asked them.
@@ -930,7 +926,7 @@ enum Source {
     ReadyMade,
 }
 
-/// What `1`-`9` put on the card's reply line, and where they come from: the session's options
+/// What `1`-`9` tick on a decision, and where they come from: the session's options
 /// when it asks one question, picking one answer, and every suggested answer is one of them;
 /// else the suggested answers; else, with neither, the ready-made replies for the kind of stall
 /// (`open`: what the session has open). None for a reply already sent. `peek` is the card's
@@ -2094,16 +2090,6 @@ impl App {
         }
     }
 
-    /// "project · session" of item `id`, as far as the fetched lists know it.
-    fn assistant_label(&self, id: i64) -> String {
-        self.assistant
-            .overview
-            .iter()
-            .flat_map(|ov| ov.needs_you.iter().chain(&ov.to_check).chain(&ov.handled))
-            .find(|i| i.id == id)
-            .map_or_else(|| "that item".to_owned(), item_label)
-    }
-
     /// The server said whether the owner now drives a session.
     pub fn assistant_driving(&mut self, session_id: &str, on: bool) {
         if on {
@@ -2230,6 +2216,11 @@ impl App {
         let fresh = self.assistant.fresh.take();
         self.assistant.said = None;
         self.reply_fit(now);
+        let paused = self.assistant.enter_after.is_some_and(|(t, _)| now < t);
+        let here = self.assistant.here().filter(|_| !paused);
+        if let Some(r) = here.and_then(|id| self.assistant.replies.get_mut(&id)) {
+            r.changed = false;
+        }
         if key.code != KeyCode::Esc {
             self.assistant.leaving = false;
         }
@@ -2238,7 +2229,8 @@ impl App {
             return match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.assistant.confirm = None;
-                    self.assistant_confirmed(c, now)
+                    self.assistant_confirmed(c, now);
+                    Action::None
                 }
                 KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     // Leaving the mode drops the question.
@@ -2265,7 +2257,7 @@ impl App {
             return self.picker_key(key);
         }
         if self.assistant.compose.is_some() {
-            return self.compose_key(key);
+            return self.compose_key(key, now);
         }
         if self.assistant.on_line() && !leaves_mode(key) {
             return self.line_key_press(key, now);
@@ -2284,8 +2276,8 @@ impl App {
         self.home_key(key, now)
     }
 
-    /// `y`: from the page the answer is held like any other; from the full card it goes now.
-    fn assistant_confirmed(&mut self, c: Confirm, now: Instant) -> Action {
+    /// `y`: the answers are held like any other.
+    fn assistant_confirmed(&mut self, c: Confirm, now: Instant) {
         let item = self
             .assistant
             .listed(c.id)
@@ -2294,27 +2286,14 @@ impl App {
             .cloned();
         let Some(item) = item else {
             self.set_status("no longer open: nothing sent", true, now);
-            return Action::None;
+            return;
         };
         if self.assistant.reply_text() != c.text {
             // `y` sends what stands above it, and nothing else.
             self.set_status("the answers changed: enter to send them", false, now);
-            return Action::None;
+            return;
         }
-        if !self.assistant.card_open() {
-            self.page_hold(item, c.text, c.force, now);
-            return Action::None;
-        }
-        self.card_sent(item, c.text, c.force, now)
-    }
-
-    /// An answer from the full card goes now: back to the page, on the next decision.
-    fn card_sent(&mut self, item: AItem, text: String, force: bool, now: Instant) -> Action {
-        let id = item.id;
-        let words = self.reply_words(&item, text.clone());
-        self.assistant_give(item, words, force, false, now);
-        self.page_advance(Some(id), now);
-        Action::AssistantAnswer { id, text, force }
+        self.page_hold(item, c.force, now);
     }
 
     /// Keys on the first screen.
@@ -2409,21 +2388,13 @@ impl App {
             self.part_in_sight();
             return Action::None;
         }
-        let full = self.assistant.card_open();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             // The words stay, as the answer.
-            KeyCode::Esc => {
-                self.assistant.field = None;
-                let id = self.assistant.here();
-                let empty =
-                    |id: &i64| (self.assistant.replies.get(id)).is_some_and(Reply::is_empty);
-                if let Some(id) = id.filter(empty) {
-                    self.assistant.replies.remove(&id);
-                }
-            }
+            KeyCode::Esc => self.assistant.stop_writing(),
             KeyCode::Tab | KeyCode::Up | KeyCode::Down => {}
-            KeyCode::Enter if full => return self.card_send(now),
             KeyCode::Enter => return self.page_send(now),
+            KeyCode::Char('y') if ctrl && self.say_yank() => self.say_edited(),
             KeyCode::PageUp | KeyCode::PageDown => {
                 let by = if key.code == KeyCode::PageUp { -1 } else { 1 };
                 self.asked_scroll(by, true, now);
@@ -2465,8 +2436,8 @@ impl App {
             KeyCode::PageDown => self.card_scroll(self.page as isize),
             KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
-            KeyCode::Tab => return self.card_agree(now),
-            KeyCode::Enter => return self.card_send(now),
+            KeyCode::Tab => return self.page_agree(now),
+            KeyCode::Enter => return self.page_send(now),
             KeyCode::Char(' ') if !ctrl && !alt => self.card_start_writing(),
             KeyCode::Char('/') if !ctrl && !alt => self.line_open(now),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
@@ -2486,52 +2457,7 @@ impl App {
         self.say_open();
     }
 
-    /// `enter` on the card: send what is given.
-    fn card_send(&mut self, now: Instant) -> Action {
-        let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
-            return Action::None;
-        };
-        if self.enter_too_soon(now) || !self.reply_ready(now) {
-            return Action::None;
-        }
-        let text = self.assistant.reply_text();
-        if text.is_empty() {
-            self.set_status("write the answer first, or press its number", true, now);
-            return Action::None;
-        }
-        // Nothing is sent, and nothing typed is lost, for an item the server would refuse.
-        match self.assistant.card_item() {
-            None => {
-                self.set_status("this item is no longer open: esc to go back", true, now);
-                Action::None
-            }
-            Some(i) if i.resolution.is_some() => {
-                self.set_status("already resolved: nothing sent", true, now);
-                Action::None
-            }
-            Some(i) => match self.send_asks() {
-                // What was ticked asks once more, naming what it would do, when it is for an item
-                // the owner always decides or the keyword screen hits.
-                Some(asks) => {
-                    self.assistant.field = None;
-                    self.assistant.confirm = Some(Confirm {
-                        id,
-                        label: item_label(&i),
-                        text,
-                        reason: String::new(),
-                        force: false,
-                        asks: Some(asks),
-                        fingerprint: i.fingerprint,
-                    });
-                    self.part_in_sight();
-                    Action::None
-                }
-                None => self.card_sent(i, text, false, now),
-            },
-        }
-    }
-
-    /// `tab` on the card, and on the page's open decision: agree with what it recommends. A
+    /// Agree with what the open decision recommends. A
     /// reply is ticked (nothing is sent: `enter` sends it, `esc` unticks it); taking it off the
     /// list, opening the session or keeping a sent reply happen at once, and leaving it goes on
     /// to the next item. Words the owner typed are never touched, and a `tab` right after the
@@ -2547,7 +2473,7 @@ impl App {
         if let Some(a) = self.part_agree(now) {
             return a;
         }
-        if self.assistant.reply().is_some() {
+        if self.assistant.answers().is_some() {
             return Action::None;
         }
         let Some((i, b)) = self.card_brief() else {
@@ -2556,9 +2482,9 @@ impl App {
         match b.rec {
             Rec::Say(text) => {
                 if let Some(r) = self.reply_mut() {
-                    r.one = Some(text);
-                    r.asks_now(b.confirm);
+                    r.of[0].pick = Some(text);
                 }
+                self.note_asks();
                 self.part_in_sight();
                 Action::None
             }
@@ -2597,8 +2523,8 @@ impl App {
                 self.set_status(text, false, now);
                 return Some(Action::None);
             }
-            r.one = Some(answer);
-            r.asks = None;
+            r.of[0].pick = Some(answer);
+            self.note_asks();
             self.part_in_sight();
             return Some(Action::None);
         }
@@ -2665,7 +2591,7 @@ impl App {
     }
 
     /// Keys while a "that was wrong" note is typed.
-    fn compose_key(&mut self, key: KeyEvent) -> Action {
+    fn compose_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         if let Some(a) = self.newline_or_paste(key) {
             return a;
         }
@@ -2683,6 +2609,7 @@ impl App {
                 let Some(Compose { id, text }) = self.assistant.compose.take() else {
                     return Action::None;
                 };
+                self.assistant.pause(now, "the note went: press again");
                 let text = text.text.trim().to_owned();
                 Action::AssistantWrong {
                     id,
@@ -3259,7 +3186,7 @@ impl App {
     /// what is open, what it needs of the owner and what the assistant would say or do (and
     /// why); then the other answers (the session's options, suggested or ready-made replies, and
     /// the keys that answer too); then, under `more`, what the session said, Recent and Notes.
-    /// The reply line is the bottom input, which the layout pins.
+    /// What is typed is at its question, never at the bottom.
     /// `rows`: how many of its lines the screen has room for, before it is scrolled.
     pub(super) fn assistant_card_lines(&self, width: usize, rows: usize, now_ms: u64) -> CardLines {
         let bold = Style::new().add_modifier(Modifier::BOLD);
@@ -3353,6 +3280,9 @@ impl App {
         if self.asks_first(&i, &b, Some(card)) {
             let sep = if right.is_empty() { "" } else { " · " };
             right.push(Span::styled(format!("{sep}y/n first"), grey));
+        }
+        if self.assistant.replies.get(&i.id).is_some_and(|r| r.changed) {
+            right = vec![Span::styled(reply::CHANGED, Style::new().fg(AMBER))];
         }
         let title = self.assistant_title(&i, now_ms);
         let at = out.len();
