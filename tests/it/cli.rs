@@ -868,6 +868,38 @@ fn installed_wrapper_finds_its_pool_without_pooltime_home() {
     assert_eq!(s["statusLine"], original);
 }
 
+/// A session under launchd has no locale, and bash then cuts `${bar:0:1}` inside a character.
+#[test]
+fn statusline_scripts_get_a_utf8_locale_when_the_session_has_none() {
+    let h = Home::new();
+    let repo = h.dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(
+        repo.join("line.sh"),
+        "full='████'; empty='░░░░'; echo \"${full:0:1}${empty:0:3}\"\n",
+    )
+    .unwrap();
+    let line = json!({"statusLine": {"type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR/line.sh\""}});
+    std::fs::write(repo.join(".claude/settings.json"), line.to_string()).unwrap();
+    let run = |locale: Option<(&str, &str)>| {
+        let mut c = h.command(&["statusline", "--project"]);
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", h.dir.path())
+            .env("CLAUDE_PROJECT_DIR", &repo)
+            .envs(locale)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = procs::spawn(&mut c);
+        child.stdin.take().unwrap().write_all(b"{}").unwrap();
+        child.wait_with_output().unwrap().stdout
+    };
+    assert_eq!(String::from_utf8_lossy(&run(None)), "█░░░\n");
+    // A locale somebody chose stays: the script cuts bytes, as they asked.
+    assert_ne!(run(Some(("LC_ALL", "C"))), "█░░░\n".as_bytes());
+}
+
 /// Run `args` in `h` with `input` on stdin; (success, stdout, stderr).
 fn cli_with_input(h: &Home, args: &[&str], input: &str) -> (bool, String, String) {
     let mut child = procs::spawn(
