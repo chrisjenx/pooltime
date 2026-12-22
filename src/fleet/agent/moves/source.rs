@@ -19,6 +19,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::jobtmp::JobTmp;
+use super::looked::Looked;
 use super::record::{HeldCron, Snapshot};
 use super::{
     conversation, crons, git, gitssh, home, pack, ship, transfer, tree, AgentMove, MoveCtx,
@@ -78,8 +79,8 @@ pub(crate) const PROGRESS_EVERY: std::time::Duration = if cfg!(test) {
 /// The longest handover carried, in characters.
 pub const HANDOVER_MAX: usize = 2000;
 
-/// The most skipped files reported.
-const SKIPPED_MAX: usize = 50;
+/// How often packing looks again at a work tree that changed while it was packed.
+const PACK_TRIES: usize = 3;
 
 /// [`crate::fleet::proto::Command::MoveStart`].
 #[derive(Clone, Debug)]
@@ -854,7 +855,7 @@ struct Carried {
     /// is still there, the cleanup keeps the worktree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stays: Vec<PathBuf>,
-    /// The untracked files left out of the WIP commit (secrets).
+    /// The files HEAD does not have (untracked or staged) left out of the WIP commit (secrets).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unsent: Vec<PathBuf>,
 }
@@ -968,20 +969,35 @@ fn make_pack(
         .clone()
         .context("the session's folder is not known")?;
     let top = checkout_refusal(&cwd)?;
-    // The whole work tree ([`tree`]): gathered first, its untracked secrets left out of the WIP
-    // commit.
-    let g = tree::gather(&top)?;
-    if let Some(why) = g.refusal() {
-        bail!("{why}");
-    }
     let read = places
         .deploy
         .clone()
         .context("Bitwarden's Deploy collection can't be read here")?;
-    if let Some(why) = tree::deploy_refusal(&top, &g.env_files, &|| read()) {
-        bail!("{why}");
-    }
-    let mut code = git::capture_leaving(&top, &cwd, &rec.id, sid, &g.unsent)?;
+    // The whole work tree ([`tree`]): gathered first, its new secrets left out of the WIP
+    // commit. A file written between the two (another session's, in a main checkout) was never
+    // looked at: both are done again.
+    let mut tries = 0;
+    let (g, mut code) = loop {
+        let g = tree::gather(&top)?;
+        if let Some(why) = g.refusal() {
+            bail!("{why}");
+        }
+        if let Some(why) = tree::deploy_refusal(&top, &g.env_files, &|| read()) {
+            bail!("{why}");
+        }
+        let code = git::capture_leaving(&top, &cwd, &rec.id, sid, &g.unsent)?;
+        let settled = match &code.wip {
+            Some(wip) => g.settled(&top, &code.head, wip)?,
+            None => true,
+        };
+        if settled {
+            break (g, code);
+        }
+        tries += 1;
+        if tries == PACK_TRIES {
+            bail!("files in the session's checkout kept changing while it was packed");
+        }
+    };
     // The commits go with git ([`super::gitssh`]): pinned for the target to fetch, and only
     // the work in progress in the bundle.
     let git_way = rec
@@ -998,7 +1014,13 @@ fn make_pack(
         conversation::find(cfg, sid).context("the session's transcript is not on this machine")?;
     // The whole work tree's git-ignored files, and what stays here.
     let files: Vec<PathBuf> = g.files.iter().map(|f| f.path.clone()).collect();
-    let left = g.left;
+    let conv = conversation::files(cfg, sid);
+    let mut left = g.left;
+    left.extend(conv.left);
+    let left = tree::capped(left);
+    let mut looked = g.looked;
+    looked.extend(conv.looked);
+    let conv = conv.files;
     let whole = tree::Tree {
         files: g.files,
         env_files: g.env_files,
@@ -1010,7 +1032,6 @@ fn make_pack(
     };
     crate::fsutil::atomic_write(carried, &serde_json::to_vec(&list)?, 0o600)
         .context("keeping the list of carried files")?;
-    let conv = conversation::files(cfg, sid);
     // The ones held out of the main checkout's files at the stop, then any others.
     let mut durable: Vec<(PathBuf, crons::DurableTask)> = rec
         .held_crons
@@ -1125,14 +1146,13 @@ fn make_pack(
     };
     if let Some(farm) = farm {
         let sent = gather(farm, &top, &files, &conv, ship::RSYNC_MAX)?;
+        ship::keep_looked(farm, &looked)?;
         manifest.extra.sent = Some(sent.clone());
         pack::write_manifest(&manifest, out)?;
-        let mut skipped = left;
-        skipped.truncate(SKIPPED_MAX);
         return Ok(Packed {
             code,
             cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
-            skipped,
+            skipped: left,
             sent: Some(sent),
             seen_on_remote,
             commits_in_pack: !seen_on_remote,
@@ -1165,12 +1185,15 @@ fn make_pack(
     };
     let _ = std::fs::remove_file(bundle);
     written?;
-    let mut skipped = left;
-    skipped.truncate(SKIPPED_MAX);
+    // Written to while they were packed: what went in is not what was looked at.
+    if !looked.iter().all(Looked::may_go) {
+        let _ = std::fs::remove_file(out);
+        bail!("a file of the session's changed into one that holds a secret while it was packed");
+    }
     Ok(Packed {
         code,
         cron_ids: durable.into_iter().map(|(_, t)| t.id).collect(),
-        skipped,
+        skipped: left,
         sent: None,
         seen_on_remote,
         commits_in_pack,
@@ -1699,6 +1722,11 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     // lose) or is not one Claude Code made (it stays). The untracked secrets never went in the
     // WIP commit: not a change.
     let carried = read_carried(&ctx.file(&rec.id, CARRIED))?;
+    // Only its index has one of the secrets left here: a return home would write over that.
+    let index_only = carried.stays.iter().any(|p| p == Path::new(".git"));
+    if index_only {
+        home::remove(&ctx.state_dir, &sid)?;
+    }
     let mut left: Option<Stays> = None;
     let worktree = match (&top, &rec.code) {
         (Some(top), Some(code)) => match removable_worktree(top, code, &carried.unsent) {
@@ -1824,7 +1852,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             crons::remove_from(&place, &rec.cron_ids).context("removing the moved schedules")?;
         }
     }
-    if not_claudes || left.as_ref().is_some_and(Stays::as_left) {
+    if !index_only && (not_claudes || left.as_ref().is_some_and(Stays::as_left)) {
         // The checkout stays as the session left it (its moved schedules gone): a move back
         // can return it there.
         if let (Some(top), Some(code)) = (top.filter(|t| t.is_dir()), &rec.code) {
@@ -2320,5 +2348,121 @@ mod tests {
         assert!(unpushed_warning(&many)
             .unwrap()
             .ends_with("b1, b2, b3, b4, b5 and 2 more"));
+    }
+
+    /// Both ways a move sends files, rsync's list and the pack, hold no secret: not a staged
+    /// env file, an untracked key, a git-ignored one, nor one in the conversation.
+    #[test]
+    fn neither_rsyncs_files_nor_the_pack_nor_the_commit_holds_a_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (top, cfg) = (root.join("app"), root.join("cfg"));
+        let put = |p: PathBuf, body: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let o = crate::fleet::git::git(&top, &[&id[..], args].concat()).unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        put(top.join(".gitignore"), "notes/\n.env\n");
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "one"]);
+        let marker = "VALUE-FAKE-1234567";
+        put(top.join(".env"), &format!("API_TOKEN={marker}\n"));
+        git(&["add", "-f", ".env"]);
+        put(top.join("notes/plan.md"), "the plan\n");
+        put(
+            top.join("notes/conf.json"),
+            &format!("{{\"db_password\": \"{marker}\"}}"),
+        );
+        put(top.join("lib/new.rs"), "fn new() {}\n");
+        put(top.join("lib/notes/deep.md"), "in an untracked folder\n");
+        put(
+            top.join("lib/release.properties"),
+            &format!("storePassword={marker}\n"),
+        );
+        let sid = "8e1b4946-9a00-4707-9744-fc42659b67c7";
+        put(cfg.join(format!("projects/-app/{sid}.jsonl")), "{}\n");
+        put(
+            cfg.join(format!("file-history/{sid}/a@v1")),
+            &format!("API_TOKEN={marker}\n"),
+        );
+        put(
+            cfg.join(format!("file-history/{sid}/b@v1")),
+            "fn main() {}\n",
+        );
+        put(
+            cfg.join(format!("session-env/{sid}/hook.sh")),
+            &format!("export T={marker}\n"),
+        );
+        let deploy: super::super::DeployRead = std::sync::Arc::new(move || {
+            Ok(crate::secrets::Entries {
+                keys: crate::secrets::Keys::from(std::collections::BTreeMap::from([(
+                    "API_TOKEN".to_owned(),
+                    crate::secrets::Secret::new(marker),
+                )])),
+                files: Default::default(),
+            })
+        });
+        let places = PackPlaces {
+            cfg: &cfg,
+            deploy: Some(deploy),
+            pack_max: 1 << 30,
+        };
+        let mut rec = AgentMove::new("m0123456789abcdef", sid, MoveSide::Source, "mini-1");
+        rec.workdir = Some(top.clone());
+        rec.git = Some(serde_json::from_value(serde_json::json!({"way": "bundle"})).unwrap());
+        let at = |n: &str| root.join(n);
+        let make = |farm: Option<&Path>| {
+            let (out, bundle, carried) = (at("m.pack"), at("m.bundle"), at("m.carried"));
+            make_pack(&places, &rec, "laptop", &out, &bundle, &carried, farm).unwrap()
+        };
+        let want = [
+            "conversation/file-history/8e1b4946-9a00-4707-9744-fc42659b67c7/b@v1",
+            "conversation/projects/8e1b4946-9a00-4707-9744-fc42659b67c7.jsonl",
+            "ignored/lib/notes/deep.md",
+            "ignored/notes/plan.md",
+        ];
+        // rsync's list, as it is given to it.
+        let farm = at("m.out");
+        let packed = make(Some(&farm));
+        let list = std::fs::read(farm.join(ship::LIST)).unwrap();
+        let mut sent: Vec<&str> = list
+            .split(|b| *b == 0)
+            .filter(|n| !n.is_empty())
+            .map(|n| std::str::from_utf8(n).unwrap())
+            .filter(|n| *n != "code.bundle")
+            .collect();
+        sent.sort_unstable();
+        assert_eq!(sent, want);
+        // The pack.
+        make(None);
+        let into = at("unpacked");
+        let m = pack::read(&at("m.pack"), &into).unwrap();
+        for name in &want {
+            assert!(into.join(name).is_file(), "{name}");
+        }
+        assert_eq!(m.conversation.len(), 2);
+        assert_eq!(m.extra.tree.as_ref().unwrap().files.len(), 2);
+        assert!(!serde_json::to_string(&m).unwrap().contains(marker));
+        // The commit, in either.
+        let wip = packed.code.wip.unwrap();
+        let listed = git(&["ls-tree", "-r", "--name-only", &wip]);
+        assert_eq!(listed, ".gitignore\nlib/new.rs\n");
+        // What stayed is named, the index as it was.
+        let left: Vec<&str> = packed.skipped.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(left.len(), 4, "{left:?}");
+        for n in [".env", "lib/release.properties", "notes/conf.json"] {
+            assert!(left.contains(&n), "{n}: {left:?}");
+        }
+        assert!(git(&["diff", "--cached", "--name-only"]).contains(".env"));
     }
 }

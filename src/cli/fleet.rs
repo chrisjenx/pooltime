@@ -770,9 +770,26 @@ async fn move_session(paths: &Paths, args: MoveArgs) -> anyhow::Result<i32> {
         };
         if let Some((text, code)) = follow_end(&name, &rec, took_over) {
             println!("{text}");
+            if code == 0 {
+                left_behind(&rec).iter().for_each(|l| println!("{l}"));
+            }
             return Ok(code);
         }
     }
+}
+
+/// What a finished move left on its source, a line each: names and why, never content.
+fn left_behind(rec: &MoveRecord) -> Vec<String> {
+    if rec.skipped.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("left on {}, not moved:", rec.from)];
+    lines.extend(
+        rec.skipped
+            .iter()
+            .map(|s| format!("  {}  ({})", s.path, s.why)),
+    );
+    lines
 }
 
 /// What `pooltime fleet move --check` prints of a check's record `rec`, and its exit code: 0 when
@@ -980,6 +997,19 @@ mod tests {
         rec.detail = None;
         rec.error = Some("the pack is too big".into());
         assert_eq!(move_line(&rec), "aborted · the pack is too big");
+        assert!(left_behind(&rec).is_empty());
+        rec.skipped = vec![crate::fleet::proto::Skipped {
+            path: "server.pem".into(),
+            bytes: 3,
+            why: "a secret: never copied".into(),
+        }];
+        assert_eq!(
+            left_behind(&rec),
+            [
+                "left on laptop, not moved:",
+                "  server.pem  (a secret: never copied)"
+            ]
+        );
     }
 
     #[test]

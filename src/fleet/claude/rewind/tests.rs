@@ -316,6 +316,44 @@ async fn a_missing_backup_or_snapshot_makes_code_unavailable() {
     assert!(fake.steps().is_empty(), "refused before anything ran");
 }
 
+/// A session that moved here without an earlier copy that held a secret: no code rewind over it
+/// (it says why), and the conversation still rewinds.
+#[tokio::test]
+async fn a_backup_a_move_held_back_only_stops_the_code_rewinds_that_need_it() {
+    use crate::fleet::agent::moves::conversation;
+    let fake = Fake::new("done", true);
+    let sid = fake.sid.as_str();
+    let cfg = fake.dir.path().join("cfg");
+    let backup = cfg
+        .join("file-history")
+        .join(sid)
+        .join("aaaaaaaaaaaaaaaa@v2");
+    std::fs::write(&backup, "API_TOKEN=VALUE-A-FAKE\n").unwrap();
+    let conv = conversation::files(&cfg, sid);
+    assert_eq!(conv.left.len(), 1);
+    assert_eq!(conv.left[0].path, "a.txt");
+    assert!(conv.files.iter().all(|(p, _)| *p != backup));
+    // As on the target: only what was carried is there.
+    std::fs::remove_file(&backup).unwrap();
+    let pts = fake
+        .cli()
+        .rewind_points(sid, &Gate::default())
+        .await
+        .unwrap();
+    assert!(pts.points[0].code && !pts.points[1].code);
+    let why = pts.points[1].code_unavailable.as_deref().unwrap();
+    assert!(why.contains("stays behind when a session moves"), "{why}");
+    assert!(pts.points[1].conversation);
+    fake.cli()
+        .rewind(
+            sid,
+            &req(&b::u(10), RewindMode::Conversation),
+            &Gate::default(),
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn both_runs_stop_files_cut_and_restart_in_that_order() {
     let fake = Fake::new("done", true);
@@ -1100,6 +1138,31 @@ fn files_left_out_of_a_snapshot_are_names_not_patterns() {
 }
 
 #[test]
+fn any_number_of_files_can_be_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(crate::fleet::git::git(dir.path(), &["init", "-q"])
+        .unwrap()
+        .status
+        .success());
+    // Longer in all than a command line may be.
+    let names: Vec<String> = (0..12_000)
+        .map(|i| format!("held/{i:05}-{}.pem", "n".repeat(100)))
+        .collect();
+    std::fs::create_dir(dir.path().join("held")).unwrap();
+    for n in &names {
+        std::fs::write(dir.path().join(n), "x").unwrap();
+    }
+    std::fs::write(dir.path().join("kept.txt"), "k").unwrap();
+    let name = "refs/pooltime/test/many";
+    let (_, c) = snapshot_ref_leaving(dir.path(), dir.path(), name, "test", &[], &names)
+        .unwrap()
+        .unwrap();
+    let args = ["ls-tree", "-r", "--name-only", &c];
+    let listed = crate::fleet::git::git_out(dir.path(), &args).unwrap();
+    assert_eq!(listed.trim(), "kept.txt");
+}
+
+#[test]
 fn the_safety_ref_is_skipped_outside_git_and_on_a_clean_tree() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(checkout_top(dir.path()).unwrap(), None);
@@ -1256,4 +1319,29 @@ fn an_edit_in_the_same_second_as_the_last_add_is_kept() {
         crate::fleet::git::git_out(dir.path(), &["show", &format!("{r}:a.txt")]).unwrap(),
         "two"
     );
+}
+
+#[test]
+fn a_staged_file_git_was_told_to_pass_over_can_be_left_out() {
+    use crate::fleet::git::git;
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = |args: &[&str]| assert!(git(dir.path(), args).unwrap().status.success());
+        ok(&["init", "-q"]);
+        for f in ["held.txt", "kept.txt"] {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        ok(&["add", "held.txt"]);
+        ok(&["update-index", flag, "held.txt"]);
+        // One the index doesn't have goes with it.
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        let name = "refs/pooltime/test/flag";
+        let leave = ["held.txt".to_owned(), "new.txt".to_owned()];
+        let (_, c) = snapshot_ref_leaving(dir.path(), dir.path(), name, "test", &[], &leave)
+            .expect(flag)
+            .unwrap();
+        let args = ["ls-tree", "-r", "--name-only", &c];
+        let listed = crate::fleet::git::git_out(dir.path(), &args).unwrap();
+        assert_eq!(listed.trim(), "kept.txt", "{flag}");
+    }
 }

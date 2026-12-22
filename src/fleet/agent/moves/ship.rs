@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use super::looked::Looked;
 use super::pack::Sent;
 use crate::fleet::proto::SshHost;
 use crate::fleet::ssh::client::Creds;
@@ -212,9 +213,19 @@ pub fn farm(
     Ok(sent)
 }
 
+/// The list, in the farm, of its files that were looked through for secrets ([`Looked`]).
+const LOOKED: &str = ".looked";
+
+/// Keep in `farm` how its files were looked at, for [`recheck`].
+pub fn keep_looked(farm: &Path, looked: &[Looked]) -> Result<()> {
+    crate::fsutil::atomic_write(&farm.join(LOOKED), &serde_json::to_vec(looked)?, 0o600)
+        .map_err(|e| anyhow::anyhow!("listing the files looked at: {e}"))
+}
+
 /// Check, just before rsync reads them, that every file listed in `farm` is a plain file
 /// still, not a link: one that became a folder, a link (which could point anywhere, `~/.ssh`)
-/// or anything else, or went, sends the pack instead.
+/// or anything else, or went, sends the pack instead. So does one changed since it was looked
+/// through that holds a secret now ([`Looked::may_go`]): the pack gathers again, and leaves it.
 pub fn recheck(farm: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let list = std::fs::read(farm.join(LIST))
@@ -240,6 +251,19 @@ pub fn recheck(farm: &Path) -> Result<()> {
         if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
             return Err(changed());
         }
+    }
+    still_clean(farm)
+}
+
+/// Check that no file of `farm` turned into a secret since it was looked through: before rsync
+/// reads them, and after, for one written while it ran.
+fn still_clean(farm: &Path) -> Result<()> {
+    let looked = std::fs::read(farm.join(LOOKED))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Looked>>(&b).ok())
+        .ok_or_else(|| Fallback("the list of files looked at can't be read".into()))?;
+    if !looked.iter().all(Looked::may_go) {
+        return Err(Fallback("a file to send changed and holds a secret now".into()).into());
     }
     Ok(())
 }
@@ -450,7 +474,8 @@ impl Ship {
             tries += 1;
             recheck(from)?;
             match self.copy(&config, machine, from, &to).await {
-                Ok(()) => return Ok(()),
+                // Else the pack goes, and the target drops this copy once it has that.
+                Ok(()) => return still_clean(from),
                 Err(e) => {
                     let again = e.downcast_ref::<Copy>().is_some_and(Copy::passing);
                     if !again || tries >= COPY_TRIES {
@@ -742,6 +767,21 @@ mod tests {
             list,
             b"code.bundle\0ignored/notes/plan.md\0conversation/projects/s.jsonl\0conversation/tasks/s/1.json\0"
         );
+        // Without the list of what was looked at, nothing goes.
+        assert!(recheck(&farm_dir).is_err());
+        let plan = top.join("notes/plan.md");
+        let how = super::super::looked::How::Ignored("notes/plan.md".into());
+        let m = std::fs::metadata(&plan).unwrap();
+        keep_looked(&farm_dir, &[Looked::new(&plan, &m, how)]).unwrap();
+        recheck(&farm_dir).unwrap();
+        // One written since goes while it holds no secret (a log grows).
+        put(&plan, b"the plan, and more");
+        recheck(&farm_dir).unwrap();
+        let secret = format!("api_token: {}", "A1b2C3d4E5".repeat(3));
+        put(&plan, secret.as_bytes());
+        let e = recheck(&farm_dir).unwrap_err();
+        assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
+        put(&plan, b"plan");
         recheck(&farm_dir).unwrap();
         // A file that became a folder before rsync reads it: the pack goes instead, and
         // nothing of that folder.
@@ -769,5 +809,51 @@ mod tests {
         assert!(e.to_string().contains("became a link"), "{e:#}");
         // Nothing from outside the pack's places is sent.
         assert!(farm(&farm_dir, &top, &["../t.jsonl".into()], &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_turned_into_a_secret_while_rsync_ran_sends_the_pack() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "m0123456789abcdef";
+        let log = tmp.path().join("run.log");
+        std::fs::write(&log, "started\n").unwrap();
+        let from = tmp.path().join("out");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join(LIST), b"run.log\0").unwrap();
+        std::os::unix::fs::symlink(&log, from.join("run.log")).unwrap();
+        let m = std::fs::metadata(&log).unwrap();
+        let how = super::super::looked::How::Ignored("run.log".into());
+        keep_looked(&from, &[Looked::new(&log, &m, how)]).unwrap();
+        let inbox = tmp.path().join(format!("moves/{id}.in"));
+        let script = |name: &str, body: String| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let secret = format!("api_token={}", "A1b2C3d4E5".repeat(3));
+        let ship = Ship {
+            hosts: Hosts::Fixed(
+                vec![SshHost {
+                    name: "mini-1".into(),
+                    host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
+                    online: true,
+                    location: None,
+                }],
+                "laptop".into(),
+            ),
+            exe: tmp.path().join("pooltime"),
+            pooltime_home: tmp.path().join("home"),
+            ssh: script("ssh", format!("echo {}", inbox.display())),
+            rsync: script("rsync", format!("echo '{secret}' > {}", log.display())),
+            env: Vec::new(),
+            pause: Duration::from_millis(1),
+        };
+        let e = ship
+            .send(&tmp.path().join("cfg"), "mini-1", id, &from)
+            .await
+            .expect_err("the copy may hold the secret");
+        assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
     }
 }
