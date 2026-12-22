@@ -80,6 +80,9 @@ fn counts_line(app: &App) -> String {
     if c.scheduled > 0 {
         parts.push(format!("{} scheduled", c.scheduled));
     }
+    if c.automated > 0 {
+        parts.push(format!("{} automated", c.automated));
+    }
     parts.join(" · ")
 }
 
@@ -445,6 +448,9 @@ fn header_line(h: &Head, selected: bool, cursor: bool) -> Line<'static> {
     ];
     if h.collapsed {
         spans.push(Span::styled(format!(" {}", h.count), bold.fg(GREY)));
+        if !h.inside.is_empty() {
+            spans.push(Span::styled(format!(" · {}", h.inside), grey()));
+        }
     }
     Line::from(spans)
 }
@@ -707,12 +713,17 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         "ctrl+v to paste an image",
         "p to switch profiles",
     ];
-    match (app.can_move(), app.can_respawn()) {
-        (true, true) => cells.extend(["ctrl+g to move", "ctrl+l to respawn", "", ""]),
-        (true, false) => cells.extend(["ctrl+g to move", "", "", ""]),
-        (false, true) => cells.extend(["ctrl+l to respawn", "", "", ""]),
-        (false, false) => {}
-    }
+    let automated = match app.selected_session() {
+        Some(s) if s.info.automated.is_some() => "opt+a to make yours",
+        _ => "opt+a to mark automated",
+    };
+    let extra = [
+        (app.can_move(), "ctrl+g to move"),
+        (app.can_respawn(), "ctrl+l to respawn"),
+        (app.can_automate(), automated),
+    ];
+    cells.extend(extra.iter().filter(|(on, _)| *on).map(|(_, c)| *c));
+    cells.resize(cells.len().next_multiple_of(4), "");
     if app.assistant_on() {
         cells.extend(["ctrl+n for the Assistant", "", "", ""]);
     }

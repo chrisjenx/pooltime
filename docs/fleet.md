@@ -627,13 +627,20 @@ all profiles, then each profile the fleet knows, then all again.
 `Ctrl+S` cycles through three screens:
 
 - **State**: Pinned, Needs input, Working, Completed, Idle, Scheduled (see
-  [What a session is doing](#what-a-session-is-doing)).
+  [What a session is doing](#what-a-session-is-doing)), then Automated.
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
 - **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
   in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+
+Sessions tagged [automated](#automated-sessions-fleet_tag) list in one Automated group, after the
+others and folded at first, in the State and Folder screens. They stay there while they wait for an
+answer, since it comes from elsewhere. The folded header says what is inside (`Automated 9 · 2 waiting ·
+5 working · 2 completed`), the counts at the top leave them out (`9 automated`), and a search shows
+matches inside it. `Alt+A` tags the selected session, or makes a tagged one yours again. Pinned ones
+stay under Pinned, and those on an offline machine under Offline. The header offers no "remove all".
 
 ### What a session is doing
 
@@ -686,6 +693,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
+| `Alt+A` | mark the session automated, or yours again |
 | `Ctrl+L` | respawn the session on its machine's installed Claude Code ([Sessions on an older Claude Code](#sessions-on-an-older-claude-code)) |
 | `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |

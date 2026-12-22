@@ -8269,3 +8269,37 @@ mod assistant_settings {
         follower.abort();
     }
 }
+
+#[test]
+fn the_automated_group_shows_folded_with_what_is_inside() {
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    snap.server_capabilities = vec!["automated".into()];
+    let auto = |name: &str, state, text: &str| {
+        let mut s = sess("mini-1", name, state, 600, text);
+        s.info.automated = Some(Default::default());
+        s
+    };
+    snap.sessions.extend([
+        auto("item 1", SessionState::Blocked, "asked in the thread"),
+        auto("item 2", SessionState::Working, "fixing"),
+        auto("item 3", SessionState::Done, "fixed"),
+    ]);
+    a.set_snapshot(snap);
+    let text = screen(&a, 120, 40);
+    assert!(
+        text.contains("Automated 3 · 1 waiting · 1 working · 1 completed"),
+        "{text}"
+    );
+    assert!(text.contains(" · 3 automated"), "{text}");
+    assert!(!text.contains("item 1"), "{text}");
+    a.help = true;
+    assert!(screen(&a, 120, 40).contains("opt+a to mark automated"));
+    a.help = false;
+    a.collapsed.clear();
+    let open = screen(&a, 120, 40);
+    assert!(
+        open.contains("item 1") && open.contains("asked in the thread"),
+        "{open}"
+    );
+}
