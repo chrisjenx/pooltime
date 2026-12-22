@@ -6,6 +6,7 @@ pub mod attach_pty;
 pub mod client;
 pub mod clipboard;
 pub mod coalesce;
+mod ending;
 pub mod escapes;
 pub mod input;
 pub mod links;
@@ -84,10 +85,26 @@ enum Msg {
     },
     /// The assistant's data, or why it could not be fetched.
     Assistant(Result<assistant::Fetched, String>),
-    /// The server refused this answer for good: the words go back where they were typed.
+    /// The server has the owner's answer to this item.
+    AssistantSent {
+        id: i64,
+    },
+    /// An answer did not go through, or (`unconfirmed`) nobody can say whether it did: the
+    /// words go back to their decision, with why.
     AssistantRestore {
         id: i64,
         text: String,
+        reason: String,
+        unconfirmed: bool,
+    },
+    /// The server has an answer to the item and keeps no text to tell whose.
+    AssistantCantSay {
+        id: i64,
+    },
+    /// Whether the server has an answer nobody confirmed (`None`: it can't say yet).
+    AssistantSettled {
+        id: i64,
+        arrived: Option<bool>,
     },
     /// What an open item card asked for.
     AssistantCard(assistant::CardFetched),
@@ -253,18 +270,25 @@ pub async fn run(
     app.here = std::env::current_dir()
         .ok()
         .and_then(|d| crate::fleet::claude::prs::project_at(&d));
+    ending::watch()?;
     let handle = tokio::runtime::Handle::current();
     let res = tokio::task::spawn_blocking(move || ui_loop(app, client, handle, tx, rx))
         .await
         .context("view task");
     relay::drop_spares();
-    let res = res?;
+    let (end, res) = res?;
+    // The screen is as it was before the view: what the server did not confirm is said here.
+    // There may be no terminal left to say it on.
+    for line in &end.unsent {
+        let _ = writeln!(io::stderr(), "{line}");
+    }
     follower.abort();
     heartbeat.abort();
     if let Some(t) = pool_task {
         t.abort();
     }
-    let (place, seen) = res?;
+    res?;
+    let End { place, seen, .. } = end;
     ViewState {
         place,
         assistant_seen: seen.or(state.assistant_seen),
@@ -371,26 +395,69 @@ fn is_input(ev: &Event) -> bool {
     }
 }
 
+/// The view until it is quit, or its terminal fails: either way what the owner answered and is
+/// still held goes now, and what the server did not confirm is in the [`End`].
 fn ui_loop(
     mut app: App,
     client: Client,
     rt: tokio::runtime::Handle,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-) -> anyhow::Result<(Option<String>, Option<u64>)> {
+) -> (End, anyhow::Result<()>) {
+    let mut places = coalesce::Coalescer::default();
+    // The owner's answers on their way: the end waits for them.
+    let mut answers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let res = ui_turns(&mut app, &client, &rt, &tx, &rx, &mut places, &mut answers);
+    let now = Instant::now();
+    // Reorders still waiting for the keys to stop go now, as do answers still held, and both
+    // get a moment to land.
+    let mut sends: Vec<_> = places
+        .flush()
+        .into_iter()
+        .map(|s| send_place(&rt, &client, &tx, s))
+        .collect();
+    sends.append(&mut answers);
+    for a in app.assistant_flush(now) {
+        sends.extend(send_answer(&rt, &client, &tx, a));
+    }
+    if !sends.is_empty() {
+        let _ = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                futures_util::future::join_all(sends),
+            )
+            .await
+        });
+    }
+    // What came of them, for the lines printed once the screen is restored.
+    drain(&mut app, &mut places, &rx, now);
+    let end = End {
+        unsent: app.assistant_unsent(),
+        place: app.place,
+        seen: app.assistant.seen.then(now_ms),
+    };
+    (end, res)
+}
+
+fn ui_turns(
+    app: &mut App,
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    tx: &Sender<Msg>,
+    rx: &Receiver<Msg>,
+    places: &mut coalesce::Coalescer,
+    answers: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> anyhow::Result<()> {
     let (_screen, mut term) = Screen::enter()?;
     let start = Instant::now();
-    let mut places = coalesce::Coalescer::default();
-    // The dismiss in flight, finished when its sender drops: a `u` right after waits for it, so
+    // The dismisses in flight, each finished when its sender drops: a `u` right after waits for it, so
     // the restore never reaches the server first (and gets a 409).
-    let mut dismissing: Option<(i64, tokio::sync::oneshot::Receiver<()>)> = None;
+    let mut dismissing: Vec<(i64, tokio::sync::oneshot::Receiver<()>)> = Vec::new();
     loop {
         let now = Instant::now();
         app.tick = (now.duration_since(start).as_millis() / FRAME.as_millis()) as u64;
         let mut hit = ui::Hit::default();
-        let size = term
-            .draw(|f| hit = ui::render(f, &app, now, now_ms()))?
-            .area;
+        let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
         paint_links(&hit.links)?;
         app.page = hit.list_rows().saturating_sub(1).max(1);
         app.width = size.width;
@@ -398,7 +465,12 @@ fn ui_loop(
         let mut wait = FRAME;
         // Whether an event since the frame may have moved what is on screen.
         let mut moved = false;
-        while action == Action::None && event::poll(wait)? {
+        while action == Action::None {
+            match ending::input(wait)? {
+                ending::Input::Ready => {}
+                ending::Input::Quiet => break,
+                ending::Input::Ended => return Ok(()),
+            }
             wait = Duration::ZERO;
             let now = Instant::now();
             let ev = event::read()?;
@@ -416,7 +488,7 @@ fn ui_loop(
                 }
                 Event::Mouse(m) => {
                     if std::mem::take(&mut moved) {
-                        hit = ui::hit(&app, size, now, now_ms());
+                        hit = ui::hit(app, size, now, now_ms());
                     }
                     // Hovering only shades a row; anything else may scroll the list.
                     moved = m.kind != event::MouseEventKind::Moved;
@@ -434,7 +506,7 @@ fn ui_loop(
             };
         }
         let now = Instant::now();
-        drain(&mut app, &mut places, &rx, now);
+        drain(app, places, rx, now);
         if let Some((session_id, query)) = app.files_wanted(now) {
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
@@ -507,21 +579,7 @@ fn ui_loop(
         };
         match action {
             Action::None => {}
-            Action::Quit => {
-                // Reorders still waiting for the keys to stop go now, and get a moment to land.
-                let sends: Vec<_> = places
-                    .flush()
-                    .into_iter()
-                    .map(|s| send_place(&rt, &client, &tx, s))
-                    .collect();
-                if !sends.is_empty() {
-                    let _ = rt.block_on(tokio::time::timeout(
-                        Duration::from_secs(3),
-                        futures_util::future::join_all(sends),
-                    ));
-                }
-                return Ok((app.place, app.assistant.seen.then(now_ms)));
-            }
+            Action::Quit => return Ok(()),
             // A moving session is not opened (typing into it as it winds down, or restarting
             // it once stopped, would split it): it opens on its new machine once there.
             Action::Attach(s) if app.wait_if_moving(&s, now) => {}
@@ -569,8 +627,8 @@ fn ui_loop(
                 let c = client.clone();
                 let id = s.info.session_id.clone();
                 spawn_change(
-                    &rt,
-                    &tx,
+                    rt,
+                    tx,
                     s,
                     "pin",
                     None,
@@ -593,7 +651,7 @@ fn ui_loop(
             Action::Rename(s, name) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
-                spawn_change(&rt, &tx, s, "rename", None, async move {
+                spawn_change(rt, tx, s, "rename", None, async move {
                     c.rename(&id, &name).await
                 });
             }
@@ -642,25 +700,14 @@ fn ui_loop(
                 let c = client.clone();
                 let id = s.info.session_id.clone();
                 let sent = format!("sent to {}", s.info.name);
-                spawn_change(&rt, &tx, s, "reply", Some(sent), async move {
+                spawn_change(rt, tx, s, "reply", Some(sent), async move {
                     c.reply(&id, &text, &clipboard::load(&images)?).await
                 });
             }
-            Action::AssistantAnswer { id, text, force } => {
-                let (c, tx) = (client.clone(), tx.clone());
-                rt.spawn(async move {
-                    let msgs = match c.assistant_answer(id, &text, force).await {
-                        Ok(_) => vec![Msg::Done {
-                            text: "answer sent".into(),
-                            error: false,
-                            open: None,
-                        }],
-                        Err(e) => answer_failed(id, text, force, &e),
-                    };
-                    for msg in msgs {
-                        let _ = tx.send(msg);
-                    }
-                });
+            a @ (Action::AssistantAnswer { .. }
+            | Action::AssistantSay { .. }
+            | Action::AssistantSettle { .. }) => {
+                answers.extend(send_answer(rt, client, tx, a));
             }
             Action::AssistantSetting { scope, level, care } => {
                 let (c, tx) = (client.clone(), tx.clone());
@@ -696,7 +743,7 @@ fn ui_loop(
             }
             Action::AssistantPause(paused) => {
                 let c = client.clone();
-                spawn_assistant(&rt, &tx, "pause or resume", move || async move {
+                spawn_assistant(rt, tx, "pause or resume", move || async move {
                     c.assistant_pause(paused).await?;
                     Ok(if paused {
                         "paused: nothing is sent".to_owned()
@@ -725,8 +772,14 @@ fn ui_loop(
             Action::AssistantDismiss(id) => {
                 let c = client.clone();
                 let (done, wait) = tokio::sync::oneshot::channel::<()>();
-                dismissing = Some((id, wait));
-                spawn_assistant(&rt, &tx, "dismiss", move || async move {
+                dismissing.retain_mut(|(_, w)| {
+                    matches!(
+                        w.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    )
+                });
+                dismissing.push((id, wait));
+                spawn_assistant(rt, tx, "dismiss", move || async move {
                     let sent = c.assistant_dismiss(id).await;
                     drop(done);
                     sent?;
@@ -735,8 +788,9 @@ fn ui_loop(
             }
             Action::AssistantBringBack(id) => {
                 let c = client.clone();
-                let wait = dismissing.take().filter(|(d, _)| *d == id).map(|(_, w)| w);
-                spawn_assistant(&rt, &tx, "bring it back", move || async move {
+                let at = dismissing.iter().rposition(|(d, _)| *d == id);
+                let wait = at.map(|n| dismissing.remove(n).1);
+                spawn_assistant(rt, tx, "bring it back", move || async move {
                     if let Some(w) = wait {
                         let _ = w.await;
                     }
@@ -746,7 +800,7 @@ fn ui_loop(
             }
             Action::AssistantConfirm(id) => {
                 let c = client.clone();
-                spawn_assistant(&rt, &tx, "confirm", move || async move {
+                spawn_assistant(rt, tx, "confirm", move || async move {
                     let v = c.assistant_confirm(id).await?;
                     Ok(if v["kind"] == "would_reply" {
                         "noted: it would have been right".to_owned()
@@ -757,21 +811,21 @@ fn ui_loop(
             }
             Action::AssistantDismissSuggestion { profile, project } => {
                 let c = client.clone();
-                spawn_assistant(&rt, &tx, "dismiss the suggestion", move || async move {
+                spawn_assistant(rt, tx, "dismiss the suggestion", move || async move {
                     c.assistant_dismiss_suggestion(&profile, &project).await?;
                     Ok("suggestion dismissed".to_owned())
                 });
             }
             Action::AssistantUndo(id) => {
                 let c = client.clone();
-                spawn_assistant(&rt, &tx, "undo", move || async move {
+                spawn_assistant(rt, tx, "undo", move || async move {
                     c.assistant_undo(id).await?;
                     Ok("undone".to_owned())
                 });
             }
             Action::AssistantWrong { id, text } => {
                 let c = client.clone();
-                spawn_assistant(&rt, &tx, "mark it wrong", move || async move {
+                spawn_assistant(rt, tx, "mark it wrong", move || async move {
                     c.assistant_wrong(id, text.as_deref()).await?;
                     Ok("marked wrong".to_owned())
                 });
@@ -788,7 +842,7 @@ fn ui_loop(
             Action::Stop(s) => {
                 let c = client.clone();
                 let id = s.info.session_id.clone();
-                spawn_change(&rt, &tx, s, "stop", None, async move {
+                spawn_change(rt, tx, s, "stop", None, async move {
                     c.session_action(&id, "stop").await
                 });
             }
@@ -796,7 +850,7 @@ fn ui_loop(
                 for s in sessions {
                     let c = client.clone();
                     let id = s.info.session_id.clone();
-                    spawn_change(&rt, &tx, s, "remove", None, async move {
+                    spawn_change(rt, tx, s, "remove", None, async move {
                         c.session_action(&id, "remove").await
                     });
                 }
@@ -805,10 +859,20 @@ fn ui_loop(
         let now = Instant::now();
         for send in places.due(now) {
             app.hold_place(send.session_id(), now);
-            send_place(&rt, &client, &tx, send);
+            send_place(rt, client, tx, send);
         }
+        // Answers whose hold is over; opening a session leaves the page, so all of them then.
+        let due = if attach.is_some() {
+            app.assistant_flush(now)
+        } else {
+            app.assistant_tick(now)
+        };
+        for a in due {
+            answers.extend(send_answer(rt, client, tx, a));
+        }
+        answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
-            attach_session(&mut term, &mut app, &s)?;
+            attach_session(&mut term, app, &s)?;
         }
     }
 }
@@ -834,6 +898,78 @@ fn refuse_offline(action: Action) -> Result<Action, String> {
         Some(why) => Err(why),
         None => Ok(action),
     }
+}
+
+/// How the view ended: where new sessions go, when the assistant was last looked at, and a line
+/// for each answer of the owner's that the server did not confirm.
+struct End {
+    place: Option<String>,
+    seen: Option<u64>,
+    unsent: Vec<String>,
+}
+
+/// Send one of the owner's answers (or more words for an answered session), or ask what became
+/// of one; what comes of it is a message. `None` for any other action.
+fn send_answer(
+    rt: &tokio::runtime::Handle,
+    client: &Client,
+    tx: &Sender<Msg>,
+    a: Action,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let (c, tx) = (client.clone(), tx.clone());
+    Some(match a {
+        Action::AssistantAnswer { id, text, force } => rt.spawn(async move {
+            let msg = match c.assistant_answer(id, &text, force).await {
+                Ok(_) => Msg::AssistantSent { id },
+                Err(e) => answer_failed(id, text, force, &e),
+            };
+            let _ = tx.send(msg);
+        }),
+        Action::AssistantSay {
+            id,
+            session_id,
+            text,
+        } => rt.spawn(async move {
+            let msg = match c.reply(&session_id, &text, &[]).await {
+                Ok((_, r)) if r.ok => Msg::AssistantSent { id },
+                Ok((m, r)) => Msg::AssistantRestore {
+                    id,
+                    text,
+                    reason: r.error.unwrap_or_else(|| format!("{m} refused it")),
+                    unconfirmed: false,
+                },
+                Err(e) => answer_failed(id, text, true, &e),
+            };
+            let _ = tx.send(msg);
+        }),
+        Action::AssistantSettle { id, text } => rt.spawn(async move {
+            let item = c.assistant_item(id).await.ok();
+            let _ = tx.send(settled(id, item.as_ref(), &text));
+        }),
+        _ => return None,
+    })
+}
+
+/// What the server's `item` (`None`: it could not be asked) says of the answer `text` to it.
+fn settled(id: i64, item: Option<&serde_json::Value>, text: &str) -> Msg {
+    let arrived = item.and_then(|i| answer_arrived(i, text));
+    // Answered, and by what is not kept: asking again tells no more.
+    if arrived.is_none() && item.is_some_and(|i| i["resolution"].is_string()) {
+        return Msg::AssistantCantSay { id };
+    }
+    Msg::AssistantSettled { id, arrived }
+}
+
+/// Whether `item` (as the server has it now) carries `text` as the owner's answer; `None` while
+/// it is still open, or when it was answered in a profile that keeps no text: by whom and with
+/// what, nobody can say.
+fn answer_arrived(item: &serde_json::Value, text: &str) -> Option<bool> {
+    let resolution = item["resolution"].as_str()?;
+    if resolution != "answered" {
+        return Some(false);
+    }
+    let said = item["owner_text"].as_str()?;
+    Some(said.trim() == text.trim())
 }
 
 /// Send one reorder; its answer comes back as [`Msg::Placed`].
@@ -1044,44 +1180,38 @@ async fn fetch_card(c: &Client, req: assistant::CardRequest) -> assistant::CardF
     }
 }
 
-/// What an answer the server refused becomes: a question for the owner when `force` would get
-/// past the refusal (a 409 saying the session moved on, or could not be checked), else the
-/// server's own words as an error. Asked once: an answer sent with `force` is never asked again.
-fn answer_refused(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
-    let refused = e.downcast_ref::<crate::fleet::retry::Refused>();
-    let reason = refused
+/// What an answer that did not go through becomes: its words back on their decision with why.
+/// A 409 that `force` gets past (the session moved on, or could not be checked) can be sent
+/// anyway from there, asked once: an answer sent with `force` is never asked about again.
+fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
+    let refused = crate::fleet::retry::refused(e);
+    if let Some(reason) = refused
         .filter(|r| !force && r.status == reqwest::StatusCode::CONFLICT)
-        .and_then(|r| assistant::force_reason(&r.message));
-    // The server may still be delivering it (a reply waits on the session's machine): not
-    // "could not send".
-    let timed_out = e.chain().any(|c| {
-        c.downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
-    });
-    match reason {
-        Some(reason) => Msg::AssistantConflict { id, text, reason },
-        None if timed_out => Msg::Done {
-            text: "the answer may still be delivered: the server did not answer in time; check \
-                   the session before answering again"
-                .into(),
-            error: true,
-            open: None,
-        },
-        None => Msg::Done {
-            text: format!("could not send the answer: {e:#}"),
-            error: true,
-            open: None,
-        },
+        .and_then(|r| assistant::force_reason(&r.message))
+    {
+        return Msg::AssistantConflict { id, text, reason };
     }
-}
-
-/// What an answer that did not go through becomes: [`answer_refused`], and, when that is an
-/// error rather than a question, the words put back on the line they were typed on.
-fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Vec<Msg> {
-    let msg = answer_refused(id, text.clone(), force, e);
-    match msg {
-        Msg::Done { .. } => vec![msg, Msg::AssistantRestore { id, text }],
-        _ => vec![msg],
+    // Once the server had it, it may still be delivering it (a reply waits on the session's
+    // machine): only a refusal, or never having reached the server, is a plain "not sent".
+    let connected = !e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+    });
+    let unconfirmed = match refused {
+        Some(r) => r.status == reqwest::StatusCode::GATEWAY_TIMEOUT,
+        None => connected,
+    };
+    let reason = match refused {
+        Some(r) if r.message.contains("already resolved") => assistant::ALREADY.to_owned(),
+        _ if unconfirmed => assistant::UNCONFIRMED.to_owned(),
+        Some(r) => r.message.lines().next().unwrap_or_default().to_owned(),
+        None => "can't reach the fleet server".to_owned(),
+    };
+    Msg::AssistantRestore {
+        id,
+        text,
+        reason,
+        unconfirmed,
     }
 }
 
@@ -1219,7 +1349,15 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::AssistantSettingFailed { scope, level, care } => {
                 app.assistant_setting_failed(&scope, level, care);
             }
-            Msg::AssistantRestore { id, text } => app.assistant_restore(id, text),
+            Msg::AssistantSent { id } => app.assistant_sent(id, now),
+            Msg::AssistantRestore {
+                id,
+                text,
+                reason,
+                unconfirmed,
+            } => app.assistant_restore(id, text, reason, unconfirmed, now),
+            Msg::AssistantCantSay { id } => app.assistant_cant_say(id),
+            Msg::AssistantSettled { id, arrived } => app.assistant_settled(id, arrived, now),
             Msg::AssistantConflict { id, text, reason } => {
                 app.assistant_conflict(id, text, reason, now);
             }

@@ -51,3 +51,4 @@ mod service;
 mod setup_doctor;
 mod supervisor;
 mod tunnel;
+mod view_ends;

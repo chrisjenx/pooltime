@@ -1,0 +1,839 @@
+//! The Assistant's first screen: one line per project, the ones that need the owner first.
+//! Nothing here is counted across profiles: each profile shown has its own groups and totals.
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use super::brief::Rec;
+use super::rich::CardLines;
+use super::sends::Way;
+use super::{
+    budget_text, clock, one_line, option_label, risk_tag, suggestion_text, AItem, App, Budget,
+    ProjectRow, Scope, Sel,
+};
+use crate::config::{Care, Level};
+use crate::fleet::proto::FleetSession;
+use crate::fleet::server::assistant::repo_project;
+use crate::fleet::view::model::{age, needs_input, pad, state_group, Group};
+use crate::fleet::view::ui::{AMBER, GREY, LAVENDER, RED};
+
+/// A project in a profile: never one without the other.
+pub(super) type Key = (String, String);
+
+/// From this width the screens have their columns and whole words.
+pub(super) const WIDE: usize = 100;
+/// The project's name column at least, and where the right-hand columns start from the edge.
+const NAME_WIDTH: usize = 26;
+const SESSIONS_WIDTH: usize = 18;
+const LEVEL_COLUMN: usize = 11;
+
+/// A screen as drawn: at most the lines asked for, and what each is a row of.
+#[derive(Default)]
+pub struct Drawn {
+    pub out: CardLines,
+    pub rows: Vec<Option<Sel>>,
+    /// Lines of the block under the cursor that don't fit under one another.
+    pub over: usize,
+    /// What stands beside it on a wide screen, and from which column.
+    pub side: Option<(u16, CardLines)>,
+}
+
+impl Drawn {
+    pub(super) fn line(&mut self, line: Line<'static>, sel: Option<Sel>) {
+        self.out.push(line);
+        self.rows.push(sel);
+    }
+
+    /// `block` below what is there, all of it the row `sel`.
+    pub(super) fn block(&mut self, block: CardLines, sel: Option<&Sel>) {
+        let at = self.out.len();
+        self.rows
+            .extend(std::iter::repeat_n(sel.cloned(), block.len()));
+        self.out.lines.extend(block.lines);
+        self.out.links.extend(block.links.into_iter().map(|mut l| {
+            l.line += at;
+            l
+        }));
+    }
+}
+
+/// What a project has, for its line.
+#[derive(Default)]
+pub(super) struct Has<'a> {
+    pub decisions: Vec<&'a AItem>,
+    pub to_check: Vec<&'a AItem>,
+    pub handled: Vec<&'a AItem>,
+    pub sessions: Vec<&'a FleetSession>,
+    pub row: Option<&'a ProjectRow>,
+    /// Answers that came back and wait on their decision.
+    pub not_sent: usize,
+    /// The sessions the owner just answered.
+    pub answered: HashSet<&'a str>,
+}
+
+/// How a project's sessions stand: each counted once, one with an open decision as waiting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Tally {
+    pub total: usize,
+    pub waits: usize,
+    /// Answered by the owner just now, and not at work on it yet.
+    pub unpicked: usize,
+    pub working: usize,
+    pub idle: usize,
+    pub scheduled: usize,
+    pub done: usize,
+}
+
+impl Has<'_> {
+    pub fn tally(&self) -> Tally {
+        let mut t = Tally::default();
+        for s in &self.sessions {
+            t.total += 1;
+            let asks = self
+                .decisions
+                .iter()
+                .any(|i| i.session_id == s.info.session_id);
+            if !asks && needs_input(&s.info) && self.answered.contains(s.info.session_id.as_str()) {
+                t.unpicked += 1;
+                continue;
+            }
+            if asks || needs_input(&s.info) {
+                t.waits += 1;
+                continue;
+            }
+            match state_group(&s.info) {
+                Group::Working => t.working += 1,
+                Group::Idle => t.idle += 1,
+                Group::Scheduled => t.scheduled += 1,
+                _ => t.done += 1,
+            }
+        }
+        t
+    }
+
+    pub fn oldest(&self) -> Option<u64> {
+        self.decisions.iter().map(|i| i.created_at).min()
+    }
+}
+
+/// `text` in at most `max` characters, cut after a whole word.
+pub(super) fn clip(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    // The cut fell inside a word: back to the space before it, when there is one worth it.
+    let next_is_space = text
+        .chars()
+        .nth(max.saturating_sub(1))
+        .is_some_and(char::is_whitespace);
+    let cut = match cut.rfind(' ') {
+        Some(at) if !next_is_space && at > 0 => &cut[..at],
+        _ => cut.as_str(),
+    };
+    if max == 0 {
+        return String::new();
+    }
+    format!("{}…", cut.trim_end_matches([' ', ',', ';', ':', '.', '…']))
+}
+
+/// The first sentence of `text`, and how many come after it.
+pub(super) fn first_sentence(text: &str) -> (String, usize) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let ends = |w: &str| {
+        w.trim_end_matches(['"', '\'', ')'])
+            .ends_with(['.', '!', '?'])
+    };
+    let Some(first) = words.iter().position(|w| ends(w)) else {
+        return (words.join(" "), 0);
+    };
+    let rest = &words[first + 1..];
+    let mut more = rest.iter().filter(|w| ends(w)).count();
+    if rest.last().is_some_and(|w| !ends(w)) {
+        more += 1;
+    }
+    (words[..=first].join(" "), more)
+}
+
+/// `1 decision`, `4 decisions`.
+pub(super) fn decisions(n: usize) -> String {
+    if n == 1 {
+        "1 decision".into()
+    } else {
+        format!("{n} decisions")
+    }
+}
+
+/// `left` and `right` on a line `width` wide (at least two spaces between them).
+pub(super) fn ends(
+    mut left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    width: usize,
+) -> Line<'static> {
+    let w = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
+    let gap = width.saturating_sub(w(&left) + w(&right)).max(2);
+    left.push(Span::raw(" ".repeat(gap)));
+    left.extend(right);
+    Line::from(left)
+}
+
+/// The profile a session belongs to, as the server files it.
+fn profile_of<'a>(app: &'a App, s: &'a FleetSession) -> &'a str {
+    if let Some(p) = s.info.profile.as_deref() {
+        return p;
+    }
+    app.snap
+        .machines
+        .iter()
+        .find(|m| m.name == s.machine)
+        .and_then(|m| m.profiles.iter().find(|p| p.default))
+        .map_or("default", |p| p.id.as_str())
+}
+
+impl App {
+    /// The open decisions the owner has not answered here: what every count is of.
+    fn assistant_open_decisions(&self) -> impl Iterator<Item = &AItem> {
+        self.assistant
+            .overview
+            .iter()
+            .flat_map(|ov| self.assistant_items(&ov.needs_you))
+            .filter(|i| self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id))
+    }
+
+    /// Everything the home screen has a line for, by profile and project.
+    pub(super) fn assistant_has(&self) -> BTreeMap<Key, Has<'_>> {
+        let mut out: BTreeMap<Key, Has<'_>> = BTreeMap::new();
+        let key = |i: &AItem| (i.profile.clone(), i.project.clone());
+        for p in self.assistant_projects() {
+            out.entry((p.profile.clone(), p.project.clone()))
+                .or_default()
+                .row = Some(p);
+        }
+        for i in self.assistant_open_decisions() {
+            out.entry(key(i)).or_default().decisions.push(i);
+        }
+        if let Some(ov) = &self.assistant.overview {
+            for i in self.assistant_items(&ov.to_check) {
+                if self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id) {
+                    out.entry(key(i)).or_default().to_check.push(i);
+                }
+            }
+        }
+        for i in self.assistant_handled() {
+            out.entry(key(i)).or_default().handled.push(i);
+        }
+        for s in self.snap.sessions.iter().filter(|s| {
+            s.offline_since.is_none() && !s.info.project.is_empty() && self.profile.matches(&s.info)
+        }) {
+            let k = (
+                profile_of(self, s).to_owned(),
+                repo_project(&s.info.project),
+            );
+            out.entry(k).or_default().sessions.push(s);
+        }
+        for a in &self.assistant.answered {
+            if let Some(h) = out.get_mut(&key(&a.item)) {
+                h.answered.insert(a.item.session_id.as_str());
+            }
+        }
+        for r in self.assistant.returned.values() {
+            let i = &r.item;
+            if self.assistant_visible(&i.session_id, &i.profile) {
+                out.entry(key(i)).or_default().not_sent += 1;
+            }
+        }
+        out
+    }
+
+    /// The order the projects are in: those that need the owner by how much they need, then
+    /// the rest by name.
+    fn home_sorted(has: &BTreeMap<Key, Has>) -> Vec<Key> {
+        let mut keys: Vec<&Key> = has.keys().collect();
+        keys.sort_by(|a, b| {
+            let (x, y) = (&has[*a], &has[*b]);
+            (y.decisions.len().cmp(&x.decisions.len()))
+                .then_with(|| {
+                    x.oldest()
+                        .unwrap_or(u64::MAX)
+                        .cmp(&y.oldest().unwrap_or(u64::MAX))
+                })
+                .then_with(|| (&a.1, &a.0).cmp(&(&b.1, &b.0)))
+        });
+        keys.into_iter().cloned().collect()
+    }
+
+    /// Work the order out again: on entering the screen, never while it is shown.
+    pub(super) fn home_reorder(&mut self) {
+        let order = Self::home_sorted(&self.assistant_has());
+        self.assistant.home_order = order;
+    }
+
+    /// The projects as listed: by profile, in each those that need the owner and then the rest,
+    /// both in the order worked out on entering (a project that came since is last).
+    pub(super) fn home_keys(&self, has: &BTreeMap<Key, Has>) -> Vec<Key> {
+        let mut all = self.assistant.home_order.clone();
+        for k in Self::home_sorted(has) {
+            if !all.contains(&k) {
+                all.push(k);
+            }
+        }
+        all.retain(|k| has.contains_key(k));
+        // Each profile's together, needs-you first; a stable sort keeps the order within.
+        all.sort_by_key(|k| (k.0.clone(), has[k].decisions.is_empty()));
+        all
+    }
+
+    /// The rows the cursor visits.
+    pub(super) fn home_rows(&self) -> Vec<Sel> {
+        self.home_keys(&self.assistant_has())
+            .into_iter()
+            .map(|(p, n)| Sel::Project(p, n))
+            .collect()
+    }
+
+    /// The project after `key` in its own profile that needs the owner.
+    pub(super) fn home_next(&self, key: &Key) -> Option<Key> {
+        let has = self.assistant_has();
+        let keys: Vec<Key> = self
+            .home_keys(&has)
+            .into_iter()
+            .filter(|k| k.0 == key.0 && (k == key || !has[k].decisions.is_empty()))
+            .collect();
+        let at = keys.iter().position(|k| k == key);
+        let (before, after) = match at {
+            Some(at) => (&keys[..at], &keys[at + 1..]),
+            None => (&keys[..], &[][..]),
+        };
+        after.iter().chain(before).next().cloned()
+    }
+
+    /// The reply the assistant would give to `i`, when it is an answer to agree with.
+    pub(super) fn assistant_ready(&self, i: &AItem, now_ms: u64) -> Option<String> {
+        match self.assistant_brief_of(i, None, now_ms).rec {
+            Rec::Say(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The level as a project's line shows it: under the pause, and from what it was while a
+    /// change is on its way.
+    pub(super) fn assistant_level_word(&self, p: &ProjectRow) -> String {
+        let word = if self.assistant_paused() && p.level > Level::Shadow {
+            "shadow (paused)".to_owned()
+        } else {
+            p.level.as_str().to_owned()
+        };
+        let scope = Scope::Project {
+            profile: p.profile.clone(),
+            project: p.project.clone(),
+        };
+        let out = self
+            .assistant
+            .sent
+            .iter()
+            .any(|s| s.scope == scope && s.level.is_some() && s.shown_from.is_none());
+        let was = self
+            .assistant
+            .fetched_projects
+            .iter()
+            .find(|f| f.profile == p.profile && f.project == p.project)
+            .map(|f| f.level)
+            .filter(|w| out && *w != p.level);
+        let mut word = match was {
+            Some(w) => format!("{} → {word}…", w.as_str()),
+            None => word,
+        };
+        if p.care != Care::Normal {
+            word.push_str(&format!(" · {}", p.care.as_str()));
+        }
+        word
+    }
+
+    /// What needs the owner in a project, after its name: the count in amber, then what is
+    /// ready to agree with, or why the only one is always the owner's.
+    fn home_counts(&self, h: &Has, wide: bool, now_ms: u64) -> Vec<Span<'static>> {
+        let grey = Style::new().fg(GREY);
+        let amber = Style::new().fg(AMBER);
+        let mut out = vec![Span::styled(decisions(h.decisions.len()), amber)];
+        let ready = h
+            .decisions
+            .iter()
+            .filter(|i| self.assistant_ready(i, now_ms).is_some())
+            .count();
+        let tag = match h.decisions.as_slice() {
+            [one] => real_risk(one),
+            _ => None,
+        };
+        if let Some(t) = tag {
+            out.push(Span::styled(" · ", grey));
+            out.push(Span::styled(t, Style::new().fg(RED)));
+        } else {
+            let said = match (ready, h.decisions.len(), wide) {
+                (0, _, _) => None,
+                (_, 1, true) => Some("answer ready".to_owned()),
+                (_, 1, false) => Some("ready".to_owned()),
+                (1, _, true) => Some("1 answer ready".to_owned()),
+                (n, _, true) => Some(format!("{n} answers ready")),
+                (n, _, false) => Some(format!("{n} ready")),
+            };
+            if let Some(s) = said {
+                out.push(Span::styled(format!(" · {s}"), grey));
+            }
+        }
+        if !h.to_check.is_empty() {
+            out.push(Span::styled(
+                format!(" · {} to check", h.to_check.len()),
+                grey,
+            ));
+        }
+        out
+    }
+
+    /// What a project that needs nothing says instead.
+    fn home_quiet(&self, key: &Key, h: &Has) -> String {
+        if !h.to_check.is_empty() {
+            return format!("{} to check", h.to_check.len());
+        }
+        if !h.handled.is_empty() {
+            return format!(
+                "I handled {} since {}",
+                h.handled.len(),
+                clock(self.assistant.since)
+            );
+        }
+        if let Some((n, at)) = self.assistant.tally.get(key) {
+            return format!("{n} answered since {}", clock(*at));
+        }
+        let t = h.tally();
+        if t.working > 0 {
+            return format!("{} working", t.working);
+        }
+        if t.total == 0 {
+            "no sessions".into()
+        } else {
+            "nothing open".into()
+        }
+    }
+
+    /// Under the cursor: the project's first decision, with what the assistant would say.
+    fn home_preview(&self, h: &Has, width: usize, now_ms: u64) -> Option<Line<'static>> {
+        let grey = Style::new().fg(GREY);
+        // As the page has them: an answer ready first.
+        let first = self.assistant_page_order(h, now_ms);
+        let i = *first.first()?;
+        let more = match h.decisions.len() - 1 {
+            0 => String::new(),
+            n => format!(" · {n} more"),
+        };
+        let room = width.saturating_sub(4 + more.chars().count());
+        let title = self.assistant_title(i, now_ms);
+        let mut spans = vec![Span::raw("    ")];
+        match self.assistant_ready(i, now_ms) {
+            Some(say) => {
+                let mut lead = ": I'd say \"";
+                let title = title.trim_end_matches(['.', '?', '!']);
+                let words = clip(&first_sentence(&option_label(&say)).0, 44.min(room / 2));
+                let used = |lead: &str| lead.chars().count() + words.chars().count() + 1;
+                let mut title = clip(title, room.saturating_sub(used(lead)));
+                // Cut short, a colon would hang on half a sentence.
+                if title.ends_with('…') {
+                    lead = " · I'd say \"";
+                    title = clip(&title, room.saturating_sub(used(lead)));
+                }
+                spans.push(Span::styled(format!("{title}{lead}"), grey));
+                spans.push(Span::raw(words));
+                spans.push(Span::styled("\"", grey));
+            }
+            None => spans.push(Span::styled(clip(&title, room), grey)),
+        }
+        spans.push(Span::styled(more, grey));
+        Some(Line::from(spans))
+    }
+
+    /// The home screen in `height` lines.
+    pub(super) fn assistant_home(&self, width: usize, height: usize, now_ms: u64) -> Drawn {
+        let width = width.min(super::CARD_WIDTH);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let grey = Style::new().fg(GREY);
+        let amber = Style::new().fg(AMBER);
+        let lavender = Style::new().fg(LAVENDER);
+        let wide = width >= WIDE;
+        let edge = width.saturating_sub(1);
+        let mut d = Drawn::default();
+        let has = self.assistant_has();
+        let keys = self.home_keys(&has);
+        let profiles: Vec<&String> = {
+            let mut seen = HashSet::new();
+            keys.iter()
+                .map(|k| &k.0)
+                .filter(|p| seen.insert(*p))
+                .collect()
+        };
+        let several = profiles.len() > 1;
+
+        // `Assistant · 15 decisions in 8 projects`, or a line for each profile when several
+        // show: nothing is counted over two.
+        let head = |name: String, profile: Option<&String>| {
+            let mine = || {
+                keys.iter()
+                    .filter(|k| profile.is_none_or(|p| k.0 == **p))
+                    .map(|k| &has[k])
+            };
+            let n: usize = mine().map(|h| h.decisions.len()).sum();
+            let projects = mine().filter(|h| !h.decisions.is_empty()).count();
+            let mut left = vec![Span::styled(format!(" {name}"), bold)];
+            if self.assistant.overview.is_some() {
+                left.push(Span::styled(" · ", grey));
+                if n > 0 {
+                    let s = if projects == 1 { "" } else { "s" };
+                    left.push(Span::styled(
+                        format!("{} in {projects} project{s}", decisions(n)),
+                        amber,
+                    ));
+                } else {
+                    left.push(Span::styled("nothing needs you", grey));
+                }
+            }
+            left
+        };
+        let budget = |profile: Option<&String>| -> Vec<Span<'static>> {
+            let mine: Vec<&Budget> = self
+                .assistant
+                .overview
+                .iter()
+                .flat_map(|ov| &ov.budgets)
+                .filter(|b| self.profile.id().is_none_or(|id| id == b.profile))
+                .filter(|b| profile.is_none_or(|p| b.profile == *p))
+                .collect();
+            match mine.as_slice() {
+                [one] => {
+                    let t = budget_text(one);
+                    let t = if wide {
+                        t
+                    } else {
+                        t.trim_end_matches(" this week").to_owned()
+                    };
+                    vec![Span::styled(t, grey)]
+                }
+                _ => Vec::new(),
+            }
+        };
+        if several {
+            d.line(Line::styled(" Assistant", bold), None);
+        } else {
+            d.line(
+                ends(head("Assistant".into(), None), budget(None), edge),
+                None,
+            );
+        }
+        if self.assistant_paused() {
+            d.line(
+                Line::styled(
+                    " Paused: nothing is sent, everything runs at shadow · P to resume",
+                    amber,
+                ),
+                None,
+            );
+        }
+        d.line(Line::raw(""), None);
+        if self.assistant.overview.is_none() {
+            d.line(Line::styled(" loading…", grey), None);
+            return d;
+        }
+
+        // The columns: one width for the whole screen.
+        let name_w = keys
+            .iter()
+            .map(|k| project_name(&k.1).chars().count() + 2)
+            .max()
+            .unwrap_or(0)
+            .clamp(NAME_WIDTH, (width / 3).max(NAME_WIDTH));
+        let level_of = |h: &Has| h.row.map(|p| self.assistant_level_word(p));
+        let suggest = |h: &Has| h.row.and_then(suggestion_text);
+        let level_w = has
+            .values()
+            .map(|h| {
+                level_of(h).map_or(0, |l| l.chars().count())
+                    + suggest(h).map_or(0, |s| s.chars().count() + 3)
+                    + 2
+            })
+            .max()
+            .unwrap_or(0)
+            .clamp(LEVEL_COLUMN, 40);
+        // The wait takes the last five columns.
+        let level_at = edge.saturating_sub(level_w + 4);
+        let sessions_at = level_at.saturating_sub(SESSIONS_WIDTH);
+        let columns = |mut left: Vec<Span<'static>>,
+                       sessions: String,
+                       level: Vec<Span<'static>>,
+                       wait: String| {
+            if wide {
+                let to = |left: &mut Vec<Span<'static>>, col: usize| {
+                    let used: usize = left.iter().map(Span::width).sum();
+                    left.push(Span::raw(" ".repeat(col.saturating_sub(used).max(1))));
+                };
+                to(&mut left, sessions_at);
+                left.push(Span::styled(sessions, grey));
+                to(&mut left, level_at);
+                left.extend(level);
+            }
+            ends(left, vec![Span::styled(wait, grey)], edge)
+        };
+
+        // One unit per line or project: the screen scrolls by whole ones.
+        struct Unit {
+            sel: Option<Sel>,
+            needs: bool,
+            /// A blank line that goes first when the rows are short.
+            blank: bool,
+            lines: Vec<Line<'static>>,
+        }
+        let plain = |line: Line<'static>| Unit {
+            sel: None,
+            needs: false,
+            blank: false,
+            lines: vec![line],
+        };
+        let mut units: Vec<Unit> = Vec::new();
+        for profile in &profiles {
+            let mine: Vec<&Key> = keys.iter().filter(|k| k.0 == **profile).collect();
+            if several {
+                if !units.is_empty() {
+                    units.push(plain(Line::raw("")));
+                }
+                let name = self.profile_label(profile);
+                units.push(plain(ends(
+                    head(name, Some(profile)),
+                    budget(Some(profile)),
+                    edge,
+                )));
+                units.push(plain(Line::raw("")));
+            }
+            let (need, quiet): (Vec<&Key>, Vec<&Key>) =
+                mine.iter().partition(|k| !has[**k].decisions.is_empty());
+            if wide && !need.is_empty() {
+                units.push(plain(columns(
+                    vec![Span::styled(" Needs you", bold)],
+                    "sessions".into(),
+                    vec![Span::styled("level", grey)],
+                    "wait".into(),
+                )));
+            }
+            for (n, k) in need.iter().chain(&quiet).enumerate() {
+                let h = &has[*k];
+                let needs = !h.decisions.is_empty();
+                if n == need.len() && (wide || !need.is_empty()) {
+                    if !need.is_empty() {
+                        units.push(Unit {
+                            blank: true,
+                            ..plain(Line::raw(""))
+                        });
+                    }
+                    if wide {
+                        let first = need.is_empty();
+                        let head = vec![Span::styled(" Nothing needs you", bold)];
+                        units.push(plain(if first {
+                            columns(
+                                head,
+                                "sessions".into(),
+                                vec![Span::styled("level", grey)],
+                                String::new(),
+                            )
+                        } else {
+                            Line::from(head)
+                        }));
+                    }
+                } else if n > 0 && needs && wide {
+                    units.push(Unit {
+                        blank: true,
+                        ..plain(Line::raw(""))
+                    });
+                }
+                let sel = Sel::Project(k.0.clone(), k.1.clone());
+                let selected = self.assistant.sel.as_ref() == Some(&sel);
+                let mut name_style = if needs { bold } else { Style::new() };
+                if selected {
+                    name_style = name_style.fg(LAVENDER);
+                }
+                let mut left = vec![
+                    Span::styled(if selected { "❯ " } else { "  " }, lavender),
+                    Span::styled(
+                        pad(&clip(&project_name(&k.1), name_w - 2), name_w),
+                        name_style,
+                    ),
+                ];
+                if needs {
+                    left.extend(self.home_counts(h, wide, now_ms));
+                } else {
+                    left.push(Span::styled(self.home_quiet(k, h), grey));
+                }
+                if h.not_sent > 0 {
+                    left.push(Span::styled(" · ", grey));
+                    left.push(Span::styled(format!("{} not sent", h.not_sent), amber));
+                }
+                let t = h.tally();
+                let sessions = match (t.total, t.working) {
+                    (0, _) => "0".to_owned(),
+                    (n, 0) => format!("{n}, none working"),
+                    (n, w) => format!("{n}, {w} working"),
+                };
+                let mut level: Vec<Span<'static>> = level_of(h)
+                    .map(|l| Span::styled(l, grey))
+                    .into_iter()
+                    .collect();
+                if let Some(s) = suggest(h) {
+                    level.push(Span::styled(" · ", grey));
+                    level.push(Span::raw(s));
+                }
+                let wait = age(now_ms, h.oldest());
+                let mut lines = vec![columns(left, sessions, level, wait)];
+                if selected {
+                    lines.extend(self.home_preview(h, edge, now_ms));
+                }
+                units.push(Unit {
+                    sel: Some(sel),
+                    needs,
+                    blank: false,
+                    lines,
+                });
+            }
+            let handled: usize = mine.iter().map(|k| has[*k].handled.len()).sum();
+            units.push(plain(Line::raw("")));
+            units.push(plain(Line::styled(
+                format!(
+                    " Since {} I handled {handled} for you",
+                    clock(self.assistant.since)
+                ),
+                grey,
+            )));
+        }
+        if keys.is_empty() {
+            units.push(plain(Line::styled("  No projects yet.", grey)));
+        }
+
+        let room = height.saturating_sub(d.out.len());
+        let tall = |u: &[Unit]| u.iter().map(|u| u.lines.len()).sum::<usize>();
+        if tall(&units) > room {
+            units.retain(|u| !u.blank);
+        }
+        let (mut from, mut to) = (0, units.len());
+        if tall(&units) > room {
+            let at = units
+                .iter()
+                .position(|u| u.sel.is_some() && u.sel == self.assistant.sel)
+                .unwrap_or(0);
+            // A row says how much is below, and one how much is above when there is any.
+            let below = room.saturating_sub(1).max(1);
+            let room = if tall(&units[..=at]) <= below {
+                below
+            } else {
+                below.saturating_sub(1).max(1)
+            };
+            while from < at && tall(&units[from..=at]) > room {
+                from += 1;
+            }
+            to = at + 1;
+            while to < units.len() && tall(&units[from..=to]) <= room {
+                to += 1;
+            }
+        }
+        let count = |u: &[Unit]| u.iter().filter(|u| u.sel.is_some()).count();
+        let mark = |text: String| ends(Vec::new(), vec![Span::styled(text, grey)], edge);
+        let above = count(&units[..from]);
+        if above > 0 {
+            d.line(mark(format!("↑ {above} above")), None);
+        }
+        let below = &units[to..];
+        let more = match below.iter().filter(|u| u.needs).count() {
+            0 if count(below) > 0 => Some(format!("↓ {} below", count(below))),
+            0 => None,
+            1 => Some("↓ 1 more needs you".to_owned()),
+            n => Some(format!("↓ {n} more need you")),
+        };
+        for u in units.drain(from..to) {
+            for l in u.lines {
+                d.line(l, u.sel.clone());
+            }
+        }
+        if let Some(m) = more {
+            d.line(mark(m), None);
+        }
+        d
+    }
+
+    /// Beside the projects on a wide screen: the decisions of the one under the cursor, as its
+    /// page has them, with what the assistant would say to each.
+    pub(super) fn home_side(&self, width: usize, height: usize, now_ms: u64) -> Option<CardLines> {
+        let Some(Sel::Project(p, n)) = &self.assistant.sel else {
+            return None;
+        };
+        let all = self.assistant_has();
+        let h = all.get(&(p.clone(), n.clone()))?;
+        if h.decisions.is_empty() {
+            return None;
+        }
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let grey = Style::new().fg(GREY);
+        let room = width.saturating_sub(2);
+        let mut out = CardLines::default();
+        out.push(Line::styled(
+            format!(" {}", clip(&project_name(n), room)),
+            bold,
+        ));
+        let list = self.assistant_page_order(h, now_ms);
+        let total = list.len();
+        for (at, i) in list.into_iter().enumerate() {
+            // A blank line and two of its own; the last row says how many are left.
+            if out.len() + 3 + usize::from(at + 1 < total) > height {
+                out.push(Line::styled(format!(" ↓ {} more", total - at), grey));
+                break;
+            }
+            out.push(Line::raw(""));
+            let title = clip(&self.assistant_title(i, now_ms), room);
+            out.push(Line::raw(format!(" {title}")));
+            let when = format!(" · {}", age(now_ms, Some(i.created_at)));
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(self.page_hint(i, room.saturating_sub(when.len()), now_ms));
+            spans.push(Span::styled(when, grey));
+            out.push(Line::from(spans));
+        }
+        out.lines.truncate(height);
+        Some(out)
+    }
+
+    /// `enter`, `→` or a click on a project.
+    pub(super) fn home_open(&mut self, now: Instant) {
+        if let Some(Sel::Project(p, n)) = self.assistant.sel.clone() {
+            self.open_page((p, n), now);
+        }
+    }
+
+    /// Whether an answer is still held.
+    pub(super) fn assistant_holding(&self) -> bool {
+        self.assistant
+            .answered
+            .iter()
+            .any(|a| matches!(a.way, Way::Held { now: false, .. }))
+    }
+}
+
+/// A project's name, or what stands for none.
+pub(super) fn project_name(project: &str) -> String {
+    if project.is_empty() {
+        "no project".to_owned()
+    } else {
+        one_line(project)
+    }
+}
+
+/// The always-ask tag of an item when it names a real risk: "your call" says nothing here,
+/// every decision held for the owner is.
+pub(super) fn real_risk(i: &AItem) -> Option<String> {
+    risk_tag(i)
+        .filter(|(t, red)| *red && t != "your call")
+        .map(|(t, _)| t)
+}
