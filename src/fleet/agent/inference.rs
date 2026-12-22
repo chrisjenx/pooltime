@@ -17,6 +17,11 @@
 //! `api_error`, which Claude Code retries (never 529: repeated overloaded answers make Claude
 //! Code fall back to another model).
 //!
+//! An agent about to re-execute itself (an update) closes the relay's [`InFlight`] first: the
+//! answers streaming through it finish, and a new request waits here, sent nowhere, until the
+//! agent restarts (its connection then ends before any answer began, which Claude Code retries)
+//! or the restart is put off.
+//!
 //! [`Switch`] moves the profiles that use the fleet's pool to the relay once the server says it
 //! relays ([`crate::fleet::proto::ReportAnswer::inference_relay`]): those whose
 //! `env.ANTHROPIC_BASE_URL` is the `gateway_url` the machine joined with, a URL the server names
@@ -48,6 +53,7 @@ use tokio::net::TcpListener;
 
 use super::AgentConfig;
 use crate::fleet::proto::{CLIENT_AUTH_HEADER, INFERENCE_PATH, PROTOCOL_VERSION, VERSION_HEADER};
+use crate::fleet::server::{InFlight, InFlightGuard};
 use crate::fleet::tls;
 use crate::providers::anthropic::anthropic_error;
 
@@ -97,7 +103,13 @@ pub struct Relay {
     retry_for: Duration,
     /// The server is failing now: logged once per failing stretch.
     failing: Arc<AtomicBool>,
+    /// Requests being relayed, until their answer ends; closed while the agent is about to
+    /// restart.
+    in_flight: InFlight,
 }
+
+/// How often a request held while the agent is about to restart looks whether it may go on.
+const HELD_RECHECK: Duration = Duration::from_millis(100);
 
 /// The relay client's settings over the fleet client's TLS: no total timeout (a stream runs
 /// as long as the answer does), a bounded connect, kept-alive pooled connections.
@@ -129,6 +141,27 @@ impl Relay {
             token: token.to_owned(),
             retry_for: RETRY_FOR,
             failing: Arc::default(),
+            in_flight: InFlight::default(),
+        }
+    }
+
+    /// Count the requests relayed in `f`, and hold new ones while it is closed.
+    pub fn counted_in(mut self, f: InFlight) -> Relay {
+        self.in_flight = f;
+        self
+    }
+
+    /// Count one more request, once the relay takes new ones. Counted before the check (as the
+    /// server's relay route does): a restart that closes and then reads the count sees this
+    /// request, or this request sees it closed.
+    async fn enter(&self) -> InFlightGuard {
+        loop {
+            let guard = self.in_flight.enter();
+            if !self.in_flight.closed() {
+                return guard;
+            }
+            drop(guard);
+            tokio::time::sleep(HELD_RECHECK).await;
         }
     }
 
@@ -193,6 +226,7 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
         Err(r) => return r,
     };
     let headers = outbound_headers(&parts.headers, &relay.token);
+    let in_flight = relay.enter().await;
     let started = Instant::now();
     let mut wait = Duration::from_millis(200);
     let resp = loop {
@@ -261,7 +295,7 @@ async fn handle(State(relay): State<Arc<Relay>>, req: Request) -> Response {
         }
     }
     let stream = resp.bytes_stream();
-    out.body(Body::from_stream(stream))
+    out.body(in_flight.hold(Body::from_stream(stream)))
         .unwrap_or_else(|_| refuse(502, "api_error", "the fleet server's answer was malformed"))
 }
 
