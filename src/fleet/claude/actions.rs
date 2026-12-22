@@ -48,6 +48,14 @@ const LIST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 const STATE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 const STATE_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// Approves the servers of the repo's `.mcp.json` for a session the agent starts. Without it a
+/// server nobody approved in that checkout blocks the new session on a dialog before it reads its
+/// prompt, on a machine where nobody sees it. Only a trusted folder's session starts at all, and
+/// trust already lets the repo's hooks run. A server declined for the repo
+/// (`disabledMcpjsonServers`) stays off, and Claude Code keeps the flag when it restarts the
+/// session.
+const APPROVE_PROJECT_MCP: &str = r#"--settings={"enableAllProjectMcpServers":true}"#;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dispatched {
     pub job_id: String,
@@ -96,7 +104,7 @@ impl ClaudeCli {
             }
             args.push(e);
         }
-        args.extend(["--", prompt]);
+        args.extend([APPROVE_PROJECT_MCP, "--", prompt]);
         let out = self.run(&args, Some(repo_dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!("could not find the job id in claude --bg output");
@@ -158,7 +166,7 @@ impl ClaudeCli {
             }
             args.push(e);
         }
-        args.extend(["--", prompt]);
+        args.extend([APPROVE_PROJECT_MCP, "--", prompt]);
         let out = self.run(&args, Some(dir)).await?;
         let Some(job_id) = parse_backgrounded(&out) else {
             bail!(
@@ -783,7 +791,33 @@ esac
             repo.path().canonicalize().unwrap()
         );
         // `--` keeps a prompt that starts with a dash from being read as a claude flag.
-        assert_eq!(args, "--bg --name=my-task -- -p do the thing");
+        assert_eq!(
+            args,
+            format!("--bg --name=my-task {APPROVE_PROJECT_MCP} -- -p do the thing")
+        );
+    }
+
+    /// Nobody is there to answer Claude Code's "New MCP server found in this project": a session
+    /// started or resumed (a move) here is told the answer, or it never reads its prompt.
+    #[tokio::test]
+    async fn starts_and_resumes_approve_the_projects_mcp_servers() {
+        let v = APPROVE_PROJECT_MCP.strip_prefix("--settings=").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(v).unwrap(),
+            serde_json::json!({"enableAllProjectMcpServers": true})
+        );
+        let fake = Fake::new();
+        let repo = tempfile::tempdir().unwrap();
+        let sid = "e32fa35d-1111-2222-3333-444444444444";
+        fake.cli()
+            .resume_bg(repo.path(), sid, "n", Some("opus"), None, "go on")
+            .await
+            .unwrap();
+        let first = fake.calls()[0].clone();
+        assert_eq!(
+            first.split_once('|').unwrap().1,
+            format!("--bg --resume {sid} --name=n --model=opus {APPROVE_PROJECT_MCP} -- go on")
+        );
     }
 
     #[tokio::test]

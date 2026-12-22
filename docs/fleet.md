@@ -320,6 +320,12 @@ it never takes a trust back. A fleet dir with no record yet (a first pass, or a 
 fleet dir) starts it with every repo trusted at that moment, since the agent's earlier grants
 can't be told from yours; run `pooltime agent trust NAME` to claim one as yours, and it syncs.
 
+A session the agent starts, or resumes after a move, also uses the MCP servers of the repo's
+`.mcp.json` without asking (`--settings={"enableAllProjectMcpServers":true}`): Claude Code's "New
+MCP server found in this project" would hold it before it reads its prompt, with nobody there to
+answer. To keep a server off, name it in `disabledMcpjsonServers` in the repo's
+`.claude/settings.local.json` or your user settings.
+
 `pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,

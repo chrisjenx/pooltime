@@ -96,12 +96,23 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
     let repo = repo.canonicalize().unwrap();
-    assert!(std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .unwrap()
-        .success());
+    let mcp_repo = dir.path().join("mcp-repo");
+    std::fs::create_dir_all(&mcp_repo).unwrap();
+    let mcp_repo = mcp_repo.canonicalize().unwrap();
+    std::fs::write(
+        mcp_repo.join(".mcp.json"),
+        json!({"mcpServers": {"probe": {"type": "http", "url": format!("{}/mcp", fake.url())}}})
+            .to_string(),
+    )
+    .unwrap();
+    for r in [&repo, &mcp_repo] {
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(r)
+            .status()
+            .unwrap()
+            .success());
+    }
     std::fs::write(
         config.join("settings.json"),
         json!({"env": {"ANTHROPIC_BASE_URL": fake.url(), "ANTHROPIC_AUTH_TOKEN": "compat"}})
@@ -111,7 +122,8 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     std::fs::write(
         config.join(".claude.json"),
         json!({"hasCompletedOnboarding": true,
-               "projects": {repo.to_string_lossy(): {"hasTrustDialogAccepted": true}}})
+               "projects": {repo.to_string_lossy(): {"hasTrustDialogAccepted": true},
+                            mcp_repo.to_string_lossy(): {"hasTrustDialogAccepted": true}}})
         .to_string(),
     )
     .unwrap();
@@ -196,6 +208,7 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         "the session dropped the colour pooltime set: {row:?}"
     );
 
+    a_new_project_mcp_server_does_not_block_a_start(&cli, &mcp_repo).await;
     respawns_an_idle_session(&cli, &config, &d.session_id).await;
     attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
     agent_view_shows_what_the_view_mirrors(&config, &repo);
@@ -208,6 +221,26 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         (!rows.iter().any(|s| s.session_id == d.session_id)).then_some(())
     })
     .await;
+}
+
+/// A repo whose `.mcp.json` names a server nobody approved: the session answers its prompt, where
+/// Claude Code would otherwise hold it on "New MCP server found in this project".
+async fn a_new_project_mcp_server_does_not_block_a_start(cli: &ClaudeCli, repo: &Path) {
+    let d = cli
+        .dispatch(repo, "mcp", "say ok")
+        .await
+        .expect("claude --bg");
+    until("the session in a repo with an MCP server", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter().find(|s| {
+            s.session_id == d.session_id
+                && s.status == Some(SessionStatus::Idle)
+                && s.detail.as_deref() == Some("ok")
+        })
+    })
+    .await;
+    cli.stop_session(&d.session_id).await.expect("stop");
+    cli.remove_session(&d.session_id).await.expect("remove");
 }
 
 /// The session's row says which version its process runs, and `claude respawn` (asked for, and by
