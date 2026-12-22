@@ -740,7 +740,9 @@ fn secret_manifest(text: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
             if let Some(flow) = v.value.strip_prefix('{').filter(|f| !f.starts_with('{')) {
                 let more = lines[v.line + 1..]
                     .iter()
-                    .take_while(|l| indent(l) > v.indent || l.trim_start().starts_with('}'))
+                    .take_while(|l| {
+                        blank(l) || indent(l) > v.indent || l.trim_start().starts_with('}')
+                    })
                     .filter(|l| !blank(l));
                 let text = std::iter::once(flow).chain(more.map(|l| l.trim()));
                 return flow_pairs(text).iter().any(|pair| {
@@ -855,13 +857,15 @@ fn filled_in(v: &str) -> bool {
     let literal = |s: &str| s.contains(char::is_alphanumeric);
     own.split_whitespace().all(|w| match w.split_once("://") {
         Some((_, address)) => {
-            let user = address.rsplit_once('@').map_or("", |(u, _)| u);
+            // Not the host: a long one with a digit looks random.
+            let end = address.find(['/', '?', '#']).unwrap_or(address.len());
+            let (authority, rest) = address.split_at(end);
+            let user = authority.rsplit_once('@').map_or("", |(u, _)| u);
             let password = user.split_once(':').map_or("", |(_, p)| p);
             !literal(password)
                 && !rules::word_has_secret(w)
-                && !address
-                    .split(['/', '?', '&', '=', '#', '@'])
-                    .any(commented_value)
+                && !commented_value(user)
+                && !rest.split(['/', '?', '&', '=', '#']).any(commented_value)
         }
         None => !literal(w),
     })
@@ -3478,6 +3482,9 @@ mod tests {
             "stringData:\n  url: \"postgres://{{ .Values.user }}:{{ .Values.pw }}@{{ .Values.host }}/db\"\n",
             "stringData:\n  url: postgres://app:{{ .Values.pw }}@db:5432/app\n",
             "stringData:\n  cfg: \"{{ .Values.a }}:{{ .Values.b }}\"\n",
+            "stringData:\n  url: \"mongodb+srv://{{ .u }}:{{ .p }}@cluster0.mongodb.net/?retryWrites=true&w=majority\"\n",
+            "stringData:\n  url: \"postgres://{{ .u }}:{{ .p }}@pg-prod-1.internal:5432/orders?sslmode=require\"\n",
+            "stringData:\n  url: \"postgres://{{ .u }}:{{ .p }}@database1/app\"\n",
         ] {
             assert!(!says("t/app.yaml", &format!("kind: Secret\n{data}")), "{data}");
         }
@@ -3569,6 +3576,8 @@ mod tests {
         }
         let one = "kind: Secret\nstringData: {c: \"a,one\", d: {{ .x }}}\n";
         assert!(adds("a.yaml", one, &one.replace("one", "two")));
+        let gap = "kind: Secret\nstringData: {\n  a: \"\",\n\n  b: hunter2x9\n}\n";
+        assert!(says("a.yaml", gap));
         // Minutes, were each read to the end of the text.
         let start = std::time::Instant::now();
         let body = format!("kind: Secret\n{}", "data: {a: b\n".repeat(8 << 10));
