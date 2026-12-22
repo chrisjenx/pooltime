@@ -3297,7 +3297,7 @@ for everything in it:
   container or sandbox either), no folder a container has mounted (seen on Linux only), no disk image, nothing marked protected (macOS marks its services'
   folders so), and no folder that can't be read or changed;
 - it holds no jj, hg or svn checkout, and no git repository with a remote (of any kind), with other
-  worktrees, that is itself a worktree, or whose `config` includes other files or can't be read. One
+  worktrees, that is itself a worktree, whose files lie elsewhere, or whose `config` includes other files or can't be read. One
   with a git repository that has no remote, bare or not, goes too, commits and all, but only after
   `temp_repo_days` (30) without a change;
 - it isn't itself a link or a hidden name (but for `.tmpXXXXXX`, the Rust `tempfile` crate's), its
@@ -3308,7 +3308,8 @@ for everything in it:
 Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
 everything. Some uses can't be seen: another user's process (root's too) that has a file of this
 user open without naming it, a program that only remembers a path, and one that only reads a file
-now and then and closes it again; on macOS also a folder given to a container or
+now and then and closes it again (`git log` in a repository, say), and a repository elsewhere that
+borrows this one's objects (`git clone --shared`); on macOS also a folder given to a container or
 virtual machine, on Linux one that only backs an overlay or a loop device. On
 Linux the few processes the kernel hides from their own user
 (`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over (`sshd` may be

@@ -2,9 +2,10 @@
 //! `$TMPDIR` too. An entry directly in one goes only as a whole, and only when everything in it
 //! is this user's, unchanged for `temp_days` (and unread, as far as the volume keeps read times),
 //! and used by nothing: not open in (or the working folder of) a process of this user, not named
-//! on any command line, not a session's folder. Sockets, pipes, lock files, mount points, git checkouts and disk images
-//! anywhere inside keep it, and so do names that belong to running services. Whatever can't be
-//! told keeps it too.
+//! on any command line, not a session's folder. Sockets, pipes, lock files, mount points, disk
+//! images and git checkouts anywhere inside keep it (a repository with no remote only makes it
+//! wait longer, `temp_repo_days`), and so do names that belong to running services. Whatever
+//! can't be told keeps it too.
 //!
 //! Nothing is deleted where it lies. A checked entry is first moved into a private folder next
 //! to it ([`ASIDE`]), where no path leads any more; then the machine is sampled again and the
@@ -563,8 +564,9 @@ fn is_disk_image(name: &str) -> bool {
 const CHECKOUT: &str = "holds a git (or other) checkout";
 
 /// The git repository whose own folder (`.git`, or a bare one) is `dir`, holding `inside`, has no
-/// remote, and no worktree elsewhere needs it. Anything unusual is a no.
-fn on_its_own(dir: &OwnedFd, inside: &[CString]) -> bool {
+/// remote, and no worktree elsewhere needs it. `git`: it is named `.git`, so its files lie beside
+/// it. Anything unusual is a no.
+fn on_its_own(dir: &OwnedFd, inside: &[CString], git: bool) -> bool {
     let has = |n: &CStr| inside.iter().any(|i| i.as_c_str() == n);
     let empty = |n: &CStr| {
         !has(n)
@@ -574,14 +576,27 @@ fn on_its_own(dir: &OwnedFd, inside: &[CString]) -> bool {
                 .is_ok_and(|l| l.is_empty())
     };
     let whole = has(c"HEAD") && has(c"objects") && has(c"refs");
-    // `config.worktree` only comes with extra worktrees, `remotes` from old git versions.
-    if !whole || has(c"config.worktree") || !empty(c"worktrees") || !empty(c"remotes") {
+    // `config.worktree` only comes with extra worktrees; old git versions kept remotes in
+    // `remotes` and `branches`, and new ones still read them.
+    if !whole
+        || has(c"config.worktree")
+        || ![c"worktrees", c"remotes", c"branches"]
+            .into_iter()
+            .all(empty)
+    {
         return false;
     }
     read_config(dir).is_some_and(|text| {
         let text = text.to_lowercase();
+        // Under another name and not bare, its files are somewhere else, and need it.
+        let bare = || {
+            text.split_whitespace()
+                .collect::<String>()
+                .contains("bare=true")
+        };
         // Also `[svn-remote]`; an included file or a folder elsewhere may say more.
         text.contains("[core]")
+            && (git || bare())
             && !["remote", "include", "worktree"]
                 .iter()
                 .any(|w| text.contains(w))
@@ -727,7 +742,7 @@ impl Look<'_> {
             let has = |n: &CStr| inside.iter().any(|i| i.as_c_str() == n);
             let repo = git || has(c"HEAD") && has(c"objects") && has(c"refs");
             if repo {
-                if self.repo_age.is_none() || !on_its_own(&fd, &inside) {
+                if self.repo_age.is_none() || !on_its_own(&fd, &inside, git) {
                     return Err(CHECKOUT.into());
                 }
                 size.repo = true;
@@ -1278,8 +1293,14 @@ impl Cleaner for TempFolders<'_> {
         let keep = self.keep_paths();
         let mut out = Vec::new();
         let candidate = |target: PathBuf, found: Result<Found, String>| {
+            let mut waited = self.min_age;
             let (bytes, keep) = match found {
-                Ok(f) => (Some(f.size.bytes), vec![]),
+                Ok(f) => {
+                    if f.size.repo {
+                        waited = self.repo_age.unwrap_or(waited);
+                    }
+                    (Some(f.size.bytes), vec![])
+                }
                 Err(why) => (None, vec![why]),
             };
             Candidate {
@@ -1287,7 +1308,7 @@ impl Cleaner for TempFolders<'_> {
                 bytes,
                 why: vec![format!(
                     "unchanged for {} days, unused",
-                    self.min_age.as_secs() / 86_400
+                    waited.as_secs() / 86_400
                 )],
                 keep,
                 action: Action::Removed,
