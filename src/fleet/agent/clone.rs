@@ -13,15 +13,19 @@ use anyhow::{bail, Context};
 
 use crate::fleet::proto::valid_github_project;
 
-/// How long one clone may take.
-const CLONE_FOR: Duration = Duration::from_secs(240);
+/// How long a clone for a new session may take in all: waiting for another clone, then every URL.
+/// Well under the server's [`crate::fleet::server::routes::CLONE_WAIT`], so that it hears of a
+/// clone that takes too long in time to start the session on a machine with a copy.
+pub const START_BUDGET: Duration = Duration::from_secs(200);
+/// Likewise for a moved session, which nobody waits for at a prompt.
+pub const MOVE_BUDGET: Duration = Duration::from_secs(480);
 
 /// One clone at a time: two sessions asking for the same repo get one clone.
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Clone `project` (`owner/repo`) from GitHub into `root`; its folder. A folder already there
+/// Clone `project` (`owner/repo`) from GitHub into `root` within `budget`; its folder. A folder already there
 /// that is a clone of it is used as is.
-pub async fn clone(root: &Path, project: &str) -> anyhow::Result<PathBuf> {
+pub async fn clone(root: &Path, project: &str, budget: Duration) -> anyhow::Result<PathBuf> {
     if !valid_github_project(project) {
         bail!("{project:?} is not a GitHub project (owner/repo)");
     }
@@ -29,14 +33,27 @@ pub async fn clone(root: &Path, project: &str) -> anyhow::Result<PathBuf> {
         format!("git@github.com:{project}.git"),
         format!("https://github.com/{project}.git"),
     ];
-    clone_from(root, project, &urls).await
+    clone_from(root, project, &urls, budget).await
 }
 
 /// [`clone`] from the first of `urls` that works.
-async fn clone_from(root: &Path, project: &str, urls: &[String]) -> anyhow::Result<PathBuf> {
+async fn clone_from(
+    root: &Path,
+    project: &str,
+    urls: &[String],
+    budget: Duration,
+) -> anyhow::Result<PathBuf> {
+    let deadline = tokio::time::Instant::now() + budget;
     let name = project.rsplit('/').next().unwrap_or(project);
     let dest = root.join(name);
-    let _one = LOCK.lock().await;
+    let _one = tokio::time::timeout_at(deadline, LOCK.lock())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "could not clone {project}: another clone was still running after {}s",
+                budget.as_secs()
+            )
+        })?;
     if dest.exists() {
         if origin_is(&dest, project).await {
             return Ok(dest);
@@ -51,7 +68,10 @@ async fn clone_from(root: &Path, project: &str, urls: &[String]) -> anyhow::Resu
     let mut errors = Vec::new();
     for url in urls {
         let _ = std::fs::remove_dir_all(&tmp);
-        match git_clone(url, &tmp).await {
+        let cloned = tokio::time::timeout_at(deadline, git_clone(url, &tmp))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("took over {}s in all", budget.as_secs())));
+        match cloned {
             Ok(()) => {
                 std::fs::rename(&tmp, &dest)
                     .with_context(|| format!("move the clone to {}", dest.display()))?;
@@ -149,10 +169,7 @@ async fn git_clone(url: &str, into: &Path) -> anyhow::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(CLONE_FOR, cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("took over {}s", CLONE_FOR.as_secs()))?
-        .context("run git")?;
+    let out = cmd.output().await.context("run git")?;
     if out.status.success() {
         return Ok(());
     }
@@ -232,12 +249,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_clone_out_of_time_fails_and_leaves_nothing() {
+        assert!(START_BUDGET + Duration::from_secs(60) < crate::fleet::server::routes::CLONE_WAIT);
+        let d = tempfile::tempdir().unwrap();
+        let urls = [source(&d.path().join("src"))];
+        let root = d.path().join("git");
+        let e = clone_from(&root, "acme/app", &urls, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("could not clone acme/app"),
+            "{e:#}"
+        );
+        let left = std::fs::read_dir(&root).map_or(0, |r| r.count());
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
     async fn the_first_url_that_works_is_cloned_into_the_root() {
         let t = tempfile::tempdir().unwrap();
         let src = source(&t.path().join("src"));
         let root = t.path().join("git");
         let urls = [t.path().join("missing").to_string_lossy().into_owned(), src];
-        let dest = clone_from(&root, "acme/app", &urls).await.unwrap();
+        let dest = clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+            .await
+            .unwrap();
         assert_eq!(dest, root.join("app"));
         assert!(dest.join("README").is_file());
         // No half clone left beside it.
@@ -253,7 +289,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("git");
         let urls = [t.path().join("missing").to_string_lossy().into_owned()];
-        let e = clone_from(&root, "acme/app", &urls).await.unwrap_err();
+        let e = clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+            .await
+            .unwrap_err();
         assert!(
             format!("{e:#}").contains("could not clone acme/app"),
             "{e:#}"
@@ -268,7 +306,9 @@ mod tests {
         let app = root.join("app");
         source(&app);
         let urls: [String; 0] = [];
-        let e = clone_from(&root, "acme/app", &urls).await.unwrap_err();
+        let e = clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+            .await
+            .unwrap_err();
         assert!(
             format!("{e:#}").contains("is not a clone of acme/app"),
             "{e:#}"
@@ -277,7 +317,12 @@ mod tests {
             &app,
             &["remote", "add", "origin", "git@github.com:acme/app.git"],
         );
-        assert_eq!(clone_from(&root, "acme/app", &urls).await.unwrap(), app);
+        assert_eq!(
+            clone_from(&root, "acme/app", &urls, MOVE_BUDGET)
+                .await
+                .unwrap(),
+            app
+        );
     }
 
     #[test]
@@ -300,7 +345,7 @@ mod tests {
     async fn only_a_github_project_is_cloned() {
         let t = tempfile::tempdir().unwrap();
         for bad in ["app", "../x", "-o/x", "a/b/c", "a/.."] {
-            assert!(clone(t.path(), bad).await.is_err(), "{bad}");
+            assert!(clone(t.path(), bad, START_BUDGET).await.is_err(), "{bad}");
         }
     }
 }

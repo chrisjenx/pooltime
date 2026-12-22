@@ -25,6 +25,9 @@ pub const LIGHT: f64 = 1.0;
 const LIGHT_MACHINE_PENALTY: f64 = 0.5;
 /// Score taken off a light machine with room for a light project.
 const LIGHT_MACHINE_BONUS: f64 = 0.5;
+/// Score added to a machine that has to clone the repo first: under what one medium session adds
+/// to a mini, so it only settles near ties.
+const CLONE_TERM: f64 = 0.1;
 /// Used swap alone: macOS keeps it allocated long after memory pressure ends.
 const SWAP_TERM: f64 = 0.25;
 
@@ -188,12 +191,7 @@ fn weight_by_keys<'k>(weights: &Weights, keys: impl IntoIterator<Item = &'k str>
 pub fn repo_weight(weights: &Weights, candidates: &[Candidate<'_>], repo: &str) -> f64 {
     let mut keys = vec![repo];
     for c in candidates {
-        for r in c
-            .report
-            .repos
-            .iter()
-            .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
-        {
+        for r in c.report.repos.iter().filter(|r| r.is(repo)) {
             keys.push(&r.name);
             keys.extend(r.project.as_deref());
         }
@@ -352,7 +350,7 @@ pub fn low_disk_bytes(free: u64, total: Option<u64>) -> bool {
 }
 
 /// `repo` is a repo's name on that machine or its GitHub project (`owner/repo`).
-fn has_repo(r: &MachineReport, repo: &str) -> bool {
+pub fn has_repo(r: &MachineReport, repo: &str) -> bool {
     if repo == FOLDER {
         return r.capabilities.iter().any(|c| c == capability::HOME_FOLDER);
     }
@@ -364,7 +362,7 @@ pub fn repo_name<'a>(r: &'a MachineReport, repo: &str) -> Option<&'a str> {
     r.repos
         .iter()
         .find(|x| x.name == repo)
-        .or_else(|| r.repos.iter().find(|x| x.project.as_deref() == Some(repo)))
+        .or_else(|| r.repos.iter().find(|x| x.is(repo)))
         .map(|x| x.name.as_str())
 }
 
@@ -378,7 +376,7 @@ pub fn clone_source(candidates: &[Candidate<'_>], repo: &str) -> Option<String> 
     candidates
         .iter()
         .flat_map(|c| &c.report.repos)
-        .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        .filter(|r| r.is(repo))
         .find_map(|r| r.project.clone())
         .or_else(|| valid_github_project(repo).then(|| repo.to_owned()))
         .filter(|p| valid_github_project(p))
@@ -396,8 +394,15 @@ fn fmt_units(v: f64) -> String {
     }
 }
 
-/// The placement of a session of weight `weight` on `c`, decided by `rule`.
-fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> Placement {
+/// The placement of a session of weight `weight` in `repo` on `c`, decided by `rule`.
+fn explain(
+    c: &Candidate<'_>,
+    repo: &str,
+    rule: &str,
+    weight: f64,
+    busy: f64,
+    all: bool,
+) -> Placement {
     let r = c.report;
     let l = &r.load;
     let cap = capacity(r);
@@ -442,6 +447,9 @@ fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> 
     if pressure {
         parts.push("memory pressure".into());
     }
+    if !has_repo(r, repo) {
+        parts.push("clones the repo first".into());
+    }
     let over = busy > cap + 1e-9;
     let warning = match (over, pressure) {
         (false, false) => None,
@@ -485,40 +493,26 @@ fn explain(c: &Candidate<'_>, rule: &str, weight: f64, busy: f64, all: bool) -> 
 
 /// Pick the machine for `req.repo`, and say why. A requested machine is used as is when it
 /// qualifies (online, has the repo, can dispatch), with a warning when it is over capacity or
-/// short of memory. A location (`@remote` / `@local`) keeps only the online machines there
-/// that can dispatch, those with the repo (else those that can clone it, as a requested
-/// machine may), then follows the rules below with the rule `location`. Otherwise, among the
-/// online machines that have the repo and can dispatch:
+/// short of memory. A location (`@remote` / `@local`) keeps only the online machines there,
+/// then follows the rules below with the rule `location`. Otherwise, among the online machines
+/// that can dispatch and have the repo or can clone it (a machine new to the fleet takes work
+/// before anyone sets its repos up):
 ///
 /// 1. a machine short of disk only when every one is;
 /// 2. a machine under memory pressure only when every one is;
 /// 3. a heavy project (weight 3+) skips the light machines while a heavy one has room (busy
 ///    weight within capacity, no pressure); with none, light machines take +0.5;
 /// 4. a light project (weight 1 or less) takes 0.5 off a light machine with room;
-/// 5. the lowest score wins; ties rotate. A winner over capacity still takes the session, with
+/// 5. a machine that has to clone the repo takes +0.1;
+/// 6. the lowest score wins; ties rotate. A winner over capacity still takes the session, with
 ///    a warning.
 pub fn choose(
     candidates: &[Candidate<'_>],
     req: &Request<'_>,
 ) -> Result<Placement, PlacementError> {
-    choose_in(candidates, req, false)
-}
-
-/// [`choose`], where an automatic pick also takes the online machines that can clone the repo
-/// (as a requested machine may): a moved session's new machine.
-pub fn choose_cloning(
-    candidates: &[Candidate<'_>],
-    req: &Request<'_>,
-) -> Result<Placement, PlacementError> {
-    choose_in(candidates, req, true)
-}
-
-fn choose_in(
-    candidates: &[Candidate<'_>],
-    req: &Request<'_>,
-    cloning: bool,
-) -> Result<Placement, PlacementError> {
     let repo = req.repo;
+    let clonable = clone_source(candidates, repo).is_some();
+    let takes = |r: &MachineReport| has_repo(r, repo) || (clonable && can_clone(r));
     let weight = repo_weight(req.weights, candidates, repo);
     let busy_of = |c: &Candidate<'_>| active_weight(req.weights, c.report) + c.pending + weight;
     let mut able: Vec<&Candidate<'_>> = match req.requested {
@@ -530,9 +524,7 @@ fn choose_in(
             if !c.online {
                 return Err(PlacementError::Offline(name.into()));
             }
-            if !has_repo(c.report, repo)
-                && !(can_clone(c.report) && clone_source(candidates, repo).is_some())
-            {
+            if !takes(c.report) {
                 return Err(PlacementError::NoRepo {
                     machine: Some(name.into()),
                     repo: repo.into(),
@@ -543,6 +535,7 @@ fn choose_in(
             }
             return Ok(explain(
                 c,
+                repo,
                 placement_rule::REQUESTED,
                 weight,
                 busy_of(c),
@@ -559,18 +552,7 @@ fn choose_in(
             if here.is_empty() {
                 return Err(PlacementError::NoLocation { location });
             }
-            // The machines with a copy; with none, those that can clone it (as a requested
-            // machine may).
-            let with_repo: Vec<&Candidate<'_>> = here
-                .iter()
-                .copied()
-                .filter(|c| has_repo(c.report, repo))
-                .collect();
-            let able = if with_repo.is_empty() && clone_source(candidates, repo).is_some() {
-                here.into_iter().filter(|c| can_clone(c.report)).collect()
-            } else {
-                with_repo
-            };
+            let able: Vec<&Candidate<'_>> = here.into_iter().filter(|c| takes(c.report)).collect();
             if able.is_empty() {
                 return Err(PlacementError::NoLocationRepo {
                     location,
@@ -580,14 +562,11 @@ fn choose_in(
             able
         }
         Target::Auto => {
-            let clonable = cloning && clone_source(candidates, repo).is_some();
-            let with_repo: Vec<&Candidate<'_>> = candidates
+            let takers: Vec<&Candidate<'_>> = candidates
                 .iter()
-                .filter(|c| {
-                    c.online && (has_repo(c.report, repo) || (clonable && can_clone(c.report)))
-                })
+                .filter(|c| c.online && takes(c.report))
                 .collect();
-            if with_repo.is_empty() {
+            if takers.is_empty() {
                 let any = candidates.iter().any(|c| has_repo(c.report, repo));
                 return Err(if any {
                     PlacementError::NoCandidate { repo: repo.into() }
@@ -598,7 +577,7 @@ fn choose_in(
                     }
                 });
             }
-            let able: Vec<&Candidate<'_>> = with_repo
+            let able: Vec<&Candidate<'_>> = takers
                 .into_iter()
                 .filter(|c| can_dispatch(c.report))
                 .collect();
@@ -622,7 +601,8 @@ fn choose_in(
         .iter()
         .map(|c| {
             let busy = busy_of(c);
-            let s = score(c.report, busy);
+            let cloning = !has_repo(c.report, repo);
+            let s = score(c.report, busy) + if cloning { CLONE_TERM } else { 0.0 };
             Scored {
                 c,
                 busy,
@@ -673,6 +653,7 @@ fn choose_in(
     };
     Ok(explain(
         won.c,
+        repo,
         rule,
         weight,
         won.busy,
@@ -1442,44 +1423,45 @@ mod tests {
             e.to_string(),
             "no online remote machine has repo app or can clone it"
         );
-        // A machine with a copy beats one that would clone.
-        let has = report(&["app"], &["dispatch"]);
-        let mut busy_has = has.clone();
+        // Load decides, not who has a copy.
+        let mut busy_has = report(&["app"], &["dispatch"]);
         run(&mut busy_has, "app", 2);
         let m = [
             ("laptop", &laptop, true),
             ("mini-1", &mini, true),
             ("mini-2", &busy_has, true),
         ];
-        assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-2");
+        assert_eq!(pick(&m, "app", Some("@remote"), 0).unwrap(), "mini-1");
     }
 
     #[test]
-    fn a_moves_automatic_pick_takes_machines_that_can_clone() {
-        let laptop = report(&["app"], &["dispatch"]);
-        let mini = report(&[], &["dispatch", capability::CLONE]);
-        let c = [
-            Candidate {
-                name: "laptop",
-                report: &laptop,
-                online: false,
-                pending: 0.0,
-            },
-            Candidate {
-                name: "mini-1",
-                report: &mini,
-                online: true,
-                pending: 0.0,
-            },
-        ];
-        let req = Request {
-            repo: "app",
-            requested: Target::Auto,
-            weights: &Weights::new(),
-            round_robin: 0,
-        };
-        // A new session only goes where the repo is; a moved one may be cloned.
-        assert!(choose(&c, &req).is_err());
-        assert_eq!(choose_cloning(&c, &req).unwrap().machine, "mini-1");
+    fn an_automatic_pick_takes_a_less_loaded_machine_that_can_clone() {
+        let mut has = report(&["app"], &["dispatch"]);
+        let fresh = report(&[], &["dispatch", capability::CLONE]);
+        let old = report(&[], &["dispatch"]);
+        // As loaded as each other: the one with a copy, whoever's turn it is.
+        for rr in 0..3 {
+            let m = [("mini-1", &has, true), ("mini-2", &fresh, true)];
+            assert_eq!(pick(&m, "app", None, rr).unwrap(), "mini-1");
+        }
+        // One session more there: the new machine, which clones the repo first.
+        run(&mut has, "app", 1);
+        let m = [("mini-1", &has, true), ("mini-2", &fresh, true)];
+        let p = place(&m, "app", None, 0, &Weights::new()).unwrap();
+        assert_eq!(p.machine, "mini-2");
+        assert_eq!(p.rule, placement_rule::LEAST_LOADED);
+        assert!(p.summary.ends_with("clones the repo first"), "{p:?}");
+        // By its GitHub project too, and when the only copy is on a machine that is off.
+        assert_eq!(pick(&m, "acme/app", None, 0).unwrap(), "mini-2");
+        // Its owner's own spelling of it is the same project.
+        assert_eq!(pick(&m, "Acme/App", None, 0).unwrap(), "mini-2");
+        assert_eq!(repo_name(&has, "Acme/App"), Some("app"));
+        let m = [("mini-1", &has, false), ("mini-2", &fresh, true)];
+        assert_eq!(pick(&m, "app", None, 0).unwrap(), "mini-2");
+        // Not one whose agent can't clone, nor a repo nobody knows the project of.
+        let m = [("mini-1", &has, true), ("mini-2", &old, true)];
+        assert_eq!(pick(&m, "app", None, 0).unwrap(), "mini-1");
+        let m = [("mini-2", &fresh, true)];
+        assert!(pick(&m, "app", None, 0).is_err());
     }
 }
