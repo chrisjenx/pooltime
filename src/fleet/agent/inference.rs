@@ -124,13 +124,14 @@ fn tuned(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 }
 
 impl Relay {
-    /// A relay to `cfg`'s server, trusting it as the agent does.
-    pub fn new(cfg: &AgentConfig) -> anyhow::Result<Relay> {
+    /// A relay to `cfg`'s server, trusting it as the agent does; `in_flight` counts what it
+    /// carries.
+    pub fn new(cfg: &AgentConfig, in_flight: InFlight) -> anyhow::Result<Relay> {
         use anyhow::Context;
         let http = tuned(tls::client_builder_for(cfg.trust, &cfg.cert)?)
             .build()
             .context("build the inference relay's client")?;
-        Ok(Relay::with_client(http, &cfg.server, &cfg.token))
+        Ok(Relay::with_client(http, &cfg.server, &cfg.token).counted_in(in_flight))
     }
 
     /// A relay with its own client (tests).
@@ -146,7 +147,7 @@ impl Relay {
     }
 
     /// Count the requests relayed in `f`, and hold new ones while it is closed.
-    pub fn counted_in(mut self, f: InFlight) -> Relay {
+    pub(super) fn counted_in(mut self, f: InFlight) -> Relay {
         self.in_flight = f;
         self
     }

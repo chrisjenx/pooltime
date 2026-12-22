@@ -448,9 +448,7 @@ pub async fn run(
     // tried again, and profiles move to the relay once it listens.
     let updates = Arc::new(super::update::Shared::default());
     // An update lets the answers it relays finish before the agent restarts.
-    let relay = start_relay(&cfg)
-        .await
-        .map(|(r, l)| (r.counted_in(updates.relayed().clone()), l));
+    let relay = start_relay(&cfg, updates.relayed().clone()).await;
     let relay_listening = match &relay {
         Some((_, Some(_))) => super::inference::Listening::fixed(true),
         // Its port may be held a moment longer by the agent this one replaces.
@@ -705,11 +703,12 @@ async fn run_relay(
 /// (logged when not: [`run_relay`] tries again).
 async fn start_relay(
     cfg: &AgentConfig,
+    in_flight: crate::fleet::server::InFlight,
 ) -> Option<(super::inference::Relay, Option<tokio::net::TcpListener>)> {
     if !cfg.inference.relay {
         return None;
     }
-    let relay = match super::inference::Relay::new(cfg) {
+    let relay = match super::inference::Relay::new(cfg, in_flight) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("inference relay off: {e:#}");

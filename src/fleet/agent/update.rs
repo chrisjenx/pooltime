@@ -59,6 +59,8 @@ const MAX_DEFER: Duration = Duration::from_secs(6 * 60 * 60);
 const RELAY_DRAIN: Duration = Duration::from_secs(5 * 60);
 /// After the last relayed answer ended, for its last bytes to leave this process.
 const RELAY_FLUSH: Duration = Duration::from_millis(100);
+/// How often that wait looks again.
+const RELAY_POLL: Duration = Duration::from_millis(100);
 /// After a report answer carrying a nudge (`pooltime fleet update`), how long the agent is
 /// hurried: it doesn't wait for session turns and retries every [`HURRY_RETRY`]. The server
 /// keeps sending the nudge for 30 minutes, so a restarted agent is hurried again at once.
@@ -149,29 +151,34 @@ impl Shared {
         &self.relayed
     }
 
-    /// Hold new relayed requests and wait for the running ones, at most [`RELAY_DRAIN`]. The
-    /// relay takes requests again once the answer is dropped (the restart didn't happen).
-    async fn drain_relay(&self) -> RelayHeld<'_> {
+    /// Hold new relayed requests and wait for the running ones, at most [`RELAY_DRAIN`], or
+    /// until `put_off` says the restart won't happen now. The relay takes requests again once
+    /// the answer is dropped (the restart didn't happen).
+    async fn drain_relay(&self, put_off: impl Fn() -> bool) -> RelayHeld<'_> {
         let held = RelayHeld(&self.relayed);
         self.relayed.close();
         let n = self.relayed.count();
-        if n == 0 {
-            return held;
-        }
-        tracing::info!(
-            relayed = n,
-            "restart: waiting for relayed answers to finish (up to {} min)",
-            RELAY_DRAIN.as_secs() / 60
-        );
-        if tokio::time::timeout(RELAY_DRAIN, self.relayed.idle())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                cut = self.relayed.count(),
-                "restart: relayed answers still running after {} min are cut off",
+        if n > 0 {
+            tracing::info!(
+                relayed = n,
+                "restart: waiting for relayed answers to finish (up to {} min)",
                 RELAY_DRAIN.as_secs() / 60
             );
+        }
+        let until = tokio::time::Instant::now() + RELAY_DRAIN;
+        while self.relayed.count() > 0 {
+            if put_off() {
+                return held;
+            }
+            if tokio::time::Instant::now() >= until {
+                tracing::warn!(
+                    cut = self.relayed.count(),
+                    "restart: relayed answers still running after {} min are cut off",
+                    RELAY_DRAIN.as_secs() / 60
+                );
+                break;
+            }
+            tokio::time::sleep(RELAY_POLL).await;
         }
         tokio::time::sleep(RELAY_FLUSH).await;
         held
@@ -627,9 +634,12 @@ pub async fn check(
             RELAY_DRAIN.as_secs() / 60
         ));
     }
-    let _held = shared.drain_relay().await;
-    // Again: a command or a move may have started during that wait.
-    if let Some(why) = hold(shared, since, hurried) {
+    // Commands and moves that start during that wait put the restart off; turns don't: their
+    // requests are held in the relay, so a restart costs them a retry.
+    let _held = shared
+        .drain_relay(|| shared.busy(true).is_some() && !deferred_enough(*since))
+        .await;
+    if let Some(why) = hold(shared, since, true) {
         return deferred(status, why);
     }
     *since = None;
@@ -645,12 +655,17 @@ pub async fn check(
     failed(s, format!("restarting onto {}: {e:#}", bin.display()))
 }
 
+/// Whether an update first held at `since` has waited [`MAX_DEFER`].
+fn deferred_enough(since: Option<Instant>) -> bool {
+    since.is_some_and(|first| first.elapsed() >= MAX_DEFER)
+}
+
 /// Why an update should wait now: turns or commands are running, and it hasn't waited
 /// [`MAX_DEFER`] yet (`since`: when it first had to wait). Past that it goes ahead.
 fn hold(shared: &Shared, since: &mut Option<Instant>, hurried: bool) -> Option<String> {
     let why = shared.busy(hurried)?;
-    let first = *since.get_or_insert_with(Instant::now);
-    if first.elapsed() < MAX_DEFER {
+    since.get_or_insert_with(Instant::now);
+    if !deferred_enough(*since) {
         return Some(why);
     }
     tracing::info!(
@@ -1636,6 +1651,12 @@ mod tests {
         shared: &Arc<Shared>,
     ) -> (Arc<Fake>, tokio::task::JoinHandle<Option<MachineUpdate>>) {
         *shared.nudge.lock().unwrap() = Some((1, Instant::now()));
+        spawn_update(shared)
+    }
+
+    fn spawn_update(
+        shared: &Arc<Shared>,
+    ) -> (Arc<Fake>, tokio::task::JoinHandle<Option<MachineUpdate>>) {
         let sys = Arc::new(Fake {
             installed: Some(v("1.20.0")),
             ..Default::default()
@@ -1670,6 +1691,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_turn_whose_request_is_held_doesnt_put_an_unhurried_restart_off() {
+        let shared = Arc::new(told("1.20.0"));
+        // A subagent's answer: no session counts as running a turn.
+        let answer = shared.relayed().enter();
+        let (sys, task) = spawn_update(&shared);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(shared.relayed().closed() && !restarted(&sys));
+        shared.listed(&[busy_session()]);
+        drop(answer);
+        task.await.unwrap();
+        assert!(restarted(&sys));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_answer_that_never_ends_holds_the_restart_only_so_long() {
         let shared = Arc::new(told("1.20.0"));
         let _answer = shared.relayed().enter();
@@ -1691,8 +1726,13 @@ mod tests {
         let (sys, task) = hurried_update(&shared);
         tokio::time::sleep(Duration::from_secs(1)).await;
         let _command = shared.command();
+        // At once, though the answer still runs: held requests don't wait for nothing.
+        let s = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("put off without waiting for the answer")
+            .unwrap()
+            .unwrap();
         drop(answer);
-        let s = task.await.unwrap().unwrap();
         assert_eq!(s.state, UpdateState::Deferred);
         assert!(!restarted(&sys));
         assert!(!shared.relayed().closed(), "held requests go on");
