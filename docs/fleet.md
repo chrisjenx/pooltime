@@ -4344,6 +4344,9 @@ gone. The machine looks again right before it removes one, so a session just wok
 Claude Code refuses (commits on no remote), the session stays and says why; it is tried again only
 after it has worked again. Only machines on this version or later are asked.
 
+Tagged sessions send no phone pushes, and the Assistant leaves them alone: it doesn't look at them,
+answer them or count them under "need you".
+
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
 tag of a session no machine has listed for 90 days is forgotten.
 

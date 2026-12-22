@@ -113,6 +113,10 @@ impl Detector {
                 at: now,
             };
             self.known.insert(s.info.session_id.clone(), seen);
+            // Followed all the same, so untagging one that waits is no news.
+            if s.info.automated.is_some() {
+                continue;
+            }
             if waiting {
                 self.waits.push((
                     Wait {
@@ -364,6 +368,30 @@ mod tests {
         );
         assert_eq!(t[0].name, "name-a");
         assert!(d.next(&next, now).is_empty());
+    }
+
+    #[test]
+    fn an_automated_session_pushes_nothing_and_untagging_it_is_not_news() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let tagged = |state| {
+            let mut s = sess("a", state);
+            s.info.automated = Some(Default::default());
+            snap(vec![s])
+        };
+        d.next(&tagged(SessionState::Working), now);
+        assert!(d.next(&tagged(SessionState::Blocked), now).is_empty());
+        assert!(d.waits().is_empty(), "no reminders either");
+        d.next(&tagged(SessionState::Working), now);
+        assert!(d.next(&tagged(SessionState::Done), now).is_empty());
+        d.next(&tagged(SessionState::Blocked), now);
+        let mine = |state| snap(vec![sess("a", state)]);
+        assert!(d.next(&mine(SessionState::Blocked), now).is_empty());
+        d.next(&mine(SessionState::Working), now);
+        assert_eq!(
+            events(&d.next(&mine(SessionState::Blocked), now)),
+            [("a", PushEvent::NeedsInput)]
+        );
     }
 
     #[test]

@@ -157,6 +157,8 @@ struct Survey {
     open: Vec<Item>,
     /// Names of the machines online now.
     online: HashSet<String>,
+    /// The sessions tagged automated, which `rows` leaves out.
+    automated: HashSet<String>,
     /// Unix ms just before the fleet was read: what the push path saw before this, this pass
     /// saw too or later ([`super::claims::View::covers`]).
     read_ms: u64,
@@ -363,6 +365,7 @@ impl Supervisor {
                 })
                 .map(|i| (i.clone(), i.text_stored)),
         );
+        self.forget_automated(&survey).await;
         for gone in self
             .tracked
             .iter()
@@ -450,6 +453,32 @@ impl Supervisor {
                 st.forget_seen(fp)?;
             }
             Ok(())
+        })
+        .await;
+        if let Err(e) = forgot {
+            tracing::warn!(error = %e, "assistant: fingerprint store failed");
+        }
+    }
+
+    /// What was filed for sessions tagged automated since is no longer marked seen, so one
+    /// untagged while it still waits is listed again. As in [`Supervisor::look_again`], never an
+    /// item filed at a level that sends.
+    async fn forget_automated(&self, survey: &Survey) {
+        let fps: Vec<String> = survey
+            .open
+            .iter()
+            .filter(|i| {
+                survey.automated.contains(&i.session_id)
+                    && about_a_stall(i.kind)
+                    && !i.level.sends()
+            })
+            .map(|i| i.fingerprint.clone())
+            .collect();
+        if fps.is_empty() {
+            return;
+        }
+        let forgot = db(&self.a, move |st| {
+            fps.iter().try_for_each(|fp| st.forget_seen(fp))
         })
         .await;
         if let Err(e) = forgot {
@@ -551,7 +580,17 @@ impl Supervisor {
 
     async fn survey(&self, state: &FleetState) -> Option<Survey> {
         let read_ms = now_ms();
-        let snap = state.snapshot();
+        let mut snap = state.snapshot();
+        // Automated sessions are not the owner's to be told about: to the assistant they are
+        // gone, and so is what it held for them.
+        let mut automated = HashSet::new();
+        snap.sessions.retain(|s| {
+            let mine = s.info.automated.is_none();
+            if !mine {
+                automated.insert(s.info.session_id.clone());
+            }
+            mine
+        });
         let sids: Vec<String> = snap
             .sessions
             .iter()
@@ -609,6 +648,7 @@ impl Supervisor {
             lookup,
             open,
             online,
+            automated,
             read_ms,
         })
     }
@@ -1361,7 +1401,7 @@ impl Recorder<'_> {
             .snapshot()
             .sessions
             .into_iter()
-            .find(|s| s.info.session_id == sid);
+            .find(|s| s.info.session_id == sid && s.info.automated.is_none());
         let same = match fresh {
             None => Some(false),
             Some(s) => peek(self.state, self.job)
@@ -2062,6 +2102,58 @@ mod tests {
         assert!(items[0].reply.is_none());
         assert_eq!(a(&state).brief().needs_you, 1);
         assert_eq!(state.snapshot().assistant.unwrap().needs_you, 1);
+    }
+
+    #[tokio::test]
+    async fn an_automated_session_is_left_alone_and_what_was_held_for_it_goes() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let f = fake(&state, "m1", answers(REGION, ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(a(&state).brief().needs_you, 1);
+        state.tag("s1", Some(Default::default())).unwrap();
+        let before = f.commands().len();
+        run(&mut sup, &state).await;
+        assert_eq!(a(&state).brief().needs_you, 0);
+        assert!(open(&state).is_empty());
+        assert_eq!(f.commands().len(), before, "not peeked again");
+        // Untagged, it is looked at like any other.
+        state.tag("s1", None).unwrap();
+        run(&mut sup, &state).await;
+        assert_eq!(a(&state).brief().needs_you, 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_tagged_automated_while_judged_gets_no_reply() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(
+            &state,
+            vec![blocked("s1", "default", "o/shop", "Which region?")],
+        );
+        let st = state.clone();
+        let f = fake(&state, "m1", move |c| {
+            if matches!(c, Command::Judge { .. }) {
+                st.tag("s1", Some(Default::default())).unwrap();
+            }
+            answers(
+                REGION,
+                judged(verdict(Verdict::Reply, Confidence::High, Some("B"))),
+            )(c)
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        assert!(!f
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::Reply { .. })));
     }
 
     #[tokio::test]
