@@ -1,0 +1,93 @@
+//! The view ended from outside: its terminal window closed (`SIGHUP`) or it was told to stop
+//! (`SIGTERM`). It ends as when it is quit, so an answer still held is sent.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::signal::unix::{signal, SignalKind};
+
+static ENDING: AtomicBool = AtomicBool::new(false);
+/// Whether keys come from standard input: a terminal when the view started. (Else crossterm
+/// reads `/dev/tty`, which can't be polled everywhere.)
+static ON_STDIN: AtomicBool = AtomicBool::new(false);
+
+/// How long the view has to end by itself after a signal: longer than it waits for the server.
+const END_WITHIN: Duration = Duration::from_secs(8);
+
+/// Set once the view is to end.
+pub(super) fn flag() -> &'static AtomicBool {
+    &ENDING
+}
+
+/// From here on `SIGHUP` and `SIGTERM` set [`flag`] instead of ending the process at once. A
+/// second one, or a view that hasn't ended in time, still does.
+pub(super) fn watch() -> io::Result<()> {
+    // SAFETY: isatty has no preconditions.
+    ON_STDIN.store(unsafe { libc::isatty(0) } == 1, Ordering::Relaxed);
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::spawn(async move {
+        let mut next = async || {
+            tokio::select! {
+                _ = hup.recv() => libc::SIGHUP,
+                _ = term.recv() => libc::SIGTERM,
+            }
+        };
+        let first = next().await;
+        ENDING.store(true, Ordering::Relaxed);
+        // A closing terminal hangs up more than once (its shell passes it on): only a stop counts.
+        let again = async { while next().await != libc::SIGTERM {} };
+        let _ = tokio::time::timeout(END_WITHIN, again).await;
+        std::process::exit(128 + first);
+    });
+    Ok(())
+}
+
+/// What waiting for the keyboard gave.
+#[derive(Debug, PartialEq)]
+pub(super) enum Input {
+    Ready,
+    Quiet,
+    /// The terminal is gone, or a signal said to stop.
+    Ended,
+}
+
+/// Wait up to `wait` for an event. crossterm never returns from reading a terminal that is gone
+/// (it takes the end of input for "try again"), so that is looked for before it is asked.
+pub(super) fn input(wait: Duration) -> io::Result<Input> {
+    if gone(Duration::ZERO) {
+        return Ok(Input::Ended);
+    }
+    if crossterm::event::poll(Duration::ZERO)? {
+        return Ok(Input::Ready);
+    }
+    if wait.is_zero() {
+        return Ok(Input::Quiet);
+    }
+    let ready = if ON_STDIN.load(Ordering::Relaxed) {
+        if gone(wait) {
+            return Ok(Input::Ended);
+        }
+        crossterm::event::poll(Duration::ZERO)?
+    } else {
+        crossterm::event::poll(wait)?
+    };
+    Ok(if ready { Input::Ready } else { Input::Quiet })
+}
+
+/// Whether the view is to end, waiting up to `wait` for that or for something typed.
+fn gone(wait: Duration) -> bool {
+    if !ON_STDIN.load(Ordering::Relaxed) {
+        return ENDING.load(Ordering::Relaxed);
+    }
+    let mut fd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one pollfd, and its count.
+    let n = unsafe { libc::poll(&mut fd, 1, wait.as_millis() as libc::c_int) };
+    let hung = n > 0 && fd.revents & libc::POLLHUP != 0;
+    ENDING.load(Ordering::Relaxed) || hung
+}

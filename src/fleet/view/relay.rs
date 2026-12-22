@@ -1320,6 +1320,8 @@ pub struct PtyIo<'a> {
     pub output: RawFd,
     pub size_from: Option<RawFd>,
     pub winch: Option<&'a AtomicBool>,
+    /// Leave the session when set: the view is ending ([`super::ending`]).
+    pub ending: Option<&'a AtomicBool>,
     /// Ctrl+V in a session on another machine, whose Claude Code reads that machine's
     /// clipboard: the view's clipboard image put there, as the path to paste; `None` (no image)
     /// lets the key through.
@@ -1367,6 +1369,7 @@ fn pump(
         output,
         size_from,
         winch,
+        ending,
         paste,
     } = io;
     let mut buf = vec![0u8; 65536];
@@ -1395,6 +1398,9 @@ fn pump(
     // An attach got back after the link went is held until it is ready.
     let mut reattach = false;
     loop {
+        if ending.is_some_and(|e| e.load(Ordering::Relaxed)) {
+            return Ok((End::Detached, false));
+        }
         let now = Instant::now();
         if !out.waiting() {
             gate.shown(now);
@@ -2321,6 +2327,7 @@ pub fn attach(
         output: 1,
         size_from: Some(0),
         winch: Some(&WINCH),
+        ending: Some(super::ending::flag()),
         paste,
     };
     let size = winsize(0);
@@ -2495,8 +2502,28 @@ mod tests {
             output,
             size_from: None,
             winch: None,
+            ending: None,
             paste: None,
         }
+    }
+
+    /// The view is ending: the session is left at once, whatever it shows.
+    #[test]
+    fn a_view_that_ends_leaves_its_session() {
+        static ENDING: AtomicBool = AtomicBool::new(false);
+        let (keys, shown) = (pipe(), pipe());
+        let io = PtyIo {
+            ending: Some(&ENDING),
+            ..plain_io(keys.r.as_raw_fd(), shown.w.as_raw_fd())
+        };
+        let h = std::thread::spawn(move || {
+            let argv = ["sleep".to_owned(), "30".to_owned()];
+            run_pty(&argv, None, io, false, None)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!h.is_finished());
+        ENDING.store(true, Ordering::Relaxed);
+        assert_eq!(joined(h).unwrap(), End::Detached);
     }
 
     #[test]
@@ -3035,6 +3062,7 @@ mod tests {
                     output: o,
                     size_from: Some(z),
                     winch: None,
+                    ending: None,
                     paste: None,
                 };
                 run_pty(&sh(&script), None, io, true, None)

@@ -2254,53 +2254,146 @@ above shows its level at the right edge (left out for the frame when it would cu
 input asks). With it off, the view looks and behaves as before.
 
 `ctrl+n` opens the **Assistant** mode from any list mode (only when the server runs the assistant), and
-`ctrl+n`, `esc` or `ctrl+s` there goes back to the list mode it was opened from; `ctrl+s` cycles only the list modes:
-Needs you (in amber; an item with a reply to agree to reads `question · I'd say "…"`: a short one
-is kept whole and the question cut instead, and one that would show fewer than 12 characters of
-its reply is left off), To check, the collapsed Handled and
-Working counts, then each project's level, care and track record since its level was set (with "move to
-autopilot?" when the figures argue for it, and "capped at off by the profile (set: safe)" when the
-profile's `max_level` holds a stored level down). An item you always decide is tagged in red, in plain words, with the
-hard limit it was held for ("deletes data", "spends money", "goes public", "contacts someone",
-"physical step", "secrets", "risky deploy", "your call"); a permission prompt, or a kind the server
-doesn't name, reads "always asked" in bold. A row says what is open in plain words: a session that
-finished with work left reads `Left open: #412 open · checks passed` (or `2 checks failed`, `checks
-running`, `3 PRs · 1 with failed checks`, `Still running: 1 monitor`, `Left something open` when
-nothing open can be named), one waiting with nothing to wake it reads `Waiting, but nothing will wake
-it` (`Waiting on CI, but …`, `on the merge queue`, `on the checks` once the session's status line, or a
-card's look at it, names what it waits on), a question ends with its session's open PR in grey (`· #431 open`), and a question the
-session asked and then kept working past ends with "asked earlier, it kept working" in grey. Projects are grouped by profile when more than one is shown, and `p` still
-switches the profile. Letters are commands there, as ctrl-keys are in the session list, and `space`
-starts a reply, as it does there:
+`ctrl+n`, `esc` or `ctrl+s` there goes back to the list mode it was opened from; `ctrl+s` cycles only the
+list modes. It goes one step in at a time: the projects, a project's page, an item's card, the session.
+`→` goes in, `←` comes back.
+
+**The first screen lists projects**, one line each. Under "Needs you" are the ones with something for
+you to decide: how many decisions (in amber), how many have an answer ready to agree with, what is to
+check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
+the figures argue for it) and the longest wait. A project with one decision names its always-ask risk
+in red instead ("deletes data", "spends money", "goes public", "contacts someone", "physical step",
+"secrets", "risky deploy"). Under "Nothing needs you" are the rest, with what they are doing. The line
+under the cursor's project is its first decision, with what the assistant would say to it:
+
+```
+ Assistant · 5 decisions in 2 projects                                  budget 4% of 15% this week
+
+ Needs you                                                       sessions          level      wait
+❯ acme/shop-app             4 decisions · 2 answers ready        12, 5 working     safe         3h
+    Pick the empty-cart line: I'd say "Keep the short one" · 3 more
+
+  acme/homelab              1 decision · physical step           1, none working   shadow       9h
+
+ Nothing needs you
+  acme/analytics            4 working                            4, 4 working      safe
+
+ Since 13:46 I handled 3 for you
+```
+
+The order is most decisions first, then the longest wait. It is worked out when you come to the
+screen and holds while you are on it. When there are more projects than rows it scrolls (`↓ 3 more
+need you`). With several profiles shown, each has its own block with its own counts and budget: a
+project of the same name in two profiles is two lines, and nothing is added up across them. Under 100
+columns only the name, the count and the wait show.
 
 | Key | Does |
 |---|---|
-| `space` | reply to the item under the cursor: its card opens with the reply line already being written (`r` does the same) |
-| `enter` on an item | open its card for reading (below) |
-| `b` | open the session's first open PR (else its draft) in the browser; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
-| `→` / `o` | open the session |
-| `t` | take the session over, or hand it back |
-| `l` / `L` | set the level of the project (of the item's project), or with `L` of the item's own session, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does and what is set now ("shadow: I read each one and show what I'd say. Nothing is sent. Now: watch."; the care picker does the same). It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's row shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless one is busy or yours." when the level went up to one that judges (counting items filed below `safe`, in sessions that are online and have no level of their own), else "It applies to what comes next"; outside the mode the status line says it, and a newer status line replaces it. The items' own rows and cards keep the old level until the server stored the new one |
-| `c` | set the care of the project the same way: strict, normal, relaxed |
-| `x` | take an item off the list ("off the list · u to bring it back"; on a project: its level suggestion); `u` right after brings the item back, unless the session has an open stall item (held, or a shadow reply waiting) or a newer item by then |
-| `u` / `w` | undo a reply it sent / say "that was wrong" (with an optional note), also of a shadow reply |
-| `k` | keep a reply it sent (only kept replies count toward `autopilot`), or say a shadow reply would have been right |
-| `enter` on the Handled line | open or close the handled items |
-| `P` | pause or resume the assistant (nothing is sent while paused, and everything runs at `shadow`) |
-| `ctrl+c` | clear the reply or note being typed (a second one ends it); with nothing typed, press twice to quit |
+| `enter`, `→`, a click | open the project's page |
+| `l` / `c` | set the project's level / care, from a picker in the footer: `shop-app level: off · watch · [shadow] · safe · autopilot`, `←`/`→` choose, `enter` sets, `esc` cancels; nothing is sent before `enter`. A second footer line says what the level under the cursor does, what is set now and the project's figures so far. It opens on the level you stored, and levels above the profile's cap show dim with "(capped)" and can't be picked. While it is being stored the project's line shows `watch → shadow…`, and once stored the footer says what changed until the next key: "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless one is busy or yours." when the level went up to one that judges (counting items filed below `safe`, in sessions that are online and have no level of their own), else "It applies to what comes next"; outside the mode the status line says it, and a newer status line replaces it. The items keep the old level until the server stored the new one |
+| `x` | dismiss the project's level suggestion |
+| `p` / `P` | switch the profile / pause or resume the assistant (nothing is sent while paused, and everything runs at `shadow`) |
 | `?` | the keys |
 | `esc` | close the help, else leave the mode |
 
-The footer shows the keys of the row under the cursor, and the input line says what `space` and `enter`
-do there. The keys come in one order and under one name, on the list and on the card: `tab agree ·
-1-2 pick · space write · b open PR · → open · t take over · l level · k right · w wrong · x off the
-list · ← back`, leaving out those that don't apply; a permission card reads `tab open · space write ·
-t take over · x off the list · ← back`, since it is allowed or denied in the session. On a loose end
-`enter` comes first, since the card says what was left open: `enter card · space write · b open PR ·
-→ open · t take over · x off the list` (`b` only when the session has a PR). A row with a
-recommendation ends with it in grey (`Waiting on CI, but nothing will wake it · I'd say "CI is done,
-carry on"`), as a shadow reply's row does; it is cut first on a narrow row, and nothing is sent from
-the list.
+**A project's page** has every decision of every session in it, so you can settle them all without
+opening a session:
+
+```
+ acme/shop-app · 4 decisions · 2 answers ready          12 sessions, 5 working · safe · oldest 3h
+ ────────────────────────────────────────────────────────────────────────────────────────────────
+ Sessions  12: 4 wait on you · 5 working · 3 done
+ Open      #88 open, checks passed · #91 draft
+
+ Decisions                                                   enter sends · u takes it back for 5s
+❯ Pick the short or the friendly empty-cart line.                              checkout-copy · 2h
+    Going on   The empty-cart screen has two drafts in PR #88. Both passed review.
+    I'd say    1  "Keep the short one"                                                  tab agree
+               You said this the last 3 times a shop-app session asked you something.
+      1  Keep the short one  ← I'd say
+      2  Use the friendly one
+
+  Decide whether two coupons stack.                                                  coupons · 1h
+    Coupons work on one order.                                         no suggestion · 2 options
+```
+
+The decision under the cursor is open: the card's brief (below) and its answers, each in full; its
+"Needs you" shows only when the title couldn't hold all of it. On an answered line the cursor shows
+the whole reply. The others are two
+lines each, or one line when there are many (`Decisions · 3 of 12`), before the page scrolls. An
+answer ready to agree with comes first, then the longest wait; the order holds while the page is
+open, and what arrives meanwhile goes last (`· 1 new`). Below them are the project's other sections,
+folded: Working, To check and Handled since you last looked. From 158 columns the right side shows
+what the open decision's session said and its recent lines (and, on the first screen, the decisions of
+the project under the cursor).
+
+| Key | Does |
+|---|---|
+| `↑` `↓`, the wheel, a click | move between the decisions and the sections; a click never agrees, picks or sends |
+| `tab` | agree: the suggested reply goes on the reply line (`❯ tab to say: Keep the short one` shows it dim until then); a suggested action is done at once. It never sends |
+| `1`-`9` | put that answer on the line |
+| `space`, `r` | write your own words; on an answered decision, say more to its session |
+| `enter` | send what is on the line (see below). On an empty line it does nothing; with nothing left to decide it opens the next project of the profile |
+| `u` | take the newest held answer back; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
+| `→` | the item's card; on a section, open or close it |
+| `o` | open the session |
+| `b` | open the pull request the footer names in the browser: the one the brief mentions, else the newest open one, else the newest draft; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
+| `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then) |
+| `t` | take the session over, or hand it back |
+| `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
+| `l` / `L` / `c` | the project's level / this session's own level / the project's care |
+| `ctrl+c` | clear the reply or note being typed (a second one ends it); with nothing typed, press twice to quit |
+| `←`, `esc` | back to the projects (`esc` first clears the line) |
+
+**Sending from a page.** `enter` closes the decision to one line and moves on to the next, and the
+answer is held for 5 seconds: `you said "Keep the short one" · sends in 4s · u take it back`. `u` in that time
+sends nothing and puts the words back on the line. Then the line reads `sending…`, and `sent 13:53`
+only once the server has confirmed it.
+
+Some replies ask first, as on the card (`deletes data: send "…"? y send · n cancel`), and the hold
+starts after `y`:
+
+- the suggested reply (agreed with `tab`, or picked by its number) asks when the item is one you
+  always decide, or when the keyword screen names what was asked or the reply (or the judge held it
+  for the screen);
+- any other numbered answer asks only when the keyword screen names the answer's own words;
+- words you type yourself never ask.
+
+**No key sends more than one answer**, and none agrees to more than one. After the cursor moved on by
+itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
+`tab`, `enter` and the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
+assistant sent) are ignored for 600 ms. When the page changed under you instead (the row was answered
+elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
+ends the wait of the keys that act at once. An ignored key says so in the footer and is ignored for
+150 ms more, so a key held down does nothing until it is let go, and one pressed again soon works.
+
+An answer is never dropped quietly:
+
+- Leaving the page (`←`, `esc`, `→`, `o`, `ctrl+n`, `ctrl+s`) sends what is held at once. So does
+  quitting, closing the terminal window or stopping the view (`SIGTERM`), which wait up to 3 seconds
+  for the server. Then a line is printed for each answer that didn't go (`pooltime: not sent to
+  checkout-copy: "Keep the short one" (checkout-copy has moved on). It is still in Needs you.`) or
+  that the server never confirmed (`pooltime: not confirmed: "Keep the short one" to checkout-copy (no
+  answer from the fleet server). It may have arrived: check the session before answering again.`).
+- An answer that did not go through opens its decision again with your words and why, in amber: `not
+  sent: checkout-copy has moved on`, `not sent: can't reach the fleet server`, `not sent: already
+  answered`. Its words go on the line when you move to it; when the cursor lands there by itself they
+  wait for `tab` (`❯ tab to say again: Keep the short one`). The project's line on the first screen
+  counts them (`1 not sent`). When the session has
+  moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
+  sends it.
+- One the server took but never answered for reads `not confirmed: no answer from the fleet server`,
+  and the view asks the server what became of it. A profile that keeps no text has no words to compare,
+  so there it stays "not confirmed", and the view stops asking.
+- A held answer whose item was resolved or changed meanwhile is not sent: it comes back the same way.
+- An answer to a session that is moving to another machine waits for the move, or goes at once when
+  you leave the page.
+
+An item you always decide is tagged in red with the hard limit it was held for; a permission prompt,
+or a kind the server doesn't name, reads "always asked" in bold on its card. A loose end is named by
+what is open: `Left open: #412 open · checks passed` (or `2 checks failed`, `checks running`, `3 PRs ·
+1 with failed checks`, `Still running: 1 monitor`, `Left something open` when nothing open can be
+named).
 
 The **item card** leads with a short **brief** and what the assistant would answer, so the common
 case takes one look and one key. Its header line names the project and session on the left and, in
@@ -2324,36 +2417,36 @@ column:
   it."), with the key that does it at the right edge, and under it one grey line on why. A
   recommendation the assistant made without reading the session is a rule of thumb, and says so
   ("Why: all 6 checks on #88 passed. A rule of thumb: at watch I haven't read it."). Where there is
-  none it says so instead ("No lean: this one is yours to pick.", with `1-3 pick · b look` at the
+  none it says so instead ("No suggestion: this one is yours to pick.", with `1-3 pick · b look` at the
   right).
 
 The rules of thumb, at `watch` or whenever the assistant has no reply of its own: a question the
 session marked "(Recommended)" leans to that option ("the session's own pick"), else to Claude
-Code's own suggested reply, else no lean; an offer to "Yes, go ahead"; a stop after an error to
+Code's own suggested reply, else no suggestion; an offer to "Yes, go ahead"; a stop after an error to
 "Carry on"; a session waiting on CI to "CI is done, carry on" once the checks passed, "The checks
 failed. Fix them." when they failed, and to leave it while they run; a loose end with failed checks
 to fixing them, with checks running to leaving it, with work still running to leaving it for its
 first hour ("Why: it stopped 20m ago and its shells are still working.") and then to "Stop what you
-left running, unless something still needs it.", and with a PR ready to no lean: a merge is never a
-rule of thumb.
+left running, unless something still needs it.", and with a PR ready to no suggestion: a merge is
+never a rule of thumb.
 
 Risky replies come in two tiers, so a reply that matters never goes out by reflex. **Acts that can't
 be taken back** (a merge, a release, a deploy, publishing, deleting, a purge, a migration, a
 force-push, paying, `rm -rf`, dropping a table or a database): where what was asked or the reply names one, a rule of thumb or your habit gives
-no lean ("No lean: a deploy is yours to decide."), with no reply on the line and nothing for `tab`
+no suggestion ("No suggestion: a deploy is yours to decide."), with no reply on the line and nothing for `tab`
 to do. **Anything else the keyword screen names** (a message out, a post, a tag, a key or token, a
-price, going public): the lean stays, but `enter` after `tab` asks first, naming what the reply
+price, going public): the suggestion stays, but `enter` after `tab` asks first, naming what the reply
 would do (`sends a message: send "Yes, go ahead"? y send · n cancel`), and the why-line says so
 ("This one sends a message: I'll ask before sending."). The question is settled when `tab` puts
 the reply on the line, so a brief that changes before `enter` doesn't drop it, and an answer picked
 by number whose words the screen names asks too; words you type yourself go as they are. Only what
 was asked and the reply count,
-never the rest of what the session said. A reply the judge read itself may lean even on an act that
+never the rest of what the session said. A reply the judge read itself may be suggested even for an act that
 can't be taken back, but when it or the question hits the keyword screen, or the judge held it for
 the screen, sending it always asks first, whatever the item's kind. A permission prompt always leads
-to opening the session, and an item you always decide has no lean from a rule of thumb. At `shadow` and above the judge writes the brief in the
+to opening the session, and an item you always decide gets no suggestion from a rule of thumb. At `shadow` and above the judge writes the brief in the
 same run that judges the item (no extra cost): what is going on, what the owner has to decide, what
-it would do in their place (a reply, take it off the list, open the session, wait, or no lean) and
+it would do in their place (a reply, take it off the list, open the session, wait, or no suggestion) and
 why, and what that rests on (a standing rule, your past answers, a precedent in memory, the repo or
 the transcript, the session's own recommendation, or a guess; Notes says so, with how sure it was).
 The server tidies it before keeping it (one line each, cut to length; on a held item a reply to
@@ -2376,7 +2469,7 @@ took the last 4 like this off the list.`, and `tab` does). A question's habit co
 reply is one of its answers now, and a reply of the assistant's you let stand is no answer of yours.
 One marked wrong or undone among the five, a permission prompt, an item you always decide, or failed
 checks ("The checks failed. Fix them." stays): no habit. A habit for an act that can't be taken
-back is no lean, only a fact beside it: `No lean: merging is yours to decide. You merged the last 4
+back is no suggestion, only a fact beside it: `No suggestion: merging is yours to decide. You merged the last 4
 like this (1).`, the number being the answer that does it. Above `watch` the judge's brief still wins. The
 judge sees your record too, at `shadow` only: each run below `safe` gets up to 6 past stalls of the
 same profile only (one marked wrong first, with your note; then the same repo; then the same kind of
@@ -2431,36 +2524,34 @@ session can't be read (its machine is offline, or an older agent), the card show
 the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. On a card with a reply to
-agree to, the empty reply line shows only that reply, dim, as Claude Code shows its prompt
-suggestion (`❯ CI is done, carry on`; the footer has the keys), and not while the level picker,
+agree to, the empty reply line shows that reply, dim, as Claude Code shows its prompt
+suggestion (`❯ tab to say: CI is done, carry on`), and not while the level picker,
 which `tab` steps, is open. **`tab` agrees**: it puts the reply on the
 line and starts writing (`to homelab · backup-check · enter send · esc don't send · type to change
 it`); `enter` then sends it, and `esc` takes it back off the line (once changed, the words are yours
 and stay). Where the recommendation is an action, `tab` does it at once: opens the session for a
-permission prompt, keeps a sent reply, or leaves the item on the list and goes back to it; with no
-lean it does nothing and says so. `tab` never replaces words already on the line, is ignored for the
+permission prompt, keeps a sent reply, or leaves the item on the page and goes back to it; with no
+suggestion it does nothing and says so. `tab` never replaces words already on the line, is ignored for the
 first 400 ms after the card opens (so a key meant for the list doesn't agree), and never sends by
 itself; a reply agreed to on an item you always decide, or one the keyword screen names, asks once
 more, naming the risk, before `enter` sends it. Letters are commands (`→` or `o` opens
 the session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as
-the list (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe`
+the first screen (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe`
 or `autopilot`, `k` / `w` for a shadow reply, `b` opens the PR, `x` takes the item off the list and
-goes back to it with the cursor on the next row (`u` right after brings it back; not with words of
-yours on the line), `←` with nothing typed goes back to the list), and any other letter only says
+goes back to the page with the cursor on the next decision (`u` there brings it back; not with words
+of yours on the line), `←` with nothing typed goes back to the page), and any other letter only says
 "press space to write". `space` starts **writing**, and `1`-`9` fill the reply line with that answer,
 or with that ready-made reply (it stands out in the list), and start writing too; nothing is sent
 before `enter`; a reply of your own on the line is never swapped for one ("esc again to clear
 first"), while an answer picked and left as it was is. `enter` with nothing typed starts writing. While
 writing, every key is text and the footer names who it goes to (`writing to shop-app · checkout-v2 ·
-enter send · esc stop writing`); `enter` sends what is on the line and closes the card, the cursor on
-the next item that needs you (if the session has moved on, or could not be checked, the footer asks
-`shop-app · checkout-v2: the session has moved on. Send anyway? y send · n cancel`, with the reply on
-the input line; Enter never sends it, and `n` puts the reply back on the line), and `esc` stops
+enter send · esc stop writing`); `enter` sends what is on the line at once (there is no
+hold here) and goes back to the page, the cursor on the next decision; what comes of it shows on its line there, as for any answer. `esc` stops
 writing and keeps the line: `enter` then goes back to writing it (the footer says "enter to keep
-writing"), a `w` note leaves it alone, and a second `esc` goes back to the list with the cursor where
+writing"), a `w` note leaves it alone, and a second `esc` goes back to the page with the cursor where
 it was. The wheel, `PageUp`/`PageDown` and the arrows scroll the card when it is taller than the
 screen (the reply line stays put), and a dim `↑ more` / `↓ more` on a row of its own above and below
-says there is more (at the card's right edge, however wide the terminal). If the server refuses a reply, the words come back on the line. A profile that
+says there is more (at the card's right edge, however wide the terminal). A profile that
 keeps no text shows "(text isn't kept for this profile)" in place of what it doesn't have (the live
 question, when the session still shows it).
 

@@ -1,0 +1,216 @@
+# Assistant by project
+
+`pooltime view`'s Assistant mode by project: the projects first, collapsed, and one page per project
+where every decision of every session in it is settled in one pass. Three steps, each a pull request
+that is useful alone:
+
+1. **View only**: the projects, the project page, held answers. Works on the data the server already
+   sends.
+2. **Judge**: a short topic per decision, several questions in one decision, and guesses marked as
+   guesses.
+3. **Project summary**: one sentence on where each project stands.
+
+Every example here is made up.
+
+## Why
+
+The flat list had one row per stalled session, sorted by age, and one card per row. A project's
+decisions were scattered between other projects' rows, answering one put the cursor on another
+project, and nothing said where a project stood.
+
+## Rules that hold in every step
+
+- **What is sent without the owner doesn't change.** Past answers and guesses only shape what is
+  suggested. `act::decide` works from the verdict, the level and the care, and from nothing in the
+  brief.
+- **A reply that matters is asked about.** Nothing is suggested from a rule of thumb, a habit or a
+  guess where the question or the reply names an act that can't be taken back (`CANT_UNDO` in
+  `assistant/brief.rs`). The card's own check decides what asks y/n, before anything
+  else. The recommendation asks when the item is always the owner's or the keyword screen names it;
+  another numbered pick asks only when the screen names it. Words the owner typed are never
+  screened.
+- **One key, one answer.** No key agrees to or sends more than one. No click agrees, picks or sends.
+- **An answer is never lost quietly, and never reads "sent" before the server confirmed it.**
+- **Profiles are separate tenants.** No count, list, sentence or model call spans two.
+- **Look.** Grey for information; dark grey and dim only for rules and the empty reply line; amber for
+  what needs the owner; red for a named risk; lavender for keys, numbers and the cursor. Everything
+  is cut at a word.
+
+## Moving around
+
+Projects, a project's page, an item's card, the session. `→` goes one step in and `←` one step back.
+`enter` on a page only sends.
+
+## Step 1: the view
+
+### The first screen
+
+```
+ Assistant · 8 decisions in 3 projects                                           budget 4% of 15% this week
+
+ Needs you                                                              sessions          level      wait
+❯ acme/shop-app             4 decisions · 2 answers ready               12, 5 working     safe         3h
+    Pick the empty-cart line: I'd say "Keep the short one" · 3 more
+
+  acme/trip-planner         3 decisions                                 7, 3 working      shadow       2h
+
+  acme/homelab              1 decision · physical step                  1, none working   shadow       9h
+
+ Nothing needs you
+  acme/analytics            4 working                                   4, 4 working      safe
+  acme/infra                I handled 3 since 13:46                     2, 1 working      autopilot
+
+ Since 13:46 I handled 3 for you
+```
+
+- One line per project. An "answer ready" is a decision whose brief recommends a reply. A project
+  with one decision names its always-ask risk instead.
+- Only the project under the cursor has a second line: its first decision, with the suggestion.
+- Most decisions first, then the longest wait. Worked out on entering the screen and kept while it
+  shows.
+- Blank rows go first when there is no room, then it scrolls by whole projects.
+- Several profiles: a block for each, with its own counts and budget.
+- Under 100 columns: the name, the count and the wait.
+
+### The page
+
+```
+ acme/shop-app · 3 decisions left · 1 answered            12 sessions, 5 working · safe · oldest 2h
+ ──────────────────────────────────────────────────────────────────────────────────────────────────
+ Sessions  12: 3 wait on you · 6 working · 3 done
+ Open      #88 open, checks passed · #91 draft
+
+ Decisions                                                     enter sends · u takes it back for 5s
+  Pick how much traffic the flag starts with.  you said "Start at 5%" · sends in 3s · u take it back
+
+❯ Pick the short or the friendly empty-cart line.                                checkout-copy · 2h
+    Going on   The empty-cart screen has two drafts in PR #88. Both passed review.
+    I'd say    1  "Keep the short one"                                                    tab agree
+               You said this the last 3 times a shop-app session asked you something.
+      1  Keep the short one  ← I'd say
+      2  Use the friendly one
+
+  Decide whether two coupons stack.                                                    coupons · 1h
+    Coupons work on one order.                                           no suggestion · 2 options
+
+ Working  6 ▸
+```
+
+- The decision under the cursor is the item card drawn small: its brief, its picks, its agree key and
+  its risk check are the card's own code.
+- An answer ready first, then the longest wait. Fixed when the page opens; new decisions go last.
+- The title is what the decision needs; `Needs you` repeats it only when the title was cut. Answers
+  are never cut: they are what a number sends.
+- Closed decisions take two lines. When the page doesn't fit they take one, then it scrolls by whole
+  decisions.
+- Sections under the decisions: Working, To check, Handled. Open when there is nothing to decide.
+- From 158 columns the page keeps 118 and the right side shows what the open decision's session said.
+- With nothing left, `enter` goes to the next project of the same profile.
+
+### Sending
+
+1. `enter` with words on the line. Where the card would ask, the footer asks; only `y` goes on.
+2. The decision closes to one line and the answer is **held for 5 seconds**. `u` takes the newest one
+   back, with its words on the line again.
+3. Then it is sent, one request per answer: `sending…`, and `sent 13:53` once the server confirms.
+4. After the owner's own answer or `x` moved the cursor on, `tab`, `enter` and the keys that act at
+   once are dropped for 600 ms. After a move the owner didn't cause, `tab` and `enter` are for 400 ms
+   and the others for 1.5 seconds. A dropped key says so and puts the end off to 150 ms after it, so a
+   key held down acts once and a steady hand never sticks.
+5. Words that came back wait for `tab` when the cursor lands on them by itself.
+
+| Event | What happens |
+|---|---|
+| The page is left, by any key | What is held goes at once. |
+| Quitting, the terminal closes or fails (`SIGHUP`), `SIGTERM` | What is held goes at once; the view waits up to 3 seconds and, where it still can, prints a line for each answer: `not sent`, or `not confirmed` when the server may have it. |
+| The session has moved on, or can't be checked (409) | The decision opens again with the words and why. `enter` there asks "Send anyway?". Never asked over something being written. |
+| The server refuses it, or can't be reached | The same, without "Send anyway?". |
+| No answer in time | `not confirmed`, never "sent" and never "not sent"; the view asks the server what became of it. Without stored text the server can't say: it stays so, and is asked once. |
+| The item was resolved or changed during the hold | Not sent; the words come back. |
+| The session is moving to another machine | It waits for the move, or goes when the page is left. |
+| The assistant is turned off | Not sent; the words are kept and said at the end. |
+
+Why hold at all: a wrong number and `enter` is otherwise in the session, and costs a correction and a
+wasted turn. Why not collect answers and send them together: sessions wait longer, a pile is easy to
+forget, and the y/n becomes a run of `y`.
+
+## Step 2: topics, several questions, guesses
+
+The item judge writes more, in the same run. All of it is optional, so older agents and servers keep
+working:
+
+| Field | Limit | What |
+|---|---|---|
+| `topic` | 24 characters | What is being decided, as a noun phrase: "Empty-cart copy". It becomes the title. |
+| `parts` | 2 to 4 | Only when the session asks more than one thing: `label`, `ask`, `options`, an optional `pick` and its `basis`. |
+| `look_first` | 40 characters | What the owner must see before answering ("the new layout in PR #88"). No guess on that sign-off. |
+
+**A suggestion is grounded or a guess, and looks it.** The difference is the label, the weight and
+the word "guess", so it survives a monochrome terminal:
+
+| Place | Grounded (a rule, a habit, a precedent) | Guess (`guess`, `session`) |
+|---|---|---|
+| Label | `I'd say`, the words in bold | `My guess`, normal weight |
+| Why | starts with the ground | starts "A guess: no rule or past answer of yours covers this." |
+| Reply line | `tab to say: Keep the short one` | `tab to say my guess: Keep the short one` |
+| The y/n | `physical step: send "Later"?` | `your product call, my guess: send "…"?` |
+
+- Guesses are for taste and product calls and ordinary questions with no ground. Never for an act
+  that can't be taken back, a permission prompt, secrets, money, going public, contacting someone,
+  deleting, a physical step, or a sign-off of something the owner hasn't opened.
+- The judge settles the verdict, the reply and how sure it is first, as if it would not guess.
+- The server keeps a guess only on a held item, only when it is one of the item's answers, and never
+  where the question or the reply names an act that can't be taken back. The view drops such a guess
+  too, for an older server.
+- Tests pin that the same verdict with and without a guess gives the same decision at every level and
+  care.
+
+**Several questions** show one under the other, one of them marked. A number answers the marked
+question and moves on; `tab` agrees to the marked question only; `backspace` goes back one. The reply
+is built from the labels and the picks ("Colour: green. Size: not yet."), is
+screened as a whole, and goes with one `enter` once every question is answered.
+
+The judge also stops writing answers that state a result nobody has produced (a physical step offers
+"Done", "Not now", "Can't: …"), adds no standing instruction to a reply on an always-ask item, and
+writes no question where the session asked nothing concrete. Open items without a brief are looked at
+again, within the budget.
+
+## Step 3: where each project stands
+
+One model call per project writes two lines of at most 110 characters:
+
+- `overall`: where the project is and what it is stuck on. The second line of the project on the first
+  screen, and the first of its page.
+- `moving`: what goes on without the owner.
+
+It reads one profile's briefs, session states, pull requests and handled replies, as fenced data: no
+transcript, repo, memory or tools. It returns those two lines and nothing else, so it can neither
+suggest nor send anything.
+
+- **When**: 60 seconds after the project's open items, or the state of one of its pull requests,
+  changed; at most once in 10 minutes. Never on a timer and never because a view opened.
+- **Where**: on an agent with the `summarise` capability that serves the profile. Not at `watch` or
+  below, nor for a profile capped there.
+- **Cost**: its own cap, `daily_summary_cap` (60 per profile per day), apart from the judge's, inside
+  the assistant's allowance.
+- **Kept** like a brief: stored where the profile stores text, else in memory.
+- **Without it** a project is one line, and the page shows its sessions and open pull requests, as in
+  step 1. Older than the owner's last answer, both lines are grey and dated.
+
+## Left for later
+
+- Related decisions from different sessions side by side.
+- Threads and plan progress on the page.
+- The same grouping in the phone app and the session list.
+
+## Rejected
+
+| Alternative | Why not |
+|---|---|
+| Sub-headings in the flat list, or the list behind a toggle | It groups, but neither collapses nor curates. |
+| Opening a project in place | It pushes the other projects off the screen. |
+| One key that agrees to every suggestion | The reflex the y/n is there to stop. |
+| A colour for guesses | Lost in monochrome; amber and red have their meanings. |
+| Merging decisions of different sessions into one answer | Each session needs its own words. |
+| Composing the project sentence without a model | It gives one sentence per session, in a row. |
+| Writing the project sentence when a view opens | A wait on every open, and a cost that follows how often one looks. |
