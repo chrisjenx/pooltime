@@ -1453,8 +1453,9 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     // The move's temporary branch on the git remote, if the target left it: before the
     // session's worktree goes.
     let branch_kept = sweep_branches(ctx, id).await;
-    // A cleanup that fails (a busy background service, a locked file) is tried again a few times, waiting longer each time; each try looks again at what it would
-    // remove. Then the old copy is kept for the owner to remove by hand.
+    // A cleanup that fails (a busy background service, a locked file) is tried again a few
+    // times, waiting longer each time; each try looks again at what it would remove. Then the
+    // old copy is kept for the owner to remove by hand.
     let (tries, mut wait) = (ctx.timing.cleanup_tries.max(1), ctx.timing.cleanup_backoff);
     let mut tried = 0;
     let res = loop {
@@ -1534,9 +1535,25 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
                 .filter(|p| p.is_dir())
                 .map(|p| (j.to_owned(), p))
         });
-        let how = match &job {
-            Some((j, _)) => format!("remove it by hand (claude rm {j} on {})", ctx.machine),
-            None => "remove what is left by hand".into(),
+        let how = match (&job, &rec.folder_stays) {
+            // Its folder is locked, and no longer the job's: it outlives `claude rm`.
+            (Some((j, _)), Some(note)) => format!(
+                "remove it by hand (claude rm {j} on {}); {note}",
+                ctx.machine
+            ),
+            // `claude rm` deletes a worktree with every git-ignored file in it.
+            (Some((j, _)), None) if rec.workdir.as_deref().is_some_and(in_claudes_worktree) => {
+                format!(
+                    "keep what you need of its worktree, which goes too, then remove it by hand \
+                     (claude rm {j} on {})",
+                    ctx.machine
+                )
+            }
+            (Some((j, _)), None) => {
+                format!("remove it by hand (claude rm {j} on {})", ctx.machine)
+            }
+            (None, Some(note)) => note.clone(),
+            (None, None) => "remove what is left by hand".into(),
         };
         rec.detail = Some(super::server_note(&format!(
             "the session's old copy here is kept: {why}; {how}"
@@ -1735,6 +1752,8 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                 if let Removable::Changed(why) = removable_worktree(&top, &code, &unsent) {
                     return Ok(Some(Stays::Changed(why)));
                 }
+                // The lock of an earlier move away, had the return not let go of it.
+                git::unlock_left(&top)?;
                 let t = top.to_string_lossy().into_owned();
                 super::git_out(&main, &["worktree", "remove", "--force", &t])?;
                 Ok(None)
@@ -1745,13 +1764,21 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     }
     // Locked before the job goes: neither `claude rm` nor a cleanup (Claude Code's, pooltime's)
     // deletes it then.
-    if let (Some(_), Some(top)) = (&left, top.clone()) {
+    if let (Some(l), Some(top)) = (&left, top.clone()) {
         if ctx.moves.came_back(&rec.id) {
             return Ok(Cleaned::CameBack);
         }
-        tokio::task::spawn_blocking(move || git::lock_left(&top))
-            .await?
-            .context("keeping the session's worktree")?;
+        let rel = tokio::task::spawn_blocking(move || {
+            git::lock_left(&top)?;
+            anyhow::Ok(under_main(&top))
+        })
+        .await?
+        .context("keeping the session's worktree")?;
+        rec.folder_stays = Some(l.note(&rel, &ctx.machine));
+        ctx.save(rec)?;
+    } else {
+        // An earlier try found something to keep that is gone now.
+        rec.folder_stays = None;
     }
     if let Some(job) = rec.job_id.clone() {
         let here =
@@ -1797,10 +1824,6 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             crons::remove_from(&place, &rec.cron_ids).context("removing the moved schedules")?;
         }
     }
-    let note = match (&left, &top) {
-        (Some(l), Some(top)) => Some(l.note(&under_main(top), &ctx.machine)),
-        _ => None,
-    };
     if not_claudes || left.as_ref().is_some_and(Stays::as_left) {
         // The checkout stays as the session left it (its moved schedules gone): a move back
         // can return it there.
@@ -1839,19 +1862,31 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             }
         }
     }
-    Ok(match note {
+    Ok(match rec.folder_stays.clone() {
         Some(n) => Cleaned::FolderStays(n),
         None => Cleaned::Done,
     })
 }
 
-/// A session's worktree `top` as said in the repo's main checkout: `.claude/worktrees/<name>`.
+/// The linked worktree `top` as said in its repo's main checkout: `.claude/worktrees/<name>`.
 fn under_main(top: &Path) -> PathBuf {
-    let parts: Vec<_> = top.components().collect();
-    let at = parts
-        .windows(2)
-        .rposition(|w| w[0].as_os_str() == ".claude" && w[1].as_os_str() == "worktrees");
-    parts[at.unwrap_or(0)..].iter().collect()
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let t = canon(top);
+    let common = super::git_out(
+        top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    common
+        .ok()
+        .and_then(|c| Path::new(&c).parent().map(canon))
+        .and_then(|main| t.strip_prefix(&main).ok().map(Path::to_path_buf))
+        .unwrap_or(t)
+}
+
+/// Whether `dir`, still here, is in a worktree Claude Code makes for a session, by its path.
+fn in_claudes_worktree(dir: &Path) -> bool {
+    let parts: Vec<_> = dir.components().map(|c| c.as_os_str()).collect();
+    dir.is_dir() && parts.windows(2).any(|w| w == [".claude", "worktrees"])
 }
 
 /// What the gather left here, as [`make_pack`] wrote it (none written: nothing).

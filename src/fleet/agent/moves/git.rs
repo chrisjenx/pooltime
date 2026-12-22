@@ -1056,12 +1056,12 @@ fn lock_reason(top: &Path) -> Result<Option<String>> {
 }
 
 /// Lock the linked worktree `top`, which a move leaves here with files in it, so that no cleanup
-/// removes it. One locked already stays so, unless by a process that is gone.
+/// removes it. One locked already stays so, unless for a process: that lock ends with it.
 pub fn lock_left(top: &Path) -> Result<()> {
     use crate::fleet::agent::cleanup::live;
     let t = top.to_str().context("a worktree path that isn't UTF-8")?;
     if let Some(why) = lock_reason(top)? {
-        if why == LEFT_LOCK || !live::lock_stale(Some(&why), &live::pid_alive) {
+        if why == LEFT_LOCK || live::lock_pids(&why).is_empty() {
             return Ok(());
         }
         run(top, &["worktree", "unlock", t])?;

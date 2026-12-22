@@ -1527,6 +1527,12 @@ async fn a_worktree_that_stays_does_so_when_its_job_goes_only_later() {
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
     assert!(rec.kept, "{:?}", rec.detail);
+    let detail = rec.detail.unwrap();
+    let stays = "the session's old worktree stays on laptop: it holds files the move did not carry";
+    assert!(
+        detail.contains(&format!("(claude rm {} on laptop); {stays}", w.job)),
+        "{detail}"
+    );
     // `claude rm` by hand, as the row says to: the folder is still safe.
     std::fs::remove_file(w.src.fake.join("fail-rm")).unwrap();
     w.src.ctx.profiles[0]
@@ -1536,7 +1542,110 @@ async fn a_worktree_that_stays_does_so_when_its_job_goes_only_later() {
         .unwrap();
     assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
     assert!(w.folder.join("target/notes.md").is_file());
+    // And the row goes on saying where it is.
+    w.src.ctx.moves.sweep_kept();
+    let rec = w.src.rec(&id);
+    assert!(!rec.kept);
+    let detail = rec.detail.unwrap();
+    assert!(
+        detail.starts_with(&format!("the session's old copy here was removed; {stays}")),
+        "{detail}"
+    );
     lock::clear_moving(&w.sid);
+}
+
+/// A worktree kept for its files is the session's again once it runs there, also when the agent
+/// stopped between the start and the unlock; before that an abort leaves it locked.
+#[tokio::test]
+async fn a_session_back_in_its_kept_worktree_unlocks_it() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    let top = w.tgt_repo.join(".claude/worktrees/feat");
+    git(
+        &w.tgt_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worktree-feat",
+            ".claude/worktrees/feat",
+        ],
+    );
+    let head = git(&top, &["rev-parse", "HEAD"]);
+    // A lock that names a process goes with it: replaced by one that lasts.
+    let me = format!("claude session (pid {})", std::process::id());
+    git(
+        &w.tgt_repo,
+        &["worktree", "lock", "--reason", &me, top.to_str().unwrap()],
+    );
+    super::git::lock_left(&top).unwrap();
+    let locked =
+        || git(&w.tgt_repo, &["worktree", "list", "--porcelain"]).contains("\nlocked pooltime: ");
+    assert!(locked());
+    // It alone keeps the folder from git's own remove.
+    let t = top.to_str().unwrap();
+    assert!(super::git_out(&w.tgt_repo, &["worktree", "remove", "--force", t]).is_err());
+    home::put(
+        &w.tgt.ctx.state_dir,
+        &w.sid,
+        home::HomeRecord {
+            profile: None,
+            home: git::Home {
+                top: top.clone(),
+                branch: Some("worktree-feat".into()),
+                upstream: None,
+                head: head.clone(),
+                kept: head,
+                index_tree: None,
+                leave: Vec::new(),
+            },
+            left_at: std::time::SystemTime::now(),
+        },
+    )
+    .unwrap();
+    let rec = w.prepared().await;
+    assert_eq!(
+        rec.workdir.as_deref(),
+        Some(top.as_path()),
+        "{:?}",
+        rec.detail
+    );
+    assert!(locked(), "unlocked before the session runs there");
+    let id = w.move_id();
+    let manifest = w.tgt.ctx.file(&id, "manifest.json");
+    let kept = std::fs::read(&manifest).unwrap();
+    target::go(&w.tgt.ctx, &id).unwrap();
+    let rec = w.tgt.settle(&id).await;
+    assert_eq!(rec.step, MoveStep::Running, "{:?}", rec.error);
+    assert!(!locked());
+    // The agent stopped right after the start: the next one unlocks it.
+    super::git::lock_left(&top).unwrap();
+    let mut r = rec.clone();
+    r.step = MoveStep::Resuming;
+    w.tgt.ctx.moves.put(&r).unwrap();
+    std::fs::write(&manifest, kept).unwrap();
+    resume(&w.tgt.ctx);
+    assert_eq!(w.tgt.settle(&id).await.step, MoveStep::Running);
+    assert!(!locked());
+    lock::clear_moving(&w.sid);
+}
+
+/// A lock of pooltime's left on a worktree that may go now doesn't keep it.
+#[tokio::test]
+async fn a_leftover_lock_does_not_keep_a_worktree_that_may_go() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    super::git::lock_left(&w.folder).unwrap();
+    w.uploaded().await;
+    let id = w.move_id();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_eq!(
+        (rec.step, rec.kept),
+        (MoveStep::Done, false),
+        "{:?}",
+        rec.detail
+    );
+    assert!(!w.folder.exists());
 }
 
 #[tokio::test]

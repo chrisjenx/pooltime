@@ -1876,7 +1876,9 @@ source is told when it returns.
   is gone from that machine. Keep what you need from the folder, then remove it in the repo there
   with the command the row gives, `git worktree remove -f -f .claude/worktrees/<name>` (twice
   `-f`: it is locked). `git worktree list` shows it as locked.
-- **The source kept the session** ("remove it by hand"): its cleanup failed. Its job and worktree stay and the session
+- **The source kept the session** ("remove it by hand"): its cleanup failed. When the row also says
+  "the session's old worktree stays", that folder is still there after `claude rm` (see above);
+  when it says to keep what you need of the worktree first, `claude rm` deletes the folder. Its job and worktree stay and the session
   stays marked as moving there, so pooltime's own remove of it is refused. On that machine, run
   `claude rm <job id>` (Claude Code asks for `--discard-unpushed` when the worktree has commits on
   no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The source's next
