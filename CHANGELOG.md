@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.59.0](https://github.com/chrisjenx/pooltime/compare/v1.58.1...v1.59.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** cleanup reports old leftovers in $TMPDIR and /tmp on remote machines ([#351](https://github.com/chrisjenx/pooltime/issues/351)) ([8d355ce](https://github.com/chrisjenx/pooltime/commit/8d355ce867fa07ddee098935869bc82edb95443b))
+
+
+### Bug Fixes
+
+* **assistant:** the judge reads only its session, project and memory, whatever the profile allows ([#355](https://github.com/chrisjenx/pooltime/issues/355)) ([03a30d8](https://github.com/chrisjenx/pooltime/commit/03a30d8206d5e9be4ec80148a62413b73a414924))
+* **fleet:** a move finds secrets in more places and refuses less ordinary work ([#363](https://github.com/chrisjenx/pooltime/issues/363)) ([db9361f](https://github.com/chrisjenx/pooltime/commit/db9361f54dda2ed31ee86de32a9e9c334ff187b6))
+* **fleet:** ssh connections outlast a fleet server restart, and agent updates wait for them ([#353](https://github.com/chrisjenx/pooltime/issues/353)) ([7c5682e](https://github.com/chrisjenx/pooltime/commit/7c5682e4df388cc12731aebdc0ec35639be1a00d))
+* **secrets:** add compares values exactly and keeps Bitwarden's message ([#354](https://github.com/chrisjenx/pooltime/issues/354)) ([dac6fd2](https://github.com/chrisjenx/pooltime/commit/dac6fd257ef45367acf8d2f77fe3b8b80da48f67))
+
 ## [1.58.1](https://github.com/chrisjenx/pooltime/compare/v1.58.0...v1.58.1) (2026-12-22)
 
 
