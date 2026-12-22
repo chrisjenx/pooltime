@@ -780,6 +780,9 @@ fn words_to_a_working_session_go_from_its_row() {
         lines[row_with(&lines, "Search index")].clone()
     };
     assert!(row(&a).contains("you said \"delete the old rows, x\" · sends in"));
+    let lines = lines_of(&a, 80, 24);
+    let narrow = &lines[row_with(&lines, "Search index")];
+    assert!(narrow.ends_with("s · u"), "{narrow}");
     ch(&mut a, 'u');
     assert_eq!(text_of(&a), "delete the old rows, x");
     later(&mut a, KeyCode::Enter);

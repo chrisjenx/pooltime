@@ -2179,7 +2179,12 @@ impl App {
         let out = say.and_then(|say| {
             if let Some(a) = st.answer_of(say) {
                 let (tail, back) = self.answer_tail(a, true, now);
-                let key = if back { " · u take it back" } else { "" };
+                let key = match back {
+                    // As on a decision's line: the words need the room.
+                    true if width < WIDE => " · u",
+                    true => " · u take it back",
+                    false => "",
+                };
                 let after = "you said \"\" · ".chars().count() + tail.len() + key.len();
                 let words = clip(&one_line(&a.words.text), room.saturating_sub(after).max(4));
                 return Some(vec![
