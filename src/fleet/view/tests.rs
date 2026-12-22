@@ -2800,7 +2800,7 @@ mod assistant {
             lines[at + 1].contains("Send anyway?"),
             "under the words: {lines:#?}"
         );
-        assert!(lines.last().unwrap().trim().is_empty(), "no other key acts");
+        assert!(screen(&a, 140, 30).ends_with("─\n"), "no other key acts");
         // Only `y` sends. Enter (meant for something else) and other keys do not.
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(ch(&mut a, 'P'), Action::None);
@@ -6252,6 +6252,7 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        mod line;
         mod replies;
 
         const SHOP: &str = "acme/shop-app";
@@ -6436,7 +6437,7 @@ mod assistant {
                 " Decisions · 1 of 8",
             );
             // On a short screen it scrolls, and says how many are left.
-            row_with(&lines_of(&a, 120, 17), " below");
+            row_with(&lines_of(&a, 120, 20), " below");
         }
 
         #[test]
@@ -9336,13 +9337,13 @@ mod assistant {
             // What to look at has its key once, on the last line.
             assert_eq!(text.matches("look at #88").count(), 1, "{text}");
             // What is open goes below it, then its why.
-            for (h, pr, why) in [(21, true, true), (18, false, true), (17, false, false)] {
+            for (h, pr, why) in [(24, true, true), (21, false, true), (20, false, false)] {
                 let text = screen(&a, 80, h);
                 assert_eq!(text.contains(" PR  "), pr, "{h}: {text}");
                 assert_eq!(text.contains(" Why "), why, "{h}: {text}");
                 assert!(text.contains("3  Only on phones"), "{h}: {text}");
             }
-            let text = screen(&a, 80, 17);
+            let text = screen(&a, 80, 20);
             assert!(
                 text.contains("▸ 1 of 3") && text.contains("2  The blue kettle"),
                 "{text}"
@@ -9771,7 +9772,7 @@ mod assistant {
                 press(&mut a, KeyCode::Down);
                 // From tall to short, what there is no more room for.
                 let mut gone: Vec<&str> = Vec::new();
-                for h in (15..=41).rev() {
+                for h in (18..=44).rev() {
                     let lines = lines_of(&a, 120, h);
                     let text = lines.join("\n");
                     let row = |t: &str| lines.iter().position(|l| l.contains(t));
@@ -9875,7 +9876,7 @@ mod assistant {
                 }
                 later(&mut a, KeyCode::Char('2'));
                 {
-                    let text = screen(&a, 80, 17);
+                    let text = screen(&a, 80, 20);
                     assert!(text.contains("The print run, until"), "{text}");
                     assert!(text.contains("Alt text written"), "{text}");
                     assert!(text.contains("2 below"), "{text}");
@@ -9883,7 +9884,7 @@ mod assistant {
                 }
                 // While y/n is asked, all of what goes out shows with it, whatever else has to go.
                 later(&mut a, KeyCode::Enter);
-                let text = screen(&a, 80, 12);
+                let text = screen(&a, 80, 15);
                 assert!(
                     text.contains("Photo: the red kettle.") && text.contains("Caption: no."),
                     "{text}"
@@ -10367,7 +10368,7 @@ mod assistant {
                 press(&mut a, KeyCode::Right);
                 a.width = 80;
                 a.page = 5;
-                let text = screen(&a, 80, 18);
+                let text = screen(&a, 80, 21);
                 let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let words = words.replace("tab agree ", "");
                 for t in answers {
@@ -10376,7 +10377,7 @@ mod assistant {
                 assert!(text.contains("The print run"), "{text}");
                 assert!(text.contains("+2 more"), "{text}");
                 // Where it scrolls all the same, no answer is broken off.
-                for h in 8..21 {
+                for h in 10..24 {
                     let text = screen(&a, 80, h);
                     let card = text.lines().filter(|l| !l.starts_with("❯ "));
                     let words = card.flat_map(str::split_whitespace).collect::<Vec<_>>();

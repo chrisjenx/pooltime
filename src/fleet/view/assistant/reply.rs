@@ -328,11 +328,22 @@ impl State {
         }
     }
 
+    /// The words being typed at a question or to a session, and that session's id.
+    pub fn saying(&self) -> Option<(&Input, &str)> {
+        let Some(Field::Say(id)) = self.field else {
+            return None;
+        };
+        let r = self.replies.get(&id)?;
+        Some((r.words.get(r.at)?, r.item.session_id.as_str()))
+    }
+
     /// The text that is being typed. (With nothing being typed, one that goes nowhere.)
     pub fn typing_mut(&mut self) -> &mut Input {
         let words = match self.field {
             Some(Field::Say(id)) => (self.replies.get_mut(&id)).and_then(|r| r.words.get_mut(r.at)),
             Some(Field::Note) => self.compose.as_mut().map(|c| &mut c.text),
+            Some(Field::Start) => (self.page.as_ref())
+                .and_then(|p| (self.starts).get_mut(&(p.profile.clone(), p.project.clone()))),
             None => None,
         };
         words.unwrap_or(&mut self.spare)
@@ -493,6 +504,7 @@ impl App {
             r.words[at].offer(&t);
         }
         self.assistant.field = Some(Field::Say(id));
+        self.fresh_completions();
         // A hint about what was there before is done with.
         if self.status.as_ref().is_some_and(|s| !s.error) {
             self.status = None;
@@ -502,6 +514,9 @@ impl App {
 
     /// How many characters a row of what is being typed holds.
     pub(in crate::fleet::view) fn typing_room(&self) -> usize {
+        if self.assistant.on_line() {
+            return crate::fleet::view::ui::input_room(self.width);
+        }
         let width = self.width as usize;
         let place = if self.assistant.card_open() {
             super::parts::Place::on_card(width)
@@ -633,7 +648,10 @@ impl App {
         if r.given(r.at) {
             r.at = r.next();
             self.assistant.field = None;
-            self.assistant.enter_after = Some(now + OWN_MOVE_FOR);
+            self.assistant.enter_after = Some((
+                now + OWN_MOVE_FOR,
+                "the next question: press again to go on",
+            ));
             self.part_in_sight();
             return false;
         }
@@ -646,15 +664,15 @@ impl App {
         false
     }
 
-    /// Whether this `enter` is the second press of the one that went on to the next question:
-    /// dropped, and said.
+    /// Whether this `enter` is the second press of the one that went on to the next question or
+    /// started new work: dropped, and said.
     pub(super) fn enter_too_soon(&mut self, now: Instant) -> bool {
-        let Some(until) = self.assistant.enter_after.filter(|t| now < *t) else {
+        let Some((until, why)) = self.assistant.enter_after.filter(|(t, _)| now < *t) else {
             self.assistant.enter_after = None;
             return false;
         };
-        self.assistant.enter_after = Some(until.max(now + REPEAT_GAP));
-        self.set_status("the next question: press again to go on", false, now);
+        self.assistant.enter_after = Some((until.max(now + REPEAT_GAP), why));
+        self.set_status(why, false, now);
         true
     }
 

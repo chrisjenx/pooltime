@@ -1036,7 +1036,25 @@ pub struct Targets {
     owners: Vec<String>,
 }
 
+/// What an `@word` for where to run names.
+enum Place {
+    Machine(String),
+    At(MachineLocation),
+}
+
 impl Targets {
+    /// The machine or location `w` (without its `@`) names. A machine named `remote` or `local`
+    /// is meant only while no machine is tagged with the location.
+    fn place(&self, w: &str) -> Option<Place> {
+        let named = self.machines.iter().find(|x| x.eq_ignore_ascii_case(w));
+        match (location_word(w), named) {
+            (Some(l), Some(m)) if !self.tags.contains(&l) => Some(Place::Machine(m.clone())),
+            (Some(l), _) => Some(Place::At(l)),
+            (None, Some(m)) => Some(Place::Machine(m.clone())),
+            (None, None) => None,
+        }
+    }
+
     pub fn of(snap: &Snapshot) -> Targets {
         let mut repos = Vec::new();
         for r in snap
@@ -1092,6 +1110,44 @@ impl Targets {
 }
 
 impl NewSession {
+    /// A session in `project` whatever `text` names: only `@machine` (or `@remote` / `@local`)
+    /// is taken out of it, and the rest stays as typed, lines and all.
+    pub fn in_project(text: &str, snap: &Snapshot, project: &str) -> NewSession {
+        let t = Targets {
+            repos: Vec::new(),
+            owners: Vec::new(),
+            ..Targets::of(snap)
+        };
+        let named = text
+            .split_whitespace()
+            .find_map(|w| Some((w, t.place(w.strip_prefix('@')?)?)));
+        let (mut prompt, mut machine, mut location) = (text.to_owned(), None, None);
+        if let Some((w, place)) = named {
+            // `w` is a part of `text`.
+            let at = w.as_ptr() as usize - text.as_ptr() as usize;
+            let (before, after) = (&text[..at], &text[at + w.len()..]);
+            // With the space before it, or the one after where it starts a line.
+            prompt = match before.strip_suffix([' ', '\t']) {
+                Some(b) if !b.is_empty() && !b.ends_with('\n') => {
+                    format!("{}{after}", b.trim_end_matches([' ', '\t']))
+                }
+                _ => format!("{before}{}", after.trim_start_matches([' ', '\t'])),
+            };
+            match place {
+                Place::Machine(m) => machine = Some(m),
+                Place::At(l) => location = Some(l),
+            }
+        }
+        NewSession {
+            machine,
+            location,
+            repo: Some(project.to_owned()),
+            subdir: None,
+            folder: false,
+            prompt: prompt.trim().to_owned(),
+        }
+    }
+
     /// Pull `@machine` (or `@remote` / `@local`), `@repo` and `@home` (`@~`) tokens out of
     /// `text`; other `@words` stay in the prompt. A machine named `remote` or `local` is meant
     /// by that word only while no machine is tagged with the location; a machine or repo named
@@ -1103,12 +1159,10 @@ impl NewSession {
         for tok in text.split_whitespace() {
             if let Some(w) = tok.strip_prefix('@') {
                 if machine.is_none() && location.is_none() {
-                    let named = t.machines.iter().find(|x| x.eq_ignore_ascii_case(w));
-                    match (location_word(w), named) {
-                        (Some(l), Some(m)) if !t.tags.contains(&l) => machine = Some(m.clone()),
-                        (Some(l), _) => location = Some(l),
-                        (None, Some(m)) => machine = Some(m.clone()),
-                        (None, None) => {}
+                    match t.place(w) {
+                        Some(Place::Machine(m)) => machine = Some(m),
+                        Some(Place::At(l)) => location = Some(l),
+                        None => {}
                     }
                     if machine.is_some() || location.is_some() {
                         continue;
@@ -1303,6 +1357,16 @@ pub fn word_at(text: &str, cursor: usize) -> (usize, String) {
         start -= 1;
     }
     (start, chars[start..end].iter().collect())
+}
+
+/// [`mention_suggestions`] of where to run only: locations and machines.
+pub fn place_suggestions(snap: &Snapshot, prefix: &str) -> Vec<Suggestion> {
+    let mut places = snap.clone();
+    for m in &mut places.machines {
+        m.repos.clear();
+        (m.capabilities).retain(|c| c != crate::fleet::proto::capability::HOME_FOLDER);
+    }
+    mention_suggestions(&places, prefix)
 }
 
 /// `@` completions: `@remote` / `@local` (while the online machines are at both, so there is a

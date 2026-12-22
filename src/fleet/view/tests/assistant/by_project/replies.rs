@@ -137,7 +137,7 @@ fn words_and_picks_mix_in_one_reply() {
         lines[at + 2].trim(),
         "merges #12: send these 2 answers? y merge and send · n cancel"
     );
-    assert!(lines.last().unwrap().trim().is_empty(), "no other key acts");
+    assert!(screen(&a, 120, 40).ends_with("─\n"), "no other key acts");
     ch(&mut a, 'y');
     let all = "Merge #12: yes, merge it.\nLid colour: teal, like the box";
     assert_eq!(held_out(&mut a), [answer(1, all)]);
@@ -169,7 +169,7 @@ fn the_yn_is_under_the_answers_and_only_y_sends() {
     }
     // Short: the answers and the question stay in sight, the facts go.
     later(&mut a, KeyCode::Enter);
-    let text = screen(&a, 80, 11);
+    let text = screen(&a, 80, 14);
     for t in [MERGE, "Lid colour: red.", "n cancel"] {
         assert!(text.contains(t), "{t}: {text}");
     }

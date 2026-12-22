@@ -354,6 +354,15 @@ impl App {
                     }),
             )
             .chain(
+                (st.starts.iter())
+                    .filter(|(_, i)| !i.text.trim().is_empty())
+                    .map(|((_, project), i)| {
+                        let words = super::one_line(&i.text);
+                        let l = format!("pooltime: not started in {project}: \"{words}\".");
+                        l.chars().filter(|c| !c.is_control()).collect()
+                    }),
+            )
+            .chain(
                 st.answered
                     .iter()
                     .filter(|a| !matches!(a.way, Way::Sent { .. }))

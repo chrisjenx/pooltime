@@ -594,7 +594,7 @@ fn rule(width: u16) -> Line<'static> {
 
 /// The hint line under the input, as Claude Code words it for each state.
 fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
-    if app.mode == ViewMode::Assistant {
+    if app.mode == ViewMode::Assistant && app.place_pick.is_none() {
         return truncate(&app.assistant_footer(width), width.saturating_sub(2));
     }
     if !app.armed(now).is_empty() {
@@ -712,7 +712,7 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
     }
     if let Some(line) = app
         .assistant_footer_line(width)
-        .filter(|_| app.mode == ViewMode::Assistant)
+        .filter(|_| app.mode == ViewMode::Assistant && app.place_pick.is_none())
     {
         return line;
     }
@@ -721,8 +721,11 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
 
 /// The footer is about the task being typed (what [`footer_text`] says as "enter to create").
 fn new_session_footer(app: &App, now: Instant) -> bool {
-    app.mode != ViewMode::Assistant
-        && app.armed(now).is_empty()
+    if app.mode == ViewMode::Assistant {
+        let typed = app.line_text().is_some_and(|i| !i.is_empty());
+        return app.assistant.on_line() && typed && app.place_pick.is_none();
+    }
+    app.armed(now).is_empty()
         && app.renaming.is_none()
         && !app.peek
         && app.place_pick.is_none()
@@ -965,6 +968,9 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
 /// The bottom input's lines (ctrl+j adds lines, long ones wrap at `width`) and where its cursor
 /// is: (line, column).
 fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
+    if app.mode == ViewMode::Assistant {
+        return page_line(app, width).unwrap_or_default();
+    }
     let (prefix, input) = if app.finding {
         ("⌕ ", &app.filter_text)
     } else {
@@ -983,6 +989,41 @@ fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
         return (vec![line], (0, 2));
     }
     wrapped(prefix, grey(), input, width)
+}
+
+/// The line at the bottom of a project's page: written like the box, else on one row in grey.
+fn page_line(app: &App, width: u16) -> Option<(Vec<Line<'static>>, (usize, usize))> {
+    let (_, project) = app.line_key()?;
+    let on = app.assistant.on_line();
+    let input = app.line_text().filter(|i| !i.is_empty());
+    if let Some(input) = input.filter(|_| on) {
+        return Some(wrapped("❯ ", grey(), input, width));
+    }
+    let room = input_room(width);
+    let mut spans = vec![Span::styled("❯ ", grey())];
+    match input {
+        Some(i) => {
+            let mut rows = i.text.trim().lines();
+            let mut text = rows.next().unwrap_or_default().to_owned();
+            if rows.next().is_some() {
+                text.push('…');
+            }
+            spans.push(Span::styled(
+                truncate(&text, room),
+                grey().add_modifier(Modifier::DIM),
+            ));
+        }
+        None if on => {
+            let hint = format!("what to do in {project}, as a new session");
+            spans.push(Span::styled(truncate(&hint, room), grey()));
+        }
+        None => {
+            spans.push(Span::styled("/", Style::new().fg(LAVENDER)));
+            let hint = format!(" to start new work in {project}");
+            spans.push(Span::styled(truncate(&hint, room - 1), grey()));
+        }
+    }
+    Some((vec![Line::from(spans)], (0, 2)))
 }
 
 /// `input` after `prefix`, its lines wrapped at `width`, and where its cursor is: (line, column).
@@ -1433,7 +1474,7 @@ fn peek_room(area: Rect, help: u16) -> u16 {
 
 /// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
 /// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
-/// An `input` of no lines takes its rules with it (the Assistant mode has none).
+/// An `input` of no lines takes its rules with it (most of the Assistant mode has none).
 fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
     let foot = help.max(1);
     // The peek box takes the input's place, as in Claude Code.
@@ -1650,11 +1691,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         area,
         foot_rows(app),
         wanted,
-        if app.mode == ViewMode::Assistant {
-            0
-        } else {
-            input.0.len()
-        },
+        input.0.len(),
         suggestions.len(),
     );
     let mut hit = Hit {
@@ -1936,7 +1973,8 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             let (lines, (cl, cc)) = m.input;
             let skip = (cl + 1).saturating_sub(a.input.height as usize);
             frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-            if !renaming_shown && a.input.height > 0 {
+            let typed = app.mode != ViewMode::Assistant || app.assistant.on_line();
+            if !renaming_shown && typed && a.input.height > 0 {
                 let cursor_x = a.input.x + cc as u16;
                 let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
                 frame.set_cursor_position((

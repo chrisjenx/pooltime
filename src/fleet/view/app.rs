@@ -10,8 +10,8 @@ use super::assistant::{self, Scope};
 use super::input::Input;
 use super::model::{
     command_suggestions, entries, file_suggestions, mention_suggestions, move_landed, move_phase,
-    move_under_way, pick_repo, session_repo, step_words, word_at, Entry, Filter, GroupKey, Head,
-    MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
+    move_under_way, pick_repo, place_suggestions, session_repo, step_words, word_at, Entry, Filter,
+    GroupKey, Head, MovePhase, NewSession, ProfileFilter, RowId, Suggestion, Targets, ViewMode,
 };
 use crate::config::{Care, Level};
 use crate::fleet::proto::{
@@ -284,6 +284,8 @@ struct Starting {
     listed_before: HashSet<String>,
     /// What was typed, put back in the input when the start fails.
     draft: Draft,
+    /// The project whose line on its Assistant page started it: its words go back there.
+    line: Option<(String, String)>,
 }
 
 /// A prompt as typed: its text and the pasted images its `[Image #id]` tags refer to.
@@ -710,10 +712,10 @@ impl App {
     }
 
     /// The profile a new session on `machine` (`None`: placed by the server) starts in: the
-    /// filter's, only when the server forwards it and the machine (or, placed by the server,
+    /// filter's (on a project's Assistant page that page's), only when the server forwards it and the machine (or, placed by the server,
     /// some online machine) takes a profile. `None` is the machine's default.
     fn dispatch_profile(&self, machine: Option<&str>) -> Option<String> {
-        let id = self.profile.id().filter(|_| self.server_profiles())?;
+        let id = self.new_profile().filter(|_| self.server_profiles())?;
         let takes = |m: &&crate::fleet::proto::MachineInfo| {
             m.capabilities.iter().any(|c| c == capability::PROFILES)
         };
@@ -731,7 +733,7 @@ impl App {
                 .filter(|m| m.online)
                 .any(|m| takes(&m)),
         };
-        ok.then(|| id.to_owned())
+        ok.then_some(id)
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -1083,7 +1085,10 @@ impl App {
             .position(|s| s.client_ref == client_ref)
         {
             let (text, images) = std::mem::take(&mut self.starting[i].draft);
-            self.restore_draft(text, images);
+            match self.starting[i].line.take() {
+                Some(key) => self.line_back(key, &text),
+                None => self.restore_draft(text, images),
+            }
         }
         self.started(client_ref, None, now);
     }
@@ -1133,6 +1138,7 @@ impl App {
             self.refresh_starting(now);
             return;
         };
+        let line = at.and_then(|i| self.starting[i].line.take());
         let mut open = new.attach;
         if let Some(st) = at.map(|i| &mut self.starting[i]) {
             st.job = Some((new.machine.clone(), new.job_id.clone()));
@@ -1146,6 +1152,10 @@ impl App {
         // Listed already (its report beat the answer): the placeholder goes now, and the cursor
         // on it moves to the session. Otherwise that happens when a snapshot lists it.
         self.refresh_starting(now);
+        if let Some((_, project)) = line {
+            let id = new.session_id.clone();
+            self.line_started(&project, &new.machine, client_ref, id);
+        }
         if open {
             self.pending_attach = Some(Awaited {
                 machine: new.machine,
@@ -1460,8 +1470,6 @@ impl App {
     /// Put pasted `text` where the user is typing. A pasted (or dropped) image file becomes an
     /// image, as in Claude Code; other text goes in as typed, lines and all, and never sends.
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
-        // In the Assistant mode only a reply being typed (or an open card's reply line) takes
-        // text, and never an image.
         // In the Assistant mode words go where the owner writes, and never an image.
         let in_assistant = self.mode == ViewMode::Assistant;
         if in_assistant && self.renaming.is_none() {
@@ -1914,17 +1922,26 @@ impl App {
     /// `/command` for where the session will run; in the peek box's reply, as in that session's
     /// own prompt, `@file` of its folder and a leading `/command` of its machine and repo.
     pub fn suggestions(&self) -> Vec<Suggestion> {
-        if self.finding || self.renaming.is_some() || self.mode == ViewMode::Assistant {
+        if self.finding || self.renaming.is_some() {
             return Vec::new();
         }
-        if self.peek {
+        if self.replying().is_some() {
             return self.reply_suggestions();
         }
-        let (start, word) = word_at(&self.input.text, self.input.cursor);
+        let on_line = self.assistant.on_line();
+        if self.mode == ViewMode::Assistant && (!on_line || self.assistant.confirming()) {
+            return Vec::new();
+        }
+        let input = self.prompt();
+        let (start, word) = word_at(&input.text, input.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return Vec::new();
         }
         if let Some(prefix) = word.strip_prefix('@') {
+            if on_line {
+                // The project is the page's: only where it runs can be named.
+                return place_suggestions(&self.snap, prefix);
+            }
             return mention_suggestions(&self.snap, prefix);
         }
         match word.strip_prefix('/') {
@@ -1937,7 +1954,7 @@ impl App {
                     &self.snap,
                     machine.as_deref(),
                     repo.as_deref(),
-                    self.profile.id(),
+                    self.new_profile().as_deref(),
                     prefix,
                 )
             }
@@ -1945,12 +1962,30 @@ impl App {
         }
     }
 
+    /// What is typed to a session, and that session: in the peek box, or in the Assistant mode
+    /// under what it asked.
+    fn replying(&self) -> Option<(&Input, &FleetSession)> {
+        if self.mode == ViewMode::Assistant {
+            let (words, id) = self.assistant.saying()?;
+            let s = self.snap.sessions.iter();
+            return Some((words, s.into_iter().find(|s| s.info.session_id == id)?));
+        }
+        let s = self.selected_session().filter(|_| self.peek)?;
+        Some((&self.reply, s))
+    }
+
+    /// Completions start afresh: something else is typed now.
+    pub(super) fn fresh_completions(&mut self) {
+        self.sugg_dismissed = None;
+        self.sugg_index = 0;
+    }
+
     /// The reply's completions ([`Self::suggestions`]).
     fn reply_suggestions(&self) -> Vec<Suggestion> {
-        let Some(s) = self.selected_session() else {
+        let Some((reply, s)) = self.replying() else {
             return Vec::new();
         };
-        let (start, word) = word_at(&self.reply.text, self.reply.cursor);
+        let (start, word) = word_at(&reply.text, reply.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return Vec::new();
         }
@@ -1962,7 +1997,7 @@ impl App {
         }
         match word.strip_prefix('/') {
             // Claude Code runs a command only as the message's first word.
-            Some(prefix) if self.reply.text.chars().take(start).all(char::is_whitespace) => {
+            Some(prefix) if reply.text.chars().take(start).all(char::is_whitespace) => {
                 let repo = session_repo(&self.snap, s);
                 command_suggestions(
                     &self.snap,
@@ -1979,14 +2014,14 @@ impl App {
     /// The session the reply goes to and the `@` word being typed in it (without the `@` or an
     /// opening quote), when that session's machine lists files.
     fn reply_file_query(&self) -> Option<(String, String)> {
-        if !self.peek || self.finding || self.renaming.is_some() {
+        if self.finding || self.renaming.is_some() {
             return None;
         }
-        let s = self.selected_session()?;
+        let (reply, s) = self.replying()?;
         if is_starting(&s.info.session_id) {
             return None;
         }
-        let (_, word) = word_at(&self.reply.text, self.reply.cursor);
+        let (_, word) = word_at(&reply.text, reply.cursor);
         if self.sugg_dismissed.as_deref() == Some(word.as_str()) {
             return None;
         }
@@ -2057,11 +2092,12 @@ impl App {
     /// Whether the text before byte `start` of the input is empty or only `@machine`/`@repo`
     /// targets, so a word at `start` is the first word of the prompt the session gets.
     fn only_targets_before(&self, start: usize) -> bool {
-        let before = self.input.text.get(..start).unwrap_or_default();
-        before.trim().is_empty()
-            || NewSession::parse(before, &Targets::of(&self.snap))
-                .prompt
-                .is_empty()
+        let before = self.prompt().text.get(..start).unwrap_or_default();
+        let req = match self.line_key() {
+            Some((_, project)) => NewSession::in_project(before, &self.snap, &project),
+            None => NewSession::parse(before, &Targets::of(&self.snap)),
+        };
+        req.prompt.is_empty()
     }
 
     /// Keys while completions are shown: ↑/↓ pick, Tab/Enter take, Esc dismisses.
@@ -2075,7 +2111,9 @@ impl App {
             return None;
         }
         let n = list.len();
-        let input = if self.peek {
+        let input = if self.mode == ViewMode::Assistant {
+            self.assistant.typing_mut()
+        } else if self.peek {
             &mut self.reply
         } else {
             &mut self.input
@@ -2096,6 +2134,9 @@ impl App {
                 input.set(&format!("{before}{} {after}", pick.text));
                 input.cursor = before.chars().count() + pick.text.chars().count() + 1;
                 self.sugg_index = 0;
+                if self.mode == ViewMode::Assistant {
+                    self.say_edited();
+                }
             }
             KeyCode::Esc => {
                 self.sugg_dismissed = Some(word_at(&input.text, input.cursor).1);
@@ -2577,7 +2618,7 @@ impl App {
     }
 
     /// Ctrl+O: the picker for where new sessions go, on the current choice.
-    fn open_place_pick(&mut self, now: Instant) {
+    pub(super) fn open_place_pick(&mut self, now: Instant) {
         match self.placeable().as_slice() {
             [] => return self.set_status("no machine online", true, now),
             [only] if self.place.is_none() => {
@@ -2741,13 +2782,23 @@ impl App {
         Action::None
     }
 
-    fn dispatch(&mut self, attach: bool, now: Instant) -> Action {
+    /// Start what is typed as a new session: the box's words, or on a project's Assistant page
+    /// those of its line, in that project and profile.
+    pub(super) fn dispatch(&mut self, attach: bool, now: Instant) -> Action {
         let req = self.new_session();
         if req.prompt.is_empty() {
             self.set_status("describe the task first", true, now);
             return Action::None;
         }
         let destination = self.destination();
+        let line = self.line_key();
+        if line.is_some() {
+            let named = destination.sent.as_deref().filter(|m| !m.starts_with('@'));
+            if let Some(why) = self.profile_refused(named) {
+                self.set_status(why, true, now);
+                return Action::None;
+            }
+        }
         match pick_repo(&req, &self.snap, self.here.as_ref()) {
             Ok((repo, _)) if self.lacks_repo(req.machine.as_deref(), &repo).is_some() => {
                 let why = self.lacks_repo(req.machine.as_deref(), &repo);
@@ -2755,8 +2806,19 @@ impl App {
                 Action::None
             }
             Ok((repo, subdir)) => {
-                let draft = (self.input.text.clone(), self.input_images.clone());
-                self.input.clear();
+                // The line takes no images: the box's stay with the box.
+                let (draft, pasted) = match &line {
+                    Some(key) => ((self.assistant.line_take(key), Vec::new()), Vec::new()),
+                    None => {
+                        let text = self.input.text.clone();
+                        self.input.clear();
+                        let images = std::mem::take(&mut self.input_images);
+                        ((text, images.clone()), images)
+                    }
+                };
+                if line.is_some() {
+                    self.line_sent(now);
+                }
                 self.set_status("starting…", false, now);
                 let sent = destination.sent;
                 let machine = sent.clone().filter(|m| !m.starts_with('@'));
@@ -2770,7 +2832,10 @@ impl App {
                     profile: profile.clone(),
                 };
                 self.show_starting(row, &client_ref, draft, now);
-                let images = referenced(&req.prompt, std::mem::take(&mut self.input_images));
+                if let Some(st) = self.starting.last_mut() {
+                    st.line = line;
+                }
+                let images = referenced(&req.prompt, pasted);
                 Action::Dispatch {
                     repo,
                     subdir,
@@ -2833,13 +2898,92 @@ impl App {
             open: false,
             listed_before,
             draft,
+            line: None,
         });
         self.selected = Some(RowId::session(&id));
         self.fix_selection();
     }
 
     fn new_session(&self) -> NewSession {
-        NewSession::parse(&self.input.text, &Targets::of(&self.snap))
+        match self.line_key() {
+            Some((_, project)) => NewSession::in_project(&self.prompt().text, &self.snap, &project),
+            None => NewSession::parse(&self.input.text, &Targets::of(&self.snap)),
+        }
+    }
+
+    /// What a new session's task is typed in: the box, or on a project's page its line.
+    fn prompt(&self) -> &Input {
+        static NONE: Input = Input::EMPTY;
+        match self.line_key() {
+            Some(_) => self.line_text().unwrap_or(&NONE),
+            None => &self.input,
+        }
+    }
+
+    /// The profile a new session is for: the filter's, or on a project's page that page's.
+    fn new_profile(&self) -> Option<String> {
+        match self.line_key() {
+            Some((profile, _)) => Some(profile).filter(|p| !p.is_empty()),
+            None => self.profile.id().map(str::to_owned),
+        }
+    }
+
+    /// Why a session of the page's profile can't start (on `machine`, when one is named): it
+    /// never starts in another one instead.
+    fn profile_refused(&self, machine: Option<&str>) -> Option<String> {
+        let profile = self.new_profile()?;
+        let label = self.profile_label(&profile);
+        if self.dispatch_profile(machine).is_none() {
+            let who = match machine {
+                _ if !self.server_profiles() => "the fleet server",
+                Some(m) => m,
+                None => "no online machine",
+            };
+            let can = if who.starts_with("no ") {
+                "can"
+            } else {
+                "can't"
+            };
+            return Some(format!(
+                "{who} {can} start a session in profile {label}: update pooltime there"
+            ));
+        }
+        self.not_served(machine?, &profile)
+    }
+
+    /// Why `machine` can't start a session in `profile`, when it says which it serves.
+    fn not_served(&self, machine: &str, profile: &str) -> Option<String> {
+        let info = self.snap.machines.iter().find(|x| x.name == machine)?;
+        if info.profiles.is_empty() || info.profiles.iter().any(|p| p.id == profile) {
+            return None;
+        }
+        let label = self.profile_label(profile);
+        Some(format!(
+            "{machine} doesn't serve profile {label}: ctrl+o or @machine to pick another"
+        ))
+    }
+
+    /// Open the session the start `client_ref` made, as →  on its row in the list does.
+    pub(super) fn open_started(
+        &mut self,
+        client_ref: &str,
+        session_id: Option<&str>,
+        now: Instant,
+    ) -> Action {
+        let starting = (self.starting.iter())
+            .find(|s| s.client_ref == client_ref)
+            .map(|s| s.row.info.session_id.clone());
+        let listed = self.snap.sessions.iter().find(|s| {
+            s.info.client_ref.as_deref() == Some(client_ref)
+                || session_id == Some(s.info.session_id.as_str())
+        });
+        let id = starting.or_else(|| listed.map(|s| s.info.session_id.clone()));
+        if let Some(id) = id {
+            self.selected = Some(RowId::session(&id));
+            return self.attach_selected(now);
+        }
+        self.set_status("that session is not listed yet", false, now);
+        Action::None
     }
 
     /// The repo (and folder in it) the next new session goes to, when that is settled.
@@ -3109,14 +3253,7 @@ impl App {
             }
         }
         let profile = self.dispatch_profile(Some(&m))?;
-        let info = self.snap.machines.iter().find(|x| x.name == m)?;
-        if info.profiles.is_empty() || info.profiles.iter().any(|p| p.id == profile) {
-            return None;
-        }
-        let label = self.profile_label(&profile);
-        Some(format!(
-            "{m} doesn't serve profile {label}: ctrl+o or @machine to pick another"
-        ))
+        self.not_served(&m, &profile)
     }
 }
 

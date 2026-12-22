@@ -12,6 +12,12 @@ pub struct Input {
 }
 
 impl Input {
+    pub const EMPTY: Input = Input {
+        text: String::new(),
+        cursor: 0,
+        killed: String::new(),
+    };
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

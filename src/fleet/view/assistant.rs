@@ -12,6 +12,7 @@ mod asks;
 mod block;
 mod brief;
 mod home;
+mod line;
 mod page;
 mod parts;
 mod reply;
@@ -453,6 +454,13 @@ enum Field {
     Say(i64),
     /// The note of a "that was wrong".
     Note,
+    /// The line at the bottom of the page: new work in its project.
+    Start,
+}
+
+/// ctrl+s, which leaves the mode wherever it is pressed.
+fn leaves_mode(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 /// A "that was wrong" note being typed, under what it is about.
@@ -562,14 +570,19 @@ pub struct State {
     replies: BTreeMap<i64, Reply>,
     /// The item that stands for each session the owner wrote to that asked nothing.
     says: HashMap<String, i64>,
+    /// What is written on each project's line and not started, also after its page is left.
+    starts: HashMap<Key, Input>,
+    /// What the line just started, while `o` opens it.
+    fresh: Option<line::Fresh>,
     /// Where what is typed goes; none while keys are commands.
     field: Option<Field>,
     /// Where keys would type with no field open.
     spare: Input,
     /// `esc` was pressed on words that were not sent: the next one leaves them.
     leaving: bool,
-    /// `enter` just went on to the next question: another is dropped until then.
-    enter_after: Option<Instant>,
+    /// `enter` just went on to the next question, or started new work: another is dropped until
+    /// then, and says this.
+    enter_after: Option<(Instant, &'static str)>,
     confirm: Option<Confirm>,
     /// Until when keys that act at once are ignored ([`DISPLACED_FOR`]).
     guard_until: Option<Instant>,
@@ -751,6 +764,7 @@ impl State {
             returned: std::mem::take(&mut self.returned),
             replies: std::mem::take(&mut self.replies),
             says: std::mem::take(&mut self.says),
+            starts: std::mem::take(&mut self.starts),
             tally: std::mem::take(&mut self.tally),
             since: self.since,
             seen: self.seen,
@@ -766,6 +780,7 @@ impl State {
     /// A newer status line: what the last setting did no longer shows.
     pub(super) fn said_yields(&mut self) {
         self.said = None;
+        self.fresh = None;
     }
 
     /// Leaving the mode: nothing asked carries over, what is held goes now, and answers that were
@@ -775,7 +790,7 @@ impl State {
         self.page = None;
         self.hover = None;
         self.picker = None;
-        self.said = None;
+        self.said_yields();
         self.card = None;
         self.compose = None;
         self.confirm = None;
@@ -2211,7 +2226,8 @@ impl App {
     /// Keys in the Assistant mode. Bare letters are commands here (there is no new-session
     /// prompt); the input line only takes text while an answer or a "wrong" note is written.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        // What the last setting did shows until the next key.
+        // What the last setting did shows until the next key, and `o` opens what was started.
+        let fresh = self.assistant.fresh.take();
         self.assistant.said = None;
         self.reply_fit(now);
         if key.code != KeyCode::Esc {
@@ -2250,6 +2266,14 @@ impl App {
         }
         if self.assistant.compose.is_some() {
             return self.compose_key(key);
+        }
+        if self.assistant.on_line() && !leaves_mode(key) {
+            return self.line_key_press(key, now);
+        }
+        if let Some(f) = fresh.filter(|_| key.code == KeyCode::Char('o')) {
+            if key.modifiers.is_empty() && !self.assistant.writing() {
+                return self.line_open_started(&f, now);
+            }
         }
         if self.assistant.card_open() {
             return self.card_key(key, now);
@@ -2372,7 +2396,7 @@ impl App {
             }
             return true;
         }
-        self.reply_clear()
+        self.line_clear() || self.reply_clear()
     }
 
     /// Keys while the owner's own words are typed under a question: every one is text.
@@ -2444,6 +2468,7 @@ impl App {
             KeyCode::Tab => return self.card_agree(now),
             KeyCode::Enter => return self.card_send(now),
             KeyCode::Char(' ') if !ctrl && !alt => self.card_start_writing(),
+            KeyCode::Char('/') if !ctrl && !alt => self.line_open(now),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
             KeyCode::Char(c) if !ctrl && !alt => {
                 if let Some(a) = self.card_command(c, now) {
@@ -3160,6 +3185,9 @@ impl App {
         }
         if self.assistant.compose.is_some() {
             return "enter mark it wrong · esc drop it".into();
+        }
+        if self.assistant.on_line() {
+            return self.line_footer(width);
         }
         if self.assistant.writing() {
             return self.writing_footer(width);
@@ -4010,7 +4038,7 @@ const PAGE_HELP: [&str; 20] = [
     "pgup/pgdn to scroll",
     "ctrl+c to clear your words",
     "ctrl+n for the list",
-    "click to move, never to send",
+    "/ to start new work here",
     "? to close",
 ];
 

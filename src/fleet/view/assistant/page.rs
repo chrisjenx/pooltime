@@ -909,6 +909,7 @@ impl App {
         }
         match c {
             '?' => self.help = !self.help,
+            '/' => self.line_open(now),
             'p' | 'P' => self.set_status("← back first", false, now),
             'l' => return self.assistant_level(false, now),
             'L' => return self.assistant_level(true, now),
