@@ -144,21 +144,6 @@ pub(crate) fn start_move(
         let named_to = Some(req.to.trim()).filter(|t| !t.is_empty());
         let to = match placement::parse_target(named_to) {
             Target::Machine(m) => m.to_owned(),
-            Target::Auto => {
-                // Among the machines with the repo or that can clone it.
-                let profile = session.profile.clone();
-                let allowed = |r: &crate::fleet::proto::MachineReport| {
-                    r.machine != from
-                        && profile
-                            .as_deref()
-                            .is_none_or(|p| r.profiles.iter().any(|x| x.id == p))
-                };
-                let movers = [&[capability::MOVE][..], &V2].concat();
-                match reg.place_move(&repo, &movers, now, &allowed) {
-                    Ok(p) => p.machine,
-                    Err(e) => return Err(too_old_among(&reg, None, now, &allowed, e.into())),
-                }
-            }
             requested => {
                 let profile = session.profile.clone();
                 let movers = [&[capability::MOVE][..], &V2].concat();
