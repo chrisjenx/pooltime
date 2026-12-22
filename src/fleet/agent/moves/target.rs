@@ -516,12 +516,15 @@ async fn unpack_steps(
             tokio::task::spawn_blocking(move || conversation::Aside::plan(&cfg, &s, &d)).await??;
         ctx.save(rec)?;
     }
-    if let Some(a) = rec.aside.clone() {
-        let cfg = cfg.clone();
-        tokio::task::spawn_blocking(move || a.apply(&cfg)).await??;
-    }
-    let installed =
-        tokio::task::spawn_blocking(move || conversation::install(&cfg, &s, &nc, &d)).await??;
+    let (aside, held) = (rec.aside.clone(), ctx.installing.clone().lock_owned().await);
+    let installed = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        if let Some(a) = aside {
+            a.apply(&cfg)?;
+        }
+        conversation::install(&cfg, &s, &nc, &d)
+    })
+    .await??;
     rec.installed = installed;
     ctx.save(rec)?;
     if !manifest.durable_crons.is_empty() {
@@ -1111,8 +1114,17 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
                 let _ = std::fs::remove_file(p.dir.join(f));
             }
         }
-        if let Some(a) = rec.aside.take() {
-            a.put_back(&p.dir);
+        if let Some(a) = rec.aside.clone() {
+            // The record forgets the installed files first: an undo cut off after this and done
+            // again must not delete the conversation put back under their names. (Not saved, it
+            // stays under its new id, whole.)
+            match ctx.save(rec) {
+                Ok(()) => {
+                    a.put_back(&p.dir);
+                    rec.aside = None;
+                }
+                Err(e) => tracing::warn!(move_id = %rec.id, kept = %a.id, "{e:#}"),
+            }
         }
     }
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "d"));
@@ -1715,6 +1727,8 @@ async fn abort_drive(ctx: &MoveCtx, id: &str) {
         // A restore of the checkout's env keys still running stops before its next file;
         // what it did is undone below.
         ctx.stop_restore(id).await;
+        // The conversation still being put in the profile is, then goes.
+        let _installed = ctx.installing.lock().await;
     }
     undo(ctx, &mut rec);
     rec.workdir = None;

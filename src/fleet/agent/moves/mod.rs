@@ -387,6 +387,9 @@ pub struct MoveCtx {
     /// Held while a pack is made (in a blocking task an abort can't stop): an abort cleans up
     /// after it.
     pub(crate) packing: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a conversation is put in a profile (a blocking task too): an abort takes it
+    /// out only after.
+    pub(crate) installing: Arc<tokio::sync::Mutex<()>>,
     /// Each move's restore of its checkout's env keys running (in a blocking task an abort
     /// can't stop): an abort tells it to stop ([`MoveCtx::stop_restore`]), waits for it, then
     /// undoes it.
@@ -437,6 +440,7 @@ impl MoveCtx {
             peers: None,
             active: Mutex::new(HashMap::new()),
             packing: Arc::default(),
+            installing: Arc::default(),
             restores: Mutex::default(),
             deploy,
             deploy_compare,

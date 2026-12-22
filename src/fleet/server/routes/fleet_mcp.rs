@@ -577,8 +577,8 @@ fn find_session(
     profile: &str,
     name: &str,
 ) -> Result<crate::fleet::proto::FleetSession, Missing> {
-    let rows: Vec<_> = state
-        .snapshot()
+    let snap = state.snapshot();
+    let rows: Vec<_> = snap
         .sessions
         .into_iter()
         .filter(|s| in_profile(state, s, profile))
@@ -587,7 +587,9 @@ fn find_session(
         rows.iter()
             .find(|s| !s.info.job_id.is_empty() && s.info.job_id == name)
     };
-    if let Some(s) = crate::fleet::server::registry::named(&rows, name).or_else(by_job) {
+    if let Some(s) =
+        crate::fleet::server::registry::named(&rows, &snap.offline_sessions, name).or_else(by_job)
+    {
         return Ok(s.clone());
     }
     let named: Vec<_> = rows.iter().filter(|s| s.info.name == name).collect();

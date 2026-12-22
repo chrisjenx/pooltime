@@ -313,12 +313,23 @@ pub struct KnownMachine {
     pub report: MachineReport,
 }
 
-/// The one of `rows` that `id` names ([`Registry::session_named`]).
-pub fn named<'a>(rows: &'a [FleetSession], id: &str) -> Option<&'a FleetSession> {
+/// The one of `rows` that `id` names, by its id or another one it goes by
+/// ([`SessionInfo::other_ids`]): `$CLAUDE_CODE_SESSION_ID` is the conversation it runs, not
+/// always the id it is reported under. A session's own id wins, also that of one of `offline`
+/// (then none is named, never another session in its place); one two sessions go by names
+/// neither.
+pub fn named<'a>(
+    rows: &'a [FleetSession],
+    offline: &[FleetSession],
+    id: &str,
+) -> Option<&'a FleetSession> {
     if id.is_empty() {
         return None;
     }
     rows.iter().find(|s| s.info.session_id == id).or_else(|| {
+        if offline.iter().any(|s| s.info.session_id == id) {
+            return None;
+        }
         let mut other = rows.iter().filter(|s| s.info.is(id));
         other.next().filter(|_| other.next().is_none())
     })
@@ -885,19 +896,9 @@ impl Registry {
             .find(|s| s.info.session_id == session_id)
     }
 
-    /// The session `id` names, by its id or another one it goes by
-    /// ([`SessionInfo::other_ids`]): `$CLAUDE_CODE_SESSION_ID` is the conversation it runs, not
-    /// always the id it is reported under. A session's own id wins; one two sessions go by
-    /// names neither. Nor is another session taken for one that is offline.
+    /// The session `id` names ([`named`]).
     pub fn session_named(&self, id: &str, now: Instant) -> Option<FleetSession> {
-        let own_offline = || {
-            self.offline_sessions(now)
-                .iter()
-                .any(|s| s.info.session_id == id)
-        };
-        named(&self.sessions(now), id)
-            .filter(|s| s.info.session_id == id || !own_offline())
-            .cloned()
+        named(&self.sessions(now), &self.offline_sessions(now), id).cloned()
     }
 
     /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).

@@ -462,7 +462,9 @@ const MOVE_UNREACHABLE_FOR: Duration = Duration::from_secs(120);
 fn pick_session<'a>(snap: &'a Snapshot, arg: &str) -> anyhow::Result<&'a FleetSession> {
     let arg = arg.trim();
     anyhow::ensure!(!arg.is_empty(), "give a session id or name");
-    if let Some(s) = crate::fleet::server::registry::named(&snap.sessions, arg) {
+    if let Some(s) =
+        crate::fleet::server::registry::named(&snap.sessions, &snap.offline_sessions, arg)
+    {
         return Ok(s);
     }
     // Sessions so named, then those whose id starts with it: one of either, or the choice.
@@ -977,6 +979,10 @@ mod tests {
         let id = |arg| pick_session(&snap2, arg).map(|s| s.info.session_id.clone());
         assert_eq!(id("fff000").unwrap(), "abc123");
         assert_eq!(id("abd456").unwrap(), "abd456");
+        // Nor when that one is offline: another session is not taken for it.
+        let mut snap3 = snap2.clone();
+        snap3.offline_sessions = vec![snap3.sessions.remove(1)];
+        assert!(pick_session(&snap3, "abd456").is_err());
     }
 
     #[test]

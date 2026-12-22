@@ -5411,5 +5411,14 @@ async fn a_source_that_cannot_tell_the_conversation_is_refused_and_an_abort_puts
     assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Aborted);
     assert_eq!(read(&there), other);
     assert!(!kept.exists());
+    // Cut off by a restart after it was put back, before the end: the record as the undo saved
+    // it (the installed files forgotten) does it again, and takes nothing.
+    let mut cut = rec.clone();
+    cut.step = MoveStep::Aborting;
+    cut.installed = Vec::new();
+    w.tgt.ctx.moves.put(&cut).unwrap();
+    abort(&w.tgt.ctx, &w.move_id()).unwrap();
+    assert_eq!(w.tgt.settle(&w.move_id()).await.step, MoveStep::Aborted);
+    assert_eq!(read(&there), other);
     lock::clear_moving(&w.sid);
 }
