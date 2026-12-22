@@ -172,6 +172,32 @@ pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
     finish(outcome, &file)
 }
 
+/// pooltime's file in a moved session's `jobs/<id>/`: the ids its conversation had on the
+/// machines it left ([`set_former_ids`]). It goes with the job.
+const FORMER_IDS: &str = "pooltime-former-ids.json";
+/// The most of them kept (the latest).
+const FORMER_MAX: usize = 50;
+
+/// Keep `ids`, other ids job `job_id`'s session went by before it moved here, so whoever still
+/// has one (the session itself, a view, another session) finds it.
+pub fn set_former_ids(config_dir: &Path, job_id: &str, ids: &[String]) -> Result<()> {
+    let file = job_dir(config_dir, job_id)?.join(FORMER_IDS);
+    let ids = &ids[ids.len().saturating_sub(FORMER_MAX)..];
+    crate::fsutil::atomic_write(&file, &serde_json::to_vec(ids)?, 0o600)
+        .context("keeping the session's former ids")
+}
+
+/// The ids [`set_former_ids`] kept in the job folder `job` (none when there are none).
+pub(super) fn former_ids(job: &Path) -> Vec<String> {
+    std::fs::read(job.join(FORMER_IDS))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| valid_job_id(i))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

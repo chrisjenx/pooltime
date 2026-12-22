@@ -313,6 +313,17 @@ pub struct KnownMachine {
     pub report: MachineReport,
 }
 
+/// The one of `rows` that `id` names ([`Registry::session_named`]).
+pub fn named<'a>(rows: &'a [FleetSession], id: &str) -> Option<&'a FleetSession> {
+    if id.is_empty() {
+        return None;
+    }
+    rows.iter().find(|s| s.info.session_id == id).or_else(|| {
+        let mut other = rows.iter().filter(|s| s.info.is(id));
+        other.next().filter(|_| other.next().is_none())
+    })
+}
+
 impl Registry {
     pub fn new(stale_after: Duration) -> Registry {
         Registry {
@@ -872,6 +883,14 @@ impl Registry {
         self.sessions(now)
             .into_iter()
             .find(|s| s.info.session_id == session_id)
+    }
+
+    /// The session `id` names, by its id or another one it goes by
+    /// ([`SessionInfo::other_ids`]): `$CLAUDE_CODE_SESSION_ID` is the conversation it runs, not
+    /// always the id it is reported under. A session's own id wins; one two sessions go by
+    /// names neither.
+    pub fn session_named(&self, id: &str, now: Instant) -> Option<FleetSession> {
+        named(&self.sessions(now), id).cloned()
     }
 
     /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).

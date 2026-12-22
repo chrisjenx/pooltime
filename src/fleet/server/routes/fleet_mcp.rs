@@ -569,7 +569,8 @@ impl From<Missing> for String {
     }
 }
 
-/// The live session in `profile` that `name` names: its session id, its job id, or its exact
+/// The live session in `profile` that `name` names: its session id (or another it goes by, such
+/// as `$CLAUDE_CODE_SESSION_ID` in one that was cleared or resumed), its job id, or its exact
 /// name (one session only).
 fn find_session(
     state: &FleetState,
@@ -582,10 +583,11 @@ fn find_session(
         .into_iter()
         .filter(|s| in_profile(state, s, profile))
         .collect();
-    if let Some(s) = rows
-        .iter()
-        .find(|s| s.info.session_id == name || (!s.info.job_id.is_empty() && s.info.job_id == name))
-    {
+    let by_job = || {
+        rows.iter()
+            .find(|s| !s.info.job_id.is_empty() && s.info.job_id == name)
+    };
+    if let Some(s) = crate::fleet::server::registry::named(&rows, name).or_else(by_job) {
         return Ok(s.clone());
     }
     let named: Vec<_> = rows.iter().filter(|s| s.info.name == name).collect();
@@ -1806,12 +1808,15 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();
         let mut m1 = machine(&caps, true);
         let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
         s.cwd = "/Users/me/git/app".into();
+        // It was cleared since it started: its $CLAUDE_CODE_SESSION_ID is another one.
+        s.other_ids = vec!["s-now".into()];
         m1.sessions = vec![s];
         m1.cc_version = Some(version.clone());
         let mut m2 = machine(&caps, true);
@@ -1828,8 +1833,8 @@ mod tests {
         m3.cc_version = Some(version);
         {
             let mut reg = state.registry();
-            reg.report("mini-1", m1, Instant::now());
-            reg.report("mini-2", m2, Instant::now());
+            reg.report("mini-1", m1.clone(), Instant::now());
+            reg.report("mini-2", m2.clone(), Instant::now());
             reg.report("mini-3", m3, Instant::now());
         }
         // To a machine too old to move with: refused, naming it (an error when moving; a
@@ -1847,6 +1852,23 @@ mod tests {
                 "{r}"
             );
         }
+        // From a machine that can't tell which conversation a session runs: refused too, as it
+        // may send an old one. The other way round is fine: any target takes the pack.
+        let all = m1.capabilities.clone();
+        m1.capabilities.retain(|c| c != capability::MOVE_RESUMED);
+        state
+            .registry()
+            .report("mini-1", m1.clone(), Instant::now());
+        let r = move_call(&state, &laptop, json!({"to": "mini-2", "session": "s-now"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(
+            result_text(&r).contains("mini-1 needs a newer pooltime (update the fleet)"),
+            "{r}"
+        );
+        m1.capabilities = all;
+        m2.capabilities.retain(|c| c != capability::MOVE_RESUMED);
+        state.registry().report("mini-1", m1, Instant::now());
+        state.registry().report("mini-2", m2, Instant::now());
         // Both minis answer the survey and the check (nothing blocks), so the move starts.
         {
             use crate::fleet::proto::{Command, CommandResult, MoveSurvey};
@@ -1867,13 +1889,16 @@ mod tests {
                 ..Default::default()
             });
         }
-        let r = move_call(
-            &state,
-            &laptop,
-            json!({"to": "mini-2", "session": "s-1111"}),
-        )
-        .await;
+        let r = move_call(&state, &laptop, json!({"to": "mini-2", "session": "s-now"})).await;
         assert_eq!(r["isError"], false, "{r}");
+        let moved: Vec<String> = state
+            .moves()
+            .by_session("s-1111")
+            .iter()
+            .map(|m| m.session_id.clone())
+            .collect();
+        // (Its refused dry run above, and this one.)
+        assert_eq!(moved.len(), 2, "the move goes by the session's first id");
         let t = result_text(&r);
         assert!(
             t.starts_with("Moving \"watch slack\" from mini-1 to mini-2 (move m"),
@@ -1927,6 +1952,7 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();
@@ -2002,6 +2028,7 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();
@@ -2083,6 +2110,7 @@ mod tests {
                 capability::MOVE_CHECK,
                 capability::MOVE_TREE,
                 capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
             ],
         ]
         .concat();

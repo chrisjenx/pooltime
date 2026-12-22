@@ -246,6 +246,11 @@ async fn unpack_steps(
     let (Some(whole), Some(way)) = (manifest.extra.tree.clone(), manifest.extra.git) else {
         bail!("{}", super::source::newer_needed(&cmd.from));
     };
+    // Nor from one that doesn't know which conversation the session runs: it may have packed an
+    // old one, and the source runs the session again when this fails.
+    if manifest.extra.conversation_id.is_none() {
+        bail!("{}", super::source::newer_needed(&cmd.from));
+    }
     // Home folders come only from an older source that asked this machine before its update. It
     // would rename them once the session runs here, and delete them later: its only copy.
     if manifest
@@ -506,7 +511,7 @@ async fn unpack_steps(
     let (cfg, s, nc, d) = (prof.dir.clone(), sid.clone(), new_cwd.clone(), dir.clone());
     let installed =
         tokio::task::spawn_blocking(move || conversation::install(&cfg, &s, &nc, &d)).await??;
-    rec.installed = installed;
+    (rec.installed, rec.aside) = (installed.files, installed.aside);
     ctx.save(rec)?;
     if !manifest.durable_crons.is_empty() {
         // At the session's folder, or at the checkout's top where the source had them there.
@@ -1095,6 +1100,9 @@ fn undo(ctx: &MoveCtx, rec: &mut AgentMove) {
                 let _ = std::fs::remove_file(p.dir.join(f));
             }
         }
+        if let Some(a) = rec.aside.take() {
+            a.put_back(&p.dir);
+        }
     }
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, "d"));
     let _ = std::fs::remove_dir_all(ctx.file(&rec.id, super::inbox::EXT));
@@ -1244,9 +1252,12 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             if let Some(peers) = &ctx.peers {
                 // A stand-in for the session (the source's export may still list it for a
                 // while) would make Claude Code see it live and start a copy.
-                peers
-                    .release_session(&sid, STANDIN_HOLD, STANDIN_WAIT)
-                    .await;
+                // The source exported it under the conversation it ran there.
+                let mut ids = vec![sid.clone()];
+                ids.extend(manifest.extra.conversation_id.clone().filter(|i| *i != sid));
+                for id in ids {
+                    peers.release_session(&id, STANDIN_HOLD, STANDIN_WAIT).await;
+                }
             }
             // Kept before the resume: from now on its outcome is unknown until the job is read.
             rec.resume_attempted = true;
@@ -1292,6 +1303,13 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             tracing::warn!(move_id = %rec.id, "unlocking the session's worktree: {e:#}");
         }
         home::forget(&ctx.state_dir, &rec.session_id);
+    }
+    // Before it is said to run here, so whoever has another of its ids finds it.
+    let others = &manifest.extra.other_ids;
+    if !others.is_empty() {
+        if let Err(e) = crate::fleet::claude::jobfiles::set_former_ids(&prof.dir, &job, others) {
+            tracing::warn!(move_id = %rec.id, "{e:#}");
+        }
     }
     rec.detail = verify_schedules(ctx, prof, &manifest, &job).await;
     rec.step = MoveStep::Running;

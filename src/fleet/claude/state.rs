@@ -30,6 +30,9 @@ pub struct JobState {
     /// `resumeSessionId`: the transcript the job runs now, which a resume or compaction moves to
     /// a new id (and which `claude agents` reports while the job runs).
     pub resume_session_id: Option<String>,
+    /// Ids the session's conversation had before a move brought it here under its first id
+    /// ([`super::jobfiles::set_former_ids`]; pooltime's own file, not in `state.json`).
+    pub former_ids: Vec<String>,
     /// `inFlight`: what the session started that is still pending.
     pub in_flight: Option<InFlight>,
     /// `respawnFlags`: the flags a restart of the job runs with (`--model`, `--effort`, …;
@@ -112,6 +115,7 @@ pub fn parse(text: &str) -> Option<JobState> {
             .filter(|p| p.is_absolute()),
         session_id: s("sessionId"),
         resume_session_id: s("resumeSessionId"),
+        former_ids: Vec::new(),
         in_flight: obj.get("inFlight").and_then(in_flight),
         respawn_flags: obj
             .get("respawnFlags")
@@ -134,11 +138,13 @@ pub fn parse(text: &str) -> Option<JobState> {
 }
 
 impl JobState {
-    /// Whether `id` is this job's session: its stable `sessionId` or the transcript it runs now.
+    /// Whether `id` is this job's session: its stable `sessionId`, the transcript it runs now,
+    /// or one it ran before a move.
     pub fn names(&self, id: &str) -> bool {
         !id.is_empty()
             && (self.session_id.as_deref() == Some(id)
-                || self.resume_session_id.as_deref() == Some(id))
+                || self.resume_session_id.as_deref() == Some(id)
+                || self.former_ids.iter().any(|f| f == id))
     }
 }
 
@@ -158,7 +164,9 @@ pub fn owner<'a>(session_id: &str, jobs: impl Iterator<Item = &'a str>) -> Optio
 pub fn read(config_dir: &Path, job_id: &str) -> Option<JobState> {
     let job = super::jobfiles::job_path(config_dir, job_id)?;
     let text = std::fs::read_to_string(job.join("state.json")).ok()?;
-    parse(&text)
+    let mut state = parse(&text)?;
+    state.former_ids = super::jobfiles::former_ids(&job);
+    Some(state)
 }
 
 /// `jobs/<id>/stateOrder`: the millisecond stamp Claude Code lists a session by inside its group.

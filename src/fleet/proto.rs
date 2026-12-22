@@ -111,6 +111,11 @@ pub mod capability {
     /// the commits' bundle as one more way ([`super::Command::MoveStart`]'s `git`). Required on
     /// both ends ([`MOVE_CHECK`]).
     pub const MOVE_GIT_SSH: &str = "move_git_ssh";
+    /// Moves the conversation a session runs now, whatever its id (a `/clear`, a resume or a
+    /// compaction changes it); an agent without it can send the one the session began with
+    /// instead, without knowing. Required of the source only: any target takes the pack, which
+    /// names the conversation by the session's first id.
+    pub const MOVE_RESUMED: &str = "move_resumed";
     /// Starts a session with no project in a folder of its own ([`super::Command::Dispatch`]'s
     /// `folder`), cleaned up after the session is done with it.
     pub const HOME_FOLDER: &str = "home_folder";
@@ -565,6 +570,11 @@ pub struct PrInfo {
 #[serde(default)]
 pub struct SessionInfo {
     pub session_id: String,
+    /// Other ids the session answers to: the transcript it runs now when that isn't
+    /// `session_id` (what `$CLAUDE_CODE_SESSION_ID` says in it), and those it ran before a move.
+    /// Empty from older agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_ids: Vec<String>,
     pub job_id: String,
     pub name: String,
     /// Where the session runs now (a worktree, say).
@@ -664,6 +674,11 @@ pub struct SessionInfo {
 pub const NOT_FINISHED: &str = "the session is not finished any more";
 
 impl SessionInfo {
+    /// Whether `id` is one of the session's ids.
+    pub fn is(&self, id: &str) -> bool {
+        self.session_id == id || self.other_ids.iter().any(|o| o == id)
+    }
+
     /// Done or stopped (not failed), with nothing running, scheduled or asked.
     pub fn finished(&self) -> bool {
         matches!(self.state, SessionState::Done | SessionState::Stopped)
@@ -685,6 +700,7 @@ impl Default for SessionInfo {
     fn default() -> Self {
         SessionInfo {
             session_id: String::new(),
+            other_ids: Vec::new(),
             job_id: String::new(),
             name: String::new(),
             cwd: String::new(),

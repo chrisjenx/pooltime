@@ -67,6 +67,10 @@ pub struct AgentMove {
     /// Target: the conversation files written, relative to the profile's folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub installed: Vec<PathBuf>,
+    /// Target: another conversation that was here under the session's id, kept under a new one
+    /// (an abort gives it its name back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<super::conversation::Aside>,
     /// Target: a resume of the session was started (it may run here even without `started_job`).
     #[serde(default)]
     pub resume_attempted: bool,
@@ -115,6 +119,13 @@ pub struct AgentMove {
     /// after).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub wind_down_mark: u64,
+    /// Source: the conversation `wind_down_mark` is a place in, and when the message was sent:
+    /// one the session went on to since (it compacted while winding down) is read from its
+    /// start, for what came after that time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_down_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_down_at: Option<SystemTime>,
     /// Source: the session's durable crons taken out of the main checkout's files at the stop
     /// (so no other session there runs them while it moves), put back if the move fails.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -240,6 +251,7 @@ impl AgentMove {
             cron_ids: Vec::new(),
             respawned: false,
             installed: Vec::new(),
+            aside: None,
             resume_attempted: false,
             home: None,
             home_applied: None,
@@ -253,6 +265,8 @@ impl AgentMove {
             snapshot: None,
             wind_down_sent: false,
             wind_down_mark: 0,
+            wind_down_in: None,
+            wind_down_at: None,
             held_crons: Vec::new(),
             restored: None,
             rsync: false,

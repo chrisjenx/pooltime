@@ -17,7 +17,8 @@
 //! commits go with git (`move_git_ssh`). Neither agent takes shells, so they come in the pack's
 //! bundle (`e2e_commits_in_the_pack_when_no_git_way_works`, the remote unreachable too), or,
 //! when that bundle can't apply on the mini, through the rig's bare remote on a temporary
-//! branch the mini asks for (`e2e_commits_through_the_remote`).
+//! branch the mini asks for (`e2e_commits_through_the_remote`). And a session cleared since it
+//! started, there and back (`e2e_a_cleared_session_moves_and_comes_home`).
 
 mod rig;
 
@@ -570,4 +571,100 @@ async fn e2e_whole_tree_round_trip_keeps_an_untracked_secret_home() {
         let all = git(r, &["log", "--all", "--name-only", "--format="]);
         assert!(!all.contains("secrets.yml"), "{all}");
     }
+}
+
+/// `/clear` the session on `m`, then send it `prompt`: the id of the conversation it runs then.
+async fn clear(rig: &Rig, m: &rig::Machine, s: &Session, prompt: &str) -> String {
+    let before = m.job(&s.sid)["resumeSessionId"].clone();
+    for text in ["/clear", prompt] {
+        if let Err(e) = m.cli.reply_session(&s.sid, text).await {
+            rig.fail(&format!("sending {text}: {e:#}")).await;
+        }
+        rig.wait(
+            "the session to run a new conversation",
+            rig::SESSION_WAIT,
+            async |_| {
+                let now = m.job(&s.sid)["resumeSessionId"].clone();
+                let t = m.transcript(now.as_str()?)?;
+                (now != before
+                    && now != s.sid.as_str()
+                    && (text == "/clear" || read(&t).contains(prompt)))
+                .then_some(())
+            },
+        )
+        .await;
+    }
+    rig.wait("the session to answer", rig::SESSION_WAIT, async |_| {
+        (m.row(&s.sid).await.ok()??["status"] == "idle").then_some(())
+    })
+    .await;
+    m.job(&s.sid)["resumeSessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A session cleared since it started runs another conversation than its first (#342): that one
+/// moves, asked for by the id the session knows itself by; again after another clear, home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_cleared_session_moves_and_comes_home() {
+    let Some(_one) = gate().await else { return };
+    let rig = Rig::new(Setup::default()).await;
+    let repo = rig.laptop.repo().to_path_buf();
+    let s = rig.start_session(&repo).await;
+    rig.add_wip(&s);
+    let first = rig.laptop.transcript(&s.sid).unwrap();
+    let now = clear(&rig, &rig.laptop, &s, "the kiwi conversation").await;
+    let had = read(&first);
+
+    // By its current id, as `/pooltime:move` asks ($CLAUDE_CODE_SESSION_ID).
+    let asked = Session {
+        sid: now.clone(),
+        folder: s.folder.clone(),
+    };
+    rig.wait(
+        "the fleet to know its other id",
+        rig::SESSION_WAIT,
+        async |r| {
+            let snap = r.view.snapshot().await?;
+            snap.sessions.iter().any(|x| x.info.is(&now)).then_some(())
+        },
+    )
+    .await;
+    let id = move_done(&rig, &asked, "mini-1").await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
+    rig.has_wip(&there);
+    rig.records_closed(&id).await;
+    // The same session and job, and the model saw the conversation it was in, not the first.
+    assert_eq!(rig.mini.job(&s.sid)["sessionId"], s.sid.as_str());
+    let t = read(&rig.mini.transcript(&s.sid).unwrap());
+    assert!(t.contains("the kiwi conversation") && !t.contains("say ok"));
+    assert!(rig.asked_with(
+        "mini-1",
+        &["This session moved from laptop", "the kiwi conversation"]
+    ));
+    assert_eq!(
+        read(&first),
+        had,
+        "its first conversation stays on the laptop"
+    );
+    // The mini's agent finds it by the id it had on the laptop.
+    let known = pooltime::fleet::claude::peek::canonical_session(&rig.mini.config, &now);
+    assert_eq!(known.as_deref(), Some(s.sid.as_str()));
+
+    clear(&rig, &rig.mini, &s, "the mango conversation").await;
+    let id = move_done(&rig, &s, "laptop").await;
+    let back = rig.runs_on(&s.sid, &rig.laptop, &rig.mini).await;
+    assert_eq!(back, repo, "not back in the checkout it left");
+    rig.records_closed(&id).await;
+    let home = rig.laptop.transcript(&s.sid).unwrap();
+    assert!(read(&home).contains("the mango conversation"));
+    assert!(rig.asked_with(
+        "laptop",
+        &["This session moved from mini-1", "the mango conversation"]
+    ));
+    // Its first conversation had that file name here: kept under another.
+    let kept = std::fs::read_dir(home.parent().unwrap()).unwrap().flatten();
+    let kept = kept.filter(|e| e.path().is_file() && e.path() != home);
+    assert!(kept.into_iter().any(|e| read(&e.path()) == had));
 }
