@@ -1033,6 +1033,51 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
     .and_then(|p| Path::new(&p).canonicalize().ok())
 }
 
+/// Why a worktree a move left behind is locked. Names no number: a lock naming a process id that
+/// is gone counts as stale ([`crate::fleet::agent::cleanup::live::lock_stale`]).
+const LEFT_LOCK: &str = "pooltime: the session moved to another machine, files here stayed";
+
+/// The reason the linked worktree `top` is locked with (`""`: none given), `None` when it isn't.
+fn lock_reason(top: &Path) -> Result<Option<String>> {
+    let file = run(
+        top,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "locked",
+        ],
+    )?;
+    match std::fs::read_to_string(file) {
+        Ok(why) => Ok(Some(why.trim().to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("reading the worktree's lock"),
+    }
+}
+
+/// Lock the linked worktree `top`, which a move leaves here with files in it, so that no cleanup
+/// removes it. One locked already stays so, unless for a process: that lock ends with it.
+pub fn lock_left(top: &Path) -> Result<()> {
+    use crate::fleet::agent::cleanup::live;
+    let t = top.to_str().context("a worktree path that isn't UTF-8")?;
+    if let Some(why) = lock_reason(top)? {
+        if why == LEFT_LOCK || live::lock_pids(&why).is_empty() {
+            return Ok(());
+        }
+        run(top, &["worktree", "unlock", t])?;
+    }
+    run(top, &["worktree", "lock", "--reason", LEFT_LOCK, t]).map(drop)
+}
+
+/// Undo [`lock_left`]: the session is back in `top`. Another's lock stays.
+pub fn unlock_left(top: &Path) -> Result<()> {
+    if lock_reason(top)?.as_deref() != Some(LEFT_LOCK) {
+        return Ok(());
+    }
+    let t = top.to_str().context("a worktree path that isn't UTF-8")?;
+    run(top, &["worktree", "unlock", t]).map(drop)
+}
+
 /// Why the session can't return to its `home` checkout with the incoming `state` (`None`: it
 /// can). It can when the checkout is still a checkout of `repo` on the same HEAD and branch, its
 /// work tree (tracked and untracked, not-ignored files) is exactly what was kept when it left,

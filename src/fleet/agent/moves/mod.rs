@@ -193,7 +193,12 @@ impl Moves {
         for mut rec in gone {
             rec.kept = false;
             rec.kept_job = None;
-            rec.detail = Some("the session's old copy here was removed".into());
+            // The folder kept for its files is still there, `claude rm` or not.
+            let left = rec.folder_stays.as_deref().map(|n| format!("; {n}"));
+            rec.detail = Some(server_note(&format!(
+                "the session's old copy here was removed{}",
+                left.unwrap_or_default()
+            )));
             rec.updated_at = SystemTime::now();
             if let Err(e) = self.put(&rec) {
                 tracing::warn!(move_id = %rec.id, "{e:#}");
