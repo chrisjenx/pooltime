@@ -1,8 +1,8 @@
 //! Old leftovers in the system's temporary folders: `/tmp`, and on macOS this user's own
 //! `$TMPDIR` too. An entry directly in one goes only as a whole, and only when everything in it
-//! is this user's, unchanged and unread for `temp_days`, and used by nothing: not open in (or
-//! the working folder of) a process of this user, not named on any command line, not a
-//! session's folder. Sockets, pipes, lock files, mount points, git checkouts and disk images
+//! is this user's, unchanged for `temp_days` (and unread, as far as the volume keeps read times),
+//! and used by nothing: not open in (or the working folder of) a process of this user, not named
+//! on any command line, not a session's folder. Sockets, pipes, lock files, mount points, git checkouts and disk images
 //! anywhere inside keep it, and so do names that belong to running services. Whatever can't be
 //! told keeps it too.
 //!
@@ -19,7 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
+use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
 
 use super::live::{self, Snapshot};
 use super::log::{Action, Decision};
@@ -32,11 +32,17 @@ use crate::util::human_bytes;
 pub const ID: &str = "temp-folders";
 
 /// The folder entries are moved into before they are deleted: `<ASIDE><pid>-<random>`, in the
-/// folder they came from.
+/// folder they came from. The pass that made it holds it locked (`flock`), so one nobody holds
+/// was left by a pass that died, or by an agent that restarted itself (its process id stays).
 pub const ASIDE: &str = ".pooltime-cleanup-";
 
 /// Entries moved aside at a time: each batch samples the machine twice.
 const BATCH: usize = 1000;
+/// And files and folders in them, so that settling one batch stays short.
+const BATCH_NODES: u64 = 50_000;
+/// How much longer than its time a pass may take to settle what it already moved aside (putting
+/// an entry back stamps it, so it would count as changed).
+const SETTLE: Duration = Duration::from_secs(30);
 /// Folders inside folders; each level holds a folder handle open.
 const MAX_DEPTH: usize = 64;
 
@@ -316,16 +322,45 @@ pub fn in_mounts(mounts: &[PathBuf], dir: &Path, name: &OsStr) -> bool {
     mounts.iter().any(|m| m.starts_with(&p))
 }
 
-/// The mount points now. A mount of another device shows by its device number too; on Linux a
-/// bind mount of the same one shows only here.
+/// The mount points now, without asking the volumes (one may be dead). A mount of another device
+/// shows by its device number too; on Linux a bind mount of the same one shows only here.
+#[cfg(target_os = "linux")]
 fn mounts() -> std::io::Result<Vec<PathBuf>> {
-    if cfg!(target_os = "linux") {
-        Ok(mount_points(&std::fs::read_to_string(
-            "/proc/self/mountinfo",
-        )?))
-    } else {
-        Ok(Vec::new())
+    Ok(mount_points(&std::fs::read_to_string(
+        "/proc/self/mountinfo",
+    )?))
+}
+
+#[cfg(target_os = "macos")]
+fn mounts() -> std::io::Result<Vec<PathBuf>> {
+    // Room for mounts that appear meanwhile; a full buffer means it may miss some.
+    const SPARE: usize = 16;
+    // SAFETY: a null buffer only asks for the number of mounts.
+    let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let room = usize::try_from(n).map_err(|_| std::io::Error::last_os_error())? + SPARE;
+    let mut buf: Vec<libc::statfs> = Vec::with_capacity(room);
+    let size = libc::c_int::try_from(room * std::mem::size_of::<libc::statfs>())
+        .map_err(std::io::Error::other)?;
+    // SAFETY: `buf` has room for `size` bytes; getfsstat fills at most that much.
+    let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+    let got = usize::try_from(got).map_err(|_| std::io::Error::last_os_error())?;
+    if got == 0 || got >= room {
+        return Err(std::io::Error::other("the list of mounts is incomplete"));
     }
+    // SAFETY: getfsstat wrote `got` whole entries, no more than `room`.
+    unsafe { buf.set_len(got) };
+    Ok(buf
+        .iter()
+        .map(|m| {
+            let name: Vec<u8> = m
+                .f_mntonname
+                .iter()
+                .take_while(|c| **c != 0)
+                .map(|c| *c as u8)
+                .collect();
+            PathBuf::from(OsStr::from_bytes(&name))
+        })
+        .collect())
 }
 
 /// `dev_t` as the listings of open files write it.
@@ -445,16 +480,23 @@ struct Look<'a> {
 #[derive(Debug)]
 struct Found {
     id: Id,
+    size: Size,
+}
+
+#[derive(Debug, Default)]
+struct Size {
     /// Disk space deleting it frees.
     bytes: u64,
+    /// Files and folders.
+    nodes: u64,
 }
 
 impl Look<'_> {
     /// Why the entry `name` in `dir` must stay, looking at everything in it.
     fn entry(&self, dir: BorrowedFd<'_>, name: &CStr) -> Result<Found, String> {
-        let mut bytes = 0;
-        let id = self.node(dir, name, 0, &mut bytes)?;
-        Ok(Found { id, bytes })
+        let mut size = Size::default();
+        let id = self.node(dir, name, 0, &mut size)?;
+        Ok(Found { id, size })
     }
 
     fn node(
@@ -462,7 +504,7 @@ impl Look<'_> {
         dir: BorrowedFd<'_>,
         name: &CStr,
         depth: usize,
-        bytes: &mut u64,
+        size: &mut Size,
     ) -> Result<Id, String> {
         if Instant::now() >= self.deadline {
             return Err(LATER.into());
@@ -505,8 +547,9 @@ impl Look<'_> {
         if kind == FileType::Directory || st.st_nlink <= 1 {
             #[allow(clippy::unnecessary_cast)]
             let b = st.st_blocks as u64;
-            *bytes = bytes.saturating_add(b.saturating_mul(512));
+            size.bytes = size.bytes.saturating_add(b.saturating_mul(512));
         }
+        size.nodes += 1;
         if kind == FileType::Directory {
             if depth >= MAX_DEPTH {
                 return Err("its folders go too deep".into());
@@ -522,7 +565,7 @@ impl Look<'_> {
                 return Err("holds a git (or other) checkout".into());
             }
             for n in &inside {
-                self.node(fd.as_fd(), n, depth + 1, bytes)?;
+                self.node(fd.as_fd(), n, depth + 1, size)?;
             }
         }
         Ok(id(&st))
@@ -536,7 +579,9 @@ impl Look<'_> {
     }
 
     /// Neither written, changed nor (for a file; looking into a folder counts as reading it)
-    /// read for the whole time. A stamp in the future says nothing, so it counts as recent.
+    /// read for the whole time. Read times say little: macOS and `relatime` stamp only a read
+    /// that follows a write, or one a day, and `noatime` none, so they only ever keep more. A stamp in
+    /// the future says nothing, so it counts as recent.
     #[allow(clippy::unnecessary_cast)]
     fn old(&self, st: &Stat, kind: FileType, depth: usize) -> bool {
         let is_old = |secs: i64| {
@@ -696,11 +741,9 @@ impl InUse {
             return Some("its name can't be looked for in the process list".into());
         };
         let text = text.to_lowercase();
-        if let Some(rest) = text.strip_prefix(ASIDE) {
-            let pid = rest.split('-').next().and_then(|p| p.parse().ok());
-            if pid.is_none_or(live::pid_alive) {
-                return Some("a running cleanup's own folder".into());
-            }
+        if text.starts_with(ASIDE) {
+            // Never a candidate: its own name says nothing about what uses the entries in it.
+            return Some("set aside by a cleanup, and not put back yet".into());
         } else if text.starts_with('.') && !is_rust_tempfile(&text) {
             return Some("hidden".into());
         }
@@ -785,6 +828,8 @@ impl<'a> Aside<'a> {
                 "the folder made for it isn't private",
             ));
         }
+        // Until this handle closes: at the end, or when this process ends or becomes another.
+        rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive)?;
         Ok(Aside {
             path: root.path.join(text),
             root,
@@ -795,16 +840,16 @@ impl<'a> Aside<'a> {
     }
 
     /// Move the entry `name` in; it must be the one `id` says.
-    fn take(&mut self, name: &CStr, id_seen: Id) -> Result<(), String> {
+    fn take(&mut self, name: &CStr, id_seen: Id) -> Result<(), Outcome> {
         // Refusing to replace also proves it can be put back that way.
         rustix::fs::renameat_with(&self.root.fd, name, &self.fd, name, RenameFlags::NOREPLACE)
-            .map_err(|e| format!("can't be moved aside: {e}"))?;
+            .map_err(|e| Outcome::Kept(vec![format!("can't be moved aside: {e}")]))?;
         self.holds.push(name.to_owned());
         match lstat(self.fd.as_fd(), name) {
             Ok(st) if id(&st) == id_seen => Ok(()),
             _ => {
-                self.put_back(name)?;
-                Err("it changed meanwhile".into())
+                self.put_back(name).map_err(Outcome::Failed)?;
+                Err(Outcome::Kept(vec!["it changed meanwhile".into()]))
             }
         }
     }
@@ -856,18 +901,25 @@ fn delete(dir: BorrowedFd<'_>, name: &CStr, device: u64) -> std::io::Result<()> 
     Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?)
 }
 
+/// Put back what passes that died left aside in the system's temporary folders, whatever the
+/// settings say now. Blocking.
+pub fn recover_left() {
+    let uid = crate::fsutil::uid();
+    for path in system_roots(uid) {
+        if let Ok(root) = Root::open(&path) {
+            recover(&root, uid);
+        }
+    }
+}
+
 /// Put back what a pass that died (the agent was killed) had moved aside in `root`.
 fn recover(root: &Root, uid: u32) {
     for name in list(&root.fd).unwrap_or_default() {
         let text = name.to_string_lossy();
-        let Some(rest) = text.strip_prefix(ASIDE) else {
-            continue;
-        };
-        let pid = rest.split('-').next().and_then(|p| p.parse().ok());
-        let ours = |st: &Stat| kind(st) == FileType::Directory && st.st_uid == uid;
-        if pid.is_none_or(live::pid_alive) {
+        if !text.starts_with(ASIDE) {
             continue;
         }
+        let ours = |st: &Stat| kind(st) == FileType::Directory && st.st_uid == uid;
         let Some(fd) = lstat(root.fd.as_fd(), &name)
             .ok()
             .filter(ours)
@@ -875,6 +927,10 @@ fn recover(root: &Root, uid: u32) {
         else {
             continue;
         };
+        // Held by the pass that is using it.
+        if rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
         for n in list(&fd).unwrap_or_default() {
             if let Err(e) = put_back(fd.as_fd(), root.fd.as_fd(), &n) {
                 tracing::warn!("cleanup: {} stays in {text}: {e}", n.to_string_lossy());
@@ -909,7 +965,8 @@ impl TempFolders<'_> {
         }
     }
 
-    /// Delete the entries `names` of `root` that still may go; what came of each, in order.
+    /// Delete those of the first of `names` in `root` that still may go: as many as fit one
+    /// batch, at least one. What came of each, in order.
     fn apply_batch(
         &self,
         cx: &Pass<'_>,
@@ -929,33 +986,35 @@ impl TempFolders<'_> {
             Err(e) => return all(Outcome::Failed(format!("make a folder to move it to: {e}"))),
         };
         let look = self.look(cx, root, &used.open, deadline, false);
-        let taken: Vec<Result<Found, String>> = names
-            .iter()
-            .map(|n| {
-                if let Some(why) = used.why(&root.path, os(n)) {
-                    return Err(why);
-                }
-                let found = look.entry(root.fd.as_fd(), n)?;
-                aside.take(n, found.id)?;
-                Ok(found)
-            })
-            .collect();
+        let kept = |why: String| Outcome::Kept(vec![why]);
+        let mut taken: Vec<Result<Found, Outcome>> = Vec::new();
+        let mut nodes = 0;
+        for n in names {
+            let found = match used.why(&root.path, os(n)) {
+                Some(why) => Err(kept(why)),
+                None => look.entry(root.fd.as_fd(), n).map_err(kept),
+            };
+            let found = found.and_then(|f| aside.take(n, f.id).map(|()| f));
+            nodes += found.as_ref().map_or(0, |f| f.size.nodes);
+            taken.push(found);
+            if nodes >= BATCH_NODES {
+                break;
+            }
+        }
         // Out of reach now, so a use that isn't in this sample can't begin any more.
         let used = if aside.holds.is_empty() {
             used
         } else {
             sample()
         };
-        // Everything taken is settled now, however long that takes.
-        let ample = Instant::now() + Duration::from_secs(3600);
-        let look = self.look(cx, root, &used.open, ample, true);
+        let look = self.look(cx, root, &used.open, deadline + SETTLE, true);
         names
             .iter()
             .zip(taken)
             .map(|(n, taken)| {
                 let found = match taken {
                     Ok(f) => f,
-                    Err(why) => return Outcome::Kept(vec![why]),
+                    Err(o) => return o,
                 };
                 let why = used.why(&aside.path, os(n)).or_else(|| {
                     match look.entry(aside.fd.as_fd(), n) {
@@ -966,12 +1025,12 @@ impl TempFolders<'_> {
                 });
                 if let Some(why) = why {
                     return match aside.put_back(n) {
-                        Ok(()) => Outcome::Kept(vec![why]),
+                        Ok(()) => kept(why),
                         Err(e) => Outcome::Failed(e),
                     };
                 }
                 match aside.delete(n) {
-                    Ok(()) => Outcome::Done(found.bytes),
+                    Ok(()) => Outcome::Done(found.size.bytes),
                     Err(e) => {
                         let e = format!("delete: {e}");
                         Outcome::Failed(match aside.put_back(n) {
@@ -983,6 +1042,11 @@ impl TempFolders<'_> {
             })
             .collect()
     }
+
+    /// Each folder's share of `time`: one that is slow must not starve the next.
+    fn share(&self, time: Duration) -> Duration {
+        time / u32::try_from(self.roots.len().max(1)).unwrap_or(1)
+    }
 }
 
 impl Cleaner for TempFolders<'_> {
@@ -991,12 +1055,11 @@ impl Cleaner for TempFolders<'_> {
     }
 
     fn plan(&self, cx: &Pass<'_>) -> Vec<Candidate> {
-        let deadline = Instant::now() + self.plan_for;
         let keep = self.keep_paths();
         let mut out = Vec::new();
         let candidate = |target: PathBuf, found: Result<Found, String>| {
             let (bytes, keep) = match found {
-                Ok(f) => (Some(f.bytes), vec![]),
+                Ok(f) => (Some(f.size.bytes), vec![]),
                 Err(why) => (None, vec![why]),
             };
             Candidate {
@@ -1011,6 +1074,7 @@ impl Cleaner for TempFolders<'_> {
             }
         };
         for path in &self.roots {
+            let deadline = Instant::now() + self.share(self.plan_for);
             let root = match Root::open(path) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1047,12 +1111,12 @@ impl Cleaner for TempFolders<'_> {
     }
 
     fn apply_all(&self, cx: &Pass<'_>, go: &[&Candidate]) -> Vec<Outcome> {
-        let deadline = Instant::now() + self.apply_for;
         let mut out: Vec<Outcome> = go
             .iter()
             .map(|_| Outcome::Kept(vec![LATER.into()]))
             .collect();
         for path in &self.roots {
+            let deadline = Instant::now() + self.share(self.apply_for);
             let root = match Root::open(path) {
                 Ok(r) => r,
                 Err(_) => continue,
@@ -1067,15 +1131,15 @@ impl Cleaner for TempFolders<'_> {
                     Some((i, CString::new(name.as_bytes()).ok()?))
                 })
                 .collect();
-            for batch in here.chunks(BATCH) {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                let names: Vec<CString> = batch.iter().map(|(_, n)| n.clone()).collect();
+            let mut left = &here[..];
+            while !left.is_empty() && Instant::now() < deadline {
+                let names: Vec<CString> = left.iter().take(BATCH).map(|(_, n)| n.clone()).collect();
                 let done = self.apply_batch(cx, &root, &names, deadline);
+                let (batch, rest) = left.split_at(done.len());
                 for ((i, _), o) in batch.iter().zip(done) {
                     out[*i] = o;
                 }
+                left = rest;
             }
         }
         out

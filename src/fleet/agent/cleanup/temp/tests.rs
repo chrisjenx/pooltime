@@ -5,6 +5,7 @@ use crate::fleet::agent::cleanup::open_files;
 use crate::fleet::agent::cleanup::registry::{self, Tier};
 use crate::fleet::agent::config::CleanupMode;
 use crate::fleet::proto::SessionInfo;
+use rustix::fs::FlockOperation;
 use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -351,17 +352,9 @@ fn sockets_pipes_locks_and_checkouts_are_never_touched() {
     f.file("bare/HEAD");
     f.file("bare/refs/x");
     f.file("manifest/Cargo.lock");
-    // Bound by a short relative name elsewhere (socket paths are short), then moved in.
-    let short = tempfile::Builder::new()
-        .prefix("s")
-        .tempdir_in("/tmp")
-        .unwrap();
-    for (i, to) in ["sock", "inner-sock/s"].iter().enumerate() {
-        let s = short.path().join(i.to_string());
-        drop(UnixListener::bind(&s).unwrap());
-        let to = f.root.join(to);
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
-        fs::rename(&s, &to).unwrap();
+    fs::create_dir(f.root.join("inner-sock")).unwrap();
+    for to in ["sock", "inner-sock/s"] {
+        drop(UnixListener::bind(f.root.join(to)).unwrap());
     }
     fs::create_dir(f.root.join("inner-fifo")).unwrap();
     for p in ["fifo", "inner-fifo/p"] {
@@ -574,18 +567,23 @@ fn an_entry_swapped_after_the_plan_is_judged_as_it_is_now() {
 #[test]
 fn what_an_interrupted_pass_left_aside_is_put_back() {
     let f = Fix::new();
-    // No process has this id.
-    let left = format!("{ASIDE}{}-1", i32::MAX);
+    // The agent restarts itself onto an update under the same process id.
+    let left = format!("{ASIDE}{}-1", std::process::id());
     f.recent(&f.file(&format!("{left}/entry/a.txt")));
-    f.file(&format!("{left}/taken"));
-    f.recent(&f.file("taken"));
-    // Another pass that runs now.
-    let running = format!("{ASIDE}{}-1", std::process::id());
-    f.file(&format!("{running}/theirs/a.txt"));
+    f.file(&format!("{left}/taken/old.txt"));
+    f.recent(&f.file("taken/new.txt"));
+    // Another pass that runs now holds its folder locked.
+    let running = f.file(&format!("{ASIDE}1-1/theirs/a.txt"));
+    let folder = fs::File::open(running.ancestors().nth(2).unwrap()).unwrap();
+    rustix::fs::flock(&folder, FlockOperation::LockExclusive).unwrap();
     f.clean();
     assert!(f.root.join("entry/a.txt").exists());
-    assert!(f.root.join(&left).join("taken").exists());
-    assert!(f.root.join(&running).join("theirs/a.txt").exists());
+    assert!(running.exists());
+    // Old, and in no one's way: still never deleted, since its own name says nothing about
+    // what is in it.
+    let ds = f.clean();
+    kept(&ds, &left, "set aside by a cleanup");
+    assert!(f.root.join(&left).join("taken/old.txt").exists());
 }
 
 #[test]
@@ -784,5 +782,141 @@ fn the_rust_tempfile_crates_names_are_not_hidden_things() {
     assert_eq!(of(&ds, ".tmpAb12Cd").0, Action::Removed);
     for n in [".tmpfile", ".tmp-Ab12C", ".tmpAb12Cde"] {
         kept(&ds, n, "hidden");
+    }
+}
+
+#[test]
+fn a_changed_status_alone_keeps_an_entry() {
+    let f = Fix::new();
+    let p = f.file("moved-in.txt");
+    let old = filetime::FileTime::from_system_time(SystemTime::now() - 30 * DAY);
+    filetime::set_file_times(&p, old, old).unwrap();
+    let now = Fix {
+        now: SystemTime::now(),
+        ..f
+    };
+    kept(&now.clean(), "moved-in.txt", "changed in the last 7");
+}
+
+fn root_of(f: &Fix) -> Root {
+    Root::open(&f.root).unwrap()
+}
+
+#[test]
+fn entries_set_aside_go_back_when_the_pass_dies() {
+    let f = Fix::new();
+    f.file("entry/a.txt");
+    let root = root_of(&f);
+    let id = id(&lstat(root.fd.as_fd(), c"entry").unwrap());
+    let mut aside = Aside::new(&root, crate::fsutil::uid()).unwrap();
+    aside.take(c"entry", id).unwrap();
+    assert!(!f.root.join("entry").exists());
+    // Held: a recovery meanwhile leaves it alone.
+    recover(&root, crate::fsutil::uid());
+    assert!(!f.root.join("entry").exists());
+    drop(aside);
+    assert_eq!(f.names(), ["entry"]);
+}
+
+#[test]
+fn an_entry_swapped_just_before_the_move_goes_back() {
+    let f = Fix::new();
+    f.file("entry/a.txt");
+    let root = root_of(&f);
+    let mut aside = Aside::new(&root, crate::fsutil::uid()).unwrap();
+    let got = aside.take(c"entry", (root.id.0, 1));
+    assert_eq!(got, Err(Outcome::Kept(vec!["it changed meanwhile".into()])));
+    drop(aside);
+    assert_eq!(f.names(), ["entry"]);
+}
+
+#[test]
+fn a_folder_swapped_for_a_link_or_another_is_not_opened() {
+    let f = Fix::new();
+    fs::create_dir(f.root.join("real")).unwrap();
+    fs::create_dir(f.root.join("other")).unwrap();
+    symlink(f.root.join("real"), f.root.join("link")).unwrap();
+    let root = root_of(&f);
+    let dir = root.fd.as_fd();
+    let real = lstat(dir, c"real").unwrap();
+    assert!(open_folder(dir, c"real", &real).is_ok());
+    assert!(open_folder(dir, c"link", &real).is_err());
+    assert!(open_folder(dir, c"other", &real).is_err());
+}
+
+#[test]
+fn another_users_files_and_other_devices_stay() {
+    let f = Fix::new();
+    f.file("entry/a.txt");
+    let root = root_of(&f);
+    let open = OpenFiles::default();
+    let look = |uid, dev| Look {
+        now: f.now,
+        min_age: 7 * DAY,
+        uid,
+        dev,
+        open: &open,
+        deadline: Instant::now() + DAY,
+        moved: false,
+    };
+    let uid = crate::fsutil::uid();
+    let see = |uid, dev| look(uid, dev).entry(root.fd.as_fd(), c"entry");
+    assert_eq!(see(uid, root.id.0).unwrap().size.nodes, 2);
+    assert!(see(uid + 1, root.id.0)
+        .unwrap_err()
+        .contains("another user"));
+    assert!(see(uid, root.id.0 + 1).unwrap_err().contains("mount"));
+    assert!(delete(root.fd.as_fd(), c"entry", root.id.0 + 1).is_err());
+    assert!(f.root.join("entry/a.txt").exists());
+}
+
+#[test]
+fn a_mount_inside_keeps_the_entry_and_the_system_lists_them() {
+    let f = Fix::new();
+    let mut open = OpenFiles::default();
+    let root = root_of(&f);
+    open.ids.insert(root.id);
+    let mut used = InUse::new(&f.root, root.id, &[], &quiet(), Ok(open));
+    assert_eq!(used.unknown, None);
+    assert!(
+        used.mounts.contains(&PathBuf::from("/")),
+        "{:?}",
+        used.mounts
+    );
+    assert_eq!(used.why(&f.root, OsStr::new("holds-it")), None);
+    used.mounts.push(f.root.join("holds-it/mnt"));
+    let why = used.why(&f.root, OsStr::new("holds-it")).unwrap();
+    assert!(why.contains("mount"), "{why}");
+}
+
+#[test]
+fn folders_nested_without_end_stay() {
+    let f = Fix::new();
+    f.file(&format!("deep/{}a.txt", "d/".repeat(MAX_DEPTH + 1)));
+    kept(&f.clean(), "deep", "too deep");
+}
+
+#[test]
+fn setup_follows_the_machine_and_its_settings() {
+    use crate::fleet::proto::MachineLocation::{Local, Remote};
+    let home = Path::new("/home/user");
+    let state = Path::new("/home/user/.pooltime/fleet");
+    let mut cfg = AgentConfig::new(
+        "https://fleet.example".into(),
+        "t".into(),
+        "m".into(),
+        "c".into(),
+    );
+    cfg.repos.insert("app".into(), "/tmp/app".into());
+    let setup = |cfg: &AgentConfig| super::setup(cfg, Some(home), vec!["/tmp/p".into()], state);
+    cfg.location = Some(Local);
+    assert_eq!(setup(&cfg), None);
+    cfg.location = Some(Remote);
+    cfg.cleanup.temp_days = 0;
+    let s = setup(&cfg).unwrap();
+    assert_eq!(s.mode, CleanupMode::Report);
+    assert_eq!(s.min_age, DAY, "never less than a day");
+    for p in ["/tmp/p", "/tmp/app", "/home/user", "/home/user/.pooltime"] {
+        assert!(s.keep.contains(&PathBuf::from(p)), "{p}: {:?}", s.keep);
     }
 }

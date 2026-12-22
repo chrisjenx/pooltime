@@ -3251,7 +3251,8 @@ An entry directly in one of them goes only as a whole, and only when all of this
 for everything in it:
 
 - it belongs to this user, and for `temp_days` (7, at least 1) nothing in it was written or changed
-  and no file in it was read (a time in the future counts as recent);
+  (a time in the future counts as recent). A recent read time keeps it too, but reads often leave
+  none: macOS stamps only the first read after a write, and a `noatime` volume none;
 - no process of this user has it open, mapped or as its working folder (by inode, so another name
   of the same file counts), no running process has its name anywhere on its command line, and no
   listed session or transcript written in the last 3 hours works in it;
@@ -3264,17 +3265,20 @@ for everything in it:
   uses (its data, profiles, repos, the home folder).
 
 Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
-everything. Two uses can't be seen: another user's process (root's too) that has a file of this user
-open without naming it, and a program that only remembers a path. On Linux the few processes the
-kernel hides from their own user (`sshd`, `ssh-agent`, `(sd-pam)`) are passed over; any other one
+everything. Three uses can't be seen: another user's process (root's too) that has a file of this
+user open without naming it, a program that only remembers a path, and one that only reads a file
+now and then and closes it again. On Linux the few processes the kernel hides from their own user
+(`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over; any other one
 keeps everything.
 
 To delete, the agent samples the machine again, checks the entry again and moves it into a private
 `.pooltime-cleanup-…` folder beside it, where no path leads any more. Then it samples and checks once
-more, and deletes it from there or puts it back. Links are never followed. If the agent is killed
-in between, a later pass that deletes puts back what was left there. A pass spends at most about a
-minute looking and two deleting; the rest waits for the next one. The cleanup log has one line per
-folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
+more, and deletes it from there or puts it back. Links are never followed. An update waits until
+the pass is done; if the agent is killed in between, the next one puts back what was left there soon
+after it starts, whatever its settings (an entry whose name is taken by then stays in that folder,
+which is never deleted, only counted). A pass spends about a minute looking and two deleting, and a
+little longer to settle what it already moved; the rest waits for the next one. The cleanup log has
+one line per folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
 with the last report's counts, and `pooltime agent cleanup --dry-run` lists every entry.
 
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without

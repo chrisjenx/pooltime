@@ -555,7 +555,7 @@ pub async fn run(
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
-        _ = resource_loop(&cfg, &profiles, &tracker) => {}
+        _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::update_loop(
@@ -2364,7 +2364,12 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
 
 /// Keep the tracker's worktree list and sizes current and run the automatic cleanup. Scans run
 /// on blocking threads so a slow disk never delays a report.
-async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex<Tracker>) {
+async fn resource_loop(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    tracker: &Mutex<Tracker>,
+    updates: &super::update::Shared,
+) {
     let start = Instant::now();
     let mut next_scan = start;
     let mut next_size = start + SIZE_EVERY;
@@ -2389,6 +2394,9 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
         ),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
+    // An earlier agent may have died with temporary files set aside: they go back, whatever the
+    // settings say now.
+    let mut recover_at = Some(next_clean);
     // Every profile's sessions keep their worktrees.
     let clis = || -> Vec<ClaudeCli> {
         profiles
@@ -2512,7 +2520,17 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
             }
             next_scan = Instant::now() + WORKTREE_SCAN_EVERY;
         }
+        if recover_at.is_some_and(|at| Instant::now() >= at) {
+            recover_at = None;
+            let _ = tokio::task::spawn_blocking(cleanup::temp::recover_left).await;
+        }
         if cfg.cleanup.enabled && Instant::now() >= next_clean {
+            // An update restarts the agent: not while entries are set aside.
+            let deletes = opts
+                .temp
+                .as_ref()
+                .is_some_and(|t| t.mode == super::config::CleanupMode::On);
+            let _hold = deletes.then(|| updates.command());
             let sizes = lock(tracker).sizes();
             if let Some(g) = &gh {
                 g.new_pass();

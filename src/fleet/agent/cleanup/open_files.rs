@@ -5,6 +5,12 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::bail;
 
 /// A file whatever its name: device and inode.
 pub type Id = (u64, u64);
@@ -15,18 +21,65 @@ pub struct OpenFiles {
     pub paths: HashSet<PathBuf>,
 }
 
-/// Everything this user's processes hold open now. Blocking.
+/// Listing normally takes a second at most.
+const LIMIT: Duration = Duration::from_secs(40);
+
+/// Everything this user's processes hold open now. Blocking, for [`LIMIT`] at most: asking about
+/// a file on a dead network volume may never return.
 pub fn sample() -> anyhow::Result<OpenFiles> {
-    platform::sample()
+    static STUCK: AtomicUsize = AtomicUsize::new(0);
+    timed(&STUCK, LIMIT, platform::sample)
+}
+
+/// Run `f` on a thread of its own for at most `limit`. One that takes longer is left behind and
+/// counted in `stuck`; until it ends no other is started, so they can't pile up.
+fn timed<T: Send + 'static>(
+    stuck: &'static AtomicUsize,
+    limit: Duration,
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    #[derive(Default)]
+    struct State {
+        done: bool,
+        late: bool,
+    }
+    if stuck.load(Ordering::SeqCst) > 0 {
+        bail!("an earlier look at the open files still hangs");
+    }
+    let state = Arc::new(Mutex::new(State::default()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let theirs = state.clone();
+    std::thread::Builder::new()
+        .name("open-files".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+            let mut s = theirs.lock().unwrap_or_else(|e| e.into_inner());
+            s.done = true;
+            if s.late {
+                stuck.fetch_sub(1, Ordering::SeqCst);
+            }
+        })?;
+    match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Disconnected) => bail!("looking at the open files panicked"),
+        Err(RecvTimeoutError::Timeout) => {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.done {
+                s.late = true;
+                stuck.fetch_add(1, Ordering::SeqCst);
+            }
+            bail!("looking at the open files took too long")
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod platform {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use anyhow::{bail, Context};
+    use anyhow::Context;
 
     use super::*;
 
@@ -38,14 +91,22 @@ mod platform {
         let before = processes(uid)?;
         let (listed, open) = parse(&lsof(uid)?)?;
         let after = processes(uid)?;
-        // A process that ran the whole time and isn't listed: the listing can't be trusted.
-        if let Some(pid) = before
-            .iter()
-            .find(|p| after.contains(*p) && !listed.contains(*p))
-        {
+        if let Some(pid) = missing(&before, &listed, &after) {
             bail!("lsof doesn't list process {pid}");
         }
         Ok(open)
+    }
+
+    /// A process that ran the whole time and isn't listed: the listing can't be trusted.
+    pub(super) fn missing(
+        before: &HashSet<u32>,
+        listed: &HashSet<u32>,
+        after: &HashSet<u32>,
+    ) -> Option<u32> {
+        before
+            .iter()
+            .find(|p| after.contains(*p) && !listed.contains(*p))
+            .copied()
     }
 
     /// This user's processes that aren't zombies.
@@ -145,7 +206,7 @@ mod platform {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
-    use anyhow::{bail, Context};
+    use anyhow::Context;
 
     use super::*;
 
@@ -175,40 +236,93 @@ mod platform {
                 }
                 continue;
             };
-            let Some((name, ours, dead)) = parse_status(&status, uid) else {
+            let Some(st) = parse_status(&status, uid) else {
                 bail!("{}/status is unlike any known one", dir.display());
             };
-            if !ours || dead {
+            if !st.ours {
                 continue;
             }
-            if let Err(e) = read_process(&dir, &mut open) {
+            // The first thread may have ended while others run on: they hold the files then.
+            let dirs = if st.dead {
+                live_threads(&dir, uid)
+            } else {
+                vec![dir.clone()]
+            };
+            for d in dirs {
+                let Err(e) = read_process(&d, &mut open) else {
+                    continue;
+                };
                 // It ended meanwhile, or is ending.
-                let gone = std::fs::read_to_string(dir.join("status"))
+                let gone = std::fs::read_to_string(d.join("status"))
                     .ok()
                     .and_then(|s| parse_status(&s, uid))
-                    .is_none_or(|(_, _, dead)| dead);
-                if !gone && !HIDDEN_OK.contains(&name.as_str()) {
-                    return Err(e).with_context(|| format!("process {name:?} can't be read"));
+                    .is_none_or(|s| s.dead);
+                let gone = gone && live_threads(&dir, uid).is_empty();
+                if !gone && !HIDDEN_OK.contains(&st.name.as_str()) && !user_manager(&dir, &st, uid)
+                {
+                    return Err(e).with_context(|| format!("process {:?} can't be read", st.name));
                 }
             }
         }
         Ok(open)
     }
 
-    /// A process' name, whether it is `uid`'s (its real or effective user), and whether it is
-    /// only a zombie, from `/proc/<pid>/status`.
-    pub(super) fn parse_status(text: &str, uid: u32) -> Option<(String, bool, bool)> {
+    /// What `/proc/<pid>/status` says.
+    #[derive(Debug, PartialEq)]
+    pub(super) struct Status {
+        pub name: String,
+        /// This user's: its real or effective one.
+        pub ours: bool,
+        /// Only a zombie.
+        pub dead: bool,
+        pub parent: u32,
+    }
+
+    pub(super) fn parse_status(text: &str, uid: u32) -> Option<Status> {
         let field = |name: &str| {
             text.lines()
                 .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
                 .map(str::trim)
         };
-        let ours = field("Uid")?
-            .split_whitespace()
-            .take(2)
-            .any(|u| u.parse() == Ok(uid));
-        let dead = field("State")?.starts_with(['Z', 'X']);
-        Some((field("Name")?.to_owned(), ours, dead))
+        Some(Status {
+            name: field("Name")?.to_owned(),
+            ours: field("Uid")?
+                .split_whitespace()
+                .take(2)
+                .any(|u| u.parse() == Ok(uid)),
+            dead: field("State")?.starts_with(['Z', 'X']),
+            parent: field("PPid")?.parse().ok()?,
+        })
+    }
+
+    /// The threads of the process at `dir` that still run.
+    fn live_threads(dir: &Path, uid: u32) -> Vec<PathBuf> {
+        std::fs::read_dir(dir.join("task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|t| t.path())
+            .filter(|t| {
+                std::fs::read_to_string(t.join("status"))
+                    .ok()
+                    .and_then(|s| parse_status(&s, uid))
+                    .is_some_and(|s| !s.dead)
+            })
+            .collect()
+    }
+
+    /// systemd's manager for this user, which systemd gives a capability that hides it. It runs
+    /// services, each a process of its own, and keeps no files in a temporary folder itself.
+    /// Known by where the system put it, not by its name alone.
+    fn user_manager(dir: &Path, st: &Status, uid: u32) -> bool {
+        st.name == "systemd"
+            && st.parent == 1
+            && std::fs::read_to_string(dir.join("cgroup")).is_ok_and(|c| in_manager_cgroup(&c, uid))
+    }
+
+    pub(super) fn in_manager_cgroup(text: &str, uid: u32) -> bool {
+        let end = format!("/user@{uid}.service/init.scope");
+        text.lines().any(|l| l.ends_with(&end))
     }
 
     fn read_process(dir: &Path, open: &mut OpenFiles) -> std::io::Result<()> {
@@ -279,6 +393,34 @@ mod tests {
         assert!(!sample().unwrap().ids.contains(&(m.dev(), m.ino())));
     }
 
+    #[test]
+    fn a_look_that_hangs_is_given_up_and_not_started_twice() {
+        static STUCK: AtomicUsize = AtomicUsize::new(0);
+        let (free, wait) = std::sync::mpsc::channel::<()>();
+        let soon = Duration::from_millis(20);
+        assert!(timed(&STUCK, soon, move || Ok(wait.recv().is_ok())).is_err());
+        assert!(timed(&STUCK, LIMIT, || Ok(())).is_err(), "one still hangs");
+        free.send(()).unwrap();
+        while STUCK.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(timed(&STUCK, LIMIT, || Ok(())).is_ok());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_process_lsof_leaves_out_is_noticed() {
+        let set = |v: &[u32]| v.iter().copied().collect::<HashSet<_>>();
+        assert_eq!(
+            platform::missing(&set(&[1, 2]), &set(&[1]), &set(&[1, 2])),
+            Some(2)
+        );
+        assert_eq!(
+            platform::missing(&set(&[1, 2]), &set(&[1]), &set(&[1])),
+            None
+        );
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn lsof_output() {
@@ -296,16 +438,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn proc_lines() {
-        let status = "Name:\tsleep\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n";
-        assert_eq!(
-            platform::parse_status(status, 1000),
-            Some(("sleep".into(), true, false))
-        );
-        assert_eq!(
-            platform::parse_status(status, 5),
-            Some(("sleep".into(), false, false))
-        );
+        let status = "Name:\tsleep\nState:\tS (sleeping)\nPPid:\t7\nUid:\t1000\t1000\t1000\t1000\n";
+        let st = platform::parse_status(status, 1000).unwrap();
+        assert!(st.ours && !st.dead && st.name == "sleep" && st.parent == 7);
+        assert!(!platform::parse_status(status, 5).unwrap().ours);
         assert_eq!(platform::parse_status("", 5), None);
+        let cgroup = "0::/user.slice/user-5.slice/user@5.service/init.scope\n";
+        assert!(platform::in_manager_cgroup(cgroup, 5));
+        assert!(!platform::in_manager_cgroup(cgroup, 55));
+        assert!(!platform::in_manager_cgroup("0::/user.slice/x.scope\n", 5));
         assert_eq!(
             platform::parse_map("7f00-7f01 r--p 00000000 08:01 77    /tmp/a b.so"),
             Some(((libc::makedev(8, 1), 77), PathBuf::from("/tmp/a b.so")))
