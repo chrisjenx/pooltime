@@ -2499,7 +2499,7 @@ still asks y/n. A design call is one about something seen (a layout, a colour, a
 is a product call.
 
 **An answer you pick by its number** (not the suggestion) asks y/n when its own words hit the keyword
-screen, or when it only says yes ("Yes", "Go ahead", "OK", "Do it") and the question hits the screen:
+screen, or when it only says yes ("Yes", "Go ahead", "OK", "Do it", "Yes, as planned", "Sounds good") and the question hits the screen:
 "Yes" to "Shall I deploy it now?" asks, "Not yet" doesn't. An answer that declines or waits is never asked
 about for what the question names. This holds for an item you always decide too, on the page and on the
 card alike.

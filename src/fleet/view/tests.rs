@@ -8077,8 +8077,17 @@ mod assistant {
                 (a.assistant.confirming(), a)
             };
             for card in [false, true] {
-                for yes in ["Yes", "Yes, go ahead", "OK", "Do it", "Go for it", "Now"] {
-                    let all = [yes, "Not yet", "Wait until Monday", "No, leave it"];
+                for yes in [
+                    "Yes",
+                    "Yes, go ahead",
+                    "OK",
+                    "Do it",
+                    "Go for it",
+                    "Now",
+                    "Yes, as planned",
+                    "Sounds good",
+                ] {
+                    let all = [yes, "Not yet", "Yes, but wait", "No, leave it"];
                     let (asks, a) = send("Shall I deploy it now?", &all, '1', card);
                     assert!(asks, "{yes}, card: {card}");
                     let text = lines_of(&a, 120, 40).pop().unwrap();

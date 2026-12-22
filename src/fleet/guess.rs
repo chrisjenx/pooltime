@@ -333,10 +333,36 @@ pub(crate) fn bare_yes(reply: &str) -> bool {
         "start",
         "begin",
         "run",
+        "planned",
+        "sounds",
+        "looks",
+        "works",
     ];
     const WITH_IT: &[&str] = &[
-        "ahead", "it", "that", "this", "so", "please", "on", "to", "and", "all", "right", "for",
-        "let", "lets", "s", "of", "course",
+        "ahead",
+        "it",
+        "that",
+        "this",
+        "so",
+        "please",
+        "on",
+        "to",
+        "and",
+        "all",
+        "right",
+        "for",
+        "let",
+        "lets",
+        "s",
+        "of",
+        "course",
+        "as",
+        "you",
+        "said",
+        "suggested",
+        "proposed",
+        "by",
+        "with",
     ];
     let words: Vec<String> = reply
         .split(|c: char| !c.is_alphanumeric())
@@ -345,7 +371,11 @@ pub(crate) fn bare_yes(reply: &str) -> bool {
         .collect();
     let is = |of: &[&str], w: &String| of.contains(&w.as_str());
     (words.iter().any(|w| is(YES, w)) || words == ["all", "right"] || words == ["of", "course"])
-        && words.iter().all(|w| is(YES, w) || is(WITH_IT, w))
+        && words.iter().enumerate().all(|(n, w)| {
+            // "Fine by me" says yes; "Let me do it" doesn't.
+            let to_me = w == "me" && n > 0 && is(&["by", "for", "to", "with"], &words[n - 1]);
+            to_me || is(YES, w) || is(WITH_IT, w)
+        })
 }
 
 /// Whether `text` reads as approving what was shown, or as asking to.
@@ -771,11 +801,32 @@ mod tests {
             "Yes, let's do it",
             "Yes, let\u{2019}s do it",
             "Yes, start",
+            "Yes, as planned",
+            "As planned",
+            "Yes, as you said",
+            "Yes, do as you suggested",
+            "Sounds good",
+            "Sounds good to me",
+            "Looks good",
+            "Looks right",
+            "Works for me",
+            "That works",
+            "Fine by me",
         ] {
             of.reply = yes;
             assert!(barred(&of).is_some(), "{yes}");
         }
-        for other in ["Keep the red one", "Not now", "Right", "No"] {
+        for other in [
+            "Keep the red one",
+            "Not now",
+            "Right",
+            "No",
+            "Yes, but wait",
+            "Looks wrong",
+            "Sounds good, but not yet",
+            "Let me do it",
+            "Not as planned",
+        ] {
             of.reply = other;
             assert_eq!(barred(&of), None, "{other}");
         }

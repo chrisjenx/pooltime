@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::repo_project;
 use crate::config::{Care, Level};
-use crate::fleet::proto::{Confidence, ItemBrief, JudgeExample, StallKind};
+use crate::fleet::proto::{BriefPart, Confidence, ItemBrief, JudgeExample, StallKind};
 
 /// Longest reason copied into a `decisions.md` line.
 const REASON_MAX: usize = 160;
@@ -195,9 +195,11 @@ fn agreed_to_guess(i: &Item) -> bool {
             .as_deref()
             .is_some_and(|r| answer_key(r) == said);
     // A reply built of several answers: "Colour: green. Size: large."
-    let part = b.parts.iter().filter(|p| p.guessed()).any(|p| {
+    let labels = BriefPart::labels(&b.parts);
+    let mut guessed = b.parts.iter().zip(&labels).filter(|(p, _)| p.guessed());
+    let part = guessed.any(|(p, label)| {
         let pick = p.pick.and_then(|n| p.options.get(n));
-        pick.is_some_and(|o| said.contains(&answer_key(&format!("{}: {o}", p.label))))
+        pick.is_some_and(|o| said.contains(&answer_key(&format!("{label}: {o}"))))
     });
     whole || part
 }
@@ -1978,11 +1980,24 @@ pub(crate) mod tests {
         // Their own pick, or their own words, are theirs.
         assert_eq!(answered(&whole, "The blue one"), "answered");
         assert_eq!(answered(&several, "Colour: blue. Trim: red."), "answered");
+        // As the reply was built: under the question's own words where two labels are the same.
+        let ask = |ask: &str, pick| BriefPart {
+            ask: ask.into(),
+            ..part(if pick == Some(0) { "Page" } else { "page" }, pick)
+        };
+        let twins = ItemBrief {
+            parts: vec![ask("Which cover?", Some(0)), ask("Which back?", None)],
+            ..ItemBrief::default()
+        };
+        let labels = BriefPart::labels(&twins.parts);
+        let said = |a: &str, b: &str| format!("{}: {a}. {}: {b}.", labels[0], labels[1]);
+        assert_eq!(answered(&twins, &said("Red", "Blue")), AGREED_GUESS);
+        assert_eq!(answered(&twins, &said("Blue", "Red")), "answered");
         let shown = s
             .judge_examples("default", "o/shop-app", StallKind::Question, 0, 100)
             .unwrap();
         let agreed = shown.iter().filter(|e| e.owner == AGREED_GUESS).count();
-        assert_eq!((shown.len(), agreed), (6, 4));
+        assert_eq!((shown.len(), agreed), (6, 3));
         assert_eq!(
             s.figures("default", "o/shop-app", 0).unwrap(),
             Figures::default()
