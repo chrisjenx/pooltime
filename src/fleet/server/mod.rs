@@ -989,6 +989,7 @@ impl FleetState {
                 | Command::Rewind { dry_run: true, .. }
                 | Command::Judge { .. }
                 | Command::Compare { .. }
+                | Command::Summarise { .. }
                 | Command::Peers { .. }
                 | Command::PeerDeliver { .. }
         );

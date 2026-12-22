@@ -1422,13 +1422,22 @@ impl App {
         let least = if !wide || height < SHORT { 2 } else { 1 };
         let mut blocks = Vec::new();
         // The two lines of each without the room between them come before one line each.
-        let forms = [(0, true), (0, false), (1, true), (2, true)];
-        for (form, airy) in forms {
+        // Of the two lines on where the project stands, what moves goes before the decisions lose
+        // theirs, and where it stands before one is out of sight.
+        let forms = [
+            (0, true, 2),
+            (0, false, 2),
+            (0, false, 1),
+            (1, true, 1),
+            (1, true, 0),
+            (2, true, 0),
+        ];
+        for (form, airy, lines) in forms {
             if form > least || (form == 0 && !wide) {
                 continue;
             }
             d = Drawn::default();
-            self.page_head(&mut d, h, width, form, now_ms);
+            self.page_head(&mut d, h, width, (form, lines), now_ms);
             blocks = self.page_blocks(width, form, now_ms, now);
             if !airy {
                 let decision = |b: &Block| matches!(b.sel, Some(Sel::Item(_)));
@@ -1514,8 +1523,16 @@ impl App {
         d
     }
 
-    /// The title, the facts and the heading of the decisions.
-    fn page_head(&self, d: &mut Drawn, h: &Has, width: usize, form: u8, now_ms: u64) {
+    /// The title, the facts (or the first `lines` of where the project stands) and the heading of
+    /// the decisions.
+    fn page_head(
+        &self,
+        d: &mut Drawn,
+        h: &Has,
+        width: usize,
+        (form, lines): (u8, usize),
+        now_ms: u64,
+    ) {
         let Some(p) = &self.assistant.page else {
             return;
         };
@@ -1626,55 +1643,24 @@ impl App {
             ),
             None,
         );
-        let fact = |l: &str, text: String| {
-            Line::styled(
-                format!(" {}{}", pad(l, 10), clip(&text, edge.saturating_sub(11))),
-                grey,
-            )
-        };
-        let mut said: Vec<String> = Vec::new();
-        for (n, one, many) in [
-            (t.waits, "waits on you", "wait on you"),
-            (t.unpicked, "not picked up yet", "not picked up yet"),
-            (t.working, "working", "working"),
-            (t.idle, "idle", "idle"),
-            (t.scheduled, "scheduled", "scheduled"),
-            (t.done, "done", "done"),
-        ] {
-            if n > 0 {
-                said.push(format!("{n} {}", if n == 1 { one } else { many }));
-            }
-        }
-        let sessions = if t.total == 0 {
-            "none online".to_owned()
-        } else {
-            format!("{}: {}", t.total, said.join(" · "))
-        };
-        d.line(fact("Sessions", sessions), None);
-        let mut prs: Vec<PrInfo> = Vec::new();
-        for s in &h.sessions {
-            for pr in Open::of(s).prs {
-                if !prs.iter().any(|x| x.url == pr.url) {
-                    prs.push(pr);
-                }
-            }
-        }
-        prs.sort_by_key(|p| p.number);
-        if !prs.is_empty() {
-            let text: Vec<String> = prs
-                .iter()
-                .map(|p| match checks_short(p) {
-                    Some(c) if !is_draft(p) => format!("#{} {}, {c}", p.number, pr_state(p)),
-                    _ => format!("#{} {}", p.number, pr_state(p)),
-                })
-                .collect();
-            d.line(
-                fact("Open", fit_parts(&text, edge.saturating_sub(11))),
-                None,
-            );
-        }
-        d.line(Line::raw(""), None);
         let settled = open.is_empty();
+        let key = (p.profile.clone(), p.project.clone());
+        // A narrow page has the facts: the sentence is on the first screen.
+        let standing = self.standing_of(&key, h, now_ms).filter(|_| wide);
+        match standing {
+            // The rule above is room enough.
+            Some(_) if lines == 0 => {}
+            Some(s) => {
+                for l in s.page_lines(edge, lines) {
+                    d.line(l, None);
+                }
+                d.line(Line::raw(""), None);
+            }
+            None => {
+                page_facts(d, h, edge);
+                d.line(Line::raw(""), None);
+            }
+        }
         if p.order.is_empty() {
             return;
         }
@@ -2410,6 +2396,56 @@ impl App {
         out.lines.truncate(height);
         out.links.retain(|l| l.line < height);
         Some(out)
+    }
+}
+
+/// How the project's sessions stand and its open pull requests, a line each.
+fn page_facts(d: &mut Drawn, h: &Has, edge: usize) {
+    let grey = Style::new().fg(GREY);
+    let t = h.tally();
+    let fact = |l: &str, text: String| {
+        Line::styled(
+            format!(" {}{}", pad(l, 10), clip(&text, edge.saturating_sub(11))),
+            grey,
+        )
+    };
+    let mut said: Vec<String> = Vec::new();
+    for (n, one, many) in [
+        (t.waits, "waits on you", "wait on you"),
+        (t.unpicked, "not picked up yet", "not picked up yet"),
+        (t.working, "working", "working"),
+        (t.idle, "idle", "idle"),
+        (t.scheduled, "scheduled", "scheduled"),
+        (t.done, "done", "done"),
+    ] {
+        if n > 0 {
+            said.push(format!("{n} {}", if n == 1 { one } else { many }));
+        }
+    }
+    let sessions = if t.total == 0 {
+        "none online".to_owned()
+    } else {
+        format!("{}: {}", t.total, said.join(" · "))
+    };
+    d.line(fact("Sessions", sessions), None);
+    let mut prs: Vec<PrInfo> = Vec::new();
+    for s in &h.sessions {
+        for pr in Open::of(s).prs {
+            if !prs.iter().any(|x| x.url == pr.url) {
+                prs.push(pr);
+            }
+        }
+    }
+    prs.sort_by_key(|p| p.number);
+    if !prs.is_empty() {
+        let text: Vec<String> = prs
+            .iter()
+            .map(|p| match checks_short(p) {
+                Some(c) if !is_draft(p) => format!("#{} {}, {c}", p.number, pr_state(p)),
+                _ => format!("#{} {}", p.number, pr_state(p)),
+            })
+            .collect();
+        d.line(fact("PRs", fit_parts(&text, edge.saturating_sub(11))), None);
     }
 }
 

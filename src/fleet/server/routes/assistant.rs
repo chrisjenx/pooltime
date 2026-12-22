@@ -27,7 +27,9 @@ use time::OffsetDateTime;
 
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot, StallKind};
+use crate::fleet::proto::{
+    Command, FleetSession, ProjectSummary, ReportAnswer, Snapshot, StallKind,
+};
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::run::{figures_since, shown_question, JUDGE_SLACK};
@@ -133,30 +135,11 @@ fn item_id(raw: &str) -> Result<i64, ApiError> {
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "the item id must be a number"))
 }
 
-/// The item with its in-memory text when its profile keeps none in the db.
-fn with_text(a: &Assistant, mut item: Item) -> Item {
-    if item.text_stored {
-        return item;
-    }
-    if let Some(t) = a.item_text(item.id) {
-        item.name = t.name;
-        item.question = t.question;
-        item.steps = t.steps;
-        item.suggested_answers = t.suggested_answers;
-        item.reply = t.reply;
-        item.reason = t.reason;
-        item.precedent = t.precedent;
-        item.decision_key = t.decision_key;
-        item.brief = t.brief;
-    }
-    item
-}
-
-/// The item as views get it: [`with_text`], under its repo's project. One made before
+/// The item as views get it: [`Assistant::with_text`], under its repo's project. One made before
 /// sessions were filed by repo names its worktree or folder, and a level or care set from it
 /// would land on a project no session uses, not on the repo's row.
 fn shown(a: &Assistant, item: Item) -> Item {
-    let mut item = with_text(a, item);
+    let mut item = a.with_text(item);
     item.project = repo_project(&item.project);
     item
 }
@@ -819,7 +802,7 @@ pub(super) async fn before_owner_reply(
         );
         return None;
     }
-    let mut item = with_text(a, item);
+    let mut item = a.with_text(item);
     if item.question.as_deref().is_none_or(|q| q.trim().is_empty()) {
         // In memory only: a profile that keeps no text after a restart.
         item.question = shown_question(&s, &peek, item.stall);
@@ -1201,6 +1184,15 @@ struct ProjectView {
     suggestion: Option<Suggestion>,
     /// Its sessions online now.
     sessions: u32,
+    /// Where it stands and what moves in it, as a model wrote it; absent without a summary.
+    #[serde(flatten)]
+    summary: ProjectSummary,
+    /// When what that was written from was read (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_at: Option<u64>,
+    /// Something it would say changed since.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    summary_stale: bool,
 }
 
 /// Every project with a session online or a setting, per profile.
@@ -1231,27 +1223,43 @@ fn project_views(
     snap: &Snapshot,
     filter: &Option<String>,
 ) -> anyhow::Result<Vec<ProjectView>> {
-    let mut seen: BTreeMap<(String, String), (ProfilePolicy, u32)> = BTreeMap::new();
+    let settings: HashMap<Scope, Setting> = a.store().settings()?.into_iter().collect();
+    let level_of = |policy: &ProfilePolicy, project: &str| {
+        let scope = Scope::Project {
+            profile: policy.profile.clone(),
+            project: project.to_owned(),
+        };
+        levels::resolve(None, settings.get(&scope), policy, false).0
+    };
+    // And whether a model may run on it: for one of the accounts, where two share the name.
+    let mut seen: BTreeMap<(String, String), (ProfilePolicy, u32, bool)> = BTreeMap::new();
     for s in &snap.sessions {
         if s.info.project.is_empty() {
             continue;
         }
         let policy = a.policy_for(s, snap);
-        seen.entry((policy.profile.clone(), repo_project(&s.info.project)))
-            .or_insert((policy, 0))
-            .1 += 1;
+        let project = repo_project(&s.info.project);
+        let judges = level_of(&policy, &project).judges();
+        let row = seen
+            .entry((policy.profile.clone(), project))
+            .or_insert((policy, 0, false));
+        row.1 += 1;
+        row.2 |= judges;
     }
-    let settings: HashMap<Scope, Setting> = a.store().settings()?.into_iter().collect();
     for scope in settings.keys() {
         if let Scope::Project { profile, project } = scope {
             seen.entry((profile.clone(), project.clone()))
-                .or_insert_with(|| (profile_policy(a, snap, profile), 0));
+                .or_insert_with(|| {
+                    let policy = profile_policy(a, snap, profile);
+                    let judges = level_of(&policy, project).judges();
+                    (policy, 0, judges)
+                });
         }
     }
     let now = now_ms();
     seen.into_iter()
         .filter(|((profile, _), _)| kept(filter, profile))
-        .map(|((profile, project), (policy, sessions))| {
+        .map(|((profile, project), (policy, sessions, judges))| {
             let setting = settings.get(&Scope::Project {
                 profile: profile.clone(),
                 project: project.clone(),
@@ -1261,6 +1269,11 @@ fn project_views(
                 project_suggestion(a.store(), &profile, &project, setting, &policy, now)?;
             let noted = noted(a.store(), &profile, &project)?;
             let suggestion = suggestion.filter(|s| levels::shown(noted.as_ref(), *s, &figures));
+            // Lowered to a level that runs no model, it shows none of what one wrote.
+            let standing = a
+                .standing(&profile, &project)
+                .filter(|s| judges && s.text.is_some())
+                .unwrap_or_default();
             Ok(ProjectView {
                 profile,
                 project,
@@ -1272,6 +1285,9 @@ fn project_views(
                 figures,
                 suggestion,
                 sessions,
+                summary_at: standing.text.is_some().then_some(standing.at),
+                summary_stale: standing.stale,
+                summary: standing.text.unwrap_or_default(),
             })
         })
         .collect()
@@ -4620,5 +4636,87 @@ mod tests {
         assert!(log
             .iter()
             .any(|e| e.kind == "suggestion_dismissed" && e.by_owner));
+    }
+
+    #[tokio::test]
+    async fn projects_carry_the_summary() {
+        use crate::fleet::proto::ProjectSummary;
+        use crate::fleet::server::assistant::Standing;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let view = token(&state, Role::View, "laptop");
+        let key = |p: &str| ("default".to_owned(), p.to_owned());
+        for (p, level) in [("o/shop", Level::Shadow), ("o/site", Level::Watch)] {
+            let scope = Scope::Project {
+                profile: "default".into(),
+                project: p.into(),
+            };
+            let set = Setting {
+                level: Some(level),
+                care: None,
+                set_at: 1,
+            };
+            a(&state).store().set(&scope, &set).unwrap();
+            let standing = Standing {
+                text: Some(ProjectSummary {
+                    overall: Some("The cart waits on you.".into()),
+                    moving: None,
+                }),
+                at: 77,
+                stale: true,
+            };
+            a(&state).keep_standing(key(p), standing);
+        }
+        let (status, v) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let row = |p: &str| {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["project"] == p)
+                .unwrap()
+                .clone()
+        };
+        let shop = row("o/shop");
+        assert_eq!(shop["overall"], "The cart waits on you.");
+        assert_eq!(
+            (&shop["summary_at"], &shop["summary_stale"]),
+            (&json!(77), &json!(true))
+        );
+        assert!(shop.get("moving").is_none());
+        // Nor does an account under the same name that is kept out hide what is said of the
+        // other, whichever is listed first.
+        for (m, pooled) in [("a", false), ("b", true), ("c", false)] {
+            let r = crate::fleet::proto::MachineReport {
+                machine: m.into(),
+                profiles: vec![crate::fleet::proto::ProfileInfo {
+                    id: "default".into(),
+                    default: true,
+                    pooled,
+                    ..Default::default()
+                }],
+                sessions: vec![crate::fleet::proto::SessionInfo {
+                    session_id: m.into(),
+                    project: "o/shop".into(),
+                    profile: Some("default".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let now = std::time::Instant::now();
+            state.registry().report(m, r, now);
+        }
+        let (_, two) = send(&state, "GET", "/fleet/v1/assistant/projects", &view, None).await;
+        let rows = two.as_array().unwrap();
+        let shop = rows.iter().find(|r| r["project"] == "o/shop").unwrap();
+        assert_eq!(
+            (&shop["sessions"], &shop["summary_at"]),
+            (&json!(3), &json!(77))
+        );
+        // At a level that runs no model there is none, and an older view sees the row it knows.
+        let site = row("o/site");
+        for f in ["overall", "moving", "summary_at", "summary_stale"] {
+            assert!(site.get(f).is_none(), "{f}");
+        }
     }
 }

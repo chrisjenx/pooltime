@@ -676,6 +676,8 @@ pub struct AssistantCfg {
     pub allowance: f64,
     /// Judge and compare runs per profile per day.
     pub daily_judge_cap: u32,
+    /// Project summaries per profile per day, counted apart from the judge's runs. 0: none.
+    pub daily_summary_cap: u32,
     /// Model for routine stalls (care `strict` uses the profile's default model instead).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routine_model: Option<String>,
@@ -700,6 +702,7 @@ impl Default for AssistantCfg {
             owner_quiet: SECS(600),
             allowance: 0.15,
             daily_judge_cap: 100,
+            daily_summary_cap: 60,
             routine_model: Some("sonnet".into()),
             judge_timeout: SECS(600),
             buried_scan_every: SECS(300),
@@ -726,6 +729,8 @@ pub struct ProfileCfg {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daily_judge_cap: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_summary_cap: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub routine_model: Option<String>,
 }
 
@@ -740,6 +745,7 @@ pub struct ProfilePolicy {
     pub default_care: Care,
     pub store_text: bool,
     pub daily_judge_cap: u32,
+    pub daily_summary_cap: u32,
     pub routine_model: Option<String>,
 }
 
@@ -780,6 +786,9 @@ impl AssistantCfg {
             daily_judge_cap: own
                 .and_then(|p| p.daily_judge_cap)
                 .unwrap_or(self.daily_judge_cap),
+            daily_summary_cap: own
+                .and_then(|p| p.daily_summary_cap)
+                .unwrap_or(self.daily_summary_cap),
             routine_model: own
                 .and_then(|p| p.routine_model.clone())
                 .or_else(|| self.routine_model.clone()),
@@ -1406,6 +1415,7 @@ mod tests {
         assert_eq!(c.owner_quiet, Duration::from_secs(600));
         assert_eq!(c.allowance, 0.15);
         assert_eq!(c.daily_judge_cap, 100);
+        assert_eq!(c.daily_summary_cap, 60);
         assert_eq!(c.routine_model.as_deref(), Some("sonnet"));
         assert_eq!(c.judge_timeout, Duration::from_secs(600));
         assert_eq!(c.buried_scan_every, Duration::from_secs(300));
@@ -1465,6 +1475,7 @@ mod tests {
             max_level = "autopilot"
             default_care = "strict"
             daily_judge_cap = 300
+            daily_summary_cap = 5
         "#,
         )
         .unwrap();
@@ -1479,6 +1490,9 @@ mod tests {
             (w.max_level, w.default_care, w.daily_judge_cap),
             (Level::Autopilot, Care::Strict, 300)
         );
+        assert_eq!(w.daily_summary_cap, 5);
+        let p = f.assistant.policy(Some("default"), true);
+        assert_eq!((p.daily_judge_cap, p.daily_summary_cap), (100, 60));
         assert!(!w.store_text); // not set: off for a profile outside the pool
     }
 

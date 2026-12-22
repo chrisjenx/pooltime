@@ -557,7 +557,7 @@ pub async fn run(
         _ = peers_task => {}
         _ = resource_loop(&cfg, &profiles, &tracker) => {}
         // Writes only ever go to the default profile.
-        _ = share_loop(&cfg, profiles.default(), Some(&link), &tracker, peers.as_ref()) => {}
+        _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::update_loop(
             cfg.auto_update,
             updates.clone(),
@@ -1049,15 +1049,17 @@ fn start_session_watches(
 
 /// Keep the shared Claude Code files linked and in step, through a mounted folder or the fleet
 /// server, and the fleet server's secrets in the settings. Never returns. Only the default
-/// profile is ever linked, synced, given secrets or plugins; the others are only read. `link`
-/// is the fleet server (`None` in tests that use the folder only).
+/// profile is ever linked, synced, given secrets or plugins; the others are only read, except
+/// that one using the pool has its guard rules kept current (`guard_rules`). `link` is the
+/// fleet server (`None` in tests that use the folder only).
 async fn share_loop(
     cfg: &AgentConfig,
-    default: &super::profiles::ProfileCli,
+    profiles: &super::profiles::ProfileSet,
     link: Option<&Link>,
     tracker: &Mutex<Tracker>,
     peers: Option<&Arc<super::peers::PeerManager>>,
 ) {
+    let default = profiles.default();
     let cli = &default.cli;
     // The fleet dir, where the pinned certificate lives (or would, under system trust).
     let state_dir = state_dir(cfg);
@@ -1130,6 +1132,8 @@ async fn share_loop(
     let mut next_repo_lines = Instant::now();
     let mut next_login = Instant::now();
     let mut login_said: Option<super::secrets_login::Said> = None;
+    let mut next_guard = Instant::now();
+    let mut guard_said: HashMap<String, String> = HashMap::new();
     // The settings as last read: repos added since the agent started count at once.
     let mut fresh = cfg.clone();
     loop {
@@ -1501,6 +1505,16 @@ async fn share_loop(
         } else {
             None
         };
+        // Right after a pass that reached the others (or with nothing shared): the settings,
+        // and what they say was offered, are then the fleet's latest.
+        let in_step = match &status {
+            Some(st) => st.online && st.error.is_none(),
+            None => !current.enabled() && !current.server,
+        };
+        if in_step && Instant::now() >= next_guard {
+            next_guard = Instant::now() + SECRETS_EVERY;
+            keep_guard_rules(&fresh, profiles.all(), &state_dir, &mut guard_said).await;
+        }
         if let Some(st) = status {
             let now = (st.conflicts.len(), st.problems.len(), st.online);
             if reported != Some(now) {
@@ -1534,6 +1548,61 @@ async fn share_loop(
             lock(tracker).set_share(st);
         }
         tokio::time::sleep(SHARE_EVERY).await;
+    }
+}
+
+/// Bring the guard rules up to date in the profiles kept current (`guard_rules`). `said`: each
+/// profile's last failure, logged once.
+async fn keep_guard_rules(
+    cfg: &AgentConfig,
+    profiles: &[super::profiles::ProfileCli],
+    state_dir: &Path,
+    said: &mut HashMap<String, String>,
+) {
+    use crate::secrets::guard;
+    let home = state_dir
+        .parent()
+        .map_or_else(|| crate::config::Paths::resolve().home, Path::to_path_buf);
+    let (cfg, all) = (cfg.clone(), profiles.to_vec());
+    let done = tokio::task::spawn_blocking(move || {
+        let endpoints = super::guard_rules::endpoints(&cfg, &home);
+        let paths = crate::config::Paths::under(&home);
+        let machines = crate::cli::ssh::known_machines(&paths);
+        let locals = crate::cli::ssh::known_locals(&paths);
+        let fleet = guard::Fleet {
+            machines: &machines,
+            locals: locals.as_deref(),
+        };
+        let by = guard::By {
+            machine: &cfg.machine,
+            version: env!("CARGO_PKG_VERSION"),
+            now: time::OffsetDateTime::now_utc(),
+        };
+        all.iter()
+            .filter(|p| super::guard_rules::kept(&p.dir, p.default, &endpoints))
+            .map(|p| {
+                let file = p.dir.join("settings.json");
+                (p.id.clone(), guard::refresh_file(&file, &fleet, &by))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    for (id, r) in done.unwrap_or_default() {
+        match r {
+            Ok(done) => {
+                said.remove(&id);
+                if let Some(l) = done.said {
+                    tracing::info!("guard rules in {id}: {l}");
+                }
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if said.get(&id) != Some(&e) {
+                    tracing::warn!("guard rules in {id}: not brought up to date: {e}");
+                    said.insert(id, e);
+                }
+            }
+        }
     }
 }
 
@@ -2636,6 +2705,8 @@ async fn read_bounded<T: Send + 'static>(
 
 /// Concurrent judge and compare runs on this machine.
 static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// The same for project summaries, so that a judge never waits for one.
+static SUMMARY_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// How long a file read reuses the session list and a session's transcript path: an HTML page's
 /// assets come in a burst, and each would otherwise run `claude agents --json --all`.
@@ -2918,6 +2989,10 @@ async fn run_command(
         // Model runs take minutes: their own few at a time, so they never hold up the reads.
         command @ (Command::Judge { .. } | Command::Compare { .. }) => {
             let _permit = JUDGE_RUNS.acquire().await;
+            handle(cfg, profiles, command).await
+        }
+        command @ Command::Summarise { .. } => {
+            let _permit = SUMMARY_RUNS.acquire().await;
             handle(cfg, profiles, command).await
         }
         command => handle(cfg, profiles, command).await,
@@ -3788,6 +3863,33 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Summarise {
+            profile,
+            project,
+            input,
+            model,
+            timeout_secs,
+        } => {
+            // In the profile it names or not at all: another one is another tenant.
+            let p = profiles
+                .get(profile)
+                .filter(|p| p.dir.is_dir())
+                .ok_or_else(|| anyhow!("profile {profile} isn't served on {}", cfg.machine))?;
+            let summary = super::summarise::summarise(
+                &p.cli,
+                &judge::work_dir(&state_dir(cfg)),
+                project,
+                input,
+                model.as_deref(),
+                judge::run_timeout(*timeout_secs),
+            )
+            .await?;
+            Ok(CommandResult {
+                ok: true,
+                summary: Some(summary),
+                ..Default::default()
+            })
+        }
         Command::Compare {
             session_id,
             question,
@@ -3885,6 +3987,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
+        | Command::Summarise { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -3930,6 +4033,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
+        | Command::Summarise { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -3954,6 +4058,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Rewind { dry_run: true, .. }
             | Command::Judge { .. }
             | Command::Compare { .. }
+            | Command::Summarise { .. }
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
             | Command::OpenShell { .. }
@@ -3991,6 +4096,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::RewindPoints { .. } => "rewind_points",
         Command::Judge { .. } => "judge",
         Command::Compare { .. } => "compare",
+        Command::Summarise { .. } => "summarise",
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
         Command::OpenShell { .. } => "open_shell",
@@ -4030,6 +4136,7 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
+        Command::Summarise { project, .. } => project,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }
@@ -4812,6 +4919,39 @@ esac
         }
 
         #[tokio::test]
+        async fn a_summary_runs_in_the_profile_it_names_or_not_at_all() {
+            let t = two();
+            for i in 0..2 {
+                let out = format!(
+                    r#"{{"structured_output":{{"overall":"Line {i}.","moving":"","reply":"yes"}}}}"#
+                );
+                std::fs::write(t.f.dir(i).join("judge-out.json"), out).unwrap();
+            }
+            let cmd = |profile: &str| Command::Summarise {
+                profile: profile.into(),
+                project: "acme/shop-app".into(),
+                input: Default::default(),
+                model: Some("sonnet".into()),
+                timeout_secs: None,
+            };
+            let b = t.set.all()[1].id.clone();
+            let r = handle(&t.cfg, &t.set, &cmd(&b)).await.unwrap();
+            let s = r.summary.expect("a summary");
+            assert_eq!((s.overall.as_deref(), s.moving), (Some("Line 1."), None));
+            let own = t.f.dir(1).to_string_lossy().into_owned();
+            let runs = || -> Vec<_> {
+                let all = t.f.calls().into_iter();
+                all.filter(|c| c.args.starts_with("-p ")).collect()
+            };
+            assert_eq!(runs().len(), 1);
+            assert_eq!(runs()[0].dir, own);
+            assert!(runs()[0].cwd.ends_with("/pooltime-assistant"));
+            // One not served here runs nowhere, least of all in the default profile.
+            assert!(handle(&t.cfg, &t.set, &cmd("claude-other")).await.is_err());
+            assert_eq!(runs().len(), 1);
+        }
+
+        #[tokio::test]
         async fn a_retired_command_from_an_older_server_is_refused_cleanly() {
             let t = two();
             let old = serde_json::json!({"kind": "show_app", "action_id": "a1",
@@ -5333,7 +5473,9 @@ esac
                 std::fs::write(d.join("skills/mine/SKILL.md"), format!("skill {i}")).unwrap();
                 std::fs::write(
                     d.join("settings.json"),
-                    r#"{"enabledPlugins":{"tool@market":true}}"#,
+                    // And an old guard, one rule of it: only the default profile's is kept current.
+                    r#"{"enabledPlugins":{"tool@market":true},
+                        "permissions":{"deny":["Read(~/.pooltime/secrets/**)"]}}"#,
                 )
                 .unwrap();
                 std::fs::write(d.join("CLAUDE.md"), format!("profile {i}")).unwrap();
@@ -5379,7 +5521,7 @@ esac
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     };
                     tokio::select! {
-                        _ = share_loop(&cfg, t.set.default(), None, &tracker, None) => {}
+                        _ = share_loop(&cfg, &t.set, None, &tracker, None) => {}
                         _ = wait => {}
                     }
                 }};
@@ -5392,6 +5534,10 @@ esac
                 .is_symlink());
             assert!(share.join("config/CLAUDE.md").is_file());
             assert!(user_installed(), "{:?}", t.f.calls());
+            let top = crate::secrets::guard::read(&t.f.dir(0).join("settings.json"));
+            let st = crate::secrets::guard::status(&top.unwrap().unwrap());
+            // Every later rule; the others of its own first version count as removed.
+            assert_eq!(st.have, crate::secrets::guard::TOTAL - 5);
             // ...but neither trusted the repo by itself nor installed what the repo enables...
             let cj = super::super::super::trust::claude_json(
                 &t.f.dir(0),

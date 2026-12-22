@@ -181,7 +181,14 @@ async fn setup(paths: &Paths, no_guard: bool) -> Result<i32> {
         let agent = crate::fleet::agent::config::AgentConfig::path(&fleet);
         if agent.exists() {
             let cfg = crate::fleet::agent::config::AgentConfig::load(&fleet)?;
-            for dir in crate::cli::secrets::served_dirs(&cfg) {
+            let (dirs, shown) = crate::cli::secrets::split_served(
+                crate::fleet::agent::guard_rules::served(&cfg, &fleet),
+            );
+            for dir in shown {
+                out.push_str(&crate::cli::secrets::skipped_line(&dir));
+                out.push('\n');
+            }
+            for dir in dirs {
                 let line = crate::cli::secrets::guard_install(&dir, &names);
                 if line.starts_with('✗') {
                     code = 1;

@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.57.0](https://github.com/chrisjenx/pooltime/compare/v1.56.0...v1.57.0) (2026-12-22)
+
+
+### Features
+
+* **assistant:** one sentence on where each project stands, and one on what is moving ([#334](https://github.com/chrisjenx/pooltime/issues/334)) ([6871a0a](https://github.com/chrisjenx/pooltime/commit/6871a0aad7bdbb2b1b41aedb425b6d7acc06d10c))
+* **secrets:** updates keep the guard rules current by themselves ([#333](https://github.com/chrisjenx/pooltime/issues/333)) ([13c421c](https://github.com/chrisjenx/pooltime/commit/13c421c9c093fe4d4f119b785a6071b8921658ff))
+
+
+### Bug Fixes
+
+* **fleet:** a move checks staged files, edits and the conversation for secrets ([#309](https://github.com/chrisjenx/pooltime/issues/309)) ([ea28423](https://github.com/chrisjenx/pooltime/commit/ea28423975337908113381105407949c7ecadea9))
+
 ## [1.56.0](https://github.com/chrisjenx/pooltime/compare/v1.55.0...v1.56.0) (2026-12-22)
 
 

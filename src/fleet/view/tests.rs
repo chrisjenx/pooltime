@@ -7472,6 +7472,336 @@ mod assistant {
             assert!(lines_of(&a, 120, 30)[0].trim().is_empty());
         }
 
+        // ---- where each project stands ----
+
+        const STANDS: &str = "Cart copy and the old orders wait on your call. Checkout is built.";
+        const MOVES: &str = "Payment step (#12) is on CI. The address step merged.";
+
+        /// The first screen with these decisions, and what was written about the project
+        /// `mins` minutes ago.
+        fn stands(needs: Vec<Value>, mins: u64, stale: bool) -> App {
+            let mut a = home(needs);
+            let ov = a.assistant.overview.clone().unwrap();
+            let mut row = project("default", SHOP, "shadow", "normal", figures(json!({})));
+            row.overall = Some(STANDS.into());
+            row.moving = Some(MOVES.into());
+            row.summary_at = Some(NOW - mins * 60_000);
+            row.summary_stale = stale;
+            let bare = project(
+                "default",
+                "acme/site",
+                "shadow",
+                "normal",
+                figures(json!({})),
+            );
+            load(&mut a, ov, vec![row, bare]);
+            a
+        }
+
+        fn two() -> Vec<Value> {
+            vec![ask(1, "one", "Which copy?"), ask(2, "two", "Purge them?")]
+        }
+
+        fn at(mins: u64) -> String {
+            crate::fleet::view::assistant::as_of(NOW - mins * 60_000, NOW)
+        }
+
+        /// `stands` with the cursor on the other project.
+        fn beside(needs: Vec<Value>, mins: u64, stale: bool) -> App {
+            let mut a = stands(needs, mins, stale);
+            press(&mut a, KeyCode::Down);
+            a
+        }
+
+        /// `a` with a session of the shop that has these pull requests: number, state and
+        /// checks failed.
+        fn with_prs(mut a: App, prs: &[(u64, &str, u32)]) -> App {
+            let mut s = a.snap.sessions[0].clone();
+            s.info.session_id = "s-prs".into();
+            s.info.project = SHOP.into();
+            s.info.prs = prs
+                .iter()
+                .map(|(n, state, failed)| crate::fleet::proto::PrInfo {
+                    number: *n,
+                    url: format!("https://github.com/{SHOP}/pull/{n}"),
+                    state: (*state).into(),
+                    checks_failed: *failed,
+                    ..Default::default()
+                })
+                .collect();
+            a.snap.sessions.retain(|x| x.info.session_id != "s-prs");
+            a.snap.sessions.push(s);
+            a
+        }
+
+        #[test]
+        fn failing_pull_requests_show_red_on_the_projects_row() {
+            let a = with_prs(home(two()), &[(1, "open", 2), (2, "open", 0)]);
+            let row = |a: &App, w: u16| {
+                let lines = lines_of(a, w, 40);
+                lines[row_with(&lines, "❯ ")].clone()
+            };
+            assert!(row(&a, 120).contains(" · 1 PR failing"), "{}", row(&a, 120));
+            assert_eq!(
+                fg_at(&rendered(&a, 120, 40), "1 PR failing").0,
+                crate::fleet::view::ui::RED
+            );
+            assert!(row(&a, 80).contains("1 PR failing"), "{}", row(&a, 80));
+            // Not a draft's, a merged one's, nor one twice.
+            let a = with_prs(
+                a,
+                &[
+                    (1, "open", 1),
+                    (1, "open", 1),
+                    (2, "open", 3),
+                    (3, "draft", 1),
+                    (4, "merged", 1),
+                ],
+            );
+            assert!(row(&a, 120).contains("2 PRs failing"), "{}", row(&a, 120));
+            // A project that needs nothing says so too.
+            let a = with_prs(stands(vec![], 5, false), &[(1, "open", 1)]);
+            assert!(screen(&a, 120, 40).contains("1 PR failing · "));
+        }
+
+        #[test]
+        fn a_pull_request_another_session_saw_merged_is_not_failing() {
+            let mut a = with_prs(
+                home(two()),
+                &[(1, "open", 2), (2, "open", 1), (3, "open", 1)],
+            );
+            let mut other = a.snap.sessions.last().unwrap().clone();
+            other.info.session_id = "s-other".into();
+            other.info.prs[0].state = "merged".into();
+            other.info.prs[1].state = "closed".into();
+            a.snap.sessions.push(other);
+            assert!(screen(&a, 120, 40).contains("1 PR failing"));
+        }
+
+        #[test]
+        fn a_failing_pull_request_outranks_what_is_to_check() {
+            let check = vec![ask(3, "three", "Look")];
+            let mut a = with_prs(card_app_with(two(), check, vec![]), &[(1, "open", 1)]);
+            assert!(screen(&a, 120, 40).contains("1 PR failing · 1 to check"));
+            // Where not both fit.
+            let long = "acme/a-shop-with-quite-a-long-name";
+            for s in &mut a.snap.sessions {
+                s.info.project = long.into();
+            }
+            let ov = a.assistant.overview.as_mut().unwrap();
+            for i in ov.needs_you.iter_mut().chain(&mut ov.to_check) {
+                i.project = long.into();
+            }
+            let s = screen(&a, 62, 40);
+            assert!(s.contains("1 PR failing") && !s.contains("to check"), "{s}");
+        }
+
+        #[test]
+        fn a_narrow_first_screen_shows_the_first_sentence_under_the_cursor_where_it_fits() {
+            let a = stands(two(), 5, false);
+            let lines = lines_of(&a, 80, 24);
+            let n = row_with(&lines, "❯ ");
+            let first = "Cart copy and the old orders wait on your call.";
+            assert_eq!(lines[n + 1].trim(), first);
+            assert!(lines[n + 2].contains("Which copy?"));
+            assert!(!screen(&beside(two(), 5, false), 80, 24).contains("Cart copy and"));
+            // Not an old one, and not on the page.
+            assert!(!screen(&stands(two(), 5, true), 80, 24).contains("Cart copy and"));
+            let page = screen(&paged(a), 80, 40);
+            assert!(!page.contains("Cart copy and") && page.contains("Sessions "));
+            // Nothing scrolls off for it.
+            let a = stands(two(), 5, false);
+            let least = (8..24)
+                .find(|h| screen(&a, 80, *h).contains("Cart copy and"))
+                .unwrap();
+            let without = screen(&a, 80, least - 1);
+            assert!(
+                !without.contains("below") && !without.contains("above"),
+                "{without}"
+            );
+            assert!(without.contains("Which copy?") && without.contains("acme/site"));
+        }
+
+        #[test]
+        fn the_two_lines_go_one_by_one_before_a_decision_scrolls_off() {
+            let all = (1..=5).map(|n| ready(n, "s", &format!("Q{n}?"), "Yes"));
+            let a = paged(stands(all.collect(), 5, false));
+            let has = |h: u16| {
+                let s = screen(&a, 120, h);
+                let shown = (1..=5).filter(|n| s.contains(&format!("Q{n}?"))).count();
+                (s.contains(STANDS), s.contains(MOVES), shown)
+            };
+            let seen: Vec<_> = (12..=50).rev().map(has).collect();
+            assert_eq!(
+                seen[0],
+                (true, true, 5),
+                "{seen:?}\n{}",
+                screen(&a, 120, 50)
+            );
+            assert!(seen.contains(&(true, false, 5)), "{seen:?}");
+            assert!(seen.contains(&(false, false, 5)), "{seen:?}");
+            for (overall, moving, shown) in seen {
+                assert!(!moving || overall);
+                assert!(
+                    shown == 5 || !overall,
+                    "a decision went before the sentence"
+                );
+            }
+        }
+
+        #[test]
+        fn a_line_is_dated_once_it_is_three_hours_old() {
+            // Decisions that were there when it was written.
+            let old = || {
+                let mut all = two();
+                for i in &mut all {
+                    i["created_at"] = json!(NOW - 7 * 24 * 3_600_000);
+                }
+                all
+            };
+            let row = |mins| {
+                let a = beside(old(), mins, false);
+                let lines = lines_of(&a, 120, 40);
+                let n = row_with(&lines, "2 decisions  ");
+                lines[n + 1].trim().to_owned()
+            };
+            assert_eq!(row(179), STANDS);
+            assert_eq!(row(181), format!("{}  {STANDS}", at(181)));
+            // It still holds, so it stays, with its day.
+            let days = 3 * 24 * 60;
+            assert!(row(days).starts_with(&at(days)), "{}", row(days));
+            // With nothing left to decide, one that holds is still said.
+            let s = screen(&stands(vec![], 300, false), 120, 40);
+            assert!(s.contains(&format!("{}  {STANDS}", at(300))), "{s}");
+        }
+
+        #[test]
+        fn a_day_is_named_where_it_is_not_today() {
+            use crate::fleet::view::assistant::{as_of, clock};
+            let day = 24 * 3_600_000;
+            // Noon here, whatever the zone: a day back and forth stays inside the day.
+            let noon = (0..24)
+                .map(|h| NOW - NOW % day + h * 3_600_000)
+                .find(|t| clock(*t).starts_with("12:"))
+                .unwrap();
+            let hour = 3_600_000;
+            assert_eq!(
+                as_of(noon - 4 * hour, noon),
+                format!("as of {}", clock(noon - 4 * hour))
+            );
+            let late = noon - 14 * hour;
+            assert_eq!(
+                as_of(late, noon),
+                format!("as of yesterday {}", clock(late))
+            );
+            let older = as_of(noon - 40 * hour, noon);
+            assert!(!older.contains("yesterday") && older.ends_with(&clock(noon - 40 * hour)));
+            assert!(older.len() > "as of 12:00".len(), "{older}");
+        }
+
+        #[test]
+        fn home_shows_the_sentence_as_the_only_second_line() {
+            let mut a = stands(two(), 5, false);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "2 decisions  ");
+            assert_eq!(lines[n + 1].trim(), STANDS);
+            assert!(lines[n + 2].contains("Which copy?"), "under the cursor");
+            let buf = rendered(&a, 120, 40);
+            assert_ne!(fg_at(&buf, "Cart copy and").0, GREY);
+            assert!(!screen(&a, 120, 40).contains("Payment step"));
+            // The cursor elsewhere: the sentence is all there is under it.
+            press(&mut a, KeyCode::Down);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "2 decisions  ");
+            assert_eq!(lines[n + 1].trim(), STANDS);
+            assert_eq!(lines[n + 2].trim(), "");
+            // A narrow screen keeps one line each.
+            assert!(!screen(&a, 99, 40).contains("Cart copy and"));
+            // Where it doesn't fit it ends with a sentence.
+            let mut a = stands(two(), 5, false);
+            let mut ps = a.assistant.projects.clone();
+            ps[0].overall = Some(format!("{STANDS} {STANDS}"));
+            let ov = a.assistant.overview.clone().unwrap();
+            load(&mut a, ov, ps);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "2 decisions  ");
+            let first = STANDS.split_inclusive(". ").next().unwrap().trim();
+            assert_eq!(lines[n + 1].trim(), format!("{STANDS} {first}"));
+        }
+
+        #[test]
+        fn a_project_that_needs_nothing_says_where_it_stands_under_the_cursor() {
+            let mut a = stands(vec![], 5, false);
+            assert!(screen(&a, 120, 40).contains(STANDS));
+            press(&mut a, KeyCode::Down);
+            assert!(!screen(&a, 120, 40).contains(STANDS));
+            press(&mut a, KeyCode::Up);
+            let page = screen(&paged(a), 120, 40);
+            assert!(page.contains(STANDS) && page.contains(MOVES), "{page}");
+        }
+
+        #[test]
+        fn a_stale_picture_is_grey_and_dated() {
+            let a = beside(two(), 5, true);
+            row_with(&lines_of(&a, 120, 40), &format!("{}  Cart copy", at(5)));
+            assert_eq!(fg_at(&rendered(&a, 120, 40), "Cart copy and").0, GREY);
+            // Under the cursor the topics, which are current, are all there is.
+            let a = stands(two(), 5, true);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "2 decisions  ");
+            assert!(lines[n + 1].contains("Which copy?"), "{}", lines[n + 1]);
+            // The page keeps the labels, and says at the right from when they are.
+            let a = paged(a);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "Overall   Cart copy");
+            assert!(lines[n].trim_end().ends_with(&at(5)), "{}", lines[n]);
+            assert_eq!(lines[n + 1].trim(), format!("Moving    {MOVES}"));
+            let buf = rendered(&a, 120, 40);
+            assert_eq!(fg_at(&buf, "Cart copy and").0, GREY);
+            assert_eq!(fg_at(&buf, "Payment step").0, GREY);
+            // Current, it is neither.
+            let a = paged(stands(two(), 5, false));
+            row_with(&lines_of(&a, 120, 40), "Overall   Cart copy");
+            assert!(!screen(&a, 120, 40).contains("as of"));
+            assert_ne!(fg_at(&rendered(&a, 120, 40), "Cart copy and").0, GREY);
+            // A decision filed since makes it old, whatever the server knew.
+            let a = beside(two(), 20, false);
+            row_with(&lines_of(&a, 120, 40), &format!("{}  Cart copy", at(20)));
+            // One that is old for more than a day says nothing any more.
+            let a = stands(two(), 25 * 60, true);
+            assert!(!screen(&a, 120, 40).contains("Cart copy and"));
+            assert!(screen(&paged(a), 120, 40).contains("Sessions "));
+        }
+
+        #[test]
+        fn an_answer_makes_the_picture_old_and_the_last_one_shows_the_facts() {
+            let mut a = paged(stands(two(), 5, false));
+            give(&mut a, "the short one");
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "Overall   Cart copy");
+            assert!(lines[n].trim_end().ends_with(&at(5)), "{}", lines[n]);
+            give(&mut a, "keep them");
+            let s = screen(&a, 120, 40);
+            assert!(s.contains("nothing left") && s.contains("Sessions "), "{s}");
+            assert!(!s.contains("Cart copy and"), "{s}");
+            // Nor does the first screen say that something waits on a call given just now.
+            press(&mut a, KeyCode::Left);
+            assert!(!a.assistant.on_page());
+            for w in [120, 80] {
+                let s = screen(&a, w, 40);
+                assert!(!s.contains("Cart copy and"), "{s}");
+            }
+        }
+
+        #[test]
+        fn without_a_summary_the_page_shows_facts() {
+            // As from an older server, or at `watch`: the row has none of it.
+            let a = home(two());
+            assert!(a.assistant.projects.iter().all(|p| p.overall.is_none()));
+            let s = screen(&paged(a), 120, 40);
+            assert!(s.contains("Sessions ") && !s.contains("Overall"), "{s}");
+        }
+
         // ---- fix round 2 ----
 
         /// Five decisions, each with an answer to agree with, on their page.
@@ -8077,8 +8407,17 @@ mod assistant {
                 (a.assistant.confirming(), a)
             };
             for card in [false, true] {
-                for yes in ["Yes", "Yes, go ahead", "OK", "Do it", "Go for it", "Now"] {
-                    let all = [yes, "Not yet", "Wait until Monday", "No, leave it"];
+                for yes in [
+                    "Yes",
+                    "Yes, go ahead",
+                    "OK",
+                    "Do it",
+                    "Go for it",
+                    "Now",
+                    "Yes, as planned",
+                    "Sounds good",
+                ] {
+                    let all = [yes, "Not yet", "Yes, but wait", "No, leave it"];
                     let (asks, a) = send("Shall I deploy it now?", &all, '1', card);
                     assert!(asks, "{yes}, card: {card}");
                     let text = lines_of(&a, 120, 40).pop().unwrap();
