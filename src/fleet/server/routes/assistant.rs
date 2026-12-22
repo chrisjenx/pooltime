@@ -313,19 +313,23 @@ struct Listed {
     item: Item,
     #[serde(skip_serializing_if = "Option::is_none")]
     habit: Option<Habit>,
+    /// It waits to be read again: what it says is from before facts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reread: bool,
 }
 
 /// How far back a habit looks.
 const HABIT_DAYS_MS: u64 = 60 * DAY_MS;
 
-/// A session's level in effect, its own stored level (absent when it inherits) and the cap of
-/// its profile.
+/// A session's level and care in effect, its own stored level (absent when it inherits) and the
+/// cap of its profile.
 #[derive(Serialize)]
 struct SessionLevels {
     level: Level,
     #[serde(skip_serializing_if = "Option::is_none")]
     stored: Option<Level>,
     max_level: Level,
+    care: crate::config::Care,
 }
 
 /// Open items split the way the loop counts them: one item per session needs the owner, its
@@ -400,11 +404,13 @@ async fn overview(
             *e = (r, i.id);
         }
     }
+    let rereads = a.rereads();
     let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
     for i in open {
         let i = shown(&a, i);
         let listed = Listed {
             habit: habits.remove(&i.id),
+            reread: rereads.contains(&i.id),
             item: i,
         };
         let i = &listed.item;
@@ -497,12 +503,14 @@ fn session_levels(
             .store()
             .setting(&Scope::Session(s.info.session_id.clone()))?
             .and_then(|v| v.level);
+        let (level, care) = lookup.resolve(s, &policy);
         out.insert(
             s.info.session_id.clone(),
             SessionLevels {
-                level: lookup.resolve(s, &policy).0,
+                level,
                 stored,
                 max_level: policy.max_level,
+                care,
             },
         );
     }
@@ -2288,6 +2296,15 @@ mod tests {
         assert!(v["budgets"].is_array());
         let rules = v["rules_paths"]["default"].as_str().unwrap();
         assert!(rules.ends_with("assistant/rules/default.md"), "{rules}");
+        // Said of those that are read again, and of no other.
+        assert!(!v.to_string().contains("reread"), "{v}");
+        let none = (BTreeMap::new(), BTreeMap::new());
+        a(&state).publish(none.0, none.1, false, BTreeSet::from([held]));
+        let (_, again) = send(&state, "GET", "/fleet/v1/assistant", &view, None).await;
+        for i in again["needs_you"].as_array().unwrap() {
+            let want = (i["id"] == held).then_some(true);
+            assert_eq!(i["reread"].as_bool(), want, "{i}");
+        }
         // The item carries its text.
         let first = &v["needs_you"].as_array().unwrap()[0];
         assert_eq!(first["question"], "Which region?");
@@ -2678,7 +2695,7 @@ mod tests {
                     &scope,
                     &Setting {
                         level: Some(level),
-                        care: None,
+                        care: (level == Level::Watch).then_some(crate::config::Care::Strict),
                         set_at: 1,
                     },
                 )
@@ -2697,8 +2714,9 @@ mod tests {
         assert_eq!(
             v["sessions"],
             json!({
-                "s1": {"level": "safe", "max_level": "autopilot"},
-                "s2": {"level": "watch", "stored": "watch", "max_level": "autopilot"},
+                "s1": {"level": "safe", "max_level": "autopilot", "care": "normal"},
+                "s2": {"level": "watch", "stored": "watch", "max_level": "autopilot",
+                       "care": "strict"},
             })
         );
         // Filtered by profile like the rest.

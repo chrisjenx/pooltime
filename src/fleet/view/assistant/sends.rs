@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::asks::Asks;
 use super::parts::Picks;
 use super::{clock, item_label, AItem, App, Confirm, State, ViewMode};
 use crate::fleet::view::app::Action;
@@ -19,7 +20,7 @@ pub(super) const HOLD: Duration = Duration::from_secs(5);
 pub(super) struct Words {
     pub text: String,
     pub agreed: Option<String>,
-    pub agreed_confirm: Option<String>,
+    pub agreed_confirm: Option<Asks>,
     /// What was picked of several questions, when the reply is built from them.
     pub picks: Picks,
 }
@@ -394,8 +395,9 @@ impl App {
                 text,
                 reason,
                 force: true,
-                risk: None,
+                asks: None,
                 fingerprint: String::new(),
+                at: 0,
             });
             return;
         }

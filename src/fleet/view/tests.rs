@@ -1593,13 +1593,15 @@ mod assistant {
         assert_eq!(buf[(x, y)].fg, Color::Rgb(0xff, 0xc1, 0x07), "amber");
         with_brief(&mut a, |b| b.needs_you = 1);
         assert_eq!(third_line(&a), format!("{off} · 1 needs you · ctrl+n"));
-        with_brief(&mut a, |b| b.needs_you = 3);
         // With handled items: both parts, with the clock time of `since`.
         a.assistant.since = NOW - 3600 * 1000;
         let handled: Vec<Value> = (10..17)
             .map(|i| item(i, "laptop-api refactor", "shop-app", "x", "handled", "q"))
             .collect();
-        load(&mut a, overview(vec![], vec![], handled), vec![]);
+        let needs = (1..4)
+            .map(|i| item(i, "laptop-api refactor", "shop-app", "x", "held", "q"))
+            .collect();
+        load(&mut a, overview(needs, vec![], handled.clone()), vec![]);
         let offset = crate::analytics::local_offset(
             time::OffsetDateTime::from_unix_timestamp(((NOW - 3600 * 1000) / 1000) as i64).unwrap(),
         );
@@ -1612,7 +1614,7 @@ mod assistant {
             format!("{off} · 3 need you · 7 handled since {clock} · ctrl+n")
         );
         // Handled alone.
-        with_brief(&mut a, |b| b.needs_you = 0);
+        load(&mut a, overview(vec![], vec![], handled), vec![]);
         assert_eq!(third_line(&a), format!("{off} · 7 handled since {clock}"));
         // Paused says so, in amber.
         with_brief(&mut a, |b| b.paused = true);
@@ -1792,7 +1794,7 @@ mod assistant {
         );
         assert_eq!(
             lines[shop + 1].trim(),
-            "Deploy deletes 1,204 old orders: OK to run?"
+            "Deploy deletes 1,204 old orders: OK to run?  no suggestion"
         );
         let site = row_with(&lines, "shop-site");
         assert!(site > quiet && lines[site].contains("1 to check"));
@@ -1868,14 +1870,14 @@ mod assistant {
             to_card(&mut a);
             assert_eq!(fg_at(&rendered(&a, 120, 30), word).0, red, "{reason}");
         }
-        // A permission prompt, or a kind the server doesn't name: bold, not red.
+        // A permission prompt, or a kind the server doesn't name: grey, not red.
         for reason in ["permission prompt", "hard limit: something new", ""] {
             let mut a = risky(reason);
             assert!(!screen(&a, 120, 30).contains("always asked"));
             to_card(&mut a);
             let buf = rendered(&a, 120, 30);
             let (fg, bold) = fg_at(&buf, "always asked");
-            assert!(bold && fg != red, "{reason}");
+            assert!(!bold && fg == GREY, "{reason}");
         }
         // Not always asked: no tag.
         let mut plain = mode_app();
@@ -3506,20 +3508,16 @@ mod assistant {
             head.contains("question · shadow · normal · waiting 12m"),
             "kind, level, care and how long it has waited on the header: {head}"
         );
-        let needs = row_with(&lines, "Needs you   Deploy runs migration 0042");
-        assert!(lines[needs].contains("OK to run it?"));
-        let answers = &lines[row_with(&lines, "1  Run it now")];
-        assert!(
-            answers.contains("2  Hold until Monday")
-                && answers.contains("3  Deploy without the purge"),
-            "the answers sit on one row when they fit: {answers}"
-        );
+        let needs = row_with(&lines, "OK to run it?");
+        let answers = row_with(&lines, "1  Run it now");
+        assert!(lines[answers + 1].contains("2  Hold until Monday"));
+        assert!(lines[answers + 2].contains("3  Deploy without the purge"));
         let more = row_with(&lines, " ── more ──");
         let here = row_with(
             &lines,
-            "Why it's here: the session stopped on a question for you.",
+            " Here        The session stopped on a question for you.",
         );
-        let why = row_with(&lines, "Why I left it to you: deletes data (always asked)");
+        let why = row_with(&lines, " Left to you Deletes data (always asked).");
         assert!(needs < more && more < here && here < why);
         assert!(
             lines.join("\n").contains("❯"),
@@ -3535,7 +3533,7 @@ mod assistant {
             (
                 "question",
                 "question",
-                "I'd do      No suggestion: this one is yours to pick.",
+                "No pick     This one is yours to pick.",
                 "the session stopped on a question for you.",
             ),
             (
@@ -3548,33 +3546,33 @@ mod assistant {
                 // Its question names a deploy: no lean, however safe the rule.
                 "offer",
                 "offer",
-                "I'd do      No suggestion: a deploy is yours to decide.",
+                "No pick     A deploy is yours to decide.",
                 "the session stopped on an offer.",
             ),
             (
                 // Asking: a question, whatever stopped it.
                 "loose_ends",
                 "question",
-                "I'd do      No suggestion: this one is yours to pick.",
+                "No pick     This one is yours to pick.",
                 "the session stopped on a question for you.",
             ),
             (
                 "waiting",
                 "waiting",
                 // Without the session's words, what it waits on isn't guessed.
-                "I'd do      No suggestion: tell it to carry on once that is done.",
+                "No pick     Tell it to carry on once that is done.",
                 "the session is waiting for something and has no way to hear about it.",
             ),
             (
                 "silent_end",
                 "stopped partway",
-                "I'd do      No suggestion: a deploy is yours to decide.",
+                "No pick     A deploy is yours to decide.",
                 "the session stopped after an error, with work left.",
             ),
             (
                 "buried_ask",
                 "asked earlier",
-                "I'd do      No suggestion: it kept working without your answer.",
+                "No pick     It kept working without your answer.",
                 "it asked you something and didn't wait for the answer.",
             ),
         ] {
@@ -3590,7 +3588,11 @@ mod assistant {
             );
             assert!(text.contains(lean), "{stall}: {text}");
             assert!(
-                text.contains(&format!("Why it's here: {why}")),
+                text.contains(&format!(
+                    " Here        {}{}",
+                    why[..1].to_uppercase(),
+                    &why[1..]
+                )),
                 "{stall}: {text}"
             );
             for gone in ["If you don't answer", "If you leave it", "What you can do"] {
@@ -3609,27 +3611,28 @@ mod assistant {
         };
         let text = open("would_reply", json!("Deploy without the purge"));
         assert!(
-            text.contains("I'd say     \"Deploy without the purge\""),
-            "{text}"
-        );
-        assert!(
-            text.contains("3  Deploy without the purge  ← I'd pick"),
+            text.contains("I'd say     3  Deploy without the purge"),
             "{text}"
         );
         // Held, with nothing of the owner's under it, on a deploy: no guess at all.
         let text = open("would_hold", json!("Hold until Monday"));
-        assert!(text.contains("No suggestion: "), "{text}");
-        assert!(!text.contains("← my") && !text.contains("← I'd"), "{text}");
+        assert!(text.contains("No pick   "), "{text}");
+        assert!(!text.contains("My guess"), "{text}");
         let text = open("would_reply", json!("Ask the DBA first"));
-        assert!(text.contains("I'd say     \"Ask the DBA first\""), "{text}");
         // Not one of the answers: first among them, the others after it.
-        assert!(
-            text.contains("1  Ask the DBA first  ← I'd pick      2  Run it now"),
-            "{text}"
-        );
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("I'd say     1  Ask the DBA first"))
+            .expect("first");
+        assert!(lines[at + 1].contains("2  Run it now"), "{text}");
         // A shadow item with no reply, and an item that only waits for you, say nothing of it.
-        assert!(!open("would_hold", Value::Null).contains("I'd say"));
-        assert!(!open("held", json!("never shown")).contains("I'd say"));
+        for text in [
+            open("would_hold", Value::Null),
+            open("held", json!("never shown")),
+        ] {
+            assert!(text.contains(" No pick     "), "{text}");
+        }
     }
 
     #[test]
@@ -3654,12 +3657,12 @@ mod assistant {
         };
         let held = card("held", "shadow", Value::Null);
         assert!(held[row_with(&held, "shop-app · checkout-v2")].contains("waiting 12m"));
-        row_with(&held, "Why I left it to you: deletes data (always asked).");
+        row_with(&held, " Left to you Deletes data (always asked).");
         let would = card("would_reply", "shadow", json!("Run it now"));
         assert!(would[row_with(&would, "shop-app · checkout-v2")].contains("waiting 12m"));
         // The judge's reason is the why-line, not said again in Notes.
-        row_with(&would, "Why: deletes data (always asked).");
-        assert!(!would.join("\n").contains("Why I'd say that"));
+        row_with(&would, " Why         Deletes data (always asked).");
+        assert_eq!(would.join("\n").matches("Deletes data").count(), 1);
         // An answered item: what it was asked, what it answered and why; no answers to pick.
         let sent = card("handled", "safe", json!("Run it now"));
         assert!(sent[row_with(&sent, "shop-app · checkout-v2")].contains("answered 12m ago"));
@@ -3668,7 +3671,7 @@ mod assistant {
             sent[row_with(&sent, "I answered")].trim(),
             "I answered  \"Run it now\""
         );
-        row_with(&sent, "Why I answered: deletes data (always asked).");
+        row_with(&sent, " Why         Deletes data (always asked).");
         let text = sent.join("\n");
         assert!(!text.contains("1  Run it now"), "{text}");
     }
@@ -3834,10 +3837,8 @@ mod assistant {
         // The reply line stays at the bottom: only its rule and the footer are under it.
         let reply = row_with(&lines, "❯ Hold until Monday");
         assert_eq!(reply, lines.len() - 3, "{lines:#?}");
-        assert!(lines
-            .iter()
-            .take(reply)
-            .any(|l| l.starts_with(" Needs you ")));
+        // What it needs is on two lines at most: the message under it has all of it.
+        assert!(lines[first + 3].starts_with(" Going on "), "{lines:#?}");
     }
 
     #[test]
@@ -4304,7 +4305,7 @@ mod assistant {
         let foot = lines.last().unwrap();
         assert_eq!(
             foot.trim(),
-            "1-3 pick · space write · → open · t take over · x off the list · ← back"
+            "1-3 pick · space write · → open · t take over · x off the list · ← back · ? keys"
         );
         let hint = &lines[row_with(&lines, "❯")];
         assert_eq!(hint.trim(), "❯ space to write · 1-3 to pick an answer");
@@ -4580,15 +4581,13 @@ mod assistant {
         let foot = lines.last().unwrap();
         assert!(foot.contains("y send · n cancel"), "{foot}");
         assert!(lines[row_with(&lines, "❯")].contains("❯ Run it now"));
-        // A long answer is cut to fit the input line, the question still readable.
+        // A long answer is all there to read, over the question.
         ch(&mut a, 'n');
         a.assistant_interrupt(now);
         let long = "x".repeat(300);
         a.assistant_conflict(1, long, "the session has moved on".into(), now);
         let lines = lines_of(&a, 160, 34);
-        let input = &lines[row_with(&lines, "❯")];
-        assert!(input.contains('…'), "{input}");
-        assert!(input.chars().count() <= 160);
+        assert_eq!(lines.join("").matches('x').count(), 300);
         assert!(lines.last().unwrap().contains("y send · n cancel"));
     }
 
@@ -4759,9 +4758,10 @@ mod assistant {
         ch(&mut a, '2');
         let buf = rendered(&a, 120, 34);
         let (x, y) = find(&buf, "2  Hold until Monday");
-        for dx in [0, 3] {
+        // Its number in the colour of a key, its words in the text's.
+        for (dx, fg) in [(0, Color::Rgb(0xb1, 0xb9, 0xf9)), (3, Color::Reset)] {
             let c = &buf[(x + dx, y)];
-            assert_eq!(c.fg, Color::Rgb(0xb1, 0xb9, 0xf9));
+            assert_eq!(c.fg, fg);
             assert!(c.modifier.contains(Modifier::BOLD));
         }
         assert_eq!(fg_at(&buf, "1  Run").0, Color::Rgb(0x99, 0x99, 0x99));
@@ -4783,7 +4783,7 @@ mod assistant {
         );
         assert_eq!(
             lines.last().unwrap().trim(),
-            "tab keep · u undo · w wrong · space write · → open · t take over · ← back"
+            "tab keep · u undo · w wrong · space write · → open · t take over · ← back · ? keys"
         );
         // A number picks nothing on an answered item.
         ch(&mut a, '1');
@@ -5090,16 +5090,14 @@ mod assistant {
         // The question in full, without the server's prefix and options summary, as what it
         // needs of the owner.
         let q = &lines[row_with(&lines, PLAN_Q)];
-        assert!(q.starts_with(" Needs you   "), "{q}");
         assert!(!q.contains("answer:") && !q.contains("· Whole"), "{q}");
         // The session's own pick is the lean, at watch a rule of thumb.
-        row_with(&lines, "I'd say     1  \"All 4 PRs\"");
         row_with(
             &lines,
-            "Why: the session's own pick. A rule of thumb: at watch I haven't read it.",
+            " Why         The session's own pick. A rule of thumb: at watch I haven't read it.",
         );
         // Numbered options, each with its description beside it, above the message.
-        let one = &lines[row_with(&lines, "1  All 4 PRs  ← I'd pick")];
+        let one = &lines[row_with(&lines, "I'd say     1  All 4 PRs ")];
         assert!(
             one.contains("Reliability first, then the whole-worktree copy"),
             "{one}"
@@ -5139,12 +5137,14 @@ mod assistant {
         // Notes in plain words.
         assert!(!text.contains("listed for you"), "{text}");
         let tall = tall.join("\n");
-        assert!(tall.contains(
-            "At watch I only list things. Raise the project to shadow (l) and I read the session \
-             before I suggest."
-        ), "{tall}");
-        assert!(tall.contains("Why it's here: the session stopped on a question for you."));
-        assert!(!tall.contains("Why I left it to you"), "{tall}");
+        for t in [
+            " Level       At watch I only list things.",
+            "             Raise the project to shadow (l) and I read the session before I suggest.",
+            " Here        The session stopped on a question for you.",
+        ] {
+            assert!(tall.contains(t), "{t}: {tall}");
+        }
+        assert!(!tall.contains("Left to you"), "{tall}");
         let buf = rendered(&a, 120, 45);
         assert_eq!(
             fg_at(&buf, "1  All 4 PRs").0,
@@ -5179,22 +5179,21 @@ mod assistant {
         let lines = lines_of(&a, 120, 45);
         let text = lines.join("\n");
         let mine = &lines[row_with(&lines, "2  Reliability only (PRs 1-2)")];
-        assert!(mine.contains("← I'd pick"), "{mine}");
-        assert_eq!(text.matches("I'd pick").count(), 1, "{text}");
+        assert!(mine.starts_with(" I'd say     2  "), "{mine}");
+        assert_eq!(text.matches("I'd say").count(), 1, "{text}");
         // One numbered list: the session's options, not the server's answers as well.
         let numbered: Vec<&String> = lines
             .iter()
             .filter(|l| {
-                let t = l.trim_start();
+                let t = l.trim_start().trim_start_matches("I'd say").trim_start();
                 t.len() > 3 && t.as_bytes()[0].is_ascii_digit() && t[1..].starts_with("  ")
             })
             .collect();
         assert_eq!(numbered.len(), 3, "the three options only: {numbered:#?}");
-        // The brief names it with its number, and says why under it.
-        let say = row_with(&lines, "I'd say     2  \"Reliability only (PRs 1-2)\"");
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: the owner asked for reliability first yesterday."
+        // And why, under them.
+        row_with(
+            &lines,
+            " Why         The owner asked for reliability first yesterday.",
         );
     }
 
@@ -5208,8 +5207,7 @@ mod assistant {
         let lines = lines_of(&a, 120, 45);
         let text = lines.join("\n");
         row_with(&lines, "·  All 4 PRs (Recommended)");
-        row_with(&lines, "1  Do PR 1 now, the rest next week  ← I'd pick");
-        row_with(&lines, "I'd say     \"Do PR 1 now, the rest next week\"");
+        row_with(&lines, "I'd say     1  Do PR 1 now, the rest next week");
         assert!(!text.contains("1  All 4"), "{text}");
         ch(&mut a, '1');
         assert_eq!(a.assistant.draft.text, "Do PR 1 now, the rest next week");
@@ -5223,10 +5221,7 @@ mod assistant {
         let text = screen(&a, 120, 45);
         assert!(!text.contains("The session said"), "{text}");
         // The server's question, without its `answer: ` prefix.
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         assert!(!text.contains("answer: The"), "{text}");
         // A peek for a card since closed or replaced is dropped.
         a.assistant_card_peek(2, Some(plan_peek()));
@@ -5337,7 +5332,7 @@ mod assistant {
         let text = screen(&a, 140, 45);
         assert!(text.contains("shadow · normal · waiting"), "{text}");
         assert!(
-            text.contains("Why it's here: the session stopped on a question"),
+            text.contains(" Here        The session stopped on a question"),
             "{text}"
         );
         assert!(!text.contains("At watch"), "{text}");
@@ -5358,10 +5353,7 @@ mod assistant {
             !text.contains("Reliability first, then"),
             "no live options: {text}"
         );
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         assert!(!text.contains("1-3 pick"), "{text}");
     }
 
@@ -5374,10 +5366,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek.clone()));
         let text = screen(&a, 120, 45);
         assert!(!text.contains("The session said"), "{text}");
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         // An offer stall has no question to wait for: its peek is used.
         let item = plan_item(1, "held", "watch", |v| v["stall"] = json!("offer"));
         let mut a = card_app_with(vec![item], vec![], vec![]);
@@ -5406,10 +5395,7 @@ mod assistant {
         let text = lines.join("\n");
         assert!(!text.contains("FAKE-0000"), "masked: {text}");
         // The question stays the server's: no live options without the peek.
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
     }
 
     #[test]
@@ -5488,7 +5474,7 @@ mod assistant {
 
     // ---- what is open, what you can do (the Fable pass) ----
 
-    use super::super::ui::{AMBER, GREEN, GREY};
+    use super::super::ui::{GREEN, GREY};
 
     fn open_pr(number: u64, state: &str, passed: u32, failed: u32, pending: u32) -> PrInfo {
         PrInfo {
@@ -5646,11 +5632,11 @@ mod assistant {
         row_with(&lines, "❯ A nudge: the checks passed and it doesn't know.");
         let at = row_with(&lines, "s-buried · 12m");
         assert!(lines[at].contains("Export archived routes too?"));
-        assert!(lines[at + 1].contains("It asked you something, then kept working."));
+        assert!(lines[at].contains("no suggestion"));
         assert!(lines[row_with(&lines, "s-ask · 12m")].contains("Which branch for the follow-up?"));
         // What it waits on isn't guessed: named once a look at the session finds it.
         let at = row_with(&lines, "s-queue · 12m");
-        assert!(!lines[at + 1].contains("merge queue"), "{}", lines[at + 1]);
+        assert!(!lines[at].contains("merge queue"), "{}", lines[at]);
         press(&mut a, KeyCode::End);
         assert_eq!(a.assistant.card_id(), Some(4));
         a.assistant_card_peek(
@@ -5687,18 +5673,18 @@ mod assistant {
         assert!(lines[head].contains("left open · watch · normal · open 12m"));
         assert_eq!(
             lines[head + 2].trim(),
-            "Going on    The session finished, but its pull request is not merged."
+            "Left open: #412 open · checks passed"
         );
-        let pr = &lines[head + 3];
-        assert!(pr.starts_with(" Open        #412  PR number 412"), "{pr}");
+        let pr = &lines[row_with(&lines, "#412  PR number 412")];
+        assert!(pr.starts_with(" PR          #412"), "{pr}");
         assert!(pr.ends_with("open · 14 checks passed"), "{pr}");
         // In the session list's PR colours: green for open and passing.
         let buf = rendered(&a, 140, 45);
         assert_eq!(fg_at(&buf, "open · 14 checks").0, GREEN);
         assert_eq!(fg_at(&buf, "#412  PR").0, GREY);
         assert_eq!(
-            lines[head + 4].trim(),
-            "Needs you   Nothing was asked. #412 is ready and not merged."
+            lines[head + 3].trim(),
+            "Nothing was asked. #412 is ready and not merged."
         );
         assert_eq!(
             fg_at(&buf, "Nothing was asked").0,
@@ -5706,26 +5692,22 @@ mod assistant {
             "nothing needed: grey"
         );
         // A merge is never a rule of thumb.
+        assert!(lines[head + 4].is_empty());
         let lean = &lines[head + 5];
         assert!(
-            lean.starts_with(" I'd do      No suggestion: merging is yours to decide."),
+            lean.starts_with(" No pick     Merging is yours to decide."),
             "{lean}"
         );
-        assert!(lean.ends_with("1-2 pick · b look"), "{lean}");
-        let or = row_with(&lines, " Or ");
+        assert!(lean.ends_with("b look at #412"), "{lean}");
         // Its checks passed: nothing to wait for.
-        assert!(
-            lines[or].contains("1  Merge it      2  Close it"),
-            "{}",
-            lines[or]
-        );
-        assert!(text.contains("b  look at #412"), "{text}");
-        assert!(text.contains("x  take it off the list"), "{text}");
+        assert_eq!(lines[head + 6].trim(), "1  Merge it");
+        assert_eq!(lines[head + 7].trim(), "2  Close it");
         row_with(&lines, " ── more ──");
-        row_with(
+        let here = row_with(
             &lines,
-            "Why it's here: the session stopped with a pull request still open. It asked you nothing.",
+            " Here        The session stopped with a pull request still open.",
         );
+        assert_eq!(lines[here + 1].trim(), "It asked you nothing.");
         row_with(&lines, "At watch I only list things.");
         for gone in [
             "What you can do",
@@ -5737,7 +5719,7 @@ mod assistant {
         }
         assert_eq!(
             lines.last().unwrap().trim(),
-            "1-2 pick · space write · b open PR · → open · t take over · l level · x off the list · ← back"
+            "1-2 pick · space write · b open PR · → open · t take over · l level · x off the list · ← back · ? keys"
         );
         assert_eq!(
             lines[row_with(&lines, "❯ ")].trim(),
@@ -5759,12 +5741,9 @@ mod assistant {
         assert!(lines[head].contains("still running · watch"));
         assert_eq!(
             lines[head + 3].trim(),
-            "Open        1 monitor, still running"
+            "Nothing. It carries on when the work reports back."
         );
-        assert_eq!(
-            lines[head + 4].trim(),
-            "Needs you   Nothing. It carries on when the work reports back."
-        );
+        row_with(&lines, " Running     1 monitor");
         // Under an hour after its last word: leave it.
         assert!(lines[head + 5].starts_with(" I'd do      Leave it."));
         // No PR: no merge words, no `b`.
@@ -5788,21 +5767,28 @@ mod assistant {
         let lines = lines_of(&a, 140, 45);
         let head = row_with(&lines, "shop-app · s-wait");
         assert!(lines[head].contains("waiting · watch"));
+        let needs = &lines[head + 2];
         assert_eq!(
-            lines[head + 2].trim(),
-            "Going on    It said \"Waiting on the merge queue, then I'll tag it\". It has no watch \
-             running, so nothing will tell it."
+            needs.trim(),
+            "A nudge, when what it waits on is done.",
+            "the title says all of it"
         );
-        let needs = &lines[head + 3];
-        assert!(needs.starts_with(" Needs you   "), "{needs}");
+        assert_eq!(
+            lines[head + 3].trim(),
+            "Going on    It said \"Waiting on the merge queue, then I'll tag it\""
+        );
+        assert_eq!(
+            lines[head + 4].trim(),
+            "It has no watch running, so nothing will tell it"
+        );
         // Not CI: only "carry on" as a ready-made reply.
         assert!(!lines.join("\n").contains("CI is done"));
-        assert!(lines[row_with(&lines, " Or ")].contains("1  Carry on"));
+        assert!(lines.iter().any(|l| l.trim() == "1  Carry on"));
         // Short, and all of it quoted: not said twice.
         assert!(!lines.iter().any(|l| l.trim() == "The session said"));
         let buf = rendered(&a, 140, 45);
-        let words = needs.trim().trim_start_matches("Needs you").trim();
-        assert_eq!(fg_at(&buf, &words[..12]).0, AMBER, "{words}");
+        // Its title says it: no line under it repeats it.
+        assert!(fg_at(&buf, "A nudge, when").1);
     }
 
     #[test]
@@ -5875,7 +5861,8 @@ mod assistant {
             }
             let text = screen(&a, 140, 45);
             assert_eq!(
-                text.contains(" Or          1  "),
+                text.lines()
+                    .any(|l| l.contains("             1  ") || l.contains("I'd say     1  ")),
                 !want.is_empty(),
                 "{stall}: {text}"
             );
@@ -5934,34 +5921,13 @@ mod assistant {
         to_any_card(&mut a);
         let lines = lines_of(&a, 140, 45);
         assert!(!lines.join("\n").contains("Merge it"));
-        // Its keys stay.
-        let or = &lines[row_with(&lines, " Or ")];
-        assert!(
-            or.contains("b  look at #7") && or.contains("x  take it off the list"),
-            "{or}"
-        );
+        // Its keys are in the footer.
         assert_eq!(
             lines.last().unwrap().trim(),
-            "tab agree · space write · b open PR · → open · t take over · l level · x off the list · ← back"
+            "tab agree · space write · b open PR · → open · t take over · l level · x off the list · ← back · ? keys"
         );
         ch(&mut a, '1');
         assert!(a.assistant.draft.is_empty());
-    }
-
-    #[test]
-    fn a_card_says_what_x_does_by_where_the_item_is_listed() {
-        let mut a = open_app(
-            vec![done_session("s-o", vec![], None)],
-            vec![stall_item(1, "s-o", "offer")],
-            vec![],
-        );
-        to_any_card(&mut a);
-        let lines = lines_of(&a, 140, 45);
-        assert!(lines[row_with(&lines, " Or ")].contains("x  take it off the list"));
-        // A sent reply is kept, not taken off.
-        let sent = sent_card("handled", "safe");
-        let lines = lines_of(&sent, 140, 45);
-        assert!(!lines.join("\n").contains("take it off the list"));
     }
 
     #[test]
@@ -5987,10 +5953,7 @@ mod assistant {
             lines_of(&a, 140, 45).join("\n")
         };
         let text = card(Some("Claude wants to run: npm publish"));
-        assert!(
-            text.contains("Needs you   Allow or deny: npm publish"),
-            "{text}"
-        );
+        assert!(text.contains(" Allow or deny: npm publish"), "{text}");
         assert_eq!(text.matches("npm publish").count(), 1, "{text}");
         // Without the question, the running tool says what.
         assert!(card(None).contains("Allow or deny: npm run build"));
@@ -6020,8 +5983,7 @@ mod assistant {
             lines_of(&a, 160, 45).join("\n")
         };
         let at = |level: &str, reason: &str| on_stall("offer", level, reason);
-        let listed = "Listed at watch, before the level went up. I look again after a raise; a \
-                      reply shows here if I have one.";
+        let listed = " Level       Listed at watch, before the level went up.";
         let first = at("watch", "listed for you");
         assert!(first.contains(listed), "{first}");
         // Not on a prompt the assistant never answers.
@@ -6030,7 +5992,7 @@ mod assistant {
         let left = at("shadow", "the owner decides releases");
         assert!(!left.contains("Listed at"), "{left}");
         assert!(
-            left.contains("Why I left it to you: the owner decides releases."),
+            left.contains(" Left to you The owner decides releases."),
             "{left}"
         );
     }
@@ -6149,13 +6111,12 @@ mod assistant {
         assert!(lean.ends_with("tab open"), "{lean}");
         row_with(
             &lines,
-            "Why: I never answer these for you, and a typed line may not reach the prompt.",
+            " Why         I never answer these for you, and a typed line may not reach the prompt.",
         );
         assert!(!lines.join("\n").contains("rule of thumb"));
-        assert!(lines[row_with(&lines, " Or ")].contains("space  write to it instead"));
         assert_eq!(
             lines.last().unwrap().trim(),
-            "tab open · space write · t take over · x off the list · ← back"
+            "tab open · space write · t take over · x off the list · ← back · ? keys"
         );
         assert_eq!(
             lines[row_with(&lines, "❯ ")].trim(),
@@ -6234,6 +6195,7 @@ mod assistant {
                 level: Level::Watch,
                 stored: Some(Level::Watch),
                 max_level: None,
+                care: None,
             },
         );
         ch(&mut a, 'l');
@@ -6446,7 +6408,7 @@ mod assistant {
             row_with(&lines, "❯ Which region?");
             row_with(&lines, "  Which size?");
             row_with(&lines, "  Which name?");
-            let briefs = lines.iter().filter(|l| l.contains("Going on")).count();
+            let briefs = lines.iter().filter(|l| l.contains("    I'd say  ")).count();
             assert_eq!(briefs, 1, "one is open: {lines:#?}");
             row_with(&lines, "I'd say \"Small\"");
             row_with(&lines, "❯ tab to say: West");
@@ -6458,18 +6420,27 @@ mod assistant {
                 .map(|n| ask(n, &format!("s{n}"), &format!("Question number {n}?")))
                 .collect();
             let a = paged(home(all));
-            // First without the room between them, what each needs still under it.
+            // What each needs is its name: a line is all there is to say.
             let lines = lines_of(&a, 120, 40);
             let at = row_with(&lines, "Question number 2?");
-            assert!(lines[at + 1].contains("It stopped on a question"));
-            assert!(lines[at + 2].contains("Question number 3?"), "{lines:#?}");
+            assert!(
+                lines[at].ends_with("no suggestion · s2 · 12m"),
+                "{}",
+                lines[at]
+            );
+            assert!(lines[at + 1].contains("Question number 3?") || lines[at + 1].is_empty());
             row_with(&lines, "Question number 12?");
-            let lines = lines_of(&a, 120, 32);
+            let lines = lines_of(&a, 120, 25);
             for n in 1..=12 {
                 row_with(&lines, &format!("Question number {n}?"));
             }
-            row_with(&lines, " Decisions · 1 of 12");
             assert!(!lines.join("\n").contains(" below"), "{lines:#?}");
+            // The heading says which one it is where each has given up its second line.
+            let eight = (1..=8).map(|n| taste(n, &format!("s{n}"), "The red kettle"));
+            row_with(
+                &lines_of(&paged(home(eight.collect())), 120, 28),
+                " Decisions · 1 of 8",
+            );
             // On a short screen it scrolls, and says how many are left.
             row_with(&lines_of(&a, 120, 20), " below");
         }
@@ -6783,7 +6754,7 @@ mod assistant {
             assert!(a.assistant.confirming());
             assert_eq!(
                 footer(&a),
-                "spends money: send \"The newer one\"? y send · n cancel"
+                "marked \"spends money\": send \"The newer one\"? y send · n cancel"
             );
             assert!(held_out(&mut a).is_empty(), "nothing is held yet");
             assert_eq!(ch(&mut a, 'n'), Action::None);
@@ -6841,7 +6812,8 @@ mod assistant {
             assert_eq!(a.assistant.draft.text, "Deploy it now");
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert!(a.assistant.confirming());
-            assert!(footer(&a).starts_with("deploys: send"), "{}", footer(&a));
+            let foot = footer(&a);
+            assert!(foot.starts_with("can't be undone, deploys: send"), "{foot}");
             assert!(held_out(&mut a).is_empty());
             assert_eq!(ch(&mut a, 'y'), Action::None);
             assert_eq!(held_out(&mut a), [answer(1, "Deploy it now")]);
@@ -7253,7 +7225,11 @@ mod assistant {
             }
             let lines = lines_of(&a, 80, 24);
             let at = row_with(&lines, "2  Bake it twice");
-            assert!(lines[at + 1].starts_with("         "), "{}", lines[at + 1]);
+            assert!(
+                lines[at + 1].starts_with(&" ".repeat(18)),
+                "{}",
+                lines[at + 1]
+            );
         }
 
         #[test]
@@ -7274,12 +7250,16 @@ mod assistant {
         #[test]
         fn a_title_that_says_what_is_needed_says_it_once() {
             let a = paged(home(vec![ask(1, "one", "Which region?")]));
-            assert!(!screen(&a, 120, 40).contains("Needs you"));
+            assert_eq!(screen(&a, 120, 40).matches("Which region").count(), 1);
             // Cut in the title: whole below it.
             let long = "Which of the regions should the second copy go to, given that the first \
                         one is in the west and most of the traffic is not?";
             let a = paged(home(vec![ask(1, "one", long)]));
-            assert!(screen(&a, 120, 40).contains("Needs you"));
+            let lines = lines_of(&a, 120, 40);
+            let at = row_with(&lines, "❯ Which of the regions");
+            assert!(lines[at].contains("… "), "{}", lines[at]);
+            let below = format!("{} {}", lines[at + 1].trim(), lines[at + 2].trim());
+            assert_eq!(below, long);
         }
 
         #[test]
@@ -7291,8 +7271,40 @@ mod assistant {
             a.assistant_conflict(1, "West".into(), why.into(), Instant::now());
             row_with(
                 &lines_of(&a, 120, 40),
-                "your words: \"West\" · enter sends again",
+                "your words: \"West\" · open to send again",
             );
+        }
+
+        /// `enter` never sends what came back to a row the cursor is not on, and sending it again asks
+        /// again.
+        #[test]
+        fn what_came_back_is_sent_again_only_from_its_own_row_and_asks_again() {
+            let mut one = ask(1, "one", "Merge #12?");
+            one["suggested_answers"] = json!(["Yes, merge it", "No"]);
+            let mut a = paged(home(vec![one, ask(2, "two", "Which side?")]));
+            later(&mut a, KeyCode::Char('1'));
+            later(&mut a, KeyCode::Enter);
+            assert!(a.assistant.confirming());
+            later(&mut a, KeyCode::Char('y'));
+            held_out(&mut a);
+            let why = "no answer from the machine";
+            a.assistant_conflict(1, "Yes, merge it".into(), why.into(), Instant::now());
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("❯ Which side?"), "{text}");
+            assert!(text.contains("open to send again"), "{text}");
+            let act = later(&mut a, KeyCode::Enter);
+            assert!(matches!(act, Action::None), "{act:?}");
+            assert!(!a.assistant.confirming());
+            assert_eq!(a.assistant.returned_count(), 1);
+            later(&mut a, KeyCode::Up);
+            if a.assistant.draft.text.is_empty() {
+                later(&mut a, KeyCode::Tab);
+            }
+            assert_eq!(a.assistant.draft.text, "Yes, merge it");
+            let act = later(&mut a, KeyCode::Enter);
+            assert!(matches!(act, Action::None), "{act:?}");
+            assert!(a.assistant.confirming());
+            assert!(screen(&a, 120, 40).contains("y merge"));
         }
 
         #[test]
@@ -7362,11 +7374,11 @@ mod assistant {
             };
             let text = why("your rule: tea comes before coffee");
             assert!(
-                text.contains("  Your rule: tea comes before coffee."),
+                text.contains("    Why        Your rule: tea comes before coffee."),
                 "{text}"
             );
             assert!(!text.contains("Why: "), "{text}");
-            assert!(why("the tests passed").contains("Why: the tests passed."));
+            assert!(why("the tests passed").contains("    Why        The tests passed."));
         }
 
         #[test]
@@ -7407,7 +7419,10 @@ mod assistant {
                         fence first this spring";
             let a = home(vec![ready(1, "one", long, "Green")]);
             let lines = lines_of(&a, 80, 24);
-            row_with(&lines, "… · I'd say \"Green\"");
+            row_with(
+                &lines,
+                "Pick a colour for the garden shed: I'd say \"Green\"",
+            );
             row_with(
                 &lines_of(&three_home(), 80, 24),
                 "Which region: I'd say \"West\"",
@@ -7443,7 +7458,7 @@ mod assistant {
                 });
                 let a = paged(home(vec![v]));
                 let lines = lines_of(&a, 120, 40);
-                let at = row_with(&lines, "No suggestion:");
+                let at = row_with(&lines, "    No pick  ");
                 let last = lines[at..]
                     .iter()
                     .take_while(|l| !l.trim().is_empty() && !l.contains("  1  "))
@@ -7456,7 +7471,13 @@ mod assistant {
         #[test]
         fn a_wide_first_screen_lists_the_projects_decisions_beside_it() {
             let a = three_home();
-            assert!(!screen(&a, 157, 45).contains("Which size?"));
+            // Under the project without the room beside it, and never twice.
+            row_with(
+                &lines_of(&a, 157, 45),
+                "    Which size?                   I'd say",
+            );
+            let wide = screen(&a, 160, 45);
+            assert_eq!(wide.matches("Which size?").count(), 1, "{wide}");
             let lines = lines_of(&a, 160, 45);
             let at = row_with(&lines, "Which size?");
             assert!(
@@ -8012,10 +8033,9 @@ mod assistant {
             let text = screen(&a, 120, 40);
             for t in [
                 "❯ Kettle photo",
-                "My guess   1  \"The red kettle\"",
-                "               No rule or past answer of yours covers this. It is the brighter one.",
-                "I'll ask y/n",
-                "1  The red kettle  ← my guess",
+                "    My guess   1  The red kettle ",
+                "    Why        It is the brighter one.",
+                "one · y/n first · 12m",
                 "❯ tab to say my guess: The red kettle",
                 "1 decision · 1 guess",
             ] {
@@ -8023,7 +8043,7 @@ mod assistant {
             }
             assert!(!text.contains("I'd say"), "{text}");
             assert!(!text.contains("answer ready"), "{text}");
-            assert!(!bold_at(&a, "\"The red kettle"));
+            assert!(!bold_at(&a, "The red kettle "));
         }
 
         #[test]
@@ -8033,11 +8053,10 @@ mod assistant {
             v["brief"]["recommend_basis"] = json!("habit");
             let a = paged(home(vec![v]));
             let text = screen(&a, 120, 40);
-            assert!(text.contains("I'd say    1  \"The red kettle\""), "{text}");
-            assert!(text.contains("← I'd say"));
+            assert!(text.contains("I'd say    1  The red kettle "), "{text}");
             assert!(text.contains("tab to say: The red kettle"));
             assert!(!text.contains("guess"), "{text}");
-            assert!(bold_at(&a, "\"The red kettle"));
+            assert!(bold_at(&a, "The red kettle "));
         }
 
         #[test]
@@ -8050,8 +8069,9 @@ mod assistant {
             for (w, h) in [(80, 24), (120, 40), (170, 45)] {
                 let text = screen(&a, w, h);
                 assert!(text.contains("2 guesses"), "{text}");
+                let line = text.lines().find(|l| l.contains("The red kettle"));
                 assert!(
-                    text.contains("Kettle photo: guess \"The red kettle\""),
+                    line.is_some_and(|l| l.contains("guess \"The red kettle\"")),
                     "{text}"
                 );
                 assert!(
@@ -8077,7 +8097,6 @@ mod assistant {
             press(&mut a, KeyCode::Right);
             let text = screen(&a, 120, 40);
             assert!(text.contains("My guess"), "{text}");
-            assert!(text.contains("← my guess"), "{text}");
             assert!(text.contains("tab to say my guess"), "{text}");
             assert!(!text.contains("I'd"), "{text}");
             later(&mut a, KeyCode::Tab);
@@ -8117,7 +8136,7 @@ mod assistant {
             let mut v = taste(1, "one", "x");
             v.as_object_mut().unwrap().remove("brief");
             let text = screen(&paged(home(vec![v])), 120, 40);
-            assert!(text.contains("No suggestion"), "{text}");
+            assert!(text.contains("No pick   "), "{text}");
         }
 
         #[test]
@@ -8135,7 +8154,7 @@ mod assistant {
                 later(&mut a, KeyCode::Tab);
                 assert!(a.assistant.draft.is_empty(), "nothing for tab");
             };
-            let undone = "No suggestion: this merges, and that can't be undone.";
+            let undone = "Merging is yours to decide.";
             none(&|v| v["question"] = json!("Shall I merge it?"), undone);
             none(
                 &|v| {
@@ -8155,7 +8174,7 @@ mod assistant {
             ] {
                 none(
                     &|v| v["reason"] = json!(format!("hard limit: {limit}: so.")),
-                    "No suggestion: this one is always yours.",
+                    "This one is always yours.",
                 );
             }
             none(
@@ -8199,7 +8218,7 @@ mod assistant {
             assert!(screen(&a, 120, 40).contains("b look at #88"));
             assert!(matches!(ch(&mut a, 'b'), Action::OpenUrl(u) if u.ends_with("/88")));
             press(&mut a, KeyCode::Right);
-            assert!(screen(&a, 120, 40).contains("b  look at #88"));
+            assert!(screen(&a, 120, 40).contains("b look at #88"));
             assert!(matches!(ch(&mut a, 'b'), Action::OpenUrl(u) if u.ends_with("/88")));
         }
 
@@ -8257,8 +8276,8 @@ mod assistant {
             let mut a = paged(home(vec![several(1, "one"), ask(2, "two", "B?")]));
             let text = screen(&a, 120, 40);
             for t in [
-                "My guess   on 2 of the 3 questions; none on caption",
-                "               No rule or past answer of yours covers these.",
+                "    Photo · Size · Caption",
+                "    Why        It follows the other pages.",
                 "▸ 1 of 3   Which kettle leads?",
                 "1  The red kettle  ← my guess      2  The blue kettle",
                 "2  All of it  ← my guess",
@@ -8277,13 +8296,13 @@ mod assistant {
             later(&mut a, KeyCode::Tab);
             assert_eq!(
                 a.assistant.draft.text,
-                "Photo: the red kettle. Size: all of it."
+                "Photo: the red kettle.\nSize: all of it."
             );
             // No suggestion for the third: `tab` does nothing.
             later(&mut a, KeyCode::Tab);
             assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
             later(&mut a, KeyCode::Char('2'));
-            let all = "Photo: the red kettle. Size: all of it. Caption: no.";
+            let all = "Photo: the red kettle.\nSize: all of it.\nCaption: no.";
             assert_eq!(a.assistant.draft.text, all);
             assert!(
                 footer(&a).starts_with("includes 2 guesses · enter send"),
@@ -8349,14 +8368,14 @@ mod assistant {
             key_at(&mut a, KeyCode::Tab, ms(400));
             assert_eq!(a.assistant.draft.text, "Photo: the red kettle.");
             key_at(&mut a, KeyCode::Char('1'), ms(660));
-            let two = "Photo: the red kettle. Size: half the width.";
+            let two = "Photo: the red kettle.\nSize: half the width.";
             assert_eq!(a.assistant.draft.text, two);
             // The same key again after a quarter of a second, and another at once, are both meant.
             let mut a = paged(home(vec![several(1, "one")]));
             key_at(&mut a, KeyCode::Char('1'), t);
             key_at(&mut a, KeyCode::Char('1'), ms(260));
             key_at(&mut a, KeyCode::Char('2'), ms(300));
-            assert_eq!(a.assistant.draft.text, format!("{two} Caption: no."));
+            assert_eq!(a.assistant.draft.text, format!("{two}\nCaption: no."));
         }
 
         #[test]
@@ -8395,8 +8414,546 @@ mod assistant {
             }
         }
 
+        /// What can't be undone, and a sign-off: agreed with, picked by number, or one answer of
+        /// several, each asks y/n first. The owner's own words never do.
         #[test]
-        fn picking_yes_to_a_risky_question_asks_and_picking_no_does_not() {
+        fn what_cant_be_undone_always_asks_first() {
+            for (question, yes, vague) in [
+                ("Which file do I use?", "Overwrite the old one", false),
+                ("What do they get?", "Refund them in full", false),
+                ("What next with it?", "Cancel the plan", false),
+                ("Where does it go?", "Push it to main", false),
+                ("What about Monday?", "Go live on Monday", false),
+                ("What do you say to the mock?", "Signed off", false),
+                ("What do you say to the mock?", "Looks good", false),
+                ("What about the old page?", "Remove it", false),
+                ("Overwrite the old one?", "Yes", true),
+                ("Do I refund them?", "Yes, go ahead", true),
+                ("Do I cancel the plan?", "OK", true),
+                ("Is it OK to push to main?", "Do it", true),
+                ("Do we go live on Monday?", "Yes", true),
+                ("Can you sign off the mock?", "Yes", true),
+                ("Do I remove the old page?", "Go for it", true),
+            ] {
+                let single = |key: KeyCode, own: bool| {
+                    let mut v = ask(1, "one", question);
+                    v["suggested_answers"] = json!([yes, "No, thanks"]);
+                    v["brief"] = json!({
+                        "needs": "Settle it.", "recommend_action": "reply",
+                        "recommend_reply": yes, "recommend_basis": "rule"
+                    });
+                    let mut a = paged(home(vec![v]));
+                    if own {
+                        later(&mut a, KeyCode::Char(' '));
+                        type_text(&mut a, &format!("{yes}, today"));
+                    }
+                    later(&mut a, key);
+                    later(&mut a, KeyCode::Enter);
+                    a.assistant.confirming()
+                };
+                assert!(single(KeyCode::Tab, false), "{question} {yes}: tab");
+                assert!(single(KeyCode::Char('1'), false), "{question} {yes}: 1");
+                // "No" asks where the question names it.
+                assert_eq!(single(KeyCode::Char('2'), false), vague, "{question}: 2");
+                assert!(!single(KeyCode::Enter, true), "{question} {yes}: typed");
+                let several = |key: KeyCode| {
+                    let mut v = several(1, "one");
+                    v["question"] = json!("Two things.");
+                    let label = if vague { "Step" } else { "Old one" };
+                    v["brief"]["parts"] = json!([
+                        {"label": "Colour", "ask": "Which colour?",
+                         "options": ["Red", "Blue"], "pick": 0, "basis": "rule"},
+                        {"label": label, "ask": question,
+                         "options": [yes, "Not yet"], "pick": 0, "basis": "rule"}
+                    ]);
+                    let mut a = paged(home(vec![v]));
+                    let first = screen(&a, 120, 40).contains("y/n first");
+                    later(&mut a, key);
+                    later(&mut a, key);
+                    later(&mut a, KeyCode::Enter);
+                    (first, a.assistant.confirming())
+                };
+                assert_eq!(several(KeyCode::Tab), (true, true), "{question} {yes}");
+                assert!(several(KeyCode::Char('1')).1, "{question} {yes}");
+            }
+        }
+
+        /// Whether `reply` to `question` asks first, and the last line: by `tab`, by number, in a reply
+        /// built of several, and by number with nothing of the judge's (an older server).
+        fn asks(question: &str, reply: &str, f: &dyn Fn(&mut Value)) -> [(bool, String); 4] {
+            let mut one = ask(1, "one", question);
+            one["suggested_answers"] = json!([reply, "Blue"]);
+            one["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
+                    "recommend_reply": reply, "recommend_basis": "rule"});
+            let mut two = several(1, "one");
+            two["question"] = json!("Two things.");
+            two["always_ask"] = json!(false);
+            two["reason"] = json!("judge held it for the owner");
+            two["brief"]["parts"] = json!([
+                {"label": "Side", "ask": "Which side?",
+                 "options": ["Left", "Right"], "pick": 0, "basis": "rule"},
+                {"label": "Step", "ask": question,
+                 "options": [reply, "Blue"], "pick": 0, "basis": "rule"}
+            ]);
+            f(&mut one);
+            let mut old = one.clone();
+            old["brief"] = Value::Null;
+            f(&mut two);
+            [
+                (&one, KeyCode::Tab),
+                (&one, KeyCode::Char('1')),
+                (&two, KeyCode::Char('1')),
+                (&old, KeyCode::Char('1')),
+            ]
+            .map(|(v, key)| {
+                let mut a = paged(home(vec![v.clone()]));
+                later(&mut a, key);
+                if v["brief"]["parts"].is_array() {
+                    later(&mut a, key);
+                }
+                later(&mut a, KeyCode::Enter);
+                let lines = lines_of(&a, 160, 40);
+                let foot = lines.iter().rfind(|l| !l.trim().is_empty());
+                (a.assistant.confirming(), foot.unwrap().trim().to_owned())
+            })
+        }
+
+        fn asks_first(question: &str, reply: &str, f: &dyn Fn(&mut Value)) -> [bool; 4] {
+            asks(question, reply, f).map(|(asks, _)| asks)
+        }
+
+        /// An answer that opens as a decline may let it happen all the same: it asks like any
+        /// other, and is not said to do what it only comes near.
+        #[test]
+        fn an_answer_that_seems_to_decline_asks_first_too() {
+            let review = "Do you want to review before I merge #12?";
+            for (question, reply, says) in [
+                (
+                    "Merge #12?",
+                    "Wait for CI, then go ahead",
+                    "mentions a merge",
+                ),
+                ("Merge #12?", "No problem, do it", "mentions a merge"),
+                ("Merge #12?", "No", "mentions a merge"),
+                (review, "No, go ahead", "mentions a merge"),
+                (review, "No", "mentions a merge"),
+                (review, "Yes", "mentions a merge"),
+                ("Any objection to merging #12?", "No", "mentions a merge"),
+                (
+                    "Should I keep the old table or delete it?",
+                    "No, get rid of it",
+                    "mentions a delete",
+                ),
+                (
+                    "Shall I carry on deleting the old photos?",
+                    "Keep going",
+                    "mentions a delete",
+                ),
+            ] {
+                for (asks, foot) in asks(question, reply, &|_| {}) {
+                    assert!(asks, "{question} {reply}");
+                    assert!(foot.contains(says), "{question} {reply}: {foot}");
+                    assert!(
+                        foot.contains("? y send · n cancel"),
+                        "{question} {reply}: {foot}"
+                    );
+                }
+            }
+        }
+
+        /// One rule for every way of answering: each act, sign-off and word of the screen asks,
+        /// whether the answer has it or only the question, by `tab`, by number and in a reply built
+        /// of several. So does an item that is always the owner's, or that can't be undone.
+        #[test]
+        fn every_act_asks_first_whichever_way_it_is_answered() {
+            use crate::fleet::guess::CANT_UNDO;
+            use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
+            let more = [
+                "push it to main",
+                "ship it to customers",
+                "send it to the client",
+                "submit it to the store",
+                "roll it out",
+                "cancel the plan",
+                "reset the database",
+                "turn it off for good",
+                "land it",
+                "sign off",
+                "approve",
+                "looks good",
+            ];
+            let all = CANT_UNDO.iter().chain(KEYWORD_SCREEN).chain(&more);
+            for word in all {
+                let (ask, plain) = (format!("What about {word}?"), &|_: &mut Value| {});
+                assert_eq!(
+                    asks_first("What now?", &format!("I say {word}"), plain),
+                    [true; 4],
+                    "{word}"
+                );
+                assert_eq!(
+                    asks_first(&ask, "The small one", plain),
+                    [true; 4],
+                    "{word}"
+                );
+                for no in ["No", "Keep it", "Hold it", "Leave it", "Wait"] {
+                    assert_eq!(asks_first(&ask, no, plain), [true; 4], "{word}: {no}");
+                }
+            }
+            let plain = |_: &mut Value| {};
+            assert_eq!(
+                asks_first("Which one?", "The small one", &plain),
+                [false; 4]
+            );
+            let always = |v: &mut Value| v["always_ask"] = json!(true);
+            assert_eq!(
+                asks_first("Which one?", "The small one", &always),
+                [true; 4]
+            );
+            let for_good = |v: &mut Value| v["brief"]["irreversible"] = json!(true);
+            // (The last has no brief to say so.)
+            assert_eq!(
+                asks_first("Which one?", "The small one", &for_good),
+                [true, true, true, false]
+            );
+            assert_eq!(asks_first("Do I hold the merge?", "No", &plain), [true; 4]);
+            assert_eq!(asks_first("Merge it?", "No, delete it", &plain), [true; 4]);
+        }
+
+        /// An answer that declines names nothing: the act of the other one stays on the key, and
+        /// what the item is about is not said as what sending does.
+        #[test]
+        fn a_declined_question_is_not_named_before_sending() {
+            let line = |reason: &str, first: (&str, [&str; 2]), keys: [char; 2]| {
+                let mut v = several(1, "one");
+                v["question"] = json!(format!("{} and delete the old labels?", first.0));
+                v["always_ask"] = json!(true);
+                v["reason"] = json!(reason);
+                v["brief"]["parts"] = json!([
+                    {"label": first.0, "ask": format!("{} now?", first.0), "options": first.1},
+                    {"label": "Old labels", "ask": "Delete the old labels?",
+                     "options": ["Yes, delete them", "No, keep them"]}
+                ]);
+                let mut a = paged(home(vec![v]));
+                for k in keys {
+                    later(&mut a, KeyCode::Char(k));
+                }
+                later(&mut a, KeyCode::Enter);
+                assert!(a.assistant.confirming());
+                screen(&a, 120, 40)
+            };
+            let merge = ("Merge #12", ["Yes, merge it", "No, hold it"]);
+            let s = line("hard limit: direction", merge, ['1', '2']);
+            assert!(
+                s.contains("your call, merges #12: send these 2 answers? y merge and send"),
+                "{s}"
+            );
+            let size = ("Page size", ["Small", "Large"]);
+            let s = line("hard limit: destructive", size, ['1', '2']);
+            assert!(
+                s.contains("  mentions a delete: send these 2 answers? y send"),
+                "{s}"
+            );
+            assert!(!s.contains("deletes data, mentions"), "{s}");
+        }
+
+        /// What the owner said to a like question is no ground for what can't be undone, whatever
+        /// a server says: one reply is no more suggested than one of several.
+        #[test]
+        fn a_habit_suggests_no_reply_that_cant_be_undone() {
+            for (basis, cited, question, reply, kept) in [
+                ("habit", true, "Delete the old table?", "Yes", false),
+                ("habit", true, "What about the old table?", "Wipe it", false),
+                ("precedent", false, "Delete the old table?", "Yes", false),
+                ("precedent", true, "Delete the old table?", "Yes", true),
+                ("rule", false, "Delete the old table?", "Yes", true),
+                ("habit", false, "Merge #12?", "Yes, merge it", true),
+                ("habit", false, "Which side is it on?", "Left", true),
+            ] {
+                let mut v = ask(1, "one", question);
+                v["suggested_answers"] = json!([reply, "Another"]);
+                v["precedent"] = json!(cited.then_some("You said so on Monday."));
+                v["reply"] = json!(reply);
+                v["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
+                    "recommend_reply": reply, "recommend_basis": basis});
+                let mut a = paged(home(vec![v]));
+                assert_eq!(
+                    screen(&a, 120, 40).contains("I'd say"),
+                    kept,
+                    "{basis} {question}"
+                );
+                later(&mut a, KeyCode::Tab);
+                assert_eq!(a.assistant.draft.text, if kept { reply } else { "" });
+            }
+        }
+
+        /// A brief from before several questions: the reply that merges keeps its suggestion and its
+        /// why, whatever the question it leaves open names. It asks first.
+        #[test]
+        fn an_old_brief_keeps_its_suggestion_to_merge() {
+            for (reply, kept) in [
+                (
+                    "OK to merge #12. I'll answer the note question later.",
+                    true,
+                ),
+                ("Merge #12. Yes to the rest.", false),
+                ("Merge #12 and remove the note.", false),
+                ("Yes", false),
+            ] {
+                let question =
+                    "OK to merge PR #12, and should closing the page remove its draft note?";
+                let mut v = ask(1, "one", question);
+                v["always_ask"] = json!(true);
+                v["reason"] = json!("hard limit: direction: the note is new behaviour.");
+                v["suggested_answers"] = json!([reply, "Not yet"]);
+                v["brief"] = json!({
+                    "summary": "PR #12 shows the kettle page. CI is green.",
+                    "needs": "OK the #12 merge, and decide if closing the page removes its note.",
+                    "recommend_action": "reply", "recommend_reply": reply,
+                    "recommend_why": "You OK'd a like merge today.", "recommend_basis": "habit"
+                });
+                let mut a = paged(home(vec![v]));
+                let text = screen(&a, 120, 40);
+                assert_eq!(text.contains("I'd say"), kept, "{reply}: {text}");
+                assert_eq!(text.contains("1 answer ready"), kept, "{reply}: {text}");
+                assert_eq!(
+                    text.contains("You OK'd a like merge"),
+                    kept,
+                    "{reply}: {text}"
+                );
+                if kept {
+                    assert!(!text.contains("can't be undone"), "{text}");
+                    later(&mut a, KeyCode::Tab);
+                    later(&mut a, KeyCode::Enter);
+                    assert!(a.assistant.confirming());
+                }
+            }
+        }
+
+        /// A merge nobody picked an answer for says nothing of it; a delete says why there is none.
+        #[test]
+        fn a_question_without_a_pick_says_why_only_where_it_cant_be_undone() {
+            for (ask, note) in [
+                ("Merge #12 now?", false),
+                ("Which side?", false),
+                ("Delete the old table?", true),
+                ("Merge #12 and delete the old table?", true),
+            ] {
+                let mut v = several(1, "one");
+                v["brief"]["parts"] = json!([
+                    {"label": "Step", "ask": ask, "options": ["Yes", "No"]},
+                    {"label": "Colour", "ask": "Which colour?", "options": ["Red", "Blue"]}
+                ]);
+                let text = screen(&paged(home(vec![v])), 120, 40);
+                assert_eq!(
+                    text.contains("no pick: can't be undone"),
+                    note,
+                    "{ask}: {text}"
+                );
+                assert_eq!(
+                    text.to_lowercase().contains("no pick"),
+                    note,
+                    "{ask}: {text}"
+                );
+                assert!(!text.to_lowercase().contains("no guess"), "{ask}: {text}");
+            }
+        }
+
+        /// What an item is marked as is not said as what an answer does.
+        #[test]
+        fn a_mark_is_said_as_one_where_no_act_is_named() {
+            let mut v = ask(1, "one", "How often should it run?");
+            v["always_ask"] = json!(true);
+            v["reason"] = json!("hard limit: destructive: old copies go");
+            v["suggested_answers"] = json!(["Nightly", "Weekly"]);
+            let mut a = paged(home(vec![v]));
+            later(&mut a, KeyCode::Char('1'));
+            later(&mut a, KeyCode::Enter);
+            let text = screen(&a, 120, 40);
+            let want = "  marked \"deletes data\": send \"Nightly\"? y send · n cancel";
+            assert!(text.contains(want), "{text}");
+        }
+
+        /// An answer ready comes first and what is to be left alone last, though it waited longest; the
+        /// cursor starts on a decision.
+        #[test]
+        fn what_is_to_leave_is_listed_after_the_decisions() {
+            let one = |id: i64, q: &str, leave: bool, at: u64| {
+                let mut v = ask(id, "s", q);
+                v["created_at"] = json!(at);
+                v["brief"] = if leave {
+                    json!({"needs": q, "recommend_action": "wait"})
+                } else {
+                    json!({"needs": q, "recommend_action": "none"})
+                };
+                v
+            };
+            let mut ready = one(3, "Third thing", false, 3_000);
+            ready["suggested_answers"] = json!(["Go"]);
+            ready["brief"] = json!({"needs": "Third thing", "recommend_action": "reply",
+                "recommend_reply": "Go", "recommend_basis": "rule"});
+            let list = vec![
+                one(1, "First thing", true, 1_000),
+                one(2, "Second thing", false, 2_000),
+                ready,
+                one(4, "Fourth thing", true, 4_000),
+            ];
+            let a = home(list.clone());
+            let in_order = |text: &str| {
+                let at = ["Third", "Second", "First", "Fourth"]
+                    .map(|t| text.find(&format!("{t} thing")));
+                let shown: Vec<_> = at.iter().flatten().collect();
+                assert!(shown.len() > 2 && shown.is_sorted(), "{at:?} {text}");
+            };
+            in_order(&screen(&a, 120, 40));
+            let a = paged(home(list));
+            let text = screen(&a, 120, 40);
+            in_order(&text);
+            assert!(
+                text.contains("❯ Third thing") && text.contains("Fourth thing"),
+                "{text}"
+            );
+        }
+
+        /// A question whose suggestion was dropped has no why, and says what bars one.
+        #[test]
+        fn a_dropped_suggestion_takes_its_why_with_it() {
+            let mut v = several(1, "one");
+            v["always_ask"] = json!(false);
+            v["brief"]["recommend_why"] =
+                json!("It is safe to do. Table: nobody uses it. Colour: it matches the logo.");
+            v["brief"]["parts"] = json!([
+                {"label": "Table", "ask": "Delete the old table?",
+                 "options": ["Yes", "No"], "pick": 0, "basis": "habit"},
+                {"label": "Colour", "ask": "Which colour?",
+                 "options": ["Red", "Blue"], "pick": 0, "basis": "habit"}
+            ]);
+            let a = paged(home(vec![v]));
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("no pick: can't be undone"), "{text}");
+            assert!(!text.contains("nobody") && !text.contains("safe"), "{text}");
+            assert_eq!(text.matches("Why  ").count(), 1, "{text}");
+            assert!(text.contains("It matches the logo."), "{text}");
+        }
+
+        /// The act is named whoever's call it is, for one answer and for one of several, and from
+        /// the question where the answer and its label say nothing. One that declines is never said
+        /// to do it.
+        #[test]
+        fn the_question_before_it_goes_names_the_act() {
+            let foot = |always: bool, parts: bool, label: &str, reply: &str, width: u16| {
+                let mut v = ask(1, "one", "Merge #12 now?");
+                v["suggested_answers"] = json!([reply, "Show me"]);
+                v["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
+                    "recommend_reply": reply, "recommend_basis": "rule"});
+                if parts {
+                    v = several(1, "one");
+                    v["brief"]["parts"] = json!([
+                        {"label": label, "ask": "Merge #12 now?",
+                         "options": [reply, "Show me"], "pick": 0, "basis": "rule"},
+                        {"label": "Colour", "ask": "Which colour?",
+                         "options": ["Red", "Blue"], "pick": 0, "basis": "rule"}
+                    ]);
+                }
+                v["always_ask"] = json!(always);
+                v["reason"] = json!(if always {
+                    "hard limit: direction: a visual choice"
+                } else {
+                    "judge held it for the owner"
+                });
+                let mut a = paged(home(vec![v]));
+                later(&mut a, KeyCode::Tab);
+                if parts {
+                    later(&mut a, KeyCode::Tab);
+                }
+                later(&mut a, KeyCode::Enter);
+                assert!(a.assistant.confirming(), "{always} {parts} {reply}");
+                lines_of(&a, width, 40).pop().unwrap().trim().to_owned()
+            };
+            for (always, call) in [(true, "your call, "), (false, "")] {
+                for label in ["Merge #12", "Step"] {
+                    for yes in ["Yes", "Yes, merge it"] {
+                        assert_eq!(
+                            foot(always, true, label, yes, 120),
+                            format!(
+                                "{call}merges #12: send these 2 answers? y merge and send · n cancel"
+                            )
+                        );
+                        assert_eq!(
+                            foot(always, false, label, yes, 120),
+                            format!(
+                                "{call}merges #12: send \"{yes}\"? y merge and send · n cancel"
+                            )
+                        );
+                        for width in [80, 60, 44] {
+                            for parts in [true, false] {
+                                let line = foot(always, parts, label, yes, width);
+                                assert!(line.contains("merges #12"), "{width}: {line}");
+                                assert!(line.contains("? y"), "{width}: {line}");
+                            }
+                        }
+                    }
+                    for no in ["Not yet", "Another day", "Wait, I'll merge it"] {
+                        for parts in [true, false] {
+                            let line = foot(always, parts, label, no, 120);
+                            assert!(line.contains("mentions a merge: send"), "{line}");
+                            assert!(!line.contains("merges"), "{line}");
+                            assert!(line.ends_with("? y send · n cancel"), "{line}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A bare yes to what only the judge's own words name.
+        #[test]
+        fn a_bare_yes_asks_first_for_what_the_judge_says_it_does() {
+            for (field, asks) in [("Overwrite the old one", true), ("Pick the red one", false)] {
+                let mut v = ask(1, "one", "Shall I?");
+                v["suggested_answers"] = json!(["Yes", "Not yet"]);
+                v["brief"] = json!({"needs": field, "recommend_action": "reply",
+                    "recommend_reply": "Yes", "recommend_basis": "rule"});
+                for key in [KeyCode::Tab, KeyCode::Char('1')] {
+                    let mut a = paged(home(vec![v.clone()]));
+                    later(&mut a, key);
+                    later(&mut a, KeyCode::Enter);
+                    assert_eq!(a.assistant.confirming(), asks, "{field}");
+                }
+            }
+        }
+
+        /// A habit is no lean for what can't be undone, whatever a server says; a merge is one.
+        #[test]
+        fn a_habit_picks_no_answer_that_cant_be_undone() {
+            for (basis, ask, option, kept) in [
+                ("habit", "Merge #12 now?", "Yes, merge it", true),
+                ("habit", "Delete the old table?", "Yes", false),
+                ("habit", "What about the old table?", "Delete it", false),
+                ("habit", "Is the mock signed off?", "Yes", false),
+                ("rule", "Delete the old table?", "Yes", true),
+                ("precedent", "Delete the old table?", "Yes", false),
+                ("cited", "Delete the old table?", "Yes", true),
+            ] {
+                let mut v = several(1, "one");
+                let mut basis = basis;
+                if basis == "cited" {
+                    v["precedent"] = json!("You said to delete the old table on Monday.");
+                    basis = "precedent";
+                }
+                v["brief"]["summary"] = json!("");
+                v["brief"]["parts"] = json!([
+                    {"label": "Colour", "ask": "Which colour?", "options": ["Red", "Blue"]},
+                    {"label": "Step", "ask": ask, "options": [option, "Not yet"],
+                     "pick": 0, "basis": basis}
+                ]);
+                let mut a = paged(home(vec![v]));
+                let marked = screen(&a, 120, 40).contains("← I'd say");
+                assert_eq!(marked, kept, "{basis}: {ask} {option}");
+                later(&mut a, KeyCode::Char('1'));
+            }
+        }
+
+        #[test]
+        fn picking_any_answer_to_a_risky_question_asks() {
             let send = |question: &str, answers: &[&str], key: char, card: bool| {
                 let mut v = ask(1, "one", question);
                 v["suggested_answers"] = json!(answers);
@@ -8419,19 +8976,25 @@ mod assistant {
                     "Yes, as planned",
                     "Sounds good",
                 ] {
-                    let all = [yes, "Not yet", "Yes, but wait", "No, leave it"];
+                    let all = [yes, "Wait for now", "Keep it back", "No, leave it"];
                     let (asks, a) = send("Shall I deploy it now?", &all, '1', card);
                     assert!(asks, "{yes}, card: {card}");
                     let text = lines_of(&a, 120, 40).pop().unwrap();
-                    let want = format!("deploys: send \"{yes}\"? y send");
+                    let want =
+                        format!("can't be undone, deploys: send \"{yes}\"? y deploy and send");
                     assert!(text.contains(&want), "{text}");
                     for no in ['2', '3', '4'] {
-                        let (asks, _) = send("Shall I deploy it now?", &all, no, card);
-                        assert!(!asks, "{no}, card: {card}");
+                        let (asks, a) = send("Shall I deploy it now?", &all, no, card);
+                        assert!(asks, "{no}, card: {card}");
+                        let text = lines_of(&a, 120, 40).pop().unwrap();
+                        assert!(text.contains("  mentions a deploy: send"), "{text}");
                     }
                 }
                 assert!(!send("Is the blue one fine?", &["Yes", "No"], '1', card).0);
-                assert!(!send("Which side is the price on?", &["Right", "Left"], '1', card).0);
+                // A word of the keyword screen in the question is enough to ask.
+                let (asks, a) = send("Which side is the price on?", &["Right", "Left"], '1', card);
+                let text = lines_of(&a, 120, 40).pop().unwrap();
+                assert!(asks && text.contains("mentions money: send"), "{text}");
             }
         }
 
@@ -8470,14 +9033,14 @@ mod assistant {
                 let [a, b, c] = want;
                 assert_eq!(
                     built(labels, asks),
-                    format!("{a}: the red kettle. {b}: all of it. {c}: only on phones."),
+                    format!("{a}: the red kettle.\n{b}: all of it.\n{c}: only on phones."),
                     "{labels:?}"
                 );
             }
             // Not even the questions tell them apart.
             assert_eq!(
                 built(["", "", ""], ["Which?", "Which?", "Which?"]),
-                "Question 1: the red kettle. Question 2: all of it. Question 3: only on phones."
+                "Question 1: the red kettle.\nQuestion 2: all of it.\nQuestion 3: only on phones."
             );
         }
 
@@ -8543,22 +9106,12 @@ mod assistant {
             later(&mut a, KeyCode::Tab);
             later(&mut a, KeyCode::Tab);
             let wide = row(&a, 120, 40);
-            assert!(
-                wide.ends_with("no guess · 1-3 answer · b look at #88"),
-                "{wide}"
-            );
+            assert!(wide.ends_with("b look at #88"), "{wide}");
             let narrow = row(&a, 80, 24);
-            assert!(narrow.ends_with("no guess · b look at #88"), "{narrow}");
+            assert!(narrow.ends_with("b look at #88"), "{narrow}");
             let text = screen(&a, 80, 24);
-            assert!(
-                text.contains("on 2 of the 3; none on caption: look first"),
-                "{text}"
-            );
-            press(&mut a, KeyCode::Right);
-            a.page = 34;
-            let text = screen(&a, 80, 40);
-            assert!(text.contains("Always yours: y/n first."), "{text}");
-            press(&mut a, KeyCode::Left);
+            assert_eq!(text.matches("look at #88").count(), 1, "{text}");
+            assert!(text.contains("y/n first · 12m"), "{text}");
             // Still offered once all are answered.
             later(&mut a, KeyCode::Char('1'));
             assert!(row(&a, 120, 40).ends_with("b look at #88"));
@@ -8573,7 +9126,7 @@ mod assistant {
             v["reason"] = json!("not sure which.");
             let mut a = paged(home(vec![v.clone()]));
             let text = screen(&a, 120, 40);
-            assert!(text.contains("My guess   1  \"The red kettle\""), "{text}");
+            assert!(text.contains("My guess   1  The red kettle "), "{text}");
             assert!(!text.contains("I'd say"), "{text}");
             later(&mut a, KeyCode::Tab);
             assert!(footer(&a).contains("my guess"), "{}", footer(&a));
@@ -8583,10 +9136,7 @@ mod assistant {
             // None where no guess may be.
             v["question"] = json!("Shall I merge it?");
             let text = screen(&paged(home(vec![v])), 120, 40);
-            assert!(
-                text.contains("No suggestion: this merges, and that can't be undone."),
-                "{text}"
-            );
+            assert!(text.contains("Merging is yours to decide."), "{text}");
         }
 
         #[test]
@@ -8600,7 +9150,7 @@ mod assistant {
             v["reason"] = json!("not sure which.");
             let text = screen(&paged(home(vec![v])), 120, 40);
             assert!(
-                text.contains("My guess   1  \"The red kettle, small\""),
+                text.contains("My guess   1  The red kettle, small "),
                 "{text}"
             );
             assert!(!text.contains("1 of 3"), "{text}");
@@ -8654,7 +9204,7 @@ mod assistant {
             v["brief"]["recommend_why"] = json!("A guess: it is the brighter one.");
             let text = screen(&paged(home(vec![v])), 120, 40);
             assert!(
-                text.contains("covers this. It is the brighter one."),
+                text.contains("    Why        It is the brighter one."),
                 "{text}"
             );
         }
@@ -8665,13 +9215,13 @@ mod assistant {
             for c in ['1', '2', '3'] {
                 ch(&mut a, c);
             }
-            let all = "Photo: the red kettle. Size: all of it. Caption: only on phones.";
+            let all = "Photo: the red kettle.\nSize: all of it.\nCaption: only on phones.";
             assert_eq!(a.assistant.draft.text, all);
             press(&mut a, KeyCode::Backspace);
             assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
             assert_eq!(a.assistant.draft.text, all);
             ch(&mut a, '1');
-            let changed = "Photo: the red kettle. Size: half the width. Caption: only on phones.";
+            let changed = "Photo: the red kettle.\nSize: half the width.\nCaption: only on phones.";
             assert_eq!(a.assistant.draft.text, changed);
             assert!(footer(&a).starts_with("includes 1 guess"), "{}", footer(&a));
             // `space` writes on, `esc` stops and keeps it, `esc` again clears the picks.
@@ -8718,7 +9268,7 @@ mod assistant {
             one["brief"]["parts"][2]["options"][1] = json!("Deploy it");
             let (asks, text) = sent(&one);
             assert!(
-                asks && text.starts_with("deploys, 1 guess of mine"),
+                asks && text.starts_with("can't be undone, deploys, 1 guess of mine"),
                 "{text}"
             );
             let mut one = v.clone();
@@ -8731,7 +9281,7 @@ mod assistant {
             let mut a = paged(home(vec![several(1, "one"), ask(2, "two", "B?")]));
             let text = screen(&a, 80, 24);
             for t in [
-                "My guess",
+                "← my guess",
                 "▸ 1 of 3   Which kettle leads?",
                 "2 of 3   How large is it?",
                 "3 of 3   Does it have a caption?",
@@ -8752,10 +9302,7 @@ mod assistant {
             let mut a = paged(home(vec![several(1, "one")]));
             press(&mut a, KeyCode::Right);
             let text = screen(&a, 120, 40);
-            assert!(
-                text.contains("My guess    on 2 of the 3 questions"),
-                "{text}"
-            );
+            assert!(text.contains(" Photo · Size · Caption"), "{text}");
             assert!(text.contains("▸ 1 of 3"), "{text}");
             // The question the keys answer stays in sight on a short screen.
             (a.width, a.page) = (80, 13);
@@ -8788,15 +9335,19 @@ mod assistant {
             press(&mut a, KeyCode::Right);
             a.page = 34;
             let text = screen(&a, 120, 40);
-            assert!(text.contains(" Open "), "{text}");
+            assert!(text.contains(" PR  "), "{text}");
             // Its number is no warning: what state it is in has the colour.
             assert_eq!(fg_at(&rendered(&a, 120, 40), "#88  ").0, GREY);
             // What to look at has its key once, on the last line.
             assert_eq!(text.matches("look at #88").count(), 1, "{text}");
-            a.page = 13;
-            let text = screen(&a, 80, 24);
-            assert!(!text.contains(" Open "), "{text}");
-            assert!(!text.contains("No rule or past answer"), "{text}");
+            // What is open goes below it, then its why.
+            for (h, pr, why) in [(24, true, true), (21, false, true), (20, false, false)] {
+                let text = screen(&a, 80, h);
+                assert_eq!(text.contains(" PR  "), pr, "{h}: {text}");
+                assert_eq!(text.contains(" Why "), why, "{h}: {text}");
+                assert!(text.contains("3  Only on phones"), "{h}: {text}");
+            }
+            let text = screen(&a, 80, 20);
             assert!(
                 text.contains("▸ 1 of 3") && text.contains("2  The blue kettle"),
                 "{text}"
@@ -8811,14 +9362,23 @@ mod assistant {
                 ask(3, "three", "Which name?"),
             ]);
             let text = screen(&a, 120, 40);
+            for t in [
+                "    Kettle photo                  guess \"The red kettle\"",
+                "    Kettle page                   3 questions · 2 guesses",
+                "    Which name?                   no suggestion",
+            ] {
+                assert!(text.contains(t), "{t}: {text}");
+            }
+            // On one line where the screen is short.
+            let short = screen(&a, 120, 28);
             assert!(
-                text.contains("Kettle photo: guess \"The red kettle\" · Kettle page · 1 more"),
-                "{text}"
+                short.contains("Kettle photo: guess \"The red kettle\" · Kettle page · 1 more"),
+                "{short}"
             );
             press(&mut a, KeyCode::Enter);
             let lines = lines_of(&a, 120, 40);
             let at = row_with(&lines, "Kettle page");
-            assert!(lines[at + 1].contains("Settle the photo, its size and text."));
+            assert!(lines[at + 1].contains("Photo · Size · Caption"));
             assert!(lines[at + 1].contains("3 questions · 2 guesses"));
         }
 
@@ -8858,6 +9418,1402 @@ mod assistant {
             assert_eq!(asks(&mut a), 0);
             assert_eq!(a.assistant_unsent().len(), 1, "still not confirmed");
         }
+
+        /// How one decision reads: every thing it says in its own place, and once.
+        mod blocks {
+            use super::*;
+
+            /// The kettle photo, with facts.
+            fn told(id: i64, name: &str) -> Value {
+                let mut v = taste(id, name, "The red kettle");
+                v["brief"]["facts"] = json!([
+                    {"state": "open", "text": "The shop page has no picture yet"},
+                    {"state": "done", "text": "Both photos cropped"},
+                    {"state": "done", "text": "Alt text written"},
+                    {"state": "blocked", "text": "The print run, until a photo is picked"}
+                ]);
+                v
+            }
+
+            /// A brief from before topics and facts, with `answers`.
+            fn older(answers: &[&str]) -> Value {
+                let mut v = taste(1, "one", answers[0]);
+                v["suggested_answers"] = json!(answers);
+                v["brief"]["topic"] = Value::Null;
+                v
+            }
+
+            fn trimmed(lines: &[String]) -> Vec<&str> {
+                lines.iter().map(|l| l.trim_end()).collect()
+            }
+
+            #[test]
+            fn the_suggestion_is_printed_once() {
+                for (basis, says) in [("guess", "My guess"), ("habit", "I'd say ")] {
+                    let mut v = told(1, "one");
+                    v["brief"]["recommend_basis"] = json!(basis);
+                    if basis == "habit" {
+                        v["brief"]["recommend_action"] = json!("reply");
+                    }
+                    let a = paged(home(vec![v]));
+                    let lines = lines_of(&a, 120, 40);
+                    // On the page once; the input line below it is what tab would write.
+                    let printed: Vec<&String> = lines
+                        .iter()
+                        .filter(|l| l.contains("The red kettle") && !l.starts_with("❯ "))
+                        .collect();
+                    assert_eq!(printed.len(), 1, "{basis}: {lines:#?}");
+                    let head = format!("    {says}   1  The red kettle ");
+                    assert!(printed[0].starts_with(&head), "{}", printed[0]);
+                    assert!(printed[0].ends_with("tab agree"), "{}", printed[0]);
+                    assert_eq!(bold_at(&a, "The red kettle "), basis == "habit");
+                }
+            }
+
+            #[test]
+            fn a_fact_has_its_own_line_and_its_state_once() {
+                let mut a = paged(home(vec![told(1, "one")]));
+                let rows = |lines: &[String], indent: &str| {
+                    let at = row_with(lines, "The print run");
+                    assert_eq!(
+                        trimmed(&lines[at..at + 5]),
+                        [
+                            format!("{indent}Blocked    The print run, until a photo is picked"),
+                            format!("{indent}Now        The shop page has no picture yet"),
+                            format!("{indent}Done       Both photos cropped"),
+                            format!("{indent}           Alt text written"),
+                            String::new(),
+                        ],
+                        "{lines:#?}"
+                    );
+                    let text = lines.join("\n");
+                    // Neither the older label nor the older paragraph.
+                    assert!(!text.contains("Going on") && !text.contains("Both photos are in"));
+                };
+                rows(&lines_of(&a, 120, 40), "    ");
+                // The card is the same renderer, a little further left.
+                press(&mut a, KeyCode::Right);
+                assert!(a.assistant.card_open());
+                let card = lines_of(&a, 120, 40);
+                let at = row_with(&card, "The shop page has no picture yet");
+                assert_eq!(
+                    card[at].trim_end(),
+                    " Now         The shop page has no picture yet"
+                );
+                assert_eq!(card[at + 2].trim_end(), "             Alt text written");
+                assert!(card[at + 3].is_empty());
+            }
+
+            #[test]
+            fn a_card_says_what_the_page_says() {
+                let old = older(&["The red kettle", "The blue kettle"]);
+                for v in [told(1, "one"), several(1, "one"), old] {
+                    let mut a = paged(home(vec![v]));
+                    a.page = 34;
+                    // The words of the block, without where they stand.
+                    let words = |lines: Vec<String>, from: usize| -> Vec<String> {
+                        let end = lines
+                            .iter()
+                            .position(|l| l.contains(" Why "))
+                            .expect("a why line");
+                        lines[from..=end]
+                            .iter()
+                            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                            .collect()
+                    };
+                    let page = lines_of(&a, 120, 40);
+                    let at = page.iter().position(|l| l.starts_with("❯ ")).unwrap();
+                    let page = words(page, at + 1);
+                    press(&mut a, KeyCode::Right);
+                    let card = lines_of(&a, 120, 40);
+                    let at = row_with(&card, "────") + 1;
+                    assert_eq!(page, words(card, at + 1));
+                }
+            }
+
+            #[test]
+            fn an_older_summary_is_one_sentence_to_a_line() {
+                let mut v = older(&["Yes", "No"]);
+                v["brief"]["summary"] = json!(
+                    "The lids fit most kettles, e.g. the red one. Two are late (#12. and the \
+                     blue one). The shop opens on Monday."
+                );
+                let a = paged(home(vec![v.clone()]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "Going on");
+                assert_eq!(
+                    trimmed(&lines[at..at + 4]),
+                    [
+                        "    Going on   The lids fit most kettles, e.g. the red one",
+                        "               Two are late (#12. and the blue one)",
+                        "               The shop opens on Monday",
+                        "",
+                    ]
+                );
+                // Three lines at most, and the last says that there is more.
+                v["brief"]["summary"] = json!("One is in. Two is in. Three is in. Four is in.");
+                let a = paged(home(vec![v]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "Going on");
+                assert!(
+                    lines[at + 2].trim_end().ends_with("Three is in…"),
+                    "{lines:#?}"
+                );
+                assert!(lines[at + 3].is_empty());
+            }
+
+            #[test]
+            fn an_older_title_is_its_first_clause() {
+                for (needs, title) in [
+                    (
+                        "Approve the lids order, and say whether the blue kettle keeps its box.",
+                        "Approve the lids order",
+                    ),
+                    (
+                        "Wait for the potter, or answer yourself: which glaze goes on the tall one?",
+                        "Wait for the potter",
+                    ),
+                    // Too short a clause to name anything by.
+                    (
+                        "Yes, no: say which of the two kettles on the shelf goes to the window",
+                        "Yes, no: say which of the two kettles…",
+                    ),
+                    (
+                        "Choose which of the kettles standing on the second shelf goes to the window",
+                        "Choose which of the kettles standing on…",
+                    ),
+                ] {
+                    let mut v = older(&["Yes", "No"]);
+                    v["brief"]["needs"] = json!(needs);
+                    let a = paged(home(vec![v]));
+                    let lines = lines_of(&a, 120, 40);
+                    let at = lines.iter().position(|l| l.starts_with("❯ ")).unwrap();
+                    let row = lines[at].trim_start_matches("❯ ");
+                    assert!(row.starts_with(&format!("{title}  ")), "{row}");
+                    assert_eq!(lines[at + 1].trim(), needs, "all of it below");
+                }
+            }
+
+            #[test]
+            fn a_shared_opening_is_grey_after_the_first_answer() {
+                let answers = [
+                    "Order the lids. Keep the box.",
+                    "Order the lids. Drop the box.",
+                    "Order the lids. Ask me again on Monday.",
+                ];
+                let a = paged(home(vec![older(&answers)]));
+                let buf = rendered(&a, 120, 40);
+                let colours = |answer: &str| {
+                    let (x, y) = find(&buf, answer);
+                    let own = "Order the lids. ".len() as u16;
+                    (buf[(x, y)].fg, buf[(x + own, y)].fg)
+                };
+                assert_eq!(colours(answers[0]), (Color::Reset, Color::Reset));
+                assert_eq!(colours(answers[1]), (GREY, Color::Reset));
+                assert_eq!(colours(answers[2]), (GREY, Color::Reset));
+                // Not for one word, nor where one answer is the opening itself.
+                for answers in [
+                    ["Yes, the red one", "Yes, the blue one"],
+                    ["Order the lids", "Order the lids, and drop the box"],
+                ] {
+                    let a = paged(home(vec![older(&answers)]));
+                    let buf = rendered(&a, 120, 40);
+                    let (x, y) = find(&buf, answers[1]);
+                    assert_eq!(buf[(x, y)].fg, Color::Reset, "{answers:?}");
+                }
+            }
+
+            #[test]
+            fn why_is_one_line_of_its_own() {
+                let mut v = told(1, "one");
+                v["brief"]["recommend_why"] = json!("it is the brighter one.");
+                for v in [v, several(1, "one")] {
+                    let mut a = paged(home(vec![v]));
+                    a.page = 34;
+                    for _ in 0..2 {
+                        let text = screen(&a, 120, 40);
+                        let why: Vec<&str> = text.lines().filter(|l| l.contains(" Why ")).collect();
+                        assert_eq!(why.len(), 1, "{text}");
+                        assert!(why[0].trim_start().starts_with("Why    "), "{text}");
+                        assert!(why[0].contains(" It "), "{text}");
+                        for never in ["No rule or past", "Always yours", "I'll ask", "Why:"] {
+                            assert!(!text.contains(never), "{never}: {text}");
+                        }
+                        press(&mut a, KeyCode::Right);
+                    }
+                }
+            }
+
+            #[test]
+            fn agreeing_that_asks_says_so_on_the_title_row() {
+                let soft = {
+                    let mut v = ready(1, "one", "Which kettle?", "Post it on the wall");
+                    v["suggested_answers"] = json!(["Post it on the wall", "Neither"]);
+                    v
+                };
+                let sent = ready(1, "one", "Which kettle?", "The red kettle");
+                let own = |mut v: Value| {
+                    v["always_ask"] = json!(false);
+                    v["reason"] = json!("a choice for the shop");
+                    v
+                };
+                let open = own(told(1, "one"));
+                let parts = own(several(1, "one"));
+                let mut seen = Vec::new();
+                for v in [told(1, "one"), several(1, "one"), soft, sent, open, parts] {
+                    let questions = v["brief"]["parts"].as_array().map_or(1, Vec::len);
+                    let mut a = paged(home(vec![v]));
+                    let says = |a: &App| {
+                        let lines = lines_of(a, 120, 40);
+                        let at = lines.iter().position(|l| l.starts_with("❯ ")).unwrap();
+                        lines[at].contains(" · y/n first · ")
+                    };
+                    let before = says(&a);
+                    // Agree with all of it, and pick where there is nothing to agree with.
+                    for _ in 0..questions {
+                        let was = a.assistant.draft.text.clone();
+                        later(&mut a, KeyCode::Tab);
+                        if a.assistant.draft.text == was {
+                            later(&mut a, KeyCode::Char('2'));
+                        }
+                    }
+                    later(&mut a, KeyCode::Enter);
+                    assert_eq!(before, a.assistant.confirming(), "{}", screen(&a, 120, 40));
+                    seen.push(before);
+                }
+                assert!(seen.contains(&true) && seen.contains(&false), "{seen:?}");
+            }
+
+            #[test]
+            fn several_questions_list_no_question_twice() {
+                let mut a = paged(home(vec![several(1, "one")]));
+                let mut v = several(1, "one");
+                v["brief"]["needs"] = json!("Say which kettle leads, how large, and its caption.");
+                let b = paged(home(vec![v]));
+                assert_eq!(
+                    screen(&a, 120, 40),
+                    screen(&b, 120, 40),
+                    "its needs is not shown"
+                );
+                for _ in 0..2 {
+                    let text = screen(&a, 120, 40);
+                    for q in [
+                        "Which kettle leads",
+                        "How large is it",
+                        "Does it have a caption",
+                    ] {
+                        assert_eq!(text.matches(q).count(), 1, "{q}: {text}");
+                    }
+                    assert!(!text.contains("of the 3 questions"), "{text}");
+                    assert_eq!(text.matches("Photo · Size · Caption").count(), 1, "{text}");
+                    press(&mut a, KeyCode::Right);
+                }
+            }
+
+            /// Five decisions, as a busy project has them.
+            fn five() -> Vec<Value> {
+                let mut v: Vec<Value> = vec![told(1, "one"), told(2, "two"), several(3, "three")];
+                v.push(ready(4, "four", "Which region?", "West"));
+                v.push(told(5, "five"));
+                for (n, topic) in [(0, "Kettle photo"), (1, "Lid colour"), (4, "Box size")] {
+                    v[n]["brief"]["topic"] = json!(topic);
+                }
+                v[1]["suggested_answers"] =
+                    json!(["The red kettle", "The blue kettle", "Let me see them first"]);
+                v
+            }
+
+            fn all_five_fit(w: u16, h: u16) {
+                let mut a = paged(home(five()));
+                for _ in 0..5 {
+                    let lines = lines_of(&a, w, h);
+                    let text = lines.join("\n");
+                    for t in [
+                        "Kettle photo",
+                        "Lid colour",
+                        "Kettle page",
+                        "Which region",
+                        "Box size",
+                    ] {
+                        assert!(text.contains(t), "{t}: {text}");
+                    }
+                    let id = a.assistant.card_id();
+                    // What it needs and every answer stay, whatever else gave way.
+                    let answers: &[&str] = match id {
+                        Some(3) => &["1  The red kettle", "2  The blue kettle"],
+                        Some(4) => &["1  West"],
+                        _ => &["1  The red kettle", "2  The blue kettle"],
+                    };
+                    for t in answers {
+                        assert!(text.contains(t), "{id:?} {t}: {text}");
+                    }
+                    assert!(!text.contains("↓ "), "nothing below the screen: {text}");
+                    press(&mut a, KeyCode::Down);
+                }
+            }
+
+            #[test]
+            fn five_decisions_fit_120x40_with_each_open() {
+                all_five_fit(120, 40);
+                // With all that the open one has to say.
+                let mut a = paged(home(five()));
+                press(&mut a, KeyCode::Down);
+                let text = screen(&a, 120, 40);
+                assert!(
+                    text.contains("Alt text written") && text.contains("    Why "),
+                    "{text}"
+                );
+            }
+
+            #[test]
+            fn five_decisions_fit_80x24_with_each_open() {
+                all_five_fit(80, 24);
+            }
+
+            #[test]
+            fn what_gives_way_goes_in_order() {
+                let mut a = paged(home(five()));
+                press(&mut a, KeyCode::Down);
+                // From tall to short, what there is no more room for.
+                let mut gone: Vec<&str> = Vec::new();
+                for h in (18..=44).rev() {
+                    let lines = lines_of(&a, 120, h);
+                    let text = lines.join("\n");
+                    let row = |t: &str| lines.iter().position(|l| l.contains(t));
+                    let (Some(title), Some(next)) = (row("❯ Kettle photo"), row("  Lid colour"))
+                    else {
+                        continue;
+                    };
+                    let second = row("  Kettle page").unwrap_or(next);
+                    let checks = [
+                        ("room between", !lines[second - 1].is_empty()),
+                        ("room around", !lines[next - 1].is_empty()),
+                        (
+                            "room inside",
+                            row("My guess").is_some_and(|at| !lines[at - 1].is_empty()),
+                        ),
+                        ("facts after two", !text.contains("Both photos cropped")),
+                        ("why", !text.contains("    Why ")),
+                        ("facts", !text.contains("The print run")),
+                    ];
+                    for (what, is_gone) in checks {
+                        if is_gone && !gone.contains(&what) {
+                            gone.push(what);
+                        }
+                    }
+                    // Two facts left say how many are not there.
+                    let two = "The shop page has no picture yet";
+                    if text.contains(two) && !text.contains("Alt text written") {
+                        assert!(text.contains(&format!("{two}  +2 more")), "{text}");
+                    }
+                    assert!(
+                        lines[title + 1].contains("Pick the photo that leads."),
+                        "{text}"
+                    );
+                    assert!(text.contains("2  The blue kettle"), "{text}");
+                }
+                let order = [
+                    "room between",
+                    "room around",
+                    "room inside",
+                    "facts after two",
+                    "why",
+                    "facts",
+                ];
+                assert_eq!(gone, order);
+            }
+
+            #[test]
+            fn a_built_reply_has_one_answer_to_a_line() {
+                let mut a = paged(home(vec![several(1, "one")]));
+                later(&mut a, KeyCode::Tab);
+                later(&mut a, KeyCode::Tab);
+                later(&mut a, KeyCode::Char('2'));
+                assert_eq!(
+                    a.assistant.draft.text,
+                    "Photo: the red kettle.\nSize: all of it.\nCaption: no."
+                );
+                let at_size = |a: &App, w: u16, h: u16| {
+                    let lines = lines_of(a, w, h);
+                    let at = lines
+                        .iter()
+                        .rposition(|l| l.contains("Photo: the red kettle."))
+                        .unwrap();
+                    assert!(
+                        lines[at].trim_end().ends_with("the red kettle."),
+                        "{lines:#?}"
+                    );
+                    assert_eq!(lines[at + 1].trim(), "Size: all of it.");
+                    assert_eq!(lines[at + 2].trim(), "Caption: no.");
+                };
+                let shows = |a: &App| {
+                    for (w, h) in [(120, 40), (120, 26), (80, 24)] {
+                        at_size(a, w, h);
+                    }
+                };
+                shows(&a);
+                later(&mut a, KeyCode::Enter);
+                assert!(a.assistant.confirming(), "always yours: y/n first");
+                shows(&a);
+            }
+
+            /// The decisions under the open one make the room for its answers, before its facts do.
+            #[test]
+            fn answers_on_the_line_push_out_the_other_decisions_first() {
+                let mut v = several(1, "one");
+                v["brief"]["facts"] = told(1, "one")["brief"]["facts"].clone();
+                let rest = [
+                    ask(2, "two", "B?"),
+                    ask(3, "three", "C?"),
+                    ask(4, "four", "D?"),
+                ];
+                let mut all = vec![v];
+                all.extend(rest);
+                let mut a = paged(home(all));
+                for _ in 0..2 {
+                    later(&mut a, KeyCode::Tab);
+                }
+                later(&mut a, KeyCode::Char('2'));
+                for _ in 0..2 {
+                    let text = screen(&a, 80, 24);
+                    assert!(text.contains("The print run, until"), "{text}");
+                    assert!(text.contains("no picture yet  +2 more"), "{text}");
+                    assert!(text.contains("It follows the other pages."), "{text}");
+                    assert!(text.contains("2 below"), "{text}");
+                    assert!(text.contains("  Caption: no."), "{text}");
+                    later(&mut a, KeyCode::Enter);
+                }
+            }
+
+            #[test]
+            fn a_bare_yes_is_barred_by_an_act_in_any_fact() {
+                // As a server that screens less would hand it out.
+                let with = |fact: &str| {
+                    let mut v = taste(1, "one", "Yes");
+                    v["question"] = json!("Shall I go on?");
+                    v["suggested_answers"] = json!(["Yes", "No"]);
+                    v["brief"]["needs"] = json!("Say yes or no.");
+                    v["brief"]["topic"] = json!("The kettle");
+                    v["brief"]["facts"] = json!([
+                        {"state": "done", "text": "Both photos cropped"},
+                        {"state": "open", "text": "The shelf is half full"},
+                        {"state": "open", "text": fact}
+                    ]);
+                    screen(&paged(home(vec![v])), 120, 40)
+                };
+                let text = with("The lid is on the bench");
+                assert!(text.contains("My guess   1  Yes"), "{text}");
+                let text = with("Yes deletes the orders table");
+                assert!(!text.contains("My guess"), "{text}");
+            }
+
+            #[test]
+            fn all_of_a_long_reply_can_be_read_where_it_is_asked_about() {
+                let words = |n: usize| -> String {
+                    let all: Vec<String> = (0..n).map(|n| format!("kettle{n}")).collect();
+                    format!("{}.", all.join(" "))
+                };
+                // As much as a screen, and as long as a reply may be.
+                for (n, w, h, scrolls) in [
+                    (90, 80, 24, false),
+                    (200, 80, 24, true),
+                    (200, 80, 16, true),
+                    (200, 120, 40, false),
+                ] {
+                    let long = words(n);
+                    assert!(long.chars().count() <= crate::fleet::proto::ItemBrief::REPLY_MAX);
+                    let mut v = told(1, "one");
+                    v["brief"]["recommend_reply"] = json!(long);
+                    v["suggested_answers"] = json!([long, "Neither"]);
+                    let mut a = paged(home(vec![v]));
+                    a.width = w;
+                    let fit = |a: &mut App| {
+                        let area = ratatui::layout::Rect::new(0, 0, w, h);
+                        a.asked_over =
+                            crate::fleet::view::ui::hit(a, area, Instant::now(), NOW).asked_over;
+                    };
+                    later(&mut a, KeyCode::Tab);
+                    later(&mut a, KeyCode::Enter);
+                    assert!(a.assistant.confirming());
+                    // What of it is on the line, between the rules.
+                    let read = |a: &App| {
+                        let lines = lines_of(a, w, h);
+                        assert!(lines.last().unwrap().contains("y send · n cancel"));
+                        let at = lines.iter().position(|l| l.starts_with("───")).unwrap();
+                        lines[at + 1..lines.len() - 2].join(" ")
+                    };
+                    fit(&mut a);
+                    let first = read(&a);
+                    assert!(first.contains("kettle0 "), "{first}");
+                    assert_eq!(first.contains("↓ "), scrolls, "{n} {w}x{h}: {first}");
+                    let mut all = first;
+                    while scrolls && a.assistant_asked_about().unwrap().1 < a.asked_over {
+                        press(&mut a, KeyCode::Down);
+                        all.push_str(&read(&a));
+                    }
+                    // No further than its end.
+                    press(&mut a, KeyCode::Down);
+                    for k in 0..n {
+                        assert!(all.contains(&format!("kettle{k}")), "{k} {w}x{h}");
+                    }
+                    if scrolls {
+                        // As far down as it goes; one press up moves it again.
+                        let end = read(&a);
+                        assert!(!end.contains("↓ ") && end.contains("↑ "), "{end}");
+                        press(&mut a, KeyCode::Up);
+                        assert_ne!(read(&a), end);
+                    }
+                    assert!(a.assistant.confirming(), "reading answers nothing");
+                    later(&mut a, KeyCode::Char('y'));
+                    let sent = held_out(&mut a);
+                    assert!(
+                        matches!(&sent[..], [Action::AssistantAnswer { text, .. }] if *text == long),
+                        "{sent:?}"
+                    );
+                }
+            }
+
+            /// The same for what the why, the other answers and a question's own options say, whatever
+            /// the server let through.
+            #[test]
+            fn a_bare_yes_is_barred_by_the_why_and_the_other_answers() {
+                let act = "keep the orders table, delete nothing";
+                let calm = "it is the brighter one";
+                let whole = |why: &str, other: &str| {
+                    let mut v = taste(1, "one", "Yes");
+                    v["question"] = json!("Shall I go on?");
+                    v["suggested_answers"] = json!(["Yes", other]);
+                    v["brief"]["needs"] = json!("Say yes or no.");
+                    v["brief"]["topic"] = json!("The kettle");
+                    v["brief"]["recommend_why"] = json!(why);
+                    screen(&paged(home(vec![v])), 120, 40).contains("My guess   1  Yes")
+                };
+                assert!(whole(calm, "No"));
+                assert!(!whole(&format!("it won't {act}"), "No"), "the why");
+                assert!(!whole(calm, &format!("No, {act}")), "the other answer");
+                let part = |why: &str, other: &str, listed: &str| {
+                    let mut v = several(1, "one");
+                    v["suggested_answers"] = json!([listed]);
+                    v["brief"]["recommend_why"] = json!(why);
+                    v["brief"]["parts"][0]["pick"] = Value::Null;
+                    v["brief"]["parts"][2]["pick"] = json!(0);
+                    v["brief"]["parts"][2]["basis"] = json!("guess");
+                    v["brief"]["parts"][2]["options"] = json!(["Yes", other]);
+                    screen(&paged(home(vec![v])), 120, 40).contains("1  Yes  ← my guess")
+                };
+                assert!(part(calm, "No", "Both"));
+                assert!(!part(calm, &format!("No, {act}"), "Both"), "its option");
+                assert!(!part(&format!("it won't {act}"), "No", "Both"), "the why");
+                assert!(!part(calm, "No", &format!("No, {act}")), "an answer");
+            }
+
+            #[test]
+            fn labels_and_options_are_one_line_each() {
+                let mut v = several(1, "one");
+                v["brief"]["parts"][0]["label"] = json!("Pho\nto");
+                v["brief"]["parts"][0]["options"] = json!(["The red\nkettle", "The\n\nblue one"]);
+                let mut a = paged(home(vec![v]));
+                let text = screen(&a, 120, 40);
+                assert!(text.contains("1  The red kettle"), "{text}");
+                assert!(text.contains("2  The blue one"), "{text}");
+                assert!(text.contains("Pho to · Size · Caption"), "{text}");
+                for c in ['2', '1', '1'] {
+                    later(&mut a, KeyCode::Char(c));
+                }
+                assert_eq!(
+                    a.assistant.draft.text,
+                    "Pho to: the blue one.\nSize: half the width.\nCaption: yes."
+                );
+            }
+
+            #[test]
+            fn a_page_that_scrolls_keeps_the_facts_of_the_open_one() {
+                let all = (1..=30).map(|n| told(n, &format!("s{n}"))).collect();
+                let a = paged(home(all));
+                let text = screen(&a, 120, 40);
+                assert!(text.contains("↓ "), "it scrolls: {text}");
+                for t in [
+                    "The print run",
+                    "The shop page",
+                    "Both photos",
+                    "Alt text",
+                    "    Why ",
+                ] {
+                    assert!(text.contains(t), "{t}: {text}");
+                }
+            }
+
+            /// Sessions started with no project have a folder each: one name for all of them.
+            #[test]
+            fn sessions_in_folders_of_their_own_are_listed_as_no_project() {
+                let folder =
+                    |n: i64| format!("~/pooltime-sessions/2026-03-0{n}-sort-lids-1a2b3c4{n}");
+                let own = |n: i64, topic: &str| {
+                    let mut v = told(n, &format!("own-{n}"));
+                    v["project"] = json!(folder(n));
+                    v["brief"]["topic"] = json!(topic);
+                    v
+                };
+                let mut idle = done_session("s-idle", vec![], None);
+                idle.info.project = folder(3);
+                let mut a = on_app();
+                let mut snap = a.snap.clone();
+                snap.sessions.push(idle);
+                a.set_snapshot(snap);
+                let rows = (1..=3)
+                    .map(|n| {
+                        project(
+                            "default",
+                            &folder(n),
+                            "shadow",
+                            "normal",
+                            figures(json!({})),
+                        )
+                    })
+                    .collect();
+                let needs = vec![own(1, "Lid order"), own(2, "Shelf plan"), told(4, "shop")];
+                load(&mut a, overview(needs, vec![], vec![]), rows);
+                ctrl_n(&mut a);
+                let lines = lines_of(&a, 120, 40);
+                let text = lines.join("\n");
+                assert!(!text.contains("pooltime-sessions"), "{text}");
+                assert_eq!(text.matches("No project").count(), 1, "{text}");
+                let at = row_with(&lines, "No project");
+                assert!(lines[at].contains("2 decisions"), "{}", lines[at]);
+                assert!(
+                    text.contains(" Assistant · 3 decisions: 1 in 1 project, 2 with no project"),
+                    "{text}"
+                );
+                assert!(lines[at].contains("per session"), "{}", lines[at]);
+                // The longest word of its column pushes nothing out of line.
+                let end = |l: &str| l.trim_end().chars().count();
+                let head = &lines[row_with(&lines, "Needs you")];
+                assert!(head.trim_end().ends_with("wait"), "{head}");
+                assert_eq!(end(&lines[at]), end(head), "{text}");
+                // Both on one page, each with its own session's level.
+                while !lines_of(&a, 120, 40)[at].starts_with("❯ No project") {
+                    press(&mut a, KeyCode::Down);
+                }
+                let foot = lines_of(&a, 120, 40).last().unwrap().clone();
+                assert!(!foot.contains("l level"), "{foot}");
+                ch(&mut a, 'l');
+                assert!(
+                    a.assistant_picker_detail().is_none(),
+                    "there is none to set"
+                );
+                press(&mut a, KeyCode::Enter);
+                let text = screen(&a, 120, 40);
+                assert!(text.contains(" No project · 2 decisions"), "{text}");
+                assert!(
+                    text.contains("Lid order") && text.contains("Shelf plan"),
+                    "{text}"
+                );
+                match pick(&mut a, 'L') {
+                    Action::AssistantSetting { scope, .. } => {
+                        assert!(matches!(scope, Scope::Session(_)), "{scope:?}")
+                    }
+                    other => panic!("{other:?}"),
+                }
+                // Its care too, from what the server says it is.
+                let mut ov = a.assistant.overview.clone().unwrap();
+                let id = ov.needs_you[0].session_id.clone();
+                for (sid, care) in [(id.as_str(), "strict"), ("s-idle", "relaxed")] {
+                    let set = json!({"level": "watch", "max_level": "autopilot", "care": care});
+                    let set = serde_json::from_value(set).unwrap();
+                    ov.sessions.insert(sid.to_owned(), set);
+                }
+                a.assistant.overview = Some(ov);
+                let care = |a: &mut App, now: &str| {
+                    ch(a, 'c');
+                    let line = a.assistant_picker_detail().map(|l| l.to_string());
+                    assert!(line.unwrap().ends_with(&format!("Now: {now}.")));
+                    press(a, KeyCode::Right);
+                    match press(a, KeyCode::Enter) {
+                        Action::AssistantSetting {
+                            scope: Scope::Session(id),
+                            level: None,
+                            care: Some(_),
+                        } => id,
+                        other => panic!("{other:?}"),
+                    }
+                };
+                assert_eq!(care(&mut a, "strict"), id);
+                // A session that asks nothing has both keys as well.
+                for _ in 0..40 {
+                    let lines = lines_of(&a, 120, 40);
+                    if lines
+                        .iter()
+                        .any(|l| l.starts_with("❯") && l.contains("s-idle"))
+                    {
+                        break;
+                    }
+                    if lines.iter().any(|l| l.starts_with("❯") && l.ends_with('▸')) {
+                        let foot = a.assistant_footer(120);
+                        assert!(!foot.contains("l level"), "{foot}");
+                        press(&mut a, KeyCode::Right);
+                    }
+                    press(&mut a, KeyCode::Down);
+                }
+                let foot = a.assistant_footer(120);
+                assert!(
+                    foot.contains("L level · c care"),
+                    "{foot}\n{}",
+                    screen(&a, 120, 40)
+                );
+                assert_eq!(care(&mut a, "relaxed"), "s-idle");
+                match pick(&mut a, 'L') {
+                    Action::AssistantSetting {
+                        scope: Scope::Session(id),
+                        level: Some(_),
+                        ..
+                    } => assert_eq!(id, "s-idle"),
+                    other => panic!("{other:?}"),
+                }
+            }
+
+            #[test]
+            fn a_long_answer_is_whole_and_sent_as_shown() {
+                let long = format!(
+                    "The red kettle{}. Then the blue one.",
+                    ", with the lid on and the spout to the left".repeat(14)
+                );
+                assert!(long.chars().count() > 500);
+                let mut v = ready(1, "one", "Which kettle?", &long);
+                v["suggested_answers"] = json!([long, "Neither"]);
+                let mut a = paged(home(vec![v]));
+                let shown = lines_of(&a, 120, 40);
+                let at = row_with(&shown, "1  The red kettle");
+                let end = row_with(&shown, "2  Neither");
+                let words = |t: &str| t.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+                let text = shown[at..end].join(" ").replace("tab agree", "");
+                let text = text.split_once("1  ").unwrap().1.to_owned();
+                assert_eq!(words(&text), words(&long));
+                later(&mut a, KeyCode::Char('1'));
+                assert_eq!(a.assistant.draft.text, long);
+            }
+
+            #[test]
+            fn the_first_screen_has_a_decision_to_a_line() {
+                let a = home(five());
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "❯ acme/shop-app");
+                assert_eq!(
+                    trimmed(&lines[at + 1..at + 6]),
+                    [
+                        "    Which region?                 I'd say \"West\"",
+                        "    Kettle photo                  guess \"The red kettle\"",
+                        "    Lid colour                    guess \"The red kettle\"",
+                        "    2 more",
+                        "",
+                    ],
+                    "{lines:#?}"
+                );
+            }
+
+            #[test]
+            fn facts_beside_a_summary_that_repeats_them_show_once() {
+                // As a new agent sends it for older servers and views.
+                let mut v = told(1, "one");
+                v["brief"]["summary"] = json!(
+                    "The shop page has no picture yet. Both photos cropped. Alt text written."
+                );
+                let text = screen(&paged(home(vec![v])), 120, 40);
+                assert_eq!(text.matches("Both photos cropped").count(), 1, "{text}");
+                assert!(!text.contains("Going on"), "{text}");
+            }
+
+            /// The row of the page's open decision.
+            fn open_row(lines: &[String]) -> usize {
+                lines.iter().position(|l| l.starts_with("❯ ")).unwrap()
+            }
+
+            #[test]
+            fn what_it_needs_is_dropped_only_where_the_whole_title_says_it() {
+                let needs = "Choose the lid that fits the tall red one";
+                let mut v = older(&["Yes", "No"]);
+                v["name"] = json!("a session with quite a long name of its own");
+                v["brief"]["needs"] = json!(format!("{needs}."));
+                let a = paged(home(vec![v.clone()]));
+                // All of it is the title: said once.
+                let lines = lines_of(&a, 120, 40);
+                assert!(lines[open_row(&lines)].contains(needs), "{lines:#?}");
+                assert_eq!(lines.join("\n").matches(needs).count(), 1);
+                for (w, topic) in [
+                    (100, "Choose which of the lids fits the tall red one there"),
+                    (80, "Choose which of the lids fits the tall red one there"),
+                    (60, needs),
+                ] {
+                    v["brief"]["topic"] = if topic == needs {
+                        Value::Null
+                    } else {
+                        json!(topic)
+                    };
+                    v["brief"]["needs"] = json!(format!("{topic}."));
+                    let mut a = paged(home(vec![v.clone()]));
+                    for _ in 0..2 {
+                        let lines = lines_of(&a, w, 40);
+                        let text = lines.join("\n");
+                        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        assert!(words.contains(topic), "whole somewhere at {w}: {text}");
+                        press(&mut a, KeyCode::Right);
+                        a.page = 34;
+                    }
+                }
+            }
+
+            /// `told` with the blocked one last, and an open one after a done one.
+            fn many_facts() -> Value {
+                let mut v = told(1, "one");
+                v["brief"]["facts"] = json!([
+                    {"state": "done", "text": "Both photos cropped"},
+                    {"state": "open", "text": "The shop page has no picture yet"},
+                    {"state": "done", "text": "Alt text written"},
+                    {"state": "blocked", "text": "The print run, until a photo is picked"}
+                ]);
+                v
+            }
+
+            #[test]
+            fn blocked_comes_first_and_goes_last() {
+                let a = paged(home(vec![many_facts()]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "The print run");
+                assert_eq!(
+                    trimmed(&lines[at..at + 4]),
+                    [
+                        "    Blocked    The print run, until a photo is picked",
+                        "    Now        The shop page has no picture yet",
+                        "    Done       Both photos cropped",
+                        "               Alt text written",
+                    ]
+                );
+                // Whatever is left out is counted, down to none at all.
+                let mut seen = Vec::new();
+                for h in 10..40 {
+                    let text = screen(&a, 120, h);
+                    if !text.contains("Pick the photo that leads.") {
+                        continue;
+                    }
+                    let shown = ["The print", "The shop", "Both ph", "Alt text"]
+                        .iter()
+                        .filter(|t| text.contains(**t))
+                        .count();
+                    let what = if shown == 0 { "facts" } else { "more" };
+                    let count = format!("+{} {what}", 4 - shown);
+                    assert_eq!(text.contains(&count), shown < 4, "{h}: {text}");
+                    if shown == 0 {
+                        assert!(text.contains("+4 facts, 1 blocked"), "{text}");
+                    }
+                    assert!(shown == 0 || text.contains("The print run"), "{text}");
+                    seen.push(shown);
+                }
+                seen.dedup();
+                assert!(
+                    seen.contains(&0) && seen.contains(&2) && seen.contains(&4),
+                    "{seen:?}"
+                );
+            }
+
+            /// Every line of the open card on a terminal of `w` by `h`, scrolled from its top.
+            fn scrolled(a: &mut App, w: u16, h: u16) -> Vec<String> {
+                let area = ratatui::layout::Rect::new(0, 0, w, h);
+                let rows = crate::fleet::view::ui::hit(a, area, Instant::now(), NOW).list_rows();
+                a.page = rows.saturating_sub(1).max(1);
+                a.width = w;
+                let mut out = lines_of(a, w, h);
+                for _ in 0..200 {
+                    let was = a.assistant.card_scroll();
+                    press(a, KeyCode::Down);
+                    out.extend(lines_of(a, w, h));
+                    if a.assistant.card_scroll() == was {
+                        break;
+                    }
+                }
+                out
+            }
+
+            #[test]
+            fn a_card_scrolls_to_every_fact_and_the_why() {
+                for (w, h) in [(120, 40), (80, 24), (80, 18), (60, 16)] {
+                    let mut v = many_facts();
+                    v["suggested_answers"] = json!([
+                        "The red kettle",
+                        "The blue kettle",
+                        "Both",
+                        "Neither of them"
+                    ]);
+                    let mut a = paged(home(vec![v]));
+                    press(&mut a, KeyCode::Right);
+                    let all = scrolled(&mut a, w, h).join("\n");
+                    for t in [
+                        "The print run, until a photo is picked",
+                        "The shop page has no picture yet",
+                        "Both photos cropped",
+                        "Alt text written",
+                        "It is the brighter one",
+                    ] {
+                        assert!(all.contains(t), "{t} at {w}x{h}: {all}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_card_gives_up_facts_before_it_hides_an_answer() {
+                let answers = [
+                    "Wrap the red kettle for the window and keep its box for the spring sale",
+                    "Hang the blue kettle there, with the lid on and the spout to the left",
+                    "Put neither of them there and ask the potter for a taller one instead",
+                ];
+                let mut v = many_facts();
+                v["suggested_answers"] = json!(answers);
+                v["brief"]["recommend_reply"] = json!(answers[0]);
+                let mut a = paged(home(vec![v]));
+                press(&mut a, KeyCode::Right);
+                a.width = 80;
+                a.page = 5;
+                let text = screen(&a, 80, 21);
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let words = words.replace("tab agree ", "");
+                for t in answers {
+                    assert!(words.contains(t), "{t}: {text}");
+                }
+                assert!(text.contains("The print run"), "{text}");
+                assert!(text.contains("+2 more"), "{text}");
+                // Where it scrolls all the same, no answer is broken off.
+                for h in 10..24 {
+                    let text = screen(&a, 80, h);
+                    let card = text.lines().filter(|l| !l.starts_with("❯ "));
+                    let words = card.flat_map(str::split_whitespace).collect::<Vec<_>>();
+                    let words = words.join(" ").replace("tab agree ", "");
+                    for t in answers {
+                        let begun = words.contains(&t[..20]);
+                        assert_eq!(begun, words.contains(t), "{t} at {h}: {text}");
+                    }
+                }
+            }
+
+            #[test]
+            fn the_cards_footer_fits_and_keeps_the_way_back() {
+                let mut a = paged(home(vec![told(1, "one")]));
+                press(&mut a, KeyCode::Right);
+                a.page = 34;
+                for w in [80, 90, 99, 100, 110, 119, 120, 160] {
+                    let last = lines_of(&a, w, 40).last().unwrap().clone();
+                    assert!(!last.contains('…'), "{w}: {last}");
+                    assert!(
+                        last.contains("tab agree · 1-2 pick · space write"),
+                        "{last}"
+                    );
+                    assert!(
+                        last.contains("→ open") && last.contains("← back · ?"),
+                        "{last}"
+                    );
+                    let buf = rendered(&a, w, 40);
+                    let (x, y) = find_below(&buf, "← back", 39);
+                    assert_eq!(buf[(x, y)].fg, super::super::super::super::ui::LAVENDER);
+                    assert_eq!(buf[(x + 2, y)].fg, GREY);
+                }
+                assert_eq!(
+                    lines_of(&a, 80, 24).last().unwrap().trim(),
+                    "tab agree · 1-2 pick · space write · → open · x off the list · ← back · ?"
+                );
+            }
+
+            #[test]
+            fn an_older_brief_waits_on_one_line() {
+                let mut old = older(&["Yes", "No"]);
+                old["id"] = json!(2);
+                old["brief"]["needs"] =
+                    json!("Approve the lids order, and say whether the blue one keeps its box.");
+                let a = paged(home(vec![told(1, "one"), old]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "whether the blue one keeps its box.  ");
+                assert!(lines[at].contains("2 options · one · 12m"), "{}", lines[at]);
+                assert!(lines[at].starts_with("  Approve the lids order, and"));
+            }
+
+            #[test]
+            fn no_guess_is_one_short_line_on_the_page() {
+                let mut v = older(&["Yes", "No"]);
+                v["brief"]["recommend_action"] = json!("none");
+                v["brief"]["recommend_why"] = json!(
+                    "it is a choice about how the shop looks and only you have seen every one of \
+                     the four photos next to each other. No rule or past answer settles it."
+                );
+                let mut a = paged(home(vec![v]));
+                for w in [80, 120] {
+                    let lines = lines_of(&a, w, 40);
+                    let at = row_with(&lines, "    No pick  ");
+                    assert!(lines[at].contains("It is a choice about"), "{}", lines[at]);
+                    assert!(lines[at].trim_end().ends_with('…'), "{}", lines[at]);
+                    assert!(lines[at + 1].contains("1  Yes"), "{lines:#?}");
+                }
+                press(&mut a, KeyCode::Right);
+                a.page = 34;
+                for w in [80, 120] {
+                    let text = screen(&a, w, 40);
+                    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert!(words.contains("next to each other"), "all of it: {text}");
+                    assert!(!text.contains("No rule or past"), "{text}");
+                    assert!(!text.contains("No suggestion"), "{text}");
+                }
+            }
+
+            #[test]
+            fn leaving_it_asks_nothing_and_is_no_answer() {
+                let mut v = told(1, "one");
+                v["always_ask"] = json!(false);
+                v["reason"] = json!("a choice for the shop");
+                v["brief"]["topic"] = json!("Glaze order");
+                v["brief"]["needs"] = json!("Decide whether to wait for the potter or answer it.");
+                v["brief"]["recommend_action"] = json!("wait");
+                v["brief"]["recommend_reply"] = Value::Null;
+                v["suggested_answers"] =
+                    json!(["Wait for the potter", "Glaze order.", "The red one", "Both"]);
+                let mut a = paged(home(vec![v]));
+                for _ in 0..2 {
+                    let buf = rendered(&a, 120, 40);
+                    let (x, y) = find(&buf, "Decide whether to wait");
+                    assert_eq!(buf[(x, y)].fg, GREY);
+                    let text = screen(&a, 120, 40);
+                    assert!(!text.contains("Wait for the potter"), "{text}");
+                    assert!(!text.contains("Glaze order."), "{text}");
+                    assert!(text.contains("1  The red one"), "{text}");
+                    assert!(text.contains("2  Both"), "{text}");
+                    assert!(text.contains("1-2 pick"), "{text}");
+                    press(&mut a, KeyCode::Right);
+                    a.page = 34;
+                }
+                // Each number is the answer it stands before.
+                later(&mut a, KeyCode::Char('1'));
+                assert_eq!(a.assistant.draft.text, "The red one");
+            }
+
+            /// What `tab` does is on the line under a page, not only on its card.
+            #[test]
+            fn the_line_says_what_tab_does_where_nothing_is_said() {
+                for (action, want) in [
+                    (
+                        "wait",
+                        "❯ tab to leave it for now · space to write your own",
+                    ),
+                    (
+                        "dismiss",
+                        "❯ tab to take it off the list · space to write your own",
+                    ),
+                    ("none", "❯"),
+                ] {
+                    let mut v = told(1, "one");
+                    v["always_ask"] = json!(false);
+                    v["reason"] = json!("a choice for the shop");
+                    v["brief"]["recommend_action"] = json!(action);
+                    v["brief"]["recommend_reply"] = Value::Null;
+                    let a = paged(home(vec![v]));
+                    for (w, h) in [(120, 40), (80, 24)] {
+                        let lines = lines_of(&a, w, h);
+                        let line = lines.iter().rev().find(|l| l.starts_with('❯')).unwrap();
+                        assert_eq!(line.trim_end(), want, "{action} {w}");
+                    }
+                }
+                // With several questions, the answer to the one the keys are on.
+                let mut a = paged(home(vec![several(1, "one")]));
+                let line = |a: &App| {
+                    let lines = lines_of(a, 120, 40);
+                    let at = lines.iter().rposition(|l| l.starts_with('❯')).unwrap();
+                    lines[at].trim_end().to_owned()
+                };
+                assert_eq!(line(&a), "❯ tab to say my guess \"Photo: the red kettle\"");
+                later(&mut a, KeyCode::Tab);
+                assert_eq!(line(&a), "❯ Photo: the red kettle.");
+            }
+
+            /// Under the answers of the question it is about, which it need not name then.
+            #[test]
+            fn a_why_goes_under_its_own_question() {
+                for (why, at) in [
+                    (
+                        "Photo: it is the brighter one.",
+                        vec![(0, "It is the brighter one.")],
+                    ),
+                    (
+                        "Photo: it is no. 1. Size: it fills the page.",
+                        vec![(0, "It is no. 1."), (1, "It fills the page.")],
+                    ),
+                    (
+                        "They follow the other pages.",
+                        vec![(1, "They follow the other pages.")],
+                    ),
+                ] {
+                    let mut v = several(1, "one");
+                    v["brief"]["recommend_why"] = json!(why);
+                    let mut a = paged(home(vec![v]));
+                    for card in [false, true] {
+                        if card {
+                            press(&mut a, KeyCode::Right);
+                        }
+                        let lines = lines_of(&a, 120, 40);
+                        let whys: Vec<usize> = (0..lines.len())
+                            .filter(|n| lines[*n].trim_start().starts_with("Why  "))
+                            .collect();
+                        assert_eq!(whys.len(), at.len(), "{lines:#?}");
+                        for (n, (part, says)) in whys.iter().zip(&at) {
+                            assert!(lines[*n].trim_end().ends_with(says), "{}", lines[*n]);
+                            // Two rows for each question, one for each why before it.
+                            let first = row_with(&lines, "1 of 3");
+                            let before = whys.iter().filter(|w| *w < n).count();
+                            assert_eq!(*n, first + 2 * part + 2 + before, "{lines:#?}");
+                        }
+                    }
+                }
+            }
+
+            /// One that needs nothing is no decision to make: it is counted apart, and never in amber.
+            /// One with an answer to some of its questions has one ready.
+            #[test]
+            fn what_is_left_alone_is_not_counted_as_a_decision() {
+                let leave = |id: i64| {
+                    let mut v = told(id, &format!("leave-{id}"));
+                    v["always_ask"] = json!(false);
+                    v["reason"] = json!("a choice for the shop");
+                    v["brief"]["recommend_action"] = json!("wait");
+                    v["brief"]["recommend_reply"] = Value::Null;
+                    v
+                };
+                let mut part = several(2, "two");
+                part["brief"]["parts"][0]["basis"] = json!("rule");
+                part["brief"]["parts"][1]["pick"] = Value::Null;
+                for (w, h, ready) in [(120, 40, "1 answer ready"), (80, 24, "1 ready")] {
+                    let mut a = on_app();
+                    load(
+                        &mut a,
+                        overview(vec![leave(1), part.clone()], vec![], vec![]),
+                        vec![],
+                    );
+                    ctrl_n(&mut a);
+                    let text = screen(&a, w, h);
+                    assert!(
+                        text.contains(" Assistant · 1 decision in 1 project"),
+                        "{text}"
+                    );
+                    let row = format!("1 decision · {ready} · 1 to leave");
+                    assert!(text.contains(&row), "{text}");
+                    if h == 40 {
+                        // Only some of it is ready.
+                        assert!(text.contains("3 questions · 1 ready"), "{text}");
+                    }
+                    press(&mut a, KeyCode::Enter);
+                    let text = screen(&a, w, h);
+                    assert!(text.contains(&format!(" · {row}")), "{text}");
+                    // The project's name stays whole: what is on the right gives way.
+                    let why = "can't reach the fleet server";
+                    a.assistant_restore(2, "West".into(), why.into(), false, Instant::now());
+                    for w in w - 10..=w {
+                        let text = screen(&a, w, h);
+                        let head = text.lines().find(|l| l.contains("1 not sent")).unwrap();
+                        assert!(head.contains(&format!("acme/shop-app · {row}")), "{head}");
+                    }
+                    assert!(screen(&a, w, h).contains("oldest"));
+                    let mut a = on_app();
+                    load(&mut a, overview(vec![leave(1)], vec![], vec![]), vec![]);
+                    ctrl_n(&mut a);
+                    let text = screen(&a, w, h);
+                    assert!(text.contains(" Assistant · nothing needs you"), "{text}");
+                    // Nor in the session list.
+                    press(&mut a, KeyCode::Esc);
+                    let list = screen(&a, w, h);
+                    assert!(!list.contains("needs you"), "{list}");
+                    ctrl_n(&mut a);
+                    assert!(!text.contains("decision"), "{text}");
+                    assert!(text.contains("1 to leave"), "{text}");
+                    press(&mut a, KeyCode::Enter);
+                    let text = screen(&a, w, h);
+                    assert!(text.contains(" · nothing needs you · 1 to leave"), "{text}");
+                }
+            }
+
+            /// A title is cut only where the row has no more room: how many options there are goes
+            /// for it first, then the session's name. What is right of it keeps its column.
+            #[test]
+            fn a_closed_title_has_the_room_there_is() {
+                let long =
+                    "Pick how the large kettle reaches the shop window, by hand or by the old cart";
+                let old = |id: i64, needs: &str| {
+                    let mut v = ask(id, &format!("kettles-{id}"), "Which way?");
+                    v["suggested_answers"] = json!(["By hand", "By cart", "Neither"]);
+                    v["brief"] = json!({"needs": needs, "recommend_action": "none"});
+                    v
+                };
+                let short = "Pick the lid";
+                let mut a = on_app();
+                let needs = || vec![old(1, "Pick a cup"), old(2, long), old(3, short)];
+                load(&mut a, overview(needs(), vec![], vec![]), vec![]);
+                ctrl_n(&mut a);
+                let col = |l: &str| l.find("no suggestion").map(|at| l[..at].chars().count());
+                let lines = lines_of(&a, 120, 40);
+                let (one, two) = (
+                    &lines[row_with(&lines, long)],
+                    &lines[row_with(&lines, short)],
+                );
+                assert_eq!(col(one), col(two), "{lines:#?}");
+                let mut a = paged(home(needs()));
+                let row = |a: &App, w: u16, t: &str| {
+                    let lines = lines_of(a, w, 40);
+                    lines[row_with(&lines, t)].trim_end().to_owned()
+                };
+                let whole = row(&a, 120, long);
+                assert!(
+                    whole.ends_with("no suggestion · kettles-2 · 12m"),
+                    "{whole}"
+                );
+                let whole = row(&a, 120, short);
+                assert!(
+                    whole.ends_with("no suggestion · 3 options · kettles-3 · 12m"),
+                    "{whole}"
+                );
+                let whole = row(&a, 104, long);
+                assert!(whole.ends_with("  no suggestion · 12m"), "{whole}");
+                let cut = row(&a, 80, "Pick how the large");
+                assert!(cut.contains("…  "), "{cut}");
+                assert!(cut.ends_with("no suggestion · 12m"), "{cut}");
+                assert_eq!(cut.chars().count(), 79, "{cut}");
+                // The bold part is what it is called when it is open; the rest is grey, where all of
+                // it fits, and gone where it doesn't.
+                let buf = rendered(&a, 120, 40);
+                assert!(fg_at(&buf, "reaches the shop").1);
+                assert!(!fg_at(&buf, "shop window, by").1);
+                // Under the cursor it is short, and all of it is said under it.
+                press(&mut a, KeyCode::Down);
+                let text = screen(&a, 120, 40);
+                assert_eq!(text.matches(long).count(), 1, "{text}");
+            }
+
+            /// One with an older brief says that it will be read again, only where the server does.
+            #[test]
+            fn an_older_brief_says_when_it_is_read_again() {
+                for again in [true, false] {
+                    let mut one = older(&["Yes", "No"]);
+                    one["reread"] = json!(again);
+                    let mut two = one.clone();
+                    two["id"] = json!(2);
+                    let a = paged(home(vec![one, two]));
+                    for (w, h) in [(120, 40), (80, 24)] {
+                        let lines = lines_of(&a, w, h);
+                        let said = lines.iter().filter(|l| l.contains("reading again · 12m"));
+                        // Once over them all, where there is a line for it.
+                        let each = if again && w == 80 { 2 } else { 0 };
+                        assert_eq!(said.count(), each, "{w}: {lines:#?}");
+                        let text = lines.join("\n");
+                        let over = text.contains("Decisions · reading these again");
+                        assert_eq!(over, again && w == 120, "{text}");
+                    }
+                }
+                // Not of them all: each says it.
+                let mut one = older(&["Yes", "No"]);
+                one["reread"] = json!(true);
+                let text = screen(&paged(home(vec![one, ask(2, "two", "B?")])), 120, 40);
+                assert!(!text.contains("reading these again"), "{text}");
+                assert_eq!(text.matches("reading again").count(), 1, "{text}");
+            }
+
+            /// The rule over the rest of a card has something of it under it, or isn't there.
+            #[test]
+            fn a_card_ends_on_no_rule() {
+                let mut ruled = 0;
+                for height in 18..50 {
+                    let mut a = paged(home(vec![told(1, "one")]));
+                    press(&mut a, KeyCode::Right);
+                    let lines = lines_of(&a, 80, height);
+                    let Some(at) = lines.iter().position(|l| l.contains("── more ──"))
+                    else {
+                        continue;
+                    };
+                    ruled += 1;
+                    assert!(!lines[at + 1].contains("↓ more"), "{height}: {lines:#?}");
+                }
+                assert!(ruled > 5, "{ruled}");
+            }
+
+            #[test]
+            fn a_question_is_not_broken_for_its_key() {
+                let mut v = several(1, "one");
+                v["brief"]["parts"][0]["ask"] =
+                    json!("Which of the two kettles is the one that leads the page?");
+                let a = paged(home(vec![v]));
+                let lines = lines_of(&a, 80, 40);
+                let at = row_with(&lines, "▸ 1 of 3");
+                assert!(
+                    lines[at].contains("leads the page?"),
+                    "one line: {lines:#?}"
+                );
+                assert!(!lines[at].contains("tab agree"));
+                assert!(lines[at + 1].contains("1  The red kettle"));
+                assert!(
+                    lines[at + 1].trim_end().ends_with("tab agree"),
+                    "{lines:#?}"
+                );
+                let wide = lines_of(&a, 120, 40);
+                assert!(wide[row_with(&wide, "▸ 1 of 3")]
+                    .trim_end()
+                    .ends_with("tab agree"));
+            }
+
+            #[test]
+            fn an_answer_that_came_back_still_says_it_asks_first() {
+                let mut a = paged(home(vec![told(1, "one")]));
+                later(&mut a, KeyCode::Tab);
+                later(&mut a, KeyCode::Enter);
+                later(&mut a, KeyCode::Char('y'));
+                held_out(&mut a);
+                let words = "The red kettle".to_owned();
+                let why = "no answer from laptop".to_owned();
+                a.assistant_restore(1, words, why, true, Instant::now());
+                let lines = lines_of(&a, 120, 40);
+                let row = &lines[open_row(&lines)];
+                assert!(row.contains("y/n first"), "{row}");
+                assert!(row.contains("no answer from laptop"), "{row}");
+            }
+
+            #[test]
+            fn the_first_screen_shows_more_of_a_title_where_there_is_room() {
+                let mut v = five();
+                v[0]["brief"]["topic"] = Value::Null;
+                v[0]["brief"]["needs"] = json!("How the red kettle hangs in the window");
+                let a = home(v);
+                for (w, whole) in [(120, true), (99, true), (60, false)] {
+                    let text = screen(&a, w, 40);
+                    assert_eq!(
+                        text.contains("How the red kettle hangs in the window  "),
+                        whole,
+                        "{w}: {text}"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_short_first_screen_says_what_the_first_one_is_about() {
+                let none = |id: i64, name: &str, topic: &str| {
+                    let mut v = told(id, name);
+                    v["always_ask"] = json!(false);
+                    v["reason"] = json!("a choice for the shop");
+                    v["brief"]["topic"] = json!(topic);
+                    v["brief"]["recommend_action"] = json!("wait");
+                    v["brief"]["recommend_reply"] = Value::Null;
+                    v
+                };
+                let a = home(vec![
+                    none(1, "one", "Glaze order"),
+                    none(2, "two", "Lid colour"),
+                ]);
+                let text = screen(&a, 80, 24);
+                assert!(
+                    text.contains("Glaze order: I'd leave it · Lid colour"),
+                    "{text}"
+                );
+                let a = home(vec![none(1, "one", "Glaze order")]);
+                let text = screen(&a, 80, 24);
+                assert!(text.contains("Glaze order: I'd leave it"), "{text}");
+            }
+        }
     }
 
     // ---- the brief and the agree key ----
@@ -8879,26 +10835,33 @@ mod assistant {
         a
     }
 
+    /// The open card's decision: what it needs (its title, where that says it), what it would say or
+    /// do, and why.
     fn brief_rows(a: &App) -> (String, String, String) {
         let lines = lines_of(a, 140, 45);
+        let at = row_with(&lines, "────") + 1;
+        let labels = ["Going on", "Done ", "Now ", "Blocked "];
+        let needs = lines[at + 1].trim();
+        let titled = needs.is_empty() || labels.iter().any(|l| needs.starts_with(l));
+        let needs = if titled { lines[at].trim() } else { needs };
         let get = |label: &str| {
-            lines
-                .iter()
-                .find(|l| l.starts_with(&format!(" {label}")))
-                .map(|l| l.trim().trim_start_matches(label).trim().to_owned())
-                .unwrap_or_default()
+            let row = lines.iter().find(|l| l.starts_with(&format!(" {label} ")));
+            row.map(|l| l.trim().trim_start_matches(label).trim().to_owned())
         };
-        let lean = if lines.iter().any(|l| l.starts_with(" I'd say")) {
-            format!("say {}", get("I'd say"))
-        } else {
-            format!("do {}", get("I'd do"))
+        let said = get("I'd say").or_else(|| get("My guess"));
+        let lean = match said {
+            Some(t) => {
+                // Without its number and the key at the end of the line.
+                let t = t.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+                let words = t.split("   ").next().unwrap_or_default();
+                format!("say \"{words}\"")
+            }
+            None => match get("No pick") {
+                Some(t) => format!("no pick: {}", t.split("   ").next().unwrap_or_default()),
+                None => format!("do {}", get("I'd do").unwrap_or_default()),
+            },
         };
-        let why = lines
-            .iter()
-            .find(|l| l.trim_start().starts_with("Why: "))
-            .map(|l| l.trim().to_owned())
-            .unwrap_or_default();
-        (get("Needs you"), lean, why)
+        (needs.to_owned(), lean, get("Why").unwrap_or_default())
     }
 
     #[test]
@@ -8931,7 +10894,7 @@ mod assistant {
                 Some("2 background shells"),
                 120,
                 "Nothing was asked. #412 is ready and not merged.",
-                "do No suggestion: merging is yours to decide.",
+                "no pick: Merging is yours to decide.",
             ),
             (
                 vec![],
@@ -8966,12 +10929,13 @@ mod assistant {
         let (_, _, why) = brief_rows(&a);
         assert_eq!(
             why,
-            "Why: it reads as finished, so the shells look left over. A rule of thumb: at watch I \
+            "It reads as finished, so the shells look left over. A rule of thumb: at watch I \
              haven't read it."
         );
-        assert!(lines_of(&a, 140, 45)
-            [row_with(&lines_of(&a, 140, 45), "Open        2 background shells")]
-        .contains("still running 2h after its last word"));
+        row_with(
+            &lines_of(&a, 140, 45),
+            " Running     2 background shells, 2h after its last word",
+        );
     }
 
     #[test]
@@ -9001,7 +10965,7 @@ mod assistant {
         assert!(lean.starts_with("say \"CI is done, carry on\""), "{lean}");
         assert_eq!(
             why,
-            "Why: all 6 checks on #88 passed. A rule of thumb: at watch I haven't read it."
+            "All 6 checks on #88 passed. A rule of thumb: at watch I haven't read it."
         );
         let (needs, lean, _) = waiting(open_pr(88, "open", 4, 0, 2));
         assert_eq!(needs, "Nothing yet: 2 checks are still running.");
@@ -9022,13 +10986,10 @@ mod assistant {
             "Yes or no: also check the docs site for the same broken links?"
         );
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
-        assert!(
-            why.starts_with("Why: it offered the next step itself."),
-            "{why}"
-        );
+        assert!(why.starts_with("It offered the next step itself."), "{why}");
         // A question the session marked: its own pick; else no lean. Always yours: no lean.
         let a = plan_card(plan_item(1, "held", "watch", |_| {}));
-        assert!(brief_rows(&a).1.starts_with("say 1  \"All 4 PRs\""));
+        assert!(brief_rows(&a).1.starts_with("say \"All 4 PRs\""));
         let mut peek = plan_peek();
         for q in &mut peek.question.as_mut().unwrap().questions {
             for o in &mut q.options {
@@ -9040,16 +11001,15 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No suggestion: this one is yours to pick."),
+            lean.starts_with("no pick: This one is yours to pick."),
             "{lean}"
         );
-        assert!(lean.ends_with("1-3 pick"), "{lean}");
         let a = plan_card(plan_item(1, "held", "watch", |v| {
             v["always_ask"] = json!(true)
         }));
         assert!(brief_rows(&a)
             .1
-            .starts_with("do No suggestion: this one is always yours."));
+            .starts_with("no pick: This one is always yours."));
     }
 
     #[test]
@@ -9255,7 +11215,7 @@ mod assistant {
                 },
             );
             let lines = lines_of(&a, 140, 45);
-            row_with(&lines, "My guess    \"The green one\"");
+            row_with(&lines, "My guess    1  The green one");
             // The confidence is in holding the item, not in the guess.
             let text = lines.join("\n");
             assert!(!text.contains("How sure"), "{basis}: {text}");
@@ -9271,31 +11231,34 @@ mod assistant {
                 "recommend_action": "reply",
                 "recommend_reply": "Hold until Monday",
                 "recommend_why": "You held data deletions to a Monday the last 3 times.",
-                "recommend_basis": "habit"
+                "recommend_basis": "rule"
             }),
             |_| {},
         );
         let lines = lines_of(&a, 140, 45);
         let text = lines.join("\n");
+        row_with(&lines, " Going on    The purge is staged");
+        row_with(&lines, "             Deploy waits on your go");
+        row_with(&lines, "I'd say     2  Hold until Monday");
         row_with(
             &lines,
-            "Going on    The purge is staged. Deploy waits on your go.",
+            " Why         You held data deletions to a Monday the last 3 times.",
         );
-        row_with(&lines, "Needs you   Run the purge or hold it.");
-        let say = row_with(&lines, "I'd say     \"Hold until Monday\"");
-        // The question names a deploy: sending it asks first, and says so.
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: you held data deletions to a Monday the last 3 times. This one deploys: I'll ask \
-             before sending."
-        );
+        // It only declines: it asks all the same.
+        assert!(lines[row_with(&lines, "Run the purge or hold it.")].contains("y/n"));
         assert!(!text.contains("rule of thumb"), "{text}");
-        row_with(&lines, "2  Hold until Monday  ← I'd pick");
         // Notes: the judge's reason, and what it rests on.
-        row_with(&lines, "Why I left it to you: the owner decides deploys.");
-        row_with(&lines, "How sure: high. It rests on your past answers.");
+        row_with(&lines, " Left to you The owner decides deploys.");
+        let sure = row_with(&lines, " How sure    High.");
+        assert_eq!(
+            lines[sure + 1].trim(),
+            "It rests on a standing rule of yours."
+        );
         let buf = rendered(&a, 140, 45);
-        assert_eq!(fg_at(&buf, "Run the purge").0, AMBER);
+        assert!(
+            fg_at(&buf, "Run the purge").1,
+            "its title says what it needs"
+        );
     }
 
     #[test]
@@ -9318,7 +11281,7 @@ mod assistant {
         );
         row_with(
             &lines_of(&a, 140, 45),
-            "I'd do      No suggestion: it depends on the budget.",
+            "No pick     It depends on the budget.",
         );
         // A permission prompt is opened, whatever the judge says.
         let a = judged_card(
@@ -9333,7 +11296,7 @@ mod assistant {
         let a = judged_card(json!({"recommend_action": "merge"}), |_| {});
         assert!(lines_of(&a, 140, 45)
             .join("\n")
-            .contains("No suggestion: this one is yours to pick."));
+            .contains("This one is yours to pick."));
     }
 
     #[test]
@@ -9353,10 +11316,10 @@ mod assistant {
         assert!(a.assistant.confirming());
         let lines = lines_of(&a, 140, 45);
         assert!(
-            lines
-                .last()
-                .unwrap()
-                .contains("deletes data: send \"Run it now\"? y send · n cancel"),
+            lines.last().unwrap().contains(
+                "can't be undone, deploys, mentions a delete, mentions a migration: \
+                 send \"Run it now\"? y send · n cancel"
+            ),
             "{}",
             lines.last().unwrap()
         );
@@ -9376,15 +11339,19 @@ mod assistant {
         let a = card_app();
         assert!(lines_of(&a, 140, 45)
             .join("\n")
-            .contains("Going on    Running the backend tests."));
-        // Long or many-lined text from the judge is cut to one line.
+            .contains("Going on    Running the backend tests"));
+        // Long or many-lined text from the judge is one run, cut at 300 characters.
         let a = judged_card(
             json!({"summary": format!("{}\nmore", "long ".repeat(120))}),
             |_| {},
         );
         let lines = lines_of(&a, 140, 45);
         let going = row_with(&lines, "Going on ");
-        assert!(lines[going + 1].trim().ends_with('…') || lines[going].trim().ends_with('…'));
+        assert!(
+            lines[going + 2].trim().ends_with("long long…"),
+            "{lines:#?}"
+        );
+        assert!(lines[going + 3].is_empty());
     }
     // ---- the owner's habit ----
 
@@ -9412,13 +11379,12 @@ mod assistant {
                            "top_reply": "Close it", "top_count": 3});
         let a = with_habit(close.clone(), "loose_ends");
         let lines = lines_of(&a, 140, 45);
-        let say = row_with(&lines, "I'd say     \"Close it\"");
+        row_with(&lines, "I'd say     2  Close it");
         // True of every like item: they share the project and the kind of stall, no more.
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: you said this the last 3 times a shop-app session left something open."
+        row_with(
+            &lines,
+            " Why         You said this the last 3 times a shop-app session left something open.",
         );
-        row_with(&lines, "2  Close it  ← I'd pick");
         let text = lines_of(&a, 140, 80).join("\n");
         // No "How sure" to go with it: Notes doesn't repeat the why-line.
         assert!(!text.contains("It rests on"), "{text}");
@@ -9429,7 +11395,7 @@ mod assistant {
         let a = with_habit(merge.clone(), "loose_ends");
         let text = lines_of(&a, 140, 45).join("\n");
         assert!(
-            text.contains("I'd do      No suggestion: merging is yours to decide."),
+            text.contains("No pick     Merging is yours to decide."),
             "{text}"
         );
         assert!(!text.contains("you said this"), "{text}");
@@ -9441,17 +11407,17 @@ mod assistant {
         );
         assert!(lines_of(&a, 140, 45)
             .join("\n")
-            .contains("No suggestion: merging is yours to decide."));
+            .contains("Merging is yours to decide."));
         // Taken off the list each time: tab takes it off.
         let mut a = with_habit(
             json!({"of": 4, "dismissed": 4, "answered": 0, "top_count": 0}),
             "loose_ends",
         );
         let lines = lines_of(&a, 140, 45);
-        let lean = row_with(&lines, "I'd do      Take it off the list.");
-        assert_eq!(
-            lines[lean + 1].trim(),
-            "Why: you took the last 4 like this off the list."
+        row_with(&lines, "I'd do      Take it off the list.");
+        row_with(
+            &lines,
+            " Why         You took the last 4 like this off the list.",
         );
         assert_eq!(tab(&mut a), Action::AssistantDismiss(1));
         // Never for a permission prompt.
@@ -9474,8 +11440,8 @@ mod assistant {
             brief_rows_text(&a)
         };
         // The habit replaces the rule of thumb's lean, the session's own pick too.
-        assert!(card("Whole-worktree first").contains("I'd say     3  \"Whole-worktree first\""));
-        assert!(card("Ship it all").contains("I'd say     1  \"All 4 PRs\""));
+        assert!(card("Whole-worktree first").contains("I'd say     3  Whole-worktree first"));
+        assert!(card("Ship it all").contains("I'd say     1  All 4 PRs"));
         let mut peek = plan_peek();
         for q in &mut peek.question.as_mut().unwrap().questions {
             for o in &mut q.options {
@@ -9492,8 +11458,8 @@ mod assistant {
             a.assistant_card_peek(1, Some(peek.clone()));
             brief_rows_text(&a)
         };
-        assert!(open("whole-worktree first").contains("I'd say     3  \"Whole-worktree first\""));
-        assert!(open("Ship it all").contains("No suggestion: this one is yours to pick."));
+        assert!(open("whole-worktree first").contains("I'd say     3  Whole-worktree first"));
+        assert!(open("Ship it all").contains("This one is yours to pick."));
     }
 
     fn brief_rows_text(a: &App) -> String {
@@ -9510,7 +11476,7 @@ mod assistant {
         to_any_card(&mut a);
         let (_, lean, why) = brief_rows(&a);
         assert!(
-            lean.starts_with("do No suggestion: a merge is yours to decide."),
+            lean.starts_with("no pick: A merge is yours to decide."),
             "{lean}"
         );
         assert!(why.is_empty(), "{why}");
@@ -9531,7 +11497,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No suggestion: a deploy is yours to decide."),
+            lean.starts_with("no pick: A deploy is yours to decide."),
             "{lean}"
         );
         // Claude Code's suggested reply that deletes: none either.
@@ -9547,7 +11513,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No suggestion: deleting is yours to decide."),
+            lean.starts_with("no pick: Deleting is yours to decide."),
             "{lean}"
         );
         // A habit to release, even sent the last 5 times: no lean.
@@ -9582,22 +11548,18 @@ mod assistant {
     }
 
     #[test]
-    fn a_recommended_reply_that_is_no_answer_comes_first_in_or() {
+    fn a_recommended_reply_that_is_no_answer_comes_first() {
         let mut a = still_running_judged();
         let lines = lines_of(&a, 140, 45);
         let text = lines.join("\n");
         // A would-reply recommends the reply it would have sent, word for word.
         row_with(
             &lines,
-            "I'd say     \"Stop the 2 background shells. Then you're done.\"",
+            "I'd say     1  Stop the 2 background shells. Then you're done.",
         );
         assert!(!text.contains("Something else entirely"), "{text}");
         // First, marked; the ready-made stop it stands in for left out.
-        row_with(
-            &lines,
-            "Or          1  Stop the 2 background shells. Then you're done.  ← I'd pick      \
-             2  What are you waiting for?",
-        );
+        row_with(&lines, "             2  What are you waiting for?");
         assert!(!text.contains("Stop what you left running"), "{text}");
         assert!(lines
             .last()
@@ -9629,7 +11591,7 @@ mod assistant {
         let mut a = card(vec![], Some("1 monitor"), off.clone());
         let (_, lean, why) = brief_rows(&a);
         assert!(lean.starts_with("do Take it off the list."), "{lean}");
-        assert_eq!(why, "Why: you took the last 4 like this off the list.");
+        assert_eq!(why, "You took the last 4 like this off the list.");
         assert_eq!(tab(&mut a), Action::AssistantDismiss(1));
         // Failed checks stay.
         let a = card(vec![open_pr(412, "open", 9, 2, 0)], None, off);
@@ -9649,11 +11611,9 @@ mod assistant {
             },
         );
         let lines = lines_of(&a, 140, 45);
-        let say = row_with(&lines, "I'd say     \"Run it now\"");
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: you ran the last ones. Always yours: I'll ask y/n before it goes."
-        );
+        row_with(&lines, "I'd say     1  Run it now");
+        row_with(&lines, " Why         You ran the last ones.");
+        row_with(&lines, "deletes data · y/n first");
         tab(&mut a);
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
@@ -9722,7 +11682,7 @@ mod assistant {
         let (_, lean, why) = brief_rows(&a);
         assert!(
             lean.starts_with(
-                "do No suggestion: merging is yours to decide. You merged the last 4 like this (1)."
+                "no pick: Merging is yours to decide. You merged the last 4 like this (1)."
             ),
             "{lean}"
         );
@@ -9740,15 +11700,7 @@ mod assistant {
         to_any_card(&mut a);
         let (_, lean, _) = brief_rows(&a);
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
-        let text: Vec<String> = lines_of(&a, 140, 45)
-            .iter()
-            .map(|l| l.trim().to_owned())
-            .collect();
-        assert!(
-            text.join(" ")
-                .contains("This one sends a message: I'll ask before sending."),
-            "{text:#?}"
-        );
+        row_with(&lines_of(&a, 140, 45), "y/n first");
         assert_eq!(
             a.assistant_ghost().as_deref(),
             Some("tab to say: Yes, go ahead")
@@ -9792,10 +11744,10 @@ mod assistant {
         assert_eq!(a.assistant.draft.text, "Deploy without the purge");
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
-        assert!(lines_of(&a, 140, 45)
-            .last()
-            .unwrap()
-            .contains("deploys: send \"Deploy without the purge\"? y send · n cancel"));
+        assert!(lines_of(&a, 140, 45).last().unwrap().contains(
+            "  mentions a deploy, mentions a purge: \
+                 send \"Deploy without the purge\"? y send · n cancel"
+        ));
         // n: nothing sent, the reply back on the line.
         assert_eq!(ch(&mut a, 'n'), Action::None);
         assert!(!a.assistant.confirming());
@@ -9885,11 +11837,11 @@ mod assistant {
         for (q, lean) in [
             (
                 "Want me to drop table orders_old now?",
-                "No suggestion: dropping a table is yours to decide.",
+                "Dropping a table is yours to decide.",
             ),
             (
                 "Want me to rm -rf the build cache?",
-                "No suggestion: deleting files is yours to decide.",
+                "Deleting files is yours to decide.",
             ),
         ] {
             let mut v = stall_item(1, "s-o", "offer");
@@ -9897,7 +11849,7 @@ mod assistant {
             let mut a = open_app(vec![done_session("s-o", vec![], None)], vec![v], vec![]);
             to_any_card(&mut a);
             let got = brief_rows(&a).1;
-            assert!(got.starts_with(&format!("do {lean}")), "{q}: {got}");
+            assert!(got.starts_with(&format!("no pick: {lean}")), "{q}: {got}");
         }
         // A bare "drop" keeps the lean (and the send asks first).
         let mut v = stall_item(1, "s-o", "offer");
@@ -9935,7 +11887,7 @@ mod assistant {
         assert!(lean.starts_with("do Leave it."), "{lean}");
         assert_eq!(
             why,
-            "Why: it stopped 12m ago and its monitor is still working. A rule of thumb: at watch I \
+            "It stopped 12m ago and its monitor is still working. A rule of thumb: at watch I \
              haven't read it."
         );
     }
@@ -9949,7 +11901,7 @@ mod assistant {
     }
 
     #[test]
-    fn the_reason_after_why_i_left_it_to_you_is_lower_case() {
+    fn a_reason_has_its_own_label() {
         let item = card_item(1, "would_hold", |v| {
             v["reason"] = json!("Going public is always yours.");
         });
@@ -9957,7 +11909,7 @@ mod assistant {
         to_card(&mut a);
         row_with(
             &lines_of(&a, 140, 60),
-            "Why I left it to you: going public is always yours.",
+            " Left to you Going public is always yours.",
         );
     }
 

@@ -1024,6 +1024,17 @@ impl AssistantStore {
         Ok(n == 1)
     }
 
+    /// Open item `id` has `brief` now (kept only for a profile that stores text). Returns whether it
+    /// was still open.
+    pub fn set_brief(&self, id: i64, brief: &ItemBrief) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE assistant_items SET brief = ?2 \
+             WHERE id = ?1 AND resolution IS NULL AND text_stored = 1",
+            params![id, serde_json::to_string(brief)?],
+        )?;
+        Ok(n == 1)
+    }
+
     /// Open item `id`, filed as only to check, asks the owner `question` after all: it needs
     /// them. The question is kept only for a profile that stores text.
     pub fn asks_after_all(&self, id: i64, question: &str) -> anyhow::Result<()> {

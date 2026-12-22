@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod asks;
+mod block;
 mod brief;
 mod home;
 mod page;
@@ -29,7 +31,10 @@ use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, R
 use crate::config::{Care, Level};
 use crate::fleet::guess;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
+use crate::fleet::server::assistant::own_folder;
 use crate::fleet::server::assistant::stall::waiting_sentence;
+use asks::Asks;
+use block::{Fit, Frame};
 use brief::{Brief, BriefIn, Rec};
 pub use home::Drawn;
 use home::Key;
@@ -67,8 +72,6 @@ const REST: Duration = Duration::from_millis(250);
 const CARD_RECENT: usize = 5;
 pub const CARD_RECENT_FETCH: usize = 8;
 pub const CARD_TRANSCRIPT_FETCH: u32 = 40;
-/// Rows of a card under which its several questions take the room of what it has open.
-const SHORT_CARD: usize = 20;
 /// An agree (`tab`) this soon after the card opened is dropped: a double press on the list
 /// can't agree. On a project's page `tab` and `enter` are, also after the cursor moved on by
 /// itself.
@@ -81,6 +84,13 @@ pub(super) const CARD_WIDTH: usize = 120;
 const LABEL_W: usize = 13;
 /// What stands in the card for text the profile does not keep.
 const NOT_KEPT: &str = "(text isn't kept for this profile)";
+/// `text` with each sentence on lines of its own, to read.
+pub(super) fn by_sentence(text: &str) -> String {
+    brief::sentences(text).join("\n")
+}
+
+/// The rule on a card over what the decision itself doesn't need.
+pub(super) const MORE_RULE: &str = " ── more ";
 const LEVEL_WIDTH: usize = 9;
 const CARE_WIDTH: usize = 7;
 /// The levels in the order `l` steps through them.
@@ -137,6 +147,8 @@ pub struct AItem {
     /// A decision that is always the owner's (a hard limit or a permission prompt).
     #[serde(default)]
     pub always_ask: bool,
+    /// What the judge found that says the same, where it cited anything.
+    pub precedent: Option<String>,
     /// How sure the judge was: `high`, `medium` or `low`.
     #[serde(default)]
     pub confidence: Option<String>,
@@ -147,6 +159,9 @@ pub struct AItem {
     /// What the owner did with the last like items (a newer server; open items only).
     #[serde(default)]
     pub habit: Option<Habit>,
+    /// It waits to be read again (a newer server).
+    #[serde(default)]
+    pub reread: bool,
 }
 
 /// What the owner did with the last like items: same profile, project, kind of stall and
@@ -300,6 +315,9 @@ pub struct SessionLevels {
     pub stored: Option<Level>,
     #[serde(default)]
     pub max_level: Option<Level>,
+    /// A newer server's: the care in effect.
+    #[serde(default)]
+    pub care: Option<Care>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -464,10 +482,12 @@ struct Confirm {
     reason: String,
     /// `y` sends with `force` (past the server's 409).
     force: bool,
-    /// The always-ask risk the prompt names ("deletes data"), for an agreed reply.
-    risk: Option<String>,
+    /// What sending it does, for an agreed reply.
+    asks: Option<Asks>,
     /// The item's stop as it was when this was asked: `y` never sends to a later one.
     fingerprint: String,
+    /// The first line of `text` that shows, where not all of it fits.
+    at: usize,
 }
 
 #[derive(Default)]
@@ -603,7 +623,7 @@ struct Card {
     agreed: Option<String>,
     /// What sending the agreed reply would do, when the card said to ask first, as it was
     /// when `tab` put it there: a brief that changes before `enter` doesn't drop the question.
-    agreed_confirm: Option<String>,
+    agreed_confirm: Option<Asks>,
     /// What is picked of the questions, on a decision that asks several.
     picks: Picks,
 }
@@ -752,15 +772,13 @@ impl State {
     /// `answers`: how many answers the line is built from, when it is.
     fn prompt(&self, guesses: usize, answers: Option<usize>, room: usize) -> Option<String> {
         if let Some(c) = &self.confirm {
-            if let Some(risk) = &c.risk {
-                // The whole reply is on the line right above: no quote cut short.
-                if let Some(n) = answers {
-                    return Some(format!("{risk}: send these {n} answers? y send · n cancel"));
-                }
-                let (lead, keys) = (format!("{risk}: send \""), "\"? y send · n cancel");
-                let words = one_line(&c.text);
-                let left = room.saturating_sub(lead.chars().count() + keys.chars().count());
-                return Some(format!("{lead}{}{keys}", home::clip(&words, left.max(12))));
+            if let Some(asks) = &c.asks {
+                // The whole reply is on the line right above.
+                let sends = match answers {
+                    Some(n) => asks::Sends::Answers(n),
+                    None => asks::Sends::Reply(&c.text),
+                };
+                return Some(asks.line(&sends, room));
             }
             // A reason that names the session needs no label before it.
             let lead = if c.reason.starts_with(&c.label) {
@@ -922,7 +940,9 @@ impl State {
         open: Option<&Open>,
         level: Option<Level>,
         b: Option<&Brief>,
+        width: usize,
     ) -> Option<String> {
+        let wide = width >= home::WIDE;
         let (at, settled) = self
             .card
             .as_ref()
@@ -939,66 +959,80 @@ impl State {
             "t take over"
         };
         let typed = !self.draft.is_empty();
-        let mut keys: Vec<String> = Vec::new();
+        // (the key, how soon it goes when there is no room: 0 stays)
+        let mut keys: Vec<(String, u8)> = Vec::new();
+        let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
+        if building {
+            add("enter send", 0);
+        } else if typed {
+            add("enter to keep writing", 0);
+        }
         match &item {
             Some(i) if sent_and_open(i) => {
                 if !typed {
-                    keys.push("tab keep".into());
+                    add("tab keep", 0);
                 }
-                keys.extend(["u undo", "w wrong", "space write", "→ open", take].map(String::from));
+                add("u undo", 0);
+                add("w wrong", 0);
+                add("space write", 0);
+                add("→ open", 0);
+                add(take, 2);
             }
             // A permission prompt is allowed or denied in the session: opening it leads.
             Some(i) if i.stall == "permission" => {
-                keys.push(if typed { "→ open" } else { "tab open" }.into());
-                keys.extend(["space write", take, "x off the list"].map(String::from));
+                add(if typed { "→ open" } else { "tab open" }, 0);
+                add("space write", 0);
+                add(take, 2);
+                add("x off the list", 1);
             }
             // One order and one name for every other card: tab, picks, space, b, →, t, l, the
             // review keys, x.
             Some(i) => {
                 if (!typed || building) && !settled && b.is_some_and(|b| b.acts(at)) {
-                    keys.push("tab agree".into());
+                    add("tab agree", 0);
                 }
                 match self.card_picks(i, open, b).0.len() {
                     _ if several => {
                         if let Some(p) = b.and_then(|b| b.parts.get(at)).filter(|_| !settled) {
                             let n = p.options.len();
-                            keys.push(format!("1-{n} answer question {}", at + 1));
+                            if wide {
+                                add(&format!("1-{n} answer question {}", at + 1), 0);
+                            } else {
+                                add(&format!("1-{n} pick"), 0);
+                            }
                         }
                         if at > 0 {
-                            keys.push("backspace previous question".into());
+                            let full = if wide { " question" } else { "" };
+                            add(&format!("backspace previous{full}"), 2);
                         }
                     }
                     0 => {}
-                    1 => keys.push("1 pick".into()),
-                    n => keys.push(format!("1-{n} pick")),
+                    1 => add("1 pick", 0),
+                    n => add(&format!("1-{n} pick"), 0),
                 }
-                keys.push("space write".into());
+                add("space write", 0);
                 if open.is_some_and(|o| o.url().is_some()) {
-                    keys.push("b open PR".into());
+                    add("b open PR", 3);
                 }
-                keys.push("→ open".into());
-                keys.push(take.into());
+                add("→ open", 0);
+                add(take, 5);
                 if level == Some(Level::Watch) && !i.project.is_empty() {
                     // The level line points here: raising the project gets the judge's brief.
-                    keys.push("l level".into());
+                    add("l level", 1);
                 }
                 if reviewable(i) {
-                    keys.push("k right".into());
-                    keys.push("w wrong".into());
+                    add("k right", 2);
+                    add("w wrong", 2);
                 }
                 if !SENT_KINDS.contains(&i.kind.as_str()) {
-                    keys.push("x off the list".into());
+                    add("x off the list", 4);
                 }
             }
             None => {}
         }
-        if building {
-            keys.insert(0, "enter send".into());
-        } else if typed {
-            keys.insert(0, "enter to keep writing".into());
-        }
-        keys.push("← back".into());
-        Some(keys.join(" · "))
+        add("← back", 0);
+        add(if wide { "? keys" } else { "?" }, 0);
+        Some(page::fit_keys(keys, width.saturating_sub(3)))
     }
 
     /// [`picks`] for the open card's item, with the reply its brief `b` recommends
@@ -1153,8 +1187,22 @@ fn picks(i: &AItem, peek: Option<&Peek>, open: Option<&Open>) -> (Vec<String>, S
 
 /// The numbered answers with the reply brief `b` recommends: first, when it is none of them
 /// (not for the session's own options, which keep its numbers), and then without the ready-made
-/// reply the rule of thumb would have given in its place.
+/// reply the rule of thumb would have given in its place. Where it recommends leaving it, an answer
+/// that says no more than that (`Wait …`, or its title) is not one: `tab` is.
 fn with_rec(mut list: Vec<String>, source: Source, b: Option<&Brief>) -> Vec<String> {
+    if let (Some(b), true) = (b, source != Source::Options) {
+        if matches!(b.rec, Rec::Leave(_)) {
+            let bare = |t: &str| answer_key(t).trim_end_matches('.').to_owned();
+            let title = b.topic.as_deref().map(bare);
+            list.retain(|a| {
+                let first = a
+                    .split(|c: char| !c.is_alphanumeric())
+                    .find(|w| !w.is_empty());
+                let waits = first.is_some_and(|w| w.eq_ignore_ascii_case("wait"));
+                !waits && Some(bare(a)) != title
+            });
+        }
+    }
     let Some(Brief {
         rec: Rec::Say(r),
         rule_say,
@@ -1211,6 +1259,10 @@ pub(super) struct Open {
 }
 
 impl Open {
+    fn prs(&self) -> &[PrInfo] {
+        &self.prs
+    }
+
     /// What `s` has open: its open and draft PRs (its PR badge when the list has none) and its
     /// background work.
     fn of(s: &FleetSession) -> Open {
@@ -1389,7 +1441,7 @@ fn plain_loose_end(i: &AItem) -> bool {
 }
 
 /// Why the item is here, in terms of the session.
-fn why_here(i: &AItem, open: Option<&Open>) -> String {
+fn why_here(i: &AItem, open: Option<&Open>) -> &'static str {
     let none = Open::default();
     let o = open.unwrap_or(&none);
     let (pr, run) = (!o.prs.is_empty(), o.running.is_some());
@@ -1419,7 +1471,7 @@ fn why_here(i: &AItem, open: Option<&Open>) -> String {
         "permission" => "the session needs your OK to go on.",
         _ => "the session stopped on a question for you.",
     };
-    format!("Why it's here: {why}")
+    why
 }
 
 /// The one line on levels a card at `watch` adds (in its Notes).
@@ -1869,7 +1921,10 @@ impl App {
     /// The card's own fetch landed; one for a card since closed or replaced is dropped.
     pub fn assistant_card_loaded(&mut self, f: CardFetched) {
         if let Some(card) = self.assistant.card.as_mut().filter(|c| c.id == f.id) {
-            card.fetched = f.item;
+            card.fetched = f.item.map(|mut i| {
+                i.project = listed_as(i.project);
+                i
+            });
             card.recent = f.recent;
         }
     }
@@ -1908,7 +1963,7 @@ impl App {
     /// Scroll the card's body by `delta` lines, as far as it has lines past the screen.
     pub(super) fn card_scroll(&mut self, delta: isize) {
         let len = self
-            .assistant_card_lines(self.width as usize, self.wall_ms())
+            .assistant_card_lines(self.width as usize, self.page, self.wall_ms())
             .len();
         // The screen's rows (`page` + 1); a card taller than that gives two of them to its
         // "more" markers.
@@ -2047,6 +2102,9 @@ impl App {
             ));
         }
         let b = self.card_brief()?.1;
+        if matches!(b.rec, Rec::Parts) {
+            return self.part_ghost(&b);
+        }
         let say = if b.guess {
             "tab to say my guess"
         } else {
@@ -2157,8 +2215,14 @@ impl App {
             profile: i.profile.clone(),
             project: i.project.clone(),
         };
+        let own = Scope::Session(i.session_id.clone());
         self.assistant
-            .sent_care(&project)
+            .sent_care(&own)
+            .or_else(|| self.assistant.sent_care(&project))
+            .or_else(|| {
+                self.assistant_session_levels(&i.session_id)
+                    .and_then(|l| l.care)
+            })
             .or_else(|| {
                 self.assistant_project(&i.profile, &i.project)
                     .map(|p| p.care)
@@ -2227,7 +2291,8 @@ impl App {
         })
     }
 
-    pub fn assistant_loaded(&mut self, f: Fetched) {
+    pub fn assistant_loaded(&mut self, mut f: Fetched) {
+        no_folders(&mut f.overview, f.projects.as_mut());
         let st = &mut self.assistant;
         st.in_flight = false;
         st.retry_at = None;
@@ -2353,13 +2418,16 @@ impl App {
     /// (needing you, handled since), under the profile filter.
     fn assistant_counts(&self) -> (usize, usize) {
         let handled = self.assistant_handled().count();
-        let needs = match (&self.profile, &self.snap.assistant) {
-            (ProfileFilter::All, Some(b)) => b.needs_you as usize,
-            _ => self
-                .assistant
-                .overview
-                .as_ref()
-                .map_or(0, |ov| self.assistant_items(&ov.needs_you).count()),
+        let needs = match (
+            &self.assistant.overview,
+            &self.profile,
+            &self.snap.assistant,
+        ) {
+            (None, ProfileFilter::All, Some(b)) => b.needs_you as usize,
+            (ov, ..) => (ov.iter())
+                .flat_map(|ov| self.assistant_items(&ov.needs_you))
+                .filter(|i| !self.assistant_leaves(i))
+                .count(),
         };
         (needs, handled)
     }
@@ -2380,7 +2448,8 @@ impl App {
         }
         let ov = self.assistant.overview.as_ref()?;
         if super::model::group_of(&s.info) != super::model::Group::NeedsInput {
-            if let Some(i) = ov.needs_you.iter().find(|i| i.session_id == *id) {
+            let mine = ov.needs_you.iter().find(|i| i.session_id == *id);
+            if let Some(i) = mine.filter(|i| !self.assistant_leaves(i)) {
                 let open = Open::of(s);
                 return Some((
                     format!("needs you: {}", row_parts(i, Some(&open), None).0),
@@ -2450,6 +2519,17 @@ impl App {
                             card.typing = true;
                         }
                     }
+                    Action::None
+                }
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                    // Read all of it first.
+                    let page = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+                    let by = if page { 5 } else { 1 };
+                    let at = match key.code {
+                        KeyCode::Up | KeyCode::PageUp => c.at.saturating_sub(by),
+                        _ => (c.at + by).min(self.asked_over),
+                    };
+                    self.assistant.confirm = Some(Confirm { at, ..c });
                     Action::None
                 }
                 _ => Action::None,
@@ -2724,16 +2804,17 @@ impl App {
             // more, naming what it would do, when it is for an item the owner always decides or
             // the keyword screen hits: as the card said when `tab` put it there, or as its words
             // say now.
-            Some(i) if self.card_send_risk(&i).is_some() => {
-                let risk = self.card_send_risk(&i).unwrap_or_default();
+            Some(i) if self.card_send_asks(&i).is_some() => {
+                let asks = self.card_send_asks(&i);
                 self.assistant.confirm = Some(Confirm {
                     id,
                     label: item_label(&i),
                     text,
                     reason: String::new(),
                     force: false,
-                    risk: Some(risk),
+                    asks,
                     fingerprint: i.fingerprint,
+                    at: 0,
                 });
                 Action::None
             }
@@ -2743,11 +2824,12 @@ impl App {
 
     /// What sending the reply line to item `i` would do, when it must be asked first: for a
     /// reply the card put there, not one typed by hand. The decision stored when `tab` put it
-    /// there, the brief now, or the keyword screen on the words themselves.
-    fn card_send_risk(&self, i: &AItem) -> Option<String> {
+    /// there, or what holds now.
+    fn card_send_asks(&self, i: &AItem) -> Option<Asks> {
         let card = self.assistant.card.as_ref()?;
         let draft = self.assistant.draft.text.as_str();
         let agreed = card.agreed_on(draft);
+        let peek = item_peek(i, card.peek.as_ref());
         let picked = agreed || {
             let open = self.assistant_open_of(i);
             is_a_pick(i, card.peek.as_ref(), draft)
@@ -2762,13 +2844,7 @@ impl App {
             return None;
         }
         let stored = card.agreed_confirm.clone().filter(|_| agreed);
-        let now = self
-            .card_brief()
-            .filter(|(_, b)| matches!(&b.rec, Rec::Say(r) if r == draft))
-            .and_then(|(_, b)| b.confirm);
-        stored
-            .or(now)
-            .or_else(|| brief::picked_act(i, item_peek(i, card.peek.as_ref()), draft))
+        stored.or_else(|| brief::confirm_one(i, peek, draft, self.guesses_on_line()))
     }
 
     /// `tab` on the card, and on the page's open decision: agree with what it recommends. A
@@ -2979,13 +3055,34 @@ impl App {
         }
     }
 
+    /// The session the keys are about, with what the footer calls it and its profile: the open
+    /// decision's, or the one under the page's cursor.
+    fn assistant_session_here(&self) -> Option<(String, String, String)> {
+        if let Some(i) = self.assistant.card_item() {
+            return Some((i.session_id.clone(), item_label(&i), i.profile));
+        }
+        let p = self.assistant.page.as_ref()?;
+        let Some(Sel::Session(id)) = &p.cursor else {
+            return None;
+        };
+        let s = (self.snap.sessions.iter()).find(|s| s.info.session_id == *id)?;
+        let name = s.info.name.clone();
+        let label = if p.project.is_empty() {
+            name
+        } else {
+            format!("{} · {name}", p.project)
+        };
+        Some((id.clone(), label, p.profile.clone()))
+    }
+
     /// `l`: the level of the project under the cursor, or of the open page; `L`: the override
-    /// of the open decision's own session. Opens the footer's picker on the stored level (the
+    /// of the open decision's own session, or of the session under the cursor. Opens the footer's picker on the stored level (the
     /// one in effect when none is stored, or the one just sent until a fetch says otherwise),
     /// with the values above the profile's cap shown but not pickable.
     fn assistant_level(&mut self, session: bool, now: Instant) -> Action {
         let item = self.assistant.card_item();
-        let (scope, label, profile, current, cap) = match (session, item, self.assistant_here()) {
+        let own = self.assistant_session_here().filter(|_| session);
+        let (scope, label, profile, current, cap) = match (session, own, self.assistant_here()) {
             (true, Some(_), _) if self.assistant_paused() => {
                 self.set_status(
                     "paused: levels are capped at shadow, so a session's level can't be set; resume first",
@@ -2994,31 +3091,32 @@ impl App {
                 );
                 return Action::None;
             }
-            (true, Some(i), _) => {
-                let (base, cap) = match self.assistant_session_levels(&i.session_id) {
+            (true, Some((id, label, profile)), _) => {
+                let (base, cap) = match self.assistant_session_levels(&id) {
                     Some(l) => (
                         l.stored.unwrap_or(l.level),
                         l.max_level.unwrap_or(Level::Autopilot),
                     ),
-                    None => (self.assistant_level_of(&i), Level::Autopilot),
+                    None => {
+                        let at = item.map_or(Level::Watch, |i| self.assistant_level_of(&i));
+                        (at, Level::Autopilot)
+                    }
                 };
-                (
-                    Scope::Session(i.session_id.clone()),
-                    item_label(&i),
-                    i.profile,
-                    base,
-                    cap,
-                )
+                (Scope::Session(id), label, profile, base, cap)
             }
             (false, _, Some((_, project))) if project.is_empty() => {
                 self.set_status(
-                    "this session has no project: L sets its own level",
+                    if self.assistant.page.is_some() {
+                        "this session has no project: L sets its own level"
+                    } else {
+                        "no project: open it, and L sets the level of a session"
+                    },
                     true,
                     now,
                 );
                 return Action::None;
             }
-            (false, item, Some((profile, project))) => {
+            (false, _, Some((profile, project))) => {
                 let fallback = item.map_or(Level::Watch, |i| i.level);
                 let (base, cap) = self.assistant_project_base(&profile, &project, fallback);
                 (
@@ -3034,7 +3132,7 @@ impl App {
             }
             _ => {
                 let what = if session {
-                    "a decision to set its session"
+                    "a decision or a session"
                 } else {
                     "a project"
                 };
@@ -3069,20 +3167,36 @@ impl App {
     }
 
     fn assistant_care(&mut self, now: Instant) -> Action {
-        let here = self.assistant_here().filter(|(_, n)| !n.is_empty());
-        let Some((profile, project)) = here else {
-            self.set_status("pick a project first", true, now);
-            return Action::None;
+        let item = || {
+            let i = self.assistant.card_item();
+            i.map_or(Care::Normal, |i| self.assistant_care_of(&i))
         };
-        let current = match self.assistant_project(&profile, &project) {
-            Some(p) => p.care,
-            None => self
-                .assistant
-                .card_item()
-                .map_or(Care::Normal, |i| self.assistant_care_of(&i)),
+        let (scope, label, current) = match self.assistant_here() {
+            // With no project each session has its own.
+            Some((_, project)) if project.is_empty() => {
+                let Some((id, label, _)) = self.assistant_session_here() else {
+                    let first = if self.assistant.page.is_some() {
+                        "pick a decision or a session first"
+                    } else {
+                        "no project: open it, and c sets the care of a session"
+                    };
+                    self.set_status(first, true, now);
+                    return Action::None;
+                };
+                let care = self.assistant_session_levels(&id).and_then(|l| l.care);
+                (Scope::Session(id), label, care.unwrap_or_else(item))
+            }
+            Some((profile, project)) => {
+                let row = self.assistant_project(&profile, &project);
+                let care = row.map_or_else(item, |p| p.care);
+                let label = project.clone();
+                (Scope::Project { profile, project }, label, care)
+            }
+            None => {
+                self.set_status("pick a project first", true, now);
+                return Action::None;
+            }
         };
-        let label = project.clone();
-        let scope = Scope::Project { profile, project };
         let current = self.assistant.sent_care(&scope).unwrap_or(current);
         let at = CARES.iter().position(|c| *c == current).unwrap_or(0);
         self.assistant.picker = Some(Picker {
@@ -3366,7 +3480,7 @@ impl App {
         if self.assistant.page.is_none() {
             let wide = width >= page::SIDE_FROM;
             let left = if wide { page::PAGE_WIDTH } else { width };
-            let mut d = self.assistant_home(left, height, now_ms);
+            let mut d = self.assistant_home(left, height, wide, now_ms);
             if wide {
                 let side = self.home_side(width - x, height, now_ms);
                 d.side = side.map(|out| (x as u16, out));
@@ -3389,6 +3503,11 @@ impl App {
             None => self.assistant.sel.as_ref() == sel,
         }
     }
+    /// The reply that waits for `y`, and the first line of it that shows.
+    pub fn assistant_asked_about(&self) -> Option<(&str, usize)> {
+        let c = self.assistant.confirm.as_ref()?;
+        Some((c.text.as_str(), c.at))
+    }
 
     /// The input line's hint in the mode: what is being asked or written, or what a card's keys
     /// do. The page's own lines say it, so its line stays empty.
@@ -3397,7 +3516,13 @@ impl App {
         let several = b.as_ref().is_some_and(|b| matches!(b.rec, Rec::Parts));
         if self.assistant.on_page() && self.assistant.compose.is_none() {
             // Which question the keys answer is said on the line too.
-            if !several || !self.assistant.draft.is_empty() || !self.page_can_write() {
+            // And what `tab` does, where it is no reply (one of those is on the line itself).
+            let does = b.as_ref().is_some_and(|b| {
+                let rec = &b.rec;
+                matches!(rec, Rec::Leave(_) | Rec::TakeOff | Rec::Open | Rec::Keep)
+            });
+            let said = several || (does && self.assistant.confirm.is_none());
+            if !said || !self.assistant.draft.is_empty() || !self.page_can_write() {
                 return self.page_placeholder();
             }
         }
@@ -3427,13 +3552,22 @@ impl App {
             let b = self.card_brief().map(|(_, b)| b);
             return self
                 .assistant
-                .card_hint(self.assistant_card_open().as_ref(), level, b.as_ref())
+                .card_hint(
+                    self.assistant_card_open().as_ref(),
+                    level,
+                    b.as_ref(),
+                    width,
+                )
                 .unwrap_or_default();
         }
         let wide = width >= home::WIDE;
-        let mut keys = vec!["enter open", "↑↓ move", "l level"];
-        if wide {
-            keys.push("c care");
+        let mut keys = vec!["enter open", "↑↓ move"];
+        // What has no project has no level or care of its own.
+        if !matches!(&self.assistant.sel, Some(Sel::Project(_, n)) if n.is_empty()) {
+            keys.push("l level");
+            if wide {
+                keys.push("c care");
+            }
         }
         if let Some(Sel::Project(p, n)) = &self.assistant.sel {
             if self
@@ -3456,9 +3590,9 @@ impl App {
         keys.join(" · ")
     }
 
-    /// [`App::assistant_footer`] with its keys in lavender, on the first screen and a page.
+    /// [`App::assistant_footer`] with its keys in lavender.
     pub fn assistant_footer_line(&self, width: usize) -> Option<Line<'static>> {
-        if self.assistant.card_open() || self.assistant.compose.is_some() {
+        if self.assistant.compose.is_some() {
             return None;
         }
         let grey = Style::new().fg(GREY);
@@ -3501,7 +3635,8 @@ impl App {
     /// why); then the other answers (the session's options, suggested or ready-made replies, and
     /// the keys that answer too); then, under `more`, what the session said, Recent and Notes.
     /// The reply line is the bottom input, which the layout pins.
-    pub(super) fn assistant_card_lines(&self, width: usize, now_ms: u64) -> CardLines {
+    /// `rows`: how many of its lines the screen has room for, before it is scrolled.
+    pub(super) fn assistant_card_lines(&self, width: usize, rows: usize, now_ms: u64) -> CardLines {
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let grey = Style::new().fg(GREY);
         let lavender = Style::new().fg(LAVENDER);
@@ -3580,213 +3715,69 @@ impl App {
         };
         let text_w = cw.saturating_sub(LABEL_W + 1).max(8);
         let label = |l: &str| Span::styled(format!(" {}", pad(l, LABEL_W - 1)), grey);
-        let indent = || Span::raw(" ".repeat(LABEL_W));
 
+        // The decision, as its page has it open, with what the session said of each of its options.
         let several = matches!(b.rec, Rec::Parts);
-        // Several questions take the room on a short screen: the marked one has to show.
-        let short = several && self.page < SHORT_CARD;
-
-        // What is going on, in two lines at most.
-        let from = out.len();
-        out.wrapped(
-            vec![label("Going on")],
-            vec![indent()],
-            &b.going_on,
-            linker,
-            text_w,
-            Some(2),
-            Style::new(),
-        );
-        // A pull request's number is only underlined there: its state is on its own row.
-        out.plain_links(from);
-
-        // What it has open: its PRs, and the work still running.
-        let mut lead = Some(label("Open"));
-        for p in o.prs.iter().filter(|_| !short) {
-            out.push(pr_line(p, cw, lead.take().unwrap_or_else(indent)));
-        }
-        if let Some(r) = o.running.as_ref().filter(|_| !short) {
-            let quiet = now_ms.saturating_sub(i.created_at);
-            let text = if quiet >= 3600 * 1000 && !sent {
-                format!("{r}, still running {how_long} after its last word")
-            } else {
-                format!("{r}, still running")
-            };
-            out.push(Line::from(vec![
-                lead.take().unwrap_or_else(indent),
-                Span::raw(truncate(&text, text_w)),
-            ]));
-        }
-
-        // A reply the assistant sent: what it was asked, and what it said.
-        if sent {
-            if let Some(q) = brief::question_text(&i, peek) {
-                out.wrapped(
-                    vec![label("It asked")],
-                    vec![indent()],
-                    &q,
-                    linker,
-                    text_w,
-                    Some(3),
-                    Style::new(),
-                );
-            }
-            let head = if i.kind == "guessed" {
-                "I guessed"
-            } else {
-                "I answered"
-            };
-            let reply = i
-                .reply
-                .as_deref()
-                .map(one_line)
-                .filter(|r| !r.is_empty())
-                .map_or_else(|| "(not kept)".to_owned(), |r| format!("\"{r}\""));
-            for (n, l) in wrap(&reply, text_w).into_iter().enumerate() {
-                let lead = if n == 0 { label(head) } else { indent() };
-                out.push(Line::from(vec![lead, Span::styled(l, bold)]));
-            }
-        }
-
-        // What it needs of the owner: amber when something is, with an always-ask risk named.
-        let needs_style = if b.needs_amber {
-            Style::new().fg(AMBER)
-        } else {
-            grey
-        };
-        let risk = risk_tag(&i)
+        let mut right: Vec<Span<'static>> = risk_tag(&i)
             .map(|(t, red)| {
-                vec![Span::styled(
-                    t,
-                    if red { Style::new().fg(RED) } else { bold },
-                )]
+                let style = if red { Style::new().fg(RED) } else { grey };
+                Span::styled(t, style)
             })
-            .unwrap_or_default();
-        out.wrapped_right(
-            vec![label("Needs you")],
-            vec![indent()],
-            &b.needs,
-            linker,
-            (text_w, cw.saturating_sub(1)),
-            risk,
-            needs_style,
-        );
-
-        // What the assistant would say or do, `tab` to agree, and why.
-        let (list, source) = self.assistant.card_picks(&i, open.as_ref(), Some(&b));
-        let rec_key = match &b.rec {
-            Rec::Say(t) => Some(answer_key(t)),
-            _ => None,
-        };
-        let rec_n = rec_key
-            .as_ref()
-            .and_then(|k| list.iter().position(|a| answer_key(a) == *k));
-        let typed = !self.assistant.draft.is_empty();
-        let key = |k: &str, w: &str| {
-            vec![
-                Span::styled(k.to_owned(), lavender),
-                Span::styled(format!(" {w}"), grey),
-            ]
-        };
-        let right: Vec<Span<'static>> = match &b.rec {
-            _ if typed => Vec::new(),
-            Rec::Open => key("tab", "open"),
-            Rec::Keep => key("tab", "keep"),
-            Rec::NoLean(_) => {
-                let mut parts: Vec<Vec<Span<'static>>> = Vec::new();
-                match list.len() {
-                    0 => {}
-                    1 => parts.push(key("1", "pick")),
-                    n => parts.push(key(&format!("1-{n}"), "pick")),
-                }
-                if o.url().is_some() {
-                    parts.push(key("b", "look"));
-                }
-                let mut spans = Vec::new();
-                for (n, p) in parts.into_iter().enumerate() {
-                    if n > 0 {
-                        spans.push(Span::styled(" · ", grey));
-                    }
-                    spans.extend(p);
-                }
-                spans
-            }
-            _ => key("tab", "agree"),
-        };
-        let wide = width >= home::WIDE;
-        if several {
-            let place = parts::Place {
+            .into_iter()
+            .collect();
+        if self.asks_first(&i, &b, Some(card)) {
+            let sep = if right.is_empty() { "" } else { " · " };
+            right.push(Span::styled(format!("{sep}y/n first"), grey));
+        }
+        let title = self.assistant_title(&i, now_ms);
+        let at = out.len();
+        // As much of it as fits before it scrolls: what gives way is told of under `more`.
+        let mut fit = Fit::ALL;
+        let mut block = CardLines::default();
+        for f in Fit::CARD {
+            fit = f;
+            let frame = Frame {
+                lead: Span::raw(" "),
                 indent: 1,
                 text: LABEL_W,
                 edge: cw.saturating_sub(1),
-                wide,
+                fit,
+                full: true,
             };
-            // `b` is on the `Or` line under them.
-            let look = Vec::new();
-            let why = brief::why_line(&b, level_now, wide).filter(|_| !short);
-            out.keep = Some(parts::part_lines(
-                &mut out,
-                &b,
-                Some(card),
-                &place,
-                look,
-                why,
-            ));
+            block = self.decision_block(&i, &title, &b, Some(card), right.clone(), &frame);
+            if at + block.len() <= rows {
+                break;
+            }
         }
-        let right_w: usize = right.iter().map(Span::width).sum();
-        let room_for = |w: usize| {
-            if right_w > 0 {
-                w.saturating_sub(right_w + 2).max(8)
+        out.keep = block.keep.map(|(from, end)| (from + at, end + at));
+        out.append(block);
+
+        // What it has open: its PRs, and the work still running.
+        let mut lead = Some(label(if o.prs.len() == 1 { "PR" } else { "PRs" }));
+        if !o.prs.is_empty() || o.running.is_some() {
+            out.push(Line::raw(""));
+        }
+        for p in &o.prs {
+            out.push(pr_line(p, cw, lead.take().unwrap_or_else(|| label(""))));
+        }
+        if let Some(r) = &o.running {
+            let quiet = now_ms.saturating_sub(i.created_at);
+            let text = if quiet >= 3600 * 1000 && !sent {
+                format!("{r}, {how_long} after its last word")
             } else {
-                w
-            }
-        };
-        // The number only for the session's own options: a ready-made reply is on the `Or`
-        // line with its mark.
-        let from_options = source == Source::Options;
-        let (head, number, words, style) = match &b.rec {
-            Rec::Say(t) => (
-                b.says(),
-                rec_n
-                    .filter(|_| from_options)
-                    .map(|n| format!("{}  ", n + 1)),
-                format!("\"{t}\""),
-                if b.guess { Style::new() } else { bold },
-            ),
-            other => (
-                b.looks().unwrap_or("I'd do"),
-                None,
-                other.words().unwrap_or_default(),
-                Style::new(),
-            ),
-        };
-        let number_w = number.as_ref().map_or(0, |n| n.chars().count());
-        for (n, l) in wrap(&words, room_for(text_w.saturating_sub(number_w)))
-            .into_iter()
-            .enumerate()
-            .filter(|_| !several)
-        {
-            let mut spans = vec![if n == 0 { label(head) } else { indent() }];
-            match &number {
-                Some(num) if n == 0 => spans.push(Span::styled(num.clone(), lavender)),
-                Some(num) => spans.push(Span::raw(" ".repeat(num.chars().count()))),
-                None => {}
-            }
-            spans.push(Span::styled(l, style));
-            out.push(Line::from(spans));
-            if n == 0 && right_w > 0 {
-                out.right_align(right.clone(), cw.saturating_sub(1));
-            }
-        }
-        if let Some(why) = brief::why_line(&b, level_now, wide).filter(|_| !several) {
-            for l in wrap(&why, text_w) {
-                out.push(Line::from(vec![indent(), Span::styled(l, grey)]));
-            }
+                r.clone()
+            };
+            out.push(Line::from(vec![
+                label("Running"),
+                Span::raw(truncate(&text, text_w)),
+            ]));
         }
 
         // The session's questions as it asked them, when its options aren't the numbered
         // answers (several questions, pick any, or the assistant's own answers).
         let questions = asked(peek);
+        let source = self.assistant.card_picks(&i, open.as_ref(), Some(&b)).1;
+        let from_options = source == Source::Options;
         if !questions.is_empty() && !from_options && !sent && !several {
             let several = questions.len() > 1;
             for (n, q) in questions.iter().enumerate() {
@@ -3838,133 +3829,29 @@ impl App {
             }
         }
 
-        // The other answers: the numbered ones, then the keys that answer too.
-        let draft = self.assistant.draft.text.trim().to_owned();
-        let picked = list
-            .iter()
-            .position(|a| !draft.is_empty() && answer_key(a) == answer_key(&draft));
-        let pick_style = |n: usize| -> (Style, Style) {
-            match picked {
-                None => (lavender, Style::new()),
-                Some(p) if p == n => {
-                    let s = lavender.add_modifier(Modifier::BOLD);
-                    (s, s)
-                }
-                Some(_) => (grey, grey),
-            }
-        };
-        let mine = if b.guess {
-            Span::styled("  ← my guess", grey)
-        } else {
-            Span::styled("  ← I'd pick", lavender.add_modifier(Modifier::BOLD))
-        };
-        let look = (b.look_first.as_ref()).and_then(|_| self.page_pr(&i, &b));
-        let keys: Vec<Vec<Span<'static>>> = or_keys(&i, o, look.as_ref())
-            .into_iter()
-            .map(|(k, w)| {
-                vec![
-                    Span::styled(k.to_owned(), lavender),
-                    Span::styled(format!("  {w}"), grey),
-                ]
-            })
-            .collect();
-        let described = from_options
-            && questions
-                .first()
-                .is_some_and(|q| q.options.iter().any(|o| has_text(o.description.as_deref())));
-        out.push(Line::raw(""));
-        if described {
-            let q = &questions[0];
-            let tag_w = mine.width();
-            let label_w = q
-                .options
-                .iter()
-                .take(9)
-                .enumerate()
-                .map(|(n, o)| {
-                    option_label(&o.label).chars().count()
-                        + if rec_n == Some(n) { tag_w } else { 0 }
-                })
-                .max()
-                .unwrap_or(0)
-                .min(room / 2);
-            let desc_col = 3 + 3 + label_w + 5;
-            let desc_w = cw.saturating_sub(desc_col + 1);
-            for (n, opt) in q.options.iter().take(9).enumerate() {
-                let (num, words) = pick_style(n);
-                let tag = if rec_n == Some(n) { tag_w } else { 0 };
-                let text = truncate(
-                    &option_label(&opt.label),
-                    label_w.saturating_sub(tag).max(4),
-                );
-                let used = text.chars().count() + tag;
-                let mut spans = vec![
-                    Span::raw("   "),
-                    Span::styled(format!("{}  ", n + 1), num),
-                    Span::styled(text, words),
-                ];
-                if rec_n == Some(n) {
-                    spans.push(mine.clone());
-                }
-                let desc = opt.description.as_deref().map(one_line).unwrap_or_default();
-                if desc.is_empty() {
-                    out.push(Line::from(spans));
-                } else if desc_w >= 20 {
-                    spans.push(Span::raw(" ".repeat(label_w.saturating_sub(used) + 5)));
-                    let lines = wrap(&desc, desc_w);
-                    for (k, l) in lines.into_iter().enumerate() {
-                        if k == 0 {
-                            spans.push(Span::styled(l, grey));
-                            out.push(Line::from(std::mem::take(&mut spans)));
-                        } else {
-                            out.push(Line::from(vec![
-                                Span::raw(" ".repeat(desc_col)),
-                                Span::styled(l, grey),
-                            ]));
-                        }
-                    }
-                } else {
-                    out.push(Line::from(spans));
-                    for l in wrap(&desc, room.saturating_sub(6).max(8)) {
-                        out.push(Line::styled(format!("      {l}"), grey));
-                    }
-                }
-            }
-            flow(
-                &mut out,
-                Span::raw("   "),
-                Span::raw("   "),
-                keys,
-                cw.saturating_sub(4),
-            );
-        } else {
-            let mut items: Vec<Vec<Span<'static>>> = Vec::new();
-            if !sent && !several {
-                for (n, a) in list.iter().take(9).enumerate() {
-                    let (num, words) = pick_style(n);
-                    let mut item = vec![
-                        Span::styled(format!("{}  ", n + 1), num),
-                        Span::styled(option_label(a), words),
-                    ];
-                    if rec_n == Some(n) {
-                        item.push(mine.clone());
-                    }
-                    items.push(item);
-                }
-            }
-            items.extend(keys);
-            flow(&mut out, label("Or"), indent(), items, text_w);
-        }
-
         // Under `more`: what the session said (unless the brief quoted all of it already),
         // Recent, and Notes.
         out.push(Line::raw(""));
         out.push(Line::styled(
-            format!(" ── more {}", "─".repeat(cw.saturating_sub(10))),
+            format!("{MORE_RULE}{}", "─".repeat(cw.saturating_sub(10))),
             Style::new().fg(DARK_GREY),
         ));
         // Right under the line, the first section needs no blank line above it.
         let more_at = out.len();
+        // What had no room above.
+        let facts = brief::told(&b).into_iter().skip(fit.facts);
+        let why = brief::why_line(&b, level_now).filter(|_| !fit.why);
+        let rest: Vec<(&str, String)> = facts.chain(why.map(|w| ("Why", w))).collect();
+        if !rest.is_empty() {
+            out.push(Line::styled(" More on this", bold));
+            let mut before = "";
+            for (l, text) in rest {
+                let lead = vec![label(if l == before { "" } else { l })];
+                let blank = vec![Span::raw(" ".repeat(LABEL_W))];
+                out.wrapped(lead, blank, &text, linker, text_w, None, Style::new());
+                before = l;
+            }
+        }
         let waits = (i.stall == "waiting" && !sent)
             .then(|| peek.and_then(|p| p.said.last().or(p.last_text.as_ref())))
             .flatten()
@@ -3977,6 +3864,9 @@ impl App {
             })
         };
         if let Some(text) = said.as_ref().filter(|t| !quoted(t)) {
+            if out.len() > more_at {
+                out.push(Line::raw(""));
+            }
             out.push(Line::styled(" The session said", bold));
             if let Some(at) = card_said_at(card, &i) {
                 out.right_align(vec![Span::styled(clock(at), grey)], cw.saturating_sub(1));
@@ -3986,42 +3876,42 @@ impl App {
         let gap = out.len() > more_at;
         self.card_recent(&mut out, card, &i, cw, linker, gap);
 
-        let mut notes: Vec<String> = Vec::new();
+        // Each reason under its own label, a sentence to a line.
+        let mut notes: Vec<(&str, String)> = Vec::new();
         let reason = Some(one_line(&i.reason)).filter(|r| !r.is_empty());
         if sent {
             if let Some(r) = &reason {
-                notes.push(format!("Why I answered: {}", sentence(r)));
+                notes.push(("Why", sentence(r)));
             }
         } else {
-            notes.push(why_here(&i, open.as_ref()));
+            notes.push(("Here", why_here(&i, open.as_ref()).to_owned()));
             // The judge's reason, unless the why-line said it already.
             let shown = b.why_is_reason;
             if let Some(r) = reason.filter(|r| r != "listed for you" && !shown) {
                 // The level the item was filed at: a level raised since doesn't change why
                 // this one came.
-                let (plain, alone) = if i.kind == "would_reply" {
-                    (sentence(&r), false)
+                if i.kind == "would_reply" {
+                    notes.push(("Why", sentence(&r)));
                 } else {
-                    plain_reason(&r, i.level)
-                };
-                let note = if alone {
-                    plain
-                } else {
-                    let why = match i.kind.as_str() {
-                        "would_reply" => "Why I'd say that",
-                        _ => "Why I left it to you",
+                    // Whose it is, is the label: then only the judge's own words, where it gave any.
+                    let own = r
+                        .strip_prefix("hard limit: ")
+                        .and_then(|r| r.split_once(": "))
+                        .map(|(_, own)| own.trim())
+                        .filter(|own| i.always_ask && !own.is_empty());
+                    let (name, why) = match own {
+                        Some(own) => ("Yours", own.to_owned()),
+                        None if i.always_ask => ("Yours", plain_reason(&r, i.level).0),
+                        None => ("Left to you", plain_reason(&r, i.level).0),
                     };
-                    format!("{why}: {}", brief::after_colon(&sentence(&plain)))
-                };
-                if note != AT_WATCH {
-                    notes.push(note);
+                    notes.push((name, sentence(&why)));
                 }
             }
             if let Some(rests) = brief::rests_on(&b, i.confidence.as_deref()) {
-                notes.push(rests);
+                notes.push(("How sure", rests));
             }
             if level_now == Level::Watch {
-                notes.push(AT_WATCH.to_owned());
+                notes.push(("Level", AT_WATCH.to_owned()));
             } else if i.level < level_now
                 && !i.level.sends()
                 && i.reply.is_none()
@@ -4029,10 +3919,13 @@ impl App {
             {
                 // Listed before a raise: the look again replaces or updates it (not one the
                 // assistant never answers).
-                notes.push(format!(
-                    "Listed at {}, before the level went up. I look again after a raise; a reply \
-                     shows here if I have one.",
-                    i.level.as_str()
+                notes.push((
+                    "Level",
+                    format!(
+                        "Listed at {}, before the level went up. I look again after a raise; a \
+                         reply shows here if I have one.",
+                        i.level.as_str()
+                    ),
                 ));
             }
         }
@@ -4041,9 +3934,14 @@ impl App {
                 out.push(Line::raw(""));
             }
             out.push(Line::styled(" Notes", bold));
-            for n in notes {
-                for l in wrap(&n, room) {
-                    out.push(Line::styled(format!(" {l}"), grey));
+            for (name, text) in notes {
+                let mut lead = name;
+                for l in brief::sentences(&text)
+                    .iter()
+                    .flat_map(|s| wrap(&capitalized(s), text_w))
+                {
+                    out.push(Line::from(vec![label(lead), Span::styled(l, grey)]));
+                    lead = "";
                 }
             }
         }
@@ -4398,7 +4296,7 @@ fn list_mark(line: &str) -> usize {
 
 /// What marks an item the owner always decides, and whether it is red: every hard limit the
 /// server names (from its reason) is red, in plain words ("deletes data"); a permission prompt,
-/// or a kind the server doesn't name, is a neutral bold "always asked".
+/// or a kind the server doesn't name, is a neutral grey "always asked".
 fn risk_tag(i: &AItem) -> Option<(String, bool)> {
     if !i.always_ask || SENT_KINDS.contains(&i.kind.as_str()) {
         return None;
@@ -4452,90 +4350,6 @@ fn pr_line(p: &PrInfo, width: usize, lead: Span<'static>) -> Line<'static> {
         Span::raw(" ".repeat(gap)),
         Span::styled(right, tone),
     ])
-}
-
-/// The keys that answer a card too, with what they do: `b` for its PR, `x`, `space`, and the
-/// review keys; on a permission prompt, `space` and `x`; on a sent reply, `u`, `w` and
-/// `space`.
-fn or_keys(i: &AItem, o: &Open, look: Option<&PrInfo>) -> Vec<(&'static str, String)> {
-    if sent_and_open(i) {
-        return vec![
-            ("u", "undo it".into()),
-            ("w", "that was wrong".into()),
-            ("space", "write a follow-up".into()),
-        ];
-    }
-    if SENT_KINDS.contains(&i.kind.as_str()) {
-        return vec![("space", "write a follow-up".into())];
-    }
-    if i.stall == "permission" {
-        return vec![
-            ("space", "write to it instead".into()),
-            ("x", "take it off the list".into()),
-        ];
-    }
-    let mut keys = Vec::new();
-    if let Some(p) = look.or_else(|| o.pr_to_open()) {
-        keys.push(("b", format!("look at #{}", p.number)));
-    }
-    keys.push(("x", "take it off the list".into()));
-    keys.push(("space", "your own words".into()));
-    if reviewable(i) {
-        keys.push(("k", "I'd have been right".into()));
-        keys.push(("w", "wrong".into()));
-    }
-    keys
-}
-
-/// `items` one after another, as many to a line as fit `width` after the lead (`first`, then
-/// `next` on the lines after); one too wide for a line is cut.
-fn flow(
-    out: &mut CardLines,
-    first: Span<'static>,
-    next: Span<'static>,
-    items: Vec<Vec<Span<'static>>>,
-    width: usize,
-) {
-    const GAP: usize = 6;
-    let mut lead = Some(first);
-    let mut row: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    let mut flush = |row: &mut Vec<Span<'static>>, used: &mut usize, out: &mut CardLines| {
-        if row.is_empty() {
-            return;
-        }
-        let mut spans = vec![lead.take().unwrap_or_else(|| next.clone())];
-        spans.append(row);
-        out.push(Line::from(spans));
-        *used = 0;
-    };
-    for mut item in items {
-        let mut w: usize = item.iter().map(Span::width).sum();
-        if w > width {
-            // Cut the item's last span to fit.
-            let over = w - width;
-            if let Some(last) = item.last_mut() {
-                let keep = last.width().saturating_sub(over).max(1);
-                *last = Span::styled(truncate(&last.content, keep), last.style);
-            }
-            w = item.iter().map(Span::width).sum();
-        }
-        if !row.is_empty() && used + GAP + w > width {
-            flush(&mut row, &mut used, out);
-        }
-        if !row.is_empty() {
-            row.push(Span::raw(" ".repeat(GAP)));
-            used += GAP;
-        }
-        row.extend(item);
-        used += w;
-    }
-    flush(&mut row, &mut used, out);
-}
-
-/// Whether `t` has any text.
-fn has_text(t: Option<&str>) -> bool {
-    t.is_some_and(|t| !t.trim().is_empty())
 }
 
 /// "1 needs you", "3 need you".
@@ -4605,8 +4419,48 @@ const PAGE_HELP: [&str; 20] = [
 
 // ---- `pooltime view assistant` ----
 
+/// What sessions with no project are listed under.
+const NO_PROJECT: &str = "No project";
+
+/// The name `project` is listed by: none for a session's own folder, which is no project.
+fn listed_as(project: String) -> String {
+    if own_folder(&project) {
+        String::new()
+    } else {
+        project
+    }
+}
+
+/// List every session in a folder of its own under one name. The rows of the folders go: what is
+/// set for one is its session's, and the server says it with the session.
+fn no_folders(ov: &mut Overview, projects: Option<&mut Vec<ProjectRow>>) {
+    let lists = [&mut ov.needs_you, &mut ov.to_check, &mut ov.handled];
+    for i in lists.into_iter().flatten() {
+        i.project = listed_as(std::mem::take(&mut i.project));
+    }
+    if let Some(p) = projects {
+        p.retain(|p| !own_folder(&p.project));
+    }
+}
+
 /// The report `pooltime view assistant` prints: Needs you, To check and Projects.
-pub fn report(ov: &Overview, projects: &[ProjectRow], now_ms: u64) -> String {
+pub fn report(mut ov: Overview, mut projects: Vec<ProjectRow>, now_ms: u64) -> String {
+    no_folders(&mut ov, None);
+    // One line in each profile for those with no project, after the others.
+    for p in &mut projects {
+        p.project = listed_as(std::mem::take(&mut p.project));
+    }
+    let profiles: Vec<String> = projects.iter().map(|p| p.profile.clone()).collect();
+    projects.sort_by_key(|p| {
+        let at = profiles.iter().position(|q| *q == p.profile);
+        (at, p.project.is_empty())
+    });
+    projects
+        .dedup_by(|b, a| b.profile == a.profile && b.project.is_empty() && a.project.is_empty());
+    let label = |i: &AItem| match i.project.as_str() {
+        "" => format!("{NO_PROJECT} · {}", i.name),
+        _ => item_label(i),
+    };
     let mut out = String::new();
     if ov.paused {
         out.push_str("Paused: nothing is sent\n\n");
@@ -4618,13 +4472,13 @@ pub fn report(ov: &Overview, projects: &[ProjectRow], now_ms: u64) -> String {
         }
         let w = list
             .iter()
-            .map(|i| item_label(i).chars().count())
+            .map(|i| label(i).chars().count())
             .max()
             .unwrap_or(0);
         for i in list {
             out.push_str(&format!(
                 "  {}  {}  {}  {}\n",
-                pad(&item_label(i), w),
+                pad(&label(i), w),
                 item_text(i),
                 i.level.as_str(),
                 age(now_ms, Some(i.created_at))
@@ -4632,7 +4486,12 @@ pub fn report(ov: &Overview, projects: &[ProjectRow], now_ms: u64) -> String {
         }
         out.push('\n');
     };
-    items(&mut out, "Needs you", &ov.needs_you, "nothing needs you");
+    let left = |i: &AItem| i.brief.as_ref().is_some_and(|b| b.leaves());
+    let (leave, needs): (Vec<_>, Vec<_>) = ov.needs_you.drain(..).partition(left);
+    items(&mut out, "Needs you", &needs, "nothing needs you");
+    if !leave.is_empty() {
+        items(&mut out, "To leave", &leave, "");
+    }
     items(&mut out, "To check", &ov.to_check, "nothing to check");
     if !ov.handled.is_empty() {
         out.push_str(&format!("Handled: {}\n\n", ov.handled.len()));
@@ -4649,14 +4508,19 @@ pub fn report(ov: &Overview, projects: &[ProjectRow], now_ms: u64) -> String {
         > 1;
     let w = projects
         .iter()
-        .map(|p| p.project.chars().count())
+        .map(|p| home::project_name(&p.project).chars().count())
         .max()
         .unwrap_or(0);
     let mut group: Option<&str> = None;
-    for p in projects {
+    for p in &projects {
         if several && group != Some(p.profile.as_str()) {
             group = Some(p.profile.as_str());
             out.push_str(&format!("  [{}]\n", p.profile));
+        }
+        if p.project.is_empty() {
+            let name = pad(NO_PROJECT, w);
+            out.push_str(&format!("  {name}  a level for each session\n"));
+            continue;
         }
         let line = format!(
             "  {}  {}  {}  {}",
@@ -4844,6 +4708,26 @@ mod tests {
     }
 
     #[test]
+    fn the_sessions_own_options_keep_their_numbers_when_it_is_left() {
+        let mut item: AItem = serde_json::from_value(json!({
+            "id": 1, "level": "shadow", "care": "normal", "kind": "would_hold",
+            "stall": "question", "question": "Which glaze?"
+        }))
+        .unwrap();
+        item.brief = Some(Box::new(crate::fleet::proto::ItemBrief {
+            recommend_action: Some("wait".into()),
+            ..Default::default()
+        }));
+        let b = brief::brief(&item, &brief::BriefIn::default());
+        assert!(matches!(b.rec, Rec::Leave(_)));
+        // Its prompt has the same ones: a missing one would shift them.
+        let list = vec!["Wait".to_owned(), "Waiter's red".to_owned()];
+        assert_eq!(with_rec(list.clone(), Source::Options, Some(&b)), list);
+        let kept = with_rec(list, Source::Suggested, Some(&b));
+        assert_eq!(kept, ["Waiter's red"]);
+    }
+
+    #[test]
     fn the_picker_steps_past_capped_levels_and_wraps() {
         let mut p = Picker {
             scope: Scope::Session("s".into()),
@@ -4968,6 +4852,11 @@ mod tests {
             "needs_you": [{"id": 1, "profile": "default", "session_id": "s1",
                 "project": "shop-app", "name": "checkout-v2", "level": "shadow",
                 "care": "strict", "kind": "held", "question": "Deploy now?",
+                "created_at": 1_000_000},
+                {"id": 4, "profile": "default", "session_id": "s4",
+                "project": "shop-app", "name": "photos", "level": "shadow",
+                "care": "strict", "kind": "held", "question": "Which photo?",
+                "brief": {"needs": "Nothing, unless you want to.", "recommend_action": "wait"},
                 "created_at": 1_000_000}],
             "to_check": [{"id": 2, "profile": "default", "session_id": "s2",
                 "project": "shop-site", "name": "seo-fixes", "level": "shadow",
@@ -4986,13 +4875,15 @@ mod tests {
             ..Default::default()
         };
         homelab.suggestion = Some(Suggest::Raise(Level::Autopilot));
-        let text = report(&ov, &[homelab], 1_000_000 + 12 * 60_000);
+        let text = report(ov, vec![homelab], 1_000_000 + 12 * 60_000);
         let at = |s: &str| {
             text.find(s)
                 .unwrap_or_else(|| panic!("{s:?} missing:\n{text}"))
         };
         assert!(at("Paused: nothing is sent") < at("Needs you"));
         assert!(at("Needs you") < at("To check") && at("To check") < at("Projects"));
+        // What it would leave is no need of theirs.
+        assert!(at("checkout-v2") < at("To leave") && at("To leave") < at("photos"));
         assert!(
             text.contains("shop-app · checkout-v2  Deploy now?  shadow  12m"),
             "{text}"
@@ -5007,6 +4898,37 @@ mod tests {
             text.contains("default: budget 4% of 15% this week"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_report_lists_sessions_in_folders_of_their_own_together() {
+        let folder = |n: u32| format!("~/pooltime-sessions/2026-03-0{n}-sort-the-lids-1a2b3c4{n}");
+        let ov: Overview = serde_json::from_value(json!({
+            "needs_you": [{"id": 1, "profile": "default", "session_id": "s1",
+                "project": folder(1), "name": "sort-the-lids", "level": "shadow",
+                "care": "strict", "kind": "held", "question": "Which shelf?",
+                "created_at": 1_000_000}]
+        }))
+        .unwrap();
+        let rows = vec![
+            project("default", &folder(1)),
+            project("default", &folder(2)),
+            project("default", "homelab"),
+            project("other", &folder(3)),
+        ];
+        let text = report(ov, rows, 1_000_000 + 12 * 60_000);
+        assert!(!text.contains("pooltime-sessions"), "{text}");
+        assert!(
+            text.contains("No project · sort-the-lids  Which shelf?"),
+            "{text}"
+        );
+        let list: Vec<&str> = text.split("Projects\n").nth(1).unwrap().lines().collect();
+        assert_eq!(list[0].trim(), "[default]");
+        assert!(list[1].starts_with("  homelab     "), "{text}");
+        assert_eq!(list[2], "  No project  a level for each session");
+        assert_eq!(list[3].trim(), "[other]");
+        assert_eq!(list[4], "  No project  a level for each session");
+        assert_eq!(list.len(), 5, "{text}");
     }
 
     #[test]

@@ -965,7 +965,8 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
 }
 
 /// The bottom input's lines (ctrl+j adds lines, long ones wrap at `width`) and where its cursor
-/// is: (line, column).
+/// is: (line, column). `rows`: the terminal's: a short one shows the answers of a reply built from
+/// several questions in one run, a tall one an answer to a line, as they are sent.
 fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     let (prefix, input) = if app.finding {
         ("⌕ ", &app.filter_text)
@@ -980,6 +981,22 @@ fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
     } else {
         grey()
     };
+    let asked = app.assistant_asked_about();
+    if let Some((text, _)) = asked.filter(|_| app.mode == ViewMode::Assistant) {
+        // All of the reply `y` would send, dim where it isn't on the line itself.
+        let mut held = super::input::Input::default();
+        held.set(text);
+        let (mut lines, _) = wrapped(prefix, lead, &held, width);
+        if lines.len() > 2 && !text.contains('\n') {
+            // A long one is read a sentence at a time.
+            held.set(&super::assistant::by_sentence(text));
+            (lines, _) = wrapped(prefix, lead, &held, width);
+        }
+        for l in lines.iter_mut().filter(|_| input.is_empty()) {
+            l.style = grey();
+        }
+        return (lines, (0, 2));
+    }
     if input.is_empty() && !app.finding && app.mode == ViewMode::Assistant {
         // The recommended reply, dim, as Claude Code shows its prompt suggestion.
         // Only the reply: the footer has the keys.
@@ -1457,15 +1474,64 @@ fn peek_room(area: Rect, help: u16) -> u16 {
         .max(5)
 }
 
+/// How many lines a reply being asked about may take in `area`: all but the header, its rules, the
+/// question under it and a row of what it is about.
+fn asked_room(area: Rect, help: u16) -> usize {
+    let rest = head_height(area.height) + help.max(1) + 3;
+    (area.height.saturating_sub(rest) as usize).max(3)
+}
+
+/// Of the `lines` of a reply, the `most` that show from line `at` on, with how many are above and
+/// below in rows of their own; and how far down `at` goes.
+fn asked_window(lines: Vec<Line<'static>>, most: usize, at: usize) -> (Vec<Line<'static>>, usize) {
+    let total = lines.len();
+    if total <= most {
+        return (lines, 0);
+    }
+    // A row for each count: at the top and the bottom one of the two is free.
+    let rows = most.saturating_sub(2).max(1);
+    let over = total - rows - 1;
+    let at = at.min(over);
+    let from = if at == 0 { 0 } else { at + 1 };
+    let shown = if at == 0 || at == over {
+        rows + 1
+    } else {
+        rows
+    };
+    let from = from.min(total - shown);
+    let below = total - from - shown;
+    let count = |mark: &str, n: usize, more: &str| {
+        let s = if n == 1 { "" } else { "s" };
+        Line::styled(format!("  {mark} {n} more line{s}{more}"), grey())
+    };
+    let mut out = Vec::new();
+    if from > 0 {
+        out.push(count("↑", from, ""));
+    }
+    out.extend(lines.into_iter().skip(from).take(shown));
+    if below > 0 {
+        out.push(count("↓", below, " · ↑↓ to read"));
+    }
+    (out, over)
+}
+
 /// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
 /// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
-/// An `input` of no lines takes its rules with it (the Assistant's first screen has none).
-fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
+/// An `input` of no lines takes its rules with it (the Assistant's first screen has none); it shows
+/// `most` lines at most.
+fn layout(
+    area: Rect,
+    help: u16,
+    peek: Option<u16>,
+    input: usize,
+    suggestions: usize,
+    most: usize,
+) -> Areas {
     let foot = help.max(1);
     // The peek box takes the input's place, as in Claude Code.
     let (peek, input, rules) = match peek {
         Some(wanted) => (wanted.min(peek_room(area, help)), 0, 0),
-        None => (0, input.min(INPUT_MAX_LINES) as u16, input.min(1) as u16),
+        None => (0, input.min(most) as u16, input.min(1) as u16),
     };
     let [head, list, peek, rule1, input, rule2, foot] = Layout::vertical([
         Constraint::Length(head_height(area.height)),
@@ -1531,10 +1597,23 @@ enum Assist {
 }
 
 /// Where a card of `total` lines goes in `area` scrolled to `scroll`: all of `area` from the
-/// top when it fits; else its body between two rows of its own, which say where there is more.
-fn card_window(area: Rect, total: usize, scroll: usize) -> (Rect, usize, bool, bool) {
+/// top when it fits; else its body above a row that says there is more, and once it is scrolled
+/// under one too. `whole`: the lines of each answer: at the top, one that doesn't fit is not begun.
+fn card_window(
+    area: Rect,
+    total: usize,
+    scroll: usize,
+    whole: &[(usize, usize)],
+) -> (Rect, usize, bool, bool) {
     let height = area.height as usize;
     if total > height && height >= 3 {
+        if scroll == 0 {
+            let rows = height - 1;
+            let cut = whole.iter().find(|(from, end)| *from < rows && *end > rows);
+            let rows = cut.map_or(rows, |(from, _)| *from).max(1);
+            let body = Rect::new(area.x, area.y, area.width, rows as u16);
+            return (body, 0, false, true);
+        }
         let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
         let rows = body.height as usize;
         let offset = scroll.min(total - rows);
@@ -1590,6 +1669,8 @@ pub struct Hit {
     /// What each line of the Assistant's screen is, and how wide the screen is.
     assistant: (Vec<Option<super::assistant::Sel>>, u16),
     pub links: Vec<Link>,
+    /// How many lines of a reply being asked about are past the screen ([`App::asked_over`]).
+    pub asked_over: usize,
 }
 
 impl Hit {
@@ -1623,7 +1704,17 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let peeking = app.selected_session().filter(|_| app.peek);
     let inner_w = peek_inner(area.width);
     let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
-    let input = input_lines(app, area.width);
+    let mut input = input_lines(app, area.width);
+    let asked = app
+        .assistant_asked_about()
+        .filter(|_| app.mode == ViewMode::Assistant && peek_parts.is_none());
+    let mut most = INPUT_MAX_LINES;
+    let mut asked_over = 0;
+    if let Some((_, at)) = asked {
+        // The owner reads what `y` sends: it has all the room there is, and scrolls past that.
+        most = asked_room(area, foot_rows(app));
+        (input.0, asked_over) = asked_window(input.0, most, at);
+    }
     // The ctrl+g and ctrl+o pickers list where it goes in the completions' place.
     let place_choices = app.place_choices();
     let choices = match (&app.move_pick, &place_choices) {
@@ -1666,9 +1757,11 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             input.0.len()
         },
         suggestions.len(),
+        most,
     );
     let mut hit = Hit {
         list: areas.list,
+        asked_over,
         ..Hit::default()
     };
     let list = (!matches!(app.mode, ViewMode::Machines | ViewMode::Assistant)).then(|| {
@@ -1751,9 +1844,17 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     });
     let assist = (app.mode == ViewMode::Assistant).then(|| {
         if app.assistant.card_open() {
-            let card = app.assistant_card_lines(width, now_ms);
-            let (body, offset, up, down) =
-                card_window(areas.list, card.lines.len(), app.assistant.card_scroll());
+            let rows = (areas.list.height as usize).saturating_sub(1);
+            let mut card = app.assistant_card_lines(width, rows, now_ms);
+            let (total, scroll) = (card.lines.len(), app.assistant.card_scroll());
+            let (body, offset, up, down) = card_window(areas.list, total, scroll, &card.whole);
+            let last = offset + body.height as usize;
+            if let Some(l) = card.lines.get_mut(last.wrapping_sub(1)).filter(|_| down) {
+                // The rule over what is under `more`, with nothing of it in view.
+                if l.to_string().starts_with(super::assistant::MORE_RULE) {
+                    *l = Line::raw("");
+                }
+            }
             // Its links, where they are on screen.
             hit.links.extend(card_links(card.links, body, offset));
             Assist::Card {

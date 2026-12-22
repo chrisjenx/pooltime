@@ -449,6 +449,8 @@ pub struct App {
     pub tick: u64,
     /// Rows a page key moves; the event loop sets it from the list height.
     pub page: usize,
+    /// How far down a reply being asked about can be read; the event loop sets it.
+    pub asked_over: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
     /// The header's pool line, once the pool answered.
@@ -547,6 +549,7 @@ impl App {
             status: None,
             tick: 0,
             page: 10,
+            asked_over: 0,
             width: 80,
             pool: None,
             local_cc: None,

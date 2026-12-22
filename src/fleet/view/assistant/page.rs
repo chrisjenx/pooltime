@@ -9,7 +9,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::brief::{self, Brief, Rec};
+use super::asks::Asks;
+use super::block::{first_clause, needs_line, without_options, Fit, Frame};
+use super::brief::{Brief, Rec};
 use super::home::{
     clip, decisions, ends, first_sentence, project_name, real_risk, Drawn, Has, Key, WIDE,
 };
@@ -17,10 +19,10 @@ use super::parts::{self, Picks};
 use super::rich::{CardLines, Linker};
 use super::sends::{Answered, Way, Words};
 use super::{
-    answer_key, asked, card_said, card_said_at, checks_short, clock, is_a_pick, is_draft,
+    answer_key, card_said, card_said_at, checks_short, clock, has_question, is_a_pick, is_draft,
     item_peek, message_lines, one_line, option_label, pr_state, reviewable, row_parts,
-    sent_and_open, AItem, Card, Confirm, Open, Sel, Source, State, AGREE_AFTER, CARD_RECENT,
-    CARD_WIDTH, DISPLACED_FOR, OWN_MOVE_FOR, REPEAT_GAP, SENT_KINDS,
+    sent_and_open, AItem, Card, Confirm, Open, Sel, State, AGREE_AFTER, CARD_RECENT, CARD_WIDTH,
+    DISPLACED_FOR, OWN_MOVE_FOR, REPEAT_GAP, SENT_KINDS,
 };
 use crate::fleet::proto::{FleetSession, PrInfo};
 use crate::fleet::view::app::{Action, App};
@@ -35,10 +37,10 @@ pub(super) const PAGE_WIDTH: usize = 118;
 /// Where a decision's own lines start, and its text after their labels.
 const INDENT: usize = 4;
 const LABEL: usize = 11;
-/// The lines a decision's `Going on` takes at most.
-const GOING_ON: usize = 3;
 /// A page this short, or a narrow one, gives up its facts before it scrolls.
 const SHORT: usize = 22;
+/// How much of its project's name a page's heading keeps before the right side gives way.
+const NAME_LEAST: usize = 24;
 
 /// A section under the decisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,6 +100,69 @@ enum Stand<'a> {
     Gone,
 }
 
+/// What of the page there is room for: each of [`rooms`] gives up one thing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    /// Blank lines between closed decisions, and around the open one.
+    between: bool,
+    around: bool,
+    /// Closed decisions on a line each.
+    one_line: bool,
+    /// The project's facts above the decisions.
+    head: bool,
+    /// How many of the two lines on where the project stands, when it has them.
+    standing: usize,
+    open: Fit,
+}
+
+impl Room {
+    /// How [`App::page_head`] draws it.
+    fn form(&self) -> u8 {
+        match (self.one_line, self.head) {
+            (_, false) => 2,
+            (true, _) => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// How the page is tried, in the order things give way until every decision is in sight. Neither
+/// what a decision is called, what it needs nor its answers ever go. `narrow`: one line a closed
+/// decision from the start; `short` or narrow: the project's own facts go before a decision's.
+fn rooms(narrow: bool, short: bool) -> Vec<Room> {
+    let mut r = Room {
+        between: !narrow,
+        around: true,
+        one_line: narrow,
+        head: true,
+        standing: 2,
+        open: Fit::ALL,
+    };
+    let mut out = vec![r];
+    let mut give = |f: &dyn Fn(&mut Room)| {
+        f(&mut r);
+        if out.last() != Some(&r) {
+            out.push(r);
+        }
+    };
+    if narrow {
+        give(&|r| r.head = false);
+    }
+    give(&|r| r.between = false);
+    give(&|r| r.around = false);
+    give(&|r| r.open.gap = false);
+    give(&|r| r.standing = 1);
+    give(&|r| r.one_line = true);
+    give(&|r| r.standing = 0);
+    if short {
+        give(&|r| r.head = false);
+    }
+    give(&|r| r.open.facts = 2);
+    give(&|r| r.open.why = false);
+    give(&|r| r.open.facts = 0);
+    out
+}
+
 /// A block of the page: a decision, a row, or a line.
 struct Block {
     sel: Option<Sel>,
@@ -154,27 +219,33 @@ impl App {
     }
 
     /// The decisions of `h` as a page opens with them: an answer ready first, then those with a
-    /// guess, then the rest; in each the longest waiting first.
+    /// guess, then the rest, and last what is to be left alone; in each the longest waiting first.
     pub(super) fn assistant_page_order<'a>(&self, h: &Has<'a>, now_ms: u64) -> Vec<&'a AItem> {
-        let mut all: Vec<(u8, &'a AItem)> = h
-            .decisions
-            .iter()
-            .map(|i| {
-                let b = self.assistant_brief_of(i, None, now_ms);
-                let at = match (b.ready(), b.guesses()) {
-                    (true, _) => 0,
-                    (_, true) => 1,
-                    _ => 2,
-                };
-                (at, *i)
-            })
-            .collect();
-        all.sort_by_key(|(at, i)| (*at, i.created_at, i.id));
-        all.into_iter().map(|(_, i)| i).collect()
+        let mut all = h.decisions.clone();
+        all.sort_by_cached_key(|i| {
+            let b = self.assistant_brief_of(i, None, now_ms);
+            let at = match (self.assistant_leaves(i), b.ready(), b.guesses()) {
+                (true, ..) => 3,
+                (_, true, _) => 0,
+                (_, _, true) => 1,
+                _ => 2,
+            };
+            (at, i.created_at, i.id)
+        });
+        all
     }
 
     /// What a decision is called: its topic, else what it needs of the owner, or what its session left open.
     pub(super) fn assistant_title(&self, i: &AItem, now_ms: u64) -> String {
+        self.title_as(i, now_ms, first_clause)
+    }
+
+    /// [`App::assistant_title`], with nothing cut from a sentence that stands for a topic.
+    pub(super) fn assistant_whole_title(&self, i: &AItem, now_ms: u64) -> String {
+        self.title_as(i, now_ms, one_line)
+    }
+
+    fn title_as(&self, i: &AItem, now_ms: u64, sentence: fn(&str) -> String) -> String {
         if SENT_KINDS.contains(&i.kind.as_str()) {
             return row_parts(i, None, None).0;
         }
@@ -183,9 +254,15 @@ impl App {
             return t;
         }
         if b.needs.starts_with("Nothing") {
-            return row_parts(i, self.assistant_open_of(i).as_ref(), None).0;
+            let left = row_parts(i, self.assistant_open_of(i).as_ref(), None).0;
+            // What a session left open is no sentence: a list, each thing of it told apart.
+            return if has_question(i) {
+                sentence(without_options(&left))
+            } else {
+                left
+            };
         }
-        without_options(&b.needs).to_owned()
+        sentence(without_options(&b.needs))
     }
 
     // -- opening and leaving --
@@ -385,7 +462,9 @@ impl App {
                 .sessions
                 .iter()
                 .filter(|s| {
-                    super::super::model::state_group(&s.info) == super::super::model::Group::Working
+                    // With no project all of them: each has its own level and care to set.
+                    let group = super::super::model::state_group(&s.info);
+                    (key.1.is_empty() || group == super::super::model::Group::Working)
                         && !h
                             .decisions
                             .iter()
@@ -1158,8 +1237,8 @@ impl App {
             return Action::None;
         };
         let force = returned.as_ref().is_some_and(|r| r.force);
-        let risk = self.card_send_risk(&i);
-        if !force && risk.is_none() {
+        let asks = self.card_send_asks(&i);
+        if !force && asks.is_none() {
             self.page_hold(i, text, false, now);
             return Action::None;
         }
@@ -1169,13 +1248,14 @@ impl App {
             label: i.name.clone(),
             text,
             // Sent past a refusal, a risk is still named.
-            risk: match (risk, force) {
-                (Some(r), true) => Some(format!("{reason}, {r}")),
-                (r, _) => r,
-            },
+            asks: asks.map(|a| Asks {
+                refused: force.then(|| reason.clone()),
+                ..a
+            }),
             reason,
             force,
             fingerprint: i.fingerprint,
+            at: 0,
         });
         Action::None
     }
@@ -1362,12 +1442,18 @@ impl App {
             Some(Sel::Section(_)) => {
                 add("→ show / hide", 0);
                 add("↑↓ move", 1);
-                add("l level", 2);
-                add("c care", 3);
+                if !p.project.is_empty() {
+                    add("l level", 2);
+                    add("c care", 3);
+                }
             }
             Some(Sel::Session(_)) => {
                 add("→ session", 0);
                 add("↑↓ move", 1);
+                add("L level", 2);
+                if p.project.is_empty() {
+                    add("c care", 3);
+                }
             }
             _ => add("↑↓ move", 0),
         }
@@ -1417,39 +1503,24 @@ impl App {
             .get(&(p.profile.clone(), p.project.clone()))
             .unwrap_or(&none);
 
-        // As much as fits: closed decisions on two lines with room between them, then on one
-        // each, then (a short or narrow screen) without the facts; past that it scrolls.
-        let least = if !wide || height < SHORT { 2 } else { 1 };
+        // As much as fits; past that it scrolls.
         let mut blocks = Vec::new();
-        // The two lines of each without the room between them come before one line each.
-        // Of the two lines on where the project stands, what moves goes before the decisions lose
-        // theirs, and where it stands before one is out of sight.
-        let forms = [
-            (0, true, 2),
-            (0, false, 2),
-            (0, false, 1),
-            (1, true, 1),
-            (1, true, 0),
-            (2, true, 0),
-        ];
-        for (form, airy, lines) in forms {
-            if form > least || (form == 0 && !wide) {
-                continue;
-            }
+        let mut scrolls = None;
+        for room in rooms(!wide, height < SHORT) {
             d = Drawn::default();
-            self.page_head(&mut d, h, width, (form, lines), now_ms);
-            blocks = self.page_blocks(width, form, now_ms, now);
-            if !airy {
-                let decision = |b: &Block| matches!(b.sel, Some(Sel::Item(_)));
-                for b in blocks.iter_mut().filter(|b| decision(b)) {
-                    b.gap = false;
-                }
-            }
+            self.page_head(&mut d, h, width, (room.form(), room.standing), now_ms);
+            blocks = self.page_blocks(width, room, now_ms, now);
             let tall: usize = blocks
                 .iter()
                 .enumerate()
                 .map(|(n, b)| b.out.len() + usize::from(b.gap && n > 0))
                 .sum();
+            // The answers on the line are read against the facts: the decisions around the open
+            // one go before those.
+            let more = |r: &(Room, Drawn)| self.assistant.building() && r.0.open != room.open;
+            if scrolls.as_ref().is_some_and(more) {
+                break;
+            }
             if d.out.len() + tall <= height {
                 for (n, b) in blocks.into_iter().enumerate() {
                     if b.gap && n > 0 {
@@ -1459,6 +1530,25 @@ impl App {
                 }
                 return d;
             }
+            // Giving up more of the open decision helps nothing where the page scrolls anyway:
+            // it is drawn with the most of it that fits a screen.
+            let settled =
+                room.standing == 0 && !room.around && (!room.head || (wide && height >= SHORT));
+            let open = (blocks.iter()).position(|b| b.sel.is_some() && b.sel == p.cursor);
+            // A row for what is below, and one for what is above.
+            let fits =
+                |at: usize| d.out.len() + blocks[at].out.len() + 1 + usize::from(at > 0) <= height;
+            if settled && open.is_none_or(fits) {
+                scrolls.get_or_insert((room, d));
+            }
+        }
+        if let Some((room, head)) = scrolls {
+            blocks = self.page_blocks(width, room, now_ms, now);
+            d = head;
+        } else {
+            d = Drawn::default();
+            let last = rooms(!wide, height < SHORT).pop().map_or(2, |r| r.form());
+            self.page_head(&mut d, h, width, (last, 0), now_ms);
         }
         // Whole decisions around the cursor, a row for what is below and one for what is above,
         // when there is any.
@@ -1550,11 +1640,14 @@ impl App {
         let name = project_name(&p.project);
         let mut left = Vec::new();
         let sep = || Span::styled(" · ", grey);
-        if !open.is_empty() {
+        let leaves = open.iter().filter_map(|id| self.assistant.listed(*id));
+        let leaves = leaves.filter(|i| self.assistant_leaves(i)).count();
+        let needs = open.len() - leaves;
+        if needs > 0 {
             let mut n = if !wide && answered > 0 {
-                open.len().to_string()
+                needs.to_string()
             } else {
-                decisions(open.len())
+                decisions(needs)
             };
             if answered > 0 {
                 n.push_str(" left");
@@ -1587,6 +1680,9 @@ impl App {
                 say(ready, "ready", "ready");
             }
             say(guesses, "guess", "guesses");
+        }
+        if leaves > 0 {
+            left.push(Span::styled(format!(" · {leaves} to leave"), grey));
         }
         let new = open.iter().filter(|id| p.came.contains(id)).count();
         if new > 0 {
@@ -1622,13 +1718,13 @@ impl App {
         if oldest.is_some() {
             right.push(format!("oldest {}", age(now_ms, oldest)));
         }
-        let right = right.join(" · ");
         let used: usize = left.iter().map(Span::width).sum();
-        let right = if used + right.chars().count() + 12 > edge {
-            String::new()
-        } else {
-            right
-        };
+        // The name comes first: what is on the right goes, a part at a time, before it is cut.
+        let least = name.chars().count().min(NAME_LEAST) + 4;
+        while !right.is_empty() && used + right.join(" · ").chars().count() + least > edge {
+            right.remove(0);
+        }
+        let right = right.join(" · ");
         let room = edge.saturating_sub(used + right.chars().count() + 3).max(8);
         let mut title = vec![Span::styled(format!(" {}", clip(&name, room)), bold)];
         title.extend(left);
@@ -1678,12 +1774,17 @@ impl App {
                 None => format!(" Decisions · {}", p.order.len()),
             }
         };
+        let head = if self.page_rereads(width, form) {
+            format!("{head} · reading these again")
+        } else {
+            head
+        };
         let note = if settled && !self.assistant_holding() {
             ""
         } else if wide {
-            "enter sends · u takes it back for 5s"
+            "enter sends · u undoes it within 5s"
         } else {
-            "enter sends · u takes it back"
+            "enter sends · u undoes it"
         };
         d.line(
             ends(
@@ -1695,8 +1796,16 @@ impl App {
         );
     }
 
+    /// Whether every open decision is about to be read again, and the line over them says so.
+    fn page_rereads(&self, width: usize, form: u8) -> bool {
+        let open = self.page_open_ids();
+        let mut all = open.iter().map(|id| self.assistant.listed(*id));
+        let all = all.all(|i| i.is_some_and(|i| i.reread));
+        width >= WIDE && form < 2 && !open.is_empty() && all
+    }
+
     /// The decisions, and the sections under them.
-    fn page_blocks(&self, width: usize, form: u8, now_ms: u64, now: Instant) -> Vec<Block> {
+    fn page_blocks(&self, width: usize, fit: Room, now_ms: u64, now: Instant) -> Vec<Block> {
         let grey = Style::new().fg(GREY);
         let lavender = Style::new().fg(LAVENDER);
         let edge = width.saturating_sub(1);
@@ -1704,7 +1813,10 @@ impl App {
         let Some(p) = &self.assistant.page else {
             return out;
         };
-        let roomy = form == 0;
+        let form = fit.form();
+        // Said once over them all.
+        let rereads = self.page_rereads(width, form);
+        let mut above_open = false;
         // The titles of the answered ones share a column.
         let titles: HashMap<i64, String> = p
             .order
@@ -1773,7 +1885,7 @@ impl App {
                     let mut l = line(rest);
                     // Under the cursor, all of what was cut.
                     if selected && cut {
-                        let whole = option_label(&one_line(&a.words.text));
+                        let whole = crate::fleet::guess::plain(&a.words.text);
                         let all = super::wrap(&whole, edge.saturating_sub(INDENT + LABEL).max(8));
                         let more = all.len() > 3;
                         for (n, t) in all.into_iter().take(3).enumerate() {
@@ -1812,11 +1924,14 @@ impl App {
                         grey,
                     )])
                 }
-                _ => match self.page_item(*id) {
+                _ => match self.page_item(*id).map(|i| AItem {
+                    reread: i.reread && !rereads,
+                    ..i
+                }) {
                     Some(i) if selected => {
-                        let (lines, k) = self.page_open_decision(&i, &title, width, now_ms);
-                        keep = k;
-                        lines
+                        let l = self.page_open_decision(&i, &title, width, fit.open, now_ms);
+                        keep = l.keep;
+                        l
                     }
                     Some(i) => self.page_closed_decision(&i, &title, width, form, now_ms),
                     None => continue,
@@ -1825,11 +1940,18 @@ impl App {
             let one = !is_open && !(selected && block.len() > 1);
             out.push(Block {
                 sel: Some(sel),
-                gap: roomy && !out.is_empty() && !(one && single),
+                gap: !out.is_empty()
+                    && !(one && single)
+                    && if selected || above_open {
+                        fit.around
+                    } else {
+                        fit.between
+                    },
                 out: block,
                 keep,
             });
             single = one;
+            above_open = selected;
         }
         let said = |text: String, gap: bool| Block {
             sel: None,
@@ -1842,11 +1964,13 @@ impl App {
         };
         if self.page_open_ids().is_empty() {
             let short = p.project.rsplit('/').next().unwrap_or_default();
-            let what = if p.order.is_empty() { "in" } else { "else in" };
-            out.push(said(
-                format!(" Nothing {what} {} needs you.", project_name(short)),
-                true,
-            ));
+            let what = if p.order.is_empty() { "" } else { "else " };
+            let place = if short.is_empty() {
+                "here".to_owned()
+            } else {
+                format!("in {}", project_name(short))
+            };
+            out.push(said(format!(" Nothing {what}{place} needs you."), true));
         }
         let mut first = true;
         for s in SECTIONS {
@@ -1858,6 +1982,7 @@ impl App {
             let sel = Sel::Section(s);
             let selected = p.cursor.as_ref() == Some(&sel);
             let name = match s {
+                Section::Working if p.project.is_empty() => "Other sessions".to_owned(),
                 Section::Working => "Working".to_owned(),
                 Section::ToCheck => "To check".to_owned(),
                 Section::Handled => format!("Handled since {}", clock(self.assistant.since)),
@@ -1874,7 +1999,7 @@ impl App {
             });
             out.push(Block {
                 sel: Some(sel),
-                gap: first || (roomy && open),
+                gap: first || (fit.between && open),
                 keep: None,
                 out: l,
             });
@@ -1899,7 +2024,7 @@ impl App {
                         };
                         let title = self.assistant_title(&i, now_ms);
                         if selected {
-                            self.page_open_decision(&i, &title, width, now_ms).0
+                            self.page_open_decision(&i, &title, width, fit.open, now_ms)
                         } else {
                             self.page_closed_decision(&i, &title, width, 1, now_ms)
                         }
@@ -1922,7 +2047,8 @@ impl App {
     }
 
     /// Which session, what risk and how long, for the right of a title.
-    fn page_meta(&self, i: &AItem, wide: bool, now_ms: u64) -> Vec<Span<'static>> {
+    /// `asks`: agreeing with what is suggested asks y/n first.
+    fn page_meta(&self, i: &AItem, wide: bool, asks: bool, now_ms: u64) -> Vec<Span<'static>> {
         let grey = Style::new().fg(GREY);
         let mut out = Vec::new();
         if wide && !i.name.is_empty() {
@@ -1934,7 +2060,11 @@ impl App {
             }
             out.push(Span::styled(t, Style::new().fg(RED)));
         }
-        let when = age(now_ms, Some(i.created_at));
+        if asks {
+            let sep = if out.is_empty() { "" } else { " · " };
+            out.push(Span::styled(format!("{sep}y/n first"), grey));
+        }
+        let when = waited(i, now_ms);
         let sep = if out.is_empty() { "" } else { " · " };
         out.push(Span::styled(format!("{sep}{when}"), grey));
         out
@@ -2007,59 +2137,86 @@ impl App {
         let mut out = CardLines::default();
         let w = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
         let back = self.assistant.returned.get(&i.id).map(|r| r.said());
-        let row = |right: Vec<Span<'static>>| {
+        let whole = self.assistant_whole_title(i, now_ms);
+        let row = |title: &str, right: Vec<Span<'static>>| {
             let room = edge.saturating_sub(w(&right) + 4);
-            ends(
-                vec![Span::raw("  "), Span::styled(clip(title, room), bold)],
-                right,
-                edge,
-            )
+            // The rest of a sentence that stands for a topic follows, where all of it fits.
+            let short = title.trim_end_matches('…');
+            let rest = whole.strip_prefix(short);
+            let left = match rest.filter(|_| whole.chars().count() <= room) {
+                Some(rest) => vec![
+                    Span::raw("  "),
+                    Span::styled(short.to_owned(), bold),
+                    Span::styled(rest.to_owned(), grey),
+                ],
+                None => vec![Span::raw("  "), Span::styled(clip(title, room), bold)],
+            };
+            ends(left, right, edge)
         };
-        if form > 0 {
-            let when = age(now_ms, Some(i.created_at));
+        let b = self.assistant_brief_of(i, None, now_ms);
+        // A brief from before topics is named after what it needs: once is enough here.
+        if form > 0 || (b.topic.is_none() && back.is_none()) {
+            let when = waited(i, now_ms);
             let right = match back {
                 Some(t) => vec![Span::styled(clip(&t, edge / 2), Style::new().fg(AMBER))],
                 // Nothing to answer: whose it is.
                 None if SENT_KINDS.contains(&i.kind.as_str()) => {
-                    self.page_meta(i, width >= WIDE, now_ms)
+                    self.page_meta(i, width >= WIDE, false, now_ms)
                 }
                 None => {
-                    let mut r = self.page_hint(i, (edge / 2).saturating_sub(6), now_ms);
-                    r.push(Span::styled(format!(" · {when}"), grey));
-                    r
+                    let hint = self.page_hint(i, (edge / 2).saturating_sub(6), now_ms);
+                    // Its one line has all that two would, where the title leaves room for it.
+                    let named = form == 0 && width >= WIDE && !i.name.is_empty();
+                    let name = named.then(|| clip(&one_line(&i.name), 32));
+                    let with = |options: bool, named: bool| {
+                        let mut r = hint.clone();
+                        if let Some(s) = r.last_mut().filter(|_| !options) {
+                            if let Some(at) = s.content.rfind(" · ") {
+                                if s.content.ends_with(" options") || s.content.ends_with(" option")
+                                {
+                                    s.content = s.content[..at].to_owned().into();
+                                }
+                            }
+                        }
+                        if let Some(name) = name.as_ref().filter(|_| named) {
+                            r.push(Span::styled(format!(" · {name}"), grey));
+                        }
+                        r.push(Span::styled(format!(" · {when}"), grey));
+                        r
+                    };
+                    let long = whole.chars().count();
+                    [(true, true), (false, true)]
+                        .into_iter()
+                        .map(|(options, named)| with(options, named))
+                        .find(|r| 2 + long + 2 <= edge.saturating_sub(w(r)))
+                        .unwrap_or_else(|| with(false, false))
                 }
             };
-            out.push(row(right));
+            out.push(row(title, right));
             return out;
         }
-        out.push(row(match back {
+        let right = match back {
             Some(t) => vec![Span::styled(clip(&t, edge / 2), Style::new().fg(AMBER))],
-            None => self.page_meta(i, true, now_ms),
-        }));
+            None => self.page_meta(i, true, false, now_ms),
+        };
+        let drawn = clip(title, edge.saturating_sub(w(&right) + 4));
+        out.push(row(title, right));
         let hint = match self.assistant.returned.get(&i.id) {
             Some(r) => {
-                let (lead, tail) = ("your words: \"", "\" · enter sends again");
+                let (lead, tail) = ("your words: \"", "\" · open to send again");
                 let room = (edge * 2 / 3).saturating_sub(lead.len() + tail.chars().count());
                 let words = clip(&option_label(&one_line(&r.words.text)), room.max(8));
                 vec![Span::styled(format!("{lead}{words}{tail}"), grey)]
             }
             None => self.page_hint(i, 48, now_ms),
         };
-        let b = self.assistant_brief_of(i, None, now_ms);
         let room = edge.saturating_sub(INDENT + w(&hint) + 4);
         out.push(ends(
             vec![
                 Span::raw(" ".repeat(INDENT)),
-                // Under a topic, what it needs; under that, what is going on.
+                // The line it has when it is open.
                 Span::styled(
-                    clip(
-                        &one_line(if b.topic.is_some() {
-                            &b.needs
-                        } else {
-                            &b.going_on
-                        }),
-                        room,
-                    ),
+                    clip(&needs_line(&b, &drawn).unwrap_or_default(), room),
                     grey,
                 ),
             ],
@@ -2069,270 +2226,40 @@ impl App {
         out
     }
 
-    /// The decision under the cursor: the card's brief and its answers, and the lines of the
-    /// question the keys answer, when it asks several.
+    /// The decision under the cursor, as its card has it.
     fn page_open_decision(
         &self,
         i: &AItem,
         title: &str,
         width: usize,
+        fit: Fit,
         now_ms: u64,
-    ) -> (CardLines, Option<(usize, usize)>) {
-        let bold = Style::new().add_modifier(Modifier::BOLD);
-        let grey = Style::new().fg(GREY);
-        let lavender = Style::new().fg(LAVENDER);
+    ) -> CardLines {
         let wide = width >= WIDE;
         let edge = width.saturating_sub(1);
-        let mut out = CardLines::default();
-        let w = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
-        let right = match self.assistant.returned.get(&i.id) {
-            Some(r) => vec![Span::styled(
-                clip(&r.said(), edge / 2),
-                Style::new().fg(AMBER),
-            )],
-            None => self.page_meta(i, wide, now_ms),
-        };
-        let room = edge.saturating_sub(w(&right) + 4);
-        let named = clip(title, room);
         let card = self.assistant.card.as_ref().filter(|c| c.id == i.id);
         let b = self.assistant_brief_of(i, card, now_ms);
-        let said_once = named == title && title == b.needs;
-        out.push(ends(
-            vec![Span::styled("❯ ", lavender), Span::styled(named, bold)],
-            right,
+        let asks = self.asks_first(i, &b, card);
+        let right = match self.assistant.returned.get(&i.id) {
+            Some(r) => {
+                let said = clip(&r.said(), edge / 2);
+                let mut out = vec![Span::styled(said, Style::new().fg(AMBER))];
+                if asks {
+                    out.push(Span::styled(" · y/n first", Style::new().fg(GREY)));
+                }
+                out
+            }
+            None => self.page_meta(i, wide, asks, now_ms),
+        };
+        let frame = Frame {
+            lead: Span::styled("❯ ", Style::new().fg(LAVENDER)),
+            indent: INDENT,
+            text: INDENT + LABEL,
             edge,
-        ));
-        let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
-        let open = self.assistant_open_of(i);
-        let none = Open::default();
-        let o = open.as_ref().unwrap_or(&none);
-        let target = self
-            .assistant_session_of(i)
-            .and_then(|s| self.link_target(s));
-        let linker = Linker {
-            target: target.as_ref(),
-            prs: &o.prs,
+            fit,
+            full: false,
         };
-        let at = INDENT + LABEL;
-        let text_w = edge.saturating_sub(at).max(8);
-        let label =
-            |l: &str| Span::styled(format!("{}{}", " ".repeat(INDENT), pad(l, LABEL)), grey);
-        let indent = || Span::raw(" ".repeat(at));
-        let from = out.len();
-        let several = matches!(b.rec, Rec::Parts);
-        // Several questions take the room on a narrow page.
-        if wide || !several {
-            out.wrapped(
-                vec![label("Going on")],
-                vec![indent()],
-                &b.going_on,
-                linker,
-                text_w,
-                Some(if wide { GOING_ON } else { 1 }),
-                Style::new(),
-            );
-        }
-        let sent = SENT_KINDS.contains(&i.kind.as_str());
-        if sent {
-            let reply = i.reply.as_deref().map(one_line).unwrap_or_default();
-            let words = if reply.is_empty() {
-                "(not kept)".to_owned()
-            } else {
-                format!("\"{reply}\"")
-            };
-            for (n, l) in super::wrap(&words, text_w).into_iter().take(3).enumerate() {
-                let lead = if n == 0 { label("I said") } else { indent() };
-                out.push(Line::from(vec![lead, Span::styled(l, bold)]));
-            }
-        }
-        // Not said again where the title said all of it.
-        if !said_once {
-            out.wrapped(
-                vec![label("Needs you")],
-                vec![indent()],
-                &b.needs,
-                linker,
-                text_w,
-                Some(3),
-                if b.needs_amber {
-                    Style::new().fg(AMBER)
-                } else {
-                    grey
-                },
-            );
-        }
-        // Colour is for what needs the owner: a pull request's number is only underlined.
-        out.plain_links(from);
-
-        // What the assistant would say or do, and why.
-        let (list, source) = match card {
-            Some(_) => self.assistant.card_picks(i, open.as_ref(), Some(&b)),
-            None => (Vec::new(), Source::ReadyMade),
-        };
-        let mine = match &b.rec {
-            Rec::Say(t) => list.iter().position(|a| answer_key(a) == answer_key(t)),
-            _ => None,
-        };
-        let typed = !self.assistant.draft.is_empty();
-        let key = |k: &str, w: &str| {
-            vec![
-                Span::styled(k.to_owned(), lavender),
-                Span::styled(format!(" {w}"), grey),
-            ]
-        };
-        let right = match &b.rec {
-            _ if typed || several => Vec::new(),
-            Rec::Open => key("tab", "open"),
-            Rec::Keep => key("tab", "keep"),
-            Rec::NoLean(_) => self
-                .page_pr(i, &b)
-                .map(|p| key("b", &format!("look at #{}", p.number)))
-                .unwrap_or_default(),
-            _ => key("tab", "agree"),
-        };
-        // On the questions that wait for it, however many have an answer already.
-        let look = self
-            .page_pr(i, &b)
-            .filter(|_| several)
-            .map(|p| key("b", &format!("look at #{}", p.number)))
-            .unwrap_or_default();
-        let lines_w = text_w.saturating_sub(if right.is_empty() { 0 } else { w(&right) + 2 });
-        let why = brief::why_line(&b, self.assistant_level_of(i), wide);
-        let mut keep = None;
-        match &b.rec {
-            Rec::Parts => {
-                let place = parts::Place {
-                    indent: INDENT,
-                    text: at,
-                    edge,
-                    wide,
-                };
-                let why = why.clone().filter(|_| wide).map(|w| own_ground(&w));
-                keep = Some(parts::part_lines(&mut out, &b, card, &place, look, why));
-            }
-            Rec::Say(t) => {
-                let t = option_label(t);
-                let number = mine.map(|n| format!("{}  ", n + 1)).unwrap_or_default();
-                let nw = number.chars().count();
-                let room = lines_w.saturating_sub(nw).max(8);
-                // A long one by its first sentence, and how much more `tab` puts on the line.
-                let whole = super::wrap(&format!("\"{t}\""), room);
-                let (first, more) = first_sentence(&t);
-                let (lines, rest) = if whole.len() <= 2 || more == 0 {
-                    (whole, None)
-                } else {
-                    let s = if more == 1 { "" } else { "s" };
-                    (
-                        super::wrap(&format!("\"{first}\""), room),
-                        Some(format!("… {more} more sentence{s}")),
-                    )
-                };
-                for (n, l) in lines.into_iter().enumerate() {
-                    let mut spans = vec![if n == 0 { label(b.says()) } else { indent() }];
-                    spans.push(if n == 0 {
-                        Span::styled(number.clone(), lavender)
-                    } else {
-                        Span::raw(" ".repeat(nw))
-                    });
-                    let words = if b.guess { Style::new() } else { bold };
-                    spans.push(Span::styled(l, words));
-                    out.push(Line::from(spans));
-                    if n == 0 && !right.is_empty() {
-                        out.right_align(right.clone(), edge);
-                    }
-                }
-                if let Some(r) = rest {
-                    out.push(Line::from(vec![
-                        indent(),
-                        Span::raw(" ".repeat(nw)),
-                        Span::styled(r, grey),
-                    ]));
-                }
-            }
-            other => {
-                let quiet = matches!(other, Rec::NoLean(_));
-                let head = b
-                    .looks()
-                    .unwrap_or(if quiet { "I'd say" } else { "I'd do" });
-                let words = other.words().unwrap_or_default();
-                for (n, l) in wrap_even(&words, lines_w).into_iter().enumerate() {
-                    let lead = if n == 0 { label(head) } else { indent() };
-                    let style = if quiet { grey } else { Style::new() };
-                    out.push(Line::from(vec![lead, Span::styled(l, style)]));
-                    if n == 0 && !right.is_empty() {
-                        out.right_align(right.clone(), edge);
-                    }
-                }
-            }
-        }
-        if let Some(why) = why.filter(|_| !several) {
-            for l in super::wrap(&own_ground(&why), text_w) {
-                out.push(Line::from(vec![indent(), Span::styled(l, grey)]));
-            }
-        }
-
-        // The answers, one to a line. Several questions of the session's own have none to
-        // number: its card lists them.
-        let questions = asked(peek);
-        if several {
-            return (out, keep);
-        }
-        if list.is_empty() && questions.len() > 1 && !sent {
-            out.push(Line::from(vec![
-                indent(),
-                Span::styled(format!("It asks {} questions: ", questions.len()), grey),
-                Span::styled("→", lavender),
-                Span::styled(" shows them", grey),
-            ]));
-        }
-        let draft = self.assistant.draft.text.trim().to_owned();
-        let picked = list
-            .iter()
-            .position(|a| !draft.is_empty() && answer_key(a) == answer_key(&draft));
-        for (n, a) in list.iter().enumerate() {
-            let (num, words) = match picked {
-                None => (lavender, Style::new()),
-                Some(p) if p == n => (lavender.add_modifier(Modifier::BOLD), bold),
-                Some(_) => (grey, grey),
-            };
-            let tag = match mine == Some(n) {
-                true if b.guess => "  ← my guess",
-                true => "  ← I'd say",
-                false => "",
-            };
-            // All of it: it is what a number sends.
-            let room = edge.saturating_sub(9 + tag.chars().count()).max(8);
-            let mut lines = super::wrap(&option_label(a), room).into_iter();
-            let text = lines.next().unwrap_or_default();
-            let used = text.chars().count();
-            let mut spans = vec![
-                Span::raw(" ".repeat(6)),
-                Span::styled(format!("{}  ", n + 1), num),
-                Span::styled(text, words),
-                Span::styled(tag, grey),
-            ];
-            let rest: Vec<String> = lines.collect();
-            // What the session said of its own option, where there is room.
-            let about = questions
-                .first()
-                .filter(|_| source == Source::Options)
-                .and_then(|q| q.options.get(n))
-                .and_then(|o| o.description.as_deref())
-                .map(one_line)
-                .unwrap_or_default();
-            let left = room.saturating_sub(used + 3);
-            if !about.is_empty() && left >= 24 && rest.is_empty() {
-                spans.push(Span::styled(format!("   {}", clip(&about, left)), grey));
-            }
-            out.push(Line::from(spans));
-            for l in rest {
-                out.push(Line::from(vec![
-                    Span::raw(" ".repeat(9)),
-                    Span::styled(l, words),
-                ]));
-            }
-        }
-        (out, None)
+        self.decision_block(i, title, &b, card, right, &frame)
     }
 
     /// Beside the page on a wide screen: what the open decision's session said, and the last
@@ -2399,6 +2326,16 @@ impl App {
     }
 }
 
+/// How long item `i` has waited, after that it is about to be read again.
+fn waited(i: &AItem, now_ms: u64) -> String {
+    let when = age(now_ms, Some(i.created_at));
+    if i.reread {
+        format!("reading again · {when}")
+    } else {
+        when
+    }
+}
+
 /// How the project's sessions stand and its open pull requests, a line each.
 fn page_facts(d: &mut Drawn, h: &Has, edge: usize) {
     let grey = Style::new().fg(GREY);
@@ -2449,64 +2386,8 @@ fn page_facts(d: &mut Drawn, h: &Has, edge: usize) {
     }
 }
 
-/// A question without the options the server lists after it, `Which plan? (The first · Both)`:
-/// a title has room for the question only.
-fn without_options(text: &str) -> &str {
-    let t = text.trim_end();
-    if !t.ends_with(')') {
-        return text;
-    }
-    let mut deep = 0;
-    for (at, c) in t.char_indices().rev() {
-        match c {
-            ')' => deep += 1,
-            '(' => deep -= 1,
-            _ => {}
-        }
-        if deep == 0 {
-            let asked = t[..at].trim_end();
-            return if t[at..].contains(" · ") && !asked.is_empty() {
-                asked
-            } else {
-                text
-            };
-        }
-    }
-    text
-}
-
-/// A why-line that opens on its own ground (`your rule: …`) without the `Why: ` before it.
-fn own_ground(why: &str) -> String {
-    let Some(rest) = why.strip_prefix("Why: ") else {
-        return why.to_owned();
-    };
-    let low = rest.to_lowercase();
-    if ["your rule", "you said", "a rule of thumb"]
-        .iter()
-        .any(|g| low.starts_with(g))
-    {
-        super::capitalized(rest)
-    } else {
-        why.to_owned()
-    }
-}
-
-/// `text` wrapped at `width`, narrower when that would leave a single word on the last line.
-fn wrap_even(text: &str, width: usize) -> Vec<String> {
-    let alone = |l: &[String]| l.len() > 1 && l.last().is_some_and(|l| !l.trim().contains(' '));
-    let whole = super::wrap(text, width);
-    if !alone(&whole) {
-        return whole;
-    }
-    (width / 2..width)
-        .rev()
-        .map(|w| super::wrap(text, w.max(8)))
-        .find(|l| !alone(l) && l.len() == whole.len())
-        .unwrap_or(whole)
-}
-
 /// `keys` joined in `room` characters: those that go soonest left out first.
-fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
+pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
     loop {
         let text = keys
             .iter()

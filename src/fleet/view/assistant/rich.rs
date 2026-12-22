@@ -563,6 +563,8 @@ pub struct CardLines {
     pub links: Vec<CardLink>,
     /// The lines of the question the keys answer now, on a decision that asks several.
     pub keep: Option<(usize, usize)>,
+    /// The lines of each answer: none is broken off at the end of a screen.
+    pub whole: Vec<(usize, usize)>,
 }
 
 impl CardLines {
@@ -572,6 +574,18 @@ impl CardLines {
 
     pub fn len(&self) -> usize {
         self.lines.len()
+    }
+
+    /// `more` under what is here, with its links.
+    pub fn append(&mut self, more: CardLines) {
+        let at = self.lines.len();
+        self.lines.extend(more.lines);
+        let whole = more.whole.into_iter();
+        self.whole.extend(whole.map(|(a, b)| (a + at, b + at)));
+        self.links.extend(more.links.into_iter().map(|mut l| {
+            l.line += at;
+            l
+        }));
     }
 
     /// One line: `lead`, then `pieces` in `style`, the linked ones underlined.

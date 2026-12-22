@@ -1,7 +1,7 @@
 # Assistant by project
 
 `pooltime view`'s Assistant mode by project: the projects first, collapsed, and one page per project
-where every decision of every session in it is settled in one pass. Three steps, each a pull request
+where every decision of every session in it is settled in one pass. Four steps, each a pull request
 that is useful alone:
 
 1. **View only**: the projects, the project page, held answers. Works on the data the server already
@@ -9,6 +9,7 @@ that is useful alone:
 2. **Judge**: a short topic per decision, several questions in one decision, and guesses marked as
    guesses.
 3. **Project summary**: one sentence on where each project stands.
+4. **Format**: everything a decision says in a place of its own, and once.
 
 Every example here is made up.
 
@@ -240,6 +241,60 @@ suggest nor send anything.
   cursor and on its page.
 - **Never "nothing needs you" over an open decision**: the server takes that sentence out, in whatever words
   and wherever it stands. With nothing left, the facts show until something changes.
+
+## Step 4: how a decision reads
+
+A decision answers three questions, each in its own place: what it needs, what is going on, what the
+assistant would answer. This replaces how steps 1 and 2 drew the open decision.
+
+```
+❯ Kettle photo                                                   kettles · y/n first · 1h
+    Pick the photo that leads the page.
+    Open       The page has no picture yet
+    Done       Both photos are cropped
+               The captions are written
+
+    My guess   1  The red kettle                                                 tab agree
+               2  The blue kettle
+    Why        It is the brighter one.
+```
+
+- **Order**: title, what it needs, facts, a blank line, the answers, why. One renderer draws it on the
+  page and on the card.
+- **Title**: the topic (28 characters), else the first clause of what it needs, or all of that up to 48.
+- **What it needs**: the closed row's second line, unlabelled, so opening a decision moves nothing. For
+  several questions, their labels. Left out only where the title says it as drawn. A decision without
+  a topic waits on one line. One that is left as it is asks nothing: grey, and "Wait" is no answer.
+- **Facts**: one to a line, four at most, blocked, open, then done, the state said once for a run. An older brief's summary is
+  one sentence to a line under `Going on`, three at most.
+- **Answers**: one to a line, never cut or reworded. The suggestion is printed once: its label is
+  `I'd say` (bold) or `My guess`. What they all open with is grey after the first.
+- **Why**: one line, without "no rule covers this" (the label says so) or "I'll ask first" (the title
+  line's `y/n first` does). When it asks, and in what words, is unchanged.
+- **Fitting**: what gives way goes in a fixed order: blank lines, closed rows' second lines, facts after
+  the second, why, all facts. Never the title, what it needs or an answer. What is left out is counted,
+  blocked ones by name. The card gives way in the same order before it scrolls, breaks no answer off, and
+  has the rest under `more`.
+- **No suggestion** is `No guess` and one line of why.
+- **At y/n** the whole reply can be read: it takes the room there is, and scrolls.
+- **A reply to several questions** has one answer to a line and is sent as one message.
+- **First screen**: a decision to a line under the cursor's project, three at most. Sessions in a folder
+  of their own are one `No project`; each keeps its own level.
+
+**The judge** writes `facts` (`done`, `open` or `blocked`, and a text of at most 60 characters) in place
+of `summary`, a why of at most 80, and answers that differ in their first two words; a session that asks
+two things gets `parts`, each a question of at most 45 characters that names none of its answers. The
+server keeps four facts of 72 characters, blocked ones first of all, and opens the why with the label of the
+question it is about.
+
+| Rule | Why |
+|---|---|
+| The agent writes every fact into `summary` too | An older server screens guesses by it and keeps it; an older view shows it. |
+| A bare "yes" is read against every fact, before anything is cut | A fact can name what the yes allows. |
+| What is sent is still decided from the judge's raw text, never from the brief | Shorter words must not loosen anything. |
+| One question may carry an answer backed by a rule or a past answer, a merge too | You settled a like one: agreeing should take one key. y/n still comes first. |
+| A second look that fails, or finds no answer where a backed one stood, takes nothing away | It is about words, not about the decision. |
+| Open items without facts are read again once, one every 5 minutes, within the budget, only at a level that can't send and with an agent that has `judge_facts` | Otherwise what is open today would keep its paragraph. |
 
 ## Left for later
 

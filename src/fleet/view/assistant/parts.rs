@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::block::why_lines;
 use super::brief::{built, confirm_built, guessed_in, Brief, Rec};
 use super::rich::CardLines;
 use super::{item_peek, wrap, AItem, App, Card, State};
+use crate::fleet::guess::lost_for_good;
 use crate::fleet::proto::BriefPart;
 use crate::fleet::view::app::Action;
 use crate::fleet::view::model::pad;
@@ -73,13 +75,11 @@ pub(super) struct Place {
     pub text: usize,
     /// The right edge.
     pub edge: usize,
-    /// Room for the long wording.
-    pub wide: bool,
 }
 
 impl State {
     /// Whether the line holds the reply built from the picks, as it was built.
-    pub(super) fn building(&self) -> bool {
+    pub fn building(&self) -> bool {
         self.card
             .as_ref()
             .is_some_and(|c| !c.picks.is_empty() && c.agreed_on(&self.draft.text))
@@ -169,9 +169,9 @@ impl App {
             .or_else(|| (0..p.at).find(open))
             .unwrap_or(p.picked.len() - 1);
         let text = built(&b.parts, &p.picked);
-        let risk = confirm_built(&i, item_peek(&i, card.peek.as_ref()), &b, &p.picked);
+        let asks = confirm_built(&i, item_peek(&i, card.peek.as_ref()), &b, &p.picked);
         card.agreed = Some(text.clone());
-        card.agreed_confirm = risk;
+        card.agreed_confirm = asks;
         card.typing = false;
         st.draft.set(&text);
         // A hint about the question before is done with.
@@ -200,7 +200,7 @@ impl App {
         if !self.assistant.card_open() {
             return;
         }
-        let lines = self.assistant_card_lines(self.width as usize, self.wall_ms());
+        let lines = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
         // Without the rows that say there is more above and below.
         let rows = self.page.saturating_sub(1).max(1);
         if let (Some((from, end)), Some(c)) = (lines.keep, self.assistant.card.as_mut()) {
@@ -235,6 +235,20 @@ impl App {
             self.set_status(format!("{left} question{s} left to answer"), false, now);
         }
         left > 0
+    }
+
+    /// What `tab` puts on the line for the question the keys are on.
+    pub(super) fn part_ghost(&self, b: &Brief) -> Option<String> {
+        let at = self.assistant.card.as_ref()?.picks.at;
+        let part = b.parts.get(at).filter(|p| p.pick.is_some())?;
+        let only = |(n, p): (usize, &BriefPart)| p.pick.filter(|_| n == at);
+        let picks: Vec<Option<usize>> = b.parts.iter().enumerate().map(only).collect();
+        let mine = if part.guessed() { "my guess " } else { "" };
+        let says = built(&b.parts, &picks);
+        Some(format!(
+            "tab to say {mine}\"{}\"",
+            says.trim_end_matches('.')
+        ))
     }
 
     /// The keys that answer the marked question, for a footer: `tab agree`, `1-2 answer question
@@ -294,52 +308,16 @@ pub(super) fn parts_hint(b: &Brief) -> String {
     t
 }
 
-/// What the suggestions are on: `on 2 of the 3 questions; none on size: look at … first`.
-fn summed_up(b: &Brief, wide: bool) -> String {
-    let (some, guesses) = b.picks_of();
-    let n = b.parts.len();
-    let questions = if wide { " questions" } else { "" };
-    let mut t = if some == 0 {
-        "No suggestion".to_owned()
-    } else if some == n && (guesses == 0 || guesses == n) {
-        format!("on all {n}{questions}")
-    } else if guesses == 0 || guesses == some {
-        format!("on {some} of the {n}{questions}")
-    } else {
-        format!(
-            "on {} of the {n}{questions}, my guess on {guesses}",
-            some - guesses
-        )
-    };
-    let without: Vec<usize> = (0..n).filter(|k| b.parts[*k].pick.is_none()).collect();
-    if let ([one], true) = (without.as_slice(), some > 0) {
-        let label = b.parts[*one].label.as_str();
-        t.push_str(&if label.is_empty() {
-            format!("; none on question {}", one + 1)
-        } else {
-            format!("; none on {}", super::brief::after_colon(label))
-        });
-    }
-    if let Some(l) = &b.look_first {
-        t.push_str(&if wide {
-            format!(": look at {l} first")
-        } else {
-            ": look first".to_owned()
-        });
-    }
-    t
-}
-
-/// The suggestions summed up, why, then each question with its answers under it. `look`: the key
-/// that shows what to look at first, for the questions that wait for it. The lines of the marked
-/// question.
+/// Each question with its answers under it. `look`: the key that shows what to look at first, on
+/// the question that waits for it. `whys`: why each has its suggestion, in its place. The lines
+/// of the marked question.
 pub(super) fn part_lines(
     out: &mut CardLines,
     b: &Brief,
     card: Option<&Card>,
     place: &Place,
     look: Vec<Span<'static>>,
-    why: Option<String>,
+    whys: &[String],
 ) -> (usize, usize) {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let grey = Style::new().fg(GREY);
@@ -347,44 +325,16 @@ pub(super) fn part_lines(
     let label_w = place.text - place.indent;
     let text_w = place.edge.saturating_sub(place.text).max(8);
     let indent = || Span::raw(" ".repeat(place.text));
-    let (some, guesses) = b.picks_of();
-    let head = if some > 0 && guesses == some {
-        "My guess"
-    } else {
-        "I'd say"
-    };
-    // With nothing to look at first, one key for all of them.
-    let (look, right) = if b.look_first.is_some() || some > 0 {
-        (look, Vec::new())
-    } else {
-        (Vec::new(), look)
-    };
-    let right_w: usize = right.iter().map(Span::width).sum();
-    let room = text_w.saturating_sub(if right_w > 0 { right_w + 2 } else { 0 });
-    let lines = wrap(&summed_up(b, place.wide), room.max(8));
-    for (n, l) in lines.into_iter().enumerate() {
-        let lead = if n == 0 {
-            Span::styled(
-                format!("{}{}", " ".repeat(place.indent), pad(head, label_w)),
-                grey,
-            )
-        } else {
-            indent()
-        };
-        let style = if some == 0 { grey } else { Style::new() };
-        out.push(Line::from(vec![lead, Span::styled(l, style)]));
-        if n == 0 && right_w > 0 {
-            out.right_align(right.clone(), place.edge);
-        }
-    }
-    for l in why.iter().flat_map(|w| wrap(w, text_w)) {
-        out.push(Line::from(vec![indent(), Span::styled(l, grey)]));
-    }
-
     let none = Picks::default();
     let picks = card.map_or(&none, |c| &c.picks);
     let total = b.parts.len();
     let mut marked = (0, 0);
+    // Said once: on the sign-off that waits for it, else on the first question with no pick.
+    let open = |p: &&BriefPart| p.pick.is_none();
+    let waits = b.look_first.as_ref().and_then(|_| {
+        let signs = |p: &BriefPart| open(&p) && p.sign_off == Some(true);
+        (b.parts.iter().position(signs)).or_else(|| b.parts.iter().position(|p| open(&p)))
+    });
     for (n, p) in b.parts.iter().enumerate() {
         let from = out.len();
         let on = n == picks.at;
@@ -393,24 +343,25 @@ pub(super) fn part_lines(
         let mut key: Vec<Span<'static>> = Vec::new();
         if asks && p.pick.is_some() {
             key.extend([Span::styled("tab", lavender), Span::styled(" agree", grey)]);
-        } else if asks {
+        } else if asks
+            && [&p.ask, &p.label]
+                .iter()
+                .any(|t| lost_for_good(t).is_some())
+        {
             // `tab` does nothing here: said where it is looked for.
-            key.push(Span::styled("no guess", grey));
-            if place.wide {
-                key.push(Span::styled(" · ", grey));
-                key.push(Span::styled(format!("1-{}", p.options.len()), lavender));
-                key.push(Span::styled(" answer", grey));
-            }
+            key.push(Span::styled("no pick: can't be undone", grey));
         }
-        if p.pick.is_none() && b.look_first.is_some() && !look.is_empty() {
+        if waits == Some(n) && !look.is_empty() {
             if !key.is_empty() {
                 key.push(Span::styled(" · ", grey));
             }
             key.extend(look.iter().cloned());
         }
         let key_w: usize = key.iter().map(Span::width).sum();
-        let room = text_w.saturating_sub(if key_w > 0 { key_w + 2 } else { 0 });
-        let room = room.max(8);
+        let taken = if key_w > 0 { key_w + 2 } else { 0 };
+        // A question is not broken for the key: that goes by its answers then.
+        let below = p.ask.chars().count() > text_w.saturating_sub(taken);
+        let room = text_w.saturating_sub(if below { 0 } else { taken }).max(8);
         for (k, l) in wrap(&p.ask, room).into_iter().enumerate() {
             let lead = if k == 0 {
                 vec![
@@ -424,12 +375,15 @@ pub(super) fn part_lines(
             let mut spans = lead;
             spans.push(Span::styled(l, if on { bold } else { Style::new() }));
             out.push(Line::from(spans));
-            if k == 0 && key_w > 0 {
+            if k == 0 && key_w > 0 && !below {
                 out.right_align(key.clone(), place.edge);
             }
         }
         // The answers, as many to a line as fit; none is ever cut: it is what is sent.
-        let room = text_w.saturating_sub(2).max(8);
+        let at = out.len();
+        let room = text_w
+            .saturating_sub(2 + if below { taken } else { 0 })
+            .max(8);
         let mut row: Vec<Span<'static>> = Vec::new();
         let mut used = 0;
         let flush = |row: &mut Vec<Span<'static>>, out: &mut CardLines| {
@@ -473,6 +427,12 @@ pub(super) fn part_lines(
             }
         }
         flush(&mut row, out);
+        if below && key_w > 0 && out.len() > at {
+            let after = out.lines.split_off(at + 1);
+            out.right_align(key, place.edge);
+            out.lines.extend(after);
+        }
+        out.whole.push((from, out.len()));
         if p.left_out > 0 {
             let s = if p.left_out == 1 { "" } else { "s" };
             let text = format!("{} longer answer{s} not listed: ", p.left_out);
@@ -483,6 +443,9 @@ pub(super) fn part_lines(
                 Span::styled("o", lavender),
                 Span::styled(" opens the session", grey),
             ]));
+        }
+        if let Some(why) = whys.get(n) {
+            why_lines(out, why, place.indent, place.text, text_w);
         }
         if on {
             marked = (from, out.len());
