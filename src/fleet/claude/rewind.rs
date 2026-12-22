@@ -724,6 +724,13 @@ pub fn snapshot_ref_leaving(
         let from = ["--pathspec-from-file=-", "--pathspec-file-nul"];
         let all = [b".\0".to_vec(), list("exclude,literal")].concat();
         run_with(&[&["add", "-A"], &from[..]].concat(), false, Some(&all))?;
+        // `git rm` passes over an entry marked skip-worktree: those go by name first.
+        let names: Vec<u8> = leave
+            .iter()
+            .flat_map(|p| format!("{p}\0").into_bytes())
+            .collect();
+        let gone = ["update-index", "-z", "--force-remove", "--stdin"];
+        run_with(&gone, false, Some(&names))?;
         // `-f`: a staged one may differ from both its file and HEAD. Only the temporary index.
         let rm = ["rm", "--cached", "-f", "-q", "--ignore-unmatch"];
         run_with(

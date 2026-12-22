@@ -252,12 +252,18 @@ pub fn recheck(farm: &Path) -> Result<()> {
             return Err(changed());
         }
     }
+    still_clean(farm)
+}
+
+/// Check that no file of `farm` turned into a secret since it was looked through: before rsync
+/// reads them, and after, for one written while it ran.
+fn still_clean(farm: &Path) -> Result<()> {
     let looked = std::fs::read(farm.join(LOOKED))
         .ok()
         .and_then(|b| serde_json::from_slice::<Vec<Looked>>(&b).ok())
         .ok_or_else(|| Fallback("the list of files looked at can't be read".into()))?;
     if !looked.iter().all(Looked::may_go) {
-        return Err(changed());
+        return Err(Fallback("a file to send changed and holds a secret now".into()).into());
     }
     Ok(())
 }
@@ -468,7 +474,8 @@ impl Ship {
             tries += 1;
             recheck(from)?;
             match self.copy(&config, machine, from, &to).await {
-                Ok(()) => return Ok(()),
+                // Else the pack goes, and the target drops this copy once it has that.
+                Ok(()) => return still_clean(from),
                 Err(e) => {
                     let again = e.downcast_ref::<Copy>().is_some_and(Copy::passing);
                     if !again || tries >= COPY_TRIES {
@@ -802,5 +809,51 @@ mod tests {
         assert!(e.to_string().contains("became a link"), "{e:#}");
         // Nothing from outside the pack's places is sent.
         assert!(farm(&farm_dir, &top, &["../t.jsonl".into()], &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_turned_into_a_secret_while_rsync_ran_sends_the_pack() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "m0123456789abcdef";
+        let log = tmp.path().join("run.log");
+        std::fs::write(&log, "started\n").unwrap();
+        let from = tmp.path().join("out");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join(LIST), b"run.log\0").unwrap();
+        std::os::unix::fs::symlink(&log, from.join("run.log")).unwrap();
+        let m = std::fs::metadata(&log).unwrap();
+        let how = super::super::looked::How::Ignored("run.log".into());
+        keep_looked(&from, &[Looked::new(&log, &m, how)]).unwrap();
+        let inbox = tmp.path().join(format!("moves/{id}.in"));
+        let script = |name: &str, body: String| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let secret = format!("api_token={}", "A1b2C3d4E5".repeat(3));
+        let ship = Ship {
+            hosts: Hosts::Fixed(
+                vec![SshHost {
+                    name: "mini-1".into(),
+                    host_key: crate::fleet::ssh::hostkey::public_from_bytes([7; 32]),
+                    online: true,
+                    location: None,
+                }],
+                "laptop".into(),
+            ),
+            exe: tmp.path().join("pooltime"),
+            pooltime_home: tmp.path().join("home"),
+            ssh: script("ssh", format!("echo {}", inbox.display())),
+            rsync: script("rsync", format!("echo '{secret}' > {}", log.display())),
+            env: Vec::new(),
+            pause: Duration::from_millis(1),
+        };
+        let e = ship
+            .send(&tmp.path().join("cfg"), "mini-1", id, &from)
+            .await
+            .expect_err("the copy may hold the secret");
+        assert!(e.downcast_ref::<Fallback>().is_some(), "{e:#}");
     }
 }

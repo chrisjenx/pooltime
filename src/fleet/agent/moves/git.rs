@@ -1132,7 +1132,23 @@ pub fn home_misfit(
             "what is staged in its old checkout changed since it left".into(),
         ));
     }
+    if staged_only(top)? {
+        return Ok(Some(
+            "its old checkout has a staged file that is nowhere else".into(),
+        ));
+    }
     Ok(None)
+}
+
+/// Whether the index of `top` has a version of a file that HEAD does not have, and whose file
+/// is gone: a return there would lose it.
+fn staged_only(top: &Path) -> Result<bool> {
+    let list = |args: &[&str]| super::verify::git(top, None, args, None);
+    let staged = list(&["diff-index", "--cached", "--name-only", "-z", "HEAD"])?;
+    let gone = list(&["ls-files", "-z", "--deleted"])?;
+    let gone: std::collections::BTreeSet<&[u8]> = super::verify::nul_split(&gone).collect();
+    let found = super::verify::nul_split(&staged).any(|p| gone.contains(p));
+    Ok(found)
 }
 
 /// Return the session to its `home` checkout (checked by [`home_misfit`]): [`plan_home`], then

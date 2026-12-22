@@ -329,6 +329,11 @@ pub fn restore_secret_env(v: &mut serde_json::Value, current: Option<&serde_json
     }
 }
 
+/// How an incoming Slack webhook's URL goes on past the scheme.
+const SLACK_HOOK: &str = "hooks.slack.com/services/T";
+/// Prefixes documentation shows with a made-up rest ([`candidate`]).
+const SAMPLED: &[&str] = &["whsec_", "ptk_", "ptf_", SLACK_HOOK];
+
 /// Well-known credential prefixes, with how many token characters must follow.
 const TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("ghp_", 20),
@@ -368,7 +373,7 @@ const TOKEN_PREFIXES: &[(&str, usize)] = &[
     ("ptk_", 40),
     ("ptf_", 40),
     // An incoming webhook's URL is its credential: the team's id starts what follows.
-    ("hooks.slack.com/services/T", 8),
+    (SLACK_HOOK, 8),
 ];
 
 fn token_char(c: char) -> bool {
@@ -400,7 +405,17 @@ fn prefixed_tokens(text: &str) -> impl Iterator<Item = &str> {
                 .count();
             // All zeros is a made-up one (`T00000000`, in Slack's own docs).
             let real = run >= *min && rest[..run].iter().any(|b| *b != b'0');
-            real.then(|| &text[at..at + prefix.len() + run])
+            // A webhook's secret is in the parts after the team's.
+            let all = match *prefix == SLACK_HOOK {
+                true => rest
+                    .iter()
+                    .take_while(|b| **b == b'/' || token_char(char::from(**b)))
+                    .count(),
+                false => run,
+            };
+            let from = at + prefix.len();
+            let sample = SAMPLED.contains(prefix) && candidate(&text[from..from + all]).is_none();
+            (real && !sample).then(|| &text[at..from + all])
         })
     })
 }
@@ -827,6 +842,25 @@ pub fn decode(body: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documentation_samples_of_tokens_do_not_count() {
+        let slack = |rest: &str| format!("https://hooks.slack.com/{}/{rest}", "services");
+        for t in [
+            slack("TXXXXXXXX/BXXXXXXXX/XXXXXXXXXXXXXXXXXXXXXXXX"),
+            slack("T01AB2CD3/B01AB2CD3/XXXXXXXXXXXXXXXXXXXXXXXX"),
+            format!("{}{}", "whsec_", "x".repeat(32)),
+            "whsec_your_webhook_signing_secret".into(),
+            format!("{}{}", "ptk_", "x".repeat(64)),
+        ] {
+            assert!(!has_prefixed_token(&t), "{t}");
+        }
+        let r = "A1b2C3d4E5f6G7h8J9k0L1m2";
+        assert!(has_prefixed_token(&slack(&format!(
+            "T01AB2CD3/B01AB2CD3/{r}"
+        ))));
+        assert!(has_prefixed_token(&format!("{}{r}", "whsec_")));
+    }
 
     #[test]
     fn bundle_paths_stay_inside_the_bundle() {

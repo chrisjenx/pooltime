@@ -1722,6 +1722,11 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     // lose) or is not one Claude Code made (it stays). The untracked secrets never went in the
     // WIP commit: not a change.
     let carried = read_carried(&ctx.file(&rec.id, CARRIED))?;
+    // Only its index has one of the secrets left here: a return home would write over that.
+    let index_only = carried.stays.iter().any(|p| p == Path::new(".git"));
+    if index_only {
+        home::remove(&ctx.state_dir, &sid)?;
+    }
     let mut left: Option<Stays> = None;
     let worktree = match (&top, &rec.code) {
         (Some(top), Some(code)) => match removable_worktree(top, code, &carried.unsent) {
@@ -1847,7 +1852,7 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             crons::remove_from(&place, &rec.cron_ids).context("removing the moved schedules")?;
         }
     }
-    if not_claudes || left.as_ref().is_some_and(Stays::as_left) {
+    if !index_only && (not_claudes || left.as_ref().is_some_and(Stays::as_left)) {
         // The checkout stays as the session left it (its moved schedules gone): a move back
         // can return it there.
         if let (Some(top), Some(code)) = (top.filter(|t| t.is_dir()), &rec.code) {

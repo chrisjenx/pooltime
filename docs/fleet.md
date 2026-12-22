@@ -1753,24 +1753,26 @@ with the commits, whatever it holds.
   (it then stays, listed). Commit it only if the value is made up or for tests: commits move as
   they are. A credential the file has in the session's commit already doesn't count, wherever the
   edit moves it, nor in a file git sees as a rename of one that has it. In a tracked file that is a
-  secret by its name (a committed `.env.test` or `db_password.txt`; not code, pictures or
-  documents), any changed line does, but blank ones and comments.
+  secret by its name (a committed `.env.test` or `db_password.txt`; not code, pictures, documents
+  or test snapshots, nor a JSON, YAML, TOML or XML file such as `locales/en/auth.json`, whose values
+  are checked instead), any changed line does, but blank ones and comments.
 - **A staged env file** is treated like an unstaged one: it stays, and its keys must be in Deploy
   with the same values (below). So is a staged file a `-` line of `.pooltime/move` names: it stays.
 - **A secret that is only staged,** its file deleted or changed on disk since, is listed, and the
-  source's worktree stays, since only its index has it. When the file is marked `skip-worktree` or
+  source's worktree stays, since only its index has it. That checkout is then no home for the
+  session: a move back gets a new worktree and leaves the index alone. When the file is marked `skip-worktree` or
   `assume-unchanged`, git would send the staged version, so a secret in that refuses the move.
 - After the WIP commit is built, the source checks each file in it: it must be unchanged since it was
   looked at (if not, the source looks again, and gives up after three tries), and where git stored
   other bytes than the disk's (a clean filter, line endings), those are checked too.
 - The other files (git-ignored ones, earlier copies, tool output) are compared again right before
-  rsync sends them and after they are packed. One written to since is checked again: a log that grew
+  rsync sends them, after it did, and after they are packed. One written to since is checked again: a log that grew
   goes, one that holds a secret now doesn't.
 
 What counts as a secret:
 
 - **By name:** `.env*`, `secrets.yml`, `*.pem`, `*.jks`, a name with `token`, `secret`, `password`,
-  `key`, `session` and the like as a word. Not a file of public keys only (`release.pub.pem`), nor
+  `key`, `session` and the like as a word. Not a file of public keys or certificates only (`release.pub.pem`), nor
   source code git doesn't ignore (a new `auth.ts`), and
   in a document (`*.md`, `*.rst`, `*.html`) `session`, `auth`, `oauth`, `cookie`, `jwt` and `pass`
   don't count alone: `2026-session-move.md` goes, `passwords.md` stays.
@@ -1782,7 +1784,8 @@ What counts as a secret:
   - in a config file, a line whose key names a credential (`storePassword`, `api_token`; not
     `max_tokens` or `secretName`) set to a real value: for a password, secret or PIN any value,
     numbers of 4 digits or more too, but an empty one, a boolean, a whole placeholder such as
-    `${VAR}`, `$VAR`, `$(command)`, `{{ var }}` or `${{ secrets.VAR }}` (one with a default,
+    `${VAR}`, `$VAR`, `$(command)` (one with a value written out in it, as in `$(echo …)`, counts),
+    `{{ var }}` or `${{ secrets.VAR }}` (one with a default,
     `${VAR:-dev}`, counts as real), a YAML tag or alias (`!vault x`, `*default`), the name of a
     secret kept elsewhere (`my-tls-secret`), or exactly a stand-in word or well-known development
     default such as `changeme`, `xxxx`, `postgres` or `admin`; for a token or key, a non-number of
@@ -1814,8 +1817,9 @@ done, and in the session's first message on the target (its first five).
 file in the checkout. Deploy's keys are shared by name, so before the session is told anything
 the source reads Deploy itself: every key of every such env file must be there with the same
 value as here. A key that is missing or different refuses the move up front, naming the files
-and keys (never a value): save them in Deploy as they are here (`pooltime secrets add Deploy
---env <file>:<keys>` in the session's checkout), or add a line `-<file>` to `.pooltime/move`
+and keys (never a value): save the missing ones in Deploy (`pooltime secrets add Deploy
+--env <file>:<keys>` in the session's checkout), change a different one in Bitwarden (`add` never
+changes a value that is there) or in the env file, or add a line `-<file>` to `.pooltime/move`
 at the checkout's top to move without it (it stays on the source, listed). `--check` lists those env files and keys.
 
 The check measures what would go against the target's free disk and the transport's limit; when

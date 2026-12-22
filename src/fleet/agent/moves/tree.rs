@@ -548,11 +548,12 @@ impl Gathered {
                 made.push((rel, old.to_owned(), new.to_owned()));
             }
         }
-        // One name a line: one git would read otherwise (a line end in it, a quote before it)
+        // One name a line: one git would read otherwise (a line end or `\r` in it, a quote
+        // before it)
         // is read from git instead.
         let lines = |p: &Path| {
             let p = p.as_os_str().as_bytes();
-            !p.contains(&b'\n') && !p.starts_with(b"\"")
+            !p.iter().any(|c| b"\n\r".contains(c)) && !p.starts_with(b"\"")
         };
         let mut names = Vec::new();
         for (rel, _, _) in made.iter().filter(|(p, _, _)| lines(p)) {
@@ -1355,6 +1356,7 @@ pub fn deploy_refusal(
         }
     };
     let mut bad: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let (mut missing, mut different) = (false, false);
     for e in envs {
         let text = std::fs::read_to_string(top.join(&e.path)).unwrap_or_default();
         let values = crate::secrets::envfile::values(&text);
@@ -1362,9 +1364,15 @@ pub fn deploy_refusal(
             let here = values.get(k).map(crate::secrets::Secret::expose);
             let there = entries.keys.get(k).map(crate::secrets::Secret::expose);
             let why = match (here, there) {
-                (_, None) => "missing",
+                (_, None) => {
+                    missing = true;
+                    "missing"
+                }
                 (Some(a), Some(b)) if a.trim() == b.trim() => continue,
-                _ => "different",
+                _ => {
+                    different = true;
+                    "different"
+                }
             };
             bad.entry(e.path.display().to_string())
                 .or_default()
@@ -1378,11 +1386,24 @@ pub fn deploy_refusal(
         .iter()
         .map(|(f, ks)| format!("{f}: {}", ks.join(", ")))
         .collect();
+    // `add` never changes a value that is there.
+    let mut fix = Vec::new();
+    if missing {
+        fix.push(
+            "Save the missing ones there, in the session's checkout (`pooltime secrets add \
+             Deploy --env <file>:<keys>`)",
+        );
+    }
+    if different {
+        fix.push(
+            "Change the different ones in Bitwarden, or in the env file if that is the wrong one",
+        );
+    }
     Some(format!(
         "the session's checkout has env files whose keys are not in Bitwarden's Deploy \
-         collection as they are here ({}). Save them there as they are here, in the session's \
-         checkout (`pooltime secrets add Deploy --env <file>:<keys>`), {without}",
-        list.join("; ")
+         collection as they are here ({}). {}, {without}",
+        list.join("; "),
+        fix.join(". ")
     ))
 }
 
@@ -2108,6 +2129,11 @@ mod tests {
             "{why}"
         );
         assert!(!why.contains("VALUE-"), "{why}");
+        // `add` leaves a value that is there as it is: no way out of this one.
+        assert!(
+            why.contains("in Bitwarden, or in the env file") && !why.contains("secrets add"),
+            "{why}"
+        );
         let why = deploy_refusal(
             top,
             &envs[..1],
@@ -2115,6 +2141,10 @@ mod tests {
         )
         .unwrap();
         assert!(why.contains(".env.production: A (missing)"), "{why}");
+        assert!(
+            why.contains("pooltime secrets add Deploy") && !why.contains("in the env file"),
+            "{why}"
+        );
         assert_eq!(
             deploy_refusal(
                 top,
@@ -2566,5 +2596,18 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
         let why = gather(&top).unwrap().refusal().unwrap();
         assert!(why.contains("src/main.rs"), "{why}");
+    }
+
+    #[test]
+    fn a_name_that_ends_in_a_carriage_return_is_settled() {
+        let (_t, top) = repo("");
+        put(&top, "Icon\r", "");
+        put(&top, "a.txt", "a\n");
+        let g = gather(&top).unwrap();
+        let name = "refs/pooltime/test/cr";
+        let (_, wip) = crate::fleet::claude::rewind::snapshot_ref(&top, &top, name, "t", &[])
+            .unwrap()
+            .unwrap();
+        assert!(g.settled(&top, "HEAD", &wip).unwrap());
     }
 }

@@ -1729,6 +1729,95 @@ async fn files_the_target_cannot_get_back_keep_the_worktree_without_its_job() {
     assert!(!list.contains("locked"), "{list}");
 }
 
+/// A secret staged in `top` whose file is gone: only the index has it.
+fn staged_only(top: &Path) {
+    write(&top.join("db_password.txt"), "battery staple\n");
+    git(top, &["add", "db_password.txt"]);
+    std::fs::remove_file(top.join("db_password.txt")).unwrap();
+}
+
+/// `top` as a session left it at `head` with [`staged_only`], recorded as its home.
+fn home_with_staged(m: &Machine, sid: &str, top: &Path, branch: &str) {
+    let head = git(top, &["rev-parse", "HEAD"]);
+    home::put(
+        &m.ctx.state_dir,
+        sid,
+        home::HomeRecord {
+            profile: None,
+            home: git::Home {
+                top: top.to_path_buf(),
+                branch: Some(branch.into()),
+                upstream: None,
+                head: head.clone(),
+                kept: head,
+                index_tree: Some(git(top, &["write-tree"])),
+                leave: Vec::new(),
+            },
+            left_at: std::time::SystemTime::now(),
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_secret_only_the_index_has_keeps_its_checkout_which_is_no_home() {
+    for in_worktree in [true, false] {
+        let w = World::new(in_worktree, false, Duration::from_secs(20)).await;
+        let top = if in_worktree { &w.folder } else { &w.repo };
+        staged_only(top);
+        // An older record of the same checkout can't be used either.
+        let branch = git(top, &["branch", "--show-current"]);
+        home_with_staged(&w.src, &w.sid, top, &branch);
+        let up = w.uploaded().await;
+        assert!(up.skipped.iter().any(|s| s.path == "db_password.txt"));
+        let id = w.move_id();
+        source::finish(&w.src.ctx, &id).unwrap();
+        let rec = w.src.settle(&id).await;
+        if in_worktree {
+            assert_only_folder_stays(
+                &w,
+                &rec,
+                "it holds files the move did not carry (1: secrets, notes in build output, or \
+                 what .pooltime/move leaves)",
+            );
+        }
+        assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+        assert_eq!(git(top, &["show", ":db_password.txt"]), "battery staple");
+        let kept = home::get(&w.src.ctx.state_dir, &w.sid, rec.profile.as_deref());
+        assert_eq!(kept, None, "worktree: {in_worktree}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_back_leaves_an_index_that_alone_has_a_file() {
+    // (from a worktree, with a record of the checkout as a home)
+    for (in_worktree, record) in [(true, true), (false, true), (false, false)] {
+        let w = World::new(in_worktree, false, Duration::from_secs(20)).await;
+        let (top, branch) = if in_worktree {
+            let top = w.tgt_repo.join(".claude/worktrees/feat");
+            let t = top.to_str().unwrap();
+            git(
+                &w.tgt_repo,
+                &["worktree", "add", "-q", "-b", "worktree-feat", t],
+            );
+            (top, "worktree-feat")
+        } else {
+            (w.tgt_repo.clone(), "main")
+        };
+        staged_only(&top);
+        if record {
+            home_with_staged(&w.tgt, &w.sid, &top, branch);
+        }
+        let head = git(&top, &["rev-parse", "HEAD"]);
+        let rec = w.prepared().await;
+        let case = format!("worktree: {in_worktree}, record: {record}");
+        assert_ne!(rec.workdir.as_deref(), Some(top.as_path()), "{case}");
+        assert_eq!(git(&top, &["show", ":db_password.txt"]), "battery staple");
+        assert_eq!(git(&top, &["rev-parse", "HEAD"]), head, "{case}");
+        lock::clear_moving(&w.sid);
+    }
+}
+
 #[tokio::test]
 async fn a_note_in_build_output_keeps_the_worktree_never_lost_with_it() {
     let w = World::new(true, false, Duration::from_secs(20)).await;

@@ -76,9 +76,15 @@ pub fn get(state_dir: &Path, session_id: &str, profile: Option<&str>) -> Option<
 
 /// Forget `session_id`'s record (it went home, or its home is gone).
 pub fn forget(state_dir: &Path, session_id: &str) {
+    let _ = remove(state_dir, session_id);
+}
+
+/// [`forget`], for where the record must not be used again.
+pub fn remove(state_dir: &Path, session_id: &str) -> Result<()> {
     let mut map = load(state_dir);
-    if map.remove(session_id).is_some() {
-        let _ = save(state_dir, &map);
+    match map.remove(session_id) {
+        Some(_) => save(state_dir, &map),
+        None => Ok(()),
     }
 }
 

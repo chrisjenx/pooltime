@@ -1320,3 +1320,28 @@ fn an_edit_in_the_same_second_as_the_last_add_is_kept() {
         "two"
     );
 }
+
+#[test]
+fn a_staged_file_git_was_told_to_pass_over_can_be_left_out() {
+    use crate::fleet::git::git;
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = |args: &[&str]| assert!(git(dir.path(), args).unwrap().status.success());
+        ok(&["init", "-q"]);
+        for f in ["held.txt", "kept.txt"] {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        ok(&["add", "held.txt"]);
+        ok(&["update-index", flag, "held.txt"]);
+        // One the index doesn't have goes with it.
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        let name = "refs/pooltime/test/flag";
+        let leave = ["held.txt".to_owned(), "new.txt".to_owned()];
+        let (_, c) = snapshot_ref_leaving(dir.path(), dir.path(), name, "test", &[], &leave)
+            .expect(flag)
+            .unwrap();
+        let args = ["ls-tree", "-r", "--name-only", &c];
+        let listed = crate::fleet::git::git_out(dir.path(), &args).unwrap();
+        assert_eq!(listed.trim(), "kept.txt", "{flag}");
+    }
+}

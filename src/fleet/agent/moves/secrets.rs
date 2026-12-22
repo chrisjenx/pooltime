@@ -274,7 +274,7 @@ fn marks(b: &[u8], prose: bool, take: &mut dyn FnMut(&str) -> bool) -> bool {
 /// The most of a line a marker takes as its credential.
 const LINE: usize = 512;
 
-/// Whether the PEM block `at` starts with is a public key's.
+/// Whether the PEM block `at` starts with is a public key's or a certificate's.
 fn public_pem(at: &[u8]) -> bool {
     let line = &at[..at.len().min(80)];
     line[..].starts_with(b"-----BEGIN ")
@@ -283,6 +283,7 @@ fn public_pem(at: &[u8]) -> bool {
             .position(|w| w == b"-----")
             .is_some_and(|n| {
                 line[11..11 + n].ends_with(b"PUBLIC KEY")
+                    || line[11..11 + n].ends_with(b"CERTIFICATE")
                     || line[11..11 + n].ends_with(b"PUBLIC KEY BLOCK")
             })
 }
@@ -485,10 +486,7 @@ fn text_credentials(text: &str, shape: Shape, take: &mut dyn FnMut(&str) -> bool
         return true;
     }
     match shape {
-        Shape::Config => {
-            text.lines().any(|l| config_line(l).is_some_and(&mut *take))
-                || block_values(text).any(take)
-        }
+        Shape::Config => text.lines().any(|l| config_line(l, take)) || block_values(text).any(take),
         Shape::Json { labels } => rules::json_pairs(text).any(|(k, v)| {
             let word =
                 !v.contains(char::is_whitespace) && !(labels && v.chars().all(char::is_alphabetic));
@@ -714,7 +712,7 @@ impl<'a> Body<'a> {
         Ok(out)
     }
 
-    /// Whether it is public keys in PEM, and nothing else: no secret, whatever its name.
+    /// Whether it is public keys and certificates in PEM, and nothing else: no secret, whatever its name.
     fn public_key(&self) -> bool {
         if self.len > DATA_SIZE || !self.head.trim_ascii_start().starts_with(b"-----BEGIN") {
             return false;
@@ -725,11 +723,12 @@ impl<'a> Body<'a> {
         let Ok(text) = text else {
             return false;
         };
+        let public = |r: &str| r.ends_with("PUBLIC KEY-----") || r.ends_with("CERTIFICATE-----");
         let mut inside = false;
         for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let ok = match (inside, l.strip_prefix("-----")) {
-                (false, Some(r)) => r.starts_with("BEGIN ") && r.ends_with("PUBLIC KEY-----"),
-                (true, Some(r)) => r.starts_with("END ") && r.ends_with("PUBLIC KEY-----"),
+                (false, Some(r)) => r.starts_with("BEGIN ") && public(r),
+                (true, Some(r)) => r.starts_with("END ") && public(r),
                 (true, None) => l
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c)),
@@ -1078,16 +1077,23 @@ fn code_or_picture(rel: &Path) -> bool {
         )
 }
 
+/// Whether `rel`, named like a key, is data whose values are read by their names (JSON, YAML,
+/// TOML, XML), or a test's snapshot.
+fn by_kind(rel: &Path) -> bool {
+    matches!(shape(rel), Shape::Json { .. } | Shape::Xml)
+        || matches!(ext(rel).as_str(), "yml" | "yaml" | "toml" | "snap")
+}
+
 /// Whether `body`, the file `rel` in the checkout, which HEAD has with the content `base`,
 /// holds a secret that `base` does not: what is there already moves with the commits and never
 /// counts, wherever the edit puts it. A file that is a secret by its name (a tracked `.env` or
-/// `db_password.txt`; not code or a document named like one) counts any line changed but blank
-/// ones and comments; one that can't be read counts.
+/// `db_password.txt`; not code, a document or data named like one, whose content is read by its
+/// kind) counts any line changed but blank ones and comments; one that can't be read counts.
 pub(super) fn edit_adds_secret(body: &Body<'_>, rel: &Path, base: &[u8]) -> bool {
     if body.public_key() {
         return false;
     }
-    if sensitive(rel) || (key_like(rel) && !doc(rel) && !code_or_picture(rel)) {
+    if sensitive(rel) || (key_like(rel) && !doc(rel) && !code_or_picture(rel) && !by_kind(rel)) {
         let Ok(now) = body.whole() else {
             return true;
         };
@@ -1304,7 +1310,8 @@ fn template_value(v: &str) -> bool {
                 .find(|op| rest.starts_with(**op))
                 .is_some_and(|op| {
                     let word = &rest[op.len()..];
-                    !word.contains(['{', '}', '$']) && (word.is_empty() || op.ends_with('?'))
+                    (!word.contains(['{', '}', '$']) && (word.is_empty() || op.ends_with('?')))
+                        || placeholder(word)
                 });
         // Dotted too: Maven's and Spring's `${env.DB_PASSWORD}`. A shell's `${1:-}` as well.
         let positional = !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
@@ -1373,19 +1380,73 @@ const STAND_INS: &[&str] = &[
 ];
 
 /// Whether `v` stands for a value set elsewhere, whole: a [`template_value`], or a shell's
-/// `$1`, `$(command)` or `$((sum))` (Kubernetes' `$(NAME)` too).
+/// `$1`, or one `$(command)` or `$((sum))` (Kubernetes' `$(NAME)` too) with no value written
+/// out in it ([`literal_in`]).
 fn placeholder(v: &str) -> bool {
     let positional = v.strip_prefix('$').is_some_and(|r| {
         r.len() == 1
             && r.bytes()
                 .all(|c| c.is_ascii_digit() || b"@*#?".contains(&c))
     });
-    let command = |open: &str, close: char| {
-        v.strip_prefix(open)
-            .and_then(|r| r.strip_suffix(close))
-            .is_some_and(|r| !r.is_empty())
-    };
-    template_value(v) || positional || command("$(", ')') || command("`", '`')
+    template_value(v) || positional || command(v).is_some_and(|c| !c.is_empty() && !literal_in(c))
+}
+
+/// The command `v` is, when it is one and nothing else: `$(…)`, balanced, or `` `…` ``.
+fn command(v: &str) -> Option<&str> {
+    if let Some(c) = v.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+        return (!c.contains('`')).then_some(c);
+    }
+    let inner = v.strip_prefix("$(")?;
+    let (mut depth, mut quote) = (1, None);
+    for (i, c) in inner.char_indices() {
+        match (quote, c) {
+            (Some(q), _) => quote = (q != c).then_some(q),
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return (i + 1 == inner.len()).then_some(&inner[..i]);
+        }
+    }
+    None
+}
+
+/// Whether the shell command `c` has a value written out in it: a word that looks like one, or
+/// anything but a reference given to `echo` or `printf`, or with `<<<`.
+fn literal_in(c: &str) -> bool {
+    // A name (Kubernetes' `$(DB_PASSWORD1)`).
+    if c.bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    let spaced = c
+        .replace('|', " | ")
+        .replace(';', " ; ")
+        .replace("<<<", " <<< ");
+    let mut given = false;
+    for word in spaced.split_whitespace() {
+        let w = word.trim_matches(['"', '\'', '(', ')']);
+        if matches!(word, "|" | ";" | "&&") || word.contains('>') {
+            given = false;
+        } else if word == "<<<" || matches!(w.rsplit('/').next(), Some("echo" | "printf")) {
+            given = true;
+        } else if given {
+            let option = w.starts_with('-') && w.len() <= 3;
+            let format = w.replace("%s", "").replace("\\n", "").is_empty();
+            if !option && !format && !placeholder(w) {
+                return true;
+            }
+        } else if w
+            .split('=')
+            .any(|p| rules::assigned_value(p) && !(p.starts_with("sha") && p.ends_with("sum")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `v` is a URL whose password is one of the [`STAND_INS`]
@@ -1398,8 +1459,8 @@ fn default_url(v: &str) -> bool {
         .is_some_and(|(_, p)| STAND_INS.contains(&p.to_ascii_lowercase().as_str()))
 }
 
-/// Whether `v` names a secret kept elsewhere (`my-tls-secret`): lowercase words joined by
-/// dashes, one of them saying so.
+/// Whether `v` names a secret kept elsewhere (`my-tls-secret`): two to four lowercase words
+/// joined by dashes, the last saying so. `blue-key-horse-staple` is a passphrase.
 fn secret_ref(v: &str) -> bool {
     const SAYS: &[&str] = &[
         "secret",
@@ -1410,20 +1471,13 @@ fn secret_ref(v: &str) -> bool {
         "credential",
         "credentials",
         "creds",
-        "key",
-        "keys",
-        "token",
-        "password",
-        "auth",
     ];
     let words: Vec<&str> = v.split('-').collect();
-    words.len() > 1
-        && words.iter().any(|w| SAYS.contains(w))
-        && words.iter().all(|w| {
-            !w.is_empty()
-                && (w.bytes().all(|c| c.is_ascii_lowercase())
-                    || (w.len() <= 3 && w.bytes().all(|c| c.is_ascii_digit())))
-        })
+    (2..=4).contains(&words.len())
+        && words.last().is_some_and(|w| SAYS.contains(w))
+        && words
+            .iter()
+            .all(|w| !w.is_empty() && w.bytes().all(|c| c.is_ascii_lowercase()))
 }
 
 /// Whether a value set in a config file under a credential name of kind `kind` looks like a
@@ -1464,35 +1518,131 @@ fn setting(line: &str) -> Option<(&str, &str, bool)> {
         .unwrap_or(l)
         .trim_start();
     let at = l.find(['=', ':'])?;
-    let name = l[..at].trim().trim_matches(['"', '\'']);
+    // Make's `:=`, `::=`, `?=` and `+=` too.
+    let (len, colon) = match &l[at..] {
+        r if r.starts_with("::=") => (3, false),
+        r if r.starts_with(":=") => (2, false),
+        r => (1, r.starts_with(':')),
+    };
+    let name = l[..at].trim_end_matches(['?', '+']);
+    let name = name.trim().trim_matches(['"', '\'']);
     let ident = !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
-    ident.then(|| (name, l[at + 1..].trim(), l.as_bytes()[at] == b':'))
+    ident.then(|| (name, l[at + len..].trim(), colon))
 }
 
-/// The value a config file's line sets ([`setting`]), when it is a credential ([`sets`]).
-fn config_line(line: &str) -> Option<&str> {
-    let (name, value, colon) = setting(line)?;
-    // What follows on the line (a comment, a shell's next command) is judged by itself: a
-    // placeholder before it is still one.
-    let own = [" #", ";", " ||", " &&"]
-        .iter()
-        .filter_map(|p| value.find(p))
-        .min()
-        .map_or(value, |n| value[..n].trim_end());
-    // YAML's tag with its value elsewhere (`!vault x`, `!Ref Name`), an alias, or the start of
-    // a block ([`block_values`]).
-    let yaml = colon
-        && ((own.starts_with('!') && own.contains(' '))
-            || own.strip_prefix('*').is_some_and(|r| {
-                r.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-            })
-            || block_start(own));
-    let whole = placeholder(own.trim_matches(['"', '\'']));
-    (!yaml && !whole && sets(name, value)).then_some(value)
+/// What follows the first command of a line ([`first_command`]).
+enum Next<'a> {
+    End,
+    Comment(&'a str),
+    /// Past a `;`, `&&` or `||`.
+    More(&'a str),
+}
+
+/// The first command of a shell's line, and what follows it; any other config's line is one
+/// command and maybe a comment. One with an open quote or bracket is taken whole.
+fn first_command(l: &str) -> (&str, Next<'_>) {
+    let b = l.as_bytes();
+    let (mut quote, mut depth) = (0u8, 0usize);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == b'\\' && quote != b'\'' {
+                i += 1;
+            } else if c == quote {
+                quote = 0;
+            }
+        } else {
+            match c {
+                b'\\' => i += 1,
+                b'"' | b'\'' | b'`' => quote = c,
+                b'(' | b'{' if depth > 0 || (i > 0 && b[i - 1] == b'$') => depth += 1,
+                b')' | b'}' if depth > 0 => depth -= 1,
+                b'#' if depth == 0 && i > 0 && b[i - 1].is_ascii_whitespace() => {
+                    return (l[..i].trim_end(), Next::Comment(&l[i + 1..]))
+                }
+                b';' if depth == 0 => return (l[..i].trim_end(), Next::More(&l[i + 1..])),
+                b'&' | b'|' if depth == 0 && b.get(i + 1) == Some(&c) => {
+                    return (l[..i].trim_end(), Next::More(&l[i + 2..]))
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (l, Next::End)
+}
+
+/// Hands each credential ([`sets`]) a config file's line sets ([`setting`]) to `take` until it
+/// says one counts; whether one did. A reference hides nothing beside it: the line's other
+/// commands and its comment are read too.
+fn config_line(line: &str, take: &mut dyn FnMut(&str) -> bool) -> bool {
+    let mut l = line;
+    loop {
+        let (own, next) = first_command(l);
+        if let Some((name, value, colon)) = setting(own) {
+            // YAML's own tags say how to read the value (`!!str x`); another's (`!vault x`,
+            // `!Ref Name`), an alias or the start of a block ([`block_values`]) say it is
+            // elsewhere.
+            let value = match value.strip_prefix("!!").filter(|_| colon) {
+                Some(tagged) => tagged
+                    .split_once(char::is_whitespace)
+                    .map_or("", |(_, v)| v.trim()),
+                None => value,
+            };
+            let elsewhere = colon
+                && ((value.starts_with('!')
+                    && value.contains(' ')
+                    && !value.split_whitespace().any(rules::assigned_value))
+                    || value.strip_prefix('*').is_some_and(|r| {
+                        r.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                    })
+                    || block_start(value));
+            if !elsewhere && sets(name, value) {
+                if take(value) {
+                    return true;
+                }
+            } else {
+                match next {
+                    // `$X;hunter2` may be one value where no shell reads it.
+                    Next::More(r) if !r.is_empty() && !r.starts_with([' ', '\t', ';']) => {
+                        let at = value.as_ptr() as usize - l.as_ptr() as usize;
+                        let run = l[at..].split_whitespace().next().unwrap_or("");
+                        if !value.is_empty() && sets(name, run) && take(run) {
+                            return true;
+                        }
+                    }
+                    Next::Comment(c)
+                        if credential_name(name).is_some()
+                            && c.split_whitespace().any(|w| commented_value(w) && take(w)) =>
+                    {
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match next {
+            Next::More(r) => l = r,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a word of the comment beside a credential's name looks like its value: 7 characters
+/// or more with letters and digits.
+fn commented_value(w: &str) -> bool {
+    rules::assigned_value(w)
+        || rules::candidate(w).is_some_and(|v| {
+            v.len() >= 7
+                && v.bytes().any(|c| c.is_ascii_digit())
+                && v.bytes().any(|c| c.is_ascii_alphabetic())
+                && v.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
 }
 
 /// Whether `v` is only the start of a YAML block (`|`, `>-`).
@@ -1557,7 +1707,7 @@ mod tests {
         let f = tmp.path().join("app.yml");
         let sets_credential = |p: &Path| {
             let text = std::fs::read_to_string(p).unwrap();
-            text.lines().any(|l| config_line(l).is_some())
+            text.lines().any(|l| config_line(l, &mut |_| true))
         };
         for (body, want) in [
             ("max_tokens: 1024\n", false),
@@ -1782,7 +1932,11 @@ mod tests {
             format!("x = \"github_pat_{fake}\""),
             format!("x = \"glpat-{fake}\""),
             // Any PEM block, past the first 4 KiB looked at for key material.
-            format!("{}\n-----BEGIN CERTIFICATE-----\nMIIB\n", "x".repeat(5000)),
+            format!(
+                "{}\n-----BEGIN {}-----\nMIIB\n",
+                "x".repeat(5000),
+                ["PRIVATE", "KEY"].join(" ")
+            ),
             format!("x = eyJ{fake}.{fake}.{fake}"),
             format!("x = gho_{fake}"),
             format!("x = ghu_{fake}"),
@@ -2121,6 +2275,116 @@ mod tests {
             let mut b = b.clone();
             b[at..at + key.len()].copy_from_slice(key.as_bytes());
             assert!(credentials(&mut &b[..], Some(Shape::Plain), &mut |_| true).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_reference_hides_no_literal_beside_or_inside_it() {
+        let r = &run()[..24];
+        for body in [
+            format!("PASSWORD=$(echo {r})\n"),
+            format!("PASSWORD=`echo {r}`\n"),
+            format!("PASSWORD=$(echo {r} | base64 -d)\n"),
+            format!("PASSWORD=\"$(printf '%s' {r})\"\n"),
+            format!("PASSWORD=$(base64 -d <<< {r})\n"),
+            format!("PASSWORD=$(decode {r})\n"),
+            "PASSWORD=$(echo horse)\n".into(),
+            "PASSWORD=$(a)hunter2x9$(b)\n".into(),
+            "PASSWORD=$X # was hunter2x9\n".into(),
+            "PASSWORD=$X;hunter2\n".into(),
+            "PASSWORD=\"$X;hunter2\"\n".into(),
+            "pass=\"$1\"; DB_PASSWORD=hunter2\n".into(),
+            "pass=\"$1\"; shift; DB_PASSWORD=hunter2\n".into(),
+            "pass=\"$1\" && export DB_PASSWORD=hunter2\n".into(),
+            "pass=\"$1\" || pass=hunter2\n".into(),
+            "PASSWORD := hunter2\n".into(),
+            "PASSWORD ?= hunter2\n".into(),
+        ] {
+            assert!(says("a.sh", &body), "{body}");
+        }
+        for body in [
+            "password: !!str hunter2x9\n",
+            "password: !vault hunter2x9\n",
+            "password: blue-key-horse-staple\n",
+            "password: blue-horse-key\n",
+            "password: postgres1 # dev only\n",
+        ] {
+            assert!(says("a.yml", body), "{body}");
+        }
+        for (rel, body) in [
+            ("a.sh", "TOKEN=${TOKEN:-$(gh auth token)}\n"),
+            ("a.sh", "PASS=$(echo \"$1\" | base64 -d)\n"),
+            ("a.sh", "PASS=$(printf '%s\\n' \"$1\")\n"),
+            ("a.sh", "  --pass) PASS=\"$2\"; shift 2 ;;\n"),
+            ("a.sh", "PASS=$(sha256sum f | cut -d' ' -f1)\n"),
+            (
+                "Makefile",
+                "PASSWORD := $(shell op read x)\nTOKEN ?= $(GH_TOKEN)\n",
+            ),
+            (
+                "a.yml",
+                "password: postgres # dev only\nsecret: db-credentials\n",
+            ),
+            (
+                "a.yml",
+                "password: !!null\nother_password: $(DB_PASSWORD1)\n",
+            ),
+        ] {
+            assert!(!says(rel, body), "{rel}: {body}");
+        }
+    }
+
+    #[test]
+    fn public_certificates_do_not_count() {
+        let r = run();
+        let block = |label: &str| format!("-----BEGIN {label}-----\n{r}\n-----END {label}-----\n");
+        let cert = block("CERTIFICATE");
+        for rel in ["ca.pem", "server.key.txt", "a.yml"] {
+            assert!(!says(rel, &format!("{cert}{cert}")), "{rel}");
+        }
+        let key = block(&["PRIVATE", "KEY"].join(" "));
+        assert!(says("ca.pem", &format!("{cert}{key}")));
+    }
+
+    #[test]
+    fn an_edit_to_a_key_like_file_read_by_its_kind_goes_by_its_values() {
+        let adds = |rel: &str, base: &str, now: &str| {
+            edit_adds_secret(
+                &Body::bytes(now.as_bytes()),
+                Path::new(rel),
+                base.as_bytes(),
+            )
+        };
+        for (rel, base, now) in [
+            (
+                "locales/zh/auth.json",
+                "{\"login\": \"a\"}",
+                "{\"login\": \"b c\"}",
+            ),
+            ("config/auth.yml", "ttl: 1\n", "ttl: 2\nmode: strict\n"),
+            (
+                "tokens.json",
+                "{\"color\": \"#fff\"}",
+                "{\"color\": \"#eee\"}",
+            ),
+            ("auth.toml", "ttl = 1\n", "ttl = 2\n"),
+            ("auth.xml", "<a>1</a>", "<a>2</a>"),
+            (
+                "src/token.test.snap",
+                "exports[`a`] = 1;\n",
+                "exports[`a`] = 2;\n",
+            ),
+        ] {
+            assert!(!adds(rel, base, now), "{rel}");
+        }
+        for (rel, base, now) in [
+            ("config/auth.yml", "ttl: 1\n", "ttl: 1\npassword: hunter2\n"),
+            ("tokens.json", "{}", "{\"password\": \"hunter2\"}"),
+            ("db_password.txt", "one\n", "two\n"),
+            ("db_password", "one\n", "two\n"),
+            ("app.keystore", "one\n", "two\n"),
+        ] {
+            assert!(adds(rel, base, now), "{rel}");
         }
     }
 }
