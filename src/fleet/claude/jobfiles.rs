@@ -163,6 +163,27 @@ pub fn set_flags(
     })
 }
 
+/// Add [`super::actions::APPROVE_PROJECT_MCP`] to the session's restart flags, unless they have a
+/// `--settings` of their own already (it stays as given). Whether it was written.
+pub fn approve_project_mcp(config_dir: &Path, job_id: &str) -> Result<bool> {
+    patch_state_if(config_dir, job_id, |obj| {
+        let mut flags = obj
+            .get("respawnFlags")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let has = flags
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|f| f == "--settings" || f.starts_with("--settings="));
+        if !has {
+            flags.push(super::actions::APPROVE_PROJECT_MCP.into());
+            obj.insert("respawnFlags".into(), Value::Array(flags));
+        }
+        !has
+    })
+}
+
 /// Write `stateOrder`, the millisecond stamp Claude Code sorts a session by (highest first).
 pub fn set_order(config_dir: &Path, job_id: &str, order: u64) -> Result<()> {
     let file = job_dir(config_dir, job_id)?.join("stateOrder");
@@ -245,6 +266,27 @@ mod tests {
             assert!(set_order(dir.path(), id, 1).is_err(), "{id}");
         }
         assert!(!dir.path().join("jobs/missing").exists());
+    }
+
+    #[test]
+    fn restart_flags_approve_the_projects_mcp_servers_once() {
+        let approve = super::super::actions::APPROVE_PROJECT_MCP;
+        let dir = config_with_state(r#"{"name":"a","respawnFlags":["--name=a","--model","opus"]}"#);
+        assert!(approve_project_mcp(dir.path(), "abc").unwrap());
+        assert_eq!(
+            state(dir.path()),
+            json!({"name": "a", "respawnFlags": ["--name=a", "--model", "opus", approve]})
+        );
+        assert!(!approve_project_mcp(dir.path(), "abc").unwrap());
+        for own in [json!(["--settings", "/x.json"]), json!(["--settings={}"])] {
+            let body = json!({"respawnFlags": own});
+            let dir = config_with_state(&body.to_string());
+            assert!(!approve_project_mcp(dir.path(), "abc").unwrap());
+            assert_eq!(state(dir.path()), body);
+        }
+        let dir = config_with_state("{}");
+        assert!(approve_project_mcp(dir.path(), "abc").unwrap());
+        assert_eq!(state(dir.path()), json!({"respawnFlags": [approve]}));
     }
 
     #[test]

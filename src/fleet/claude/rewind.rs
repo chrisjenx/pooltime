@@ -1130,8 +1130,7 @@ impl ClaudeCli {
             // Asked until it says yes; given up at its first "can't say" (no socket, one that
             // isn't private, a service without `has`), when the lock is kept to the end.
             let mut ask = true;
-            let args = ["respawn", job.as_str()];
-            let respawn = cli.run_for(&args, None, super::actions::RESTART_TIMEOUT);
+            let respawn = cli.respawn(&job);
             tokio::pin!(respawn);
             let res = loop {
                 tokio::select! {

@@ -53,8 +53,8 @@ const STATE_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 /// prompt, on a machine where nobody sees it. Only a trusted folder's session starts at all, and
 /// trust already lets the repo's hooks run. A server declined for the repo
 /// (`disabledMcpjsonServers`) stays off, and Claude Code keeps the flag when it restarts the
-/// session.
-const APPROVE_PROJECT_MCP: &str = r#"--settings={"enableAllProjectMcpServers":true}"#;
+/// session. One started without it gets it at its next restart ([`ClaudeCli::respawn`]).
+pub(super) const APPROVE_PROJECT_MCP: &str = r#"--settings={"enableAllProjectMcpServers":true}"#;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dispatched {
@@ -249,6 +249,25 @@ impl ClaudeCli {
             }
             tokio::time::sleep(STATE_RETRY).await;
         }
+    }
+
+    /// `claude respawn <job>`, for up to [`RESTART_TIMEOUT`]. A session started without
+    /// [`APPROVE_PROJECT_MCP`] (by hand, or by an older pooltime) gets it first: a server its
+    /// repo's `.mcp.json` gained since would hold the restarted session on Claude Code's dialog.
+    pub(super) async fn respawn(&self, job_id: &str) -> Result<()> {
+        let (dir, job) = (self.resolved_config_dir(), job_id.to_owned());
+        let patched = tokio::task::spawn_blocking(move || {
+            super::jobfiles::approve_project_mcp(&dir, &job).map(drop)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if let Err(e) = patched {
+            tracing::debug!(job = %job_id, "restart flags not changed: {e:#}");
+        }
+        self.run_for(&["respawn", job_id], None, RESTART_TIMEOUT)
+            .await
+            .map(drop)
     }
 
     pub async fn stop(&self, job_id: &str) -> Result<()> {
@@ -521,10 +540,7 @@ impl ClaudeCli {
         let marked = super::lock::restarting(key);
         let restart = tokio::spawn(async move {
             let _marked = marked;
-            let res = cli
-                .run_for(&["respawn", &job], None, RESTART_TIMEOUT)
-                .await
-                .map(drop);
+            let res = cli.respawn(&job).await;
             match &res {
                 Ok(()) => {
                     tracing::info!(job = %job, reason = %why, took = ?started.elapsed(), "restarted a session to deliver a reply")

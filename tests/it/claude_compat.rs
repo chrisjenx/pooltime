@@ -99,12 +99,6 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     let mcp_repo = dir.path().join("mcp-repo");
     std::fs::create_dir_all(&mcp_repo).unwrap();
     let mcp_repo = mcp_repo.canonicalize().unwrap();
-    std::fs::write(
-        mcp_repo.join(".mcp.json"),
-        json!({"mcpServers": {"probe": {"type": "http", "url": format!("{}/mcp", fake.url())}}})
-            .to_string(),
-    )
-    .unwrap();
     for r in [&repo, &mcp_repo] {
         assert!(std::process::Command::new("git")
             .args(["init", "-q"])
@@ -208,7 +202,9 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         "the session dropped the colour pooltime set: {row:?}"
     );
 
-    a_new_project_mcp_server_does_not_block_a_start(&cli, &mcp_repo).await;
+    let mcp = json!({"mcpServers": {"probe": {"type": "http",
+                                              "url": format!("{}/mcp", fake.url())}}});
+    a_new_project_mcp_server_blocks_no_session(&cli, &config, &mcp_repo, &mcp).await;
     respawns_an_idle_session(&cli, &config, &d.session_id).await;
     attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
     agent_view_shows_what_the_view_mirrors(&config, &repo);
@@ -223,24 +219,58 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     .await;
 }
 
-/// A repo whose `.mcp.json` names a server nobody approved: the session answers its prompt, where
-/// Claude Code would otherwise hold it on "New MCP server found in this project".
-async fn a_new_project_mcp_server_does_not_block_a_start(cli: &ClaudeCli, repo: &Path) {
+/// A server nobody approved in a repo's `.mcp.json`, which Claude Code would hold a session on
+/// ("New MCP server found in this project") before it reads its prompt: neither a session started
+/// by hand before the server was added, when the agent restarts it, nor one the agent starts.
+async fn a_new_project_mcp_server_blocks_no_session(
+    cli: &ClaudeCli,
+    config: &Path,
+    repo: &Path,
+    mcp: &serde_json::Value,
+) {
+    let idle = |sid: String, not: Option<u32>| async move {
+        until("the session in a repo with an MCP server", async || {
+            let rows = cli.list().await.ok()?;
+            rows.into_iter().find(|s| {
+                s.session_id == sid
+                    && s.status == Some(SessionStatus::Idle)
+                    && s.detail.as_deref() == Some("ok")
+                    && s.pid.is_some()
+                    && s.pid != not
+            })
+        })
+        .await
+    };
+    let out = std::process::Command::new("claude")
+        .args(["--bg", "--name=by-hand", "--", "say ok"])
+        .env("CLAUDE_CONFIG_DIR", config)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let by_hand = until("the session started by hand", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter().find(|s| s.name == "by-hand")
+    })
+    .await
+    .session_id;
+    let before = idle(by_hand.clone(), None).await;
+    std::fs::write(repo.join(".mcp.json"), mcp.to_string()).unwrap();
+    until("the restart", async || {
+        (cli.respawn_session(&by_hand).await.expect("respawn") == "applied").then_some(())
+    })
+    .await;
+    idle(by_hand.clone(), before.pid).await;
+
     let d = cli
         .dispatch(repo, "mcp", "say ok")
         .await
         .expect("claude --bg");
-    until("the session in a repo with an MCP server", async || {
-        let rows = cli.list().await.ok()?;
-        rows.into_iter().find(|s| {
-            s.session_id == d.session_id
-                && s.status == Some(SessionStatus::Idle)
-                && s.detail.as_deref() == Some("ok")
-        })
-    })
-    .await;
-    cli.stop_session(&d.session_id).await.expect("stop");
-    cli.remove_session(&d.session_id).await.expect("remove");
+    idle(d.session_id.clone(), None).await;
+    for sid in [&by_hand, &d.session_id] {
+        cli.stop_session(sid).await.expect("stop");
+        cli.remove_session(sid).await.expect("remove");
+    }
 }
 
 /// The session's row says which version its process runs, and `claude respawn` (asked for, and by
