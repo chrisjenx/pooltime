@@ -13,8 +13,8 @@ use crate::fleet::claude::jobfiles::job_path;
 
 /// The largest file sent back whole.
 pub const MAX_FILE: u64 = 25 << 20;
-/// The largest file sent back in parts ([`Span`]): a video or recording a page plays, or one
-/// the view downloads to open in an app of its machine. Only for those types ([`SPAN_EXT`]);
+/// The largest file sent back in parts ([`Span`]): a video, recording or picture a
+/// browser shows. Only for those types ([`SPAN_EXT`]);
 /// any other file read in parts is held to [`MAX_FILE`].
 pub const MAX_SPANNED_FILE: u64 = 8 << 30;
 /// The types a file may be up to [`MAX_SPANNED_FILE`] for, in parts: audio, video and pictures.
@@ -561,7 +561,7 @@ const MAX_TRACKED: usize = 200_000;
 /// 3. With none, or two or more, the newest such path anywhere in the transcript
 ///    ([`crate::fleet::claude::refs::mentions_ending_anywhere`]), as in 1: a long session names a
 ///    file in full once and by its name hours later. Still none: two or more tracked files are
-///    ambiguous and open none.
+///    ambiguous and open none (whatever an old mention was refused for).
 ///
 /// [`Located::at`] says which file was read then (and for a relative path, where it is).
 ///
@@ -678,8 +678,11 @@ fn read_located_span_in(
     // 3. Where the session said it is any time before.
     if let Some(t) = lookup.transcript {
         let cands = crate::fleet::claude::refs::mentions_ending_anywhere(t, &rel_s, home);
-        if let Some(found) = first_of(cands)? {
-            return Ok(found);
+        match first_of(cands) {
+            Ok(Some(found)) => return Ok(found),
+            // Which tracked files it could be says more than why an old mention won't open.
+            Err(e) if hits.is_empty() => return Err(e),
+            _ => {}
         }
     }
     match hits.as_slice() {
@@ -3418,7 +3421,19 @@ mod tests {
         let named = t.put("<home>/out/z/notes.md", "new");
         let got = t.read(&s(&t.wt.join("notes.md")), &[]).unwrap();
         assert_eq!(got.at, Some(named));
+        // An old mention that may not be read: refused, but not in place of the tracked ones.
+        let t = Elsewhere::new(&["<tmp>/x/notes.md and <tmp>/x/far.md", &filler]);
+        t.put("<tmp>/x/notes.md", "x");
+        t.put("<tmp>/x/far.md", "x");
+        let err = t.read(&s(&t.wt.join("notes.md")), &[]).unwrap_err();
+        assert!(err.contains("which is ambiguous"), "{err}");
+        let err = t.read(&s(&t.wt.join("far.md")), &[]).unwrap_err();
+        assert!(
+            err.contains("is referenced by this session but not under"),
+            "{err}"
+        );
         // The one tracked file goes before an old mention.
+        let t = Elsewhere::new(&["<home>/out/only.md", &filler]);
         t.put("<home>/out/only.md", "elsewhere");
         let got = t.read(&s(&t.wt.join("only.md")), &[]).unwrap();
         assert_eq!(got.bytes, b"docs/only.md");

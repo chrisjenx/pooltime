@@ -886,7 +886,17 @@ async fn the_link_server_plays_media_in_parts_and_shows_it_in_the_browser() {
                 ("sec-fetch-site", "none".to_owned()),
             ],
         );
-        answer_next(&f, &m, part(b"data", Some(4))).await;
+        // Media is asked for in parts, which may be bigger than a file sent whole.
+        let parts = (name != "run.command").then_some((0, PART));
+        assert_eq!(
+            answer_next(&f, &m, part(b"data", parts.map(|_| 4))).await,
+            read(
+                &format!("/Users/me/app/{name}"),
+                parts.map(|p| p.0),
+                parts.map(|p| p.1)
+            ),
+            "{name}"
+        );
         let (status, h, body) = req.await.unwrap();
         assert_eq!((status, &body[..]), (200, &b"data"[..]), "{name}");
         assert_eq!(h["content-type"], ct, "{name}");

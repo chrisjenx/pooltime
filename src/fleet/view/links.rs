@@ -641,8 +641,9 @@ async fn answer(
         .and_then(|l| l.parse::<u32>().ok())
         .filter(|n| *n > 0);
     let sid = Some(session).filter(|s| *s != "-");
-    // A part of the file (a player asking for the bytes it needs), or audio and video, which
-    // come in parts as the browser reads them. A `:LINE` link is a page of the whole file.
+    // A part of the file (a player asking for the bytes it needs), or audio, video and
+    // pictures, which come in parts as the browser reads them. A `:LINE` link is a page of the
+    // whole file.
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -715,10 +716,13 @@ fn resolve_range(range: ByteRange, size: u64) -> Option<std::ops::Range<u64>> {
     }
 }
 
-/// Whether the file at `path` is audio or video, by its name.
+/// Whether the file at `path` is audio, video or a picture, by its name: read in parts, since
+/// the agent sends those bigger in parts than any file whole.
 fn is_media(path: &str) -> bool {
     let ct = content_type(path, b"\xff");
-    ct.starts_with("audio/") || ct.starts_with("video/")
+    ["audio/", "video/", "image/"]
+        .iter()
+        .any(|kind| ct.starts_with(kind))
 }
 
 /// A file a browser reads in parts: the part a `Range` asks for (206), else the whole file
@@ -897,7 +901,8 @@ fn ranged_headers(content_type: &'static str) -> HeaderMap {
     h
 }
 
-/// Headers for pooltime's own pages (numbered lines, [`numbered`]): they have no scripts and load nothing, and their policy keeps them so.
+/// Headers for pooltime's own pages (numbered lines, [`numbered`]): they have no scripts
+/// and load nothing, and their policy keeps them so.
 fn numbered_headers() -> HeaderMap {
     let mut h = file_headers("text/html; charset=utf-8");
     h.insert(
@@ -1648,14 +1653,14 @@ mod tests {
     }
 
     #[test]
-    fn audio_and_video_are_known_by_their_names() {
+    fn media_is_known_by_its_name() {
         for f in [
             "a.mp3", "a.M4A", "a.wav", "a.ogg", "a.opus", "a.flac", "a.aac", "a.aiff", "v.mp4",
-            "v.m4v", "v.mov", "v.webm", "v.ogv",
+            "v.m4v", "v.mov", "v.webm", "v.ogv", "p.png", "p.GIF", "p.heic",
         ] {
             assert!(is_media(f), "{f}");
         }
-        for f in ["a.png", "a.html", "a.vtt", "noext", "a.pdf"] {
+        for f in ["a.html", "a.vtt", "noext", "a.pdf"] {
             assert!(!is_media(f), "{f}");
         }
         assert_eq!(content_type("s.vtt", b""), "text/vtt; charset=utf-8");

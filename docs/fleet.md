@@ -1041,7 +1041,7 @@ still can't load: browsers block those on any web page.
 Audio and video play, and seek, as they would from disk: the browser asks for the part it needs
 (`Range`), and the view asks the machine for that part only (206 with `Content-Range`); a file
 played from the start comes a part at a time (4 MiB each, the next asked for while one is read)
-as the player reads it, never held whole. Every file answers `Accept-Ranges: bytes`, and a range
+as the player reads it, never held whole. Pictures come in parts too. Every file answers `Accept-Ranges: bytes`, and a range
 past the end is a 416. A file sent whole is at most 25 MiB; audio, video and pictures may be up to 8 GiB in
 parts (any other file stays at 25 MiB, in parts too). A
 machine on a pooltime older than this sends the whole file (up to 25 MiB) and the view cuts the
@@ -1183,8 +1183,8 @@ for where the session meant:
    whose path ends with it;
 3. with none, or two or more, the newest such path anywhere in the transcript, under the same rules
    as 1 (a long session often names a file in full once and only by its name hours later). If that
-   finds nothing either, two or more tracked files answer `no file named NAME in FOLDER or mentioned in this
-   session; N files in its repo end with NAME, which is ambiguous (a/NAME, b/NAME)`.
+   opens nothing either, two or more tracked files answer `no file named NAME in FOLDER or
+   mentioned in this session; N files in its repo end with NAME, which is ambiguous (a/NAME, b/NAME)`.
 
 A file in the session's folder always wins. The answer names the file really read: the agent's
 result carries it in `path`, the server sends it in an `x-pooltime-path` header (percent-encoded),
