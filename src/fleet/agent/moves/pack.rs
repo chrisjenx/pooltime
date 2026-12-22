@@ -112,6 +112,15 @@ pub struct Extra {
     /// refuses ([`crate::fleet::proto::capability::MOVE_GIT_SSH`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<crate::fleet::proto::GitWay>,
+    /// The conversation that came: the id it ran under on the source, whose transcript the pack
+    /// names by the session's first id ([`super::conversation::Ids`]). `None` only from an older
+    /// source, which may have packed the conversation the session *began* with: the target
+    /// refuses it ([`crate::fleet::proto::capability::MOVE_RESUMED`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    /// The other ids the session goes by, for the target to find it by too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_ids: Vec<String>,
     /// Only from an older source: what it carried from outside the checkout. Never sent; kept so
     /// the target refuses home folders ([`OlderDeps`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]

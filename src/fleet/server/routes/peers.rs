@@ -70,14 +70,29 @@ async fn send(
     let body = axum::body::to_bytes(body, SEND_LIMIT)
         .await
         .map_err(|_| refused(SendRefusal::TooBig))?;
-    let req: SendBody = json_body(
+    let mut req: SendBody = json_body(
         &body,
         r#"{"profile":…,"to_machine":…,"to_session":…,"from_session":…,"line":…}"#,
     )?;
     let (to_machine, from_name) = {
         let reg = state.registry();
         // The target's machine, or the one it moved to.
-        let to = route_send(&reg, reg.recent(), &p.name, &req, now).map_err(refused)?;
+        let to = route_send(&reg, reg.recent(), &p.name, &req, now).or_else(|e| {
+            // Sent to the conversation the session ran before it moved: it runs under its first
+            // id now.
+            let now_id = reg
+                .session_named(&req.to_session, now)
+                .map(|s| s.info.session_id)
+                .filter(|id| *id != req.to_session);
+            match (e, now_id) {
+                (SendRefusal::UnknownTarget, Some(id)) => {
+                    req.to_session = id;
+                    route_send(&reg, reg.recent(), &p.name, &req, now)
+                }
+                (e, _) => Err(e),
+            }
+        });
+        let to = to.map_err(refused)?;
         (to, sender_name(&reg, &p.name, &req))
     };
     let command = crate::fleet::proto::Command::PeerDeliver {
@@ -288,6 +303,33 @@ mod tests {
                 hop: 1,
                 line: LINE.into(),
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_send_to_the_conversation_a_session_ran_before_it_moved_reaches_it() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let (laptop, mini) = two(&state).await;
+        // The session on mini-1 ran `s-before` on the machine it came from.
+        let mut r = report("mini-1", "s-mini", "web");
+        r["sessions"] = json!([{"session_id": "s-mini", "other_ids": ["s-before"], "name": "web"}]);
+        let (s, _, v) = post(&state, "/fleet/v1/report", &mini, r).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let ok = CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        };
+        let (task, seen) = answer_deliveries(&state, ok);
+        let mut b = body("s-before", "s-laptop");
+        b["to_machine"] = json!("mini-9");
+        let (s, _, v) = post(&state, "/fleet/v1/peers/send", &laptop, b).await;
+        task.abort();
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(seen.as_slice(), [Command::PeerDeliver { to_session, .. }] if to_session == "s-mini"),
+            "{seen:?}"
         );
     }
 

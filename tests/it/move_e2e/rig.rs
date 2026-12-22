@@ -370,6 +370,15 @@ impl Machine {
         pooltime::fleet::agent::moves::conversation::find(&self.config, sid)
     }
 
+    /// The session's job file (`jobs/<id>/state.json`), or null.
+    pub fn job(&self, sid: &str) -> Value {
+        let file = self.config.join(format!("jobs/{}/state.json", &sid[..8]));
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null)
+    }
+
     async fn dump(&self) -> String {
         let records: Vec<String> = std::fs::read_dir(self.fleet.join("moves"))
             .into_iter()
@@ -832,6 +841,19 @@ impl Rig {
     /// How many requests the fake model has had so far (to look only at later ones).
     pub fn asked_so_far(&self) -> usize {
         self.fake.requests_to("/v1/messages").len()
+    }
+
+    /// Whether `on`'s profile asked the model with a request whose messages hold all of `texts`.
+    pub fn asked_with(&self, on: &str, texts: &[&str]) -> bool {
+        let token = format!("Bearer e2e-{on}");
+        self.fake
+            .requests_to("/v1/messages")
+            .iter()
+            .filter(|r| r.header("authorization") == Some(token.as_str()))
+            .any(|r| {
+                let said = r.json()["messages"].to_string();
+                texts.iter().all(|t| said.contains(t))
+            })
     }
 
     /// Whether, after the first `since` requests, `to`'s profile asked the model with the

@@ -252,6 +252,7 @@ pub async fn survey(ctx: &MoveCtx, profile: &str, cmd: SurveyCmd, hold: Arc<Hold
         let _hold = hold;
         let places = SurveyPlaces {
             cfg: &cfg,
+            job: Some(&job),
             deploy: Some(&deploy),
         };
         let mut s = survey_checkout(&places, &cmd, &cwd);
@@ -424,6 +425,8 @@ async fn git_survey(
 pub struct SurveyPlaces<'a> {
     /// The session's profile folder.
     pub cfg: &'a Path,
+    /// The session's job there.
+    pub job: Option<&'a str>,
     /// Bitwarden's Deploy collection here, for a whole-tree move's env keys (`None`: not
     /// compared).
     pub deploy: Option<&'a super::DeployRead>,
@@ -466,13 +469,16 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
     (s.branch, s.github) = (branch, github);
     s.upstream = s.branch.as_ref().and_then(|_| git::upstream_of(&top));
     s.worktree = worktree_name(&top);
-    if conversation::find(p.cfg, &cmd.session_id).is_none() {
-        s.findings.push(CheckFinding::block(
-            CheckKind::Session,
-            "the session's transcript is not on this machine",
-        ));
-        return s;
-    }
+    let ids = conversation::Ids::of(p.cfg, p.job, &cmd.session_id)
+        .and_then(|ids| ids.transcript_or_why(p.cfg).map(|_| ids));
+    let ids = match ids {
+        Ok(ids) => ids,
+        Err(e) => {
+            s.findings
+                .push(CheckFinding::block(CheckKind::Session, format!("{e:#}")));
+            return s;
+        }
+    };
     // The whole work tree: measured as it would go (its git-ignored files beside git's part),
     // refused with another checkout in it or env keys Deploy can't give back as they are here.
     let mut left;
@@ -504,7 +510,7 @@ pub fn survey_checkout(p: &SurveyPlaces<'_>, cmd: &SurveyCmd, cwd: &Path) -> Mov
             return s;
         }
     };
-    let conv = conversation::files(p.cfg, &cmd.session_id);
+    let conv = conversation::files(p.cfg, &ids);
     s.estimate = Some(estimate(&conv.files, &top, whole));
     left.extend(conv.left);
     s.findings.extend(left_finding(left));
@@ -1440,6 +1446,7 @@ mod tests {
         std::fs::write(wt.join("new.txt"), "12345").unwrap();
         let cfg = tmp.path().join("profile");
         let places = SurveyPlaces {
+            job: None,
             deploy: None,
             cfg: &cfg,
         };
@@ -1511,6 +1518,7 @@ notes/
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(proj.join(format!("{SID}.jsonl")), "{}\n").unwrap();
         let places = SurveyPlaces {
+            job: None,
             deploy: None,
             cfg: &cfg,
         };
