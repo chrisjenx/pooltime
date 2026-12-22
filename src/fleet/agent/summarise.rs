@@ -34,11 +34,16 @@ and reads only these lines to know where it is. Answer only with the JSON the sc
 - `overall`: what the project is stuck on, then where it is. One or two short sentences.
   - Name the things themselves (the feature, the ticket, the decision), as the owner would say them
     aloud. Never name or count sessions, and never write \"several decisions\" without naming any.
-  - With more than three things waiting, name the two or three that hold up the most and end with
-    \"and 4 more\", counted right.
+  - With more than three things waiting, do not list them: the screen lists them under this line.
+    Group them by what they need from you, so the line covers them all in a few words: \"Two
+    designs need your sign-off, the price list a choice and the printer a visit.\" Where all are
+    of one kind, say the kind and name the one that has waited longest. Never end with \"and 4
+    more\".
   - Say what is missing: a sign-off, a choice between two things, a step only the owner can do.
+    Where a thing asks nothing concrete, say what it is about and that it has stopped.
   - What is listed as waiting on the owner does wait, even where it says it needs nothing: name
-    what it asks. Only with none listed say that nothing waits, and what the project is busy with.
+    what it asks. Only with none listed, say what the project is busy with and nothing about
+    waiting.
 - `moving`: what goes on without the owner, the most important first: what is being built, which
   open PRs are on CI, up for review or failing their checks, what merged or was deployed.
   - Name every thing in words. Add the number (#12) only to a PR that is still open.
@@ -49,9 +54,10 @@ Each line is at most 14 words and 90 characters, because a longer one is cut and
 Count them. Drop reasons, repetitions and the least important thing rather than run over. Say of
 work that is not finished that it is being done, never that it is done. Good lines:
 
-- overall: \"Tax rounding and the refund window wait for your choice. Checkout itself is built.\"
+- overall: \"The allergy labels and the holiday banner wait for your choice. Booking is built.\"
 - overall: \"The new sign goes live once you pick 9 or 10 am as opening time.\"
-- moving: \"The address step merged. The payment step (#12) is on CI, gift notes are being built.\"
+- overall: \"Menu choices wait on you, the allergy labels longest. The order page is being built.\"
+- moving: \"The table plan merged. The order page (#12) is on CI. Gift cards are being built.\"
 
 Speak to the owner as \"you\", never \"the owner\". Plain words and full sentences, no markdown, no
 file paths, no advice, no praise. Say only what the data says. Never say what to answer, choose or
