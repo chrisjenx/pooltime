@@ -391,7 +391,7 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
         "\n## How to decide\n\
          - Before deciding, look at the memory folders, the repo and the transcript with the \
          read-only tools, and nothing else. Look for what the owner already said about this very \
-         decision. Cite what you found in `precedent` (a memory entry, a transcript turn or a \
+         decision, and for what they chose before in a like case. Cite what you found in `precedent` (a memory entry, a transcript turn or a \
          file); leave it out when there is none.\n\
          - Reply only on grounds. Grounds are one of these, and must name this very decision:\n\
          \x20 - `rule`: a standing rule above, from `Never ask` or from this project's own heading. \
@@ -413,7 +413,12 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          to name this decision (\"small things are fine\" names none); that it is small, usual or \
          easy to undo; how the owner answered before, below.\n\
          - Without grounds the decision is the owner's: the verdict is `hold`, also for an offer \
-         or loose ends that look harmless. Your own pick goes in the brief, as a guess.\n\
+         or loose ends that look harmless.\n\
+         - Grounds settle who decides, not whether you help. When you hold, the brief below still \
+         gives the answer you expect the owner to pick, on what they chose in a like case, a \
+         habit, memory, the repo or your best guess, with that as its basis. Those are good \
+         reasons for a suggestion; they are only no reason to answer for the owner. Leave the \
+         suggestion out only where the brief's own rules say so.\n\
          - `confidence` is `high` only for a reply whose grounds settle all of what is asked. \
          Grounds that settle part of it, that a later message changed, or that need reading into: \
          `medium`, and hold. No idea: `low`.\n\
@@ -1231,6 +1236,7 @@ mod tests {
             "`confidence` is `high` only for a reply whose grounds settle all",
             "Merges, releases and deploys are the owner's too",
             "say in `missing` what the session still owes the owner",
+            "Grounds settle who decides, not whether you help.",
         ] {
             assert!(how.contains(want), "{want}");
         }
