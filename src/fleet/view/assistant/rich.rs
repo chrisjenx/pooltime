@@ -501,8 +501,11 @@ pub fn wrap(words: &[Word], width: usize, max: Option<usize>) -> Vec<Vec<Piece>>
             let last = lines.last_mut().expect("at least one line");
             let mut room = width.saturating_sub(1);
             let mut kept: Vec<Piece> = Vec::new();
+            // Whether the cut fell inside a word.
+            let mut in_word: Option<bool> = None;
             for p in last.drain(..) {
                 if room == 0 {
+                    in_word.get_or_insert(!p.text.starts_with(' '));
                     break;
                 }
                 let mut text = String::new();
@@ -510,6 +513,7 @@ pub fn wrap(words: &[Word], width: usize, max: Option<usize>) -> Vec<Vec<Piece>>
                     let cw = c.width().unwrap_or(0);
                     if cw > room {
                         room = 0;
+                        in_word = Some(c != ' ');
                         break;
                     }
                     room -= cw;
@@ -517,9 +521,20 @@ pub fn wrap(words: &[Word], width: usize, max: Option<usize>) -> Vec<Vec<Piece>>
                 }
                 kept.push(Piece { text, to: p.to });
             }
-            // No dangling space before the mark.
+            // Back to the end of the last whole word, when there is one.
+            if in_word == Some(true) {
+                if let Some(at) = kept.iter().rposition(|p| p.text.contains(' ')) {
+                    kept.truncate(at + 1);
+                    let text = &mut kept[at].text;
+                    text.truncate(text.rfind(' ').unwrap_or(0));
+                }
+            }
+            // No dangling space or full stop before the mark.
             if let Some(p) = kept.last_mut() {
-                let t = p.text.trim_end().to_owned();
+                let t = p
+                    .text
+                    .trim_end_matches([' ', ',', ';', ':', '.', '…'])
+                    .to_owned();
                 p.text = t;
             }
             kept.retain(|p| !p.text.is_empty());
@@ -584,6 +599,20 @@ impl CardLines {
             col += w;
         }
         self.lines.push(Line::from(spans));
+    }
+
+    /// The links from line `from` on in the colour of the text, only underlined.
+    pub fn plain_links(&mut self, from: usize) {
+        for l in self.lines.iter_mut().skip(from) {
+            for s in &mut l.spans {
+                if s.style.add_modifier.contains(Modifier::UNDERLINED) {
+                    s.style.fg = None;
+                }
+            }
+        }
+        for l in self.links.iter_mut().filter(|l| l.line >= from) {
+            l.fg = None;
+        }
     }
 
     /// `right` at the right of the last line, ending at column `end` (at least two spaces
@@ -881,5 +910,22 @@ mod tests {
         let last: String = lines[1].iter().map(|p| p.text.as_str()).collect();
         assert!(last.ends_with('…'), "{last}");
         assert!(last.chars().count() <= 9);
+    }
+
+    #[test]
+    fn a_cut_wrap_ends_on_a_whole_word() {
+        let l = Linker::default();
+        let text = |lines: Vec<Vec<Piece>>| -> String {
+            lines[0].iter().map(|p| p.text.as_str()).collect()
+        };
+        assert_eq!(
+            text(wrap(&l.words("one two three four"), 7, Some(1))),
+            "one…"
+        );
+        assert_eq!(
+            text(wrap(&l.words("one two three four"), 8, Some(1))),
+            "one two…"
+        );
+        assert_eq!(text(wrap(&l.words("abcdefgh ijk"), 8, Some(1))), "abcdefg…");
     }
 }

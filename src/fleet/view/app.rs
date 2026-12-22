@@ -122,6 +122,17 @@ pub enum Action {
     PasteImage,
     /// A clicked PR number: open it in the browser.
     OpenUrl(String),
+    /// Assistant mode: more words for a session whose item `id` is answered: a plain reply.
+    AssistantSay {
+        id: i64,
+        session_id: String,
+        text: String,
+    },
+    /// Ask the server whether it has `text` as the answer to item `id`: nobody confirmed it.
+    AssistantSettle {
+        id: i64,
+        text: String,
+    },
     /// Assistant mode: the owner's own answer to an item; `force` sends it although the server
     /// found the session had moved on (only after the owner confirmed).
     AssistantAnswer {
@@ -193,6 +204,8 @@ pub enum Pointer {
     Row(RowId),
     /// A PR number, with its link.
     Link(String),
+    /// A row of the Assistant mode: a project, or a decision, section or session of its page.
+    Assistant(assistant::Sel),
     Nothing,
 }
 
@@ -768,8 +781,16 @@ impl App {
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
             self.mode = ViewMode::State;
+            let back = self.assistant.returned_count();
             self.assistant.reset();
             self.assistant.leave();
+            if self.assistant.returned_count() > back {
+                self.set_status(
+                    "the assistant went off on the fleet server: your held answers were not sent",
+                    true,
+                    Instant::now(),
+                );
+            }
         }
         self.keep_starting(Instant::now());
         self.apply_pending(Instant::now());
@@ -1409,8 +1430,14 @@ impl App {
         if in_assistant && !(self.assistant.replying() && self.renaming.is_none()) {
             return Action::None;
         }
-        if in_assistant && self.assistant.card_open() {
-            // A paste on a card that is being read starts the writing.
+        if in_assistant && self.assistant.confirming() {
+            return Action::None;
+        }
+        if in_assistant && self.assistant.pasting_starts() {
+            // A paste on a card or a decision that is being read starts the writing.
+            if self.assistant.on_page() && !self.page_can_write() {
+                return Action::None;
+            }
             self.card_start_writing();
         }
         if self.renaming.is_none() && !self.finding && !in_assistant {
@@ -1581,10 +1608,13 @@ impl App {
     fn mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         match kind {
             MouseEventKind::Moved => {
-                self.hover = match at {
-                    Pointer::Row(id) => Some(id),
-                    _ => None,
-                };
+                self.assistant.hover = None;
+                self.hover = None;
+                match at {
+                    Pointer::Row(id) => self.hover = Some(id),
+                    Pointer::Assistant(sel) => self.assistant.hover = Some(sel),
+                    _ => {}
+                }
                 Action::None
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
@@ -1602,6 +1632,12 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => match at {
                 Pointer::Link(url) => Action::OpenUrl(url),
+                Pointer::Assistant(sel) => {
+                    if self.mode == ViewMode::Assistant && self.renaming.is_none() {
+                        self.assistant_click(sel, now);
+                    }
+                    Action::None
+                }
                 // One click acts: the row under the pointer is already shaded, so a click that
                 // only selected felt lost (the owner had to double-click).
                 Pointer::Row(id) if self.renaming.is_none() => {
@@ -2439,6 +2475,7 @@ impl App {
             // Its keys are commands: a find left open would take the typing.
             self.finding = false;
             self.filter_text.clear();
+            self.assistant_enter();
         } else {
             self.assistant.leave();
         }
