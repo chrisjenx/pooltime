@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.53.0](https://github.com/chrisjenx/pooltime/compare/v1.52.0...v1.53.0) (2026-12-22)
+
+
+### Features
+
+* **view:** the Assistant opens on projects, and a project page settles its decisions ([#312](https://github.com/chrisjenx/pooltime/issues/312)) ([66f0f46](https://github.com/chrisjenx/pooltime/commit/66f0f461f8410f89eec46ba6e9c09f05f96f635e))
+
 ## [1.52.0](https://github.com/chrisjenx/pooltime/compare/v1.51.0...v1.52.0) (2026-12-22)
 
 
