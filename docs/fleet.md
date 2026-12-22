@@ -698,7 +698,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `@` | mention a repo, folder or machine (completions appear); in a quick reply, a file in the session's folder |
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
-| `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); lasts until you quit the view ([Where new sessions start](#where-new-sessions-start)) |
+| `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); remembered for the next run ([Where new sessions start](#where-new-sessions-start)) |
 | `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
@@ -913,7 +913,8 @@ fleet with all its machines at one location it changes nothing, so tag the lapto
 To start one session elsewhere, put `@local`, `@remote` or `@machine` in the prompt. For several,
 `Ctrl+O` lists `@remote`, `@local` (the fleet's default first, marked) and each machine that can start sessions, with
 where it would land and the load; `↑`/`↓` (or `Ctrl+O` again) choose, `Enter` sets, `Esc` cancels.
-The choice lasts until you change it or quit the view, and the header shows it beside the default
+The choice is this view's own, remembered for its next run: it never changes the fleet's default, which
+agents, the phone app and other views keep following. The header shows it beside the default
 (`New sessions: @local (default @remote)`). An `@word` in the prompt wins over it. When it can't take
 a session (offline, or without the repo and unable to clone it), that session goes to the default
 instead, said in amber. An `@word` is never swapped for another place: the start is refused. When the machine a

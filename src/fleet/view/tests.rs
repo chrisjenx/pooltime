@@ -11277,3 +11277,17 @@ fn closing_the_ctrl_o_picker_keeps_what_was_typed() {
     press(&mut a, KeyCode::Esc);
     assert!(!a.peek && a.reply.is_empty());
 }
+
+#[test]
+fn the_ctrl_o_choice_is_kept_between_runs() {
+    let d = tempfile::tempdir().unwrap();
+    for place in [Some("@local".to_owned()), Some("mini-1".into()), None] {
+        let state = super::ViewState {
+            place: place.clone(),
+            assistant_seen: Some(7),
+        };
+        state.save(d.path());
+        let back = super::ViewState::load(d.path());
+        assert_eq!((back.place, back.assistant_seen), (place, Some(7)));
+    }
+}

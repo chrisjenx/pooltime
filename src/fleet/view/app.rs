@@ -463,7 +463,7 @@ pub struct App {
     /// not start.
     pub links: Option<super::links::Links>,
     /// Where new sessions go (ctrl+o): a machine, `@remote` or `@local`; `None` is the fleet's
-    /// default. Not kept between runs: one forgotten would quietly undo the default.
+    /// default. Kept between runs; the header shows it beside the default.
     pub place: Option<String>,
     /// The GitHub project (and folder in it) the view was started in: where new sessions go
     /// when the prompt names no repo.
