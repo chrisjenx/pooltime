@@ -395,9 +395,7 @@ impl ClaudeCli {
             let marked = super::lock::restarting(key);
             let restart = tokio::spawn(async move {
                 let _marked = marked;
-                cli.run_for(&["respawn", &j], None, super::actions::RESTART_TIMEOUT)
-                    .await
-                    .map(drop)
+                cli.respawn(&j).await
             });
             match tokio::time::timeout(super::actions::RESTART_WAIT, restart).await {
                 Ok(Ok(Err(e))) => {

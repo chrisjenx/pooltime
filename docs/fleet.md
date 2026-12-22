@@ -320,6 +320,13 @@ it never takes a trust back. A fleet dir with no record yet (a first pass, or a 
 fleet dir) starts it with every repo trusted at that moment, since the agent's earlier grants
 can't be told from yours; run `pooltime agent trust NAME` to claim one as yours, and it syncs.
 
+A session the agent starts, or resumes after a move, also uses the MCP servers of the repo's
+`.mcp.json` without asking (`--settings={"enableAllProjectMcpServers":true}`): Claude Code's "New
+MCP server found in this project" would hold it before it reads its prompt, with nobody there to
+answer. A session started any other way gets the same when the agent restarts it, unless it was
+started with a `--settings` of its own. To keep a server off, name it in `disabledMcpjsonServers` in the repo's
+`.claude/settings.local.json` or your user settings.
+
 `pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
@@ -3866,7 +3873,9 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   user settings and its `.claude.json` entry alone, so a cloned repo can't approve its own
   servers; trusted, also its shared settings, and its local settings unless git tracks them. For
   `enableAllProjectMcpServers` the most specific of those that sets it decides, the managed
-  settings above all. A server turned off for a project with `/mcp` (`disabledMcpServers`)
+  settings above all. The approval sessions the agent starts get
+  ([above](#2-each-agent)) isn't looked at: approve a server in Claude Code to have it signed in
+  here. A server turned off for a project with `/mcp` (`disabledMcpServers`)
   doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
   `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
   any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with

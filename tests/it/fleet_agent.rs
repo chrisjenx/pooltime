@@ -396,7 +396,8 @@ async fn joined_agent_reports_and_serves_dispatch_and_stop() {
     assert!(
         fake.calls().lines().any(|l| {
             let (cwd, args) = l.split_once('|').unwrap();
-            args == "--bg --name=task one -- do it"
+            args.starts_with("--bg --name=task one ")
+                && args.ends_with(" -- do it")
                 && Path::new(cwd).canonicalize().unwrap() == want_cwd
         }),
         "calls: {}",
