@@ -1495,12 +1495,11 @@ fn an_answer_sent_back_since_its_session_moved_on_waits_no_more() {
 
 #[test]
 fn more_words_for_a_session_are_never_screened() {
-    let v = || vec![two_things(1, "one"), ask(2, "two", "B?")];
-    let mut a = paged(home(v()));
+    let mut one = ask(1, "one", "Merge #12?");
+    one["suggested_answers"] = json!(["Yes, merge it", "No"]);
+    let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
     say(&mut a, "hold it");
-    for _ in 0..2 {
-        later(&mut a, KeyCode::Enter);
-    }
+    later(&mut a, KeyCode::Enter);
     held_out(&mut a);
     a.assistant_sent(1, Instant::now());
     press(&mut a, KeyCode::Up);
@@ -1541,4 +1540,14 @@ fn enter_leaves_the_page_only_when_it_says_so() {
     now_is(&mut a, vec![row(4)]);
     key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(1000));
     assert!(on(&a), "{}", footer(&a));
+}
+
+/// With nothing given there is nothing to look at again.
+#[test]
+fn a_change_where_nothing_is_given_says_nothing() {
+    let mut a = paged(home(vec![calm(1, "one"), ask(2, "two", "B?")]));
+    ch(&mut a, ' ');
+    press(&mut a, KeyCode::Esc);
+    reread(&mut a, vec![calm_less(1, "one"), ask(2, "two", "B?")]);
+    assert!(!screen(&a, 120, 40).contains("what it asks changed"));
 }

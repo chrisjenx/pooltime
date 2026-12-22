@@ -449,11 +449,9 @@ impl App {
         let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
             return;
         };
-        // While its answer is on its way, or back and not taken up, what is kept stays apart: it
-        // is no part of that answer.
+        // While its answer is back and not taken up, what is kept stays apart from it.
         let st = &self.assistant;
-        let out = (st.answer_of(id)).is_some_and(|a| !matches!(a.way, Way::Sent { .. }));
-        if out || st.waiting(id).is_some() || !st.replies.contains_key(&id) {
+        if st.waiting(id).is_some() || !st.replies.contains_key(&id) {
             return;
         }
         // One that is no longer listed asks nothing any more: its words stay as they are.
