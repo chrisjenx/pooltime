@@ -680,7 +680,7 @@ pub(super) fn without_options(text: &str) -> &str {
 }
 
 /// `text` wrapped at `width`, narrower when that would leave a single word on the last line.
-fn wrap_even(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap_even(text: &str, width: usize) -> Vec<String> {
     let alone = |l: &[String]| l.len() > 1 && l.last().is_some_and(|l| !l.trim().contains(' '));
     let whole = wrap(text, width);
     if !alone(&whole) {

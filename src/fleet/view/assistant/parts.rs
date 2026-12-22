@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::block::why_lines;
+use super::block::{why_lines, wrap_even};
 use super::brief::{Brief, Rec};
 use super::page::{INDENT, LABEL};
 use super::reply::{Reply, Shown};
@@ -500,7 +500,7 @@ pub(super) fn gone_lines(out: &mut CardLines, r: &Reply, writing: bool, place: &
             ),
         };
         typed_lines(out, label, &g.words, here.then_some(""), place);
-        for l in wrap(&hint, room) {
+        for l in wrap_even(&hint, room) {
             let lead = Span::raw(" ".repeat(place.text));
             out.push(Line::from(vec![
                 lead,
