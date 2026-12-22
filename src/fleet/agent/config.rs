@@ -674,9 +674,20 @@ impl AgentConfig {
     }
 
     /// How the agent runs Claude Code: the configured command, with `CLAUDE_CONFIG_DIR` set when
-    /// a config dir is configured.
+    /// a config dir is configured, and a UTF-8 locale when the agent has none (launchd gives it
+    /// none, and the sessions' shells and scripts inherit that).
     pub fn claude_cli(&self) -> crate::fleet::claude::ClaudeCli {
+        self.claude_cli_in(|k| std::env::var_os(k))
+    }
+
+    fn claude_cli_in(
+        &self,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> crate::fleet::claude::ClaudeCli {
         let mut cli = crate::fleet::claude::ClaudeCli::new(self.claude.clone());
+        if let Some((k, v)) = crate::util::utf8_locale(env) {
+            cli.env.insert(k.into(), v.into());
+        }
         if let Some(dir) = &self.claude_config_dir {
             cli.config_dir = Some(dir.clone());
             cli.env.insert(
@@ -1206,6 +1217,15 @@ mod tests {
             Some("/u/cc-config")
         );
         assert_eq!(cli.resolved_config_dir(), PathBuf::from("/u/cc-config"));
+    }
+
+    #[test]
+    fn claude_gets_a_utf8_locale_when_the_agent_has_none() {
+        let c = AgentConfig::new("s".into(), "t".into(), "m".into(), "/c".into());
+        let bare = c.claude_cli_in(|_| None);
+        assert!(bare.env["LC_CTYPE"].ends_with(".UTF-8"));
+        let set = c.claude_cli_in(|k| (k == "LANG").then(|| "de_DE.UTF-8".into()));
+        assert!(!set.env.contains_key("LC_CTYPE"));
     }
 
     #[test]
