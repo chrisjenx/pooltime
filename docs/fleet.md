@@ -1911,7 +1911,7 @@ done, and in the session's first message on the target (its first five).
 **Env files and Deploy.** An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
 file in the checkout. Deploy's keys are shared by name, so before the session is told anything
 the source reads Deploy itself: every key of every such env file must be there with the same
-value as here (spaces at its ends count). A key that is missing or different refuses the move up front, naming the files
+value as here (spaces and line endings at its ends count). A key that is missing or different refuses the move up front, naming the files
 and keys (never a value): save the missing ones in Deploy (`pooltime secrets add Deploy
 --env <file>:<keys>` in the session's checkout; it exits 1 naming those Deploy holds with a
 different value), change a different one in Bitwarden or in the env file, or add a line `-<file>` to `.pooltime/move`

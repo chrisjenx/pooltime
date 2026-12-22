@@ -139,7 +139,7 @@ struct Collection {
 }
 
 /// A value's hashes, by which values are compared, in memory only: as it is, and without the spaces
-/// at its ends.
+/// and line endings at its ends.
 #[derive(PartialEq, Eq)]
 struct Hashes {
     whole: Vec<u8>,
@@ -753,14 +753,55 @@ fn mask_runs(text: &str) -> String {
         .collect()
 }
 
-/// `text` without the values `secrets` (as they are, and as JSON has them), credential shapes and
-/// unbroken runs ([`mask_runs`]).
+/// The shortest piece of a value [`mask_pieces`] looks for.
+const PIECE_MIN: usize = 10;
+
+/// `text` with every piece of `secret` of [`PIECE_MIN`] characters or more masked, wherever it is
+/// broken by white space (an answer that wraps it).
+fn mask_pieces(text: &str, secret: &str) -> String {
+    let solid: Vec<char> = secret.chars().filter(|c| !c.is_whitespace()).collect();
+    let pieces: std::collections::HashSet<&[char]> = solid.windows(PIECE_MIN).collect();
+    let (at, shown): (Vec<usize>, Vec<char>) = text
+        .char_indices()
+        .filter(|(_, c)| !c.is_whitespace())
+        .unzip();
+    let mut out = String::new();
+    // Up to where `text` is copied, and the piece being read, by its first and last byte.
+    let (mut done, mut piece): (usize, Option<(usize, usize)>) = (0, None);
+    for (i, w) in shown.windows(PIECE_MIN).enumerate() {
+        if !pieces.contains(w) {
+            continue;
+        }
+        let last = i + PIECE_MIN - 1;
+        let end = at[last] + shown[last].len_utf8();
+        piece = Some(match piece {
+            Some((from, to)) if at[i] < to => (from, end),
+            Some((from, to)) => {
+                out += &text[done..from];
+                out += "***";
+                done = to;
+                (at[i], end)
+            }
+            None => (at[i], end),
+        });
+    }
+    if let Some((from, to)) = piece {
+        out += &text[done..from];
+        out += "***";
+        done = to;
+    }
+    out + &text[done..]
+}
+
+/// `text` without the values `secrets` (as they are, and as JSON has them) and pieces of them
+/// ([`mask_pieces`]), credential shapes and unbroken runs ([`mask_runs`]).
 fn clean(text: &str, secrets: &[&str]) -> String {
     let mut text = text.to_owned();
     for v in secrets {
         let json = json!(v).to_string();
         text = text.replace(&json[1..json.len() - 1], "<redacted>");
         text = text.replace(v, "<redacted>");
+        text = mask_pieces(&text, v);
     }
     mask_runs(&crate::redact::redact(&text, "***"))
 }
@@ -777,22 +818,51 @@ impl Refusal {
     /// answers, its `ErrorModel`'s, each name with a small or a capital first letter. `None`: it
     /// says neither.
     fn of(answer: &serde_json::Value) -> Option<Refusal> {
-        let get = |v: &serde_json::Value, small: &str, capital: &str| {
-            v.get(small).or_else(|| v.get(capital)).cloned()
+        use serde_json::Value;
+        // The first of the two that says something.
+        let get = |v: &Value, small: &str, capital: &str| {
+            [small, capital]
+                .iter()
+                .filter_map(|n| v.get(n))
+                .find(|x| !x.is_null() && x.as_str() != Some(""))
+                .cloned()
+                .unwrap_or_default()
         };
-        let model = get(answer, "errorModel", "ErrorModel").unwrap_or_default();
-        let said = |v: &serde_json::Value| {
-            let message = get(v, "message", "Message")
-                .and_then(|m| m.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let errors: BTreeMap<String, Vec<String>> =
-                get(v, "validationErrors", "ValidationErrors")
-                    .and_then(|e| serde_json::from_value(e).ok())
-                    .unwrap_or_default();
+        // One reason, or a list of them.
+        let reasons = |v: &Value| -> Vec<String> {
+            let one = std::slice::from_ref(v);
+            let list = v.as_array().map_or(one, Vec::as_slice);
+            list.iter()
+                .filter_map(|r| r.as_str().map(str::to_owned))
+                .collect()
+        };
+        let said = |v: &Value| {
+            let mut message = get(v, "message", "Message")
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let mut errors = BTreeMap::new();
+            match get(v, "validationErrors", "ValidationErrors") {
+                Value::Object(fields) => {
+                    for (field, why) in &fields {
+                        let why = reasons(why);
+                        if !why.is_empty() {
+                            errors.insert(field.clone(), why);
+                        }
+                    }
+                }
+                // Without the fields' names.
+                other => {
+                    let why = reasons(&other);
+                    if !why.is_empty() {
+                        message = why.join(" ");
+                    }
+                }
+            }
             let says = !message.trim().is_empty() || !errors.is_empty();
             says.then_some(Refusal { message, errors })
         };
-        said(answer).or_else(|| said(&model))
+        said(answer).or_else(|| said(&get(answer, "errorModel", "ErrorModel")))
     }
 }
 
@@ -1113,7 +1183,7 @@ pub fn put(
                      (change it in Bitwarden if that one is stale)",
                     e.shown,
                     if spaces {
-                        " (only the spaces at its ends differ)"
+                        " (only the spaces or line endings at its ends differ)"
                     } else {
                         ""
                     }
@@ -2401,7 +2471,12 @@ esac
         }
         let (out, ok) = said_with(login(" v-FAKE "), " v-FAKE ");
         assert!(ok, "{out}");
-        // Not a line ending, which `run` leaves out of a note.
+        // A line ending too, but in a note, where `run` leaves it out.
+        let (out, ok) = said_with(login("v-FAKE\n"), "v-FAKE");
+        assert!(
+            !ok && out.contains("only the spaces or line endings at its ends"),
+            "{out}"
+        );
         let (out, ok) = said_with(json!([key_note(format!("{long}\n").into())]), &long);
         assert!(ok, "{out}");
     }
@@ -2521,6 +2596,34 @@ esac
     }
 
     #[test]
+    fn a_files_note_is_the_same_whatever_is_around_its_base64() {
+        for (around, same) in [
+            (["", "\n"], true),
+            ([" ", " \n"], true),
+            (["QQ", ""], false),
+        ] {
+            let (t, owner) = stub();
+            std::fs::write(t.path().join("f"), "made-up FAKE").unwrap();
+            let b64 = base64::engine::general_purpose::STANDARD.encode("made-up FAKE");
+            let notes = format!("{}{b64}{}", around[0], around[1]);
+            let items = json!([{"name": "file:~/f", "type": 2, "notes": notes}]);
+            std::fs::write(t.path().join("items.json"), items.to_string()).unwrap();
+            let spec = Spec {
+                files: vec![("f".into(), t.path().join("f"))],
+                ..typed(&[])
+            };
+            let r = add(
+                &owner,
+                &spec,
+                t.path(),
+                Values::Prompt(&mut |_| unreachable!()),
+                &mut Vec::new(),
+            );
+            assert_eq!(r.is_ok(), same, "{notes:?}");
+        }
+    }
+
+    #[test]
     fn a_compact_answer_in_another_form_keeps_its_message() {
         let model = r#"{"Message":"Too many requests.","Object":"error"}"#;
         for (body, want) in [
@@ -2546,6 +2649,36 @@ esac
                 r#"{"message":"","ErrorModel":{"Message":"Try again later."},"x":"y"}"#.into(),
                 "Try again later.",
             ),
+            // One name null or empty, the other not.
+            (
+                r#"{"message":null,"Message":"Too many requests.","x":"y"}"#.into(),
+                "Too many requests.",
+            ),
+            (
+                r#"{"message":"","Message":"Too many requests.","x":"y"}"#.into(),
+                "Too many requests.",
+            ),
+            (
+                format!(r#"{{"errorModel":null,"ErrorModel":{model}}}"#),
+                "Too many requests.",
+            ),
+            (
+                r#"{"message":"Invalid.","validationErrors":null,"ValidationErrors":{"N":["Too long."]}}"#.into(),
+                "N: Too long.",
+            ),
+            // Fields said in another way.
+            (
+                r#"{"message":"Invalid.","validationErrors":{"N":"Too long.","X":null}}"#.into(),
+                "N: Too long.",
+            ),
+            (
+                r#"{"message":"Invalid.","validationErrors":{"N":["Too long.",null],"X":null}}"#.into(),
+                "N: Too long.",
+            ),
+            (
+                r#"{"message":"Invalid.","validationErrors":["Notes too long."]}"#.into(),
+                "Notes too long.",
+            ),
         ] {
             assert_eq!(
                 complaint(&format!("Error: 400: {body}\n at stack"), &[]),
@@ -2561,6 +2694,26 @@ esac
             );
             assert!(msg.contains("Bad ") && msg.contains(" there"), "{msg}");
             assert!(!msg.contains(&long[..12]), "the value is shown: {msg}");
+        }
+        // A short piece of it, or all of it broken over lines, in any of the places read.
+        let lines: Vec<&str> = long
+            .as_bytes()
+            .chunks(30)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        for echoed in [long[50..80].to_owned(), lines.join("\n"), lines.join(" ")] {
+            for body in [
+                json!({"ErrorModel": {"Message": format!("Bad {echoed} there")}}),
+                json!({"message": format!("Bad {echoed} there")}),
+                json!({"Message": "x", "ValidationErrors": {echoed.clone(): ["Bad there"]}}),
+            ] {
+                let msg = complaint_of(&format!("Error: {body}"), &long);
+                assert!(msg.contains("Bad ") && msg.contains("there"), "{msg}");
+                for piece in long.as_bytes().windows(12) {
+                    let piece = std::str::from_utf8(piece).unwrap();
+                    assert!(!msg.contains(piece), "a piece is shown: {msg}");
+                }
+            }
         }
         // One that says nothing pooltime knows is masked as any other text.
         let other = format!(r#"{{"error":"{}"}}"#, &long[..60]);

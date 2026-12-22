@@ -1371,7 +1371,7 @@ pub fn deploy_refusal(
                 (Some(a), Some(b)) if a == b => continue,
                 (Some(a), Some(b)) if a.trim() == b.trim() => {
                     different = true;
-                    "different, only in the spaces at its ends"
+                    "different, only in the spaces or line endings at its ends"
                 }
                 _ => {
                     different = true;
@@ -2165,7 +2165,7 @@ mod tests {
         }];
         let why = deploy_refusal(top, &spaced, &deploy(&[("A", "VALUE-A-FAKE")])).unwrap();
         assert!(
-            why.contains("A (different, only in the spaces at its ends)"),
+            why.contains("A (different, only in the spaces or line endings at its ends)"),
             "{why}"
         );
         assert_eq!(
