@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+# Every run's folder, always empty. One for all: Claude Code keeps a folder per working folder.
+WORK = Path(tempfile.gettempdir()).resolve() / "pooltime-assistant"
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 
@@ -111,25 +113,33 @@ def outside(looks, folders, cwd):
     ]
 
 
+def own_output(cwd):
+    """Where Claude Code saves a run's own long tool results, which it then reads back."""
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser()
+    return config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+
+
 def claude(args, folders=(), timeout=600):
-    """Run `claude` in an empty folder of its own; its structured answer (None when it failed),
+    """Run `claude` in an empty folder; its structured answer (None when it failed),
     why it failed, and what it looked at. An answer that looked beyond `folders` is an error."""
-    with tempfile.TemporaryDirectory(prefix="pooltime-assistant-") as cwd:
-        try:
-            run = subprocess.run(
-                ["claude", *alone(args)],
-                cwd=cwd,
-                env=claude_env(os.environ),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return None, "timed out", []
-        out, looks = told(run.stdout)
-        if outside(looks, folders, cwd):
-            raise SystemExit("a run read files outside its case: its answer can't be trusted")
+    WORK.mkdir(exist_ok=True)
+    if any(WORK.iterdir()):
+        raise SystemExit(f"{WORK} must be empty: the judge can read what is in it")
+    try:
+        run = subprocess.run(
+            ["claude", *alone(args)],
+            cwd=WORK,
+            env=claude_env(os.environ),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "timed out", []
+    out, looks = told(run.stdout)
+    if outside(looks, (*folders, own_output(WORK)), WORK):
+        raise SystemExit("a run read files outside its case: its answer can't be trusted")
     if out.get("is_error") or not isinstance(out.get("structured_output"), dict):
         return None, f"claude gave no answer (exit {run.returncode})", looks
     return out["structured_output"], None, looks
