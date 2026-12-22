@@ -1173,9 +1173,9 @@ impl Registry {
         self.next_id += 1;
         let starts = matches!(command, Command::Dispatch { .. });
         let ends = match &command {
-            Command::Stop { session_id } | Command::Remove { session_id } => {
-                Some(session_id.clone())
-            }
+            Command::Stop { session_id }
+            | Command::Remove { session_id }
+            | Command::RemoveFinished { session_id } => Some(session_id.clone()),
             _ => None,
         };
         e.queue.push_back(QueuedCommand {

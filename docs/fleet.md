@@ -4336,6 +4336,14 @@ apart from yours. Nothing is guessed: a session nobody tagged is yours. A sessio
 `waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
 session sets it before it waits and clears it (`""`) once answered.
 
+The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes.
+It stays while it is pinned, moving, asking something, waiting on something, running or scheduled
+work, or has a pull request that is open or can't be looked up. A failed session stays, and so does
+one that has had a repeating schedule (the one that starts the others), even once that schedule is
+gone. The machine looks again right before it removes one, so a session just woken up stays. When
+Claude Code refuses (commits on no remote), the session stays and says why; it is tried again only
+after it has worked again. Only machines on this version or later are asked.
+
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
 tag of a session no machine has listed for 90 days is forgotten.
 

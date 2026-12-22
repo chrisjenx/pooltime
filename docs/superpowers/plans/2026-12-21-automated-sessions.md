@@ -80,7 +80,7 @@ started or talks to.
 - Modify: `src/fleet/server/automated.rs`, `src/fleet/proto.rs` (`Command::Remove`, `capability`), the agent's `Command::Remove` handler, `src/fleet/server/mod.rs` (start the loop)
 
 **Interfaces:**
-- Produces: `automated::due(s: &FleetSession, now_ms: u64) -> bool`; `automated::sweep(state: &FleetState, now_ms: u64)`; `Command::Remove { session_id: String, only_finished: bool }` (serde default false, omitted when false); agent capability `REMOVE_FINISHED = "remove_finished"`.
+- Produces: `automated::due(s: &FleetSession, now_ms: u64) -> bool`; `automated::sweep(state: &FleetState, now_ms: u64)`; `Command::RemoveFinished { session_id: String }`; agent capability `REMOVE_FINISHED = "remove_finished"`.
 
 - [ ] **Step 1: Failing tests for `due`.** True for tagged + `Done` + `finished_at` 30 min ago, and for `Stopped`. False, one test each: untagged; 29 min; `finished_at` `None`; `Failed`; `Blocked`; `Working`; activity `Background`; activity `Scheduled`; pinned; `moving` set; offline; `waiting_on` set; `kept` set; `repeats` set; a PR in state `open`, `draft` or `""` (unknown). A `merged` or `closed` PR does not block.
 - [ ] **Step 2: Failing tests for the sweep and agent.** `sweep_removes_a_due_session_and_its_tag`; `a_refused_removal_keeps_the_session_and_says_why` (`kept` holds the first line of the error; a second sweep sends nothing); `kept_clears_when_the_session_works_again`; `no_answer_is_tried_again_next_sweep`; `a_session_seen_on_a_repeating_schedule_is_never_removed`, even once the schedule is gone and across a restart (`7-59/10 * * * *` and `0 9 * * 1-5` repeat; `30 14 21 12 *` does not); `an_agent_without_remove_finished_is_never_asked`; agent side: `remove_only_finished_refuses_a_session_working_again`.

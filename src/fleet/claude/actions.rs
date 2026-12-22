@@ -280,6 +280,21 @@ impl ClaudeCli {
         self.remove(&job_id).await
     }
 
+    /// [`ClaudeCli::remove_session`], only if the session is finished now: one woken up since
+    /// whoever asked last looked stays.
+    pub async fn remove_finished_session(&self, session_id: &str) -> Result<()> {
+        let canonical = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        let _turn = super::lock::wait(&canonical).await?;
+        let rows = self.list_without_prs().await?;
+        let row = rows
+            .iter()
+            .find(|r| r.session_id == canonical || r.session_id == session_id)
+            .filter(|r| r.finished() && !r.pinned)
+            .ok_or_else(|| anyhow::anyhow!(crate::fleet::proto::NOT_FINISHED))?;
+        self.remove(&row.job_id).await
+    }
+
     /// Pin or unpin the session's job in Claude Code's `jobs/pins.json`.
     pub async fn pin_session(&self, session_id: &str, pinned: bool) -> Result<()> {
         let job_id = self.job_id_for_session(session_id).await?;
@@ -839,6 +854,26 @@ esac
         )
         .unwrap();
         fake
+    }
+
+    #[tokio::test]
+    async fn remove_finished_refuses_a_session_working_again() {
+        let sid = "e32fa35d-7777-2222-3333-444444444444";
+        let fake = fake_with_session(sid);
+        let cli = fake.cli();
+        let e = cli.remove_finished_session(sid).await.unwrap_err();
+        assert_eq!(e.to_string(), crate::fleet::proto::NOT_FINISHED);
+        assert!(!fake.calls().iter().any(|c| c.contains("|rm ")));
+        let agents = fake.dir.path().join("agents.json");
+        let done = std::fs::read_to_string(&agents)
+            .unwrap()
+            .replace("working", "done");
+        std::fs::write(&agents, done).unwrap();
+        cli.remove_finished_session(sid).await.unwrap();
+        assert!(fake.calls().last().unwrap().ends_with("|rm e32fa35d"));
+        // One Claude Code doesn't list is not known to be finished.
+        let gone = "e32fa35d-8888-2222-3333-444444444444";
+        assert!(cli.remove_finished_session(gone).await.is_err());
     }
 
     #[tokio::test]

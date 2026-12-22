@@ -118,6 +118,8 @@ pub mod capability {
     /// Respawns sessions on the installed Claude Code ([`super::Command::Respawn`]) and reports
     /// [`super::SessionInfo::claude`].
     pub const RESPAWN: &str = "respawn";
+    /// Removes a session only while it is finished ([`super::Command::RemoveFinished`]).
+    pub const REMOVE_FINISHED: &str = "remove_finished";
     /// Runs an SSH server for shells another fleet machine or the admin view opens through the
     /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
     /// `[shell] enabled = false`. A machine asking for a shell must list it too.
@@ -642,6 +644,27 @@ pub struct SessionInfo {
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The answer to a [`Command::RemoveFinished`] for a session at work again.
+pub const NOT_FINISHED: &str = "the session is not finished any more";
+
+impl SessionInfo {
+    /// Done or stopped (not failed), with nothing running, scheduled or asked.
+    pub fn finished(&self) -> bool {
+        matches!(self.state, SessionState::Done | SessionState::Stopped)
+            && !matches!(
+                self.status,
+                Some(SessionStatus::Busy | SessionStatus::Waiting)
+            )
+            && self.needs.is_none()
+            && !self.activity.as_ref().is_some_and(|a| {
+                matches!(
+                    a.kind,
+                    ActivityKind::Active | ActivityKind::Background | ActivityKind::Scheduled
+                )
+            })
+    }
 }
 
 impl Default for SessionInfo {
@@ -2300,6 +2323,11 @@ pub enum Command {
     Remove {
         session_id: String,
     },
+    /// Remove the session only if it is still finished ([`SessionInfo::finished`]) when the agent
+    /// looks, else answer [`NOT_FINISHED`]: the server's own removal of automated sessions.
+    RemoveFinished {
+        session_id: String,
+    },
     Pin {
         session_id: String,
         pinned: bool,
@@ -2643,6 +2671,7 @@ impl Command {
             Command::Dispatch { .. } => Some(capability::DISPATCH),
             Command::Stop { .. } => Some(capability::STOP),
             Command::Remove { .. } => Some(capability::REMOVE),
+            Command::RemoveFinished { .. } => Some(capability::REMOVE_FINISHED),
             Command::Pin { .. } => Some(capability::PIN),
             Command::Rename { .. } => Some(capability::RENAME),
             Command::SetOrder { .. } => Some(capability::ORDER),

@@ -1275,6 +1275,7 @@ impl Hosted {
         } else {
             assistant::run::prune_while_off(&state.settings);
         }
+        automated::spawn(&state);
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
         state.start_move_ticks();
