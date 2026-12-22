@@ -269,6 +269,10 @@ pub async fn run(
     app.profile = profile.filter;
     links::raise_open_files();
     app.links = links::serve(client.clone()).ok();
+    // Copies of media earlier versions downloaded to open in the Mac's apps.
+    std::thread::spawn(|| {
+        let _ = std::fs::remove_dir_all(crate::config::Paths::resolve().home.join("opened"));
+    });
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
     app.assistant.since = state

@@ -3708,7 +3708,7 @@ async fn handle(
             let machine = cfg.machine.clone();
             let asked = path.clone();
             let path = path.clone();
-            // A part of the file (a video a page plays, a file the view downloads), when asked.
+            // A part of the file (a video or picture a browser shows), when asked.
             let span = offset.map(|offset| super::files::Span {
                 offset,
                 len: len.unwrap_or(super::files::MAX_SPAN),

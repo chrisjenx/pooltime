@@ -1072,7 +1072,7 @@ async fn a_view_link_serves_a_remote_repo_file_and_refuses_others() {
             trust: Default::default(),
         })
         .unwrap();
-    let links = pooltime::fleet::view::links::serve_with(client, None).unwrap();
+    let links = pooltime::fleet::view::links::serve(client).unwrap();
     // No session shown: only the repos and temp folders.
     let base = links.base("mini", "").unwrap();
     let get = |path: std::path::PathBuf| {
