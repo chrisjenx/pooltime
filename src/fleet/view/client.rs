@@ -676,6 +676,21 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
+    /// Tag a session automated, or untag it.
+    pub async fn set_automated(
+        &self,
+        session_id: &str,
+        automated: bool,
+    ) -> anyhow::Result<(String, CommandResult)> {
+        let o = self
+            .command(
+                &format!("/sessions/{session_id}/automated"),
+                Some(json!({ "automated": automated })),
+            )
+            .await?;
+        Ok((o.machine, o.result))
+    }
+
     /// Rename a session on the machine that holds it.
     pub async fn rename(
         &self,

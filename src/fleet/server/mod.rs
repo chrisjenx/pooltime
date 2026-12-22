@@ -3,6 +3,7 @@
 
 pub mod assistant;
 pub mod auth;
+pub mod automated;
 pub mod local_pool;
 pub mod mcp;
 pub mod moves;
@@ -284,6 +285,12 @@ impl InFlight {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Take new requests again (a stop that didn't happen).
+    pub fn reopen(&self) {
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -367,6 +374,10 @@ pub struct FleetState {
     weights_file: Mutex<weights::WeightsFile>,
     /// What projects cost, for weight suggestions; `None` without a `fleet.db`.
     pub weight_store: Option<weights::WeightStore>,
+    /// The tags of automated sessions; `None` without a `fleet.db` (kept in memory only).
+    automated: Option<automated::AutomatedStore>,
+    /// The sessions the owner untagged ([`FleetState::tag_by_owner`]).
+    owned: Mutex<std::collections::HashSet<String>>,
     /// When each machine was last sampled for it.
     sampled: Mutex<std::collections::HashMap<String, Instant>>,
     /// Machine join codes each admin made lately ([`JOIN_CODE_LIMIT`]).
@@ -466,6 +477,21 @@ impl FleetState {
                 })
                 .ok()
         });
+        let mut owned = std::collections::HashSet::new();
+        let automated = settings.fleet_db.as_deref().and_then(|db| {
+            automated::AutomatedStore::open(db)
+                .and_then(|store| {
+                    for (id, tag) in store.all()? {
+                        registry.set_automated(&id, Some(tag));
+                    }
+                    owned.extend(store.owned()?);
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "automated tags won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
         let weights_file = weights::WeightsFile::new(
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
@@ -527,6 +553,8 @@ impl FleetState {
             tunnels: Default::default(),
             weights_file: Mutex::new(weights_file),
             weight_store,
+            automated,
+            owned: Mutex::new(owned),
             sampled: Default::default(),
             sync,
             mcp,
@@ -844,6 +872,78 @@ impl FleetState {
 
     fn bump(&self) {
         self.changed.send_modify(|v| *v += 1);
+    }
+
+    /// Tag `session_id` automated, or (`None`) untag it, and show it to every view.
+    pub fn tag(
+        &self,
+        session_id: &str,
+        tag: Option<crate::fleet::proto::Automated>,
+    ) -> anyhow::Result<()> {
+        self.update_tag(session_id, |_, _| tag).map(drop)
+    }
+
+    /// Change `session_id`'s tag to what `f` makes of it, with no other change in between; `f`
+    /// also hears whether the owner made the session theirs ([`FleetState::tag_by_owner`]). The
+    /// tag it has now.
+    pub fn update_tag(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(
+            Option<crate::fleet::proto::Automated>,
+            bool,
+        ) -> Option<crate::fleet::proto::Automated>,
+    ) -> anyhow::Result<Option<crate::fleet::proto::Automated>> {
+        let owned = self.owned();
+        self.update_tag_locked(&owned, session_id, f)
+    }
+
+    /// The owner tags `session_id` automated (keeping its hold), or untags it: then it stays
+    /// theirs, whatever a session says, until they tag it again.
+    pub fn tag_by_owner(&self, session_id: &str, on: bool) -> anyhow::Result<()> {
+        let mut owned = self.owned();
+        if let Some(store) = &self.automated {
+            store.set_owned(session_id, !on)?;
+        }
+        if on {
+            owned.remove(session_id);
+        } else {
+            owned.insert(session_id.to_owned());
+        }
+        self.update_tag_locked(&owned, session_id, |tag, _| {
+            on.then(|| tag.unwrap_or_default())
+        })
+        .map(drop)
+    }
+
+    /// The sessions the owner untagged. Its lock is held over every change of a tag.
+    fn owned(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update_tag_locked(
+        &self,
+        owned: &std::collections::HashSet<String>,
+        session_id: &str,
+        f: impl FnOnce(
+            Option<crate::fleet::proto::Automated>,
+            bool,
+        ) -> Option<crate::fleet::proto::Automated>,
+    ) -> anyhow::Result<Option<crate::fleet::proto::Automated>> {
+        let old = self.registry().automated(session_id).cloned();
+        let new = f(old.clone(), owned.contains(session_id));
+        if new == old {
+            return Ok(new);
+        }
+        if let Some(store) = &self.automated {
+            match &new {
+                Some(t) => store.put(session_id, t)?,
+                None => store.delete(session_id)?,
+            }
+        }
+        self.registry().set_automated(session_id, new.clone());
+        self.bump();
+        Ok(new)
     }
 
     /// Queue `command` for `machine` and wait up to `wait` for the agent's answer. The command is
@@ -1241,6 +1341,7 @@ impl Hosted {
         } else {
             assistant::run::prune_while_off(&state.settings);
         }
+        automated::spawn(&state);
         state.start_upload_sweeps();
         state.start_revoked_sweeps();
         state.start_move_ticks();
@@ -1502,6 +1603,40 @@ mod tests {
         assert_eq!(snap.offline_sessions[0].machine, "m1");
         assert_eq!(snap.offline_sessions[0].info.name, "worker");
         assert!(snap.offline_sessions[0].offline_since.is_some());
+    }
+
+    #[test]
+    fn a_tag_is_listed_and_survives_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = d.path().join("fleet.db");
+            let state = FleetState::new(
+                FleetAuth::open(&db).unwrap(),
+                Settings {
+                    fleet_db: Some(db),
+                    ..Settings::default()
+                },
+            );
+            let mut report = crate::fleet::proto::MachineReport::default();
+            report.sessions.push(crate::fleet::proto::SessionInfo {
+                session_id: "s1".into(),
+                ..Default::default()
+            });
+            state.registry().report("m1", report, Instant::now());
+            state
+        };
+        let tagged = |s: &FleetState| s.snapshot().sessions[0].info.automated.is_some();
+        let first = open();
+        assert!(!tagged(&first));
+        first.tag("s1", Some(Default::default())).unwrap();
+        assert!(tagged(&first));
+        drop(first);
+        let second = open();
+        assert!(tagged(&second));
+        second.tag("s1", None).unwrap();
+        assert!(!tagged(&second));
+        drop(second);
+        assert!(!tagged(&open()));
     }
 
     fn state_in(d: &Path) -> Arc<FleetState> {

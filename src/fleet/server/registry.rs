@@ -25,7 +25,7 @@ use tokio::sync::{oneshot, Notify};
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
-    capability, server_capability, Command, CommandResult, FleetSession, MachineInfo,
+    capability, server_capability, Automated, Command, CommandResult, FleetSession, MachineInfo,
     MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot,
 };
 
@@ -279,6 +279,8 @@ pub struct Registry {
     weights: Weights,
     /// Why each session the server started lately went where it did, by session id.
     placements: HashMap<String, (Placement, Instant)>,
+    /// The sessions tagged automated, by session id.
+    automated: HashMap<String, Automated>,
     /// Sessions' moves, by session id.
     moves: HashMap<String, MoveOverlay>,
     /// Sessions seen lately in machines' `peers`.
@@ -323,6 +325,7 @@ impl Registry {
             version: 0,
             cached: None,
             server_capabilities: [
+                server_capability::AUTOMATED,
                 server_capability::PROFILES,
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
@@ -336,6 +339,7 @@ impl Registry {
             .to_vec(),
             weights: Weights::new(),
             placements: HashMap::new(),
+            automated: HashMap::new(),
             moves: HashMap::new(),
             recent: Recent::default(),
             peers_online: Vec::new(),
@@ -398,6 +402,19 @@ impl Registry {
         self.placements
             .insert(session_id.to_owned(), (placement, now));
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// Tag `session_id` automated, or (`None`) untag it.
+    pub fn set_automated(&mut self, session_id: &str, tag: Option<Automated>) {
+        match tag {
+            Some(t) => self.automated.insert(session_id.to_owned(), t),
+            None => self.automated.remove(session_id),
+        };
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn automated(&self, session_id: &str) -> Option<&Automated> {
+        self.automated.get(session_id)
     }
 
     /// List `cap` in [`Snapshot::server_capabilities`] (a feature turned on at start-up).
@@ -654,7 +671,10 @@ impl Registry {
                 }
                 out.push(FleetSession {
                     machine: name.clone(),
-                    info: s.clone(),
+                    info: SessionInfo {
+                        automated: self.automated(&s.session_id).cloned(),
+                        ..s.clone()
+                    },
                     placement: None,
                     offline_since: Some(since),
                 });
@@ -828,6 +848,7 @@ impl Registry {
         }
         let mut out: Vec<FleetSession> = by_id.into_values().map(|(_, s)| s).collect();
         for row in &mut out {
+            row.info.automated = self.automated(&row.info.session_id).cloned();
             let Some(m) = self.moves.get(&row.info.session_id) else {
                 continue;
             };
@@ -1136,9 +1157,9 @@ impl Registry {
         self.next_id += 1;
         let starts = matches!(command, Command::Dispatch { .. });
         let ends = match &command {
-            Command::Stop { session_id } | Command::Remove { session_id } => {
-                Some(session_id.clone())
-            }
+            Command::Stop { session_id }
+            | Command::Remove { session_id }
+            | Command::RemoveFinished { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
         e.queue.push_back(QueuedCommand {
@@ -1356,7 +1377,7 @@ fn plain_ref(s: &mut SessionInfo) {
 mod tests {
     use super::placement::Target;
     use super::*;
-    use crate::fleet::proto::{Repo, SessionInfo};
+    use crate::fleet::proto::{Automated, Repo, SessionInfo};
 
     fn report(sessions: &[&str]) -> MachineReport {
         MachineReport {
@@ -1644,6 +1665,7 @@ mod tests {
         assert_eq!(
             snap.server_capabilities,
             [
+                "automated",
                 "profiles",
                 "tunnel",
                 "weights",
@@ -1658,6 +1680,7 @@ mod tests {
         assert_eq!(
             v["server_capabilities"],
             serde_json::json!([
+                "automated",
                 "profiles",
                 "tunnel",
                 "weights",
@@ -1838,6 +1861,42 @@ mod tests {
         let more = r.snapshot_json(late);
         assert_eq!(*more, serde_json::to_string(&r.snapshot(late)).unwrap());
         assert_ne!(offline, more);
+    }
+
+    #[test]
+    fn the_servers_automated_tag_is_the_one_listed() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = report(&["s1"]);
+        rep.sessions[0].automated = Some(Automated::default());
+        r.report("a", rep, t0);
+        assert_eq!(r.snapshot(t0).sessions[0].info.automated, None);
+        let tag = Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        };
+        r.set_automated("s1", Some(tag.clone()));
+        assert_eq!(r.automated("s1"), Some(&tag));
+        assert_eq!(r.snapshot(t0).sessions[0].info.automated, Some(tag.clone()));
+        let late = t0 + Duration::from_secs(16);
+        assert_eq!(
+            r.snapshot(late).offline_sessions[0].info.automated,
+            Some(tag)
+        );
+    }
+
+    #[test]
+    fn automated_tagging_changes_the_snapshot_json() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", report(&["s1"]), t0);
+        let before = r.snapshot_json(t0);
+        assert!(!before.contains(r#""automated":"#), "omitted when untagged");
+        r.set_automated("s1", Some(Automated::default()));
+        let tagged = r.snapshot_json(t0);
+        assert!(tagged.contains(r#""automated":{}"#), "{tagged}");
+        r.set_automated("s1", None);
+        assert_eq!(*r.snapshot_json(t0), *before);
     }
 
     #[test]

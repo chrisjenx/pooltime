@@ -5,6 +5,7 @@ import dev.pooltime.core.net.ApiError
 import dev.pooltime.core.net.FleetApi
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.Automated
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.FleetSession
@@ -211,6 +212,8 @@ class SessionsRepository(
     suspend fun stopSession(id: String) = optimistic(id, { it.copy(state = SessionState.Stopped, status = null, finishedAt = clock()) }) { it.stop(id) }
     suspend fun removeSession(id: String) = optimistic(id, { null }) { it.remove(id) }
     suspend fun pin(id: String, pinned: Boolean) = optimistic(id, { it.copy(pinned = pinned) }) { it.pin(id, pinned) }
+    suspend fun setAutomated(id: String, automated: Boolean) =
+        optimistic(id, { it.copy(automated = if (automated) it.automated ?: Automated() else null) }) { it.setAutomated(id, automated) }
     suspend fun rename(id: String, name: String) = optimistic(id, { it.copy(name = name.trim()) }) { it.rename(id, name) }
 
     /** A reply moves a waiting session back to work at once (what Claude Code does with it). */

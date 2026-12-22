@@ -5,6 +5,7 @@ import dev.pooltime.core.model.modelPill
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.sessions.ProfileCount
@@ -17,6 +18,8 @@ import dev.pooltime.core.sessions.showsSwitcher
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.Counts
 import dev.pooltime.core.sessions.Filter
+import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.groupKey
 import dev.pooltime.core.sessions.Section
 import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.counts
@@ -72,12 +75,16 @@ data class SessionsUi(
     val offline: Map<String, OfflineMark> = emptyMap(),
     /** Model pills of rows whose model is off their profile's default ([modelPill]), by session id. */
     val modelPills: Map<String, String> = emptyMap(),
+    /** The server keeps automated tags, so rows offer to set them. */
+    val canAutomate: Boolean = false,
 )
+
+private val AUTOMATED_KEY = groupKey(Group.Automated)
 
 private data class ListPrefs(
     val mode: ViewMode = ViewMode.State,
     val query: String = "",
-    val collapsed: Set<String> = emptySet(),
+    val collapsed: Set<String> = setOf(AUTOMATED_KEY),
     val refreshing: Boolean = false,
 )
 
@@ -109,6 +116,8 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
         val secs = freeze(shown, fresh, frozen = hold && key == shownFor)
         shown = secs
         shownFor = key
+        // A search looks inside the Automated group, folded or not.
+        val folds = if (Filter.parse(p.query).isEmpty) p.collapsed else p.collapsed - AUTOMATED_KEY
         SessionsUi(
             sections = secs,
             counts = snap?.let(::counts) ?: Counts(),
@@ -117,7 +126,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             loaded = snap != null,
             mode = p.mode,
             query = p.query,
-            collapsed = p.collapsed,
+            collapsed = folds,
             refreshing = p.refreshing,
             machinesOnline = snap?.machines?.count { it.online } ?: 0,
             machinesTotal = snap?.machines?.size ?: 0,
@@ -129,6 +138,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             tagRows = filter == ProfileFilter.All && showsSwitcher(profiles),
             offline = offlineMarks(snap),
             modelPills = snap?.let { sn -> secs.flatMap { it.sessions }.mapNotNull { s -> modelPill(s, sn)?.let { s.sessionId to it } }.toMap() }.orEmpty(),
+            canAutomate = ServerCapability.AUTOMATED in all?.serverCapabilities.orEmpty(),
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 
@@ -223,6 +233,11 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
 
     fun togglePin(s: FleetSession) {
         if (!refused(s)) act(if (s.pinned) "Unpinned ${s.name}" else "Pinned ${s.name}") { repo.pin(s.sessionId, !s.pinned) }
+    }
+
+    fun toggleAutomated(s: FleetSession) {
+        val on = s.automated == null
+        if (!refused(s)) act(if (on) "Marked ${s.name} automated" else "${s.name} is yours again") { repo.setAutomated(s.sessionId, on) }
     }
 
     fun stop(s: FleetSession) {

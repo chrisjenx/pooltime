@@ -280,6 +280,45 @@ impl ClaudeCli {
         self.remove(&job_id).await
     }
 
+    /// [`ClaudeCli::remove_session`], only if the session is finished now and has been since
+    /// `finished_at`: one woken up, or sent a message, since whoever asked last looked stays.
+    /// `Some`: why Claude Code itself refused.
+    pub async fn remove_finished_session(
+        &self,
+        session_id: &str,
+        finished_at: u64,
+    ) -> Result<Option<String>> {
+        let not_finished = || anyhow::anyhow!(crate::fleet::proto::NOT_FINISHED);
+        let canonical = self.canonical_id(session_id).await;
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        let _turn = super::lock::wait(&canonical).await?;
+        // A move may have begun while this waited.
+        super::lock::refuse_if_moving(&[session_id, &canonical])?;
+        // A reply's restart outlives its hold on the lock.
+        if super::lock::is_restarting(&canonical) {
+            return Err(not_finished());
+        }
+        let rows = self.list_without_prs().await?;
+        let row = rows
+            .iter()
+            .find(|r| r.session_id == canonical || r.session_id == session_id)
+            .filter(|r| r.finished() && !r.pinned && r.finished_at == Some(finished_at))
+            .ok_or_else(not_finished)?;
+        if !valid_job_id(&row.job_id) {
+            bail!("invalid job id");
+        }
+        let (dir, job_id) = (self.resolved_config_dir(), row.job_id.clone());
+        let job = tokio::task::spawn_blocking(move || super::state::read(&dir, &job_id)).await?;
+        if job.is_some_and(|j| j.queued_prompt) {
+            return Err(not_finished());
+        }
+        let out = self
+            .run_capture(&["rm", &row.job_id], None, super::CLI_TIMEOUT)
+            .await?;
+        let said = || crate::fleet::agent::moves::said(&out.stderr, &out.stdout);
+        Ok((!out.status.success()).then(said))
+    }
+
     /// Pin or unpin the session's job in Claude Code's `jobs/pins.json`.
     pub async fn pin_session(&self, session_id: &str, pinned: bool) -> Result<()> {
         let job_id = self.job_id_for_session(session_id).await?;
@@ -682,7 +721,7 @@ mod tests {
 case "$1" in
   agents) if [ -f "$FAKE_DIR/hidden" ]; then n=$(cat "$FAKE_DIR/hidden"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$FAKE_DIR/hidden"; echo '[]'; exit 0; fi; fi; cat "$FAKE_DIR/agents.json" ;;
   --bg) printf 'backgrounded · e32fa35d · placed-by-server\n  claude agents ...\n' ;;
-  stop|rm) [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
+  stop|rm) [ -f "$FAKE_DIR/refuse" ] && { echo "kept: 1 unpushed commit"; exit 1; }; [ "$2" = "boom" ] && { echo "no such job" >&2; exit 3; }; true ;;
   respawn) [ -n "$SLOW_RESPAWN" ] && sleep "$SLOW_RESPAWN"; echo "$2" >> "$FAKE_DIR/respawned" ;;
 esac
 "#,
@@ -839,6 +878,102 @@ esac
         )
         .unwrap();
         fake
+    }
+
+    /// A fake whose only session finished at 1000.
+    fn fake_done(sid: &str) -> Fake {
+        let fake = fake_with_session(sid);
+        let agents = fake.dir.path().join("agents.json");
+        let done = std::fs::read_to_string(&agents).unwrap();
+        std::fs::write(&agents, done.replace("working", "done")).unwrap();
+        write_job(&fake, r#"{"updatedAt":"1970-01-01T00:00:01Z"}"#);
+        fake
+    }
+
+    fn write_job(fake: &Fake, state: &str) {
+        let dir = fake.cli().resolved_config_dir().join("jobs/e32fa35d");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), state).unwrap();
+    }
+
+    async fn not_finished(fake: &Fake, sid: &str) {
+        let e = fake
+            .cli()
+            .remove_finished_session(sid, 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_string(), crate::fleet::proto::NOT_FINISHED);
+        assert!(!fake.calls().iter().any(|c| c.contains("|rm ")));
+    }
+
+    #[tokio::test]
+    async fn remove_finished_removes_one_as_the_server_saw_it() {
+        let sid = "e32fa35d-7777-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        let r = fake.cli().remove_finished_session(sid, 1000).await.unwrap();
+        assert_eq!(r, None);
+        assert!(fake.calls().last().unwrap().ends_with("|rm e32fa35d"));
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_at_work_or_not_listed() {
+        let sid = "e32fa35d-7778-2222-3333-444444444444";
+        not_finished(&fake_with_session(sid), sid).await;
+        not_finished(&fake_done(sid), "e32fa35d-8888-2222-3333-444444444444").await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_that_finished_again() {
+        let sid = "e32fa35d-7781-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        write_job(&fake, r#"{"updatedAt":"1970-01-01T00:00:02Z"}"#);
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_with_a_message_queued() {
+        let sid = "e32fa35d-7782-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        write_job(
+            &fake,
+            r#"{"updatedAt":"1970-01-01T00:00:01Z","queuedPrompt":"wrap up"}"#,
+        );
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_being_restarted() {
+        let sid = "e32fa35d-7783-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        let _restart = super::super::lock::restarting(sid);
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
+    async fn remove_finished_leaves_one_whose_move_began_while_it_waited() {
+        let sid = "e32fa35d-7779-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        let cli = fake.cli();
+        let turn = super::super::lock::wait(sid).await.unwrap();
+        let task = tokio::spawn(async move { cli.remove_finished_session(sid, 1000).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        super::super::lock::set_moving(sid, "mini-1");
+        drop(turn);
+        let r = task.await.unwrap();
+        super::super::lock::clear_moving(sid);
+        assert!(r.unwrap_err().to_string().contains("being moved"));
+        assert!(!fake.calls().iter().any(|c| c.contains("|rm ")));
+    }
+
+    #[tokio::test]
+    async fn remove_finished_tells_a_refusal_from_a_failure() {
+        let sid = "e32fa35d-7780-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        std::fs::write(fake.dir.path().join("refuse"), "").unwrap();
+        let r = fake.cli().remove_finished_session(sid, 1000).await.unwrap();
+        assert_eq!(r.as_deref(), Some("kept: 1 unpushed commit"));
+        std::fs::remove_file(fake.dir.path().join("agents.json")).unwrap();
+        assert!(fake.cli().remove_finished_session(sid, 1000).await.is_err());
     }
 
     #[tokio::test]

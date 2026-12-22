@@ -2,6 +2,7 @@ package dev.pooltime.core
 
 import dev.pooltime.core.proto.Activity
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.Automated
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PrInfo
@@ -20,6 +21,7 @@ import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.activityLabel
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.counts
+import dev.pooltime.core.sessions.inside
 import dev.pooltime.core.sessions.pickRepo
 import dev.pooltime.core.sessions.prTone
 import dev.pooltime.core.sessions.pulses
@@ -43,6 +45,58 @@ class SessionListTest {
     private fun snap(vararg s: FleetSession) = Snapshot(sessions = s.toList())
 
     private fun names(secs: List<Section>) = secs.flatMap { listOf("# ${it.title}") + it.sessions.map { s -> s.name } }
+
+    private fun auto(name: String, state: SessionState) = sess(name, state, 1).copy(automated = Automated())
+
+    @Test
+    fun aTaggedSessionWaitingForInputListsUnderAutomated() {
+        val s = snap(
+            auto("asks", SessionState.Blocked),
+            sess("mine", SessionState.Blocked, 1),
+            auto("pinned", SessionState.Working).copy(pinned = true),
+        ).copy(offlineSessions = listOf(auto("off", SessionState.Working).copy(offlineSince = 1)))
+        assertEquals(
+            listOf("# Pinned", "pinned", "# Needs input", "mine", "# Automated", "asks", "# Offline", "off"),
+            names(sections(s)),
+        )
+    }
+
+    @Test
+    fun automatedIsOneGroupInTheFolderViewToo() {
+        val s = snap(
+            auto("worker", SessionState.Working).copy(projectDir = "/z/app"),
+            auto("other", SessionState.Done).copy(projectDir = "/a/lib"),
+            sess("mine", SessionState.Working, 1).copy(projectDir = "/z/app"),
+        )
+        val got = names(sections(s, mode = ViewMode.Folder))
+        assertEquals(listOf("# /z/app", "mine", "# Automated"), got.take(3))
+        assertEquals(5, got.size)
+    }
+
+    @Test
+    fun countsLeaveAutomatedOut() {
+        val c = counts(snap(auto("a", SessionState.Blocked), auto("b", SessionState.Done), sess("mine", SessionState.Working, 1)))
+        assertEquals(Counts(working = 1, automated = 2), c)
+    }
+
+    @Test
+    fun theAutomatedHeaderSaysWhatIsInside() {
+        val rows = listOf(
+            auto("a", SessionState.Blocked),
+            auto("b", SessionState.Working),
+            auto("c", SessionState.Working),
+            auto("d", SessionState.Done),
+        )
+        assertEquals("1 waiting · 2 working · 1 completed", inside(rows))
+    }
+
+    @Test
+    fun anAutomatedRowsSummarySaysWhatHoldsIt() {
+        val s = auto("a", SessionState.Done).copy(detail = "asked in the thread")
+        assertEquals("asked in the thread", summary(s))
+        assertEquals("waiting on chat · asked in the thread", summary(s.copy(automated = Automated(waitingOn = "chat"))))
+        assertEquals("not removed: unpushed commits · asked in the thread", summary(s.copy(automated = Automated(kept = "unpushed commits"))))
+    }
 
     @Test
     fun groupsAreOrderedAndNewestFirst() {

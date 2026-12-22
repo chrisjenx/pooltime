@@ -64,6 +64,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.repo.Link
+import dev.pooltime.core.sessions.inside
+import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.ViewMode
 import dev.pooltime.core.sessions.age
 import dev.pooltime.core.sessions.prsOf
@@ -378,6 +380,7 @@ private fun Counts(ui: SessionsUi, modifier: Modifier) {
         if (ui.counts.idle > 0) Pill("${ui.counts.idle} idle", c.muted)
         if (ui.counts.completed > 0) Pill("${ui.counts.completed} done", c.muted)
         if (ui.counts.scheduled > 0) Pill("↻ ${ui.counts.scheduled} scheduled", c.done)
+        if (ui.counts.automated > 0) Pill("${ui.counts.automated} automated", c.muted)
     }
 }
 
@@ -421,7 +424,18 @@ private fun SessionList(ui: SessionsUi, now: Long, selectedId: String?, onOpen: 
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text(sec.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(sec.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = if (sec.group == Group.Automated) Modifier else Modifier.weight(1f))
+                    if (sec.group == Group.Automated) {
+                        // What is inside, since it starts folded.
+                        Text(
+                            inside(sec.sessions),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp).weight(1f),
+                        )
+                    }
                     Text("${sec.sessions.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -556,6 +570,12 @@ private fun SessionRow(
                 menu = false
                 vm.togglePin(s)
             })
+            if (vm.ui.value.canAutomate) {
+                DropdownMenuItem(text = { Text(if (s.automated == null) "Mark automated" else "Not automated") }, onClick = {
+                    menu = false
+                    vm.toggleAutomated(s)
+                })
+            }
             DropdownMenuItem(text = { Text("Stop") }, onClick = {
                 menu = false
                 vm.stop(s)

@@ -105,6 +105,7 @@ fn capabilities(cfg: &AgentConfig, cc_version: Option<&str>) -> Vec<String> {
         capability::HOME_FOLDER,
         capability::SESSION_MODEL,
         capability::RESPAWN,
+        capability::REMOVE_FINISHED,
     ]
     .map(String::from)
     .to_vec();
@@ -440,6 +441,7 @@ mod tests {
             "home_folder",
             "session_model",
             "respawn",
+            "remove_finished",
             "tunnel",
             "uploads",
             "attach",

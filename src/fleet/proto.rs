@@ -118,6 +118,8 @@ pub mod capability {
     /// Respawns sessions on the installed Claude Code ([`super::Command::Respawn`]) and reports
     /// [`super::SessionInfo::claude`].
     pub const RESPAWN: &str = "respawn";
+    /// Removes a session only while it is finished ([`super::Command::RemoveFinished`]).
+    pub const REMOVE_FINISHED: &str = "remove_finished";
     /// Runs an SSH server for shells another fleet machine or the admin view opens through the
     /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
     /// `[shell] enabled = false`. A machine asking for a shell must list it too.
@@ -643,6 +645,10 @@ pub struct SessionInfo {
     /// The Claude Code the running session is on (agents with [`capability::RESPAWN`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeInfo>,
+    /// Set on a session tagged automated (started by a schedule or another session, not by the
+    /// owner). The server's to say: what an agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automated: Option<Automated>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -650,6 +656,27 @@ pub struct SessionInfo {
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The answer to a [`Command::RemoveFinished`] for a session at work again.
+pub const NOT_FINISHED: &str = "the session is not finished any more";
+
+impl SessionInfo {
+    /// Done or stopped (not failed), with nothing running, scheduled or asked.
+    pub fn finished(&self) -> bool {
+        matches!(self.state, SessionState::Done | SessionState::Stopped)
+            && !matches!(
+                self.status,
+                Some(SessionStatus::Busy | SessionStatus::Waiting)
+            )
+            && self.needs.is_none()
+            && !self.activity.as_ref().is_some_and(|a| {
+                matches!(
+                    a.kind,
+                    ActivityKind::Active | ActivityKind::Background | ActivityKind::Scheduled
+                )
+            })
+    }
 }
 
 impl Default for SessionInfo {
@@ -691,10 +718,27 @@ impl Default for SessionInfo {
             cleaned: None,
             model_info: None,
             claude: None,
+            automated: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
     }
+}
+
+/// An automated session's tag ([`SessionInfo::automated`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Automated {
+    /// Where the answer it ended its turn to wait for comes from (`chat`): not removed until
+    /// the session clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    /// Why Claude Code refused to remove it once it had finished; it stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+    /// It has had a repeating schedule: never removed, even once the schedule is gone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub repeats: bool,
 }
 
 /// The Claude Code a running session is on ([`SessionInfo::claude`]).
@@ -1006,6 +1050,9 @@ pub struct Snapshot {
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
 pub mod server_capability {
+    /// Keeps the automated tag of sessions ([`SessionInfo::automated`],
+    /// `POST /fleet/v1/sessions/{id}/automated`).
+    pub const AUTOMATED: &str = "automated";
     /// Forwards a dispatch's `profile` to the agent (an older server drops it, and the
     /// session would start in the machine's default profile).
     pub const PROFILES: &str = "profiles";
@@ -2636,6 +2683,13 @@ pub enum Command {
     Remove {
         session_id: String,
     },
+    /// Remove the session only if it is still finished ([`SessionInfo::finished`]) when the agent
+    /// looks, and finished when the server saw it finish ([`SessionInfo::finished_at`]), else
+    /// answer [`NOT_FINISHED`]: the server's own removal of automated sessions.
+    RemoveFinished {
+        session_id: String,
+        finished_at: u64,
+    },
     Pin {
         session_id: String,
         pinned: bool,
@@ -2979,6 +3033,7 @@ impl Command {
             Command::Dispatch { .. } => Some(capability::DISPATCH),
             Command::Stop { .. } => Some(capability::STOP),
             Command::Remove { .. } => Some(capability::REMOVE),
+            Command::RemoveFinished { .. } => Some(capability::REMOVE_FINISHED),
             Command::Pin { .. } => Some(capability::PIN),
             Command::Rename { .. } => Some(capability::RENAME),
             Command::SetOrder { .. } => Some(capability::ORDER),
@@ -3105,6 +3160,10 @@ pub struct CommandResult {
     /// server may start the session on another machine. Older agents leave it out.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub clone_failed: bool,
+    /// A [`Command::RemoveFinished`] that `claude rm` itself refused (commits on no remote), not
+    /// one that couldn't be tried.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// A dispatch's `client_ref`: 1-64 ASCII letters, digits, `-` or `_`.

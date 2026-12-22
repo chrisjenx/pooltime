@@ -154,7 +154,9 @@ pool's host).
   again every 30 seconds; profiles are on the relay only while it listens. Sessions started on the relay
   while it listened keep its URL, and if another program takes the port meanwhile, they send it
   their pool key: give one of the agents another `port`.
-- **The agent is now on the inference path.** While it restarts (an update takes a few seconds)
+- **The agent is now on the inference path.** Before it restarts for an update, it lets the
+  answers it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
+  new requests wait in the relay meanwhile. While it restarts (a few seconds)
   Claude Code's requests fail to connect and Claude Code retries them. `pooltime agent service
   uninstall` points the profiles on the relay back at the pool's own URL, and so does an agent
   about to restart onto an older pooltime (a fleet pinned to an older version), which may not
@@ -628,13 +630,20 @@ all profiles, then each profile the fleet knows, then all again.
 `Ctrl+S` cycles through three screens:
 
 - **State**: Pinned, Needs input, Working, Completed, Idle, Scheduled (see
-  [What a session is doing](#what-a-session-is-doing)).
+  [What a session is doing](#what-a-session-is-doing)), then Automated.
 - **Folder**: sessions grouped by project across machines, oldest first, as `claude agents` groups
   by folder.
 - **Machines**: each machine's load, available memory (cached files count as free), "memory pressure"
   in amber while the machine is short of memory, free disk, Claude Code and pooltime versions, session
   counts, worktrees (how many are safe to remove, how many hold unsaved work), recent cleanups and
   the state of its shared Claude files. `Esc` goes back to the list. You can still type a task here.
+
+Sessions tagged [automated](#automated-sessions-fleet_tag) list in one Automated group, after the
+others and folded at first, in the State and Folder screens. They stay there while they wait for an
+answer, since it comes from elsewhere. The folded header says what is inside (`Automated 9 · 2 waiting ·
+5 working · 2 completed`), the counts at the top leave them out (`9 automated`), and a search shows
+matches inside it. `Alt+A` tags the selected session, or makes a tagged one yours again. Pinned ones
+stay under Pinned, and those on an offline machine under Offline. The header offers no "remove all".
 
 ### What a session is doing
 
@@ -687,6 +696,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
+| `Alt+A` | mark the session automated, or yours again |
 | `Ctrl+L` | respawn the session on its machine's installed Claude Code ([Sessions on an older Claude Code](#sessions-on-an-older-claude-code)) |
 | `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
@@ -1753,7 +1763,8 @@ file in the checkout. Deploy's keys are shared by name, so before the session is
 the source reads Deploy itself: every key of every such env file must be there with the same
 value as here. A key that is missing or different refuses the move up front, naming the files
 and keys (never a value): save them in Deploy as they are here (`pooltime secrets add Deploy
---env <file>:<keys>` in the session's checkout), or add a line `-<file>` to `.pooltime/move`
+--env <file>:<keys>` in the session's checkout; it adds the missing ones, and exits 1 naming those
+Deploy holds with a different value, which you change in Bitwarden), or add a line `-<file>` to `.pooltime/move`
 at the checkout's top to move without it (it stays on the source, listed). `--check` lists those env files and keys.
 
 The check measures what would go against the target's free disk and the transport's limit; when
@@ -3092,8 +3103,11 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
 - **Every machine's agent** is asked to update now (for 30 minutes after the command): it doesn't
   wait for session turns (sessions keep running; only a command changing sessions still holds it
   for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
-  Restarting an agent does cut its open port tunnels, uploads in flight and transcript watches,
-  and the fleet server's restart briefly breaks brokered MCP calls.
+  Before it restarts, an agent lets the answers its inference relay carries finish (up to 5
+  minutes; new requests wait meanwhile). Restarting an agent does cut its open port tunnels,
+  `pooltime ssh` connections (an `rsync` or `scp` over one stops: use `rsync --partial`
+  for large files, so running it again carries on), uploads in flight and transcript watches; the fleet server's restart cuts every
+  tunnel and ssh connection and briefly breaks brokered MCP calls.
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
@@ -3154,6 +3168,10 @@ whenever the server's target changes, and every hour:
   minutes. It looks again just before the restart too: a turn that started during the install
   holds the restart (the new binary stays installed). After 6 hours of waiting it goes ahead
   anyway: restarting the agent never stops a session.
+- **Not mid-answer.** Last, it lets the answers its inference relay still carries finish (a
+  subagent's, or any session's after `pooltime fleet update`), for up to 5 minutes. New requests
+  wait in the relay until the agent has restarted. A command or a move that starts meanwhile puts
+  the restart off, and the waiting requests go on.
 - **One at a time.** Whatever replaces the binary (an agent, `server self-update`) holds
   `.pooltime.update.lock` beside it (in the fleet dir when that folder can't hold it) through the
   install, the pool move and any rollback; a second updater waits for its next check. Leftover
@@ -4492,7 +4510,7 @@ including ones that run without prompts. See the trust note below.
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, and `fleet_move` (below). Files and apps go between machines over SSH
+tools, and `fleet_move` and `fleet_tag` (below). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.
@@ -4502,7 +4520,8 @@ a call to one answers with that pointer.
 - `fleet_start`: starts a session. The tool and the fleet rule tell sessions that when you say a
   new, different or separate session you mean this, and that a subagent, subworker or background
   agent is one inside the session you are talking to. `prompt` is required, and `project` or `folder: true`; `name`,
-  `machine` and `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's
+  `machine`, `model`, `automated` and `started_by` are optional (the last two:
+  [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
@@ -4518,6 +4537,41 @@ a call to one answers with that pointer.
 Both take `session`: the session id `fleet_start` answered, its job id, or its exact name (when
 only one session has it). This lets a session clean up after the ones it started, for example
 removing a helper once its pull request is merged.
+
+### Automated sessions: `fleet_tag`
+
+A session that runs on a schedule and the sessions it starts can be tagged automated, so they list
+apart from yours. Nothing is guessed: a session nobody tagged is yours. A session is tagged by:
+
+- `fleet_tag { session, automated, waiting_on }`: tags any session in the same profile, the caller
+  included (`automated: false` untags it). `session` is its id, job id or exact name; one just
+  started with `claude --bg` is waited for, up to 15 seconds, until its machine lists it.
+  `waiting_on` alone tags nothing: it only changes a session that is tagged already.
+- `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
+- a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
+
+A session you untag from a view stays yours: `fleet_tag` can't tag it again, only a view can.
+
+`waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
+session sets it before it waits and clears it (`""`) once answered.
+
+The server removes a tagged session (`claude rm`) once it has been done or stopped for 30 minutes
+with nothing keeping it. The 30 minutes start again when something did (a hold cleared, a pin taken
+off, a pull request merged, a tag set long after it finished) and when the fleet server restarts.
+It stays while it is pinned, moving, asking something, waiting on something, running or scheduled
+work, or has a pull request that is open or can't be looked up. A failed session stays, and so does
+one that has had a repeating schedule (the one that starts the others), even once that schedule is
+gone. A loop that sets its own next wake-up counts as one. The machine looks again right before it
+removes one, so a session just woken up, sent a message or finished again since stays. When Claude
+Code refuses (commits on no remote), the session stays and says why; it is tried again only after it
+has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
+later. Only machines on this version or later are asked.
+
+Tagged sessions send no phone pushes, and the Assistant leaves them alone: it doesn't look at them,
+answer them or count them under "need you".
+
+The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
+tag of a session no machine has listed for 90 days is forgotten.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 

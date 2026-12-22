@@ -8,10 +8,15 @@
 //! keys of the checkout's env files missing from Deploy asks the owner to run on the source
 //! machine (`--env`), and what a session runs on the owner's laptop through the tunnel to add a key the owner said yes to.
 //!
+//! A key is a Login whose password is its value; a value too long for a password
+//! ([`PASSWORD_MAX`]) is a Secure Note marked as a key ([`KEY_NOTE_FIELD`]), and one too long for
+//! that ([`NOTE_MAX`]) is refused before Bitwarden is unlocked.
+//!
 //! Values go to `bw` only on its stdin (base64 JSON, as `bw encode` makes), never on argv; what
 //! `bw` prints back (the new item, value included) is never shown. An item already in the
 //! collection under the same name is left as it is; when its value differs from the one given,
-//! that is said, by name only (the two are compared by hash, in memory).
+//! that is said, by name only (the two are compared by hash, in memory), and `add` fails once the
+//! rest is added.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
@@ -24,7 +29,46 @@ use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{envfile, file_item_name, valid_name, Secret, FILE_ITEM_MAX};
+use super::bw::{Item, NoValue, CHECKBOX_FIELD, LOGIN, SECURE_NOTE, VALUE_FIELDS};
+use super::{
+    envfile, file_item_name, valid_name, Secret, FILE_ITEM_MAX, FILE_PREFIX, KEY_NOTE_FIELD,
+};
+
+/// The length of `plain` bytes as Bitwarden sends them for an organization's item
+/// (AES-256-CBC with HMAC-SHA256): `2.<IV>|<ciphertext>|<MAC>`, each part in padded base64, the
+/// ciphertext padded to the next 16 bytes (a whole block more when it ends on one).
+const fn encrypted_len(plain: usize) -> usize {
+    const fn base64_len(bytes: usize) -> usize {
+        bytes.div_ceil(3) * 4
+    }
+    let ciphertext = (plain / 16 + 1) * 16;
+    "2.".len() + base64_len(16) + 1 + base64_len(ciphertext) + 1 + base64_len(32)
+}
+
+/// The most bytes whose encrypted form is at most `max` characters.
+const fn longest_plain(max: usize) -> usize {
+    let mut plain = 0;
+    while encrypted_len(plain + 1) <= max {
+        plain += 1;
+    }
+    plain
+}
+
+/// The longest value, in bytes, a Login's password holds: Bitwarden's server takes 5,000
+/// encrypted characters (`EncryptedStringLength` on `CipherLoginModel.Password`; a custom
+/// field's value has the same limit).
+pub(crate) const PASSWORD_MAX: usize = longest_plain(5_000);
+
+/// The longest value, in bytes, a Secure Note holds: 10,000 encrypted characters
+/// (`EncryptedStringLength` on `CipherRequestModel.Notes`).
+pub(crate) const NOTE_MAX: usize = longest_plain(10_000);
+
+/// The most of `bw`'s complaint shown, and of what Bitwarden's server says was wrong.
+const COMPLAINT_MAX: usize = 200;
+const VALIDATION_MAX: usize = 500;
+
+/// The shortest unbroken run of characters masked in `bw`'s complaint ([`mask_runs`]).
+const RUN_MAX: usize = 40;
 
 /// How long one `bw` step may take.
 const STEP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -92,32 +136,6 @@ struct Collection {
     name: String,
     #[serde(default, rename = "organizationId")]
     organization_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct FieldName {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    value: Option<Secret>,
-}
-
-/// An item's names, and its values only to compare (never shown or kept).
-#[derive(Deserialize)]
-struct ItemNames {
-    name: String,
-    #[serde(default)]
-    fields: Option<Vec<FieldName>>,
-    #[serde(default)]
-    login: Option<LoginValue>,
-    #[serde(default)]
-    notes: Option<Secret>,
-}
-
-#[derive(Deserialize)]
-struct LoginValue {
-    #[serde(default)]
-    password: Option<Secret>,
 }
 
 /// A value's hash as values are compared (trimmed), in memory only.
@@ -664,22 +682,13 @@ impl OwnerBw {
         if out.ok {
             return Ok(out.stdout);
         }
-        let mut line = out
-            .stderr
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .to_owned();
-        for v in known
+        let secrets: Vec<&str> = known
             .iter()
-            .chain([&self.session.expose()])
+            .copied()
+            .chain([self.session.expose()])
             .filter(|v| !v.is_empty())
-        {
-            line = line.replace(v, "<redacted>");
-        }
-        let line = crate::redact::redact(&line, "***");
-        let line: String = line.chars().take(200).collect();
+            .collect();
+        let line = complaint(&out.stderr, &secrets);
         let step = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         if line.is_empty() {
             bail!("bw {step} failed");
@@ -697,6 +706,96 @@ impl OwnerBw {
     }
 }
 
+/// `text` with every run of [`RUN_MAX`] or more characters without white space masked: a value in
+/// an encoding not looked for, or a piece of one. Of a run, the names of the fields Bitwarden's
+/// server complains of (`"Cipher.Fields[0].Value":`) stay: JSON without spaces is one run. Done
+/// before anything is cut, so a cut never leaves a shorter piece.
+fn mask_runs(text: &str) -> String {
+    // `Cipher.Fields[0].Value`: words, each perhaps with an index.
+    let field = |s: &str| {
+        s.len() < RUN_MAX
+            && s.split('.').all(|part| {
+                let word = part.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+                let index = word.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
+                word.len() < part.len()
+                    && (word.is_empty()
+                        || index.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+            })
+    };
+    text.split_inclusive(char::is_whitespace)
+        .map(|part| {
+            let run = part.trim_end();
+            if run.chars().count() < RUN_MAX {
+                return part.to_owned();
+            }
+            let mut out = String::from("***");
+            let quoted: Vec<&str> = run.split('"').collect();
+            for w in quoted[1..].windows(2) {
+                if w[1].starts_with(':') && field(w[0]) {
+                    out.push_str(&format!("\"{}\":***", w[0]));
+                }
+            }
+            out + &part[run.len()..]
+        })
+        .collect()
+}
+
+/// `text` without the values `secrets` (as they are, and as JSON has them), credential shapes and
+/// unbroken runs ([`mask_runs`]).
+fn clean(text: &str, secrets: &[&str]) -> String {
+    let mut text = text.to_owned();
+    for v in secrets {
+        let json = json!(v).to_string();
+        text = text.replace(&json[1..json.len() - 1], "<redacted>");
+        text = text.replace(v, "<redacted>");
+    }
+    mask_runs(&crate::redact::redact(&text, "***"))
+}
+
+/// The answer of Bitwarden's server to a request it refuses.
+#[derive(Deserialize)]
+struct Refusal {
+    message: String,
+    /// The fields it complains of, and what is wrong with each.
+    #[serde(default, rename = "validationErrors")]
+    errors: Option<BTreeMap<String, Vec<String>>>,
+}
+
+/// What of `text` (`bw`'s stderr) is shown, without `secrets` ([`clean`]): its first line, cut
+/// short; when it holds a [`Refusal`], what that says instead of the JSON, whose useful part
+/// comes late.
+fn complaint(text: &str, secrets: &[&str]) -> String {
+    let cut = |s: &str, max: usize| s.chars().take(max).collect::<String>();
+    let refusal = text.find('{').and_then(|at| {
+        // The one JSON value there; what follows it isn't read.
+        let mut json = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Refusal>();
+        Some((text[..at].trim(), json.next()?.ok()?))
+    });
+    if let Some((before, refusal)) = refusal {
+        let errors: Vec<String> = refusal
+            .errors
+            .iter()
+            .flatten()
+            .map(|(field, why)| {
+                let why = clean(&why.join(" "), secrets);
+                format!("{}: {why}", clean(field, secrets))
+            })
+            .collect();
+        let why = if errors.is_empty() {
+            clean(&refusal.message, secrets)
+        } else {
+            errors.join("; ")
+        };
+        let before = cut(&clean(before, secrets), COMPLAINT_MAX);
+        return format!("{before} {}", cut(&why, VALIDATION_MAX))
+            .trim()
+            .to_owned();
+    }
+    let text = clean(text, secrets);
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty());
+    cut(first.unwrap_or(""), COMPLAINT_MAX)
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
     let c = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     c(a) == c(b)
@@ -708,7 +807,8 @@ pub struct Entry {
     name: String,
     /// What the owner is told it is.
     shown: String,
-    /// A Login's password, or a Secure Note's notes (a file's bytes in base64).
+    /// A Login's password, or a Secure Note's notes: a value over [`PASSWORD_MAX`], or a file's
+    /// bytes in base64.
     value: Secret,
     file: bool,
 }
@@ -870,6 +970,16 @@ pub fn entries(spec: &Spec, home: &Path, values: Values) -> Result<Vec<Entry>> {
             });
         }
     }
+    if let Some((e, n)) = entries
+        .iter()
+        .map(|e| (e, e.value.expose().len()))
+        .find(|(_, n)| *n > NOTE_MAX)
+    {
+        bail!(
+            "{} is {n} bytes long, over the {NOTE_MAX} a Bitwarden item holds: nothing added",
+            e.shown
+        );
+    }
     let mut seen = BTreeMap::new();
     for e in &entries {
         if seen.insert(e.name.clone(), ()).is_some() {
@@ -879,7 +989,23 @@ pub fn entries(spec: &Spec, home: &Path, values: Values) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Adds each of `entries` the collection lacks. Says what it did, by name only.
+/// Why an item no machine reads as a key isn't one, and how to make it one.
+fn not_usable(why: NoValue) -> String {
+    match why {
+        NoValue::Unmarked => format!(
+            "it is a note not marked as a key (when its text is the value, give it a checkbox \
+             field named {KEY_NOTE_FIELD:?}, ticked"
+        ),
+        NoValue::Empty => "it is empty (put the value in it".into(),
+        NoValue::LineBreak => {
+            "its text has a line break inside (make it the value on one line".into()
+        }
+        NoValue::OtherType => "it is neither a Login nor a Secure Note (make a Login of it".into(),
+    }
+}
+
+/// Adds each of `entries` the collection lacks. Says what it did, by name only. An error, once
+/// the rest is added, when one was not and the collection doesn't hold the same value.
 pub fn put(
     owner: &OwnerBw,
     collection: &str,
@@ -900,59 +1026,82 @@ pub fn put(
         .organization_id
         .clone()
         .ok_or_else(|| anyhow!("the {collection} collection belongs to no organization"))?;
-    let items: Vec<ItemNames> = serde_json::from_str(
+    let items: Vec<Item> = serde_json::from_str(
         owner
             .step(&["list", "items", "--collectionid", &col.id], None, &[])?
             .trim(),
     )
     .map_err(|_| anyhow!("bw list items printed something unexpected"))?;
-    // Each name there, with the hash of its value (an item's password or notes, a field's
-    // value).
-    let mut have: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    // Each key and file there, with the hash of its value, as machines read them.
+    let mut have: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    // The names of items no machine reads as what they are named, and why.
+    let mut unusable: BTreeMap<&str, NoValue> = BTreeMap::new();
     for i in &items {
-        let value = i
-            .login
-            .as_ref()
-            .and_then(|l| l.password.as_ref())
-            .or(i.notes.as_ref())
-            .map(|v| digest(v.expose()));
-        have.entry(i.name.clone()).or_insert(value);
+        let own = if i.name.starts_with(FILE_PREFIX) {
+            let notes = i.notes.clone();
+            notes
+                .filter(|n| !n.expose().trim().is_empty())
+                .ok_or(NoValue::Empty)
+        } else {
+            i.own_value()
+        };
+        match own {
+            Ok(v) => {
+                have.entry(&i.name).or_insert_with(|| digest(v.expose()));
+            }
+            Err(why) => {
+                unusable.entry(&i.name).or_insert(why);
+            }
+        }
         for f in i.fields.iter().flatten() {
-            if let Some(n) = &f.name {
-                have.entry(n.clone())
-                    .or_insert(f.value.as_ref().map(|v| digest(v.expose())));
+            if let (true, Some(n), Some(v)) = (VALUE_FIELDS.contains(&f.kind), &f.name, &f.value) {
+                have.entry(n).or_insert_with(|| digest(v.expose()));
             }
         }
     }
 
     let mut added = 0;
+    let mut refused: Vec<&str> = Vec::new();
     for e in entries {
-        if let Some(there) = have.get(&e.name) {
-            if there
-                .as_ref()
-                .is_some_and(|d| *d != digest(e.value.expose()))
-            {
+        if let Some(there) = have.get(e.name.as_str()) {
+            if *there == digest(e.value.expose()) {
+                writeln!(out, "{} is in {collection} already; left as it is", e.shown)?;
+            } else {
                 writeln!(
                     out,
                     "{} is in {collection} already, with a different value; left as it is \
                      (change it in Bitwarden if that one is stale)",
                     e.shown
                 )?;
-            } else {
-                writeln!(out, "{} is in {collection} already; left as it is", e.shown)?;
+                refused.push(&e.shown);
             }
             continue;
         }
-        let item = if e.file {
+        if let Some(why) = unusable.get(e.name.as_str()) {
+            writeln!(
+                out,
+                "{} was not added: {collection} has an item named {} that is not usable: {}, or \
+                 rename it and run this again)",
+                e.shown,
+                e.name,
+                not_usable(*why)
+            )?;
+            refused.push(&e.shown);
+            continue;
+        }
+        let long = !e.file && e.value.expose().len() > PASSWORD_MAX;
+        let item = if e.file || long {
+            let mark = json!({"name": KEY_NOTE_FIELD, "value": "true", "type": CHECKBOX_FIELD});
             json!({
                 "organizationId": org, "collectionIds": [col.id], "folderId": null,
-                "type": 2, "name": e.name, "notes": e.value.expose(), "favorite": false,
-                "fields": [], "secureNote": {"type": 0}, "reprompt": 0,
+                "type": SECURE_NOTE, "name": e.name, "notes": e.value.expose(), "favorite": false,
+                "fields": if long { vec![mark] } else { vec![] }, "secureNote": {"type": 0},
+                "reprompt": 0,
             })
         } else {
             json!({
                 "organizationId": org, "collectionIds": [col.id], "folderId": null,
-                "type": 1, "name": e.name, "notes": null, "favorite": false, "fields": [],
+                "type": LOGIN, "name": e.name, "notes": null, "favorite": false, "fields": [],
                 "login": {"uris": [], "username": null, "password": e.value.expose(), "totp": null},
                 "reprompt": 0,
             })
@@ -981,11 +1130,21 @@ pub fn put(
     if added > 0 {
         owner.step(&["sync"], None, &[])?;
     }
+    let left = match refused.len() {
+        0 => String::new(),
+        n => format!(", {n} not added"),
+    };
     writeln!(
         out,
-        "done: {added} added. Machines read {collection} at once (move a session again if one \
-         was waiting for these)."
+        "done: {added} added{left}. Machines read {collection} at once (move a session again if \
+         one was waiting for these)."
     )?;
+    if !refused.is_empty() {
+        bail!(
+            "not added to {collection}: {} (why is said above)",
+            refused.join(", ")
+        );
+    }
     Ok(())
 }
 
@@ -1009,7 +1168,7 @@ case "$1 $2" in
     if [ -e "$d/slow-step" ]; then sleep 0.3; echo "list items waiting" >> "$d/log"; sleep "$(cat "$d/slow-step")"; echo "list items ended" >> "$d/log"; fi
     cat "$d/items.json" ;;
   "status ") if [ -e "$d/vault-locked" ]; then echo '{"status":"locked"}'; else echo '{"status":"unlocked"}'; fi ;;
-  "create item") n=$(ls "$d" | grep -c '^created'); if [ -e "$d/create-fails-at-$n" ]; then cat > /dev/null; echo "Something went wrong." >&2; exit 1; fi; cat > "$d/created-$n"; echo '{"id":"new"}' ;;
+  "create item") n=$(ls "$d" | grep -c '^created'); if [ -e "$d/create-fails-at-$n" ]; then cat > /dev/null; if [ -s "$d/create-fails-at-$n" ]; then cat "$d/create-fails-at-$n" >&2; else echo "Something went wrong." >&2; fi; exit 1; fi; cat > "$d/created-$n"; echo '{"id":"new"}' ;;
   "unlock --raw") cat > "$d/unlock-stdin"; printf '%s' "${BW_NOINTERACTION-unset}" > "$d/unlock-nointeraction"
     if [ -e "$d/unlock-fails" ]; then echo "Invalid master password." >&2; exit 1; fi
     if [ -e "$d/no-biometric" ]; then printf '? Master password: [input is hidden] ' >&2; exec sleep 30; fi
@@ -1102,14 +1261,18 @@ esac
             )],
         };
         let mut out = Vec::new();
-        add(
+        let err = add(
             &owner,
             &spec,
             &home,
             Values::Lines(&mut no_input()),
             &mut out,
         )
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "not added to Deploy: HAVE_IT (from ~/.infra.env) (why is said above)"
+        );
         let out = String::from_utf8(out).unwrap();
         assert!(
             out.contains("added A_TOKEN (from ~/.infra.env) to Deploy"),
@@ -1292,14 +1455,15 @@ esac
         let (t, owner) = stub();
         let mut out = Vec::new();
         let mut ask = |_: &str| Ok("VALUE-NEW-FAKE".to_owned());
-        add(
+        let err = add(
             &owner,
             &typed(&["HAVE_IT"]),
             t.path(),
             Values::Prompt(&mut ask),
             &mut out,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(err.to_string().starts_with("not added to Deploy: HAVE_IT"));
         let out = String::from_utf8(out).unwrap();
         assert!(
             out.contains("HAVE_IT is in Deploy already, with a different value; left as it is"),
@@ -1952,5 +2116,365 @@ esac
             err.contains("locked again while adding; run this again"),
             "{err}"
         );
+    }
+
+    /// A made-up one-line value of `n` bytes that looks like base64, never the same twice in a row.
+    pub(crate) fn fake_value(n: usize) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut x = 0x2545_f491_u32;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                ABC[(x % 64) as usize] as char
+            })
+            .collect()
+    }
+
+    /// The length of a real type 2 encrypted string of `n` bytes: IV, padded ciphertext, MAC.
+    fn encrypted(n: usize) -> usize {
+        let b64 = |n: usize| {
+            base64::engine::general_purpose::STANDARD
+                .encode(vec![0u8; n])
+                .len()
+        };
+        // PKCS#7 always pads: a full block more when `n` is a multiple of 16.
+        let padded = n + (16 - n % 16);
+        format!("2.{:024}|{}|{:044}", 0, "c".repeat(b64(padded)), 0).len()
+    }
+
+    #[test]
+    fn the_limits_are_the_longest_values_bitwarden_takes_once_encrypted() {
+        assert_eq!((PASSWORD_MAX, NOTE_MAX), (3695, 7439));
+        assert!(encrypted(PASSWORD_MAX) <= 5000 && encrypted(PASSWORD_MAX + 1) > 5000);
+        assert!(encrypted(NOTE_MAX) <= 10_000 && encrypted(NOTE_MAX + 1) > 10_000);
+    }
+
+    #[test]
+    fn a_value_too_long_for_a_password_goes_into_a_marked_note() {
+        let (t, owner) = stub();
+        let (short, long, longest) = (
+            fake_value(PASSWORD_MAX),
+            fake_value(PASSWORD_MAX + 1),
+            fake_value(NOTE_MAX),
+        );
+        let mut input = std::io::Cursor::new(format!("{short}\n{long}\n{longest}\n").into_bytes());
+        let mut out = Vec::new();
+        add(
+            &owner,
+            &typed(&["SHORT", "LONG", "LONGEST"]),
+            t.path(),
+            Values::Lines(&mut input),
+            &mut out,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("added LONGEST to Deploy"), "{out}");
+        assert!(out.len() < 1000, "no value shown");
+        let c = created(t.path());
+        // As it always was.
+        assert_eq!(
+            c[0],
+            json!({
+                "organizationId": "o-1", "collectionIds": ["c-deploy"], "folderId": null,
+                "type": 1, "name": "SHORT", "notes": null, "favorite": false, "fields": [],
+                "login": {"uris": [], "username": null, "password": short, "totp": null},
+                "reprompt": 0,
+            })
+        );
+        for (item, name, value) in [(&c[1], "LONG", &long), (&c[2], "LONGEST", &longest)] {
+            assert_eq!(item["type"], 2);
+            assert_eq!(item["name"], name);
+            assert!(item["notes"] == value.as_str(), "{name}'s notes");
+            assert_eq!(
+                item["fields"],
+                json!([{"name": "pooltime-key", "value": "true", "type": 2}])
+            );
+            assert!(item.get("login").is_none());
+        }
+        let log = std::fs::read_to_string(t.path().join("log")).unwrap();
+        assert!(!log.contains(&long[..40]), "no value on argv");
+    }
+
+    #[test]
+    fn a_long_value_can_be_typed_piped_or_from_an_env_file() {
+        let long = fake_value(5000);
+        let home = tempfile::tempdir().unwrap();
+        let mut ask = |_: &str| Ok(long.clone());
+        let got = entries(&typed(&["K"]), home.path(), Values::Prompt(&mut ask)).unwrap();
+        assert!(got[0].value.expose() == long, "typed");
+
+        std::fs::write(home.path().join(".env"), format!("A=1\nK=\"{long}\"\n")).unwrap();
+        // `--env <(...)`: the shell gives a pipe, as /dev/fd/N, which can be read only once.
+        let (r, mut w) = std::io::pipe().unwrap();
+        let text = format!("K={long}\n");
+        let writer = std::thread::spawn(move || w.write_all(text.as_bytes()).unwrap());
+        use std::os::fd::AsRawFd;
+        for file in ["~/.env".to_owned(), format!("/dev/fd/{}", r.as_raw_fd())] {
+            let (file, names) = parse_env_arg(&format!("{file}:K")).unwrap();
+            let path = expand(&file, home.path());
+            let spec = Spec {
+                env: vec![(file.clone(), path, names)],
+                ..Spec::default()
+            };
+            let got = entries(&spec, home.path(), Values::Lines(&mut no_input())).unwrap();
+            assert!(got[0].value.expose() == long, "{file}");
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_value_too_long_for_a_note_is_refused_before_bitwarden_is_touched() {
+        let home = tempfile::tempdir().unwrap();
+        let long = fake_value(NOTE_MAX + 1);
+        std::fs::write(home.path().join(".env"), format!("FROM_ENV={long}\n")).unwrap();
+        let from_env = Spec {
+            env: vec![(
+                "~/.env".into(),
+                home.path().join(".env"),
+                vec!["FROM_ENV".into()],
+            )],
+            ..Spec::default()
+        };
+        let mut lines = std::io::Cursor::new(format!("ok\n{long}\n").into_bytes());
+        for (spec, values, name) in [
+            (typed(&["A", "TYPED"]), Values::Lines(&mut lines), "TYPED"),
+            (
+                from_env,
+                Values::Lines(&mut no_input()),
+                "FROM_ENV (from ~/.env)",
+            ),
+        ] {
+            // `prepare` runs before `with_owner`, which unlocks.
+            let err = prepare(
+                &spec,
+                home.path(),
+                None,
+                Terminal {
+                    stdin: false,
+                    stderr: false,
+                },
+                || unreachable!("no terminal"),
+                values,
+            )
+            .err()
+            .expect("refused");
+            let msg = format!("{err:#} {err:?}");
+            assert!(msg.starts_with(name), "{msg}");
+            assert!(msg.contains("7440 bytes") && msg.contains("7439"), "{msg}");
+            assert!(msg.contains("nothing added"), "{msg}");
+            assert!(!msg.contains(&long[..12]), "the value is shown");
+        }
+        // Bytes count, not characters.
+        let mut ask = |_: &str| Ok("é".repeat(NOTE_MAX / 2 + 1));
+        assert!(entries(&typed(&["K"]), home.path(), Values::Prompt(&mut ask)).is_err());
+    }
+
+    #[test]
+    fn other_complaints_are_their_first_line_cut_short() {
+        let none = r#"Error: 400: {"message":"No permission.","validationErrors":null,"x":{}}"#;
+        assert_eq!(
+            complaint(&format!("{none}\n at stack\n"), &[]),
+            "Error: 400: No permission."
+        );
+        assert_eq!(complaint("\n Bad thing.\n at stack\n", &[]), "Bad thing.");
+        assert_eq!(complaint(&"é ".repeat(300), &[]), "é ".repeat(100));
+        assert_eq!(complaint("", &[]), "");
+    }
+
+    /// What `add` says of the value `value` for K with `items` in the collection, and whether it
+    /// succeeded. OTHER, given after it, is added either way.
+    fn said_with(items: serde_json::Value, value: &str) -> (String, bool) {
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("items.json"), items.to_string()).unwrap();
+        let mut out = Vec::new();
+        let mut ask = |n: &str| Ok(if n == "K" { value } else { "other-FAKE" }.to_owned());
+        let r = add(
+            &owner,
+            &typed(&["K", "OTHER"]),
+            t.path(),
+            Values::Prompt(&mut ask),
+            &mut out,
+        );
+        let c = created(t.path());
+        assert_eq!(c.len(), 1, "K is left as it is");
+        assert_eq!(c[0]["name"], "OTHER");
+        if let Err(e) = &r {
+            assert_eq!(e.to_string(), "not added to Deploy: K (why is said above)");
+        }
+        let out = String::from_utf8(out).unwrap();
+        let done = if r.is_ok() {
+            "done: 1 added."
+        } else {
+            "done: 1 added, 1 not added."
+        };
+        assert!(out.contains(done), "{out}");
+        (out, r.is_ok())
+    }
+
+    fn key_note(notes: serde_json::Value) -> serde_json::Value {
+        json!({"name": "K", "type": 2, "notes": notes,
+            "fields": [{"name": "pooltime-key", "value": "true", "type": 2}]})
+    }
+
+    #[test]
+    fn a_long_key_already_there_is_compared_like_any_other() {
+        let long = fake_value(5000);
+        let note = json!([key_note(long.clone().into())]);
+        let (out, ok) = said_with(note.clone(), &long);
+        assert!(
+            out.starts_with("K is in Deploy already; left as it is\n") && ok,
+            "{out}"
+        );
+        let (out, ok) = said_with(note, &fake_value(5001));
+        assert!(
+            out.contains("already, with a different value") && !ok,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_item_of_the_same_name_that_no_machine_reads_is_not_said_to_be_the_key() {
+        let long = fake_value(5000);
+        let note = json!({"name": "K", "type": 2, "notes": long});
+        let login =
+            |p: serde_json::Value| json!({"name": "K", "type": 1, "login": {"password": p}});
+        for (item, why) in [
+            (note.clone(), "not marked as a key"),
+            (key_note(json!(null)), "is empty"),
+            (key_note("\n".into()), "is empty"),
+            (key_note(format!("{long}\nmore").into()), "line break"),
+            (login(json!(null)), "is empty"),
+            (login("".into()), "is empty"),
+            (
+                json!({"name": "K", "type": 5, "sshKey": {"privateKey": "x-FAKE"}}),
+                "neither a Login nor a Secure Note",
+            ),
+        ] {
+            let (out, ok) = said_with(json!([item]), &long);
+            assert!(!ok, "{why}: {out}");
+            assert!(
+                out.starts_with("K was not added: Deploy has an item named K that is not usable"),
+                "{out}"
+            );
+            assert!(out.contains(why) && out.contains("rename it"), "{out}");
+            assert!(!out.contains(&long[..12]), "the value is shown");
+        }
+        // The key itself is there too: that is what is compared, whichever comes first.
+        let key = login("v-FAKE".into());
+        for items in [json!([note, key]), json!([key, note])] {
+            let (out, ok) = said_with(items, "v-FAKE");
+            assert!(
+                out.starts_with("K is in Deploy already; left") && ok,
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkbox_field_of_the_same_name_is_no_key_and_in_nobodys_way() {
+        let (t, owner) = stub();
+        std::fs::write(
+            t.path().join("items.json"),
+            r#"[{"name":"x","type":2,"fields":[{"name":"K","value":"true","type":2}]}]"#,
+        )
+        .unwrap();
+        let mut ask = |_: &str| Ok("v-FAKE".to_owned());
+        let mut out = Vec::new();
+        add(
+            &owner,
+            &typed(&["K"]),
+            t.path(),
+            Values::Prompt(&mut ask),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(created(t.path()).len(), 1);
+    }
+
+    /// What `add` says when `bw create item` fails with `complaint` while adding `value`.
+    fn complaint_of(complaint: &str, value: &str) -> String {
+        let (t, owner) = stub();
+        std::fs::write(t.path().join("create-fails-at-0"), complaint).unwrap();
+        let mut ask = |_: &str| Ok(value.to_owned());
+        let err = add(
+            &owner,
+            &typed(&["K"]),
+            t.path(),
+            Values::Prompt(&mut ask),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn an_unbroken_run_of_a_value_is_masked_however_it_is_written() {
+        let long = format!("{}+/+/{}", fake_value(150), fake_value(3000));
+        let url = long.replace('+', "%2B").replace('/', "%2F");
+        let forms = [
+            long[..300].to_owned(),
+            long.replace('+', "\\u002B"),
+            long.replace('/', "\\/"),
+            url,
+            base64::engine::general_purpose::STANDARD.encode(&long),
+            long[100..140].to_owned(),
+        ];
+        for form in &forms {
+            for text in [
+                // The server's answer, with and without spaces, and any other complaint.
+                format!(
+                    r#"Error: 400: {{"message":"x","validationErrors":{{"Cipher.Login.Password":["The field {form} is bad."]}}}}"#
+                ),
+                format!(
+                    r#"Error: 400: {{"message":"x","validationErrors":{{"Cipher.Login.Password":["{form}"],"Cipher.Fields[0].Value":["bad"]}}}}"#
+                ),
+                // Cut off, so no JSON.
+                format!(r#"Error: {{"validationErrors":{{"Cipher.Login.Password":["{form}"#),
+                format!(r#"{{"Cipher.Login.Password":["{form}"]}}"#),
+                format!("Unexpected {form} in JSON"),
+            ] {
+                let msg = complaint_of(&text, &long);
+                // No 12 characters of what was echoed, wherever a cut would fall.
+                for piece in form.as_bytes().as_chunks::<12>().0 {
+                    let piece = std::str::from_utf8(piece).unwrap();
+                    assert!(!msg.contains(piece), "a piece is shown: {msg}");
+                }
+                if text.contains("Cipher.Login.Password") {
+                    assert!(msg.contains("Cipher.Login.Password"), "{msg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitwardens_validation_error_is_shown_whole_without_the_value() {
+        let long = format!("{}\"\\", fake_value(4000));
+        let escaped = json!(long).to_string();
+        let escaped = escaped.trim_matches('"');
+        let field =
+            "The field Notes exceeds the maximum encrypted value length of 10000 characters.";
+        let body = json!({
+            "object": "error", "message": "The model state is invalid.",
+            "echo": [long, long],
+            "validationErrors": {"Cipher.Notes": [field, format!("got {long}")]},
+            "exceptionMessage": null, "exceptionStackTrace": "at Some.Stack",
+        });
+        for body in [
+            body.to_string(),
+            serde_json::to_string_pretty(&body).unwrap(),
+        ] {
+            let msg = complaint_of(
+                &format!(
+                    "CreateCipherError: error in response: status code 400 Bad Request: {body}\n"
+                ),
+                &long,
+            );
+            assert!(msg.contains("400 Bad Request"), "{msg}");
+            assert!(msg.contains("Cipher.Notes") && msg.contains(field), "{msg}");
+            assert!(!msg.contains(&escaped[..12]), "the value is shown: {msg}");
+            assert!(!msg.contains("Some.Stack") && msg.len() < 900, "{msg}");
+        }
     }
 }

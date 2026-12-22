@@ -1,8 +1,9 @@
 //! `POST /fleet/v1/fleet-mcp/{profile}`: the fleet server's own MCP for Claude Code sessions,
 //! with `fleet_start` (start a session on a machine, or one the server picks),
 //! `fleet_machines` (which machines serve the profile), `fleet_stop` / `fleet_remove` (end a
-//! session in the profile, such as one it started, or itself, once its work is done), and
-//! `fleet_move` (move a session to another machine). Claude Code has no native tool that
+//! session in the profile, such as one it started, or itself, once its work is done),
+//! `fleet_move` (move a session to another machine), and `fleet_tag` (mark a session automated:
+//! listed apart from the owner's and removed once finished). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -22,7 +23,7 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 
 use super::{start_session, ApiError, Shared, StartOrigin, StartRequest};
-use crate::fleet::proto::{capability, effective_location, Command};
+use crate::fleet::proto::{capability, effective_location, Automated, Command};
 use crate::fleet::server::peers;
 use crate::fleet::server::FleetState;
 
@@ -86,6 +87,7 @@ async fn handle(
                     fleet_end(&state, &caller, &profile, &args, End::Remove).await
                 }
                 Some("fleet_move") => fleet_move(&state, &caller, &profile, &args).await,
+                Some("fleet_tag") => fleet_tag(&state, &caller, &profile, &args).await,
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -132,7 +134,9 @@ fn initialize(params: &Value) -> Value {
             fleet_remove end a session in this profile (one you started, or your own) once its \
             work is done. fleet_move \
             moves a session (by default this one) to another machine with its conversation, \
-            uncommitted work and schedules; the move happens when the turn ends.",
+            uncommitted work and schedules; the move happens when the turn ends. If you run on a \
+            schedule or a loop and start sessions nobody asked for by hand, tag yourself and \
+            each of them automated with fleet_tag.",
     })
 }
 
@@ -150,6 +154,8 @@ fn tools() -> Value {
                     "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the server picks" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
                     "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
+                    "automated": { "type": "boolean", "description": "Tag it automated (see fleet_tag): for a session you start on a schedule or for an outside event, not because the user asked for it" },
+                    "started_by": { "type": "string", "description": "Your own session id ($CLAUDE_CODE_SESSION_ID): the new session is tagged automated when yours is" },
                 },
                 "required": ["prompt"],
                 "additionalProperties": false,
@@ -179,6 +185,20 @@ fn tools() -> Value {
                     "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location. Leave it out to let the fleet pick the least loaded machine" },
                     "session": { "type": "string", "description": "The session to move: its id, job id or exact name. This session's id is in $CLAUDE_CODE_SESSION_ID (run `echo $CLAUDE_CODE_SESSION_ID`)" },
                     "check": { "type": "boolean", "description": "Only check whether the move can go ahead (the repo, free disk, git and Claude Code on the target, the checkout here) and say what was found; nothing is moved and the turn goes on" },
+                },
+                "required": ["session"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "fleet_tag",
+            "description": "Tag a Claude Code session in this profile automated, or untag it. Automated sessions list in a folded group apart from the user's, send no notifications, and are removed once they have been finished for 30 minutes with nothing keeping them (not while a pull request is open, work or a schedule is pending, or they are pinned; never one that has had a repeating schedule). If you run on a schedule or a loop and start sessions nobody asked for by hand, tag yourself and each one you start (fleet_start with `automated: true`, or this after `claude --bg`, with the job id it printed). Before an automated session ends its turn to wait for an answer from elsewhere (a chat, an inbox), it sets `waiting_on`, and clears it once answered, or it may be removed while it waits. Never tag a session the user started or talks to; one they untagged can't be tagged again from here.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "The session: its id, its 8-character job id, or its exact name. This session's id is in $CLAUDE_CODE_SESSION_ID" },
+                    "automated": { "type": "boolean", "description": "false untags it (default: true)" },
+                    "waiting_on": { "type": "string", "description": "Where the answer it waits for comes from, in a word or two (`Slack`); \"\" once answered. Left out: unchanged" },
                 },
                 "required": ["session"],
                 "additionalProperties": false,
@@ -386,6 +406,10 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
             );
         }
     };
+    let automated = args.get("automated").and_then(Value::as_bool) == Some(true)
+        || arg(args, "started_by").is_some_and(|by| {
+            find_session(state, profile, by).is_ok_and(|s| s.info.automated.is_some())
+        });
     let machine = arg(args, "machine").map(str::to_owned);
     let now = Instant::now();
     // `@remote` / `@local` are left to placement, which keeps to the machines that take starts
@@ -468,6 +492,16 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         .or_else(|| out.result.session_id.clone())
         .unwrap_or_default();
     slot.started(&id);
+    let tagged = if !automated {
+        String::new()
+    } else if id.is_empty() {
+        " It couldn't be tagged automated (the machine gave no session id): use fleet_tag.".into()
+    } else {
+        match state.tag(&id, Some(Automated::default())) {
+            Ok(()) => " It is tagged automated.".to_owned(),
+            Err(e) => format!(" Tagging it automated failed ({e:#}): use fleet_tag."),
+        }
+    };
     let name = session
         .map(|s| s.name.trim().to_owned())
         .filter(|n| !n.is_empty())
@@ -485,7 +519,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     };
     text(
         format!(
-            "Started \"{name}\" on {} (session {id}). {shown}",
+            "Started \"{name}\" on {} (session {id}). {shown}{tagged}",
             out.machine
         ),
         false,
@@ -520,13 +554,28 @@ fn in_profile(state: &FleetState, s: &crate::fleet::proto::FleetSession, profile
     }
 }
 
+/// Why [`find_session`] found none, as a sentence.
+enum Missing {
+    /// Nothing listed is called that (yet).
+    Unknown(String),
+    Ambiguous(String),
+}
+
+impl From<Missing> for String {
+    fn from(m: Missing) -> String {
+        match m {
+            Missing::Unknown(e) | Missing::Ambiguous(e) => e,
+        }
+    }
+}
+
 /// The live session in `profile` that `name` names: its session id, its job id, or its exact
 /// name (one session only).
 fn find_session(
     state: &FleetState,
     profile: &str,
     name: &str,
-) -> Result<crate::fleet::proto::FleetSession, String> {
+) -> Result<crate::fleet::proto::FleetSession, Missing> {
     let rows: Vec<_> = state
         .snapshot()
         .sessions
@@ -542,18 +591,95 @@ fn find_session(
     let named: Vec<_> = rows.iter().filter(|s| s.info.name == name).collect();
     match named.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => Err(format!(
+        [] => Err(Missing::Unknown(format!(
             "no running fleet session in this profile is {name:?} (use the session id fleet_start answered, its job id, or its exact name)"
-        )),
-        many => Err(format!(
+        ))),
+        many => Err(Missing::Ambiguous(format!(
             "{} sessions are named {name:?}: name one by its session id ({})",
             many.len(),
             many.iter()
                 .map(|s| format!("{} on {}", s.info.session_id, s.machine))
                 .collect::<Vec<_>>()
                 .join(", ")
-        )),
+        ))),
     }
+}
+
+/// How long `fleet_tag` waits for a session just started with `claude --bg` to be listed.
+const TAG_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const TAG_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+/// Characters kept of a `waiting_on`.
+const WAITING_ON_MAX: usize = 80;
+
+/// `fleet_tag`: tag a session in `profile` automated, set or clear its hold, or untag it.
+async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let Some(name) = arg(args, "session") else {
+        return tool_error(
+            "fleet_tag needs `session`: this session's id is in $CLAUDE_CODE_SESSION_ID \
+             (run `echo $CLAUDE_CODE_SESSION_ID`)",
+        );
+    };
+    let deadline = tokio::time::Instant::now() + TAG_WAIT;
+    let row = loop {
+        match find_session(state, profile, name) {
+            Ok(r) => break r,
+            Err(Missing::Ambiguous(e)) => return tool_error(e),
+            Err(Missing::Unknown(e)) if tokio::time::Instant::now() >= deadline => {
+                return tool_error(e)
+            }
+            Err(Missing::Unknown(_)) => tokio::time::sleep(TAG_RETRY).await,
+        }
+    };
+    let id = &row.info.session_id;
+    let on = args.get("automated").and_then(Value::as_bool);
+    let hold = args.get("waiting_on").and_then(Value::as_str).map(|w| {
+        let w: String = w.trim().chars().take(WAITING_ON_MAX).collect();
+        (!w.is_empty()).then_some(w)
+    });
+    let mut refused = false;
+    let tag = state.update_tag(id, |tag, owned| {
+        if on == Some(false) {
+            return None;
+        }
+        let mut t = match tag {
+            Some(t) => t,
+            // A hold alone tags nothing.
+            None if on.is_none() && hold.is_some() => return None,
+            None if owned => {
+                refused = true;
+                return None;
+            }
+            None => Automated::default(),
+        };
+        if let Some(w) = hold {
+            t.waiting_on = w;
+        }
+        Some(t)
+    });
+    let tag = match tag {
+        Ok(t) => t,
+        Err(e) => return tool_error(format!("the tag couldn't be saved: {e:#}")),
+    };
+    let name = &row.info.name;
+    if refused {
+        return tool_error(format!(
+            "\"{name}\" (session {id}) is a session the user made theirs: only they can tag it \
+             automated again. Leave it untagged."
+        ));
+    }
+    let said = match tag {
+        None if on == Some(false) => "no longer tagged automated".to_owned(),
+        None => "not tagged automated, so there is nothing to hold".to_owned(),
+        Some(Automated {
+            waiting_on: Some(w),
+            ..
+        }) => format!("tagged automated, waiting on {w}: it is kept until that is cleared"),
+        Some(_) => "tagged automated".to_owned(),
+    };
+    text(format!("\"{name}\" (session {id}) is {said}."), false)
 }
 
 /// `fleet_stop` / `fleet_remove`: end a session in `profile`, on whichever machine holds it.
@@ -722,7 +848,7 @@ mod tests {
 
     use super::*;
     use crate::fleet::proto::{
-        Command, CommandResult, MachineReport, ProfileInfo, Repo, SessionInfo,
+        Automated, Command, CommandResult, MachineReport, ProfileInfo, Repo, SessionInfo,
     };
     use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
     use crate::fleet::server::Settings;
@@ -1015,6 +1141,173 @@ mod tests {
         assert_eq!(r["result"]["isError"], true);
     }
 
+    fn tag_of(state: &FleetState, id: &str) -> Option<Automated> {
+        state.registry().automated(id).cloned()
+    }
+
+    #[tokio::test]
+    async fn fleet_start_automated_tags_the_new_session() {
+        for (args, tagged) in [
+            (json!({"automated": true}), true),
+            (json!({}), false),
+            // Started by a session that is itself tagged, or not.
+            (json!({"started_by": "s-1111"}), true),
+            (json!({"started_by": "s-2222"}), false),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let laptop = with_sessions(&state);
+            state.tag("s-1111", Some(Automated::default())).unwrap();
+            let (task, _) = answer(&state, "mini-1");
+            let mut full = json!({"project": "acme/app", "prompt": "go"});
+            full.as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            let r = call(&state, "personal", &laptop, full).await;
+            assert_eq!(r["isError"], false, "{r}");
+            assert_eq!(tag_of(&state, "s-new").is_some(), tagged, "{args}");
+            assert_eq!(result_text(&r).contains("tagged automated"), tagged, "{r}");
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_tag_sets_holds_and_clears() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let tag = |args: Value| call_tool(&state, &laptop, "fleet_tag", args);
+        let r = tag(json!({"session": "11111111"})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(tag_of(&state, "s-1111"), Some(Automated::default()));
+        tag(json!({"session": "watch slack", "waiting_on": "  chat "})).await;
+        let hold = |s: &FleetState| tag_of(s, "s-1111").unwrap().waiting_on;
+        assert_eq!(hold(&state).as_deref(), Some("chat"));
+        // Left out: the hold stays as it is.
+        tag(json!({"session": "s-1111"})).await;
+        assert_eq!(hold(&state).as_deref(), Some("chat"));
+        tag(json!({"session": "s-1111", "waiting_on": ""})).await;
+        assert_eq!(tag_of(&state, "s-1111"), Some(Automated::default()));
+        tag(json!({"session": "s-1111", "waiting_on": "x".repeat(200)})).await;
+        assert_eq!(hold(&state).unwrap().chars().count(), 80);
+        tag(json!({"session": "s-1111", "automated": false})).await;
+        assert_eq!(tag_of(&state, "s-1111"), None);
+    }
+
+    #[tokio::test]
+    async fn a_session_the_owner_made_theirs_is_not_tagged_again_by_a_session() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let tag = |args: Value| call_tool(&state, &laptop, "fleet_tag", args);
+        // A hold alone never tags one that isn't.
+        for on in ["", "chat"] {
+            let r = tag(json!({"session": "s-1111", "waiting_on": on})).await;
+            assert_eq!(r["isError"], false, "{r}");
+            assert!(result_text(&r).contains("not tagged automated"), "{r}");
+            assert_eq!(tag_of(&state, "s-1111"), None);
+        }
+        state.tag_by_owner("s-1111", true).unwrap();
+        state.tag_by_owner("s-1111", false).unwrap();
+        let r = tag(json!({"session": "s-1111", "automated": true})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(result_text(&r).contains("the user made"), "{r}");
+        assert_eq!(tag_of(&state, "s-1111"), None);
+        // The owner can.
+        state.tag_by_owner("s-1111", true).unwrap();
+        let r = tag(json!({"session": "s-1111", "waiting_on": "chat"})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(tag_of(&state, "s-1111").unwrap().waiting_on.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_tag_waits_for_a_session_not_listed_yet() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let late = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut m = machine(STARTS, true);
+            m.sessions = vec![row("s-5555", "55555555", "late", Some("personal"))];
+            late.registry().report("mini-1", m, Instant::now());
+        });
+        let r = call_tool(&state, &laptop, "fleet_tag", json!({"session": "55555555"})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(tag_of(&state, "s-5555").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_tag_refuses_a_session_in_another_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let r = call_tool(&state, &laptop, "fleet_tag", json!({"session": "s-4444"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(tag_of(&state, "s-4444"), None);
+        // Two of a name: said at once, nothing tagged.
+        let r = call_tool(&state, &laptop, "fleet_tag", json!({"session": "twin"})).await;
+        assert!(
+            result_text(&r).contains("name one by its session id"),
+            "{r}"
+        );
+    }
+
+    #[tokio::test]
+    async fn views_tag_and_untag_and_machines_cant_by_that_route() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let view = token(&state, Role::View, "phone");
+        let post = async |token: &str, id: &str, body: &str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/fleet/v1/sessions/{id}/automated"))
+                .header("authorization", format!("Bearer {token}"))
+                .header(
+                    crate::fleet::proto::VERSION_HEADER,
+                    crate::fleet::proto::PROTOCOL_VERSION,
+                )
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            crate::fleet::server::router(state.clone())
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+        };
+        let on = r#"{"automated": true}"#;
+        assert_eq!(post(&laptop, "s-1111", on).await, StatusCode::FORBIDDEN);
+        assert_eq!(tag_of(&state, "s-1111"), None);
+        assert_eq!(post(&view, "s-1111", on).await, StatusCode::OK);
+        let held = Automated {
+            waiting_on: Some("chat".into()),
+            ..Default::default()
+        };
+        state.tag("s-1111", Some(held.clone())).unwrap();
+        assert_eq!(post(&view, "s-1111", on).await, StatusCode::OK);
+        assert_eq!(
+            tag_of(&state, "s-1111"),
+            Some(held),
+            "tagging again keeps it"
+        );
+        let off = r#"{"automated": false}"#;
+        assert_eq!(post(&view, "s-1111", off).await, StatusCode::OK);
+        assert_eq!(tag_of(&state, "s-1111"), None);
+        // Theirs now: a session can't tag it back.
+        let r = call_tool(&state, &laptop, "fleet_tag", json!({"session": "s-1111"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(post(&view, "s-1111", "{}").await, StatusCode::BAD_REQUEST);
+        assert_ne!(post(&view, "gone", on).await, StatusCode::OK);
+        // Nothing was sent to the machine.
+        assert!(state.registry().take_commands("mini-1").is_empty());
+        assert!(state
+            .snapshot()
+            .server_capabilities
+            .iter()
+            .any(|c| c == "automated"));
+    }
+
     #[tokio::test]
     async fn tools_list_has_the_fleet_tools() {
         let d = tempfile::tempdir().unwrap();
@@ -1037,11 +1330,21 @@ mod tests {
                 "fleet_stop",
                 "fleet_remove",
                 "fleet_move",
+                "fleet_tag",
             ]
         );
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["session"]));
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["prompt"]));
-        for k in ["project", "prompt", "name", "machine", "model", "folder"] {
+        for k in [
+            "project",
+            "prompt",
+            "name",
+            "machine",
+            "model",
+            "folder",
+            "automated",
+            "started_by",
+        ] {
             assert!(
                 tools[0]["inputSchema"]["properties"].get(k).is_some(),
                 "{k}"

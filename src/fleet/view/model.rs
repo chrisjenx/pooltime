@@ -56,18 +56,21 @@ pub enum Group {
     Idle,
     /// Done for now, but a wake-up (cron, loop) brings it back: out of the way, below Completed.
     Scheduled,
+    /// Tagged automated, whatever it is doing: apart from the owner's own sessions.
+    Automated,
     /// On a machine that is offline, or back but not listing it again yet: last.
     Offline,
 }
 
 /// State groups in list order.
-pub const GROUP_ORDER: [Group; 7] = [
+pub const GROUP_ORDER: [Group; 8] = [
     Group::Pinned,
     Group::NeedsInput,
     Group::Working,
     Group::Completed,
     Group::Idle,
     Group::Scheduled,
+    Group::Automated,
     Group::Offline,
 ];
 
@@ -80,6 +83,7 @@ impl Group {
             Group::Idle => "Idle",
             Group::Completed => "Completed",
             Group::Scheduled => "Scheduled",
+            Group::Automated => "Automated",
             Group::Offline => "Offline",
         }
     }
@@ -124,10 +128,13 @@ pub fn offline_refusal(s: &FleetSession) -> Option<String> {
     })
 }
 
-/// The group a session is listed in: pinned ones first whatever their state.
+/// The group a session is listed in: pinned ones first whatever their state, and automated ones
+/// together, even while they wait for an answer (it comes from elsewhere).
 pub fn group_of(info: &SessionInfo) -> Group {
     if info.pinned {
         Group::Pinned
+    } else if info.automated.is_some() {
+        Group::Automated
     } else {
         state_group(info)
     }
@@ -273,6 +280,8 @@ pub struct Head {
     /// Sessions in the group (shown next to the title while collapsed).
     pub count: usize,
     pub collapsed: bool,
+    /// What the Automated group holds, by state (`2 waiting · 5 working`); empty for the others.
+    pub inside: String,
     /// Whether removing the whole group is offered (state groups only, as in Claude Code).
     pub removable: bool,
 }
@@ -291,6 +300,8 @@ pub struct Counts {
     pub idle: usize,
     pub completed: usize,
     pub scheduled: usize,
+    /// Listed under Automated, and in none of the others.
+    pub automated: usize,
 }
 
 pub fn counts(snap: &Snapshot) -> Counts {
@@ -305,13 +316,18 @@ pub fn counts_for(snap: &Snapshot, profile: &ProfileFilter) -> Counts {
         .iter()
         .filter(|s| s.offline_since.is_none() && profile.matches(&s.info))
     {
+        if group_of(&s.info) == Group::Automated {
+            c.automated += 1;
+            continue;
+        }
         match state_group(&s.info) {
             Group::NeedsInput => c.blocked += 1,
             Group::Working | Group::Pinned => c.working += 1,
             Group::Idle => c.idle += 1,
             Group::Completed => c.completed += 1,
             Group::Scheduled => c.scheduled += 1,
-            Group::Offline => {}
+            // Never a state.
+            Group::Automated | Group::Offline => {}
         }
     }
     c
@@ -511,11 +527,18 @@ pub fn summary(s: &FleetSession) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    match activity_label(&s.info) {
-        Some(why) if text.is_empty() => why,
-        Some(why) => format!("{why} · {text}"),
-        None => text,
-    }
+    let tag = s.info.automated.as_ref();
+    let held = tag.and_then(|t| match (&t.waiting_on, &t.kept) {
+        (Some(w), _) => Some(format!("waiting on {w}")),
+        (None, Some(why)) => Some(format!("not removed: {why}")),
+        (None, None) => None,
+    });
+    [held, activity_label(&s.info), Some(text)]
+        .into_iter()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Where a session's move stands, for what ctrl+g offers.
@@ -692,8 +715,9 @@ pub fn entries(
         sections[n].3.push(i);
     }
     let pinned_key = GroupKey::State(Group::Pinned);
+    let automated_key = GroupKey::State(Group::Automated);
     for sec in &mut sections {
-        let order = if mode == ViewMode::Folder && sec.0 != pinned_key {
+        let order = if mode == ViewMode::Folder && sec.0 != pinned_key && sec.0 != automated_key {
             folder_order
         } else {
             list_order
@@ -708,11 +732,15 @@ pub fn entries(
         ViewMode::State | ViewMode::Machines | ViewMode::Assistant => sections
             .sort_by_key(|(key, ..)| GROUP_ORDER.iter().position(|g| GroupKey::State(*g) == *key)),
         ViewMode::Folder => {
-            // Pinned first, then folders by path.
+            // Pinned first, then folders by path, then automated ones.
             sections.sort_by(|a, b| {
-                let pinned = |k: &GroupKey| *k != pinned_key;
-                pinned(&a.0)
-                    .cmp(&pinned(&b.0))
+                let rank = |k: &GroupKey| match k {
+                    k if *k == pinned_key => 0,
+                    k if *k == automated_key => 2,
+                    _ => 1,
+                };
+                rank(&a.0)
+                    .cmp(&rank(&b.0))
                     .then_with(|| a.1.cmp(&b.1))
                     .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
             });
@@ -731,12 +759,20 @@ pub fn entries(
     }
     let mut out = Vec::new();
     for (key, title, removable, idx) in sections {
-        let folded = collapsed.contains(&key);
+        let automated = key == automated_key;
+        // A search looks inside the Automated group, folded or not.
+        let folded = collapsed.contains(&key) && !(automated && !filter.is_empty());
+        let inside = if automated {
+            inside(idx.iter().map(|&i| &snap.sessions[i].info))
+        } else {
+            String::new()
+        };
         out.push(Entry::Header(Head {
             key,
             title,
             count: idx.len(),
             collapsed: folded,
+            inside,
             removable,
         }));
         if !folded {
@@ -746,6 +782,27 @@ pub fn entries(
     out
 }
 
+/// How many of `rows` are in each state, for the Automated group's header.
+fn inside<'a>(rows: impl Iterator<Item = &'a SessionInfo>) -> String {
+    let mut n = [0usize; 5];
+    for i in rows {
+        n[match state_group(i) {
+            Group::NeedsInput => 0,
+            Group::Completed => 2,
+            Group::Idle => 3,
+            Group::Scheduled => 4,
+            _ => 1,
+        }] += 1;
+    }
+    ["waiting", "working", "completed", "idle", "scheduled"]
+        .iter()
+        .zip(n)
+        .filter(|(_, n)| *n > 0)
+        .map(|(what, n)| format!("{n} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// The key of the group `s` lists under.
 pub fn section_key(s: &FleetSession, mode: ViewMode) -> GroupKey {
     section_of(s, mode).0
@@ -753,11 +810,12 @@ pub fn section_key(s: &FleetSession, mode: ViewMode) -> GroupKey {
 
 fn section_of(s: &FleetSession, mode: ViewMode) -> (GroupKey, String, bool) {
     let g = row_group(s);
-    if mode != ViewMode::Folder || matches!(g, Group::Pinned | Group::Offline) {
+    if mode != ViewMode::Folder || matches!(g, Group::Pinned | Group::Automated | Group::Offline) {
         return (
             GroupKey::State(g),
             g.title().to_owned(),
-            mode != ViewMode::Folder,
+            // Removing every automated session would take the watcher that starts them too.
+            mode != ViewMode::Folder && g != Group::Automated,
         );
     }
     let i = &s.info;
@@ -1552,6 +1610,130 @@ mod tests {
             .collect()
     }
 
+    fn auto(name: &str, state: SessionState) -> FleetSession {
+        let mut s = sess(name, state, 1);
+        s.info.automated = Some(Default::default());
+        s
+    }
+
+    fn listed(s: &Snapshot, find: &str, mode: ViewMode, fold: &[GroupKey]) -> Vec<String> {
+        let fold = fold.iter().cloned().collect();
+        let e = entries(s, &Filter::parse(find), mode, &fold, &HashSet::new());
+        names(s, &e)
+    }
+
+    #[test]
+    fn a_tagged_session_waiting_for_input_lists_under_automated() {
+        let mut pinned = auto("pinned", SessionState::Working);
+        pinned.info.pinned = true;
+        let mut off = auto("off", SessionState::Working);
+        off.offline_since = Some(1);
+        let s = snap(vec![
+            auto("asks", SessionState::Blocked),
+            sess("mine", SessionState::Blocked, 1),
+            pinned,
+            off,
+        ]);
+        let want = [
+            "# Pinned",
+            "pinned",
+            "# Needs input",
+            "mine",
+            "# Automated",
+            "asks",
+            "# Offline",
+            "off",
+        ];
+        assert_eq!(listed(&s, "", ViewMode::State, &[]), want);
+    }
+
+    #[test]
+    fn automated_is_one_group_in_the_folder_view_too() {
+        let mut mine = sess("mine", SessionState::Working, 1);
+        mine.info.project_dir = "/z/app".into();
+        let mut worker = auto("worker", SessionState::Working);
+        worker.info.project_dir = "/z/app".into();
+        let mut other = auto("other", SessionState::Done);
+        other.info.project_dir = "/a/lib".into();
+        let s = snap(vec![worker, other, mine]);
+        let got = listed(&s, "", ViewMode::Folder, &[]);
+        assert_eq!(got[..3], ["# /z/app", "mine", "# Automated"]);
+        assert_eq!(got.len(), 5);
+    }
+
+    #[test]
+    fn counts_leave_automated_out() {
+        let c = counts(&snap(vec![
+            auto("a", SessionState::Blocked),
+            auto("b", SessionState::Done),
+            sess("mine", SessionState::Working, 1),
+        ]));
+        assert_eq!(
+            (c.blocked, c.working, c.completed, c.automated),
+            (0, 1, 0, 2)
+        );
+    }
+
+    #[test]
+    fn the_automated_header_says_what_is_inside_and_cant_remove_all() {
+        let s = snap(vec![
+            auto("a", SessionState::Blocked),
+            auto("b", SessionState::Working),
+            auto("c", SessionState::Working),
+            auto("d", SessionState::Done),
+        ]);
+        let key = GroupKey::State(Group::Automated);
+        let fold = [key].into();
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::State,
+            &fold,
+            &HashSet::new(),
+        );
+        let [Entry::Header(h)] = &e[..] else {
+            panic!("{e:?}")
+        };
+        assert_eq!(h.inside, "1 waiting · 2 working · 1 completed");
+        assert_eq!((h.count, h.removable), (4, false));
+        let s = snap(vec![sess("mine", SessionState::Working, 1)]);
+        let e = entries(
+            &s,
+            &Filter::default(),
+            ViewMode::State,
+            &fold,
+            &HashSet::new(),
+        );
+        assert!(matches!(&e[0], Entry::Header(h) if h.inside.is_empty() && h.removable));
+    }
+
+    #[test]
+    fn a_search_match_shows_inside_the_folded_automated_group() {
+        let s = snap(vec![auto("worker", SessionState::Working)]);
+        let fold = [GroupKey::State(Group::Automated)];
+        assert_eq!(listed(&s, "", ViewMode::State, &fold), ["# Automated 1"]);
+        assert_eq!(
+            listed(&s, "work", ViewMode::State, &fold),
+            ["# Automated", "worker"]
+        );
+    }
+
+    #[test]
+    fn an_automated_rows_summary_says_what_holds_it() {
+        let mut s = auto("a", SessionState::Done);
+        s.info.detail = Some("asked in the thread".into());
+        assert_eq!(summary(&s), "asked in the thread");
+        s.info.automated.as_mut().unwrap().waiting_on = Some("chat".into());
+        assert_eq!(summary(&s), "waiting on chat · asked in the thread");
+        let tag = s.info.automated.as_mut().unwrap();
+        tag.waiting_on = None;
+        tag.kept = Some("commits on no remote".into());
+        assert_eq!(
+            summary(&s),
+            "not removed: commits on no remote · asked in the thread"
+        );
+    }
+
     #[test]
     fn group_keys_spell_as_before() {
         // The folder view breaks title ties on this text, so it keeps the old spelling.
@@ -1869,6 +2051,7 @@ mod tests {
                 idle: 1,
                 completed: 1,
                 scheduled: 2,
+                automated: 0,
             }
         );
         let by = |n: &str| s.sessions.iter().find(|x| x.info.name == n).unwrap();

@@ -446,7 +446,9 @@ pub async fn run(
     // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
     // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
     // tried again, and profiles move to the relay once it listens.
-    let relay = start_relay(&cfg).await;
+    let updates = Arc::new(super::update::Shared::default());
+    // An update lets the answers it relays finish before the agent restarts.
+    let relay = start_relay(&cfg, updates.relayed().clone()).await;
     let relay_listening = match &relay {
         Some((_, Some(_))) => super::inference::Listening::fixed(true),
         // Its port may be held a moment longer by the agent this one replaces.
@@ -488,7 +490,6 @@ pub async fn run(
             tracing::warn!("share_hidden: ignoring {}: {e}", dir.display());
         }
     }
-    let updates = Arc::new(super::update::Shared::default());
     {
         // An older pooltime knows nothing of the inference relay: before the agent restarts onto
         // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
@@ -702,11 +703,12 @@ async fn run_relay(
 /// (logged when not: [`run_relay`] tries again).
 async fn start_relay(
     cfg: &AgentConfig,
+    in_flight: crate::fleet::server::InFlight,
 ) -> Option<(super::inference::Relay, Option<tokio::net::TcpListener>)> {
     if !cfg.inference.relay {
         return None;
     }
-    let relay = match super::inference::Relay::new(cfg) {
+    let relay = match super::inference::Relay::new(cfg, in_flight) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("inference relay off: {e:#}");
@@ -3573,8 +3575,20 @@ async fn handle(
             cli.stop_session(session_id).await?;
             Ok(done(session_id))
         }
-        Command::Remove { session_id } => {
-            cli.remove_session(session_id).await?;
+        Command::Remove { session_id } | Command::RemoveFinished { session_id, .. } => {
+            if let Command::RemoveFinished { finished_at, .. } = command {
+                let refused = cli
+                    .remove_finished_session(session_id, *finished_at)
+                    .await?;
+                if let Some(why) = refused {
+                    return Ok(CommandResult {
+                        refused: true,
+                        ..CommandResult::err(why)
+                    });
+                }
+            } else {
+                cli.remove_session(session_id).await?;
+            }
             // Its no-project folder (if it had one) goes with the next pass.
             if let Some(root) = cfg
                 .cleanup
@@ -3911,6 +3925,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
     match command {
         Command::Stop { session_id }
         | Command::Remove { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
@@ -3955,6 +3970,7 @@ fn session_of(command: &Command) -> Option<&str> {
     match command {
         Command::Stop { session_id }
         | Command::Remove { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
@@ -4027,6 +4043,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Dispatch { .. } => "dispatch",
         Command::Stop { .. } => "stop",
         Command::Remove { .. } => "remove",
+        Command::RemoveFinished { .. } => "remove_finished",
         Command::Pin { .. } => "pin",
         Command::Rename { .. } => "rename",
         Command::SetOrder { .. } => "set_order",
@@ -4094,6 +4111,7 @@ fn target_of(command: &Command) -> &str {
         | Command::MoveAbort { move_id, .. } => move_id,
         Command::Stop { session_id }
         | Command::Remove { session_id }
+        | Command::RemoveFinished { session_id, .. }
         | Command::Pin { session_id, .. }
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
