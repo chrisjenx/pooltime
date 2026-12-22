@@ -4725,6 +4725,7 @@ mod tests {
         assert_eq!(
             snap.server_capabilities,
             [
+                "automated",
                 "profiles",
                 "tunnel",
                 "weights",

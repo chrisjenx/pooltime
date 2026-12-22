@@ -324,6 +324,7 @@ impl Registry {
             version: 0,
             cached: None,
             server_capabilities: [
+                server_capability::AUTOMATED,
                 server_capability::PROFILES,
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
@@ -1679,6 +1680,7 @@ mod tests {
         assert_eq!(
             snap.server_capabilities,
             [
+                "automated",
                 "profiles",
                 "tunnel",
                 "weights",
@@ -1693,6 +1695,7 @@ mod tests {
         assert_eq!(
             v["server_capabilities"],
             serde_json::json!([
+                "automated",
                 "profiles",
                 "tunnel",
                 "weights",
@@ -1903,7 +1906,7 @@ mod tests {
         let mut r = Registry::new(Duration::from_secs(15));
         r.report("a", report(&["s1"]), t0);
         let before = r.snapshot_json(t0);
-        assert!(!before.contains("automated"), "omitted when untagged");
+        assert!(!before.contains(r#""automated":"#), "omitted when untagged");
         r.set_automated("s1", Some(Automated::default()));
         let tagged = r.snapshot_json(t0);
         assert!(tagged.contains(r#""automated":{}"#), "{tagged}");

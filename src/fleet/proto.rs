@@ -1015,6 +1015,9 @@ pub struct Snapshot {
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
 pub mod server_capability {
+    /// Keeps the automated tag of sessions ([`SessionInfo::automated`],
+    /// `POST /fleet/v1/sessions/{id}/automated`).
+    pub const AUTOMATED: &str = "automated";
     /// Forwards a dispatch's `profile` to the agent (an older server drops it, and the
     /// session would start in the machine's default profile).
     pub const PROFILES: &str = "profiles";

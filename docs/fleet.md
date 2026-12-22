@@ -4296,7 +4296,7 @@ including ones that run without prompts. See the trust note below.
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, and `fleet_move` (below). Files and apps go between machines over SSH
+tools, and `fleet_move` and `fleet_tag` (below). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.
@@ -4304,7 +4304,8 @@ a call to one answers with that pointer.
 - `fleet_machines`: the online machines that serve the profile, with location, role, load and whether each
   accepts `fleet_start`.
 - `fleet_start`: starts a session. `prompt` is required, and `project` or `folder: true`; `name`,
-  `machine` and `model` are optional. `project` is `owner/repo[/subdir]`, as in the session's
+  `machine`, `model`, `automated` and `started_by` are optional (the last two:
+  [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
   sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
@@ -4320,6 +4321,23 @@ a call to one answers with that pointer.
 Both take `session`: the session id `fleet_start` answered, its job id, or its exact name (when
 only one session has it). This lets a session clean up after the ones it started, for example
 removing a helper once its pull request is merged.
+
+### Automated sessions: `fleet_tag`
+
+A session that runs on a schedule and the sessions it starts can be tagged automated, so they list
+apart from yours. Nothing is guessed: a session nobody tagged is yours. A session is tagged by:
+
+- `fleet_tag { session, automated, waiting_on }`: tags any session in the same profile, the caller
+  included (`automated: false` untags it). `session` is its id, job id or exact name; one just
+  started with `claude --bg` is waited for, up to 15 seconds, until its machine lists it.
+- `fleet_start` with `automated: true`, or with `started_by` naming a session that is tagged.
+- a view: `POST /fleet/v1/sessions/{id}/automated` with `{"automated": true}`.
+
+`waiting_on` says where the answer a session ended its turn to wait for comes from (`Slack`). The
+session sets it before it waits and clears it (`""`) once answered.
+
+The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
+tag of a session no machine has listed for 90 days is forgotten.
 
 ### Moving a session from inside it: `fleet_move` and `/pooltime:move`
 

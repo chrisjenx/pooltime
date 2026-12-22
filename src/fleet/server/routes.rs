@@ -1057,6 +1057,11 @@ struct PinRequest {
 }
 
 #[derive(Deserialize)]
+struct AutomatedRequest {
+    automated: bool,
+}
+
+#[derive(Deserialize)]
 struct RenameRequest {
     name: String,
 }
@@ -1112,6 +1117,39 @@ fn not_blank(value: &str, what: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// `POST /fleet/v1/sessions/{id}/automated`: tag or untag a session. The server's own; nothing
+/// goes to the session's machine.
+fn tag_session(
+    state: &FleetState,
+    session_id: &str,
+    body: &[u8],
+) -> Result<CommandOutcome, ApiError> {
+    let req: AutomatedRequest = json_body(body, r#"{"automated": true}"#)?;
+    let (machine, had) = {
+        let reg = state.registry();
+        let now = Instant::now();
+        let machine = reg
+            .holder(session_id, now)
+            .ok_or_else(|| no_holder(&reg, session_id, now))?;
+        (machine, reg.automated(session_id).cloned())
+    };
+    let tag = req.automated.then(|| had.unwrap_or_default());
+    state.tag(session_id, tag).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the tag couldn't be saved: {e:#}"),
+        )
+    })?;
+    Ok(CommandOutcome {
+        machine,
+        result: crate::fleet::proto::CommandResult {
+            ok: true,
+            ..Default::default()
+        },
+        placement: None,
+    })
+}
+
 async fn session_action(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -1119,6 +1157,9 @@ async fn session_action(
     body: Bytes,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    if action == "automated" {
+        return tag_session(&state, &session_id, &body).map(Json);
+    }
     let command = match action.as_str() {
         "stop" => Command::Stop {
             session_id: session_id.clone(),
