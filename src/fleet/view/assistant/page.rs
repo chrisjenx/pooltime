@@ -1626,55 +1626,21 @@ impl App {
             ),
             None,
         );
-        let fact = |l: &str, text: String| {
-            Line::styled(
-                format!(" {}{}", pad(l, 10), clip(&text, edge.saturating_sub(11))),
-                grey,
-            )
-        };
-        let mut said: Vec<String> = Vec::new();
-        for (n, one, many) in [
-            (t.waits, "waits on you", "wait on you"),
-            (t.unpicked, "not picked up yet", "not picked up yet"),
-            (t.working, "working", "working"),
-            (t.idle, "idle", "idle"),
-            (t.scheduled, "scheduled", "scheduled"),
-            (t.done, "done", "done"),
-        ] {
-            if n > 0 {
-                said.push(format!("{n} {}", if n == 1 { one } else { many }));
-            }
-        }
-        let sessions = if t.total == 0 {
-            "none online".to_owned()
-        } else {
-            format!("{}: {}", t.total, said.join(" · "))
-        };
-        d.line(fact("Sessions", sessions), None);
-        let mut prs: Vec<PrInfo> = Vec::new();
-        for s in &h.sessions {
-            for pr in Open::of(s).prs {
-                if !prs.iter().any(|x| x.url == pr.url) {
-                    prs.push(pr);
+        let settled = open.is_empty();
+        let key = (p.profile.clone(), p.project.clone());
+        // With nothing left to decide, what is old says less than the facts.
+        let standing = self
+            .standing_of(&key, h, now_ms)
+            .filter(|s| !settled || s.old.is_none());
+        match standing {
+            Some(s) => {
+                for l in s.page_lines(edge) {
+                    d.line(l, None);
                 }
             }
-        }
-        prs.sort_by_key(|p| p.number);
-        if !prs.is_empty() {
-            let text: Vec<String> = prs
-                .iter()
-                .map(|p| match checks_short(p) {
-                    Some(c) if !is_draft(p) => format!("#{} {}, {c}", p.number, pr_state(p)),
-                    _ => format!("#{} {}", p.number, pr_state(p)),
-                })
-                .collect();
-            d.line(
-                fact("Open", fit_parts(&text, edge.saturating_sub(11))),
-                None,
-            );
+            None => page_facts(d, h, edge),
         }
         d.line(Line::raw(""), None);
-        let settled = open.is_empty();
         if p.order.is_empty() {
             return;
         }
@@ -2410,6 +2376,59 @@ impl App {
         out.lines.truncate(height);
         out.links.retain(|l| l.line < height);
         Some(out)
+    }
+}
+
+/// How the project's sessions stand and its open pull requests, a line each.
+fn page_facts(d: &mut Drawn, h: &Has, edge: usize) {
+    let grey = Style::new().fg(GREY);
+    let t = h.tally();
+    let fact = |l: &str, text: String| {
+        Line::styled(
+            format!(" {}{}", pad(l, 10), clip(&text, edge.saturating_sub(11))),
+            grey,
+        )
+    };
+    let mut said: Vec<String> = Vec::new();
+    for (n, one, many) in [
+        (t.waits, "waits on you", "wait on you"),
+        (t.unpicked, "not picked up yet", "not picked up yet"),
+        (t.working, "working", "working"),
+        (t.idle, "idle", "idle"),
+        (t.scheduled, "scheduled", "scheduled"),
+        (t.done, "done", "done"),
+    ] {
+        if n > 0 {
+            said.push(format!("{n} {}", if n == 1 { one } else { many }));
+        }
+    }
+    let sessions = if t.total == 0 {
+        "none online".to_owned()
+    } else {
+        format!("{}: {}", t.total, said.join(" · "))
+    };
+    d.line(fact("Sessions", sessions), None);
+    let mut prs: Vec<PrInfo> = Vec::new();
+    for s in &h.sessions {
+        for pr in Open::of(s).prs {
+            if !prs.iter().any(|x| x.url == pr.url) {
+                prs.push(pr);
+            }
+        }
+    }
+    prs.sort_by_key(|p| p.number);
+    if !prs.is_empty() {
+        let text: Vec<String> = prs
+            .iter()
+            .map(|p| match checks_short(p) {
+                Some(c) if !is_draft(p) => format!("#{} {}, {c}", p.number, pr_state(p)),
+                _ => format!("#{} {}", p.number, pr_state(p)),
+            })
+            .collect();
+        d.line(
+            fact("Open", fit_parts(&text, edge.saturating_sub(11))),
+            None,
+        );
     }
 }
 

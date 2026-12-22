@@ -2098,6 +2098,7 @@ max_level = "shadow"
 default_care = "strict"
 store_text = false
 daily_judge_cap = 30
+daily_summary_cap = 20
 ```
 
 | Key | Default | Meaning |
@@ -2109,7 +2110,8 @@ daily_judge_cap = 30
 | `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing) |
 | `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile) |
 | `daily_judge_cap` | `100` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged once the budget returns |
-| `routine_model` | `"sonnet"` | model for routine stalls; care `strict` uses the profile's default model instead |
+| `daily_summary_cap` | `60` | project summaries per profile per day (UTC; the count survives a server restart), apart from `daily_judge_cap` and inside the same `allowance`. When it is used up, a project keeps its last lines, grey and dated for up to a day, then shows without them. `0`: none |
+| `routine_model` | `"sonnet"` | model for routine stalls and project summaries; care `strict` uses the profile's default model instead |
 | `judge_timeout` | `"10m"` | longest a judge run may take |
 | `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |
 | `retention` | `"30d"` | how long decisions and stored session text are kept |
@@ -2134,7 +2136,8 @@ share its level, care, figures and suggestions; a folder outside GitHub is its o
 
 Give a customer-facing project care `strict`, infrastructure and hobby projects `relaxed`. Agents
 need no change beyond being up to date: an agent that answers the assistant's judge runs reports the
-capability `judge`; an older one keeps working, and its sessions are not judged.
+capability `judge`; an older one keeps working, and its sessions are not judged. The same goes for
+project summaries and the capability `summarise`.
 
 ### Levels
 
@@ -2240,7 +2243,8 @@ lowering).
 
 Each Claude Code profile is treated on its own. Judge runs happen in the session's own profile, with only that
 profile's memory and rules; rules, budget, items, activity and figures are kept per profile, and a decision
-never reads another profile's data. A work profile runs on its own account, not the pool.
+never reads another profile's data. A project's summary is of one profile too: a project of the same name in
+two profiles has two, each written in its own profile. A work profile runs on its own account, not the pool.
 
 | Key (`[fleet.assistant.profiles.NAME]`) | Default | Meaning |
 |---|---|---|
@@ -2249,6 +2253,7 @@ never reads another profile's data. A work profile runs on its own account, not 
 | `default_care` | the top-level `default_care` | likewise for care |
 | `store_text` | `true` for the pooled profile, `false` for every other profile | keep session-derived text in `fleet.db`. Off: it holds none for the profile |
 | `daily_judge_cap` | the top-level `daily_judge_cap` | judge and compare runs per day for the profile |
+| `daily_summary_cap` | the top-level `daily_summary_cap` | project summaries per day for the profile |
 | `routine_model` | the top-level `routine_model` | model for routine stalls in the profile |
 
 So a profile that does not use the pool stays at `off` until its `max_level` is raised here, and keeps no
@@ -2289,9 +2294,11 @@ topics of the next ones while they fit:
 
  Needs you                                                       sessions          level      wait
 ❯ acme/shop-app             4 decisions · 2 answers ready        12, 5 working     safe         3h
+    Empty-cart copy and flag rollout wait on you, and 2 more. Checkout is built.
     Empty-cart copy: I'd say "Keep the short one" · Flag rollout: I'd say "Start at 5%" · 2 more
 
   acme/homelab              1 decision · physical step           1, none working   shadow       9h
+    The new switch is in place. It needs a restart at the console.
 
  Nothing needs you
   acme/analytics            4 working                            4, 4 working      safe
@@ -2320,8 +2327,8 @@ opening a session:
 ```
  acme/shop-app · 4 decisions · 2 answers ready          12 sessions, 5 working · safe · oldest 3h
  ────────────────────────────────────────────────────────────────────────────────────────────────
- Sessions  12: 4 wait on you · 5 working · 3 done
- Open      #88 open, checks passed · #91 draft
+ Overall   Empty-cart copy and flag rollout wait on you, and 2 more. Checkout is built.
+ Moving    The address step merged. The payment step (#91) is on CI.
 
  Decisions                                                   enter sends · u takes it back for 5s
 ❯ Empty-cart copy                                                              checkout-copy · 2h
@@ -2335,6 +2342,9 @@ opening a session:
   Coupon stacking                                                                    coupons · 1h
     Decide whether two coupons stack.                              guess "One coupon per order"
 ```
+
+At the top is [where the project stands](#where-each-project-stands), or without that its sessions and open
+pull requests (`Sessions  12: 4 wait on you · 5 working · 3 done`, `Open  #88 open, checks passed`).
 
 A decision is called by its topic when the judge wrote one, else by what it needs of you.
 
@@ -2714,6 +2724,36 @@ assistant pause` (or `P` in the view) is the global Pause: everything is capped 
 assistant still judges and shows what it would have said but sends nothing, until `pooltime view
 assistant resume` (the view shows a project above `shadow` as "shadow (paused)"). The Pause survives a server restart. Taking a session over (`t`) keeps the
 assistant out of that one session until you hand it back.
+
+### Where each project stands
+
+A model writes two lines per project: `Overall`, where it is and what it is stuck on, and `Moving`, what
+goes on without you. The first is the line under a project on the first screen (from 100 columns, and under
+the cursor only for a project that needs nothing); both are at the top of its page, unless the page is too
+short for its decisions.
+
+They only tell. They suggest nothing, send nothing and change no decision; the judge never sees them.
+
+- **Made from** what the server already has of that one profile: the open items' briefs, the sessions'
+  names, states and one-line summaries, their pull requests, what the assistant answered there in the last
+  day, and the last two lines. No transcript, no repo and no tools. Sessions below `shadow`, and ones you
+  took over, are left out.
+- **When**: 60 seconds after something they would say changed: an open item came or went, a pull request
+  changed state or its checks ended, a session started or finished. At most once in 10 minutes per project,
+  never on a timer and never because a view looked. A run that fails waits 20 minutes, then 40, and after
+  three over the same state for the next change.
+- **Where**: only for projects at `shadow` or above, in the project's own profile, on a machine that serves
+  it. Like a judge run it keeps no session, so none shows in any list, and it counts in the pool's usage as
+  `pooltime-assistant`.
+- **Cost**: about 7,000 to 8,500 tokens in (most of them Claude Code's own prompt) and up to 1,500 out a
+  run, at most `daily_summary_cap` a day.
+- **When they no longer hold** (you answered something, or one of the changes above) they turn grey and
+  `Overall` reads `At 13:46`, until they are written again. After a day they are gone, and once nothing is
+  left to decide the page shows the facts instead.
+- **Without them** (`watch` or below, an older agent or server, the cap reached, a run that failed) a
+  project is one line, and its page shows its sessions and open pull requests.
+
+They are kept like briefs: in `fleet.db` where the profile stores text, else in the server's memory only.
 
 ### Automating a work profile
 
@@ -5040,7 +5080,8 @@ so `mini-1` and `mini-1.pooltime` work as hosts.
   PR links open only when they are plain `http(s)://` URLs.
 - **Assistant text on the server.** With the assistant on (`[fleet.assistant] enabled`), the server
   stores text derived from sessions at level `watch` and above: the question a session is stuck on,
-  the replies it would send or sent, the assistant's reasons, and the decision log
+  the replies it would send or sent, the assistant's reasons, two lines on where each project stands (from
+  `shadow`), and the decision log
   (`fleet/assistant/decisions.md`). It lives in `fleet.db` (mode 0600) and is deleted after
   `retention` once the assistant is turned off. Sessions at `off` store none, and neither does a
   profile with `store_text = false`: its rows keep only ids, levels and outcomes, and its

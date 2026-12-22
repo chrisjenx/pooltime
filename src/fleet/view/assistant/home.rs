@@ -732,6 +732,11 @@ impl App {
                 }
                 let wait = age(now_ms, h.oldest());
                 let mut lines = vec![columns(left, sessions, level, wait)];
+                // One that needs nothing keeps to its line, unless the cursor is on it.
+                if wide && (needs || selected) {
+                    let standing = self.standing_of(k, h, now_ms);
+                    lines.extend(standing.map(|s| s.home_line(edge)));
+                }
                 if selected {
                     lines.extend(self.home_preview(h, edge, now_ms));
                 }

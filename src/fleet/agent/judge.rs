@@ -275,7 +275,7 @@ pub fn new_fence() -> String {
 }
 
 /// `text` between the `label` fence lines; the fence itself is taken out of the text.
-fn fenced(label: &str, fence: &str, text: &str) -> String {
+pub(super) fn fenced(label: &str, fence: &str, text: &str) -> String {
     let text = text.replace(fence, "[fence]");
     format!(
         "<<<{label} {fence}\n{}\n>>>{label} {fence}\n",
@@ -598,7 +598,7 @@ pub fn memory_dirs_for(cli: &ClaudeCli, session_cwd: &Path) -> Vec<PathBuf> {
 }
 
 /// Run `claude -p` with `args` in `work_dir`; errors never carry the prompt.
-async fn run_claude<T: DeserializeOwned>(
+pub(super) async fn run_claude<T: DeserializeOwned>(
     cli: &ClaudeCli,
     work_dir: &Path,
     args: &[String],
@@ -644,7 +644,7 @@ fn failure(line: &str, args: &[String]) -> String {
     }
 }
 
-fn checked_model(model: Option<&str>) -> Result<Option<&str>> {
+pub(super) fn checked_model(model: Option<&str>) -> Result<Option<&str>> {
     match model {
         Some(m) if !valid_model(m) => bail!("not a model name"),
         m => Ok(m),

@@ -2636,6 +2636,8 @@ async fn read_bounded<T: Send + 'static>(
 
 /// Concurrent judge and compare runs on this machine.
 static JUDGE_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// The same for project summaries, so that a judge never waits for one.
+static SUMMARY_RUNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// How long a file read reuses the session list and a session's transcript path: an HTML page's
 /// assets come in a burst, and each would otherwise run `claude agents --json --all`.
@@ -2918,6 +2920,10 @@ async fn run_command(
         // Model runs take minutes: their own few at a time, so they never hold up the reads.
         command @ (Command::Judge { .. } | Command::Compare { .. }) => {
             let _permit = JUDGE_RUNS.acquire().await;
+            handle(cfg, profiles, command).await
+        }
+        command @ Command::Summarise { .. } => {
+            let _permit = SUMMARY_RUNS.acquire().await;
             handle(cfg, profiles, command).await
         }
         command => handle(cfg, profiles, command).await,
@@ -3788,6 +3794,33 @@ async fn handle(
                 ..Default::default()
             })
         }
+        Command::Summarise {
+            profile,
+            project,
+            input,
+            model,
+            timeout_secs,
+        } => {
+            // In the profile it names or not at all: another one is another tenant.
+            let p = profiles
+                .get(profile)
+                .filter(|p| p.dir.is_dir())
+                .ok_or_else(|| anyhow!("profile {profile} isn't served on {}", cfg.machine))?;
+            let summary = super::summarise::summarise(
+                &p.cli,
+                &judge::work_dir(&state_dir(cfg)),
+                project,
+                input,
+                model.as_deref(),
+                judge::run_timeout(*timeout_secs),
+            )
+            .await?;
+            Ok(CommandResult {
+                ok: true,
+                summary: Some(summary),
+                ..Default::default()
+            })
+        }
         Command::Compare {
             session_id,
             question,
@@ -3885,6 +3918,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
+        | Command::Summarise { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -3930,6 +3964,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::MoveFinish { .. }
         | Command::MoveAbort { .. }
         | Command::Dispatch { .. }
+        | Command::Summarise { .. }
         | Command::ListFiles { .. }
         | Command::OpenTunnel { .. }
         | Command::Peers { .. }
@@ -3954,6 +3989,7 @@ fn changes_sessions(command: &Command) -> bool {
             | Command::Rewind { dry_run: true, .. }
             | Command::Judge { .. }
             | Command::Compare { .. }
+            | Command::Summarise { .. }
             | Command::OpenTunnel { .. }
             | Command::OpenAttach { .. }
             | Command::OpenShell { .. }
@@ -3991,6 +4027,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::RewindPoints { .. } => "rewind_points",
         Command::Judge { .. } => "judge",
         Command::Compare { .. } => "compare",
+        Command::Summarise { .. } => "summarise",
         Command::OpenTunnel { .. } => "open_tunnel",
         Command::OpenAttach { .. } => "open_attach",
         Command::OpenShell { .. } => "open_shell",
@@ -4030,6 +4067,7 @@ fn target_of(command: &Command) -> &str {
         Command::Dispatch { repo, .. } => repo,
         Command::ReadFile { path, .. } => path,
         Command::ListFiles { dir, .. } => dir,
+        Command::Summarise { project, .. } => project,
         Command::FetchUpload { upload_id, .. } => upload_id,
         Command::MoveStart { session_id, .. }
         | Command::MoveUnpack { session_id, .. }
@@ -4809,6 +4847,39 @@ esac
             let other = t.f.dir(0).to_string_lossy().into_owned();
             assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
             assert!(!b[0].args.contains(&other), "A's memory is never named");
+        }
+
+        #[tokio::test]
+        async fn a_summary_runs_in_the_profile_it_names_or_not_at_all() {
+            let t = two();
+            for i in 0..2 {
+                let out = format!(
+                    r#"{{"structured_output":{{"overall":"Line {i}.","moving":"","reply":"yes"}}}}"#
+                );
+                std::fs::write(t.f.dir(i).join("judge-out.json"), out).unwrap();
+            }
+            let cmd = |profile: &str| Command::Summarise {
+                profile: profile.into(),
+                project: "acme/shop-app".into(),
+                input: Default::default(),
+                model: Some("sonnet".into()),
+                timeout_secs: None,
+            };
+            let b = t.set.all()[1].id.clone();
+            let r = handle(&t.cfg, &t.set, &cmd(&b)).await.unwrap();
+            let s = r.summary.expect("a summary");
+            assert_eq!((s.overall.as_deref(), s.moving), (Some("Line 1."), None));
+            let own = t.f.dir(1).to_string_lossy().into_owned();
+            let runs = || -> Vec<_> {
+                let all = t.f.calls().into_iter();
+                all.filter(|c| c.args.starts_with("-p ")).collect()
+            };
+            assert_eq!(runs().len(), 1);
+            assert_eq!(runs()[0].dir, own);
+            assert!(runs()[0].cwd.ends_with("/pooltime-assistant"));
+            // One not served here runs nowhere, least of all in the default profile.
+            assert!(handle(&t.cfg, &t.set, &cmd("claude-other")).await.is_err());
+            assert_eq!(runs().len(), 1);
         }
 
         #[tokio::test]

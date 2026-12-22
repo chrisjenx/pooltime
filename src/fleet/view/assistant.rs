@@ -14,6 +14,7 @@ mod page;
 mod parts;
 pub(super) mod rich;
 mod sends;
+mod standing;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pooltime_plugin::Peek;
@@ -342,6 +343,17 @@ pub struct ProjectRow {
     pub figures: Figures,
     #[serde(default)]
     pub suggestion: Option<Suggest>,
+    /// Where it stands and what moves in it, in a line each (a newer server and agent).
+    #[serde(default)]
+    pub overall: Option<String>,
+    #[serde(default)]
+    pub moving: Option<String>,
+    /// When what they were written from was read (Unix ms).
+    #[serde(default)]
+    pub summary_at: Option<u64>,
+    /// Something they would say changed since.
+    #[serde(default)]
+    pub summary_stale: bool,
 }
 
 /// What a fetch brought back.
@@ -4759,6 +4771,8 @@ mod tests {
         assert_eq!(item.resolution.as_deref(), Some("undone"));
         assert_eq!(item_text(&item), "Deploy now? Really? · I'd say \"yes\"");
         let budget = BudgetView {
+            summaries_today: 0,
+            summary_cap: 60,
             profile: "default".into(),
             used_share: Some(0.04),
             allowance: 0.15,

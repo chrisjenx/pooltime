@@ -55,6 +55,8 @@ pub mod capability {
     /// Answers [`super::Command::Judge`] and [`super::Command::Compare`]: a read-only model run
     /// over one session's stall.
     pub const JUDGE: &str = "judge";
+    /// Answers [`super::Command::Summarise`]: two lines on where a project stands.
+    pub const SUMMARISE: &str = "summarise";
     /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
     /// its sessions list [`super::SessionInfo::ports`].
     pub const TUNNEL: &str = "tunnel";
@@ -1840,51 +1842,6 @@ impl ItemBrief {
     /// why. A part's pick the same. `None` when nothing is left.
     pub fn tidy(self, of: &BriefOf) -> Option<ItemBrief> {
         use crate::fleet::guess;
-        fn one_line(s: &str) -> String {
-            let para = s.trim().split("\n\n").next().unwrap_or("");
-            let one: String = para
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
-            guess::no_home_paths(&guess::plain(&one))
-        }
-        // At a word, where there is one to cut at.
-        fn cut(one: String, max: usize) -> String {
-            if one.chars().count() <= max {
-                return one;
-            }
-            let head: String = one.chars().take(max.saturating_sub(1)).collect();
-            let whole = one.chars().nth(max.saturating_sub(1)) == Some(' ');
-            let head = match head.rfind(' ') {
-                Some(at) if !whole => &head[..at],
-                _ => head.as_str(),
-            };
-            format!("{}…", head.trim_end_matches([' ', ',', ';', ':', '.', '…']))
-        }
-        fn line(s: Option<String>, max: usize) -> Option<String> {
-            let one = one_line(&s?);
-            (!one.is_empty()).then(|| cut(one, max))
-        }
-        // At the end of its last sentence that fits, when there is one.
-        fn sentences(s: Option<String>, max: usize) -> Option<String> {
-            let one = one_line(&s?);
-            if one.chars().count() > max {
-                let head: String = one.chars().take(max + 1).collect();
-                let end = head
-                    .char_indices()
-                    .zip(head.chars().skip(1))
-                    .filter(|((_, c), next)| matches!(c, '.' | '!' | '?') && *next == ' ')
-                    .map(|((at, c), _)| at + c.len_utf8())
-                    .last();
-                if let Some(end) = end {
-                    return Some(head[..end].to_owned());
-                }
-            }
-            (!one.is_empty()).then(|| cut(one, max))
-        }
         fn known(s: Option<String>, of: &[&str]) -> Option<String> {
             let s = s?.trim().to_lowercase();
             of.contains(&s.as_str()).then_some(s)
@@ -2058,6 +2015,181 @@ impl ItemBrief {
         }
         (!b.is_empty()).then_some(b)
     }
+}
+
+/// `s` as one paragraph of one line, with no control character and no home folder in it.
+fn one_line(s: &str) -> String {
+    let para = s.trim().split("\n\n").next().unwrap_or("");
+    let one: String = para
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    crate::fleet::guess::no_home_paths(&crate::fleet::guess::plain(&one))
+}
+
+/// Cut at a word, where there is one to cut at.
+fn cut(one: String, max: usize) -> String {
+    if one.chars().count() <= max {
+        return one;
+    }
+    let head: String = one.chars().take(max.saturating_sub(1)).collect();
+    let whole = one.chars().nth(max.saturating_sub(1)) == Some(' ');
+    let head = match head.rfind(' ') {
+        Some(at) if !whole => &head[..at],
+        _ => head.as_str(),
+    };
+    format!("{}…", head.trim_end_matches([' ', ',', ';', ':', '.', '…']))
+}
+
+/// [`one_line`], [`cut`]; `None` when nothing is left.
+fn line(s: Option<String>, max: usize) -> Option<String> {
+    let one = one_line(&s?);
+    (!one.is_empty()).then(|| cut(one, max))
+}
+
+/// The same, cut at the end of its last sentence that fits, when there is one.
+fn sentences(s: Option<String>, max: usize) -> Option<String> {
+    let one = one_line(&s?);
+    if one.chars().count() > max {
+        let head: String = one.chars().take(max + 1).collect();
+        let end = head
+            .char_indices()
+            .zip(head.chars().skip(1))
+            .filter(|((_, c), next)| matches!(c, '.' | '!' | '?') && *next == ' ')
+            .map(|((at, c), _)| at + c.len_utf8())
+            .last();
+        if let Some(end) = end {
+            return Some(head[..end].to_owned());
+        }
+    }
+    (!one.is_empty()).then(|| cut(one, max))
+}
+
+/// What goes on in one project, for the two lines on where it stands ([`Command::Summarise`]):
+/// what the server already knows of its open items and sessions, from one profile only. All of
+/// it is the sessions' own text, which the model reads fenced, as data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SummaryInput {
+    /// What waits on the owner or is to check, the longest wait first.
+    pub items: Vec<SummaryItem>,
+    /// Open items beyond those listed.
+    #[serde(skip_serializing_if = "none_left_out")]
+    pub more_items: usize,
+    /// Its sessions, those at work first.
+    pub sessions: Vec<SummarySession>,
+    #[serde(skip_serializing_if = "none_left_out")]
+    pub more_sessions: usize,
+    /// What the assistant answered there lately, a line each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handled: Vec<String>,
+    /// The last two lines, so that what still holds keeps its wording.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<ProjectSummary>,
+}
+
+/// An open item of a [`SummaryInput`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SummaryItem {
+    pub session: String,
+    /// The kind of stall, as [`StallKind`] names it.
+    pub stall: String,
+    pub waiting_minutes: u64,
+    /// Only to check when there is a minute: nothing waits on it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub to_check: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+    /// The session's question, where there is no brief to say what it needs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+}
+
+/// A session of a [`SummaryInput`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SummarySession {
+    pub name: String,
+    /// `working`, `waiting`, `idle`, `scheduled` or `done`.
+    pub state: String,
+    /// Claude Code's own line on what it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prs: Vec<SummaryPr>,
+}
+
+/// A pull request of a [`SummarySession`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SummaryPr {
+    pub number: u64,
+    pub title: String,
+    /// `open`, `draft`, `merged` or `closed`.
+    pub state: String,
+    /// `running`, `passed` or `failed`, for one that is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<String>,
+}
+
+/// Where a project stands, in two lines a view shows: nothing in it is an answer, and nothing
+/// reads it but a view and the next summary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    /// Where it is and what it is stuck on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall: Option<String>,
+    /// What goes on without the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<String>,
+}
+
+impl ProjectSummary {
+    /// The longest of its lines.
+    pub const LINE_MAX: usize = 110;
+
+    /// Both as one plain line, cut at the end of a sentence or else at a word. `None` without
+    /// the first: there is then nothing to show.
+    pub fn tidy(self) -> Option<ProjectSummary> {
+        let tidy = |s: Option<String>| {
+            let plain = s?.replace("**", "").replace('`', "");
+            sentences(Some(shown_only(&plain)), Self::LINE_MAX)
+        };
+        let overall = tidy(self.overall)?;
+        Some(ProjectSummary {
+            overall: Some(overall),
+            moving: tidy(self.moving),
+        })
+    }
+}
+
+/// `text` without the characters that show nothing but change how what is around them shows
+/// (text that turns direction, joins or hides).
+fn shown_only(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !matches!(*c,
+                '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}')
+        })
+        .collect()
+}
+
+/// A session's text as it goes into a [`SummaryInput`]: one line of at most `max` characters,
+/// with no home folder in it. `None` when nothing is left.
+pub(crate) fn summary_text(text: &str, max: usize) -> Option<String> {
+    line(Some(shown_only(text)), max)
 }
 
 /// [`Command::Compare`]'s answer: whether what the assistant would have said matches what the
@@ -2827,6 +2959,18 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u32>,
     },
+    /// Write where one project of `profile` stands, and what moves in it: a model run in that
+    /// profile with no tools, told only what `input` holds.
+    Summarise {
+        profile: String,
+        project: String,
+        input: SummaryInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// As [`Command::Judge`]'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
+    },
     /// Connect to `127.0.0.1:<port>` (then `[::1]`) and, once connected, dial
     /// `/fleet/v1/tunnels/{id}/agent` and pipe bytes both ways. Refused unless a session here
     /// owns `port`, or `any_port` is asked for and the agent's config allows it.
@@ -3049,6 +3193,7 @@ impl Command {
             Command::ListFiles { .. } => Some(capability::LIST_FILES),
             Command::Rewind { .. } | Command::RewindPoints { .. } => Some(capability::REWIND),
             Command::Judge { .. } | Command::Compare { .. } => Some(capability::JUDGE),
+            Command::Summarise { .. } => Some(capability::SUMMARISE),
             Command::OpenTunnel { .. } => Some(capability::TUNNEL),
             Command::OpenAttach { .. } => Some(capability::ATTACH),
             Command::OpenShell { .. } => Some(capability::SSH),
@@ -3141,6 +3286,9 @@ pub struct CommandResult {
     /// [`Command::Compare`]'s answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<CompareVerdict>,
+    /// [`Command::Summarise`]'s answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ProjectSummary>,
     /// [`Command::FetchUpload`]'s answer: where the file is, relative to the session's folder.
     /// For [`Command::ReadFile`], the file really read when it is not the one asked for (a name
     /// in the session's folder that the session wrote elsewhere), absolute. Older agents leave
@@ -3617,6 +3765,87 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_can_carry_nothing_but_its_two_lines() {
+        let s = ProjectSummary {
+            overall: Some("a".into()),
+            moving: Some("b".into()),
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v, json!({"overall": "a", "moving": "b"}));
+        // What else a model or an agent writes is dropped, not kept.
+        let s: ProjectSummary = serde_json::from_value(json!({
+            "overall": "a", "reply": "yes", "recommend_reply": "yes"
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&s).unwrap(), json!({"overall": "a"}));
+    }
+
+    #[test]
+    fn a_summarys_lines_are_plain_short_and_whole() {
+        let tidy = |t: &str| {
+            let s = ProjectSummary {
+                overall: Some(t.into()),
+                moving: Some(t.into()),
+            };
+            let s = s.tidy()?;
+            assert_eq!(s.overall, s.moving);
+            s.overall
+        };
+        assert_eq!(
+            tidy("  The **cart**\n is\tdone\u{1b}. \u{202e}`#12` waits.\u{200b} ").as_deref(),
+            Some("The cart is done. #12 waits.")
+        );
+        assert_eq!(
+            tidy("Notes are in /Users/me/git/shop/notes.md now.").as_deref(),
+            Some("Notes are in notes.md now.")
+        );
+        let two = format!(
+            "The cart is built. {}",
+            "It waits on a very long story ".repeat(5)
+        );
+        assert_eq!(tidy(&two).as_deref(), Some("The cart is built."));
+        let one = "word ".repeat(40);
+        let cut = tidy(&one).unwrap();
+        assert!(cut.chars().count() <= ProjectSummary::LINE_MAX, "{cut}");
+        assert!(cut.ends_with("word…"), "{cut}");
+        assert_eq!(tidy(" \n "), None);
+        // Without the first line there is nothing to show.
+        let only = ProjectSummary {
+            overall: None,
+            moving: Some("x".into()),
+        };
+        assert_eq!(only.tidy(), None);
+    }
+
+    #[test]
+    fn summarise_round_trips_and_needs_its_own_capability() {
+        let cmd = Command::Summarise {
+            profile: "claude-work".into(),
+            project: "acme/shop-app".into(),
+            input: SummaryInput {
+                items: vec![SummaryItem {
+                    session: "cart".into(),
+                    needs: Some("Pick a line.".into()),
+                    ..SummaryItem::default()
+                }],
+                sessions: vec![SummarySession {
+                    name: "cart".into(),
+                    prs: vec![SummaryPr::default()],
+                    ..SummarySession::default()
+                }],
+                ..SummaryInput::default()
+            },
+            model: None,
+            timeout_secs: None,
+        };
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(v["kind"], "summarise");
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+        // Never sent to an agent that only judges.
+        assert_eq!(cmd.capability(), Some(capability::SUMMARISE));
+    }
+
+    #[test]
     fn judge_and_compare_round_trip_and_need_judge() {
         let j = Command::Judge {
             session_id: "s1".into(),
@@ -4072,6 +4301,7 @@ mod tests {
     #[test]
     fn assistant_capabilities_are_named() {
         assert_eq!(capability::JUDGE, "judge");
+        assert_eq!(capability::SUMMARISE, "summarise");
         assert_eq!(server_capability::ASSISTANT, "assistant");
     }
 

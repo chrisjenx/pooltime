@@ -28,6 +28,7 @@ pub mod runner;
 pub mod secrets_login;
 pub mod share;
 pub mod status_cache;
+pub mod summarise;
 pub mod sync;
 pub mod tail;
 pub mod trust;

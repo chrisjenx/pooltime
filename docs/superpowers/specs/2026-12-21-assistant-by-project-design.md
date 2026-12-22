@@ -213,15 +213,22 @@ It reads one profile's briefs, session states, pull requests and handled replies
 transcript, repo, memory or tools. It returns those two lines and nothing else, so it can neither
 suggest nor send anything.
 
-- **When**: 60 seconds after the project's open items, or the state of one of its pull requests,
-  changed; at most once in 10 minutes. Never on a timer and never because a view opened.
+- **When**: 60 seconds after something the lines would say changed; at most once in 10 minutes. Never on
+  a timer and never because a view opened. The server keeps what each was written from (the open items,
+  which sessions are finished, the pull requests' states and how their checks ended) and compares: a
+  session's own changing line, checks that start again, a failed lookup and a machine that goes offline
+  are no change. A failure doubles the wait, and after three over the same state only a change is tried.
 - **Where**: on an agent with the `summarise` capability that serves the profile. Not at `watch` or
-  below, nor for a profile capped there.
+  below, nor for a profile capped there. Sessions below `shadow` or taken over by the owner are left out.
 - **Cost**: its own cap, `daily_summary_cap` (60 per profile per day), apart from the judge's, inside
   the assistant's allowance.
 - **Kept** like a brief: stored where the profile stores text, else in memory.
 - **Without it** a project is one line, and the page shows its sessions and open pull requests, as in
-  step 1. Older than the owner's last answer, both lines are grey and dated.
+  step 1. Once something changed, or the owner answered, both lines are grey and dated; after a day, or
+  with nothing left to decide, the facts show instead.
+- **A project that needs nothing** keeps to its one line on the first screen; its sentence shows under the
+  cursor and on its page.
+- **Never "nothing needs you" over an open decision**: the server takes that sentence out.
 
 ## Left for later
 

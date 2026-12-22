@@ -7472,6 +7472,130 @@ mod assistant {
             assert!(lines_of(&a, 120, 30)[0].trim().is_empty());
         }
 
+        // ---- where each project stands ----
+
+        const STANDS: &str = "Cart copy and the old orders wait on your call. Checkout is built.";
+        const MOVES: &str = "Payment step (#12) is on CI. The address step merged.";
+
+        /// The first screen with these decisions, and what was written about the project
+        /// `mins` minutes ago.
+        fn stands(needs: Vec<Value>, mins: u64, stale: bool) -> App {
+            let mut a = home(needs);
+            let ov = a.assistant.overview.clone().unwrap();
+            let mut row = project("default", SHOP, "shadow", "normal", figures(json!({})));
+            row.overall = Some(STANDS.into());
+            row.moving = Some(MOVES.into());
+            row.summary_at = Some(NOW - mins * 60_000);
+            row.summary_stale = stale;
+            let bare = project(
+                "default",
+                "acme/site",
+                "shadow",
+                "normal",
+                figures(json!({})),
+            );
+            load(&mut a, ov, vec![row, bare]);
+            a
+        }
+
+        fn two() -> Vec<Value> {
+            vec![ask(1, "one", "Which copy?"), ask(2, "two", "Purge them?")]
+        }
+
+        fn at(mins: u64) -> String {
+            format!(
+                "At {}",
+                crate::fleet::view::assistant::clock(NOW - mins * 60_000)
+            )
+        }
+
+        #[test]
+        fn home_shows_the_sentence_as_the_only_second_line() {
+            let mut a = stands(two(), 5, false);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "2 decisions  ");
+            assert_eq!(lines[n + 1].trim(), STANDS);
+            assert!(lines[n + 2].contains("Which copy?"), "under the cursor");
+            let buf = rendered(&a, 120, 40);
+            assert_ne!(fg_at(&buf, "Cart copy and").0, GREY);
+            assert!(!screen(&a, 120, 40).contains("Payment step"));
+            // The cursor elsewhere: the sentence is all there is under it.
+            press(&mut a, KeyCode::Down);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "2 decisions  ");
+            assert_eq!(lines[n + 1].trim(), STANDS);
+            assert_eq!(lines[n + 2].trim(), "");
+            // A narrow screen keeps one line each.
+            assert!(!screen(&a, 99, 40).contains("Cart copy and"));
+            // Where it doesn't fit it ends with a sentence.
+            let mut a = stands(two(), 5, false);
+            let mut ps = a.assistant.projects.clone();
+            ps[0].overall = Some(format!("{STANDS} {STANDS}"));
+            let ov = a.assistant.overview.clone().unwrap();
+            load(&mut a, ov, ps);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, "2 decisions  ");
+            let first = STANDS.split_inclusive(". ").next().unwrap().trim();
+            assert_eq!(lines[n + 1].trim(), format!("{STANDS} {first}"));
+        }
+
+        #[test]
+        fn a_project_that_needs_nothing_says_where_it_stands_under_the_cursor() {
+            let mut a = stands(vec![], 5, false);
+            assert!(screen(&a, 120, 40).contains(STANDS));
+            press(&mut a, KeyCode::Down);
+            assert!(!screen(&a, 120, 40).contains(STANDS));
+            press(&mut a, KeyCode::Up);
+            let page = screen(&paged(a), 120, 40);
+            assert!(page.contains(STANDS) && page.contains(MOVES), "{page}");
+        }
+
+        #[test]
+        fn a_stale_picture_is_grey_and_dated() {
+            let a = stands(two(), 5, true);
+            row_with(&lines_of(&a, 120, 40), &format!("{}  Cart copy", at(5)));
+            assert_eq!(fg_at(&rendered(&a, 120, 40), "Cart copy and").0, GREY);
+            let a = paged(a);
+            let lines = lines_of(&a, 120, 40);
+            let n = row_with(&lines, &format!("{}  Cart copy", at(5)));
+            assert_eq!(lines[n + 1].trim(), format!("Moving    {MOVES}"));
+            assert!(!screen(&a, 120, 40).contains("Overall"));
+            let buf = rendered(&a, 120, 40);
+            assert_eq!(fg_at(&buf, "Cart copy and").0, GREY);
+            assert_eq!(fg_at(&buf, "Payment step").0, GREY);
+            // Current, it is neither.
+            let a = paged(stands(two(), 5, false));
+            row_with(&lines_of(&a, 120, 40), "Overall   Cart copy");
+            assert_ne!(fg_at(&rendered(&a, 120, 40), "Cart copy and").0, GREY);
+            // A decision filed since makes it old, whatever the server knew.
+            let a = stands(two(), 20, false);
+            row_with(&lines_of(&a, 120, 40), &format!("{}  Cart copy", at(20)));
+            // One that is old for more than a day says nothing any more.
+            let a = stands(two(), 25 * 60, true);
+            assert!(!screen(&a, 120, 40).contains("Cart copy and"));
+            assert!(screen(&paged(a), 120, 40).contains("Sessions "));
+        }
+
+        #[test]
+        fn an_answer_makes_the_picture_old_and_the_last_one_shows_the_facts() {
+            let mut a = paged(stands(two(), 5, false));
+            give(&mut a, "the short one");
+            row_with(&lines_of(&a, 120, 40), &format!("{}  Cart copy", at(5)));
+            give(&mut a, "keep them");
+            let s = screen(&a, 120, 40);
+            assert!(s.contains("nothing left") && s.contains("Sessions "), "{s}");
+            assert!(!s.contains("Cart copy and"), "{s}");
+        }
+
+        #[test]
+        fn without_a_summary_the_page_shows_facts() {
+            // As from an older server, or at `watch`: the row has none of it.
+            let a = home(two());
+            assert!(a.assistant.projects.iter().all(|p| p.overall.is_none()));
+            let s = screen(&paged(a), 120, 40);
+            assert!(s.contains("Sessions ") && !s.contains("Overall"), "{s}");
+        }
+
         // ---- fix round 2 ----
 
         /// Five decisions, each with an answer to agree with, on their page.

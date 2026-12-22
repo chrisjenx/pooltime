@@ -1,6 +1,6 @@
-//! What the assistant may spend on judge and compare runs.
+//! What the assistant may spend on judge and compare runs, and on project summaries.
 //!
-//! Every profile has a daily cap on runs. The pooled profile also has an allowance: a share of
+//! Every profile has a daily cap on runs, and another on summaries: neither uses up the other's. The pooled profile also has an allowance: a share of
 //! the pool's 7-day usage the assistant's own runs (the pool attributes them to the project named
 //! [`WORK_DIR_NAME`]) may use, and it pauses while the pool's capacity is low. A profile on its
 //! own account has the cap only: pool figures are never applied to it.
@@ -43,6 +43,8 @@ pub struct BudgetView {
     pub allowance: f64,
     pub runs_today: u32,
     pub cap: u32,
+    pub summaries_today: u32,
+    pub summary_cap: u32,
     /// `ok` or `paused`.
     pub state: String,
 }
@@ -102,6 +104,60 @@ impl Reading {
     }
 }
 
+/// How many runs one UTC day had.
+#[derive(Clone, Copy, Debug, Default)]
+struct Daily {
+    day: Option<Date>,
+    runs: u32,
+}
+
+impl Daily {
+    fn ran(&mut self, now: OffsetDateTime) {
+        let today = utc_day(now);
+        if self.day != Some(today) {
+            *self = Daily {
+                day: Some(today),
+                runs: 0,
+            };
+        }
+        self.runs += 1;
+    }
+
+    fn refund(&mut self, now: OffsetDateTime) {
+        if self.day == Some(utc_day(now)) {
+            self.runs = self.runs.saturating_sub(1);
+        }
+    }
+
+    fn on(&self, now: OffsetDateTime) -> u32 {
+        if self.day == Some(utc_day(now)) {
+            self.runs
+        } else {
+            0
+        }
+    }
+
+    /// `"<julian day> <runs>"`, to keep in the store.
+    fn kept(&self) -> String {
+        match self.day {
+            Some(day) => format!("{} {}", day.to_julian_day(), self.runs),
+            None => String::new(),
+        }
+    }
+
+    /// What [`Daily::kept`] gave; `None` for anything else.
+    fn of(kept: &str) -> Option<Daily> {
+        let mut parts = kept.split(' ');
+        let day = parts.next()?.parse::<i32>().ok()?;
+        let runs = parts.next()?.parse::<u32>().ok()?;
+        let day = Date::from_julian_day(day).ok()?;
+        parts.next().is_none().then_some(Daily {
+            day: Some(day),
+            runs,
+        })
+    }
+}
+
 /// One profile's budget.
 #[derive(Clone, Debug)]
 pub struct Budget {
@@ -109,8 +165,9 @@ pub struct Budget {
     cap: u32,
     used_share: Option<f64>,
     tight: bool,
-    day: Option<Date>,
-    runs: u32,
+    judged: Daily,
+    summary_cap: u32,
+    summaries: Daily,
     last_refresh: Option<Instant>,
 }
 
@@ -121,8 +178,9 @@ impl Budget {
             cap,
             used_share: None,
             tight: false,
-            day: None,
-            runs: 0,
+            judged: Daily::default(),
+            summary_cap: 0,
+            summaries: Daily::default(),
             last_refresh: None,
         }
     }
@@ -150,62 +208,62 @@ impl Budget {
     /// A judge or compare run happened at `now`. Returns the day's count, as [`Budget::count`]
     /// gives it for keeping.
     pub fn ran(&mut self, now: OffsetDateTime) -> String {
-        let today = utc_day(now);
-        if self.day != Some(today) {
-            self.day = Some(today);
-            self.runs = 0;
-        }
-        self.runs += 1;
+        self.judged.ran(now);
         self.count()
     }
 
     /// Give back a run counted at `now` that never went out (its command could not be queued).
     /// Returns the day's count, as [`Budget::count`] gives it.
     pub fn refund(&mut self, now: OffsetDateTime) -> String {
-        if self.day == Some(utc_day(now)) {
-            self.runs = self.runs.saturating_sub(1);
-        }
+        self.judged.refund(now);
         self.count()
     }
 
     /// The day's run count, as `"<julian day> <runs>"`: what is kept in the store so a restart
     /// does not reset the cap ([`Budget::restore`]).
     pub fn count(&self) -> String {
-        match self.day {
-            Some(day) => format!("{} {}", day.to_julian_day(), self.runs),
-            None => String::new(),
-        }
+        self.judged.kept()
     }
 
     /// The count [`Budget::count`] gave, kept from before a restart. Anything else is ignored.
     pub fn restore(&mut self, kept: &str) {
-        let mut parts = kept.split(' ');
-        let day = parts
-            .next()
-            .and_then(|d| d.parse::<i32>().ok())
-            .and_then(|d| Date::from_julian_day(d).ok());
-        let runs = parts.next().and_then(|r| r.parse::<u32>().ok());
-        if let (Some(day), Some(runs), None) = (day, runs, parts.next()) {
-            self.day = Some(day);
-            self.runs = runs;
+        if let Some(d) = Daily::of(kept) {
+            self.judged = d;
         }
     }
 
+    /// [`Budget::ran`] for a project summary.
+    pub fn summarised(&mut self, now: OffsetDateTime) -> String {
+        self.summaries.ran(now);
+        self.summaries.kept()
+    }
+
+    /// [`Budget::refund`] for a project summary.
+    pub fn refund_summary(&mut self, now: OffsetDateTime) -> String {
+        self.summaries.refund(now);
+        self.summaries.kept()
+    }
+
     fn runs_on(&self, now: OffsetDateTime) -> u32 {
-        if self.day == Some(utc_day(now)) {
-            self.runs
-        } else {
-            0
-        }
+        self.judged.on(now)
     }
 
     /// Whether a judge or compare run may start at `now`.
     pub fn check(&self, now: OffsetDateTime) -> Allowance {
+        self.check_of(self.runs_on(now), self.cap)
+    }
+
+    /// Whether a project summary may start at `now`: within the same allowance, by its own cap.
+    pub fn check_summary(&self, now: OffsetDateTime) -> Allowance {
+        self.check_of(self.summaries.on(now), self.summary_cap)
+    }
+
+    fn check_of(&self, runs: u32, cap: u32) -> Allowance {
         let why = if self.used_share.is_some_and(|s| s > self.allowance) {
             "over the pool allowance"
         } else if self.tight {
             "pool capacity is low"
-        } else if self.runs_on(now) >= self.cap {
+        } else if runs >= cap {
             "daily run cap reached"
         } else {
             return Allowance::Ok;
@@ -220,6 +278,8 @@ impl Budget {
             allowance: self.allowance,
             runs_today: self.runs_on(now),
             cap: self.cap,
+            summaries_today: self.summaries.on(now),
+            summary_cap: self.summary_cap,
             state: match self.check(now) {
                 Allowance::Ok => "ok",
                 Allowance::Paused { .. } => "paused",
@@ -268,6 +328,8 @@ pub struct Budgets {
     last_refresh: Option<Instant>,
     /// Run counts kept from before a restart, by profile, for budgets not made yet.
     kept: BTreeMap<String, String>,
+    /// The same of the project summaries.
+    kept_summaries: BTreeMap<String, String>,
 }
 
 impl Budgets {
@@ -277,14 +339,20 @@ impl Budgets {
             slots: BTreeMap::new(),
             last_refresh: None,
             kept: BTreeMap::new(),
+            kept_summaries: BTreeMap::new(),
         }
     }
 
     /// [`Budgets::new`] with the run counts kept before a restart ([`Budget::count`]), by
-    /// profile.
-    pub fn with_counts(cfg: &AssistantCfg, kept: BTreeMap<String, String>) -> Budgets {
+    /// profile, and those of the project summaries.
+    pub fn with_counts(
+        cfg: &AssistantCfg,
+        kept: BTreeMap<String, String>,
+        kept_summaries: BTreeMap<String, String>,
+    ) -> Budgets {
         Budgets {
             kept,
+            kept_summaries,
             ..Budgets::new(cfg)
         }
     }
@@ -293,11 +361,17 @@ impl Budgets {
     /// policy's cap (and the day's run count kept from before a restart).
     pub fn for_profile(&mut self, policy: &ProfilePolicy) -> &mut Budget {
         let allowance = self.allowance;
-        let kept = &mut self.kept;
+        let (kept, summaries) = (&mut self.kept, &mut self.kept_summaries);
         let slot = self.slots.entry(policy.profile.clone()).or_insert_with(|| {
             let mut budget = Budget::new(allowance, policy.daily_judge_cap);
             if let Some(count) = kept.remove(&policy.profile) {
                 budget.restore(&count);
+            }
+            if let Some(d) = summaries
+                .remove(&policy.profile)
+                .and_then(|k| Daily::of(&k))
+            {
+                budget.summaries = d;
             }
             Slot {
                 pooled: policy.pooled,
@@ -306,6 +380,7 @@ impl Budgets {
         });
         slot.pooled = policy.pooled;
         slot.budget.cap = policy.daily_judge_cap;
+        slot.budget.summary_cap = policy.daily_summary_cap;
         &mut slot.budget
     }
 
@@ -390,6 +465,7 @@ mod tests {
         let mut all = Budgets::with_counts(
             &AssistantCfg::default(),
             [("default".to_string(), kept)].into(),
+            BTreeMap::new(),
         );
         assert_eq!(all.for_profile(&policy("default", true)).runs_on(now()), 2);
         assert_eq!(
@@ -397,6 +473,42 @@ mod tests {
                 .runs_on(now()),
             0
         );
+    }
+
+    #[test]
+    fn summaries_have_their_own_cap_and_leave_the_judge_cap_alone() {
+        let policy = ProfilePolicy {
+            daily_judge_cap: 1,
+            daily_summary_cap: 2,
+            ..policy("default", true)
+        };
+        let mut all = Budgets::new(&AssistantCfg::default());
+        let b = all.for_profile(&policy);
+        b.summarised(now());
+        assert_eq!(b.check_summary(now()), Allowance::Ok);
+        let kept = b.summarised(now());
+        assert!(paused(&b.check_summary(now())));
+        assert_eq!(b.check(now()), Allowance::Ok, "the judge still runs");
+        let v = b.view("default", now());
+        assert_eq!((v.runs_today, v.summaries_today, v.summary_cap), (0, 2, 2));
+        assert_eq!(v.state, "ok");
+        // The other way round too.
+        b.refund_summary(now());
+        b.ran(now());
+        assert!(paused(&b.check(now())));
+        assert_eq!(b.check_summary(now()), Allowance::Ok);
+        // The allowance holds for both, and the next day starts from nothing.
+        b.from_projects(&projects(0.9));
+        assert!(paused(&b.check_summary(now())));
+        b.from_projects(&projects(0.0));
+        // Kept over a restart.
+        let kept = [("default".to_string(), kept)].into();
+        let mut all = Budgets::with_counts(&AssistantCfg::default(), BTreeMap::new(), kept);
+        let b = all.for_profile(&policy);
+        assert!(paused(&b.check_summary(now())));
+        assert_eq!(b.check(now()), Allowance::Ok);
+        let tomorrow = now() + time::Duration::days(1);
+        assert_eq!(b.check_summary(tomorrow), Allowance::Ok);
     }
 
     #[test]
