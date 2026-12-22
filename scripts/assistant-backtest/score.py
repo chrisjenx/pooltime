@@ -90,6 +90,7 @@ def rows_of(cases, verdicts, compared, baseline=()):
                 "verdict": v["verdict"]["verdict"],
                 "confidence": v["verdict"]["confidence"],
                 "acts": v["acts"],
+                "unchecked": bool(v["verdict"].get("grounds")) and "proof" not in v["acts"],
                 "baseline": took.get((a["case"], a["question"])),
             }
         )
@@ -120,40 +121,67 @@ def sent(rows, level):
 
 
 def worst(rows):
-    """How right each case of `rows` is, by its worst question."""
+    """How right each case of `rows` is, by its worst question. Only one whose every decision
+    matched is right: a question that can't be told may have been wrong."""
     cases = defaultdict(list)
     for r in rows:
         cases[r["case"]].append(r)
     found = Counter()
     for group in cases.values():
-        told = [r["outcome"] for r in decisions(group)]
+        told = {r["outcome"] for r in decisions(group)}
         if "different" in told:
             found["wrong"] += 1
-        elif "partly" in told or "no_answer" in told:
+        elif "partly" in told:
             found["partly right"] += 1
+        elif "no_answer" in told:
+            found["no answer"] += 1
+        elif any(r["outcome"] == "cant_tell" for r in group):
+            found["can't tell"] += 1
         else:
-            found["right" if told else "can't tell"] += 1
+            found["right" if told else "no decision"] += 1
     return found
 
 
+def left_out(rows):
+    """Why some questions of `rows` are not among those [`answered`]; empty when all are."""
+    unsure = sum(r["outcome"] == "cant_tell" for r in rows)
+    silent = sum(r["outcome"] == "no_answer" for r in decisions(rows))
+    other = len(rows) - unsure - len(decisions(rows))
+    why = ((unsure, "can't tell"), (silent, "no answer"), (other, "no decision"))
+    told = ", ".join(f"{n} {what}" for n, what in why if n)
+    return f"  left out: {told}" if told else ""
+
+
+def confirmed(r):
+    """Whether it could be sent for its high confidence: a reply, with the quote under it found
+    and nothing missing."""
+    sure = r["confidence"] == "high" and r["acts"]["proof"] != "none"
+    return sure and r["verdict"] == "reply" and not r["acts"]["missing"]
+
+
 def grounded(rows):
-    """How often the judge claims high confidence, how often code finds the quote under it, and
-    how right those are. Only a confirmed one can ever be sent."""
+    """How often the judge claims high confidence, how often code confirms it, and how right
+    those are. Only a confirmed one can ever be sent."""
     high = [r for r in rows if r["confidence"] == "high"]
-    confirmed = [r for r in high if r["acts"]["proof"] != "none"]
-    cases, claimed, found = (len({r["case"] for r in some}) for some in (rows, high, confirmed))
+    sure = [r for r in high if confirmed(r)]
+    cases, claimed, found = (len({r["case"] for r in some}) for some in (rows, high, sure))
     out = [
         "",
-        f"high confidence: claimed on {claimed} of {cases} cases, confirmed by code on {found}",
-        line("claimed", answered(high)),
-        line("claimed, not confirmed", answered([r for r in high if r["acts"]["proof"] == "none"])),
-        line("confirmed", answered(confirmed)),
+        f"high confidence, in cases: claimed on {claimed} of {cases}, confirmed by code on {found}",
+        "  (confirmed: a reply with nothing missing, whose quote code found)",
     ]
-    for proof, name in (("rule", "  by a standing rule"), ("said", "  by the owner's words")):
-        out.append(line(name, answered([r for r in confirmed if r["acts"]["proof"] == proof])))
-    if confirmed:
-        told = ", ".join(f"{n} {what}" for what, n in worst(confirmed).most_common())
-        out.append(f"  confirmed cases, each by its worst question: {told}")
+    if sure:
+        told = ", ".join(f"{n} {what}" for what, n in worst(sure).most_common())
+        out.append(f"  the confirmed ones, each by its worst question: {told}")
+    out.append("high confidence, in questions")
+    for name, some in (
+        ("  claimed", high),
+        ("  claimed, not confirmed", [r for r in high if not confirmed(r)]),
+        ("  confirmed", sure),
+        ("    by a standing rule", [r for r in sure if r["acts"]["proof"] == "rule"]),
+        ("    by the owner's words", [r for r in sure if r["acts"]["proof"] == "said"]),
+    ):
+        out.append(line(name, answered(some)) + left_out(some))
     return out
 
 
@@ -209,7 +237,13 @@ def report(rows, size, judged, no_baseline=0):
     if both:
         out.append(f"  judge {sum(r['same'] for r in both)}, always recommended {sum(r['baseline'] for r in both)}")
         out.append("  difference, " + change(both, lambda r: r["same"] - r["baseline"]))
+    unchecked = len({r["case"] for r in rows if r["unchecked"]})
     out += ["", f"would have been sent, of {len({r['case'] for r in rows})} cases (each by its worst question)"]
+    if unchecked:
+        out.append(
+            f"  TOO LOW: on {unchecked} cases the judge's quotes were never looked up; "
+            "judge them again under a new --name"
+        )
     for level in ("safe", "autopilot"):
         found = sent(rows, level)
         told = ", ".join(f"{n} {what}" for what, n in found.most_common())

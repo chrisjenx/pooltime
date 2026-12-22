@@ -67,9 +67,10 @@ the change: `collect --since YYYY-MM-DD` with another `--out`.
   told. A run with failures can look perfect, so finish it before trusting it.
 - **What would have been sent** at `safe` and `autopilot`, normal care, each case by its worst
   question. Read the wrong ones by hand: they matter most.
-- **High confidence**: how often the judge claims it, how often code finds the words it quotes for
-  it (a standing rule, or the owner's last typed message), and how right the confirmed ones are.
-  Only those can ever be sent, so this decides whether a level can go up.
+- **High confidence**: how often the judge claims it, how often code confirms it, and how right the
+  confirmed ones are. Confirmed is a reply with nothing missing, whose quote code found: a standing
+  rule, or the owner's last typed message. Only those can ever be sent, so this decides whether a
+  level can go up. Questions that no rate can count are said beside it.
 - **What is missing**: how often the judge says the session still owes the owner something before
   they can decide, by kind.
 - `--against` compares two runs on the same cases. A question one of them has no answer or no
@@ -99,7 +100,9 @@ from the open dialog, the last words and the pull requests open at the time.
 Nor is there a record of the messages pooltime delivered itself, which never count as the owner's
 words. A replay takes what the transcript shows as typed as typed, so it may accept a quote the
 live server wouldn't: read "confirmed by the owner's words" as the most it can be. A transcript cut
-to its last `--keep-mb` can go the other way: its first message left never counts.
+to its last `--keep-mb` can go the other way: its first message left never counts. So can one from an
+older Claude Code: the live check needs a `promptSource` of `typed` or `queued`, and without it no
+message is taken for the owner's words.
 
 ## Privacy
 

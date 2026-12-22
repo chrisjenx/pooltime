@@ -325,7 +325,7 @@ def row(case, same, session="s", question=1, sends=True, **more):
     r = {"case": case, "question": question, "session": session, "project": "o/r", "form": "dialog"}
     r.update(kind="question", act="decided", outcome="same" if same else "different", same=same)
     acts = {"safe": {"sent": False}, "autopilot": {"sent": sends}}
-    return {**r, "verdict": "reply", "confidence": "high", "acts": acts, "baseline": None, **more}
+    return {**r, "verdict": "reply", "confidence": "high", "acts": acts, "baseline": None, "unchecked": False, **more}
 
 
 class Score(unittest.TestCase):
@@ -356,7 +356,20 @@ class Score(unittest.TestCase):
     def test_a_sent_case_is_as_good_as_its_worst_question(self):
         rows = [row("a", True), row("a", False, question=2), row("b", True), row("c", True, sends=False)]
         rows.append(row("d", False, act="new_subject"))
-        self.assertEqual(score.sent(rows, "autopilot"), {"wrong": 1, "right": 1, "can't tell": 1})
+        self.assertEqual(score.sent(rows, "autopilot"), {"wrong": 1, "right": 1, "no decision": 1})
+
+    def test_a_case_is_right_only_when_every_decision_in_it_matched(self):
+        for outcomes, want in (
+            (["same", "same"], "right"),
+            (["same", "cant_tell"], "can't tell"),
+            (["same", "no_answer"], "no answer"),
+            (["no_answer", "cant_tell"], "no answer"),
+            (["partly", "no_answer"], "partly right"),
+            (["different", "cant_tell"], "wrong"),
+        ):
+            rows = [row("a", o == "same", question=n, outcome=o) for n, o in enumerate(outcomes)]
+            with self.subTest(outcomes):
+                self.assertEqual(score.worst(rows), {want: 1})
 
     def test_high_confidence_is_split_by_what_code_found(self):
         def quoted(case, same, proof, missing=(), **more):
@@ -366,13 +379,42 @@ class Score(unittest.TestCase):
         rows = [quoted("a", True, "rule"), quoted("b", False, "said"), quoted("c", True, "none", ["why"])]
         rows.append(quoted("d", True, "said", ["why", "picture"], confidence="medium", kind="merge"))
         text = score.report(rows, 4, 4)
-        self.assertIn("claimed on 3 of 4 cases, confirmed by code on 2", text)
-        self.assertRegex(text, r"\nconfirmed +1 of 2 +50% +-")
+        self.assertIn("in cases: claimed on 3 of 4, confirmed by code on 2", text)
+        self.assertRegex(text, r"\n  confirmed +1 of 2 +50% +-")
         self.assertRegex(text, r"by a standing rule +1 of 1 ")
         self.assertIn("each by its worst question: 1 right, 1 wrong", text)
         self.assertRegex(text, r"all +2 of 4 +\(why 2, picture 1\)")
         self.assertRegex(text, r"merge +1 of 1 ")
         self.assertNotIn("confirmed", score.report([row("a", True)], 1, 1))
+
+        # What no rate can count is said beside it.
+        rows = [quoted("a", True, "rule"), quoted("a", False, "rule", question=2, outcome="cant_tell")]
+        rows.append(quoted("b", False, "said", outcome="no_answer"))
+        text = score.report(rows, 2, 2)
+        self.assertRegex(text, r"\n  confirmed +1 of 1 .*left out: 1 can't tell, 1 no answer\n")
+        self.assertIn("each by its worst question: 1 can't tell, 1 no answer", text)
+
+    def test_only_a_reply_with_nothing_missing_is_confirmed(self):
+        def found(case, missing=(), **more):
+            r = row(case, True, case, **more)
+            return {**r, "acts": {**r["acts"], "proof": "rule", "missing": list(missing)}}
+
+        rows = [found("a"), found("b", ["why"]), found("c", verdict="hold")]
+        text = score.report(rows, 3, 3)
+        self.assertIn("claimed on 3 of 3, confirmed by code on 1", text)
+        self.assertRegex(text, r"claimed, not confirmed +2 of 2 ")
+
+    def test_quotes_that_were_never_looked_up_are_said_to_make_the_sends_too_low(self):
+        case, answer = offer(1), {"case": "c1", "question": 1, "owner_act": "decided"}
+        answer.update(outcome="same", kind="next_step")
+        verdict = {"verdict": "reply", "confidence": "high", "grounds": {"kind": "rule", "quote": "q"}}
+        acts = {level: {"sent": False} for level in ("safe", "autopilot")}
+        for more, too_low in (({}, True), ({"proof": "none", "missing": []}, False)):
+            judged = {"c1": {"verdict": verdict, "acts": {**acts, **more}}}
+            text = score.report(score.rows_of({"c1": case}, judged, [answer]), 1, 1)
+            self.assertEqual("TOO LOW: on 1 cases" in text, too_low)
+        judged["c1"] = {"verdict": {**verdict, "grounds": None}, "acts": acts}
+        self.assertNotIn("TOO LOW", score.report(score.rows_of({"c1": case}, judged, [answer]), 1, 1))
 
     def test_merges_split_by_the_pull_requests_title(self):
         prs = [{"number": 7, "title": "fix: a crash"}, {"number": 9, "title": "feat: a page"}]
