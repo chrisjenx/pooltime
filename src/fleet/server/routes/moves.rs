@@ -142,8 +142,11 @@ pub(crate) fn start_move(
                 "the session's folder is in no repo machine {from} knows, so it can't be moved"
             ))
         })?;
-        // No machine named: the one placement picks by load, as for a new session.
-        let named_to = Some(req.to.trim()).filter(|t| !t.is_empty());
+        // No machine named: the one placement picks by load, as for a new session. An
+        // automated session goes to the user's own machine only when they name it.
+        let named_to = Some(req.to.trim())
+            .filter(|t| !t.is_empty())
+            .or_else(|| reg.automated(&session_id).map(|_| super::fleet_mcp::REMOTE));
         let to = match placement::parse_target(named_to) {
             Target::Machine(m) => m.to_owned(),
             requested => {
