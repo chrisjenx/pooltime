@@ -288,7 +288,8 @@ pooltime secrets add Deploy --env '.env:API_TOKEN,DB_URL'
   into a [marked Secure Note](#what-fits) instead) and one Secure Note per file
   (`file:~/<path>`), in the collection's organization. An item already there under the same name
   is left as it is; when its value differs from yours, that is said by name (the two are
-  compared by hash, in memory). To change one, edit it in Bitwarden. An item of that name that no
+  compared by hash, in memory, as `run` gives them to a command: spaces at the ends count, and `add`
+  says when only they differ). To change one, edit it in Bitwarden. An item of that name that no
   machine reads as a key (a note that isn't marked, one with a line break inside, an empty
   password or note, or another type, such as an SSH key) is left too, and `add` says
   `was not added`, why, and how to fix it.

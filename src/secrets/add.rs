@@ -138,10 +138,23 @@ struct Collection {
     organization_id: Option<String>,
 }
 
-/// A value's hash as values are compared (trimmed), in memory only.
-pub(crate) fn digest(s: &str) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(s.trim().as_bytes()).to_vec()
+/// A value's hashes, by which values are compared, in memory only: as it is, and without the spaces
+/// at its ends.
+#[derive(PartialEq, Eq)]
+struct Hashes {
+    whole: Vec<u8>,
+    trimmed: Vec<u8>,
+}
+
+impl Hashes {
+    fn of(s: &str) -> Hashes {
+        use sha2::{Digest, Sha256};
+        let hash = |s: &str| Sha256::digest(s.as_bytes()).to_vec();
+        Hashes {
+            whole: hash(s),
+            trimmed: hash(s.trim()),
+        }
+    }
 }
 
 struct Out {
@@ -753,12 +766,34 @@ fn clean(text: &str, secrets: &[&str]) -> String {
 }
 
 /// The answer of Bitwarden's server to a request it refuses.
-#[derive(Deserialize)]
 struct Refusal {
     message: String,
     /// The fields it complains of, and what is wrong with each.
-    #[serde(default, rename = "validationErrors")]
-    errors: Option<BTreeMap<String, Vec<String>>>,
+    errors: BTreeMap<String, Vec<String>>,
+}
+
+impl Refusal {
+    /// The refusal the JSON object `answer` is: its message and fields are its own or, as sign-in
+    /// answers, its `ErrorModel`'s, each name with a small or a capital first letter. `None`: it
+    /// says neither.
+    fn of(answer: &serde_json::Value) -> Option<Refusal> {
+        let get = |v: &serde_json::Value, small: &str, capital: &str| {
+            v.get(small).or_else(|| v.get(capital)).cloned()
+        };
+        let model = get(answer, "errorModel", "ErrorModel").unwrap_or_default();
+        let said = |v: &serde_json::Value| {
+            let message = get(v, "message", "Message")
+                .and_then(|m| m.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let errors: BTreeMap<String, Vec<String>> =
+                get(v, "validationErrors", "ValidationErrors")
+                    .and_then(|e| serde_json::from_value(e).ok())
+                    .unwrap_or_default();
+            let says = !message.trim().is_empty() || !errors.is_empty();
+            says.then_some(Refusal { message, errors })
+        };
+        said(answer).or_else(|| said(&model))
+    }
 }
 
 /// What of `text` (`bw`'s stderr) is shown, without `secrets` ([`clean`]): its first line, cut
@@ -768,14 +803,14 @@ fn complaint(text: &str, secrets: &[&str]) -> String {
     let cut = |s: &str, max: usize| s.chars().take(max).collect::<String>();
     let refusal = text.find('{').and_then(|at| {
         // The one JSON value there; what follows it isn't read.
-        let mut json = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Refusal>();
-        Some((text[..at].trim(), json.next()?.ok()?))
+        let mut json = serde_json::Deserializer::from_str(&text[at..]).into_iter();
+        let answer: serde_json::Value = json.next()?.ok()?;
+        Some((text[..at].trim(), Refusal::of(&answer)?))
     });
     if let Some((before, refusal)) = refusal {
         let errors: Vec<String> = refusal
             .errors
             .iter()
-            .flatten()
             .map(|(field, why)| {
                 let why = clean(&why.join(" "), secrets);
                 format!("{}: {why}", clean(field, secrets))
@@ -1032,8 +1067,8 @@ pub fn put(
             .trim(),
     )
     .map_err(|_| anyhow!("bw list items printed something unexpected"))?;
-    // Each key and file there, with the hash of its value, as machines read them.
-    let mut have: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    // Each key and file there, with the hashes of its value, as machines read them.
+    let mut have: BTreeMap<&str, Hashes> = BTreeMap::new();
     // The names of items no machine reads as what they are named, and why.
     let mut unusable: BTreeMap<&str, NoValue> = BTreeMap::new();
     for i in &items {
@@ -1047,7 +1082,8 @@ pub fn put(
         };
         match own {
             Ok(v) => {
-                have.entry(&i.name).or_insert_with(|| digest(v.expose()));
+                have.entry(&i.name)
+                    .or_insert_with(|| Hashes::of(v.expose()));
             }
             Err(why) => {
                 unusable.entry(&i.name).or_insert(why);
@@ -1055,7 +1091,7 @@ pub fn put(
         }
         for f in i.fields.iter().flatten() {
             if let (true, Some(n), Some(v)) = (VALUE_FIELDS.contains(&f.kind), &f.name, &f.value) {
-                have.entry(n).or_insert_with(|| digest(v.expose()));
+                have.entry(n).or_insert_with(|| Hashes::of(v.expose()));
             }
         }
     }
@@ -1064,14 +1100,23 @@ pub fn put(
     let mut refused: Vec<&str> = Vec::new();
     for e in entries {
         if let Some(there) = have.get(e.name.as_str()) {
-            if *there == digest(e.value.expose()) {
+            let given = Hashes::of(e.value.expose());
+            let spaces = there.trimmed == given.trimmed;
+            // A file's base64 is the same whatever is around it; a key's value goes to a command as
+            // it is, spaces and all.
+            if there.whole == given.whole || (e.file && spaces) {
                 writeln!(out, "{} is in {collection} already; left as it is", e.shown)?;
             } else {
                 writeln!(
                     out,
-                    "{} is in {collection} already, with a different value; left as it is \
+                    "{} is in {collection} already, with a different value{}; left as it is \
                      (change it in Bitwarden if that one is stale)",
-                    e.shown
+                    e.shown,
+                    if spaces {
+                        " (only the spaces at its ends differ)"
+                    } else {
+                        ""
+                    }
                 )?;
                 refused.push(&e.shown);
             }
@@ -1802,7 +1847,7 @@ esac
         let deadline = std::time::Instant::now() + Duration::from_secs(40);
         loop {
             let log = std::fs::read_to_string(t.path().join("log")).unwrap_or_default();
-            if log.contains(want) || std::time::Instant::now() > deadline {
+            if log.contains(want) && log.ends_with('\n') || std::time::Instant::now() > deadline {
                 return log;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -2335,6 +2380,33 @@ esac
     }
 
     #[test]
+    fn spaces_at_the_ends_of_a_value_are_part_of_it() {
+        let login = |p: &str| json!([{"name": "K", "type": 1, "login": {"password": p}}]);
+        let field = |p: &str| json!([{"name": "x", "type": 2, "fields": [{"name": "K", "value": p, "type": 1}]}]);
+        let long = fake_value(5000);
+        // As it is there, and as it is given.
+        for (items, given) in [
+            (json!([key_note(format!("{long} ").into())]), long.as_str()),
+            (login(" v-FAKE"), "v-FAKE"),
+            (login("v-FAKE"), "v-FAKE "),
+            (field("v-FAKE\t"), "v-FAKE"),
+        ] {
+            let (out, ok) = said_with(items, given);
+            assert!(!ok, "{out}");
+            assert!(
+                out.starts_with("K is in Deploy already, with a different value (only the spaces")
+                    && !out.contains("FAKE"),
+                "{out}"
+            );
+        }
+        let (out, ok) = said_with(login(" v-FAKE "), " v-FAKE ");
+        assert!(ok, "{out}");
+        // Not a line ending, which `run` leaves out of a note.
+        let (out, ok) = said_with(json!([key_note(format!("{long}\n").into())]), &long);
+        assert!(ok, "{out}");
+    }
+
+    #[test]
     fn an_item_of_the_same_name_that_no_machine_reads_is_not_said_to_be_the_key() {
         let long = fake_value(5000);
         let note = json!({"name": "K", "type": 2, "notes": long});
@@ -2446,6 +2518,53 @@ esac
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_compact_answer_in_another_form_keeps_its_message() {
+        let model = r#"{"Message":"Too many requests.","Object":"error"}"#;
+        for (body, want) in [
+            (
+                format!(r#"{{"error":"invalid_grant","ErrorModel":{model}}}"#),
+                "Too many requests.",
+            ),
+            (
+                format!(r#"{{"error":"invalid_grant","errorModel":{model}}}"#),
+                "Too many requests.",
+            ),
+            (model.to_owned(), "Too many requests."),
+            // Both spellings at once.
+            (
+                r#"{"Message":"Not this.","message":"Slow down, please.","x":1}"#.to_owned(),
+                "Slow down, please.",
+            ),
+            (
+                r#"{"Message":"Invalid.","ValidationErrors":{"Cipher.Name":["Too long."]}}"#.into(),
+                "Cipher.Name: Too long.",
+            ),
+            (
+                r#"{"message":"","ErrorModel":{"Message":"Try again later."},"x":"y"}"#.into(),
+                "Try again later.",
+            ),
+        ] {
+            assert_eq!(
+                complaint(&format!("Error: 400: {body}\n at stack"), &[]),
+                format!("Error: 400: {want}")
+            );
+        }
+        // The value in one, whole or a long piece of it, is still masked.
+        let long = fake_value(4000);
+        for echoed in [&long[..], &long[..300]] {
+            let msg = complaint_of(
+                &format!(r#"{{"error":"x","ErrorModel":{{"Message":"Bad {echoed} there"}}}}"#),
+                &long,
+            );
+            assert!(msg.contains("Bad ") && msg.contains(" there"), "{msg}");
+            assert!(!msg.contains(&long[..12]), "the value is shown: {msg}");
+        }
+        // One that says nothing pooltime knows is masked as any other text.
+        let other = format!(r#"{{"error":"{}"}}"#, &long[..60]);
+        assert!(!complaint(&other, &[]).contains(&long[..12]));
     }
 
     #[test]
