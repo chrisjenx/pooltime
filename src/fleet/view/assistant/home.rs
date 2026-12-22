@@ -115,12 +115,26 @@ impl Has<'_> {
     }
 
     /// `1 PR failing`, in red: its open pull requests with a failed check. A draft's are its
-    /// session's to mend.
+    /// session's to mend, and one that any session saw merged or closed is over.
     pub fn failing(&self) -> Option<String> {
+        let over = |state: &str| {
+            state.eq_ignore_ascii_case("merged") || state.eq_ignore_ascii_case("closed")
+        };
+        let mut done = HashSet::new();
+        for s in &self.sessions {
+            let listed = s.info.prs.iter().map(|p| (&p.state, &p.url));
+            let badge = s.info.pr.iter().map(|b| (&b.state, &b.url));
+            done.extend(
+                listed
+                    .chain(badge)
+                    .filter(|p| over(p.0) && !p.1.is_empty())
+                    .map(|p| p.1),
+            );
+        }
         let mut urls = HashSet::new();
         for s in &self.sessions {
             for p in Open::of(s).prs {
-                if p.checks_failed > 0 && !is_draft(&p) {
+                if p.checks_failed > 0 && !is_draft(&p) && !done.contains(&p.url) {
                     urls.insert(p.url);
                 }
             }

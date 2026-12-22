@@ -7565,6 +7565,20 @@ mod assistant {
         }
 
         #[test]
+        fn a_pull_request_another_session_saw_merged_is_not_failing() {
+            let mut a = with_prs(
+                home(two()),
+                &[(1, "open", 2), (2, "open", 1), (3, "open", 1)],
+            );
+            let mut other = a.snap.sessions.last().unwrap().clone();
+            other.info.session_id = "s-other".into();
+            other.info.prs[0].state = "merged".into();
+            other.info.prs[1].state = "closed".into();
+            a.snap.sessions.push(other);
+            assert!(screen(&a, 120, 40).contains("1 PR failing"));
+        }
+
+        #[test]
         fn a_failing_pull_request_outranks_what_is_to_check() {
             let check = vec![ask(3, "three", "Look")];
             let mut a = with_prs(card_app_with(two(), check, vec![]), &[(1, "open", 1)]);

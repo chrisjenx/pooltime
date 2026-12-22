@@ -679,6 +679,8 @@ impl Supervisor {
             }
             mine
         });
+        // Its items stay until its machine is back, unread.
+        snap.offline_sessions.retain(|s| s.info.automated.is_none());
         let sids: Vec<String> = snap
             .sessions
             .iter()
@@ -7267,6 +7269,51 @@ mod tests {
         let mut said: Vec<&str> = runs[0].2.items.iter().map(|i| i.session.as_str()).collect();
         said.sort();
         assert_eq!(said, ["AWAY", "HERE"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_tagged_automated_while_offline_is_not_in_the_summary() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_with(d.path(), on(), |s| s.stale_after = Duration::from_secs(60));
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let ask = |id: &str| blocked(id, "default", "o/shop", "Which region?");
+        let mine = || vec![profile("default", true)];
+        report(&state, "m1", WITH_SUMMARIES, mine(), vec![ask("s1")]);
+        report(&state, "m2", WITH_SUMMARIES, mine(), vec![ask("s2")]);
+        let f = fake(&state, "m1", standing_agent("Regions wait on you."));
+        let _g = fake(&state, "m2", standing_agent("Regions wait on you."));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(open(&state).len(), 2);
+        gone(&state, mine(), vec![ask("s2")]);
+        state.tag("s2", Some(Default::default())).unwrap();
+        until(&mut sup, &state, 3).await;
+        let runs = summaries(&f);
+        assert_eq!(runs.len(), 1);
+        let said: Vec<&str> = runs[0].2.items.iter().map(|i| i.session.as_str()).collect();
+        assert_eq!(said, ["s1 work"]);
+    }
+
+    #[tokio::test]
+    async fn a_denial_goes_over_a_decision_the_run_was_not_told_of() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let f = fake(
+            &state,
+            "m1",
+            standing_agent("Nothing needs you. The cart is built."),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        let ask = blocked("s2", "default", "o/shop", "Which region?");
+        report_shop(&state, vec![working("s1", "default", "o/shop"), ask]);
+        run(&mut sup, &state).await;
+        // The owner takes it over: its decision stays on the page.
+        a(&state).store().set_driving("s2", true).unwrap();
+        until(&mut sup, &state, 2).await;
+        assert_eq!(open(&state).iter().filter(|i| i.waits()).count(), 1);
+        assert!(summaries(&f)[0].2.items.is_empty());
+        assert_eq!(overall(&state, "default").unwrap().0, "The cart is built.");
     }
 
     #[tokio::test]

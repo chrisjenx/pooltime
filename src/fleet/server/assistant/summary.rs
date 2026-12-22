@@ -290,6 +290,8 @@ struct Seen<'a> {
     /// Those and the offline ones it may be told of.
     known: HashSet<&'a str>,
     items: Vec<&'a Item>,
+    /// A decision is listed under the project, whether the run is told of it or not.
+    waits: bool,
     hidden: Hidden,
 }
 
@@ -422,6 +424,7 @@ impl Summaries {
                 machine,
                 policy: s.policy.clone(),
                 input,
+                waits: s.waits,
                 facts: facts.clone(),
                 counted: moment.at,
                 read: now_ms(),
@@ -521,6 +524,7 @@ fn seen(survey: &Survey) -> BTreeMap<Key, Seen<'_>> {
                     rows: Vec::new(),
                     known: HashSet::new(),
                     items: Vec::new(),
+                    waits: false,
                     hidden: Hidden::default(),
                 };
                 all.push((key, seen));
@@ -552,6 +556,7 @@ fn seen(survey: &Survey) -> BTreeMap<Key, Seen<'_>> {
             if (&k.0, &k.1) != (&i.profile, &project) {
                 continue;
             }
+            s.waits |= i.waits();
             if s.known.contains(i.session_id.as_str()) {
                 s.items.push(i);
             } else {
@@ -776,6 +781,7 @@ fn denies(sentence: &str) -> bool {
             let decide = has(&["decide", "decision", "decisions", "answer", "input"]);
             let waits = [
                 "need", "needs", "needed", "wait", "waits", "waiting", "pending", "requires",
+                "block", "blocks", "blocked", "blocking", "holds", "holding", "stops", "stopping",
             ];
             let first = rest.iter().take(4).position(|w| waits.contains(w));
             match first {
@@ -861,6 +867,8 @@ struct Job {
     machine: String,
     policy: ProfilePolicy,
     input: SummaryInput,
+    /// A decision is listed under the project.
+    waits: bool,
     facts: Facts,
     counted: OffsetDateTime,
     /// When what it is told was read (Unix ms).
@@ -870,7 +878,6 @@ struct Job {
 impl Job {
     async fn run(self, state: Arc<FleetState>, a: Arc<Assistant>) -> End {
         let (profile, project) = self.key.clone();
-        let waits = self.input.items.iter().any(|i| !i.to_check);
         let timeout = TIMEOUT.min(a.cfg().judge_timeout);
         let command = Command::Summarise {
             profile: profile.clone(),
@@ -897,7 +904,7 @@ impl Job {
         tracing::info!(profile, project, "assistant: summary");
         // With only a denial there is nothing to show, and it would say the same again: the
         // facts show until something changes.
-        let text = no_denial(said, waits).tidy();
+        let text = no_denial(said, self.waits).tidy();
         let keep = StoredSummary {
             profile: profile.clone(),
             project: project.clone(),
@@ -952,6 +959,8 @@ mod tests {
             "None of the designs need you.",
             "The search is fixed, and nothing is waiting.",
             "Nothing for you to do.",
+            "Nothing blocks you.",
+            "Nothing is holding you up.",
             "There is nothing to decide.",
             "No input needed.",
         ] {
@@ -966,6 +975,7 @@ mod tests {
             "The logo waits on you. Nothing else needs you.",
             "The cart no longer needs you; the logo does.",
             "No tests fail. The logo waits for your choice.",
+            "Nothing blocks the cart. The logo waits for your choice.",
             "The shop has no search yet and needs your pick.",
         ] {
             assert_eq!(said(yes, true).as_deref(), Some(yes));

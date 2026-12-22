@@ -2173,6 +2173,31 @@ impl ProjectSummary {
     }
 }
 
+/// Where in `word` an address without a scheme starts: a host with a name for its last part, and
+/// something after it (`evil.example/pay`, not `Node.js` or `v1.2/v1.3`).
+fn bare_address(word: &str) -> Option<usize> {
+    let end = word.find(['/', '?', '#'])?;
+    if word[end + 1..].is_empty() && !word[end..].starts_with('/') {
+        return None;
+    }
+    let host = &word[..end];
+    // Without a port.
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    let part = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
+    let at = host
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| part(*c))
+        .last()?
+        .0;
+    let (name, last) = host[at..].rsplit_once('.')?;
+    (!name.is_empty() && last.chars().count() >= 2 && last.chars().all(char::is_alphabetic))
+        .then_some(at)
+}
+
 /// `text` with the words of its Markdown links and without any address.
 fn no_links(text: &str) -> String {
     let mut out = String::new();
@@ -2202,7 +2227,8 @@ fn no_links(text: &str) -> String {
     for word in out.split_whitespace() {
         let low = word.to_ascii_lowercase();
         let at = ["http://", "https://", "www."].iter();
-        let Some(at) = at.filter_map(|a| low.find(a)).min() else {
+        let at = at.filter_map(|a| low.find(a)).min();
+        let Some(at) = at.or_else(|| bare_address(word)) else {
             left.push(word.to_owned());
             continue;
         };
@@ -3858,6 +3884,14 @@ mod tests {
             (
                 "At www.evil.example, the cart waits.",
                 "At, the cart waits.",
+            ),
+            (
+                "Pay at evil.example/pay, then (evil.example:8080/x) it ships.",
+                "Pay at, then it ships.",
+            ),
+            (
+                "The and/or rule of v1.2/v1.3 needs Node.js.",
+                "The and/or rule of v1.2/v1.3 needs Node.js.",
             ),
             ("[ ] The cart [draft] waits.", "[ ] The cart [draft] waits."),
         ] {
