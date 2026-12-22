@@ -906,7 +906,7 @@ fn enter_on_an_empty_line_closes_it_and_the_footer_says_so() {
     later(&mut a, KeyCode::Char(' '));
     assert!(a.assistant.writing());
     assert!(
-        footer(&a).starts_with("enter or esc stop writing"),
+        footer(&a).starts_with("enter/esc stop writing"),
         "{}",
         footer(&a)
     );

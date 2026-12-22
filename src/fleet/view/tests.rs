@@ -4746,7 +4746,7 @@ mod assistant {
         );
         assert_eq!(
             foot_of(&lines).trim(),
-            "enter or esc stop writing · shift+enter new line"
+            "enter/esc stop writing · shift+enter new line"
         );
         // Letters are text now, under the decision.
         type_text(&mut a, "take the backup first");

@@ -1515,7 +1515,7 @@ impl App {
         let does = self.enter_does();
         let mut keys: Vec<(String, u8)> = Vec::new();
         match does {
-            Enter::Close => keys.push(("enter or esc stop writing".into(), 0)),
+            Enter::Close => keys.push(("enter/esc stop writing".into(), 0)),
             Enter::Next => keys.push(("enter next question".into(), 0)),
             Enter::Send if to_session => {
                 keys.push((format!("enter send to {}", self.say_name(id)), 0));
