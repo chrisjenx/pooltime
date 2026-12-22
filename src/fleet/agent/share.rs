@@ -84,8 +84,8 @@ add it), on stdin only, to their laptop (`local` in `fleet_machines`; none or se
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
 **Sessions and agents.** When the user says a new, different or separate session, start one in the
-fleet (`fleet_start`), never an agent; it runs on a remote machine unless they ask for `@local` or
-a machine by name. A subagent, subworker or background agent or worker is an
+fleet (`fleet_start`), never an agent; it starts where their setting says (a remote machine unless
+they changed it), so name a machine or `@local` only when they ask for one. A subagent, subworker or background agent or worker is an
 agent inside this session (your Agent tool), never a fleet session.
 The `pooltime-fleet` tools (when this profile has them) start, move
 (`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
@@ -1115,7 +1115,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "e9ec4c38fa709dd35c39d8386c8f9a0520628a1e275fda7ad21b7e737f02d6fd"
+            "f77651a4ded75a6bd38e0750025bc25c3e31f6e6ef5077ec35d4a1cad77ee15a"
         );
     }
 

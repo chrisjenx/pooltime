@@ -126,8 +126,8 @@ fn initialize(params: &Value) -> Value {
         "serverInfo": { "name": "pooltime-fleet", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "The pooltime fleet: fleet_machines lists the machines serving this \
             Claude Code profile (role, load, whether they take starts); fleet_start starts a new \
-            session in a project, on a remote machine unless the user's setting or `machine` says \
-            otherwise. A started \
+            session in a project, where the user's setting says (a remote machine unless they \
+            changed it) or on the machine you name. A started \
             session shows in ListAgents and takes SendMessage like any other: address a session \
             on another machine by the exact name ListAgents prints (it adds the machine in \
             brackets only when the name isn't unique), and after a \"not delivered\" notice list \
@@ -510,7 +510,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     let fallback = match &out.placement {
         Some(p) if p.rule == placement_rule::LOCATION_FALLBACK => {
             let at = state.registry().start_on().as_str();
-            format!(", since no {at} machine could take it: tell the user")
+            format!(", since no {at} machine could take it")
         }
         _ => String::new(),
     };

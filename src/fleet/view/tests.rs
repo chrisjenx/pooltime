@@ -10996,6 +10996,7 @@ fn every_place_a_new_session_can_go_is_said_before_enter() {
         Case {
             what: "no remote online",
             set: |s| s.machines[1..].iter_mut().for_each(|m| m.online = false),
+            header: "New sessions: @remote (none online)",
             hint: "on laptop (no remote online) in app",
             warning: Some("no remote machine is online: this starts on laptop"),
             ..base
@@ -11203,4 +11204,65 @@ fn the_ctrl_o_picker_fits_the_fleet() {
     a.mode = crate::fleet::view::model::ViewMode::Machines;
     assert!(labels(&mut a).is_some());
     assert!(screen(&a, 120, 24).contains("❯ @remote"));
+}
+
+/// A remote machine that doesn't serve the profile shown is passed over, and that is why.
+#[test]
+fn the_default_goes_to_a_machine_that_serves_the_profile() {
+    let profile = |id: &str, label: &str| ProfileInfo {
+        id: id.into(),
+        label: label.into(),
+        ..ProfileInfo::default()
+    };
+    let (mine, work) = (profile("mine", "Mine"), profile("work", "Work"));
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.server_capabilities = vec![server_capability::PROFILES.into()];
+    for m in &mut snap.machines {
+        m.capabilities.push(capability::PROFILES.into());
+        m.profiles = vec![mine.clone()];
+    }
+    snap.machines[0].profiles.push(work.clone());
+    a.set_snapshot(snap.clone());
+    a.profile = only("work");
+    typed(&mut a, "fix it @app");
+    let d = a.destination();
+    assert_eq!(d.place.as_deref(), Some("laptop"));
+    assert_eq!(
+        d.warning.as_deref(),
+        Some("no remote machine serves profile Work: this starts on laptop")
+    );
+    ctrl_o(&mut a);
+    let (rows, _) = a.place_choices().unwrap();
+    let mini = rows.iter().find(|r| r.label == "mini-1").unwrap();
+    assert_eq!(mini.detail, "remote · doesn't serve profile Work");
+    press(&mut a, KeyCode::Esc);
+    // One remote serves it: that one, though another has the repo too.
+    snap.machines[2].profiles.push(work);
+    a.set_snapshot(snap);
+    assert_eq!(a.destination().likely.as_deref(), Some("mini-2"));
+}
+
+#[test]
+fn closing_the_ctrl_o_picker_keeps_what_was_typed() {
+    let mut a = remote_first();
+    typed(&mut a, "fix it");
+    ctrl_o(&mut a);
+    let k = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    a.handle_key(k, Instant::now());
+    assert!(a.place_pick.is_none());
+    assert_eq!(a.input.text, "fix it");
+    // A peek box comes back with its half-typed reply.
+    let mut a = remote_first();
+    let mut snap = a.snap.clone();
+    snap.sessions = fleet().sessions;
+    a.set_snapshot(snap);
+    press(&mut a, KeyCode::Char(' '));
+    assert!(a.peek);
+    press(&mut a, KeyCode::Char('y'));
+    ctrl_o(&mut a);
+    assert!(a.place_pick.is_some() && !a.peek);
+    press(&mut a, KeyCode::Esc);
+    assert!(a.peek);
+    assert_eq!(a.reply.text, "y");
 }

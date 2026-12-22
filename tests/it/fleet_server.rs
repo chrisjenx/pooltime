@@ -869,6 +869,15 @@ async fn a_start_that_names_no_machine_goes_where_start_on_says() {
     go(Some("laptop"), "laptop").await;
 
     assert_eq!(set(&view, "local").await, 403, "admins only");
+    // Edited by hand, and the next thing to read the file is a weight being set.
+    std::fs::write(&paths.config, "[fleet]\nstart_on = \"local\"\n").unwrap();
+    let weight = json!({"project": "app", "weight": "light"});
+    let res = f
+        .req("POST", "/fleet/v1/weights", Some(&admin), Some(weight))
+        .await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(shown().await, "local");
+    assert_eq!(set(&admin, "remote").await, 200);
     assert_eq!(set(&admin, "moon").await, 400);
     assert_eq!(shown().await, "remote");
     assert_eq!(set(&admin, "local").await, 200);
@@ -880,6 +889,37 @@ async fn a_start_that_names_no_machine_goes_where_start_on_says() {
     go(Some("@remote"), "mini-1").await;
     assert_eq!(set(&admin, "any").await, 200);
     go(None, "laptop").await;
+
+    // Remote again: a profile only the laptop serves goes there, though mini-1 has the repo.
+    assert_eq!(set(&admin, "remote").await, 200);
+    let serving = |mut r: pooltime::fleet::proto::MachineReport, ids: &[&str]| {
+        r.capabilities.push("profiles".into());
+        r.profiles = ids
+            .iter()
+            .map(|id| pooltime::fleet::proto::ProfileInfo {
+                id: id.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        r
+    };
+    f.report(&laptop, &serving(at_hand, &["mine", "work"]))
+        .await;
+    f.report(&mini, &serving(machine("mini-1", &["app"], 0), &["mine"]))
+        .await;
+    for (profile, token, on, rule) in [
+        ("mine", &mini, "mini-1", "location"),
+        ("work", &laptop, "laptop", "location_fallback"),
+    ] {
+        let body = json!({"repo": "app", "name": "n", "prompt": "p", "profile": profile});
+        let (res, _) = tokio::join!(
+            f.req("POST", "/fleet/v1/dispatch", Some(&view), Some(body)),
+            answer_next(&f, token, &ok),
+        );
+        let out: Value = res.json().await.unwrap();
+        assert_eq!(out["machine"], on, "{profile}: {out}");
+        assert_eq!(out["placement"]["rule"], rule, "{profile}: {out}");
+    }
 }
 
 #[tokio::test]

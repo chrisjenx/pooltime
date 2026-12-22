@@ -197,6 +197,8 @@ pub struct MovePick {
 pub struct PlacePick {
     /// As [`App::place`].
     pub on: Option<String>,
+    /// A peek box was open: it opens again, with its half-typed reply, once this closes.
+    peek: bool,
 }
 
 /// Where the next new session goes ([`App::destination`]).
@@ -1702,6 +1704,11 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            // An open picker closes first; what is typed stays.
+            KeyCode::Char('c') if ctrl && self.place_pick.is_some() => {
+                self.close_place_pick();
+                return Action::None;
+            }
             KeyCode::Char('c') if ctrl => return self.interrupt(now),
             // Claude Code's agent view closes on ctrl+z too, rather than suspending.
             KeyCode::Char('z') if ctrl => return Action::Quit,
@@ -2559,6 +2566,11 @@ impl App {
         }
     }
 
+    /// No machine is online at the location the fleet's default prefers.
+    pub fn default_offline(&self) -> bool {
+        matches!(self.default_target(), Target::Prefer(l) if !self.online_at(l))
+    }
+
     /// Ctrl+O: the picker for where new sessions go, on the current choice.
     fn open_place_pick(&mut self, now: Instant) {
         match self.placeable().as_slice() {
@@ -2571,8 +2583,8 @@ impl App {
         }
         self.place_pick = Some(PlacePick {
             on: self.place.clone(),
+            peek: std::mem::take(&mut self.peek),
         });
-        self.peek = false;
         self.help = false;
     }
 
@@ -2609,8 +2621,17 @@ impl App {
                 });
             }
         }
+        let profile = self.dispatch_profile(None);
         for name in self.placeable() {
+            let machine = self.snap.machines.iter().find(|m| m.name == name);
+            let lacks = profile
+                .as_ref()
+                .filter(|p| machine.is_some_and(|m| !m.profiles.is_empty() && !serves(m, p)));
             let detail = match &repo {
+                _ if lacks.is_some() => {
+                    let label = self.profile_label(lacks.map_or("", |p| p));
+                    format!("doesn't serve profile {label}")
+                }
                 None => String::new(),
                 Some(repo) => {
                     match (self.clones(&name, repo), self.lacks_repo(Some(&name), repo)) {
@@ -2629,7 +2650,6 @@ impl App {
                     }
                 }
             };
-            let machine = self.snap.machines.iter().find(|m| m.name == name);
             let at = machine
                 .filter(|_| both)
                 .map(|m| m.effective_location().as_str());
@@ -2659,7 +2679,7 @@ impl App {
             KeyCode::Down | KeyCode::Tab => (index + 1) % n,
             KeyCode::Char('o') if ctrl => (index + 1) % n,
             KeyCode::Enter => {
-                self.place_pick = None;
+                self.close_place_pick();
                 let chosen = &choices[index];
                 self.place = chosen.to.clone();
                 let on = match &chosen.to {
@@ -2670,15 +2690,18 @@ impl App {
                 };
                 return self.set_status(format!("new sessions start on {on}"), false, now);
             }
-            KeyCode::Esc => {
-                self.place_pick = None;
-                return;
-            }
+            KeyCode::Esc => return self.close_place_pick(),
             _ => return,
         };
-        self.place_pick = Some(PlacePick {
-            on: choices[to].to.clone(),
-        });
+        if let Some(pick) = &mut self.place_pick {
+            pick.on = choices[to].to.clone();
+        }
+    }
+
+    fn close_place_pick(&mut self) {
+        if let Some(pick) = self.place_pick.take() {
+            self.peek = pick.peek;
+        }
     }
 
     /// Keys on the machines screen: typing a task still works; session keys do not apply.
@@ -2908,6 +2931,16 @@ impl App {
                 format!("no {word} online"),
             );
         }
+        if let Some(p) = self.dispatch_profile(None) {
+            let mut there = self.snap.machines.iter().filter(|m| m.online);
+            if !there.any(|m| m.effective_location() == l && serves(m, &p)) {
+                let label = self.profile_label(&p);
+                return (
+                    format!("no {word} machine serves profile {label}"),
+                    format!("no {word} serves {label}"),
+                );
+            }
+        }
         let why = match repo {
             super::model::FOLDER => {
                 format!("no {word} machine can start a session without a project")
@@ -2961,9 +2994,10 @@ impl App {
             .filter(|(m, _)| match (&profile, requested) {
                 (None, _) | (_, Target::Machine(_)) => true,
                 (Some(p), _) => {
-                    m.capabilities.iter().any(|c| c == capability::PROFILES)
-                        && (super::model::machine_has_repo(m, repo)
-                            || m.profiles.iter().any(|x| x.id == *p))
+                    serves(m, p)
+                        || (m.profiles.is_empty()
+                            && m.capabilities.iter().any(|c| c == capability::PROFILES)
+                            && super::model::machine_has_repo(m, repo))
                 }
             })
             .map(|(m, report)| Candidate {
@@ -3348,6 +3382,11 @@ fn location_word(place: &str) -> Option<MachineLocation> {
         Target::Location(l) => Some(l),
         _ => None,
     }
+}
+
+/// Whether `m` lists `profile` among those it serves.
+fn serves(m: &crate::fleet::proto::MachineInfo, profile: &str) -> bool {
+    m.profiles.iter().any(|x| x.id == profile)
 }
 
 /// `repo` without its owner.

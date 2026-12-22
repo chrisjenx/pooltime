@@ -972,12 +972,13 @@ pub(crate) async fn start_session(
     };
     let has_repo = |r: &MachineReport| super::placement::has_repo(r, repo);
     let allowed = |r: &MachineReport| match origin {
-        // A machine that has no copy is only picked when it serves the profile asked for; one
-        // named is told so by its agent.
+        // Only a machine that serves the profile asked for is picked (an older agent that
+        // doesn't list its profiles: one with a copy of the repo); one named is told so by its
+        // agent.
         StartOrigin::View => {
             named
                 || !profile
-                || has_repo(r)
+                || (r.profiles.is_empty() && has_repo(r))
                 || r.profiles.iter().any(|p| p.id == wanted_profile.trim())
         }
         StartOrigin::Fleet => {
@@ -1431,7 +1432,13 @@ async fn start_on_set(
     headers: HeaderMap,
     Json(req): Json<StartOnSet>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    authorize(&state, &headers, Role::Admin)?;
+    authorize(&state, &headers, Role::Admin).map_err(|e| match e.0 {
+        StatusCode::FORBIDDEN => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only an admin view can change this: run it where `pooltime view` is an admin",
+        ),
+        _ => e,
+    })?;
     let on =
         StartOn::parse(&req.start_on).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
     state.set_start_on(on).map_err(internal)?;

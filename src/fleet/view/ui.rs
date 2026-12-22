@@ -108,10 +108,15 @@ const LOGO_WIDTH: usize = 11;
 fn header(app: &App, width: u16) -> Vec<Line<'static>> {
     let logo = Style::new().fg(ORANGE);
     let default = app.default_place();
+    let nobody = if app.default_offline() {
+        " (none online)"
+    } else {
+        ""
+    };
     let placement = match &app.place {
         Some(p) if default.starts_with('@') => format!("{p} (default {default})"),
         Some(p) => p.clone(),
-        None => default,
+        None => format!("{default}{nobody}"),
     };
     let profile = match app.profile.id() {
         Some(id) => Some(format!(" · {} ▾", app.profile_label(id))),

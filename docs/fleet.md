@@ -691,7 +691,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `@` | mention a repo, folder or machine (completions appear); in a quick reply, a file in the session's folder |
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
-| `Ctrl+O` | choose where new sessions start: the fleet's default, `@remote`, `@local` or a machine; lasts until you quit the view ([Where new sessions start](#where-new-sessions-start)) |
+| `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); lasts until you quit the view ([Where new sessions start](#where-new-sessions-start)) |
 | `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
@@ -897,14 +897,14 @@ pooltime view start-on local    # remote, local, or any (whichever has the most 
 ```
 
 It is `[fleet] start_on` in the server's `config.toml`. It is a preference: when no machine at that
-location can take the session (none is online, or none has the repo or can clone it), it starts on
+location can take the session (none is online, none has the repo or can clone it, or none serves the profile), it starts on
 another, and the hint line says so in amber before you press `Enter`
 (`no remote machine is online: this starts on laptop`). Busy machines don't count as unable. In a
 fleet with all its machines at one location it changes nothing, so tag the laptop with
 `pooltime agent set --location local`. Moves don't use it.
 
 To start one session elsewhere, put `@local`, `@remote` or `@machine` in the prompt. For several,
-`Ctrl+O` lists the fleet's default, `@remote`, `@local` and each machine that can start sessions, with
+`Ctrl+O` lists `@remote`, `@local` (the fleet's default first, marked) and each machine that can start sessions, with
 where it would land and the load; `↑`/`↓` (or `Ctrl+O` again) choose, `Enter` sets, `Esc` cancels.
 The choice lasts until you change it or quit the view, and the header shows it beside the default
 (`New sessions: @local (default @remote)`). An `@word` in the prompt wins over it. When it can't take

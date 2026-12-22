@@ -639,10 +639,7 @@ impl FleetState {
             .as_ref()
             .context("this fleet server has no config.toml to write")?;
         weights::write(paths, project, weight)?;
-        let mut f = self.weights_file.lock().unwrap_or_else(|e| e.into_inner());
-        f.forget();
-        let (w, _) = f.current();
-        self.registry().set_weights(w.clone());
+        self.reread_config();
         Ok(())
     }
 
@@ -654,13 +651,18 @@ impl FleetState {
             .as_ref()
             .context("this fleet server has no config.toml to write")?;
         weights::write_start_on(paths, on)?;
+        self.reread_config();
+        self.bump();
+        Ok(())
+    }
+
+    /// [`FleetState::refresh_weights`] of a file just written, whatever its modification time.
+    fn reread_config(&self) {
         self.weights_file
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .forget();
         self.refresh_weights();
-        self.bump();
-        Ok(())
     }
 
     /// Bring the registry's project weights and `start_on` up to date with `config.toml`.
