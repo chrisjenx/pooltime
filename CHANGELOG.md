@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.56.0](https://github.com/chrisjenx/pooltime/compare/v1.55.0...v1.56.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** automated sessions list in one folded group and are removed when done ([#315](https://github.com/chrisjenx/pooltime/issues/315)) ([1b7e4d9](https://github.com/chrisjenx/pooltime/commit/1b7e4d904ba2c069e9624c3402148a5ce756add1))
+
 ## [1.55.0](https://github.com/chrisjenx/pooltime/compare/v1.54.0...v1.55.0) (2026-12-22)
 
 
