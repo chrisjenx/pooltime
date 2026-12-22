@@ -2615,8 +2615,7 @@ impl App {
     }
 
     /// The machine chosen with ctrl+o, when it can take a session in `repo`: one that lacks the
-    /// repo is passed over and the server places the session on a machine that has it, as when
-    /// nothing is chosen.
+    /// repo is passed over and the server places the session, as when nothing is chosen.
     fn sticky_place(&self, repo: &str) -> Option<String> {
         let place = self.place.as_deref()?;
         let lacks = self

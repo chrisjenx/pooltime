@@ -70,7 +70,8 @@ struct Entry {
     provisional: Vec<(SessionInfo, Instant)>,
     /// Sessions dispatched here that no report has listed yet: placement counts their weight,
     /// so a burst of dispatches spreads out. Each goes when a report lists the session its
-    /// dispatch started, the dispatch fails, or after [`PROVISIONAL_FOR`].
+    /// dispatch started, the dispatch fails, or [`PROVISIONAL_FOR`] after its answer (one that
+    /// clones a repo first takes minutes to answer).
     placed: Vec<Placed>,
     /// The rev of the last [`Command::Peers`] queued for this machine since it came online, and
     /// when.
@@ -476,7 +477,8 @@ impl Registry {
                 }
                 // A placement goes once a report lists the session its dispatch started.
                 e.placed.retain(|p| {
-                    now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                    (now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                        || self.pending.contains_key(&p.command))
                         && !p
                             .session
                             .as_ref()
@@ -1015,6 +1017,13 @@ impl Registry {
         placement::repo_name(&e.report, repo).map(str::to_owned)
     }
 
+    /// Whether any machine, online or not, reports a copy of `repo`.
+    pub fn knows_repo(&self, repo: &str) -> bool {
+        self.machines
+            .values()
+            .any(|e| placement::has_repo(&e.report, repo))
+    }
+
     /// What `machine` clones to start in `repo` (a name or a GitHub project): none when it has
     /// a copy, else the GitHub project another machine's copy comes from (or `repo` itself).
     pub fn clone_for(&self, machine: &str, repo: &str) -> Option<String> {
@@ -1060,30 +1069,6 @@ impl Registry {
         now: Instant,
         allowed: &dyn Fn(&MachineReport) -> bool,
     ) -> Result<Placement, PlacementError> {
-        self.place_with(repo, requested, needs, now, allowed, false)
-    }
-
-    /// [`Registry::place_among`] for a moved session: an automatic pick takes the machines that
-    /// can clone the repo too ([`placement::choose_cloning`]).
-    pub fn place_move(
-        &mut self,
-        repo: &str,
-        needs: &[&str],
-        now: Instant,
-        allowed: &dyn Fn(&MachineReport) -> bool,
-    ) -> Result<Placement, PlacementError> {
-        self.place_with(repo, placement::Target::Auto, needs, now, allowed, true)
-    }
-
-    fn place_with(
-        &mut self,
-        repo: &str,
-        requested: placement::Target<'_>,
-        needs: &[&str],
-        now: Instant,
-        allowed: &dyn Fn(&MachineReport) -> bool,
-        cloning: bool,
-    ) -> Result<Placement, PlacementError> {
         let candidates: Vec<Candidate<'_>> = self
             .machines
             .iter()
@@ -1101,17 +1086,15 @@ impl Registry {
                 pending: e
                     .placed
                     .iter()
-                    .filter(|p| now.saturating_duration_since(p.at) < PROVISIONAL_FOR)
+                    .filter(|p| {
+                        now.saturating_duration_since(p.at) < PROVISIONAL_FOR
+                            || self.pending.contains_key(&p.command)
+                    })
                     .map(|p| p.weight)
                     .sum(),
             })
             .collect();
-        let choose = if cloning {
-            placement::choose_cloning
-        } else {
-            placement::choose
-        };
-        let chosen = choose(
+        let chosen = placement::choose(
             &candidates,
             &placement::Request {
                 repo,
@@ -1125,7 +1108,8 @@ impl Registry {
     }
 
     /// [`Registry::enqueue`] a dispatch on the machine `placed` chose; its weight counts there
-    /// until a report lists the session it started, it fails, or [`PROVISIONAL_FOR`] passes.
+    /// until a report lists the session it started, it fails, or [`PROVISIONAL_FOR`] passes with
+    /// no answer awaited.
     pub fn enqueue_placed(
         &mut self,
         placed: &Placement,
@@ -1221,6 +1205,7 @@ impl Registry {
                 (true, Some(sid)) => {
                     if let Some(p) = e.placed.iter_mut().find(|p| p.command == id) {
                         p.session = Some(sid);
+                        p.at = now;
                     }
                 }
                 (true, None) => {}
@@ -2199,6 +2184,24 @@ mod tests {
     }
 
     #[test]
+    fn a_start_still_cloning_keeps_its_weight() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(3600));
+        r.report("a", report(&[]), t0);
+        let p = r.place("app", Target::Auto, "dispatch", t0).unwrap();
+        let (id, _rx) = r.enqueue_placed(&p, dispatch_cmd(), t0).unwrap();
+        let busy =
+            |r: &mut Registry, at| r.place("app", Target::Auto, "dispatch", at).unwrap().busy;
+        let minutes = t0 + PROVISIONAL_FOR * 6;
+        r.report("a", report(&[]), minutes);
+        assert_eq!(busy(&mut r, minutes), 2.0 * p.weight);
+        // Answered: until a report lists it, or the window passes.
+        assert!(r.complete("a", &id, started("new"), minutes));
+        assert_eq!(busy(&mut r, minutes), 2.0 * p.weight);
+        assert_eq!(busy(&mut r, minutes + PROVISIONAL_FOR), p.weight);
+    }
+
+    #[test]
     fn a_machine_without_the_repo_clones_it_from_where_another_machine_got_it() {
         let t0 = Instant::now();
         let mut r = Registry::new(Duration::from_secs(15));
@@ -2279,7 +2282,7 @@ mod tests {
             12.0
         );
 
-        // After the window they no longer count.
+        // After the window only the one still awaited counts, until the server gives up on it.
         let late = t0 + PROVISIONAL_FOR + Duration::from_secs(1);
         let mut still = report(&["s1"]);
         still.capacity = Some(12);
@@ -2288,7 +2291,12 @@ mod tests {
         let z = r
             .place("app", Target::Machine("a"), "dispatch", late)
             .unwrap();
-        assert_eq!(z.busy, 3.0, "s1 is not working; nothing placed lately");
+        assert_eq!(z.busy, 6.0, "s1 is not working; one start is unanswered");
+        r.cancel(&picks[2].1);
+        let z = r
+            .place("app", Target::Machine("a"), "dispatch", late)
+            .unwrap();
+        assert_eq!(z.busy, 3.0, "nothing placed lately");
     }
 
     #[test]

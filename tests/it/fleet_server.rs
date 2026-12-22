@@ -703,6 +703,160 @@ async fn a_dispatch_whose_caller_hangs_up_is_withdrawn() {
     assert!(cmds.is_empty(), "queued command outlived its caller");
 }
 
+/// Answer the one command queued for `token`'s machine with `result`, and return it.
+async fn answer_next(f: &Fleet, token: &str, result: &CommandResult) -> QueuedCommand {
+    let mut cmds: Vec<QueuedCommand> = f
+        .req("GET", "/fleet/v1/commands?wait=10", Some(token), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cmds.len(), 1);
+    let c = cmds.remove(0);
+    let path = format!("/fleet/v1/commands/{}/result", c.id);
+    let r = f.req("POST", &path, Some(token), Some(json!(result))).await;
+    assert_eq!(r.status(), 204);
+    c
+}
+
+#[tokio::test]
+async fn a_start_goes_to_a_machine_new_to_the_repo_and_falls_back_when_its_clone_fails() {
+    let f = start(Settings::default()).await;
+    let has = f.join(Role::Machine, "has").await;
+    let fresh = f.join(Role::Machine, "fresh").await;
+    let v = f.join(Role::View, "laptop").await;
+    f.report(&has, &machine("has", &["app"], 3)).await;
+    let mut r = machine("fresh", &[], 0);
+    r.capabilities.push("clone".into());
+    f.report(&fresh, &r).await;
+    let body = json!({"repo": "app", "name": "fix", "prompt": "do it"});
+    let ok = CommandResult {
+        ok: true,
+        session_id: Some("s-new".into()),
+        ..Default::default()
+    };
+
+    // The less loaded machine takes it, told what to clone.
+    let (res, cmd) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(body.clone())),
+        answer_next(&f, &fresh, &ok),
+    );
+    assert!(
+        matches!(&cmd.command, FleetCommand::Dispatch { clone: Some(p), .. } if p == "acme/app")
+    );
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "fresh", "{out}");
+
+    // It can't clone: the machine with a copy takes it.
+    let failed = CommandResult {
+        clone_failed: true,
+        ..CommandResult::err("could not clone acme/app")
+    };
+    let (res, _, cmd) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(body.clone())),
+        answer_next(&f, &fresh, &failed),
+        answer_next(&f, &has, &ok),
+    );
+    assert!(matches!(
+        &cmd.command,
+        FleetCommand::Dispatch { clone: None, .. }
+    ));
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "has", "{out}");
+    assert_eq!(out["result"]["ok"], true, "{out}");
+
+    // Any other failure there may have started something: it is only reported.
+    let boom = CommandResult::err("boom");
+    let (res, _) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(body.clone())),
+        answer_next(&f, &fresh, &boom),
+    );
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "fresh", "{out}");
+    assert_eq!(out["result"]["error"], "boom", "{out}");
+
+    // `Owner/Repo` as its owner types it is the same project, for the fallback too.
+    let mut typed = body.clone();
+    typed["repo"] = json!("Acme/App");
+    let (res, _, _) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(typed)),
+        answer_next(&f, &fresh, &failed),
+        answer_next(&f, &has, &ok),
+    );
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "has", "{out}");
+
+    // A project no machine has is not cloned on a machine nobody named.
+    let mut unknown = body.clone();
+    unknown["repo"] = json!("acme/typo");
+    let res = f
+        .req("POST", "/fleet/v1/dispatch", Some(&v), Some(unknown))
+        .await;
+    assert_eq!(res.status(), 409);
+    assert!(res.text().await.unwrap().contains("no machine has repo"));
+
+    // Nobody else has a copy where it was asked to go: the clone's own failure is the answer.
+    let mut there = body.clone();
+    there["repo"] = json!("acme/new");
+    there["machine"] = json!("@remote");
+    let (res, _) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(there)),
+        answer_next(&f, &fresh, &failed),
+    );
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "fresh", "{out}");
+    assert_eq!(out["result"]["clone_failed"], true, "{out}");
+
+    // One asked for by name is not swapped for another.
+    let mut named = body.clone();
+    named["machine"] = json!("fresh");
+    let (res, _) = tokio::join!(
+        f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(named)),
+        answer_next(&f, &fresh, &failed),
+    );
+    let out: Value = res.json().await.unwrap();
+    assert_eq!(out["machine"], "fresh", "{out}");
+    assert_eq!(out["result"]["ok"], false, "{out}");
+}
+
+#[tokio::test]
+async fn a_machine_without_the_repo_is_only_picked_when_it_serves_the_profile() {
+    use pooltime::fleet::proto::ProfileInfo;
+    let f = start(Settings::default()).await;
+    let has = f.join(Role::Machine, "has").await;
+    let fresh = f.join(Role::Machine, "fresh").await;
+    let v = f.join(Role::View, "laptop").await;
+    let serving = |name: &str, repos: &[&str], active, profiles: &[&str]| {
+        let mut r = machine(name, repos, active);
+        r.capabilities.extend(["clone".into(), "profiles".into()]);
+        r.profiles = profiles
+            .iter()
+            .map(|p| ProfileInfo {
+                id: p.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        r
+    };
+    let ps = ["claude-personal", "claude-work"];
+    f.report(&has, &serving("has", &["app"], 3, &ps)).await;
+    f.report(&fresh, &serving("fresh", &[], 0, &ps[..1])).await;
+    let ok = CommandResult {
+        ok: true,
+        session_id: Some("s-new".into()),
+        ..Default::default()
+    };
+    for (profile, token, name) in [(ps[1], &has, "has"), (ps[0], &fresh, "fresh")] {
+        let body = json!({"repo": "app", "name": "n", "prompt": "p", "profile": profile});
+        let (res, _) = tokio::join!(
+            f.req("POST", "/fleet/v1/dispatch", Some(&v), Some(body)),
+            answer_next(&f, token, &ok),
+        );
+        let out: Value = res.json().await.unwrap();
+        assert_eq!(out["machine"], name, "{profile}: {out}");
+    }
+}
+
 #[tokio::test]
 async fn dispatch_errors_name_the_problem() {
     let f = start(Settings::default()).await;

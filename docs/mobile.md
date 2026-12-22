@@ -125,7 +125,7 @@ shows its profile beside its machine ("laptop · Work").
 
 In New session, `@machine`, `@repo` and `@repo/sub/folder` in the prompt pick where it runs;
 `@remote` and `@local` pick any machine at that location, and the server chooses the least loaded
-one (cloning the repo there when none has it). A machine counts as `remote` unless its agent was set
+one (it clones the repo first when it has no copy). A machine counts as `remote` unless its agent was set
 with `pooltime agent set --location local` (do that on the laptop). The Machine picker lists
 "Any remote machine" and "Any local machine" while the online machines sit at both locations. A
 machine named `remote` or `local` is meant by the word only while no machine is tagged with that

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.52.0](https://github.com/chrisjenx/pooltime/compare/v1.51.0...v1.52.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** a new session can go to a machine that doesn't have the repo yet ([#308](https://github.com/chrisjenx/pooltime/issues/308)) ([2c70a98](https://github.com/chrisjenx/pooltime/commit/2c70a9872a6b6f2ebefe612a4c813b7a98dfbfb2))
+
+## [1.51.0](https://github.com/chrisjenx/pooltime/compare/v1.50.0...v1.51.0) (2026-12-21)
+
+
+### Features
+
+* **fleet:** idle sessions move to a newly installed Claude Code by themselves ([#300](https://github.com/chrisjenx/pooltime/issues/300)) ([1c0754f](https://github.com/chrisjenx/pooltime/commit/1c0754f3ca7e94dc0e3d0d8a404017edbc79fae2))
+
 ## [1.50.0](https://github.com/chrisjenx/pooltime/compare/v1.49.0...v1.50.0) (2026-12-21)
 
 

@@ -830,7 +830,7 @@ async fn find_repo(
     ctx.save(rec)?;
     // A clone says no percent: its time so far, now and then.
     let started = std::time::Instant::now();
-    let cloning = clone::clone(&ctx.clone_root, &project);
+    let cloning = clone::clone(&ctx.clone_root, &project, clone::MOVE_BUDGET);
     tokio::pin!(cloning);
     let mut tick =
         tokio::time::interval_at(tokio::time::Instant::now() + CLONE_REFRESH, CLONE_REFRESH);

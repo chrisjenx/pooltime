@@ -1218,9 +1218,7 @@ pub fn machine_has_repo(m: &MachineInfo, repo: &str) -> bool {
     if repo == FOLDER {
         return makes_folders(m);
     }
-    m.repos
-        .iter()
-        .any(|r| r.name == repo || r.project.as_deref() == Some(repo))
+    m.repos.iter().any(|r| r.is(repo))
 }
 
 /// The machine clones a repo it has no copy of before starting a session in it.
@@ -1236,7 +1234,7 @@ pub fn clone_source(snap: &Snapshot, repo: &str) -> Option<String> {
     snap.machines
         .iter()
         .flat_map(|m| &m.repos)
-        .filter(|r| r.name == repo || r.project.as_deref() == Some(repo))
+        .filter(|r| r.is(repo))
         .find_map(|r| r.project.clone())
         .or_else(|| valid_github_project(repo).then(|| repo.to_owned()))
         .filter(|p| valid_github_project(p))

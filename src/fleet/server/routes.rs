@@ -959,95 +959,135 @@ pub(crate) async fn start_session(
         needs.push(capability::IMAGES);
     }
     let wanted_profile = req.profile.clone().unwrap_or_default();
-    let allowed = |r: &crate::fleet::proto::MachineReport| match origin {
-        StartOrigin::View => true,
+    let target = super::placement::parse_target(req.machine.as_deref());
+    let named = matches!(target, super::placement::Target::Machine(_));
+    let repo = if req.folder {
+        super::placement::FOLDER
+    } else {
+        req.repo.as_str()
+    };
+    let has_repo = |r: &MachineReport| super::placement::has_repo(r, repo);
+    let allowed = |r: &MachineReport| match origin {
+        // A machine that has no copy is only picked when it serves the profile asked for; one
+        // named is told so by its agent.
+        StartOrigin::View => {
+            named
+                || !profile
+                || has_repo(r)
+                || r.profiles.iter().any(|p| p.id == wanted_profile.trim())
+        }
         StartOrigin::Fleet => {
             r.capabilities.iter().any(|c| c == capability::PEERS_STARTS)
                 && super::peers::serves(r, &wanted_profile)
         }
     };
-    // Place and queue under one lock, so the next dispatch counts this one.
-    let (placed, id, rx, cloning) = {
-        let mut reg = state.registry();
-        let now = Instant::now();
-        let target = if req.folder {
-            super::placement::FOLDER
-        } else {
-            req.repo.as_str()
-        };
-        let placed = reg.place_among(
-            target,
-            super::placement::parse_target(req.machine.as_deref()),
-            &needs,
-            now,
-            &allowed,
-        )?;
-        let (clone, repo) = if req.folder {
-            (None, String::new())
-        } else {
-            let clone = reg.clone_for(&placed.machine, &req.repo);
-            let repo = reg
-                .repo_name(&placed.machine, &req.repo)
-                .unwrap_or(req.repo);
-            (clone, repo)
-        };
-        let cloning = clone.is_some();
-        let command = Command::Dispatch {
-            repo,
-            name: req.name,
-            prompt: req.prompt,
-            attach: req.attach,
-            subdir: req.subdir,
-            images: req.images,
-            model: req.model.filter(|m| !m.trim().is_empty()),
-            client_ref: req.client_ref,
-            profile: req.profile.filter(|p| !p.trim().is_empty()),
-            clone,
-            folder: req.folder,
-            effort: req
-                .effort
-                .filter(|e| !e.trim().is_empty() && e != "default"),
-        };
-        let (id, rx) = reg
-            .enqueue_placed(&placed, command, now)
-            .map_err(ApiError::from)?;
-        (placed, id, rx, cloning)
-    };
-    if let Some(w) = &placed.warning {
-        tracing::warn!(machine = %placed.machine, "placement: {w}");
-    }
-    let machine = placed.machine.clone();
-    // A clone first takes longer than a start (the agent allows it four minutes).
-    let wait = if cloning {
-        state.settings.command_wait.max(CLONE_WAIT)
-    } else {
-        state.settings.command_wait
-    };
-    match state.await_result(id, rx, wait, true).await {
-        Ok(result) => {
-            if result.ok {
-                let id = result
-                    .session
-                    .as_ref()
-                    .map(|s| s.session_id.clone())
-                    .or_else(|| result.session_id.clone())
-                    .unwrap_or_default();
-                state
-                    .registry()
-                    .note_placement(&id, placed.clone(), Instant::now());
-                state.bump();
-            }
-            Ok(CommandOutcome {
-                machine,
-                result,
-                placement: Some(placed),
-            })
+    // The answer of a picked machine that couldn't clone the repo: the session then goes to one
+    // that has a copy, if any.
+    let mut failed: Option<CommandOutcome> = None;
+    // Both tries together answer before a view or the phone gives up on a start.
+    let deadline = Instant::now() + state.settings.command_wait.max(CLONE_WAIT);
+    // A project no machine has is cloned only where someone asked for it: a mistyped one isn't
+    // fetched and trusted on a machine nobody named.
+    if target == super::placement::Target::Auto && !req.folder && !state.registry().knows_repo(repo)
+    {
+        return Err(super::placement::PlacementError::NoRepo {
+            machine: None,
+            repo: repo.to_owned(),
         }
-        Err(CallError::Enqueue(e)) => Err(e.into()),
-        Err(CallError::Timeout) => Err(ApiError::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            format!("machine {machine} did not answer in time"),
-        )),
+        .into());
+    }
+    loop {
+        // Place and queue under one lock, so the next dispatch counts this one.
+        let (placed, id, rx, cloning) = {
+            let mut reg = state.registry();
+            let now = Instant::now();
+            let usable = |r: &MachineReport| allowed(r) && (failed.is_none() || has_repo(r));
+            let placed = match reg.place_among(repo, target, &needs, now, &usable) {
+                Ok(p) => p,
+                Err(e) => return failed.ok_or_else(|| e.into()),
+            };
+            let (clone, name_there) = if req.folder {
+                (None, String::new())
+            } else {
+                let clone = reg.clone_for(&placed.machine, &req.repo);
+                let there = reg
+                    .repo_name(&placed.machine, &req.repo)
+                    .unwrap_or_else(|| req.repo.clone());
+                (clone, there)
+            };
+            let cloning = clone.is_some();
+            let command = Command::Dispatch {
+                repo: name_there,
+                name: req.name.clone(),
+                prompt: req.prompt.clone(),
+                attach: req.attach,
+                subdir: req.subdir.clone(),
+                images: req.images.clone(),
+                model: req.model.clone().filter(|m| !m.trim().is_empty()),
+                client_ref: req.client_ref.clone(),
+                profile: req.profile.clone().filter(|p| !p.trim().is_empty()),
+                clone,
+                folder: req.folder,
+                effort: req
+                    .effort
+                    .clone()
+                    .filter(|e| !e.trim().is_empty() && e != "default"),
+            };
+            let (id, rx) = reg
+                .enqueue_placed(&placed, command, now)
+                .map_err(ApiError::from)?;
+            (placed, id, rx, cloning)
+        };
+        if let Some(w) = &placed.warning {
+            tracing::warn!(machine = %placed.machine, "placement: {w}");
+        }
+        let machine = placed.machine.clone();
+        // A clone first takes longer than a start (`clone::START_BUDGET` on the agent).
+        let wait = if cloning {
+            state.settings.command_wait.max(CLONE_WAIT)
+        } else {
+            state.settings.command_wait
+        }
+        .min(deadline.saturating_duration_since(Instant::now()));
+        let result = match state.await_result(id, rx, wait, true).await {
+            Ok(result) => result,
+            Err(CallError::Enqueue(e)) => return Err(e.into()),
+            Err(CallError::Timeout) => {
+                return Err(ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("machine {machine} did not answer in time"),
+                ))
+            }
+        };
+        if result.ok {
+            let id = result
+                .session
+                .as_ref()
+                .map(|s| s.session_id.clone())
+                .or_else(|| result.session_id.clone())
+                .unwrap_or_default();
+            state
+                .registry()
+                .note_placement(&id, placed.clone(), Instant::now());
+            state.bump();
+        }
+        let retry = !result.ok && result.clone_failed && cloning && !named && failed.is_none();
+        if retry {
+            tracing::warn!(
+                machine = %machine,
+                error = %result.error.as_deref().unwrap_or(""),
+                "placement: the machine could not clone the repo; trying one that has it"
+            );
+        }
+        let outcome = CommandOutcome {
+            machine,
+            result,
+            placement: Some(placed),
+        };
+        if !retry {
+            return Ok(outcome);
+        }
+        failed = Some(outcome);
     }
 }
 
