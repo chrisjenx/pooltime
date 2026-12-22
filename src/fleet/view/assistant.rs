@@ -14,6 +14,7 @@ mod brief;
 mod home;
 mod page;
 mod parts;
+mod reply;
 pub(super) mod rich;
 mod sends;
 mod standing;
@@ -39,7 +40,7 @@ use brief::{Brief, BriefIn, Rec};
 pub use home::Drawn;
 use home::Key;
 use page::{Page, Section};
-use parts::Picks;
+use reply::Reply;
 use rich::{CardLines, Linker};
 use sends::{Answered, Returned};
 pub use sends::{ALREADY, UNCONFIRMED};
@@ -84,11 +85,6 @@ pub(super) const CARD_WIDTH: usize = 120;
 const LABEL_W: usize = 13;
 /// What stands in the card for text the profile does not keep.
 const NOT_KEPT: &str = "(text isn't kept for this profile)";
-/// `text` with each sentence on lines of its own, to read.
-pub(super) fn by_sentence(text: &str) -> String {
-    brief::sentences(text).join("\n")
-}
-
 /// The rule on a card over what the decision itself doesn't need.
 pub(super) const MORE_RULE: &str = " ── more ";
 const LEVEL_WIDTH: usize = 9;
@@ -162,6 +158,37 @@ pub struct AItem {
     /// It waits to be read again (a newer server).
     #[serde(default)]
     pub reread: bool,
+}
+
+impl AItem {
+    /// An item of the view's own (its `id` is below 0) for words to a session that asked nothing.
+    fn of_session(id: i64, profile: &str, project: &str, session_id: &str, name: &str) -> AItem {
+        AItem {
+            id,
+            profile: profile.to_owned(),
+            session_id: session_id.to_owned(),
+            project: project.to_owned(),
+            name: name.to_owned(),
+            level: Level::Watch,
+            care: Care::Normal,
+            kind: String::new(),
+            stall: String::new(),
+            question: None,
+            reply: None,
+            created_at: 0,
+            fingerprint: String::new(),
+            resolution: None,
+            text_stored: true,
+            suggested_answers: Vec::new(),
+            reason: String::new(),
+            always_ask: false,
+            precedent: None,
+            confidence: None,
+            brief: None,
+            habit: None,
+            reread: false,
+        }
+    }
 }
 
 /// What the owner did with the last like items: same profile, project, kind of stall and
@@ -419,15 +446,20 @@ pub enum Sel {
     Session(String),
 }
 
-/// What the bottom input line is being used for in the mode, apart from an open card's reply
-/// line: a "that was wrong" note.
+/// Where what is typed goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    /// The owner's own words for a decision, at its marked question, or for a session.
+    Say(i64),
+    /// The note of a "that was wrong".
+    Note,
+}
+
+/// A "that was wrong" note being typed, under what it is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Compose {
     id: i64,
-    label: String,
-    /// The card's reply line as it was when the note started: back on the line when the note
-    /// ends, sent or not.
-    kept: String,
+    text: Input,
 }
 
 /// The footer's picker for a level or a care: nothing is sent until `enter`.
@@ -486,8 +518,6 @@ struct Confirm {
     asks: Option<Asks>,
     /// The item's stop as it was when this was asked: `y` never sends to a later one.
     fingerprint: String,
-    /// The first line of `text` that shows, where not all of it fits.
-    at: usize,
 }
 
 #[derive(Default)]
@@ -527,15 +557,25 @@ pub struct State {
     /// The row under the mouse.
     pub hover: Option<Sel>,
     compose: Option<Compose>,
-    /// What is typed for a reply or a "wrong" note: its own, so the list's prompt draft (and
-    /// its yank slot) are never touched.
-    pub draft: Input,
+    /// The answers and words that were not sent yet, by item: they stay with their decision
+    /// wherever the cursor goes, also after the page is left.
+    replies: BTreeMap<i64, Reply>,
+    /// The item that stands for each session the owner wrote to that asked nothing.
+    says: HashMap<String, i64>,
+    /// Where what is typed goes; none while keys are commands.
+    field: Option<Field>,
+    /// Where keys would type with no field open.
+    spare: Input,
+    /// `esc` was pressed on words that were not sent: the next one leaves them.
+    leaving: bool,
+    /// `enter` just went on to the next question: another is dropped until then.
+    enter_after: Option<Instant>,
     confirm: Option<Confirm>,
     /// Until when keys that act at once are ignored ([`DISPLACED_FOR`]).
     guard_until: Option<Instant>,
     /// Sessions the owner took over, as the server last said.
     driving: HashSet<String>,
-    /// The item card that is open (it reuses [`State::draft`] as its reply line).
+    /// The item card that is open.
     card: Option<Card>,
     /// Settings sent from the picker that no fetch has shown yet, one per PUT, oldest first:
     /// the Projects rows, an open card and the next `l`, `L` or `c` show them in place of what
@@ -610,26 +650,14 @@ struct Card {
     requested: bool,
     /// The session's conversation was asked for and has not come.
     loading: bool,
-    /// Writing: every key is text for the reply line (`space`, a number or `r` starts it, `esc`
-    /// ends it and keeps what is typed). Reading otherwise: letters are commands, and nothing
-    /// typed goes to the session.
-    typing: bool,
     /// How many lines of the body are scrolled off the top (short terminals).
     scroll: usize,
     /// When it opened from the list: an agree this soon after is dropped ([`AGREE_AFTER`]).
     opened: Option<Instant>,
-    /// The recommended reply `tab` put on the reply line: `esc` takes it back off while it is
-    /// as it was put.
-    agreed: Option<String>,
-    /// What sending the agreed reply would do, when the card said to ask first, as it was
-    /// when `tab` put it there: a brief that changes before `enter` doesn't drop the question.
-    agreed_confirm: Option<Asks>,
-    /// What is picked of the questions, on a decision that asks several.
-    picks: Picks,
 }
 
 impl Card {
-    fn new(id: i64, typing: bool) -> Card {
+    fn new(id: i64) -> Card {
         Card {
             id,
             full: false,
@@ -640,18 +668,9 @@ impl Card {
             peek: None,
             requested: false,
             loading: false,
-            typing,
             scroll: 0,
             opened: None,
-            agreed: None,
-            agreed_confirm: None,
-            picks: Picks::default(),
         }
-    }
-
-    /// Whether the reply line holds the agreed reply, as it was put there.
-    fn agreed_on(&self, draft: &str) -> bool {
-        self.agreed.as_deref().is_some_and(|a| a == draft)
     }
 }
 
@@ -730,6 +749,8 @@ impl State {
         *self = State {
             answered: std::mem::take(&mut self.answered),
             returned: std::mem::take(&mut self.returned),
+            replies: std::mem::take(&mut self.replies),
+            says: std::mem::take(&mut self.says),
             tally: std::mem::take(&mut self.tally),
             since: self.since,
             seen: self.seen,
@@ -747,7 +768,8 @@ impl State {
         self.said = None;
     }
 
-    /// Leaving the mode: nothing typed or asked carries over, and what is held goes now.
+    /// Leaving the mode: nothing asked carries over, what is held goes now, and answers that were
+    /// not sent stay with their decisions.
     pub fn leave(&mut self) {
         self.hurry();
         self.page = None;
@@ -757,7 +779,7 @@ impl State {
         self.card = None;
         self.compose = None;
         self.confirm = None;
-        self.draft.clear();
+        self.field = None;
         self.guard_until = None;
     }
 
@@ -766,273 +788,28 @@ impl State {
         self.confirm.is_some()
     }
 
-    /// What the footer says in the mode while something is being asked or written, if anything:
-    /// each names the item it is for. `guesses`: how many of the assistant's the line has;
-    /// `room`: the characters there are, so a long reply never pushes the keys off.
-    /// `answers`: how many answers the line is built from, when it is.
-    fn prompt(&self, guesses: usize, answers: Option<usize>, room: usize) -> Option<String> {
-        if let Some(c) = &self.confirm {
-            if let Some(asks) = &c.asks {
-                // The whole reply is on the line right above.
-                let sends = match answers {
-                    Some(n) => asks::Sends::Answers(n),
-                    None => asks::Sends::Reply(&c.text),
-                };
-                return Some(asks.line(&sends, room));
-            }
-            // A reason that names the session needs no label before it.
-            let lead = if c.reason.starts_with(&c.label) {
-                String::new()
-            } else {
-                format!("{}: ", c.label)
+    /// The y/n that is asked, in `room` characters: what the answers above it do, or why the
+    /// server wants a second thought.
+    fn asked_line(&self, room: usize) -> String {
+        let Some(c) = &self.confirm else {
+            return String::new();
+        };
+        if let Some(asks) = &c.asks {
+            // The whole reply is right above.
+            let several = self.replies.get(&c.id).filter(|r| !r.of.is_empty());
+            let sends = match several {
+                Some(r) => asks::Sends::Answers(r.answers()),
+                None => asks::Sends::Reply(&c.text),
             };
-            return Some(format!(
-                "{lead}{}. Send anyway? y send · n cancel",
-                c.reason
-            ));
+            return asks.line(&sends, room);
         }
-        if let Some(c) = &self.compose {
-            return Some(format!(
-                "{}: enter to mark it wrong · esc to cancel",
-                c.label
-            ));
-        }
-        let guess = match guesses {
-            0 => "",
-            _ if self.building() && guesses == 1 => " · includes 1 guess",
-            1 => " · my guess, not your rule",
-            n => &format!(" · includes {n} guesses"),
-        };
-        if self.writing() && !self.card_open() {
-            let name = self.line_name().unwrap_or_else(|| "the session".into());
-            let esc = if self.building() {
-                "stop writing"
-            } else {
-                "don't send"
-            };
-            return Some(format!("to {name}{guess} · enter send · esc {esc}"));
-        }
-        if self.writing() {
-            let label = self
-                .card_item()
-                .map_or_else(|| "that item".into(), |i| item_label(&i));
-            if self
-                .card
-                .as_ref()
-                .is_some_and(|c| c.agreed_on(&self.draft.text))
-            {
-                return Some(format!(
-                    "to {label}{guess} · enter send · esc don't send · type to change it"
-                ));
-            }
-            return Some(format!(
-                "writing to {label} · enter send · esc stop writing"
-            ));
-        }
-        None
-    }
-
-    /// The session the page's reply line writes to.
-    fn line_name(&self) -> Option<String> {
-        let id = self.card.as_ref()?.id;
-        let item = self
-            .listed(id)
-            .or_else(|| self.answer_of(id).map(|a| &*a.item))
-            .or_else(|| self.returned.get(&id).map(|r| &*r.item))?;
-        Some(item.name.clone()).filter(|n| !n.is_empty())
-    }
-
-    /// The input line's hint while a question, a note or a card is open, if any. `open`: what
-    /// the card's session has open now; `rec`: what the card recommends.
-    fn hint(&self, open: Option<&Open>, b: Option<&Brief>) -> Option<String> {
-        // `tab` steps the footer's picker while it is open: no "tab to …" then.
-        let rec = b.map(|b| &b.rec).filter(|_| self.picker.is_none());
-        if let Some(c) = &self.confirm {
-            // The reply that is waiting for `y`, so it is plain what would be sent.
-            return Some(one_line(&c.text));
-        }
-        if let Some(c) = &self.compose {
-            return Some(format!("what was wrong with {}? (optional)", c.label));
-        }
-        self.card.as_ref()?;
-        let item = self.card_item();
-        if self.writing() {
-            let label = item.as_ref().map_or_else(|| "that item".into(), item_label);
-            return Some(format!("reply to {label}"));
-        }
-        let Some(i) = item else {
-            return Some("esc to go back".into());
-        };
-        let (list, source) = self.card_picks(&i, open, b);
-        match rec {
-            Some(Rec::Say(_)) => {
-                return Some(match list.len() {
-                    0 | 1 => "tab to agree · space to write your own".into(),
-                    n => format!("tab to agree · 1-{n} to pick another · space to write your own"),
-                })
-            }
-            Some(Rec::Open) => {
-                return Some("tab to open the session and allow or deny · space to write".into())
-            }
-            Some(Rec::TakeOff) => {
-                return Some("tab to take it off the list · space to write your own".into())
-            }
-            Some(Rec::Leave(_)) => {
-                return Some("tab to leave it for now · space to write your own".into())
-            }
-            Some(Rec::Keep) => {
-                return Some(
-                    "tab to keep it · u to undo · w that was wrong · space to write a follow-up"
-                        .into(),
-                )
-            }
-            Some(Rec::Parts) => {
-                let picks = self.card.as_ref().map(|c| &c.picks);
-                let at = picks.map_or(0, |p| p.at);
-                let Some(p) = b?
-                    .parts
-                    .get(at)
-                    .filter(|_| !picks.is_some_and(Picks::settled))
-                else {
-                    return Some("enter to send".into());
-                };
-                let n = p.options.len();
-                let tab = if p.pick.is_some() {
-                    "tab to agree · "
-                } else {
-                    ""
-                };
-                return Some(format!(
-                    "{tab}1-{n} to answer question {} · space to write your own",
-                    at + 1
-                ));
-            }
-            Some(Rec::NoLean(_)) | None => {}
-        }
-        if sent_and_open(&i) {
-            return Some("k keep · u undo · w that was wrong · space to write a follow-up".into());
-        }
-        if source != Source::ReadyMade && !list.is_empty() {
-            return Some(match list.len() {
-                1 => "space to write · 1 to pick the answer".into(),
-                n => format!("space to write · 1-{n} to pick an answer"),
-            });
-        }
-        let base = match i.stall.as_str() {
-            "permission" => "→ to open the session and allow or deny · space to write",
-            "offer" | "silent_end" | "waiting" => "space to tell the session what to do next",
-            _ if plain_loose_end(&i) => "space to tell the session what to do next",
-            _ => "space to write your answer",
-        };
-        Some(match list.len() {
-            0 => base.to_owned(),
-            1 => format!("{base} · 1 for the ready-made reply"),
-            n => format!("{base} · 1-{n} for a ready-made reply"),
-        })
-    }
-
-    /// What the card's footer says while reading: its keys, `tab` first when it acts on what
-    /// is recommended, the review keys only for a reply that was sent or would have been.
-    /// `open`: what the card's session has open now; `level`: the level its session runs at
-    /// now; `rec`: what the card recommends.
-    fn card_hint(
-        &self,
-        open: Option<&Open>,
-        level: Option<Level>,
-        b: Option<&Brief>,
-        width: usize,
-    ) -> Option<String> {
-        let wide = width >= home::WIDE;
-        let (at, settled) = self
-            .card
-            .as_ref()
-            .map(|c| (c.picks.at, c.picks.settled()))?;
-        let several = b.is_some_and(|b| matches!(b.rec, Rec::Parts));
-        let building = self.building();
-        let item = self.card_item();
-        let driving = item
-            .as_ref()
-            .is_some_and(|i| self.driving.contains(&i.session_id));
-        let take = if driving {
-            "t hand back"
+        // A reason that names the session needs no label before it.
+        let lead = if c.reason.starts_with(&c.label) {
+            String::new()
         } else {
-            "t take over"
+            format!("{}: ", c.label)
         };
-        let typed = !self.draft.is_empty();
-        // (the key, how soon it goes when there is no room: 0 stays)
-        let mut keys: Vec<(String, u8)> = Vec::new();
-        let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
-        if building {
-            add("enter send", 0);
-        } else if typed {
-            add("enter to keep writing", 0);
-        }
-        match &item {
-            Some(i) if sent_and_open(i) => {
-                if !typed {
-                    add("tab keep", 0);
-                }
-                add("u undo", 0);
-                add("w wrong", 0);
-                add("space write", 0);
-                add("→ open", 0);
-                add(take, 2);
-            }
-            // A permission prompt is allowed or denied in the session: opening it leads.
-            Some(i) if i.stall == "permission" => {
-                add(if typed { "→ open" } else { "tab open" }, 0);
-                add("space write", 0);
-                add(take, 2);
-                add("x off the list", 1);
-            }
-            // One order and one name for every other card: tab, picks, space, b, →, t, l, the
-            // review keys, x.
-            Some(i) => {
-                if (!typed || building) && !settled && b.is_some_and(|b| b.acts(at)) {
-                    add("tab agree", 0);
-                }
-                match self.card_picks(i, open, b).0.len() {
-                    _ if several => {
-                        if let Some(p) = b.and_then(|b| b.parts.get(at)).filter(|_| !settled) {
-                            let n = p.options.len();
-                            if wide {
-                                add(&format!("1-{n} answer question {}", at + 1), 0);
-                            } else {
-                                add(&format!("1-{n} pick"), 0);
-                            }
-                        }
-                        if at > 0 {
-                            let full = if wide { " question" } else { "" };
-                            add(&format!("backspace previous{full}"), 2);
-                        }
-                    }
-                    0 => {}
-                    1 => add("1 pick", 0),
-                    n => add(&format!("1-{n} pick"), 0),
-                }
-                add("space write", 0);
-                if open.is_some_and(|o| o.url().is_some()) {
-                    add("b open PR", 3);
-                }
-                add("→ open", 0);
-                add(take, 5);
-                if level == Some(Level::Watch) && !i.project.is_empty() {
-                    // The level line points here: raising the project gets the judge's brief.
-                    add("l level", 1);
-                }
-                if reviewable(i) {
-                    add("k right", 2);
-                    add("w wrong", 2);
-                }
-                if !SENT_KINDS.contains(&i.kind.as_str()) {
-                    add("x off the list", 4);
-                }
-            }
-            None => {}
-        }
-        add("← back", 0);
-        add(if wide { "? keys" } else { "?" }, 0);
-        Some(page::fit_keys(keys, width.saturating_sub(3)))
+        format!("{lead}{}. Send anyway? y send · n cancel", c.reason)
     }
 
     /// [`picks`] for the open card's item, with the reply its brief `b` recommends
@@ -1047,25 +824,14 @@ impl State {
         (with_rec(list, source, b), source)
     }
 
-    /// Whether a reply is being written: on the card, or a "wrong" note.
+    /// Whether something is being typed: every key is text then.
     pub fn writing(&self) -> bool {
-        self.compose.is_some() || self.card.as_ref().is_some_and(|c| c.typing)
+        self.field.is_some()
     }
 
-    /// Whether the input line is in use for a reply or a "wrong" note.
-    pub fn composing(&self) -> bool {
-        self.writing()
-    }
-
-    /// Whether the input line takes text: a reply or note from the list, or the card's reply
-    /// line.
-    pub fn replying(&self) -> bool {
-        self.compose.is_some() || self.card.is_some()
-    }
-
-    /// Whether the owner has something typed that a late question must not take over.
+    /// Whether the owner has answers here that a late question must not take over.
     fn typed_over(&self) -> bool {
-        self.compose.is_some() || (self.card.is_some() && !self.draft.is_empty())
+        self.compose.is_some() || self.writing() || self.reply().is_some()
     }
 
     /// Whether an item card is open, over its project's page.
@@ -1077,11 +843,6 @@ impl State {
     #[cfg(test)]
     pub fn card_id(&self) -> Option<i64> {
         self.card.as_ref().map(|c| c.id)
-    }
-
-    /// Whether the mode shows its reply line: on a page and a card, not on the first screen.
-    pub fn has_line(&self) -> bool {
-        self.page.is_some() || self.compose.is_some() || self.confirm.is_some()
     }
 
     /// How far the card's body is scrolled.
@@ -1433,11 +1194,6 @@ fn left_open_text(open: Option<&Open>) -> String {
 /// The item carries a question of the session's own.
 fn has_question(i: &AItem) -> bool {
     i.question.as_deref().is_some_and(|q| !q.trim().is_empty())
-}
-
-/// A loose end that asks nothing (To check): the row and card say what is open, not a question.
-fn plain_loose_end(i: &AItem) -> bool {
-    i.stall == "loose_ends" && !has_question(i) && !SENT_KINDS.contains(&i.kind.as_str())
 }
 
 /// Why the item is here, in terms of the session.
@@ -1958,6 +1714,7 @@ impl App {
             // Lines came in above where it was scrolled to: back to the top.
             card.scroll = 0;
         }
+        self.reply_fit(Instant::now());
     }
 
     /// Scroll the card's body by `delta` lines, as far as it has lines past the screen.
@@ -1986,7 +1743,7 @@ impl App {
             return;
         }
         if self.assistant.page.is_some() {
-            self.page_wheel(delta, Instant::now());
+            self.page_wheel(delta);
             return;
         }
         let n = self.home_rows().len();
@@ -2015,12 +1772,6 @@ impl App {
             open.waits_on = self.assistant.waits_on.get(&i.id).copied();
         }
         Some(open)
-    }
-
-    /// [`App::assistant_open_of`] for the open card's item.
-    fn assistant_card_open(&self) -> Option<Open> {
-        let i = self.assistant.card_item()?;
-        self.assistant_open_of(&i)
     }
 
     /// The time now, in Unix milliseconds.
@@ -2079,41 +1830,6 @@ impl App {
         let i = self.assistant.card_item()?;
         let b = self.assistant_brief_of(&i, Some(card), self.wall_ms());
         Some((i, b))
-    }
-
-    /// The recommended reply the empty reply line shows dim, with the key that puts it there, as
-    /// Claude Code shows its prompt suggestion: on a page or a card that has one, while nothing
-    /// is typed and `tab` would agree (not while the footer's picker, which `tab` steps, is
-    /// open).
-    pub fn assistant_ghost(&self) -> Option<String> {
-        let st = &self.assistant;
-        if st.confirm.is_some()
-            || st.compose.is_some()
-            || st.picker.is_some()
-            || !st.draft.is_empty()
-            || (st.on_page() && !self.page_can_write())
-        {
-            return None;
-        }
-        if let Some(words) = self.page_waiting_words() {
-            return Some(format!(
-                "tab to say again: {}",
-                option_label(&one_line(words))
-            ));
-        }
-        let b = self.card_brief()?.1;
-        if matches!(b.rec, Rec::Parts) {
-            return self.part_ghost(&b);
-        }
-        let say = if b.guess {
-            "tab to say my guess"
-        } else {
-            "tab to say"
-        };
-        match b.rec {
-            Rec::Say(text) => Some(format!("{say}: {}", one_line(&option_label(&text)))),
-            _ => None,
-        }
     }
 
     /// Whether item `id` is listed under To check.
@@ -2312,6 +2028,7 @@ impl App {
         st.off.retain(|_, asked| f.seq <= *asked);
         self.assistant_answers_seen(f.seq);
         self.assistant_fix();
+        self.reply_fit(Instant::now());
     }
 
     /// The server stored the `level` and `care` sent for `scope`: the next fetch shows them,
@@ -2496,6 +2213,10 @@ impl App {
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         // What the last setting did shows until the next key.
         self.assistant.said = None;
+        self.reply_fit(now);
+        if key.code != KeyCode::Esc {
+            self.assistant.leaving = false;
+        }
         if let Some(c) = self.assistant.confirm.clone() {
             // Only `y` sends: an Enter meant for something else never does.
             return match key.code {
@@ -2509,27 +2230,16 @@ impl App {
                     Action::None
                 }
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
-                    // Not sent: the reply is on its line (put back when the server asked).
+                    // Not sent: the answers are as they were.
                     self.assistant.confirm = None;
                     self.set_status("not sent", false, now);
-                    let st = &mut self.assistant;
-                    if let Some(card) = st.card.as_mut().filter(|k| k.id == c.id) {
-                        if st.draft.is_empty() {
-                            st.draft.set(&c.text);
-                            card.typing = true;
-                        }
-                    }
                     Action::None
                 }
                 KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
                     // Read all of it first.
-                    let page = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
-                    let by = if page { 5 } else { 1 };
-                    let at = match key.code {
-                        KeyCode::Up | KeyCode::PageUp => c.at.saturating_sub(by),
-                        _ => (c.at + by).min(self.asked_over),
-                    };
-                    self.assistant.confirm = Some(Confirm { at, ..c });
+                    let pages = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+                    let up = matches!(key.code, KeyCode::Up | KeyCode::PageUp);
+                    self.asked_scroll(if up { -1 } else { 1 }, pages, now);
                     Action::None
                 }
                 _ => Action::None,
@@ -2562,6 +2272,11 @@ impl App {
             self.set_status("no longer open: nothing sent", true, now);
             return Action::None;
         };
+        if self.assistant.reply_text() != c.text {
+            // `y` sends what stands above it, and nothing else.
+            self.set_status("the answers changed: enter to send them", false, now);
+            return Action::None;
+        }
         if !self.assistant.card_open() {
             self.page_hold(item, c.text, c.force, now);
             return Action::None;
@@ -2572,7 +2287,7 @@ impl App {
     /// An answer from the full card goes now: back to the page, on the next decision.
     fn card_sent(&mut self, item: AItem, text: String, force: bool, now: Instant) -> Action {
         let id = item.id;
-        let words = self.card_words(text.clone());
+        let words = self.reply_words(&item, text.clone());
         self.assistant_give(item, words, force, false, now);
         self.page_advance(Some(id), now);
         Action::AssistantAnswer { id, text, force }
@@ -2639,39 +2354,67 @@ impl App {
         }
     }
 
-    /// ctrl+c in the mode: cancel a "send anyway?" question, else clear a typed reply or note,
-    /// else end the note or the card's writing. False when there is none of that.
+    /// ctrl+c in the mode: cancel the y/n, else clear a note, else the words at the marked
+    /// question or all that is given here. False when there is none of that.
     pub(super) fn assistant_interrupt(&mut self, now: Instant) -> bool {
+        self.reply_fit(now);
         let st = &mut self.assistant;
         if st.confirm.take().is_some() {
             self.set_status("not sent", false, now);
             return true;
         }
-        if !st.draft.is_empty() {
-            if st.compose.is_none() && st.on_page() {
-                self.page_clear_line();
+        if let Some(c) = st.compose.as_mut() {
+            if c.text.is_empty() {
+                st.compose = None;
+                st.field = None;
             } else {
-                if st.compose.is_none() {
-                    st.drop_picks();
-                }
-                st.draft.clear();
+                c.text.clear();
             }
             return true;
         }
-        if st.compose.take().is_some() {
-            return true;
-        }
-        if let Some(card) = st.card.as_mut().filter(|c| c.typing) {
-            card.typing = false;
-            return true;
-        }
-        false
+        self.reply_clear()
     }
 
-    /// Keys on the item card, over its project's page. Reading (as it opens): letters are
-    /// commands and any other is ignored, so nothing typed reaches the session; `space` (or `r`) starts writing,
-    /// and a number fills that answer and starts writing. Writing: every key is text, `enter`
-    /// sends, and `esc` stops writing and keeps what is typed (the next `esc` closes the card).
+    /// Keys while the owner's own words are typed under a question: every one is text.
+    fn say_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if let Some(a) = self.newline_or_paste(key) {
+            self.say_edited();
+            return a;
+        }
+        if self.arrow_in_text(key) {
+            self.part_in_sight();
+            return Action::None;
+        }
+        let full = self.assistant.card_open();
+        match key.code {
+            // The words stay, as the answer.
+            KeyCode::Esc => {
+                self.assistant.field = None;
+                let id = self.assistant.here();
+                let empty =
+                    |id: &i64| (self.assistant.replies.get(id)).is_some_and(Reply::is_empty);
+                if let Some(id) = id.filter(empty) {
+                    self.assistant.replies.remove(&id);
+                }
+            }
+            KeyCode::Tab | KeyCode::Up | KeyCode::Down => {}
+            KeyCode::Enter if full => return self.card_send(now),
+            KeyCode::Enter => return self.page_send(now),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let by = if key.code == KeyCode::PageUp { -1 } else { 1 };
+                self.asked_scroll(by, true, now);
+            }
+            _ => {
+                let a = self.edit_key(key).unwrap_or(Action::None);
+                self.say_edited();
+                return a;
+            }
+        }
+        Action::None
+    }
+
+    /// Keys on the item card, over its project's page. Letters are commands and any other is
+    /// ignored; `space` (or `r`) writes under the marked question, a number ticks that answer.
     fn card_key(&mut self, key: KeyEvent, now: Instant) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -2680,67 +2423,16 @@ impl App {
             return Action::None;
         }
         if self.assistant.writing() {
-            if let Some(a) = self.newline_or_paste(key) {
-                return a;
-            }
-            if self.arrow_in_text(key) {
-                return Action::None;
-            }
-            match key.code {
-                KeyCode::Esc => {
-                    // The agreed reply, as it was put there, comes back off the line.
-                    // One built from picks stays: `esc` again gives it up.
-                    if self.assistant.building() {
-                        self.card_typing(false);
-                        return Action::None;
-                    }
-                    let agreed = self
-                        .assistant
-                        .card
-                        .as_ref()
-                        .is_some_and(|c| c.agreed_on(&self.assistant.draft.text));
-                    if agreed {
-                        self.assistant.draft.clear();
-                    }
-                    if let Some(c) = self.assistant.card.as_mut() {
-                        c.agreed = None;
-                        c.agreed_confirm = None;
-                    }
-                    self.card_typing(false);
-                }
-                KeyCode::Tab => return self.card_agree(now),
-                KeyCode::Enter => return self.card_send(now),
-                KeyCode::PageUp => self.card_scroll(-(self.page as isize)),
-                KeyCode::PageDown => self.card_scroll(self.page as isize),
-                KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
-                KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
-                _ => return self.edit_key(key).unwrap_or(Action::None),
-            }
-            return Action::None;
+            return self.say_key(key, now);
         }
         match key.code {
             KeyCode::Esc if self.help => self.help = false,
-            KeyCode::Esc if self.assistant.building() => {
-                self.assistant.drop_picks();
-                self.assistant.draft.clear();
-            }
+            KeyCode::Esc if self.reply_esc(now) => {}
             KeyCode::Esc => self.card_close(),
             KeyCode::Backspace => self.part_back(),
-            // Back to its decision on the page, as ← leaves a session in the session list; not
-            // with words on the reply line.
-            KeyCode::Left if key.modifiers.is_empty() && self.assistant.draft.is_empty() => {
-                self.card_close();
-            }
-            // Into the session; not with words on the reply line.
+            // Back to its decision on the page, as ← leaves a session in the session list.
+            KeyCode::Left if key.modifiers.is_empty() => self.card_close(),
             KeyCode::Right if key.modifiers.is_empty() => {
-                if !self.assistant.draft.is_empty() {
-                    self.set_status(
-                        "the reply line has words on it: ctrl+c clears them",
-                        true,
-                        now,
-                    );
-                    return Action::None;
-                }
                 if let Some(i) = self.assistant.card_item() {
                     return self.open_session(&i.session_id, now);
                 }
@@ -2750,10 +2442,8 @@ impl App {
             KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
             KeyCode::Tab => return self.card_agree(now),
-            // Back to writing, with what was left on the line; the next enter sends it.
-            KeyCode::Enter if self.assistant.building() => return self.card_send(now),
-            KeyCode::Enter => self.card_typing(true),
-            KeyCode::Char(' ') if !ctrl && !alt => self.card_typing(true),
+            KeyCode::Enter => return self.card_send(now),
+            KeyCode::Char(' ') if !ctrl && !alt => self.card_start_writing(),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
             KeyCode::Char(c) if !ctrl && !alt => {
                 if let Some(a) = self.card_command(c, now) {
@@ -2766,28 +2456,22 @@ impl App {
         Action::None
     }
 
-    fn card_typing(&mut self, on: bool) {
-        if let Some(c) = self.assistant.card.as_mut() {
-            c.typing = on;
-        }
-    }
-
     /// Writing starts on the card (a paste does it too).
     pub(super) fn card_start_writing(&mut self) {
-        self.card_typing(true);
+        self.say_open();
     }
 
-    /// `enter` on the card: send the reply line.
+    /// `enter` on the card: send what is given.
     fn card_send(&mut self, now: Instant) -> Action {
         let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
             return Action::None;
         };
-        let text = self.assistant.draft.text.trim().to_owned();
-        if text.is_empty() {
-            self.set_status("write the answer first, or press its number", true, now);
+        if self.enter_too_soon(now) || !self.reply_ready(now) {
             return Action::None;
         }
-        if self.part_unfinished(now) {
+        let text = self.assistant.reply_text();
+        if text.is_empty() {
+            self.set_status("write the answer first, or press its number", true, now);
             return Action::None;
         }
         // Nothing is sent, and nothing typed is lost, for an item the server would refuse.
@@ -2800,58 +2484,33 @@ impl App {
                 self.set_status("already resolved: nothing sent", true, now);
                 Action::None
             }
-            // A reply the card put on the line (agreed with `tab`, or picked by number) asks once
-            // more, naming what it would do, when it is for an item the owner always decides or
-            // the keyword screen hits: as the card said when `tab` put it there, or as its words
-            // say now.
-            Some(i) if self.card_send_asks(&i).is_some() => {
-                let asks = self.card_send_asks(&i);
-                self.assistant.confirm = Some(Confirm {
-                    id,
-                    label: item_label(&i),
-                    text,
-                    reason: String::new(),
-                    force: false,
-                    asks,
-                    fingerprint: i.fingerprint,
-                    at: 0,
-                });
-                Action::None
-            }
-            Some(i) => self.card_sent(i, text, false, now),
+            Some(i) => match self.send_asks() {
+                // What was ticked asks once more, naming what it would do, when it is for an item
+                // the owner always decides or the keyword screen hits.
+                Some(asks) => {
+                    self.assistant.field = None;
+                    self.assistant.confirm = Some(Confirm {
+                        id,
+                        label: item_label(&i),
+                        text,
+                        reason: String::new(),
+                        force: false,
+                        asks: Some(asks),
+                        fingerprint: i.fingerprint,
+                    });
+                    self.part_in_sight();
+                    Action::None
+                }
+                None => self.card_sent(i, text, false, now),
+            },
         }
-    }
-
-    /// What sending the reply line to item `i` would do, when it must be asked first: for a
-    /// reply the card put there, not one typed by hand. The decision stored when `tab` put it
-    /// there, or what holds now.
-    fn card_send_asks(&self, i: &AItem) -> Option<Asks> {
-        let card = self.assistant.card.as_ref()?;
-        let draft = self.assistant.draft.text.as_str();
-        let agreed = card.agreed_on(draft);
-        let peek = item_peek(i, card.peek.as_ref());
-        let picked = agreed || {
-            let open = self.assistant_open_of(i);
-            is_a_pick(i, card.peek.as_ref(), draft)
-                || self
-                    .assistant
-                    .card_picks(i, open.as_ref(), None)
-                    .0
-                    .iter()
-                    .any(|a| answer_key(a) == answer_key(draft))
-        };
-        if !picked {
-            return None;
-        }
-        let stored = card.agreed_confirm.clone().filter(|_| agreed);
-        stored.or_else(|| brief::confirm_one(i, peek, draft, self.guesses_on_line()))
     }
 
     /// `tab` on the card, and on the page's open decision: agree with what it recommends. A
-    /// reply goes on the empty reply line (nothing is sent: `enter` sends it, `esc` takes it back off); taking it off the list,
-    /// opening the session or keeping a sent reply happen at once, and leaving it goes on to
-    /// the next item. Words the owner typed are never touched, and a `tab` right after the card
-    /// opened is dropped.
+    /// reply is ticked (nothing is sent: `enter` sends it, `esc` unticks it); taking it off the
+    /// list, opening the session or keeping a sent reply happen at once, and leaving it goes on
+    /// to the next item. Words the owner typed are never touched, and a `tab` right after the
+    /// card opened is dropped.
     fn card_agree(&mut self, now: Instant) -> Action {
         let Some(card) = self.assistant.card.as_ref() else {
             return Action::None;
@@ -2863,7 +2522,7 @@ impl App {
         if let Some(a) = self.part_agree(now) {
             return a;
         }
-        if !self.assistant.draft.is_empty() {
+        if self.assistant.reply().is_some() {
             return Action::None;
         }
         let Some((i, b)) = self.card_brief() else {
@@ -2871,12 +2530,11 @@ impl App {
         };
         match b.rec {
             Rec::Say(text) => {
-                self.assistant.draft.set(&text);
-                if let Some(c) = self.assistant.card.as_mut() {
-                    c.agreed = Some(text);
-                    c.agreed_confirm = b.confirm;
-                    c.typing = true;
+                if let Some(r) = self.reply_mut() {
+                    r.one = Some(text);
+                    r.asks_now(b.confirm);
                 }
+                self.part_in_sight();
                 Action::None
             }
             Rec::TakeOff => self.card_command('x', now).unwrap_or(Action::None),
@@ -2903,31 +2561,25 @@ impl App {
             if self.part_marked().is_some() {
                 return self.part_answer(d as usize - 1, c, now);
             }
-            // A number fills the line with that answer (it isn't sent) and starts writing.
+            // A number ticks that answer; it isn't sent.
             let b = self.card_brief().map(|(_, b)| b);
             let (list, _) = self.assistant.card_picks(&i, open.as_ref(), b.as_ref());
-            if d as usize > list.len() {
-                return None;
-            }
-            // A reply of the owner's own is never swapped for an answer; one picked and left
-            // as it was is.
-            let draft = &self.assistant.draft.text;
-            let peek = self.assistant.card.as_ref().and_then(|c| c.peek.as_ref());
-            let picked = is_a_pick(&i, peek, draft)
-                || list.iter().any(|a| answer_key(a) == answer_key(draft));
-            if !draft.is_empty() && !picked {
-                self.set_status("esc again to clear first", false, now);
-                return Some(Action::None);
-            }
             // Without Claude Code's mark: it is no part of the answer.
             let answer = guess::plain(list.get(d as usize - 1)?);
-            self.assistant.draft.set(&answer);
-            self.card_typing(true);
+            let r = self.reply_mut()?;
+            if r.typed(0).is_some() {
+                let text = "it has your own words: space edits them, ctrl+c clears them";
+                self.set_status(text, false, now);
+                return Some(Action::None);
+            }
+            r.one = Some(answer);
+            r.asks = None;
+            self.part_in_sight();
             return Some(Action::None);
         }
         match c {
             'r' => {
-                self.card_typing(true);
+                self.card_start_writing();
                 Some(Action::None)
             }
             'o' => Some(self.open_session(&i.session_id, now)),
@@ -2937,12 +2589,10 @@ impl App {
             'b' => Some(self.open_pr(&i, now)),
             // Off the list: back to the page, on the next decision; `u` there brings it back.
             'x' if !SENT_KINDS.contains(&i.kind.as_str()) => {
-                if !self.assistant.draft.is_empty() {
-                    self.set_status(
-                        "the reply line has words on it: ctrl+c clears them",
-                        true,
-                        now,
-                    );
+                if let Some(r) = self.assistant.reply() {
+                    let key = if r.has_words() { "ctrl+c" } else { "esc" };
+                    let text = format!("you have an answer here: {key} clears it");
+                    self.set_status(text, true, now);
                     return Some(Action::None);
                 }
                 Some(self.page_off(i.id, now))
@@ -2950,13 +2600,12 @@ impl App {
             'u' if sent_and_open(&i) => Some(Action::AssistantUndo(i.id)),
             'k' if reviewable(&i) => Some(Action::AssistantConfirm(i.id)),
             'w' if reviewable(&i) => {
-                let kept = std::mem::take(&mut self.assistant.draft.text);
-                self.assistant.draft.clear();
                 self.assistant.compose = Some(Compose {
                     id: i.id,
-                    label: item_label(&i),
-                    kept,
+                    text: Input::default(),
                 });
+                self.assistant.field = Some(Field::Note);
+                self.part_in_sight();
                 Some(Action::None)
             }
             _ => None,
@@ -3000,17 +2649,16 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
-                if let Some(c) = self.assistant.compose.take() {
-                    self.assistant.draft.set(&c.kept);
-                }
+                self.assistant.compose = None;
+                self.assistant.field = None;
                 Action::None
             }
             KeyCode::Enter => {
-                let text = self.assistant.draft.text.trim().to_owned();
-                let Some(Compose { id, kept, .. }) = self.assistant.compose.take() else {
+                self.assistant.field = None;
+                let Some(Compose { id, text }) = self.assistant.compose.take() else {
                     return Action::None;
                 };
-                self.assistant.draft.set(&kept);
+                let text = text.text.trim().to_owned();
                 Action::AssistantWrong {
                     id,
                     text: Some(text).filter(|t| !t.is_empty()),
@@ -3503,62 +3151,24 @@ impl App {
             None => self.assistant.sel.as_ref() == sel,
         }
     }
-    /// The reply that waits for `y`, and the first line of it that shows.
-    pub fn assistant_asked_about(&self) -> Option<(&str, usize)> {
-        let c = self.assistant.confirm.as_ref()?;
-        Some((c.text.as_str(), c.at))
-    }
-
-    /// The input line's hint in the mode: what is being asked or written, or what a card's keys
-    /// do. The page's own lines say it, so its line stays empty.
-    pub fn assistant_placeholder(&self) -> String {
-        let b = self.card_brief().map(|(_, b)| b);
-        let several = b.as_ref().is_some_and(|b| matches!(b.rec, Rec::Parts));
-        if self.assistant.on_page() && self.assistant.compose.is_none() {
-            // Which question the keys answer is said on the line too.
-            // And what `tab` does, where it is no reply (one of those is on the line itself).
-            let does = b.as_ref().is_some_and(|b| {
-                let rec = &b.rec;
-                matches!(rec, Rec::Leave(_) | Rec::TakeOff | Rec::Open | Rec::Keep)
-            });
-            let said = several || (does && self.assistant.confirm.is_none());
-            if !said || !self.assistant.draft.is_empty() || !self.page_can_write() {
-                return self.page_placeholder();
-            }
-        }
-        self.assistant
-            .hint(self.assistant_card_open().as_ref(), b.as_ref())
-            .unwrap_or_default()
-    }
-
     /// The footer in the mode: the question or writing in hand, else the keys of the card, the
     /// page or the first screen.
     pub fn assistant_footer(&self, width: usize) -> String {
-        let room = width.saturating_sub(4);
-        if let Some(p) = self
-            .assistant
-            .prompt(self.guesses_on_line(), self.answers_on_line(), room)
-        {
-            return p;
+        if self.assistant.confirming() {
+            // The question is under its answers, with its keys: no other acts.
+            return String::new();
+        }
+        if self.assistant.compose.is_some() {
+            return "enter mark it wrong · esc drop it".into();
+        }
+        if self.assistant.writing() {
+            return self.writing_footer(width);
         }
         if self.assistant.on_page() {
             return self.page_footer(width);
         }
         if self.assistant.card_open() {
-            let level = self
-                .assistant
-                .card_item()
-                .map(|i| self.assistant_level_of(&i));
-            let b = self.card_brief().map(|(_, b)| b);
-            return self
-                .assistant
-                .card_hint(
-                    self.assistant_card_open().as_ref(),
-                    level,
-                    b.as_ref(),
-                    width,
-                )
-                .unwrap_or_default();
+            return self.card_footer(width);
         }
         let wide = width >= home::WIDE;
         let mut keys = vec!["enter open", "↑↓ move"];
@@ -3592,25 +3202,12 @@ impl App {
 
     /// [`App::assistant_footer`] with its keys in lavender.
     pub fn assistant_footer_line(&self, width: usize) -> Option<Line<'static>> {
-        if self.assistant.compose.is_some() {
-            return None;
-        }
         let grey = Style::new().fg(GREY);
         let text = truncate(&self.assistant_footer(width), width.saturating_sub(2));
-        let writing = self.assistant.writing();
         let mut spans = vec![Span::raw("  ")];
         for (n, part) in text.split(" · ").enumerate() {
             if n > 0 {
                 spans.push(Span::styled(" · ", grey));
-            }
-            // "to checkout-copy" is no key.
-            let told = part.starts_with("includes ")
-                || part.starts_with("my guess")
-                || part.ends_with(" guess")
-                || part.ends_with(" guesses");
-            if (n == 0 && writing) || told {
-                spans.push(Span::styled(part.to_owned(), grey));
-                continue;
             }
             let (key, rest) = part.split_once(' ').unwrap_or((part, ""));
             spans.push(Span::styled(key.to_owned(), Style::new().fg(LAVENDER)));
@@ -4398,7 +3995,7 @@ const PAGE_HELP: [&str; 20] = [
     "tab to agree, 1-9 to pick",
     "enter to send, held 5s",
     "u to take back / bring back",
-    "space to write",
+    "space to answer in your words",
     "→ for the card, then the session",
     "← or esc to go back",
     "o to open the session",
@@ -4411,7 +4008,7 @@ const PAGE_HELP: [&str; 20] = [
     "k / w: right or wrong",
     "↑/↓ to move",
     "pgup/pgdn to scroll",
-    "ctrl+c to clear the line",
+    "ctrl+c to clear your words",
     "ctrl+n for the list",
     "click to move, never to send",
     "? to close",

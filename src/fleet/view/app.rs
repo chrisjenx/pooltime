@@ -449,8 +449,6 @@ pub struct App {
     pub tick: u64,
     /// Rows a page key moves; the event loop sets it from the list height.
     pub page: usize,
-    /// How far down a reply being asked about can be read; the event loop sets it.
-    pub asked_over: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
     /// The header's pool line, once the pool answered.
@@ -549,7 +547,6 @@ impl App {
             status: None,
             tick: 0,
             page: 10,
-            asked_over: 0,
             width: 80,
             pool: None,
             local_cc: None,
@@ -1465,19 +1462,20 @@ impl App {
     pub fn paste(&mut self, text: &str, now: Instant) -> Action {
         // In the Assistant mode only a reply being typed (or an open card's reply line) takes
         // text, and never an image.
+        // In the Assistant mode words go where the owner writes, and never an image.
         let in_assistant = self.mode == ViewMode::Assistant;
-        if in_assistant && !(self.assistant.replying() && self.renaming.is_none()) {
-            return Action::None;
-        }
-        if in_assistant && self.assistant.confirming() {
-            return Action::None;
-        }
-        if in_assistant && self.assistant.pasting_starts() {
-            // A paste on a card or a decision that is being read starts the writing.
-            if self.assistant.on_page() && !self.page_can_write() {
+        if in_assistant && self.renaming.is_none() {
+            if self.assistant.pasting_starts() {
+                // A paste on a card or a decision that is being read starts the writing.
+                self.reply_fit(now);
+                if self.assistant.on_page() && !self.page_can_write() {
+                    return Action::None;
+                }
+                self.card_start_writing();
+            }
+            if !self.assistant.writing() {
                 return Action::None;
             }
-            self.card_start_writing();
         }
         if self.renaming.is_none() && !self.finding && !in_assistant {
             if let Some(path) = image_file(text) {
@@ -1498,6 +1496,9 @@ impl App {
                 c => c,
             };
             input.insert(c);
+        }
+        if in_assistant {
+            self.say_edited();
         }
         Action::None
     }
@@ -1527,8 +1528,8 @@ impl App {
         if let Some((_, name)) = &mut self.renaming {
             name
         } else if self.mode == ViewMode::Assistant {
-            // A reply typed in the Assistant mode has its own buffer: the prompt's draft stays.
-            &mut self.assistant.draft
+            // What is typed in the Assistant mode has its own place: the prompt's draft stays.
+            self.assistant.typing_mut()
         } else if self.peek {
             &mut self.reply
         } else if self.finding {
@@ -1851,8 +1852,8 @@ impl App {
             return false;
         }
         let (input, room) = if self.mode == ViewMode::Assistant {
-            // A reply typed in the Assistant mode has its own buffer.
-            (&mut self.assistant.draft, super::ui::input_room(self.width))
+            let room = self.typing_room();
+            (self.assistant.typing_mut(), room)
         } else if self.peek {
             (
                 &mut self.reply,
@@ -2115,10 +2116,10 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let has_text = !self.editing().is_empty();
         if self.mode == ViewMode::Assistant {
             return self.assistant_key(key, now);
         }
+        let has_text = !self.editing().is_empty();
         if !self.finding {
             if let Some(a) = self.newline_or_paste(key) {
                 return a;

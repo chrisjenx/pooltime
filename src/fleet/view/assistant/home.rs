@@ -42,6 +42,10 @@ pub struct Drawn {
     pub rows: Vec<Option<Sel>>,
     /// Lines of the block under the cursor that don't fit under one another.
     pub over: usize,
+    /// The first of its lines that shows.
+    pub at: usize,
+    /// How many of its lines a page key goes on by, so none is passed unread.
+    pub step: usize,
     /// What stands beside it on a wide screen, and from which column.
     pub side: Option<(u16, CardLines)>,
 }
@@ -57,6 +61,9 @@ impl Drawn {
         let at = self.out.len();
         self.rows
             .extend(std::iter::repeat_n(sel.cloned(), block.len()));
+        if let Some((line, col)) = block.cursor {
+            self.out.cursor = Some((line + at, col));
+        }
         self.out.lines.extend(block.lines);
         self.out.links.extend(block.links.into_iter().map(|mut l| {
             l.line += at;

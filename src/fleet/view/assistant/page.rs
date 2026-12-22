@@ -15,15 +15,17 @@ use super::brief::{Brief, Rec};
 use super::home::{
     clip, decisions, ends, first_sentence, project_name, real_risk, Drawn, Has, Key, WIDE,
 };
-use super::parts::{self, Picks};
+use super::parts::{self, Place};
+use super::reply::Reply;
 use super::rich::{CardLines, Linker};
-use super::sends::{Answered, Way, Words};
+use super::sends::{Answered, Way};
 use super::{
-    answer_key, card_said, card_said_at, checks_short, clock, has_question, is_a_pick, is_draft,
-    item_peek, message_lines, one_line, option_label, pr_state, reviewable, row_parts,
-    sent_and_open, AItem, Card, Confirm, Open, Sel, State, AGREE_AFTER, CARD_RECENT, CARD_WIDTH,
-    DISPLACED_FOR, OWN_MOVE_FOR, REPEAT_GAP, SENT_KINDS,
+    card_said, card_said_at, checks_short, clock, has_question, is_draft, item_peek, message_lines,
+    one_line, option_label, pr_state, reviewable, row_parts, sent_and_open, AItem, Card, Confirm,
+    Field, Open, Sel, State, AGREE_AFTER, CARD_RECENT, CARD_WIDTH, DISPLACED_FOR, OWN_MOVE_FOR,
+    REPEAT_GAP, SENT_KINDS,
 };
+use crate::config::Level;
 use crate::fleet::proto::{FleetSession, PrInfo};
 use crate::fleet::view::app::{Action, App};
 use crate::fleet::view::model::{age, pad, summary, truncate};
@@ -35,8 +37,8 @@ pub(super) const SIDE_FROM: usize = 158;
 /// The page's width beside that.
 pub(super) const PAGE_WIDTH: usize = 118;
 /// Where a decision's own lines start, and its text after their labels.
-const INDENT: usize = 4;
-const LABEL: usize = 11;
+pub(super) const INDENT: usize = 4;
+pub(super) const LABEL: usize = 11;
 /// A page this short, or a narrow one, gives up its facts before it scrolls.
 const SHORT: usize = 22;
 /// How much of its project's name a page's heading keeps before the right side gives way.
@@ -82,8 +84,9 @@ pub(super) struct Page {
     /// The same for the keys that act at once on what the cursor is on, after it moved on by
     /// itself; moving it ends the wait.
     displaced: Option<Instant>,
-    /// Lines of a decision taller than the screen that are scrolled off.
-    scroll: usize,
+    /// Lines of a decision taller than the screen that are scrolled off; `None` until the owner
+    /// scrolls: what the keys act on is in sight then.
+    scroll: Option<usize>,
 }
 
 /// How a decision of the page stands.
@@ -169,8 +172,6 @@ struct Block {
     out: CardLines,
     /// A blank line above it, where there is room for them.
     gap: bool,
-    /// Lines of it that stay on screen when it is taller than that.
-    keep: Option<(usize, usize)>,
 }
 
 impl State {
@@ -184,30 +185,15 @@ impl State {
         self.off.contains_key(&id)
     }
 
-    /// Whether a paste would start the writing: on a card or a decision, no note being typed.
+    /// Whether a paste would start the writing: on a card, a decision or a session's row, with
+    /// nothing being typed.
     pub fn pasting_starts(&self) -> bool {
-        self.card.is_some() && self.compose.is_none() && self.confirm.is_none()
+        self.field.is_none() && self.confirm.is_none()
     }
 
     /// Whether the project page (not a card over it) is on screen.
     pub fn on_page(&self) -> bool {
         self.page.is_some() && !self.card_open()
-    }
-
-    /// The words on the line that came back for the decision they are on, as they came back.
-    fn returned_on_line(&self) -> bool {
-        self.card.as_ref().is_some_and(|c| {
-            self.returned
-                .get(&c.id)
-                .is_some_and(|r| r.words.text == self.draft.text)
-        })
-    }
-
-    /// The card stops writing.
-    pub(super) fn card_reads(&mut self) {
-        if let Some(c) = self.card.as_mut() {
-            c.typing = false;
-        }
     }
 }
 
@@ -281,13 +267,19 @@ impl App {
         let st = &self.assistant;
         let mut items: HashMap<i64, AItem> = HashMap::new();
         // An answer still on its way, or back from it, has its line whatever the lists say.
-        let mine = st
-            .answered
-            .iter()
+        // So have words of the owner's own to one that closed before they were sent.
+        let mine = (st.answered.iter())
             .filter(|a| a.way == Way::Sending)
             .map(|a| &a.item)
-            .chain(st.returned.values().map(|r| &r.item));
-        for i in mine.filter(|i| here(i)) {
+            .chain(st.returned.values().map(|r| &r.item))
+            .chain(
+                st.replies
+                    .values()
+                    .filter(|r| r.has_words())
+                    .map(|r| &r.item),
+            );
+        // A session's own row has those to it.
+        for i in mine.filter(|i| here(i) && i.id > 0) {
             items.insert(i.id, (**i).clone());
             if !order.contains(&i.id) {
                 order.push(i.id);
@@ -313,7 +305,7 @@ impl App {
             quiet: now + AGREE_AFTER,
             quiet_tab: now + AGREE_AFTER,
             displaced: None,
-            scroll: 0,
+            scroll: None,
         });
         self.help = false;
         // A hint of the first screen is done with; the page's footer says what goes here.
@@ -339,7 +331,7 @@ impl App {
         st.hurry();
         st.page = None;
         st.card = None;
-        st.draft.clear();
+        st.field = None;
         self.help = false;
         self.home_reorder();
         self.assistant.sel = key.map(|(p, n)| Sel::Project(p, n));
@@ -386,10 +378,9 @@ impl App {
         // Something is being written or read about it: it stays, as a line that says it is
         // gone, and the words with it.
         let st = &mut self.assistant;
-        let busy = !st.draft.is_empty()
+        let busy = st.reply().is_some_and(Reply::has_words)
             || st.writing()
             || st.card_open()
-            || st.composing()
             || st.confirming();
         if let (true, Some(Sel::Item(id)), Some(p)) = (gone && busy, &cursor, st.page.as_mut()) {
             p.order.push(*id);
@@ -397,7 +388,7 @@ impl App {
         }
         // Nothing was left, and something came.
         let st = &self.assistant;
-        let idle = st.draft.is_empty() && !st.writing() && !st.card_open();
+        let idle = st.reply().is_none() && !st.writing() && !st.card_open();
         let first = !came.is_empty() && self.page_open_ids().iter().all(|id| came.contains(id));
         if gone || (idle && first) {
             self.page_advance(None, now);
@@ -462,6 +453,10 @@ impl App {
                 .sessions
                 .iter()
                 .filter(|s| {
+                    // One the owner wrote to stays while that is not sent.
+                    if self.session_out(&s.info.session_id) {
+                        return true;
+                    }
                     // With no project all of them: each has its own level and care to set.
                     let group = super::super::model::state_group(&s.info);
                     (key.1.is_empty() || group == super::super::model::Group::Working)
@@ -470,9 +465,43 @@ impl App {
                             .iter()
                             .any(|i| i.session_id == s.info.session_id)
                 })
-                .map(|s| Sel::Session(s.info.session_id.clone()))
+                .map(|s| s.info.session_id.clone())
+                .chain(self.sessions_gone(&key))
+                .map(Sel::Session)
                 .collect(),
         }
+    }
+
+    /// Whether the owner has words for session `id` that are not with it yet.
+    fn session_out(&self, id: &str) -> bool {
+        let st = &self.assistant;
+        st.says.get(id).is_some_and(|id| {
+            let out = |a: &Answered| !matches!(a.way, Way::Sent { .. });
+            st.has_words(*id) || st.returned.contains_key(id) || st.answer_of(*id).is_some_and(out)
+        })
+    }
+
+    /// The sessions of project `key` that are no longer in the fleet and have such words.
+    fn sessions_gone(&self, key: &Key) -> Vec<String> {
+        let mut gone: Vec<String> = (self.assistant.says.iter())
+            .filter(|(sid, id)| {
+                self.say_item_of(**id)
+                    .is_some_and(|i| i.profile == key.0 && i.project == key.1)
+                    && self.assistant_session(sid).is_none()
+                    && self.session_out(sid)
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        gone.sort();
+        gone
+    }
+
+    /// The item that stands for a session the owner wrote to.
+    fn say_item_of(&self, id: i64) -> Option<&AItem> {
+        let st = &self.assistant;
+        (st.replies.get(&id).map(|r| &*r.item))
+            .or_else(|| st.answer_of(id).map(|a| &*a.item))
+            .or_else(|| st.returned.get(&id).map(|r| &*r.item))
     }
 
     /// Where the cursor can rest, in the order they show.
@@ -495,7 +524,7 @@ impl App {
     }
 
     /// The item under the page's cursor, as the lists have it or as last seen.
-    fn page_item(&self, id: i64) -> Option<AItem> {
+    pub(super) fn page_item(&self, id: i64) -> Option<AItem> {
         let st = &self.assistant;
         if st.card.as_ref().is_some_and(|c| c.id == id) {
             if let Some(i) = st.card_item() {
@@ -507,6 +536,7 @@ impl App {
             .or_else(|| st.page.as_ref()?.items.get(&id).cloned())
             .or_else(|| st.returned.get(&id).map(|r| (*r.item).clone()))
             .or_else(|| st.answer_of(id).map(|a| (*a.item).clone()))
+            .or_else(|| st.replies.get(&id).map(|r| (*r.item).clone()))
     }
 
     /// The PR `b` opens for a decision: the one to look at first, else the one its summary
@@ -532,13 +562,27 @@ impl App {
 
     // -- the cursor --
 
-    /// Put the cursor on `sel`. The line holds what came back for it, else nothing. `landed`:
-    /// it moved by itself just now, so `tab` and `enter` wait, and words that came back wait
-    /// for `tab`: they are never one held key away from going again.
-    /// `landed`: when it lands there by itself; `None` for a move of the owner's own, which ends
-    /// the wait of the keys that act at once.
+    /// Put the cursor on `sel`. What was given at the decision it leaves stays there. `landed`: when
+    /// it lands there by itself, so `tab` and `enter` wait, and answers that came back wait for
+    /// `tab`: they are never one held key away from going again. `None` for a move of the
+    /// owner's own, which ends the wait of the keys that act at once.
     fn page_land(&mut self, sel: Option<Sel>, landed: Option<Instant>) {
         let st = &mut self.assistant;
+        // Answers that came back and are as they were wait for `tab` again.
+        if let Some(id) = st.here() {
+            let as_sent = st.returned.get(&id).map(|r| &r.words.text);
+            let now = st.replies.get(&id).map(Reply::text);
+            if now
+                .as_ref()
+                .is_some_and(|t| t.is_empty() || Some(t) == as_sent)
+                && !st.replies.get(&id).is_some_and(|r| !r.gone.is_empty())
+            {
+                st.replies.remove(&id);
+            }
+        }
+        st.field = None;
+        st.leaving = false;
+        st.enter_after = None;
         let Some(p) = st.page.as_mut() else {
             return;
         };
@@ -560,53 +604,22 @@ impl App {
             p.items.extend(listed.map(|i| (*id, i.clone())));
         }
         p.cursor.clone_from(&sel);
-        p.scroll = 0;
+        p.scroll = None;
         if let Some(mut old) = st.card.take() {
-            old.typing = false;
-            old.agreed = None;
-            old.agreed_confirm = None;
-            old.picks = Picks::default();
             old.scroll = 0;
             old.full = false;
             p.read.insert(old.id, old);
         }
-        st.draft.clear();
-        let Some(Sel::Item(id)) = sel else {
-            return;
-        };
-        let mut card = p.read.remove(&id).unwrap_or_else(|| Card::new(id, false));
-        card.full = false;
-        card.opened = landed;
-        card.since = Instant::now();
-        st.card = Some(card);
-        if landed.is_none() {
-            self.page_words_back();
+        if let Some(Sel::Item(id)) = sel {
+            let mut card = p.read.remove(&id).unwrap_or_else(|| Card::new(id));
+            card.full = false;
+            card.opened = landed;
+            card.since = Instant::now();
+            st.card = Some(card);
         }
-    }
-
-    /// The words that came back for the open decision go on its line, with what the card's risk
-    /// check knew of them. Whether there were any.
-    fn page_words_back(&mut self) -> bool {
-        let st = &mut self.assistant;
-        let Some(card) = st.card.as_mut() else {
-            return false;
-        };
-        let Some(r) = st.returned.get(&card.id) else {
-            return false;
-        };
-        st.draft.set(&r.words.text);
-        card.agreed.clone_from(&r.words.agreed);
-        card.agreed_confirm.clone_from(&r.words.agreed_confirm);
-        card.picks = r.words.picks.clone().done();
-        true
-    }
-
-    /// The words that came back for the open decision and wait for `tab`.
-    pub(super) fn page_waiting_words(&self) -> Option<&str> {
-        let st = &self.assistant;
-        let id = st.card.as_ref().filter(|c| !c.full)?.id;
-        let r = st.returned.get(&id).filter(|_| st.draft.is_empty())?;
-        Some(r.words.text.as_str())
+        if let Some(id) = st.here().filter(|_| landed.is_none()) {
+            st.take_up(id);
+        }
     }
 
     /// The cursor moved on by itself: keys that act at once wait.
@@ -677,54 +690,8 @@ impl App {
         }
     }
 
-    /// Whether the line holds words of the owner's own: never dropped by a move.
-    fn own_words(&self) -> bool {
-        let st = &self.assistant;
-        if st.draft.is_empty() || st.returned_on_line() {
-            return false;
-        }
-        !self.supplied()
-    }
-
-    /// Whether the line holds a reply the card put there (agreed, or picked), unchanged.
-    fn supplied(&self) -> bool {
-        let st = &self.assistant;
-        let Some(card) = &st.card else {
-            return false;
-        };
-        let draft = st.draft.text.as_str();
-        if draft.is_empty() {
-            return false;
-        }
-        if card.agreed_on(draft) {
-            return true;
-        }
-        let Some(i) = st.card_item() else {
-            return false;
-        };
-        let b = self.card_brief().map(|(_, b)| b);
-        is_a_pick(&i, card.peek.as_ref(), draft)
-            || st
-                .card_picks(&i, self.assistant_open_of(&i).as_ref(), b.as_ref())
-                .0
-                .iter()
-                .any(|a| answer_key(a) == answer_key(draft))
-    }
-
-    /// Stop for words of the owner's own on the line; says how to go on. Whether it stopped.
-    fn page_words_first(&mut self, now: Instant) -> bool {
-        let own = self.own_words();
-        if own {
-            self.set_status("enter to send or esc to clear first", false, now);
-        }
-        own
-    }
-
     /// `↑`, `↓` and the wheel.
-    pub(super) fn page_move(&mut self, delta: isize, now: Instant) {
-        if self.page_words_first(now) {
-            return;
-        }
+    pub(super) fn page_move(&mut self, delta: isize) {
         let stops = self.page_stops();
         if stops.is_empty() {
             return;
@@ -746,41 +713,58 @@ impl App {
         }
     }
 
-    /// The wheel: it never takes a reply off the line, nor says anything.
-    pub(super) fn page_wheel(&mut self, delta: isize, now: Instant) {
+    /// The wheel: not while something is typed or asked.
+    pub(super) fn page_wheel(&mut self, delta: isize) {
         let st = &self.assistant;
-        let busy = st.confirm.is_some() || st.picker.is_some() || st.compose.is_some();
-        if busy || (!st.draft.is_empty() && !st.returned_on_line()) {
-            return;
+        if st.confirm.is_none() && st.picker.is_none() && !st.writing() {
+            self.page_move(delta);
         }
-        self.page_move(delta, now);
+    }
+
+    /// Scroll a decision taller than the screen by `by` lines, or screens (`pages`). Whether there
+    /// was any to scroll.
+    pub(super) fn page_scroll(&mut self, by: isize, pages: bool, now: Instant) -> bool {
+        // As much as shows now.
+        let d = self.assistant_page(self.width as usize, self.page + 1, self.wall_ms(), now);
+        let by = if pages { by * d.step as isize } else { by };
+        let to = (d.at as isize).saturating_add(by).clamp(0, d.over as isize) as usize;
+        let Some(p) = self.assistant.page.as_mut().filter(|_| to != d.at) else {
+            return false;
+        };
+        p.scroll = Some(to);
+        true
+    }
+
+    /// The page follows what the keys act on again, wherever the owner scrolled it.
+    pub(super) fn page_follow(&mut self) {
+        if let Some(p) = self.assistant.page.as_mut() {
+            p.scroll = None;
+        }
+    }
+
+    /// The arrows while y/n is asked: all of what goes out can be read.
+    pub(super) fn asked_scroll(&mut self, by: isize, pages: bool, now: Instant) {
+        if self.assistant.card_open() {
+            let step = if pages { self.page.max(1) as isize } else { 1 };
+            self.card_scroll(by * step);
+        } else {
+            self.page_scroll(by, pages, now);
+        }
     }
 
     /// `pgup` and `pgdn`: through a decision taller than the screen, else several rows on.
     fn page_page(&mut self, down: bool, now: Instant) {
-        let over = self
-            .assistant_page(self.width as usize, self.page + 1, self.wall_ms(), now)
-            .over;
-        let step = self.page.max(1);
-        if let Some(p) = self.assistant.page.as_mut().filter(|_| over > 0) {
-            if down && p.scroll < over {
-                p.scroll = (p.scroll + step).min(over);
-                return;
-            }
-            if !down && p.scroll > 0 {
-                p.scroll = p.scroll.saturating_sub(step);
-                return;
-            }
+        if !self.page_scroll(if down { 1 } else { -1 }, true, now) {
+            self.page_move(if down { 5 } else { -5 });
         }
-        self.page_move(if down { 5 } else { -5 }, now);
     }
 
-    /// An answer came back to a decision of the page. The cursor and the reply line stay as
-    /// they are, but where the cursor is on that decision (or nowhere) with an empty line.
+    /// An answer came back to a decision of the page. The cursor stays as it is, but where it is
+    /// on that decision (or nowhere) with nothing given there.
     pub(super) fn page_came_back(&mut self, id: i64, now: Instant) {
         let st = &self.assistant;
         let cursor = st.page.as_ref().and_then(|p| p.cursor.clone());
-        let idle = st.draft.is_empty() && !st.writing() && !st.confirming();
+        let idle = st.reply().is_none() && !st.writing() && !st.confirming();
         if idle && (cursor.is_none() || cursor == Some(Sel::Item(id))) {
             self.page_land(Some(Sel::Item(id)), Some(now));
         }
@@ -804,9 +788,6 @@ impl App {
             return;
         }
         let at = st.page.as_ref().and_then(|p| p.cursor.as_ref()) == Some(&sel);
-        if !at && self.page_words_first(now) {
-            return;
-        }
         if let Sel::Section(s) = sel {
             self.page_toggle(s);
         }
@@ -825,11 +806,11 @@ impl App {
 
     // -- the keys --
 
-    /// Whether the page's line can be written on: it is a decision, or one already answered
-    /// (more words for its session).
+    /// Whether the owner can write where the cursor is: a decision, one already answered (more
+    /// words for its session), or a session.
     pub fn page_can_write(&self) -> bool {
         let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
-            return false;
+            return self.session_can_say();
         };
         match self.page_stand(id) {
             Stand::Open | Stand::Returned | Stand::Theirs => true,
@@ -866,24 +847,20 @@ impl App {
             return Action::None;
         }
         if self.assistant.writing() {
-            return self.page_writing_key(key, now);
+            return self.say_key(key, now);
         }
         match key.code {
             KeyCode::Esc if self.help => self.help = false,
-            KeyCode::Esc if !self.assistant.draft.is_empty() => self.page_clear_line(),
+            KeyCode::Esc if self.reply_esc(now) => {}
             KeyCode::Esc => self.close_page(),
-            KeyCode::Left if key.modifiers.is_empty() => {
-                if !self.page_words_first(now) {
-                    self.close_page();
-                }
-            }
+            KeyCode::Left if key.modifiers.is_empty() => self.close_page(),
             KeyCode::Right if key.modifiers.is_empty() => return self.page_deeper(now),
-            KeyCode::Up if key.modifiers.is_empty() => self.page_move(-1, now),
-            KeyCode::Down if key.modifiers.is_empty() => self.page_move(1, now),
+            KeyCode::Up if key.modifiers.is_empty() => self.page_move(-1),
+            KeyCode::Down if key.modifiers.is_empty() => self.page_move(1),
             KeyCode::PageUp => self.page_page(false, now),
             KeyCode::PageDown => self.page_page(true, now),
-            KeyCode::Home => self.page_move(isize::MIN / 2, now),
-            KeyCode::End => self.page_move(isize::MAX / 2, now),
+            KeyCode::Home => self.page_move(isize::MIN / 2),
+            KeyCode::End => self.page_move(isize::MAX / 2),
             KeyCode::Backspace => self.part_back(),
             KeyCode::Tab => return self.page_agree(now),
             KeyCode::Enter => return self.page_send(now),
@@ -893,61 +870,9 @@ impl App {
         Action::None
     }
 
-    fn page_writing_key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        if let Some(a) = self.newline_or_paste(key) {
-            return a;
-        }
-        if self.arrow_in_text(key) {
-            return Action::None;
-        }
-        match key.code {
-            KeyCode::Esc => {
-                // A reply the card put there comes back off the line; the owner's words stay.
-                if self.supplied()
-                    && !self.assistant.returned_on_line()
-                    && !self.assistant.building()
-                {
-                    self.assistant.draft.clear();
-                    if let Some(c) = self.assistant.card.as_mut() {
-                        c.agreed = None;
-                        c.agreed_confirm = None;
-                    }
-                }
-                self.assistant.card_reads();
-            }
-            KeyCode::Tab => return self.page_agree(now),
-            KeyCode::Enter => return self.page_send(now),
-            KeyCode::Up if key.modifiers.is_empty() => self.page_move(-1, now),
-            KeyCode::Down if key.modifiers.is_empty() => self.page_move(1, now),
-            KeyCode::PageUp => self.page_page(false, now),
-            KeyCode::PageDown => self.page_page(true, now),
-            _ => return self.edit_key(key).unwrap_or(Action::None),
-        }
-        Action::None
-    }
-
-    /// Clear the line: words that came back are given up with it.
-    pub(super) fn page_clear_line(&mut self) {
-        let st = &mut self.assistant;
-        if st.returned_on_line() {
-            if let Some(id) = st.card.as_ref().map(|c| c.id) {
-                st.returned.remove(&id);
-            }
-        }
-        st.draft.clear();
-        st.drop_picks();
-        if let Some(c) = st.card.as_mut() {
-            c.agreed = None;
-            c.agreed_confirm = None;
-        }
-    }
-
     /// `→`: one step in. A section opens or closes, a decision shows its card, a working
     /// session opens.
     fn page_deeper(&mut self, now: Instant) -> Action {
-        if self.page_words_first(now) {
-            return Action::None;
-        }
         match self.assistant.page.as_ref().and_then(|p| p.cursor.clone()) {
             Some(Sel::Section(s)) => self.page_toggle(s),
             Some(Sel::Session(id)) => return self.open_session(&id, now),
@@ -958,9 +883,8 @@ impl App {
                 }
                 let st = &mut self.assistant;
                 st.hurry();
-                st.draft.clear();
                 // The card reads its session again: the page's reading may be old.
-                let mut card = Card::new(id, false);
+                let mut card = Card::new(id);
                 card.full = true;
                 card.opened = Some(now);
                 st.card = Some(card);
@@ -991,9 +915,6 @@ impl App {
             'c' => return self.assistant_care(now),
             'u' => return self.page_undo(now),
             'o' => {
-                if self.page_words_first(now) {
-                    return Action::None;
-                }
                 let session = match cursor {
                     Some(Sel::Session(id)) => Some(id),
                     Some(Sel::Item(id)) => self.page_item(id).map(|i| i.session_id),
@@ -1009,9 +930,7 @@ impl App {
             }
             ' ' | 'r' => {
                 if self.page_can_write() {
-                    if let Some(c) = self.assistant.card.as_mut() {
-                        c.typing = true;
-                    }
+                    self.say_open();
                 } else {
                     self.set_status(self.page_no_write(), false, now);
                 }
@@ -1064,27 +983,27 @@ impl App {
             Some(Stand::Answered(a)) if a.way == Way::Sending => "the answer is on its way",
             Some(Stand::Answered(_)) => "answered: space says more",
             Some(_) => "this one is no longer open",
+            None if self.assistant.here().is_some() => "u takes the words back first",
             None => "pick a decision first",
         }
     }
 
-    /// `u`: the newest held answer back on its line, else the last `x`, else undo a sent reply.
+    /// `u`: the newest held answer back at its questions, else the last `x`, else undo a sent reply.
     fn page_undo(&mut self, now: Instant) -> Action {
         if self.assistant_holding() {
-            if self.page_words_first(now) {
-                return Action::None;
-            }
             if let Some(a) = self.assistant_take_back() {
                 let id = a.item.id;
-                self.page_land(Some(Sel::Item(id)), None);
-                let st = &mut self.assistant;
-                st.draft.set(&a.words.text);
-                if let Some(c) = st.card.as_mut() {
-                    c.typing = a.words.picks.is_empty();
-                    c.agreed = a.words.agreed;
-                    c.agreed_confirm = a.words.agreed_confirm;
-                    c.picks = a.words.picks.done();
-                }
+                let sel = if id < 0 {
+                    if let Some(p) = self.assistant.page.as_mut() {
+                        p.open.insert(Section::Working);
+                    }
+                    Sel::Session(a.item.session_id.clone())
+                } else {
+                    Sel::Item(id)
+                };
+                self.page_land(Some(sel), None);
+                // Every answer at its question, as it was.
+                self.assistant.replies.insert(id, a.words.reply.done());
             }
             return Action::None;
         }
@@ -1112,7 +1031,7 @@ impl App {
         self.help = false;
         let stops = self.page_stops();
         self.assistant.off.insert(id, self.assistant.asked);
-        self.assistant.returned.remove(&id);
+        self.assistant.forget(id);
         let decision = self.assistant.page_has(id);
         if let Some(p) = self.assistant.page.as_mut() {
             p.off.insert(id);
@@ -1143,15 +1062,14 @@ impl App {
         if self.page_dropped(true, now) {
             return Action::None;
         }
+        let waiting = self.assistant.waiting(id).is_some();
         match self.page_stand(id) {
             Stand::Open | Stand::Theirs => {}
-            Stand::Returned => {
-                let back = self.assistant.draft.is_empty() && self.page_words_back();
-                if back && !self.assistant.building() {
-                    self.card_start_writing();
-                }
+            Stand::Returned if waiting => {
+                self.assistant.take_up(id);
                 return Action::None;
             }
+            Stand::Returned if self.page_can_agree() => {}
             _ => return Action::None,
         }
         // What isn't a reply is done at once.
@@ -1171,16 +1089,17 @@ impl App {
         action
     }
 
-    /// `enter`: send the line, after its y/n where the card would ask one, and then held for
-    /// a few seconds. With nothing left it goes to the next project. An empty line does nothing.
-    fn page_send(&mut self, now: Instant) -> Action {
+    /// `enter`: send what is given, after its y/n where the card would ask one, and then held for
+    /// a few seconds. With nothing left it goes to the next project. With nothing given it does
+    /// nothing.
+    pub(super) fn page_send(&mut self, now: Instant) -> Action {
         if self.page_dropped(false, now) {
             return Action::None;
         }
-        if self.part_unfinished(now) {
+        if self.enter_too_soon(now) || !self.reply_ready(now) {
             return Action::None;
         }
-        let text = self.assistant.draft.text.trim().to_owned();
+        let text = self.assistant.reply_text();
         if text.is_empty() {
             if self.page_open_ids().is_empty() {
                 // Leaving sends what is held: not by the key that gave it, held down.
@@ -1196,8 +1115,9 @@ impl App {
             }
             let picks = self.page_pick_keys();
             let mut say: Vec<String> = Vec::new();
-            if self.page_waiting_words().is_some() {
-                say.push("tab puts your words back".into());
+            let back = |id| self.assistant.waiting(id).is_some();
+            if self.assistant.here().is_some_and(back) {
+                say.push("tab your answers again".into());
             } else if self.page_can_agree() {
                 say.push("tab agrees".into());
             }
@@ -1208,9 +1128,16 @@ impl App {
             self.set_status(say.join(" · "), false, now);
             return Action::None;
         }
-        let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
+        let Some(id) = self.assistant.here() else {
             return Action::None;
         };
+        if id < 0 {
+            // To a session that asked nothing: never screened.
+            if let Some(i) = self.say_item_of(id).cloned() {
+                self.page_hold(i, text, false, now);
+            }
+            return Action::None;
+        }
         if let Stand::Answered(a) = self.page_stand(id) {
             // More words for a session already answered: the owner's own, so never screened.
             if matches!(a.way, Way::Sent { .. }) {
@@ -1230,19 +1157,21 @@ impl App {
             .filter(|i| i.resolution.is_none())
         else {
             self.set_status(
-                "no longer open, nothing sent: o opens the session, esc clears the words",
+                "no longer open, nothing sent: o opens the session, ctrl+c clears the words",
                 true,
                 now,
             );
             return Action::None;
         };
         let force = returned.as_ref().is_some_and(|r| r.force);
-        let asks = self.card_send_asks(&i);
+        let asks = self.send_asks();
         if !force && asks.is_none() {
             self.page_hold(i, text, false, now);
             return Action::None;
         }
         let reason = returned.map(|r| r.reason).unwrap_or_default();
+        self.assistant.field = None;
+        self.page_follow();
         self.assistant.confirm = Some(Confirm {
             id,
             label: i.name.clone(),
@@ -1255,7 +1184,6 @@ impl App {
             reason,
             force,
             fingerprint: i.fingerprint,
-            at: 0,
         });
         Action::None
     }
@@ -1263,7 +1191,12 @@ impl App {
     /// Hold an answer from the page, and go on.
     pub(super) fn page_hold(&mut self, item: AItem, text: String, force: bool, now: Instant) {
         let id = item.id;
-        let words = self.card_words(text);
+        let words = self.reply_words(&item, text);
+        if id < 0 {
+            // The session's row says it, and the cursor stays there.
+            self.assistant_give(item, words, force, true, now);
+            return;
+        }
         if let Some(p) = self.assistant.page.as_mut() {
             // An answered row of a section keeps its line among the decisions.
             if !p.order.contains(&id) {
@@ -1275,36 +1208,25 @@ impl App {
         self.page_advance(Some(id), now);
     }
 
-    /// `text` with what the open card knows of it.
-    pub(super) fn card_words(&self, text: String) -> Words {
-        let card = self.assistant.card.as_ref();
-        Words {
-            agreed: card.and_then(|c| c.agreed.clone()).filter(|a| *a == text),
-            agreed_confirm: card
-                .filter(|c| c.agreed_on(&text))
-                .and_then(|c| c.agreed_confirm.clone()),
-            picks: card
-                .filter(|c| c.agreed_on(&text))
-                .map(|c| c.picks.clone())
-                .unwrap_or_default(),
-            text,
-        }
-    }
-
-    // -- what the line and the footer say --
+    // -- what the footer says --
 
     fn page_can_agree(&self) -> bool {
         let st = &self.assistant;
-        (st.draft.is_empty() || st.building())
-            && st
-                .card
-                .as_ref()
-                .is_some_and(|c| matches!(self.page_stand(c.id), Stand::Open | Stand::Theirs))
-            && self.card_brief().is_some_and(|(_, b)| {
-                let picks = st.card.as_ref().map(|c| &c.picks);
-                let settled = picks.is_some_and(Picks::settled);
-                !settled && b.acts(picks.map_or(0, |p| p.at))
-            })
+        let Some((id, (i, b))) = st.here().zip(self.card_brief()) else {
+            return false;
+        };
+        let open = match self.page_stand(id) {
+            Stand::Open | Stand::Theirs => true,
+            Stand::Returned => {
+                i.resolution.is_none() && st.returned.get(&id).is_some_and(|r| !r.more)
+            }
+            _ => false,
+        };
+        let at = match self.part_marked() {
+            Some((at, _)) => Some(at),
+            None => st.reply().is_none().then_some(0),
+        };
+        open && st.waiting(id).is_none() && at.is_some_and(|at| b.acts(at))
     }
 
     /// `1-3`, when numbers pick an answer here.
@@ -1315,11 +1237,7 @@ impl App {
         }
         let (i, b) = self.card_brief()?;
         if matches!(b.rec, Rec::Parts) {
-            let picks = &self.assistant.card.as_ref()?.picks;
-            if picks.settled() {
-                return None;
-            }
-            let at = picks.at;
+            let at = self.shown_of(&i, &b).reply.at;
             return Some(format!("1-{}", b.parts.get(at)?.options.len()));
         }
         let open = self.assistant_open_of(&i);
@@ -1363,49 +1281,20 @@ impl App {
             Some(Sel::Item(id)) => {
                 let stand = self.page_stand(*id);
                 let live = matches!(stand, Stand::Open | Stand::Returned | Stand::Theirs);
-                let parts = if live {
-                    self.part_keys(wide)
-                } else {
-                    Vec::new()
-                };
-                let asks = !parts.is_empty() && (st.draft.is_empty() || st.building());
-                if asks {
-                    let done = st.card.as_ref().is_some_and(|c| c.picks.full());
-                    let has = if wide { "includes " } else { "" };
-                    match self.guesses_on_line() {
-                        0 => {}
-                        1 => add(&format!("{has}1 guess"), 0),
-                        n => add(&format!("{has}{n} guesses"), 0),
+                let given = st.reply().is_some();
+                if live {
+                    for (k, d) in self.giving_keys(wide) {
+                        add(&k, d);
                     }
-                    if done {
-                        add("enter send", 0);
+                } else if st.reply().is_some_and(Reply::has_words) {
+                    if self.page_can_write() {
+                        add(&format!("enter send to {}", self.say_name(*id)), 0);
+                        add("space edit", 1);
                     }
-                    if self.page_waiting_words().is_some() {
-                        add("tab your words", 0);
-                    }
-                    for k in &parts {
-                        add(k, 0);
-                    }
-                    if !st.draft.is_empty() {
-                        add("esc clear", 1);
-                    }
-                } else if !st.draft.is_empty() {
-                    add("enter send", 0);
-                    add("esc clear", 0);
-                } else if live {
-                    if self.page_waiting_words().is_some() {
-                        add("tab your words", 0);
-                    }
-                    if self.page_can_agree() {
-                        add("tab agree", 0);
-                    }
-                    if let Some(p) = self.page_pick_keys() {
-                        add(&format!("{p} pick"), 0);
-                    }
+                    add("ctrl+c clear", 0);
                 }
                 if live {
                     // Going back a question, clearing them and what to look at stay longest.
-                    add("space write", if asks { 3 } else { 0 });
                     if let Some((i, b)) = self.card_brief() {
                         if let Some(p) = self.page_pr(&i, &b) {
                             if wide {
@@ -1423,20 +1312,19 @@ impl App {
                             add("w wrong", 3);
                         }
                     }
-                    add("→ card", if asks { 4 } else { 1 });
-                } else if self.page_can_write() {
+                    add("→ card", if given { 4 } else { 1 });
+                } else if self.page_can_write() && !given {
                     add("↑↓ move", 1);
                     add("space say more", 0);
                 }
-                let asks = live && !self.part_keys(wide).is_empty();
                 if wide || !live {
-                    add("o session", if asks { 5 } else { 3 });
+                    add("o session", if given { 5 } else { 3 });
                 }
                 if holding {
                     add("u take back", 0);
                 }
-                if live && wide && !matches!(stand, Stand::Theirs) {
-                    add("x off the list", if asks { 6 } else { 4 });
+                if live && wide && !given && !matches!(stand, Stand::Theirs) {
+                    add("x off the list", 4);
                 }
             }
             Some(Sel::Section(_)) => {
@@ -1448,6 +1336,15 @@ impl App {
                 }
             }
             Some(Sel::Session(_)) => {
+                match st.here().filter(|_| st.reply().is_some()) {
+                    Some(id) => {
+                        add(&format!("enter send to {}", self.say_name(id)), 0);
+                        add("space edit", 1);
+                        add("ctrl+c clear", 0);
+                    }
+                    None if self.page_can_write() => add("space write", 0),
+                    None => {}
+                }
                 add("→ session", 0);
                 add("↑↓ move", 1);
                 add("L level", 2);
@@ -1465,13 +1362,214 @@ impl App {
         fit_keys(keys, width.saturating_sub(3))
     }
 
-    /// The reply line while it is empty, when there is nothing to agree to: the page's own
-    /// lines say what the keys do.
-    pub(super) fn page_placeholder(&self) -> String {
-        match &self.assistant.confirm {
-            Some(c) => one_line(&c.text),
-            None => String::new(),
+    /// Who the owner's words for `id` go to, in a footer.
+    fn say_name(&self, id: i64) -> String {
+        let name = self.page_item(id).map(|i| one_line(&i.name));
+        let name = name.filter(|n| !n.is_empty());
+        clip(&name.unwrap_or_else(|| "the session".into()), 32)
+    }
+
+    /// The keys that give and send the open decision's answers, for the page's footer and the
+    /// card's: what `enter` does now comes first.
+    pub(super) fn giving_keys(&self, wide: bool) -> Vec<(String, u8)> {
+        let st = &self.assistant;
+        let mut out: Vec<(String, u8)> = Vec::new();
+        let Some(id) = st.here() else {
+            return out;
+        };
+        let mut add = |k: String, drop: u8| out.push((k, drop));
+        if st.waiting(id).is_some() {
+            add("tab your answers again".into(), 0);
+            return out;
         }
+        let back = st.returned.contains_key(&id);
+        let send = if back {
+            "enter send again"
+        } else {
+            "enter send"
+        }
+        .to_owned();
+        let r = st.reply();
+        let clear = |r: &Reply| {
+            // `esc` never clears a word of the owner's.
+            let key = if back || !r.has_picks() {
+                "ctrl+c"
+            } else {
+                "esc"
+            };
+            format!("{key} clear")
+        };
+        if let Some((at, b)) = self.part_marked() {
+            let Some(p) = b.parts.get(at) else {
+                add(send, 0);
+                let what = if wide { "change an answer" } else { "change" };
+                add(format!("backspace {what}"), 0);
+                out.extend(r.map(|r| (clear(r), 0)));
+                return out;
+            };
+            let n = p.options.len();
+            let r = r.filter(|r| r.given(at) || !r.is_empty());
+            match r.filter(|r| r.given(at)) {
+                Some(r) => {
+                    let next = || "enter next question".to_owned();
+                    add(if r.full() { send } else { next() }, 0);
+                    if r.typed(at).is_some() {
+                        add("space edit".into(), 1);
+                    } else {
+                        add(format!("1-{n} pick another"), 0);
+                        add("space write".into(), 3);
+                    }
+                }
+                None => {
+                    if r.is_some_and(Reply::has_typed) {
+                        add(without(&self.questions_left(), wide), 0);
+                    }
+                    if p.pick.is_some() {
+                        add("tab agree".into(), 0);
+                    }
+                    add(
+                        match wide {
+                            true => format!("1-{n} answer question {}", at + 1),
+                            false => format!("1-{n} pick"),
+                        },
+                        0,
+                    );
+                    add("space write".into(), if r.is_some() { 3 } else { 0 });
+                }
+            }
+            if at > 0 {
+                add(
+                    match wide {
+                        true => format!("backspace question {at}"),
+                        false => "backspace back".into(),
+                    },
+                    0,
+                );
+            }
+            if let Some(r) = r {
+                add(clear(r), 1);
+            }
+            return out;
+        }
+        let picks = self.page_pick_keys();
+        match r {
+            Some(r) if r.typed(0).is_some() => {
+                add(send, 0);
+                add("space edit".into(), 1);
+                add("ctrl+c clear".into(), 0);
+            }
+            Some(r) => {
+                if r.has_picks() {
+                    add(send, 0);
+                }
+                if let Some(p) = picks {
+                    add(format!("{p} pick another"), 0);
+                }
+                add("space write".into(), 0);
+                add(clear(r), 0);
+            }
+            None => {
+                if self.page_can_agree() {
+                    add("tab agree".into(), 0);
+                }
+                if let Some(p) = picks {
+                    add(format!("{p} pick"), 0);
+                }
+                add("space write".into(), 0);
+            }
+        }
+        out
+    }
+
+    /// The footer while words are typed: every other key is text.
+    pub(super) fn writing_footer(&self, width: usize) -> String {
+        let st = &self.assistant;
+        let Some(id) = st.here() else {
+            return String::new();
+        };
+        let Some(r) = st.replies.get(&id) else {
+            return String::new();
+        };
+        let more = (0..r.words.len()).any(|n| n != r.at && !r.given(n));
+        let to_session =
+            id < 0 || st.answer_of(id).is_some() || st.returned.get(&id).is_some_and(|r| r.more);
+        let enter = if more {
+            "enter next question".to_owned()
+        } else if to_session {
+            format!("enter send to {}", self.say_name(id))
+        } else if st.returned.contains_key(&id) {
+            "enter send again".into()
+        } else {
+            "enter send".into()
+        };
+        let keys = vec![
+            (enter, 0),
+            ("shift+enter new line".into(), 1),
+            ("esc stop writing".into(), 0),
+            ("ctrl+c clear".into(), 0),
+        ];
+        fit_keys(keys, width.saturating_sub(3))
+    }
+
+    /// The card's footer: the keys that answer, then its own.
+    pub(super) fn card_footer(&self, width: usize) -> String {
+        let wide = width >= WIDE;
+        let given = self.assistant.reply().is_some();
+        let mut keys: Vec<(String, u8)> = Vec::new();
+        if let Some(i) = self.assistant.card_item() {
+            let open = self.assistant_open_of(&i);
+            let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
+            let take = if self.assistant.driving.contains(&i.session_id) {
+                "t hand back"
+            } else {
+                "t take over"
+            };
+            if sent_and_open(&i) {
+                if !given {
+                    add("tab keep", 0);
+                }
+                add("u undo", 0);
+                add("w wrong", 0);
+            } else if i.stall == "permission" && !given {
+                // Allowed or denied in the session: opening it leads.
+                add("tab open", 0);
+                add("space write", 0);
+            }
+            let answers = !(keys.iter().any(|(k, _)| k == "tab open"));
+            if answers {
+                let own = self.giving_keys(wide);
+                let review = sent_and_open(&i) && !given;
+                keys.extend(
+                    own.into_iter()
+                        .filter(|(k, _)| !review || k.starts_with("space")),
+                );
+            }
+            let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
+            if !given && open.is_some_and(|o| o.url().is_some()) && !sent_and_open(&i) {
+                add("b open PR", 3);
+            }
+            if answers {
+                add("→ open", if given { 2 } else { 0 });
+            }
+            add(take, 5);
+            let watched = self.assistant_level_of(&i) == Level::Watch && !i.project.is_empty();
+            if watched && answers && !given && !sent_and_open(&i) {
+                // The level line points here: raising the project gets the judge's brief.
+                add("l level", 1);
+            }
+            if !sent_and_open(&i) {
+                if reviewable(&i) {
+                    add("k right", 2);
+                    add("w wrong", 2);
+                }
+                if !SENT_KINDS.contains(&i.kind.as_str()) && !given {
+                    add("x off the list", 4);
+                }
+            }
+        }
+        keys.push(("← back".into(), 0));
+        keys.push((if wide { "? keys" } else { "?" }.into(), 0));
+        fit_keys(keys, width.saturating_sub(3))
     }
 
     // -- the screen --
@@ -1484,11 +1582,7 @@ impl App {
         now_ms: u64,
         now: Instant,
     ) -> Drawn {
-        let width = if width >= SIDE_FROM {
-            PAGE_WIDTH
-        } else {
-            width.min(CARD_WIDTH)
-        };
+        let width = page_width(width);
         let mut d = Drawn::default();
         let Some(p) = &self.assistant.page else {
             return d;
@@ -1517,7 +1611,9 @@ impl App {
                 .sum();
             // The answers on the line are read against the facts: the decisions around the open
             // one go before those.
-            let more = |r: &(Room, Drawn)| self.assistant.building() && r.0.open != room.open;
+            // While y/n is asked, its facts go before a line of what goes out.
+            let read = self.assistant.reply().is_some() && !self.assistant.confirming();
+            let more = |r: &(Room, Drawn)| read && r.0.open != room.open;
             if scrolls.as_ref().is_some_and(more) {
                 break;
             }
@@ -1560,7 +1656,14 @@ impl App {
         let tall = |b: &[Block]| b.iter().map(|b| b.out.len()).sum::<usize>();
         let less = room.saturating_sub(1).max(1);
         let long = blocks.get(at).map_or(0, |b| b.out.len());
-        let top = tall(&blocks[..=at]) <= room || (at == 0 && p.scroll == 0);
+        // Not scrolled by the owner: what the keys act on is in sight.
+        let keep = blocks.get(at).and_then(|b| b.out.in_sight(less));
+        let wanted = match (p.scroll, keep) {
+            (Some(scroll), _) => scroll,
+            (None, Some((_, end))) if end > less => end - less,
+            _ => 0,
+        };
+        let top = tall(&blocks[..=at]) <= room || (at == 0 && wanted == 0);
         let room = if top { room } else { less };
         let mut from = 0;
         while from < at && tall(&blocks[from..=at]) > room {
@@ -1580,11 +1683,9 @@ impl App {
         } else {
             0
         };
-        let mut scroll = p.scroll.min(over);
-        // Not scrolled by the owner: the question the keys answer is in sight.
-        if let (0, Some((_, end))) = (scroll, blocks.get(at).and_then(|b| b.keep)) {
-            scroll = end.saturating_sub(less).min(over);
-        }
+        let scroll = wanted.min(over);
+        d.at = scroll;
+        d.step = less.saturating_sub(1).max(1);
         let above = count(&blocks[..from]);
         if above > 0 {
             d.line(mark(format!("↑ {above} above")), None);
@@ -1601,6 +1702,9 @@ impl App {
                     l.line = l.line.saturating_sub(scroll);
                     keep
                 });
+                b.out.cursor = (b.out.cursor)
+                    .filter(|(line, _)| (scroll..scroll + room).contains(line))
+                    .map(|(line, col)| (line - scroll, col));
             }
             d.block(b.out, b.sel.as_ref());
         }
@@ -1853,8 +1957,7 @@ impl App {
             let room = edge.saturating_sub(title_w + 4);
             let stand = self.page_stand(*id);
             let is_open = matches!(stand, Stand::Open | Stand::Returned);
-            let mut keep = None;
-            let block = match stand {
+            let mut block = match stand {
                 Stand::Answered(a) => {
                     let (tail, back) = self.answer_tail(a, width < WIDE, now);
                     let key = if width < WIDE {
@@ -1908,10 +2011,16 @@ impl App {
                     },
                     grey,
                 )]),
-                Stand::Gone => line(vec![Span::styled(
-                    clip("resolved without you · the session moved on", room),
-                    grey,
-                )]),
+                Stand::Gone => match self.assistant.has_words(*id) {
+                    true => line(vec![
+                        Span::styled("resolved without you · ", grey),
+                        Span::styled("your words, not sent", Style::new().fg(AMBER)),
+                    ]),
+                    false => line(vec![Span::styled(
+                        clip("resolved without you · the session moved on", room),
+                        grey,
+                    )]),
+                },
                 Stand::Theirs if !selected => {
                     let said = p
                         .items
@@ -1929,14 +2038,15 @@ impl App {
                     ..i
                 }) {
                     Some(i) if selected => {
-                        let l = self.page_open_decision(&i, &title, width, fit.open, now_ms);
-                        keep = l.keep;
-                        l
+                        self.page_open_decision(&i, &title, width, fit.open, now_ms)
                     }
                     Some(i) => self.page_closed_decision(&i, &title, width, form, now_ms),
                     None => continue,
                 },
             };
+            if selected && !is_open && !matches!(self.page_stand(*id), Stand::Theirs) {
+                self.words_under(&mut block, *id, edge);
+            }
             let one = !is_open && !(selected && block.len() > 1);
             out.push(Block {
                 sel: Some(sel),
@@ -1948,7 +2058,6 @@ impl App {
                         fit.between
                     },
                 out: block,
-                keep,
             });
             single = one;
             above_open = selected;
@@ -1956,7 +2065,6 @@ impl App {
         let said = |text: String, gap: bool| Block {
             sel: None,
             gap,
-            keep: None,
             out: CardLines {
                 lines: vec![Line::styled(text, grey)],
                 ..CardLines::default()
@@ -2000,7 +2108,6 @@ impl App {
             out.push(Block {
                 sel: Some(sel),
                 gap: first || (fit.between && open),
-                keep: None,
                 out: l,
             });
             first = false;
@@ -2011,11 +2118,11 @@ impl App {
                 let selected = p.cursor.as_ref() == Some(&sel);
                 let l = match &sel {
                     Sel::Session(id) => {
-                        let Some(s) = self.assistant_session(id) else {
-                            continue;
-                        };
                         let mut l = CardLines::default();
-                        l.push(session_line(s, selected, edge));
+                        l.push(self.session_row(id, selected, width, now));
+                        if let Some(say) = self.assistant.says.get(id).filter(|_| selected) {
+                            self.words_under(&mut l, *say, edge);
+                        }
                         l
                     }
                     Sel::Item(id) => {
@@ -2034,12 +2141,67 @@ impl App {
                 out.push(Block {
                     sel: Some(sel),
                     gap: false,
-                    keep: None,
                     out: l,
                 });
             }
         }
         out
+    }
+
+    /// The owner's words for `id` under its row, as they are or being typed.
+    fn words_under(&self, out: &mut CardLines, id: i64, edge: usize) {
+        let st = &self.assistant;
+        let writing = st.field == Some(Field::Say(id));
+        let Some(r) = st.replies.get(&id).or(st.waiting(id)) else {
+            return;
+        };
+        let place = Place::on_page(edge + 1);
+        let from = out.len();
+        parts::row_words(out, r, writing, &place);
+        out.keep = Some((from, out.len()));
+    }
+
+    /// A session's row: what it is doing, or how the owner's words to it stand.
+    fn session_row(&self, id: &str, selected: bool, width: usize, now: Instant) -> Line<'static> {
+        let edge = width.saturating_sub(1);
+        let grey = Style::new().fg(GREY);
+        let amber = Style::new().fg(AMBER);
+        let st = &self.assistant;
+        let say = st.says.get(id).copied();
+        let s = self.assistant_session(id);
+        let name = match (s, say.and_then(|say| self.say_item_of(say))) {
+            (Some(s), _) => s.info.name.clone(),
+            (None, Some(i)) => i.name.clone(),
+            _ => String::new(),
+        };
+        let room = edge.saturating_sub(4 + 34);
+        let out = say.and_then(|say| {
+            if let Some(a) = st.answer_of(say) {
+                let (tail, back) = self.answer_tail(a, true, now);
+                let key = if back { " · u take it back" } else { "" };
+                let after = "you said \"\" · ".chars().count() + tail.len() + key.len();
+                let words = clip(&one_line(&a.words.text), room.saturating_sub(after).max(4));
+                return Some(vec![
+                    Span::styled("you said \"", grey),
+                    Span::raw(words),
+                    Span::styled(format!("\" · {tail}{key}"), grey),
+                ]);
+            }
+            let r = match st.returned.get(&say) {
+                Some(r) => r.said(),
+                None => (st.replies.get(&say).filter(|r| r.has_words() && !selected))?.unsent(),
+            };
+            Some(vec![Span::styled(clip(&r, room), amber)])
+        });
+        let doing = || match s {
+            Some(s) => one_line(&summary(s)),
+            None => "no longer in the fleet".to_owned(),
+        };
+        session_line(
+            &name,
+            selected,
+            out.unwrap_or_else(|| vec![Span::styled(clip(&doing(), room), grey)]),
+        )
     }
 
     fn assistant_session(&self, id: &str) -> Option<&FleetSession> {
@@ -2136,7 +2298,18 @@ impl App {
         let edge = width.saturating_sub(1);
         let mut out = CardLines::default();
         let w = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
-        let back = self.assistant.returned.get(&i.id).map(|r| r.said());
+        let amber = Style::new().fg(AMBER);
+        let returned = self.assistant.returned.get(&i.id);
+        let back = returned.map(|r| r.said());
+        // Answers that were not sent, where the suggestion was.
+        let kept = self.assistant.replies.get(&i.id).filter(|r| !r.is_empty());
+        let unsent = match (kept, returned) {
+            // It may have arrived: that is what is said.
+            (_, Some(r)) if r.unconfirmed => Some(r.said()),
+            (Some(r), _) => Some(r.unsent()),
+            (None, Some(r)) => Some(r.words.reply.unsent()),
+            (None, None) => None,
+        };
         let whole = self.assistant_whole_title(i, now_ms);
         let row = |title: &str, right: Vec<Span<'static>>| {
             let room = edge.saturating_sub(w(&right) + 4);
@@ -2157,8 +2330,11 @@ impl App {
         // A brief from before topics is named after what it needs: once is enough here.
         if form > 0 || (b.topic.is_none() && back.is_none()) {
             let when = waited(i, now_ms);
-            let right = match back {
-                Some(t) => vec![Span::styled(clip(&t, edge / 2), Style::new().fg(AMBER))],
+            let right = match unsent {
+                Some(t) => vec![
+                    Span::styled(clip(&t, edge / 2), amber),
+                    Span::styled(format!(" · {when}"), grey),
+                ],
                 // Nothing to answer: whose it is.
                 None if SENT_KINDS.contains(&i.kind.as_str()) => {
                     self.page_meta(i, width >= WIDE, false, now_ms)
@@ -2196,18 +2372,13 @@ impl App {
             return out;
         }
         let right = match back {
-            Some(t) => vec![Span::styled(clip(&t, edge / 2), Style::new().fg(AMBER))],
+            Some(t) => vec![Span::styled(clip(&t, edge / 2), amber)],
             None => self.page_meta(i, true, false, now_ms),
         };
         let drawn = clip(title, edge.saturating_sub(w(&right) + 4));
         out.push(row(title, right));
-        let hint = match self.assistant.returned.get(&i.id) {
-            Some(r) => {
-                let (lead, tail) = ("your words: \"", "\" · open to send again");
-                let room = (edge * 2 / 3).saturating_sub(lead.len() + tail.chars().count());
-                let words = clip(&option_label(&one_line(&r.words.text)), room.max(8));
-                vec![Span::styled(format!("{lead}{words}{tail}"), grey)]
-            }
+        let hint = match unsent {
+            Some(t) => vec![Span::styled(clip(&t, edge / 2), amber)],
             None => self.page_hint(i, 48, now_ms),
         };
         let room = edge.saturating_sub(INDENT + w(&hint) + 4);
@@ -2326,6 +2497,15 @@ impl App {
     }
 }
 
+/// How wide a page is on a screen of `width`.
+pub(super) fn page_width(width: usize) -> usize {
+    if width >= SIDE_FROM {
+        PAGE_WIDTH
+    } else {
+        width.min(CARD_WIDTH)
+    }
+}
+
 /// How long item `i` has waited, after that it is about to be read again.
 fn waited(i: &AItem, now_ms: u64) -> String {
     let when = age(now_ms, Some(i.created_at));
@@ -2405,20 +2585,27 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
     }
 }
 
-/// A working session's row.
-fn session_line(s: &FleetSession, selected: bool, edge: usize) -> Line<'static> {
-    let grey = Style::new().fg(GREY);
+/// A session's row: its name, then `rest`.
+fn session_line(name: &str, selected: bool, rest: Vec<Span<'static>>) -> Line<'static> {
     let lavender = Style::new().fg(LAVENDER);
-    let name = clip(&one_line(&s.info.name), 32);
-    let text = clip(&one_line(&summary(s)), edge.saturating_sub(4 + 32 + 2));
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(if selected { "❯   " } else { "    " }, lavender),
         Span::styled(
-            pad(&name, 34),
+            pad(&clip(&one_line(name), 32), 34),
             if selected { lavender } else { Style::new() },
         ),
-        Span::styled(text, grey),
-    ])
+    ];
+    spans.extend(rest);
+    Line::from(spans)
+}
+
+/// `enter` where the owner's own words go and `left` questions (from 1) have no answer.
+fn without(left: &[usize], wide: bool) -> String {
+    match left {
+        [n] if wide => format!("enter send without question {n}"),
+        [n] => format!("enter send without {n}"),
+        l => format!("enter send without {} questions", l.len()),
+    }
 }
 
 /// `parts` in at most `max` characters, a dot between them; those that don't fit are counted.

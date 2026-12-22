@@ -183,7 +183,9 @@ fn enhance_keys(on: bool) {
 }
 
 impl Screen {
-    fn enter() -> anyhow::Result<(Screen, Term)> {
+    /// The terminal is never dropped: [`Screen`] shows the cursor again, and a dropped one says
+    /// on stderr that it could not, which panics when the window was closed.
+    fn enter() -> anyhow::Result<(Screen, std::mem::ManuallyDrop<Term>)> {
         enable_raw_mode()?;
         let mut out = io::stdout();
         execute!(out, EnterAlternateScreen)?;
@@ -197,7 +199,7 @@ impl Screen {
             EnableFocusChange
         )?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
-        Ok((Screen, term))
+        Ok((Screen, std::mem::ManuallyDrop::new(term)))
     }
 }
 
@@ -469,7 +471,6 @@ fn ui_turns(
         let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
         paint_links(&hit.links)?;
         app.page = hit.list_rows().saturating_sub(1).max(1);
-        app.asked_over = hit.asked_over;
         app.width = size.width;
         let mut action = Action::None;
         let mut wait = FRAME;

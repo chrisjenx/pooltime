@@ -173,14 +173,23 @@ impl Brief {
     }
 }
 
-/// The reply to several questions, from the option picked for each (`None`: not yet):
-/// "Colour: green." on one line, "Size: not yet." on the next.
-pub(super) fn built(parts: &[BriefPart], picks: &[Option<usize>]) -> String {
+/// The reply to several questions, each with what it sends: the owner's own `words` as they are,
+/// else the option picked (`None`: no answer yet). "Colour: green." is one line, "Size: not yet."
+/// the next.
+pub(super) fn said(
+    parts: &[BriefPart],
+    picks: &[Option<usize>],
+    words: &[Option<&str>],
+) -> Vec<Option<String>> {
     parts
         .iter()
         .zip(BriefPart::labels(parts))
         .zip(picks)
-        .filter_map(|((p, label), n)| {
+        .zip(words)
+        .map(|(((p, label), n), own)| {
+            if let Some(own) = own {
+                return Some(format!("{label}: {own}"));
+            }
             let option = p.options.get((*n)?)?;
             let end = if option.ends_with(['.', '!', '?', '…']) {
                 ""
@@ -189,8 +198,7 @@ pub(super) fn built(parts: &[BriefPart], picks: &[Option<usize>]) -> String {
             };
             Some(format!("{label}: {}{end}", after_colon(option)))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 /// How many of `picks` are what the assistant guessed.

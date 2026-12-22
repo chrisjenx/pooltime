@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use super::brief::{self, Brief, Rec};
 use super::home::{clip, ends};
 use super::parts;
+use super::reply::Shown;
 use super::rich::{CardLines, Linker};
 use super::{
     answer_key, asked, item_peek, one_line, option_label, wrap, AItem, App, Card, Open, Source,
@@ -86,12 +87,19 @@ impl App {
         match b.rec {
             Rec::Say(_) => b.confirm.is_some(),
             Rec::Parts => {
-                let done = card.map_or(&[][..], |c| c.picks.picked.as_slice());
+                // The owner's own words are in no suggestion's place.
+                let done = self.shown_of(i, b).reply;
+                let screened = done.screened();
                 let picks: Vec<Option<usize>> = (b.parts.iter().enumerate())
-                    .map(|(n, p)| done.get(n).copied().flatten().or(p.pick))
+                    .map(|(n, p)| match done.given(n) {
+                        true => screened.get(n).copied().flatten(),
+                        false => p.pick,
+                    })
                     .collect();
-                let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
-                brief::confirm_built(i, peek, b, &picks).is_some()
+                picks.iter().any(Option::is_some) && {
+                    let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
+                    brief::confirm_built(i, peek, b, &picks).is_some()
+                }
             }
             _ => false,
         }
@@ -228,48 +236,116 @@ impl App {
         let look = look
             .map(|p| key("b", &format!("look at #{}", p.number)))
             .unwrap_or_default();
-        if several {
-            let place = parts::Place {
-                indent: f.indent,
-                text: f.text,
-                edge: f.edge,
-            };
-            let whys = if f.fit.why {
+        let place = parts::Place {
+            indent: f.indent,
+            text: f.text,
+            edge: f.edge,
+        };
+        let shown = self.shown_of(i, b);
+        let mut why = brief::why_line(b, self.assistant_level_of(i))
+            .filter(|_| f.fit.why && !several && !shown.asked);
+        if several && !shown.reply.of.is_empty() {
+            let whys = if f.fit.why && !shown.waiting {
                 brief::why_of_parts(b)
             } else {
                 Vec::new()
             };
-            out.keep = Some(parts::part_lines(&mut out, b, card, &place, look, &whys));
+            let from = out.len();
+            parts::part_lines(&mut out, b, &shown, &place, look, &whys);
+            if shown.waiting {
+                self.take_up_line(&mut out, from, f);
+            }
         } else {
             let right = match &b.rec {
-                _ if !self.assistant.draft.is_empty() => Vec::new(),
+                _ if !shown.reply.is_empty() || shown.writing => Vec::new(),
                 Rec::Open => key("tab", "open"),
                 Rec::Keep => key("tab", "keep"),
-                Rec::NoLean(_) => look,
+                Rec::NoLean(_) | Rec::Parts => look,
                 _ => key("tab", "agree"),
             };
-            self.answer_lines(&mut out, i, b, card, right, f);
+            let from = out.len();
+            self.answer_lines(&mut out, i, b, card, &shown, right, f);
+            let r = &shown.reply;
+            if shown.waiting {
+                let lead = label("You said");
+                let mut said = Some(lead);
+                for l in answer_wrap(&r.text(), text_w) {
+                    let lead = said.take().unwrap_or_else(|| label(""));
+                    out.push(Line::from(vec![lead, Span::styled(l, grey)]));
+                }
+                self.take_up_line(&mut out, from, f);
+            } else if r.typed(0).is_some() || shown.writing {
+                let mut own = r.clone();
+                own.gone.clear();
+                parts::row_words(&mut out, &own, shown.writing, &place);
+            }
+            if shown.writing || shown.asked || shown.waiting {
+                out.keep = Some((from, out.len()));
+            }
         }
-
-        let why = if several {
-            None
-        } else {
-            brief::why_line(b, self.assistant_level_of(i))
-        };
-        if let Some(why) = why.filter(|_| f.fit.why) {
+        if !shown.waiting {
+            parts::gone_lines(&mut out, &shown.reply, &place);
+        }
+        if let Some(c) = self.assistant.compose.as_ref().filter(|c| c.id == i.id) {
+            let from = out.len();
+            let hint = "what was wrong? (optional)";
+            parts::typed_lines(&mut out, "Note", &c.text, Some(hint), &place);
+            out.keep = Some((from, out.len()));
+        }
+        if shown.asked {
+            let from = out.keep.map_or(out.len(), |(from, _)| from);
+            self.asked_lines(&mut out, f.indent, f.edge);
+            out.keep = Some((from, out.len()));
+        }
+        if let Some(why) = why.take() {
             why_lines(&mut out, &why, f.indent, f.text, text_w);
         }
         out
     }
 
+    /// The y/n that is asked, under what it is about.
+    pub(super) fn asked_lines(&self, out: &mut CardLines, indent: usize, edge: usize) {
+        let room = edge.saturating_sub(indent).max(8);
+        let amber = Style::new().fg(AMBER);
+        for l in wrap(&self.assistant.asked_line(room), room) {
+            let lead = Span::raw(" ".repeat(indent));
+            out.push(Line::from(vec![lead, Span::styled(l, amber)]));
+        }
+    }
+
+    /// `tab your answers again`, at the right of line `at` or, where that is full, under the last.
+    fn take_up_line(&self, out: &mut CardLines, at: usize, f: &Frame) {
+        let key = vec![
+            Span::styled("tab", Style::new().fg(LAVENDER)),
+            Span::styled(" your answers again", Style::new().fg(GREY)),
+        ];
+        let w: usize = key.iter().map(Span::width).sum();
+        let at = (at..out.len()).find(|n| out.lines[*n].width() + 2 + w <= f.edge);
+        match at {
+            Some(at) => {
+                let after = out.lines.split_off(at + 1);
+                out.right_align(key, f.edge);
+                out.lines.extend(after);
+            }
+            None => {
+                let mut l = vec![Span::raw(" ".repeat(f.text))];
+                l.extend(key);
+                out.push(Line::from(l));
+            }
+        }
+    }
+
     /// The answers to one question, one to a line: the suggested one has the label, and is printed
-    /// here only. `right`: the key that acts on the suggestion.
+    /// here only. `right`: the key that acts on the suggestion. The ticked one has the tick in its
+    /// number's place.
+    #[allow(clippy::too_many_arguments)]
     fn answer_lines(
         &self,
         out: &mut CardLines,
         i: &AItem,
         b: &Brief,
         card: Option<&Card>,
+        shown: &Shown,
         right: Vec<Span<'static>>,
         f: &Frame,
     ) {
@@ -293,7 +369,19 @@ impl App {
             Rec::Say(t) => list.iter().position(|a| answer_key(a) == answer_key(t)),
             _ => None,
         };
-        let said = if b.guess { Style::new() } else { bold };
+        // Once there is an answer, only that is bold.
+        let r = &shown.reply;
+        let own = r.typed(0).is_some() || shown.writing;
+        let one = r
+            .one
+            .as_deref()
+            .filter(|_| r.typed(0).is_none() && !shown.waiting);
+        let said = match one {
+            _ if own => grey,
+            Some(_) => grey,
+            None if b.guess => Style::new(),
+            None => bold,
+        };
         if mine.is_none() {
             // It is none of the answers, or no reply at all: a line of its own above them.
             let (head, words, style) = match &b.rec {
@@ -332,10 +420,18 @@ impl App {
             ]));
         }
 
-        let draft = self.assistant.draft.text.trim().to_owned();
-        let picked = list
-            .iter()
-            .position(|a| !draft.is_empty() && answer_key(a) == answer_key(&draft));
+        let picked = one.and_then(|t| list.iter().position(|a| answer_key(a) == answer_key(t)));
+        if let Some(t) = one.filter(|_| picked.is_none()) {
+            // It is none of the answers listed now: all of it has a line of its own.
+            for (n, l) in answer_wrap(t, text_w.saturating_sub(3).max(8))
+                .into_iter()
+                .enumerate()
+            {
+                let mark = if n == 0 { "✓  " } else { "   " };
+                let lead = vec![label(""), Span::styled(mark, bold), Span::styled(l, bold)];
+                out.push(Line::from(lead));
+            }
+        }
         let answers: Vec<String> = list.iter().map(|a| option_label(a)).collect();
         let shared = shared_opening(&answers);
         // What the session said of each of its own options.
@@ -355,10 +451,16 @@ impl App {
             let from = out.len();
             let on = mine == Some(n);
             let (num, words) = match picked {
-                None if on => (lavender, said),
-                None => (lavender, Style::new()),
-                Some(p) if p == n => (lavender.add_modifier(Modifier::BOLD), bold),
-                Some(_) => (grey, grey),
+                _ if own || shown.waiting => (grey, grey),
+                Some(p) if p == n => (bold, bold),
+                _ if one.is_some() => (grey, grey),
+                _ if on => (lavender, said),
+                _ => (lavender, Style::new()),
+            };
+            let mark = if picked == Some(n) && !own {
+                "✓".to_owned()
+            } else {
+                (n + 1).to_string()
             };
             let key = on && right_w > 0;
             let room = if key { beside } else { text_w }.saturating_sub(3).max(8);
@@ -369,7 +471,7 @@ impl App {
             for (k, l) in lines.into_iter().enumerate() {
                 let mut spans = if k == 0 {
                     let head = label(if on { b.says() } else { "" });
-                    vec![head, Span::styled(format!("{}  ", n + 1), num)]
+                    vec![head, Span::styled(format!("{mark}  "), num)]
                 } else {
                     vec![Span::raw(" ".repeat(f.text + 3))]
                 };

@@ -8,12 +8,15 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::block::why_lines;
-use super::brief::{built, confirm_built, guessed_in, Brief, Rec};
+use super::brief::{Brief, Rec};
+use super::page::{INDENT, LABEL};
+use super::reply::{Reply, Shown};
 use super::rich::CardLines;
-use super::{item_peek, wrap, AItem, App, Card, State};
+use super::{wrap, AItem, App, CARD_WIDTH, LABEL_W};
 use crate::fleet::guess::lost_for_good;
 use crate::fleet::proto::BriefPart;
 use crate::fleet::view::app::Action;
+use crate::fleet::view::input::Input;
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{GREY, LAVENDER};
 
@@ -21,52 +24,6 @@ use crate::fleet::view::ui::{GREY, LAVENDER};
 /// next one gets through. A pick is never sent by itself and `backspace` undoes it, so a key held
 /// down may answer one more.
 const SAME_KEY: Duration = Duration::from_millis(250);
-
-/// What is picked so far of a decision's questions.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Picks {
-    /// The questions as they were when the first was answered.
-    of: Vec<BriefPart>,
-    /// The option of each (`None`: not yet).
-    pub picked: Vec<Option<usize>>,
-    /// The marked question; the last one once all have an answer.
-    pub at: usize,
-    /// The key that answered last, and until when it is ignored ([`SAME_KEY`]).
-    key: Option<(char, Instant)>,
-    /// After a press that was ignored, every key that answers is until then: what was typed on
-    /// was meant for the question the lost one would have led to.
-    shut: Option<Instant>,
-}
-
-impl Picks {
-    pub fn is_empty(&self) -> bool {
-        self.picked.iter().all(Option::is_none)
-    }
-
-    /// How many questions have no answer yet.
-    pub fn left(&self) -> usize {
-        self.picked.iter().filter(|p| p.is_none()).count()
-    }
-
-    /// Whether every question has an answer.
-    pub fn full(&self) -> bool {
-        !self.picked.is_empty() && self.left() == 0
-    }
-
-    /// Whether nothing is asked any more: every question has an answer, and the owner went back
-    /// to none of them.
-    pub fn settled(&self) -> bool {
-        self.full() && self.at + 1 == self.picked.len()
-    }
-
-    /// The same, with the mark on the last question: words that came back.
-    pub fn done(mut self) -> Picks {
-        self.at = self.picked.len().saturating_sub(1);
-        self.key = None;
-        self.shut = None;
-        self
-    }
-}
 
 /// Where the lines of [`part_lines`] go.
 pub(super) struct Place {
@@ -77,19 +34,27 @@ pub(super) struct Place {
     pub edge: usize,
 }
 
-impl State {
-    /// Whether the line holds the reply built from the picks, as it was built.
-    pub fn building(&self) -> bool {
-        self.card
-            .as_ref()
-            .is_some_and(|c| !c.picks.is_empty() && c.agreed_on(&self.draft.text))
+impl Place {
+    /// On a page `width` wide, and on a card.
+    pub fn on_page(width: usize) -> Place {
+        Place {
+            indent: INDENT,
+            text: INDENT + LABEL,
+            edge: width.saturating_sub(1),
+        }
     }
 
-    /// Give up what was picked.
-    pub(super) fn drop_picks(&mut self) {
-        if let Some(c) = self.card.as_mut() {
-            c.picks = Picks::default();
+    pub fn on_card(width: usize) -> Place {
+        Place {
+            indent: 1,
+            text: LABEL_W,
+            edge: width.min(CARD_WIDTH).saturating_sub(1),
         }
+    }
+
+    /// How many characters a row that is being typed holds, with a column for the cursor.
+    pub fn typing_room(&self) -> usize {
+        self.edge.saturating_sub(self.text + 1).max(8)
     }
 }
 
@@ -100,80 +65,70 @@ impl App {
             .filter(|(_, b)| matches!(b.rec, Rec::Parts))
     }
 
-    /// The question the keys answer now (from 0), and the open decision's brief.
+    /// The question the keys answer now (from 0; past the last when all have an answer), and the
+    /// open decision's brief.
     pub(super) fn part_marked(&self) -> Option<(usize, Brief)> {
-        let (_, b) = self.parts_open()?;
-        Some((self.assistant.card.as_ref()?.picks.at, b))
+        let (i, b) = self.parts_open()?;
+        Some((self.shown_of(&i, &b).reply.at, b))
     }
 
     /// `tab`: the suggestion for the marked question. `None` when the decision asks one thing.
     pub(super) fn part_agree(&mut self, now: Instant) -> Option<Action> {
         let (at, b) = self.part_marked()?;
-        let settled = |c: &Card| c.picks.settled();
-        if self.assistant.card.as_ref().is_some_and(settled) {
-            // All answered: `tab` never changes one that was picked.
-            return Some(Action::None);
-        }
         match b.parts.get(at).map(|p| p.pick) {
             Some(Some(n)) => self.part_answer(n, '\t', now),
             Some(None) => {
                 self.set_status("no suggestion for this question: pick one", false, now);
                 Some(Action::None)
             }
+            // All answered: `tab` never changes one that was picked.
             None => Some(Action::None),
         }
     }
 
-    /// Answer the marked question with option `n`, and mark the next without an answer.
-    /// Nothing is sent and writing doesn't start: the reply so far shows on the line. `key`: what
-    /// was pressed. `None` when there is no such option.
+    /// Answer the marked question with option `n`, and mark the next without an answer. Nothing
+    /// is sent. `key`: what was pressed. `None` when there is no such option.
     pub(super) fn part_answer(&mut self, n: usize, key: char, now: Instant) -> Option<Action> {
-        let (i, b) = self.parts_open()?;
-        let st = &mut self.assistant;
-        let own = !st.draft.is_empty() && !st.building();
-        let card = st.card.as_mut()?;
-        if own {
-            self.set_status("esc again to clear first", false, now);
-            return Some(Action::None);
-        }
-        if card.picks.of != b.parts {
-            card.picks = Picks {
-                picked: vec![None; b.parts.len()],
-                of: b.parts.clone(),
-                ..Picks::default()
-            };
-        }
-        let p = &mut card.picks;
-        let again = p.key.is_some_and(|(k, until)| k == key && now < until);
-        if again || p.shut.is_some_and(|until| now < until) {
+        let (_, b) = self.parts_open()?;
+        let r = self.reply_mut()?;
+        let again = r.key.is_some_and(|(k, until)| k == key && now < until);
+        if again || r.shut.is_some_and(|until| now < until) {
             // As long as the same key is: at any speed that loses one, what follows is lost too.
-            p.shut = Some(now + SAME_KEY);
-            let text = if p.settled() {
+            r.shut = Some(now + SAME_KEY);
+            let text = if r.settled() {
                 "too fast, ignored: press again".to_owned()
             } else {
-                format!("too fast, ignored: question {} is next", p.at + 1)
+                format!("too fast, ignored: question {} is next", r.at + 1)
             };
             self.set_status(text, false, now);
             return Some(Action::None);
         }
-        let part = b.parts.get(p.at)?;
+        if r.settled() {
+            self.set_status("backspace changes an answer", false, now);
+            return Some(Action::None);
+        }
+        let at = r.at;
+        let part = b.parts.get(at)?;
         if n >= part.options.len() {
             return None;
         }
-        p.picked[p.at] = Some(n);
-        p.key = Some((key, now + SAME_KEY));
-        p.shut = None;
-        let open = |k: &usize| p.picked[*k].is_none();
-        p.at = (p.at + 1..p.picked.len())
-            .find(open)
-            .or_else(|| (0..p.at).find(open))
-            .unwrap_or(p.picked.len() - 1);
-        let text = built(&b.parts, &p.picked);
-        let asks = confirm_built(&i, item_peek(&i, card.peek.as_ref()), &b, &p.picked);
-        card.agreed = Some(text.clone());
-        card.agreed_confirm = asks;
-        card.typing = false;
-        st.draft.set(&text);
+        if r.typed(at).is_some() {
+            let text = format!(
+                "question {} has your words: space edits them, ctrl+c clears them",
+                at + 1
+            );
+            self.set_status(text, false, now);
+            return Some(Action::None);
+        }
+        r.picked[at] = Some(n);
+        r.key = Some((key, now + SAME_KEY));
+        r.shut = None;
+        r.at = r.next();
+        let r = r.clone();
+        let asks = self.reply_asks(&r, &b);
+        if let Some(r) = self.reply_mut() {
+            r.asks_now(asks);
+        }
         // A hint about the question before is done with.
         if self.status.as_ref().is_some_and(|s| !s.error) {
             self.status = None;
@@ -182,109 +137,36 @@ impl App {
         Some(Action::None)
     }
 
-    /// `backspace`: the question before, with the picks as they are.
+    /// `backspace`: the question before, with the answers as they are.
     pub(super) fn part_back(&mut self) {
-        if self.parts_open().is_none() {
+        if self.parts_open().is_none() || self.assistant.here().is_none() {
             return;
         }
-        if let Some(c) = self.assistant.card.as_mut() {
-            c.picks.at = c.picks.at.saturating_sub(1);
-            c.picks.key = None;
-            c.picks.shut = None;
+        let begun = self.assistant.reply().is_some();
+        if let Some(r) = self.reply_mut().filter(|_| begun) {
+            r.at = r.at.saturating_sub(1);
+            r.key = None;
+            r.shut = None;
         }
         self.part_in_sight();
     }
 
-    /// Scroll the full card so the marked question shows (a page does it by itself).
-    fn part_in_sight(&mut self) {
+    /// Scroll the full card so the marked question, what is being typed or the y/n shows (a page
+    /// does it by itself).
+    pub(super) fn part_in_sight(&mut self) {
         if !self.assistant.card_open() {
+            self.page_follow();
             return;
         }
         let lines = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
         // Without the rows that say there is more above and below.
         let rows = self.page.saturating_sub(1).max(1);
-        if let (Some((from, end)), Some(c)) = (lines.keep, self.assistant.card.as_mut()) {
+        if let (Some((from, end)), Some(c)) = (lines.in_sight(rows), self.assistant.card.as_mut()) {
             if end > c.scroll + rows {
                 c.scroll = end - rows;
             }
             c.scroll = c.scroll.min(from.max(end.saturating_sub(rows)));
         }
-    }
-
-    /// How many guesses of the assistant's the reply on the line has, unchanged as it is.
-    pub(super) fn guesses_on_line(&self) -> usize {
-        let st = &self.assistant;
-        if let Some(c) = st.card.as_ref().filter(|_| st.building()) {
-            return guessed_in(&c.picks.of, &c.picks.picked);
-        }
-        let guess = self
-            .card_brief()
-            .is_some_and(|(_, b)| b.guess && matches!(&b.rec, Rec::Say(r) if *r == st.draft.text));
-        usize::from(guess)
-    }
-
-    /// Whether `enter` comes before every question has an answer; says which is left.
-    pub(super) fn part_unfinished(&mut self, now: Instant) -> bool {
-        let st = &self.assistant;
-        let left = match &st.card {
-            Some(c) if st.building() => c.picks.left(),
-            _ => 0,
-        };
-        if left > 0 {
-            let s = if left == 1 { "" } else { "s" };
-            self.set_status(format!("{left} question{s} left to answer"), false, now);
-        }
-        left > 0
-    }
-
-    /// What `tab` puts on the line for the question the keys are on.
-    pub(super) fn part_ghost(&self, b: &Brief) -> Option<String> {
-        let at = self.assistant.card.as_ref()?.picks.at;
-        let part = b.parts.get(at).filter(|p| p.pick.is_some())?;
-        let only = |(n, p): (usize, &BriefPart)| p.pick.filter(|_| n == at);
-        let picks: Vec<Option<usize>> = b.parts.iter().enumerate().map(only).collect();
-        let mine = if part.guessed() { "my guess " } else { "" };
-        let says = built(&b.parts, &picks);
-        Some(format!(
-            "tab to say {mine}\"{}\"",
-            says.trim_end_matches('.')
-        ))
-    }
-
-    /// The keys that answer the marked question, for a footer: `tab agree`, `1-2 answer question
-    /// 1`, `backspace previous question`.
-    pub(super) fn part_keys(&self, wide: bool) -> Vec<String> {
-        let Some((at, b)) = self.part_marked() else {
-            return Vec::new();
-        };
-        let picks = self.assistant.card.as_ref().map(|c| &c.picks);
-        let settled = picks.is_some_and(Picks::settled);
-        let mut out = Vec::new();
-        if let Some(p) = b.parts.get(at).filter(|_| !settled) {
-            if p.pick.is_some() {
-                out.push("tab agree".to_owned());
-            }
-            let n = p.options.len();
-            out.push(if wide {
-                format!("1-{n} answer question {}", at + 1)
-            } else {
-                format!("1-{n} pick")
-            });
-        }
-        if at > 0 {
-            out.push(if wide {
-                "backspace previous question".into()
-            } else {
-                "backspace previous".into()
-            });
-        }
-        out
-    }
-
-    /// How many answers the line has, when it is the reply built from all of them.
-    pub(super) fn answers_on_line(&self) -> Option<usize> {
-        let c = self.assistant.card.as_ref()?;
-        (self.assistant.building() && c.picks.full()).then_some(c.picks.picked.len())
     }
 }
 
@@ -308,42 +190,85 @@ pub(super) fn parts_hint(b: &Brief) -> String {
     t
 }
 
-/// Each question with its answers under it. `look`: the key that shows what to look at first, on
-/// the question that waits for it. `whys`: why each has its suggestion, in its place. The lines
-/// of the marked question.
+/// The reply line by line, as it goes out, each question under the other: an answered one is the
+/// line that is sent; the marked one shows whole, with its answers under it. `look`: the key that
+/// shows what to look at first, on the question that waits for it. `whys`: why each has its
+/// suggestion, in its place.
 pub(super) fn part_lines(
     out: &mut CardLines,
     b: &Brief,
-    card: Option<&Card>,
+    shown: &Shown,
     place: &Place,
     look: Vec<Span<'static>>,
     whys: &[String],
-) -> (usize, usize) {
+) {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let grey = Style::new().fg(GREY);
     let lavender = Style::new().fg(LAVENDER);
     let label_w = place.text - place.indent;
     let text_w = place.edge.saturating_sub(place.text).max(8);
     let indent = || Span::raw(" ".repeat(place.text));
-    let none = Picks::default();
-    let picks = card.map_or(&none, |c| &c.picks);
+    let r = &shown.reply;
     let total = b.parts.len();
-    let mut marked = (0, 0);
+    let lines = r.lines();
     // Said once: on the sign-off that waits for it, else on the first question with no pick.
-    let open = |p: &&BriefPart| p.pick.is_none();
+    let open = |(n, p): (usize, &BriefPart)| p.pick.is_none() && !r.given(n);
     let waits = b.look_first.as_ref().and_then(|_| {
-        let signs = |p: &BriefPart| open(&p) && p.sign_off == Some(true);
-        (b.parts.iter().position(signs)).or_else(|| b.parts.iter().position(|p| open(&p)))
+        let parts = || b.parts.iter().enumerate();
+        let signs = |p: &(usize, &BriefPart)| open(*p) && p.1.sign_off == Some(true);
+        (parts().find(signs))
+            .or_else(|| parts().find(|p| open(*p)))
+            .map(|(n, _)| n)
     });
+    let all = out.len();
     for (n, p) in b.parts.iter().enumerate() {
         let from = out.len();
-        let on = n == picks.at;
-        let picked = picks.picked.get(n).copied().flatten();
-        let asks = on && !picks.settled();
+        // While y/n is asked, only what goes out: nothing answers a question then.
+        let on = n == r.at && !shown.asked && !shown.waiting;
+        let number = |mark: &str, style: Style| {
+            vec![
+                Span::raw(" ".repeat(place.indent)),
+                Span::styled(mark.to_owned(), style),
+                Span::styled(pad(&format!("{} of {total}", n + 1), label_w - 2), grey),
+            ]
+        };
+        if let Some(line) = lines.get(n).cloned().flatten().filter(|_| !on) {
+            let guess = r.typed(n).is_none() && p.guessed() && r.picked[n] == p.pick;
+            let (mark, style) = if shown.waiting {
+                ("  ", grey)
+            } else {
+                ("✓ ", bold)
+            };
+            let mut lead = Some(number(mark, style));
+            for l in line.split('\n').flat_map(|l| wrap_words(l, text_w)) {
+                let mut spans = lead.take().unwrap_or_else(|| vec![indent()]);
+                spans.push(Span::styled(l, style));
+                out.push(Line::from(spans));
+            }
+            if guess {
+                let tag = "  ← my guess";
+                match out.lines.last_mut() {
+                    Some(l) if l.width() + tag.chars().count() <= place.edge => {
+                        l.spans.push(Span::styled(tag, grey));
+                    }
+                    _ => out.push(Line::from(vec![indent(), Span::styled(tag.trim(), grey)])),
+                }
+            }
+            out.whole.push((from, out.len()));
+            continue;
+        }
+        let picked = r
+            .picked
+            .get(n)
+            .copied()
+            .flatten()
+            .filter(|_| r.typed(n).is_none());
+        let own = r.typed(n).is_some() || (on && shown.writing);
         let mut key: Vec<Span<'static>> = Vec::new();
-        if asks && p.pick.is_some() {
+        if on && !r.given(n) && !own && p.pick.is_some() {
             key.extend([Span::styled("tab", lavender), Span::styled(" agree", grey)]);
-        } else if asks
+        } else if on
+            && !r.given(n)
             && [&p.ask, &p.label]
                 .iter()
                 .any(|t| lost_for_good(t).is_some())
@@ -351,33 +276,39 @@ pub(super) fn part_lines(
             // `tab` does nothing here: said where it is looked for.
             key.push(Span::styled("no pick: can't be undone", grey));
         }
-        if waits == Some(n) && !look.is_empty() {
+        if waits == Some(n) && !look.is_empty() && !shown.asked {
             if !key.is_empty() {
                 key.push(Span::styled(" · ", grey));
             }
             key.extend(look.iter().cloned());
         }
+        if shown.asked {
+            key = vec![Span::styled("goes without an answer", grey)];
+        }
         let key_w: usize = key.iter().map(Span::width).sum();
         let taken = if key_w > 0 { key_w + 2 } else { 0 };
         // A question is not broken for the key: that goes by its answers then.
-        let below = p.ask.chars().count() > text_w.saturating_sub(taken);
+        let below = p.ask.chars().count() > text_w.saturating_sub(taken) && !shown.asked;
         let room = text_w.saturating_sub(if below { 0 } else { taken }).max(8);
         for (k, l) in wrap(&p.ask, room).into_iter().enumerate() {
-            let lead = if k == 0 {
-                vec![
-                    Span::raw(" ".repeat(place.indent)),
-                    Span::styled(if on { "▸ " } else { "  " }, lavender),
-                    Span::styled(pad(&format!("{} of {total}", n + 1), label_w - 2), grey),
-                ]
+            let mut spans = if k == 0 {
+                number(if on { "▸ " } else { "  " }, lavender)
             } else {
                 vec![indent()]
             };
-            let mut spans = lead;
-            spans.push(Span::styled(l, if on { bold } else { Style::new() }));
+            let style = match (on, shown.asked) {
+                (true, _) => bold,
+                (_, true) => grey,
+                _ => Style::new(),
+            };
+            spans.push(Span::styled(l, style));
             out.push(Line::from(spans));
             if k == 0 && key_w > 0 && !below {
                 out.right_align(key.clone(), place.edge);
             }
+        }
+        if shown.asked {
+            continue;
         }
         // The answers, as many to a line as fit; none is ever cut: it is what is sent.
         let at = out.len();
@@ -394,11 +325,12 @@ pub(super) fn part_lines(
             }
         };
         for (k, o) in p.options.iter().enumerate() {
+            let ticked = picked == Some(k);
             let (num, words) = match picked {
-                Some(x) if x == k => (lavender.add_modifier(Modifier::BOLD), bold),
-                Some(_) => (grey, grey),
+                Some(_) if ticked => (bold, bold),
+                _ if own || picked.is_some() => (grey, grey),
                 None if on => (lavender, Style::new()),
-                None => (grey, Style::new()),
+                _ => (grey, Style::new()),
             };
             let tag = match p.pick {
                 Some(x) if x == k && p.guessed() => "  ← my guess",
@@ -416,7 +348,12 @@ pub(super) fn part_lines(
                 used += 6;
             }
             let mut lines = wrap(o, room.saturating_sub(3 + tag_w).max(8)).into_iter();
-            row.push(Span::styled(format!("{}  ", k + 1), num));
+            let mark = if ticked {
+                "✓".to_owned()
+            } else {
+                (k + 1).to_string()
+            };
+            row.push(Span::styled(format!("{mark}  "), num));
             row.push(Span::styled(lines.next().unwrap_or_default(), words));
             row.push(Span::styled(tag, grey));
             used += w;
@@ -444,12 +381,127 @@ pub(super) fn part_lines(
                 Span::styled(" opens the session", grey),
             ]));
         }
-        if let Some(why) = whys.get(n) {
+        if own {
+            say_lines(out, r, n, shown.writing, place);
+        }
+        if let Some(why) = whys.get(n).filter(|_| !own) {
             why_lines(out, why, place.indent, place.text, text_w);
         }
         if on {
-            marked = (from, out.len());
+            out.keep = Some((from, out.len()));
         }
     }
-    marked
+    if out.keep.is_none() {
+        out.keep = Some((all, out.len()));
+    }
+}
+
+/// How many lines of the owner's own words show at once.
+pub(super) const SAY_MOST: usize = 8;
+
+/// The owner's own words at question `n` of `r`, after their label, as they were typed.
+fn say_lines(out: &mut CardLines, r: &Reply, n: usize, writing: bool, place: &Place) {
+    let none = Input::default();
+    let to = match r.item.name.as_str() {
+        "" => "as typed".to_owned(),
+        name => format!("to {name}, as typed"),
+    };
+    typed_lines(
+        out,
+        "You say",
+        r.words.get(n).unwrap_or(&none),
+        writing.then_some(to.as_str()),
+        place,
+    );
+}
+
+/// `text` as it was typed, after `label`. `writing`: what stands in its place while it is empty;
+/// the cursor is in it, and past [`SAY_MOST`] lines it shows those around that.
+pub(super) fn typed_lines(
+    out: &mut CardLines,
+    label: &str,
+    text: &Input,
+    writing: Option<&str>,
+    place: &Place,
+) {
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let grey = Style::new().fg(GREY);
+    let mut lead = Some(format!(
+        "{}{}",
+        " ".repeat(place.indent),
+        pad(label, place.text - place.indent)
+    ));
+    let mut row = |out: &mut CardLines, text: String, style: Style| {
+        let lead = lead.take().unwrap_or_else(|| " ".repeat(place.text));
+        out.push(Line::from(vec![
+            Span::styled(lead, grey),
+            Span::styled(text, style),
+        ]));
+    };
+    if let Some(hint) = writing.filter(|_| text.is_empty()) {
+        out.cursor = Some((out.len(), place.text));
+        row(out, hint.to_owned(), grey);
+        return;
+    }
+    let chars: Vec<char> = text.text.chars().collect();
+    let rows = text.rows(place.typing_room());
+    let cursor = text.cursor.min(chars.len());
+    let on = (rows.iter()).rposition(|(a, _)| *a <= cursor).unwrap_or(0);
+    let on = if writing.is_some() { on } else { 0 };
+    let from = (on + 1).saturating_sub(SAY_MOST);
+    let to = (from + SAY_MOST).min(rows.len());
+    let count = |n: usize| if n == 1 { "line" } else { "lines" };
+    if from > 0 {
+        row(out, format!("↑ {from} {}", count(from)), grey);
+    }
+    for (k, (a, b)) in rows[from..to].iter().enumerate() {
+        if writing.is_some() && from + k == on {
+            out.cursor = Some((out.len(), place.text + cursor - a));
+        }
+        row(out, chars[*a..*b].iter().collect(), bold);
+    }
+    let below = rows.len() - to;
+    if below > 0 {
+        row(out, format!("↓ {below} {}", count(below)), grey);
+    }
+}
+
+/// The words of `r` whose question is no longer asked.
+pub(super) fn gone_lines(out: &mut CardLines, r: &Reply, place: &Place) {
+    let grey = Style::new().fg(GREY);
+    for (q, text) in &r.gone {
+        let to = match q {
+            Some(q) => format!("for \"{}\", no longer asked", q.label),
+            None => "from before it asked several things".to_owned(),
+        };
+        let mut kept = Input::default();
+        kept.set(text);
+        typed_lines(out, "Kept", &kept, None, place);
+        let hint = format!("{to} · not sent · while you write, ctrl+y puts it in");
+        for l in wrap(&hint, place.edge.saturating_sub(place.text).max(8)) {
+            let lead = Span::raw(" ".repeat(place.text));
+            out.push(Line::from(vec![lead, Span::styled(l, grey)]));
+        }
+    }
+}
+
+/// The owner's own words `r` for a row that is no open decision.
+pub(super) fn row_words(out: &mut CardLines, r: &Reply, writing: bool, place: &Place) {
+    if r.of.is_empty() && (writing || r.typed(0).is_some()) {
+        say_lines(out, r, 0, writing, place);
+    } else if !r.of.is_empty() && !r.text().is_empty() {
+        let mut all = Input::default();
+        all.set(&r.text());
+        typed_lines(out, "You say", &all, None, place);
+    }
+    gone_lines(out, r, place);
+}
+
+/// `line` in rows of `width`, every space of it kept.
+fn wrap_words(line: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    crate::fleet::view::input::wrap_row(&chars, width.max(1))
+        .into_iter()
+        .map(|(a, b)| chars[a..b].iter().collect::<String>().trim_end().to_owned())
+        .collect()
 }

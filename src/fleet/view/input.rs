@@ -204,6 +204,11 @@ impl Input {
         true
     }
 
+    /// Have [`Self::yank`] insert `text`.
+    pub fn offer(&mut self, text: &str) {
+        self.killed = text.to_owned();
+    }
+
     /// Insert what was last deleted or cleared at the cursor.
     pub fn yank(&mut self) {
         for c in self.killed.clone().chars() {

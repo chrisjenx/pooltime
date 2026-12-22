@@ -4,25 +4,21 @@
 
 use std::time::{Duration, Instant};
 
-use super::asks::Asks;
-use super::parts::Picks;
-use super::{clock, item_label, AItem, App, Confirm, State, ViewMode};
+use super::reply::Reply;
+use super::{clock, item_label, AItem, App, Confirm, Field, State, ViewMode};
 use crate::fleet::view::app::Action;
 use crate::fleet::view::model::move_under_way;
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back.
 pub(super) const HOLD: Duration = Duration::from_secs(5);
 
-/// The words of an answer, with what the card's risk check knew of them: that they are the
-/// agreed reply as it was put on the line, and what sending it would do. Kept with the words
-/// wherever they go, so words that come back ask again before they go again.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// The words of an answer, with the answers at their questions they are made from and what
+/// sending the ticked ones does ([`Reply::asks`]). Kept with the words wherever they go, so words
+/// that come back are at their questions, and ask again before they go again.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Words {
     pub text: String,
-    pub agreed: Option<String>,
-    pub agreed_confirm: Option<Asks>,
-    /// What was picked of several questions, when the reply is built from them.
-    pub picks: Picks,
+    pub reply: Reply,
 }
 
 /// How far an answer has got.
@@ -180,7 +176,8 @@ impl App {
         let st = &mut self.assistant;
         let id = item.id;
         let returned = st.returned.remove(&id).map(Box::new);
-        let more = returned.as_ref().is_some_and(|r| r.more)
+        let more = id < 0
+            || returned.as_ref().is_some_and(|r| r.more)
             || st
                 .answer_of(id)
                 .is_some_and(|a| matches!(a.way, Way::Sent { .. }));
@@ -344,6 +341,19 @@ impl App {
                 line(&r.item, &r.words.text, why)
             })
             .chain(
+                (st.replies.iter())
+                    .filter(|(id, r)| r.has_words() && !st.returned.contains_key(id))
+                    .map(|(_, r)| {
+                        let gone = r.gone.iter().map(|(_, t)| t.clone());
+                        let text: Vec<String> = Some(r.text())
+                            .filter(|t| !t.is_empty())
+                            .into_iter()
+                            .chain(gone)
+                            .collect();
+                        line(&r.item, &text.join(" "), Some("you had not sent it"))
+                    }),
+            )
+            .chain(
                 st.answered
                     .iter()
                     .filter(|a| !matches!(a.way, Way::Sent { .. }))
@@ -389,6 +399,7 @@ impl App {
         let st = &self.assistant;
         let on_card = st.card.as_ref().is_some_and(|c| c.full && c.id == id);
         if self.mode == ViewMode::Assistant && on_card && !st.typed_over() && !st.confirming() {
+            self.assistant.take_up(id);
             self.assistant.confirm = Some(Confirm {
                 id,
                 label: self.assistant_label(id),
@@ -397,7 +408,6 @@ impl App {
                 force: true,
                 asks: None,
                 fingerprint: String::new(),
-                at: 0,
             });
             return;
         }
@@ -415,15 +425,6 @@ impl App {
         now: Instant,
     ) {
         self.assistant_returned(id, &text, reason, false, unconfirmed);
-        let st = &mut self.assistant;
-        if self.mode == ViewMode::Assistant && !st.confirming() && st.compose.is_none() {
-            if let Some(card) = st.card.as_mut().filter(|c| c.full && c.id == id) {
-                if st.draft.is_empty() {
-                    card.typing = true;
-                    st.draft.set(&text);
-                }
-            }
-        }
         self.assistant_came_back(id, &text, now);
     }
 
@@ -443,11 +444,11 @@ impl App {
                 id,
                 Returned {
                     reason: name_it(&reason, &item),
-                    item: Box::new(item),
                     words: Words {
                         text: text.to_owned(),
-                        ..Words::default()
+                        reply: Reply::own(item.clone(), text),
                     },
+                    item: Box::new(item),
                     force,
                     unconfirmed,
                     more: false,
@@ -505,10 +506,16 @@ impl App {
                     return;
                 };
                 let st = &mut self.assistant;
-                // Its words were waiting on the line of its decision: they are the session's now.
-                if st.card.as_ref().is_some_and(|c| c.id == id) && st.draft.text == r.words.text {
-                    st.draft.clear();
-                    st.card_reads();
+                // Taken up again and as they were: they are the session's now.
+                if st
+                    .replies
+                    .get(&id)
+                    .is_some_and(|x| x.text() == r.words.text)
+                {
+                    st.replies.remove(&id);
+                    if st.field == Some(Field::Say(id)) {
+                        st.field = None;
+                    }
                 }
                 st.answered.push(Answered {
                     item: r.item,
@@ -549,16 +556,23 @@ impl App {
             .map(|i| i.id)
             .collect();
         let st = &mut self.assistant;
+        let profile = st.fetched.as_ref().and_then(|(_, p, _)| p.clone());
         let page: Vec<i64> = st.page.iter().flat_map(|p| p.order.clone()).collect();
         st.answered.retain(|a| match a.way {
             Way::Sent { asked, .. } => {
                 if listed.contains(&a.item.id) {
                     seq <= asked
                 } else {
-                    page.contains(&a.item.id)
+                    // A session's row has its own words again after the next fetch.
+                    page.contains(&a.item.id) || (a.item.id < 0 && seq <= asked)
                 }
             }
             _ => true,
+        });
+        // What is ticked for a decision that closed is done with; the owner's own words never are.
+        st.replies.retain(|id, r| {
+            let here = profile.as_ref().is_none_or(|p| *p == r.item.profile);
+            r.has_words() || *id < 0 || !here || listed.contains(id)
         });
         let ask: Vec<(i64, String)> = st
             .returned

@@ -565,6 +565,8 @@ pub struct CardLines {
     pub keep: Option<(usize, usize)>,
     /// The lines of each answer: none is broken off at the end of a screen.
     pub whole: Vec<(usize, usize)>,
+    /// Where the cursor is (line, column), in what is being typed.
+    pub cursor: Option<(usize, usize)>,
 }
 
 impl CardLines {
@@ -580,12 +582,28 @@ impl CardLines {
     pub fn append(&mut self, more: CardLines) {
         let at = self.lines.len();
         self.lines.extend(more.lines);
+        if let Some((line, col)) = more.cursor {
+            self.cursor = Some((line + at, col));
+        }
         let whole = more.whole.into_iter();
         self.whole.extend(whole.map(|(a, b)| (a + at, b + at)));
         self.links.extend(more.links.into_iter().map(|mut l| {
             l.line += at;
             l
         }));
+    }
+
+    /// The lines to have in sight on a screen of `rows`: those of [`CardLines::keep`], but where
+    /// they don't all fit the ones up to the cursor.
+    pub fn in_sight(&self, rows: usize) -> Option<(usize, usize)> {
+        match self.cursor {
+            Some((line, _)) => {
+                let (from, end) = self.keep.unwrap_or((line, line + 1));
+                let fits = end.saturating_sub(from) <= rows;
+                Some(if fits { (from, end) } else { (from, line + 1) })
+            }
+            None => self.keep,
+        }
     }
 
     /// One line: `lead`, then `pieces` in `style`, the linked ones underlined.
