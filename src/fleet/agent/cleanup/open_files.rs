@@ -92,8 +92,27 @@ mod platform {
 
     /// `lsof` normally answers within a second; one stuck on a dead network volume is stopped.
     const LSOF_TIMEOUT: Duration = Duration::from_secs(30);
+    const TRIES: u32 = 4;
+    const RETRY_WITHIN: Duration = Duration::from_secs(5);
 
+    /// `lsof` can't read a process that is just starting or ending, so a listing that fails is
+    /// made again. Each must pass every check on its own.
     pub fn sample() -> anyhow::Result<OpenFiles> {
+        let start = Instant::now();
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match sample_once() {
+                Err(e) if tries < TRIES && start.elapsed() < RETRY_WITHIN => {
+                    tracing::debug!("listing open files again: {e:#}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn sample_once() -> anyhow::Result<OpenFiles> {
         let uid = crate::fsutil::uid();
         let before = processes(uid)?;
         let (listed, open) = parse(&lsof(uid)?)?;

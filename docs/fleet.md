@@ -513,9 +513,9 @@ builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Saf
 sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
 folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
 folder_trash_days = 2             # and is deleted from the trash this much later
-# temp_folders = "on"             # delete old leftovers in $TMPDIR and /tmp; unset: "report" (log
-                                  # only) on a remote machine, "off" on a local one
+temp_folders = "on"               # delete old leftovers in $TMPDIR and /tmp; "report" (log only), "off"
 temp_days = 7                     # a leftover there is old once nothing in it changed this long
+temp_repo_days = 30               # ... one that holds a git repository with no remote (0: keep them)
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -3363,12 +3363,11 @@ changed for that long. It stays while its session is pinned or not finished, whi
 `folder_trash_days` (2) in the trash it is deleted.
 
 **Temporary folders.** What sessions, tests and tools left in `/tmp`, and on macOS in the user's own
-`$TMPDIR` too, long ago. **By default the agent only reports here:** on a remote machine every pass
-logs how many entries it would remove and their size, and deletes nothing. Deleting is a setting of
-its own, `[cleanup] temp_folders = "on"` in that machine's `agent.toml` (restart the agent);
-`mode = "on"` doesn't turn it on. On a `local` machine it is off unless `temp_folders` is set (a
-machine with no `location` counts as remote). The folders are the system's own (`$TMPDIR` as macOS
-defines it, whatever the environment says), and an agent running as root cleans none.
+`$TMPDIR` too, long ago, is deleted for good on every machine, local ones too. `[cleanup] temp_folders =
+"report"` in a machine's `agent.toml` (restart the agent) only logs how many entries would go and
+their size; `"off"` skips them. The settings for every cleaner (`mode`, `off`, `report_only`, below)
+hold this one back too. The folders are the system's own (`$TMPDIR` as macOS defines it, whatever the
+environment says), and an agent running as root cleans none.
 
 An entry directly in one of them goes only as a whole, and only when all of this holds for it and
 for everything in it:
@@ -3380,9 +3379,12 @@ for everything in it:
   of the same file counts), no running process has its name anywhere on its command line, and no
   listed session or transcript written in the last 3 hours works in it;
 - it holds no socket, pipe or device, no lock or pid file, no mount point (on Linux not in any
-  container or sandbox either), no folder a container has mounted (seen on Linux only), no disk image, no git
-  (or jj, hg, svn) checkout or bare repository, nothing marked protected (macOS marks its services'
+  container or sandbox either), no folder a container has mounted (seen on Linux only), no disk image, nothing marked protected (macOS marks its services'
   folders so), and no folder that can't be read or changed;
+- it holds no jj, hg or svn checkout, and no git repository with a remote (of any kind), with other
+  worktrees, that is itself a worktree, whose files lie elsewhere, or whose `config` includes other files or can't be read. One
+  with a git repository that has no remote, bare or not, goes too, commits and all, but only after
+  `temp_repo_days` (30) without a change;
 - it isn't itself a link or a hidden name (but for `.tmpXXXXXX`, the Rust `tempfile` crate's), its
   name isn't one pooltime, Claude Code, ssh, tmux, launchd, systemd, Docker, emulators or simulators
   use (nor, while a Gradle or Kotlin daemon runs, one of theirs), and it holds no folder pooltime
@@ -3391,7 +3393,9 @@ for everything in it:
 Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
 everything. Some uses can't be seen: another user's process (root's too) that has a file of this
 user open without naming it, a program that only remembers a path, and one that only reads a file
-now and then and closes it again; on macOS also a folder given to a container or
+now and then and closes it again (`git log` in a repository, say), and a repository elsewhere that
+borrows this one's objects (`git clone --shared`) or keeps
+its files elsewhere while its own folder here is named `.git` (`git init --separate-git-dir`); on macOS also a folder given to a container or
 virtual machine, on Linux one that only backs an overlay or a loop device. On
 Linux the few processes the kernel hides from their own user
 (`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over (`sshd` may be

@@ -192,12 +192,14 @@ pub struct CleanupConfig {
     pub folder_finished_days: u64,
     /// And is deleted from the trash this many days later.
     pub folder_trash_days: u64,
-    /// Old leftovers in the system's temporary folders: `report` (plan and log only), `on`
-    /// (delete them) or `off`. Unset: `report` on a remote machine, `off` on a `local` one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temp_folders: Option<CleanupMode>,
+    /// Old leftovers in the system's temporary folders: `on` (delete them), `report` (plan and
+    /// log only) or `off`.
+    pub temp_folders: CleanupMode,
     /// A leftover there counts as old once nothing in it changed for this many days (at least 1).
     pub temp_days: u64,
+    /// One that holds a git repository with no remote waits this many days instead (never less
+    /// than `temp_days`); 0 keeps them all. One with a remote always stays.
+    pub temp_repo_days: u64,
 }
 
 /// `[cleanup] mode`.
@@ -230,36 +232,29 @@ impl Default for CleanupConfig {
             sessions_root: PathBuf::from("~/pooltime-sessions"),
             folder_finished_days: 7,
             folder_trash_days: 2,
-            temp_folders: None,
+            temp_folders: CleanupMode::On,
             temp_days: 7,
+            temp_repo_days: 30,
         }
     }
 }
 
 impl CleanupConfig {
     /// How cleaner `id` runs here: `off` and `report_only` name single cleaners, `mode` all.
-    /// The temporary folder cleaner is only `on` when `temp_folders` says so; see
-    /// [`CleanupConfig::temp_mode`] for the machine's part in it.
+    /// `temp_folders` can hold back the temporary folder cleaner too.
     pub fn mode_of(&self, id: &str) -> CleanupMode {
-        if self.mode == CleanupMode::Off || self.off.iter().any(|o| o == id) {
+        let temp = id == super::cleanup::temp::ID;
+        if self.mode == CleanupMode::Off
+            || self.off.iter().any(|o| o == id)
+            || temp && self.temp_folders == CleanupMode::Off
+        {
             CleanupMode::Off
         } else if self.mode == CleanupMode::Report || self.report_only.iter().any(|o| o == id) {
             CleanupMode::Report
-        } else if id == super::cleanup::temp::ID {
-            self.temp_folders.unwrap_or(CleanupMode::Report)
+        } else if temp {
+            self.temp_folders
         } else {
             CleanupMode::On
-        }
-    }
-
-    /// How the temporary folder cleaner runs on a machine at `location` (unset: remote).
-    /// On a `local` one, where a person works, it stays off unless `temp_folders` is set.
-    pub fn temp_mode(&self, location: Option<crate::fleet::proto::MachineLocation>) -> CleanupMode {
-        let local = location.unwrap_or_default() == crate::fleet::proto::MachineLocation::Local;
-        if local && self.temp_folders.is_none() {
-            CleanupMode::Off
-        } else {
-            self.mode_of(super::cleanup::temp::ID)
         }
     }
 
@@ -934,33 +929,21 @@ mod tests {
     }
 
     #[test]
-    fn temporary_folders_are_only_reported_until_told_otherwise() {
-        use crate::fleet::proto::MachineLocation::{Local, Remote};
+    fn temporary_folders_are_cleaned_unless_held_back() {
         use CleanupMode::{Off, On, Report};
-        let d = CleanupConfig::default();
-        assert_eq!(d.temp_mode(Some(Remote)), Report);
-        assert_eq!(d.temp_mode(None), Report, "unset counts as remote");
-        assert_eq!(d.temp_mode(Some(Local)), Off);
-        assert_eq!(d.mode_of("temp-folders"), Report, "never on by default");
-        let with = |text: &str| toml::from_str::<CleanupConfig>(text).unwrap();
-        let on = with("temp_folders = \"on\"");
-        assert_eq!(on.temp_mode(Some(Remote)), On);
-        assert_eq!(on.temp_mode(Some(Local)), On, "asked for by name");
-        // The settings for all cleaners only ever hold it back.
         for (text, want) in [
-            ("mode = \"report\"\ntemp_folders = \"on\"", Report),
-            (
-                "report_only = [\"temp-folders\"]\ntemp_folders = \"on\"",
-                Report,
-            ),
-            ("mode = \"off\"\ntemp_folders = \"on\"", Off),
-            ("off = [\"temp-folders\"]\ntemp_folders = \"on\"", Off),
+            ("", On),
+            ("temp_folders = \"report\"", Report),
             ("temp_folders = \"off\"", Off),
-            ("mode = \"on\"", Report),
+            ("mode = \"report\"", Report),
+            ("mode = \"off\"\ntemp_folders = \"on\"", Off),
+            ("mode = \"report\"\ntemp_folders = \"off\"", Off),
+            ("report_only = [\"temp-folders\"]", Report),
+            ("off = [\"temp-folders\"]", Off),
         ] {
-            assert_eq!(with(text).temp_mode(Some(Remote)), want, "{text}");
+            let c: CleanupConfig = toml::from_str(text).unwrap();
+            assert_eq!(c.mode_of("temp-folders"), want, "{text}");
         }
-        assert!(!toml::to_string(&d).unwrap().contains("temp_folders"));
     }
 
     #[test]

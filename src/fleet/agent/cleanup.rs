@@ -1,9 +1,8 @@
 //! Resource reporting and the safe automatic cleanup: worktrees whose work is already on the
 //! remote, the build output (untracked, git-ignored `target/` and `build/` folders) of merged
 //! worktrees, caches over their size cap (configured ones and the usual build caches), the
-//! folders of sessions with no project once they are done with them, and, only when
-//! `temp_folders = "on"`, old leftovers in the system's temporary folders ([`temp`]). Nothing
-//! else is ever deleted.
+//! folders of sessions with no project once they are done with them, and old leftovers in the
+//! system's temporary folders ([`temp`]). Nothing else is ever deleted.
 //!
 //! Since Part 1 of the cleanup design (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`):
 //! every cleaner has a mode ([`registry`]), every deletion asks the shared fail-closed
@@ -252,7 +251,13 @@ pub fn scan(repos: &BTreeMap<String, String>) -> Vec<Worktree> {
 
 /// Working directories of this user's running processes. An error means they could not be
 /// listed, so nothing may be treated as unused.
+/// Limited in time: a dead network volume may never answer.
 pub fn process_cwds() -> anyhow::Result<Vec<PathBuf>> {
+    static STUCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    open_files::timed(&STUCK, Duration::from_secs(40), list_process_cwds)
+}
+
+fn list_process_cwds() -> anyhow::Result<Vec<PathBuf>> {
     let cwds = platform_process_cwds()?;
     let own = std::env::current_dir()?;
     if !probe_ok(&cwds, &own) {
