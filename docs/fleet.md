@@ -1026,26 +1026,8 @@ sure what your terminal shows. After a resize links are back once Claude Code ha
 screen, and text on the same line after a character that terminals disagree on the width of (some
 emoji) may stay unlinked.
 
-**Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
-picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked
-in the terminal opens in Preview, and a recording or video (`mp3`, `m4a`, `aac`, `wav`,
-`aif`/`aiff`, `mp4`, `m4v`, `mov`) in QuickTime Player. The file is downloaded into a folder of
-its own under `~/.pooltime/opened/` (or `$POOLTIME_HOME/opened/`; folders `0700`, the file
-`0600`, its name cleaned to letters, digits, spaces and `.-_+,()` with its extension kept) and
-opened with `open -b com.apple.Preview FILE` or `open -b com.apple.QuickTimePlayerX FILE`. The
-app is pinned on purpose: a plain `open` would hand a recording to Music, which imports it into
-your library, an `aac` to Books and an `m4v` to TV. The browser tab that the click opened says so,
-with a link to show the file in the browser instead; reloading that tab shows the file in the
-browser rather than downloading it again. Downloads are removed a day later, and the oldest go
-first once they take more than 2 GiB in all, when another is made; a file bigger than 2 GiB plays
-in the browser (in parts) instead. Only those types open so: never an app, script, installer or
-anything else that runs, and not PDFs (the browser's viewer shows them without a download), SVG
-(often a page's drawing), WebM, Ogg or FLAC (not among QuickTime Player's types; the browser
-plays them), HTML or text. A file opens in its app only when the browser says the link came from
-outside any page (`Sec-Fetch-Site: none` on a top-level load, which a web page can't send) and
-isn't loading it ahead of a click (a prerender or preview: `Sec-Purpose`, `Purpose`, `X-Purpose`
-or `X-Moz`), so a page can't make the view open anything, and the same file linked or embedded
-in a page shows there. On other systems every file shows in the browser.
+Every file opens in your default browser, pictures (animated GIFs play), recordings and videos
+included; what it can't show (HEIC or TIFF in Chrome, say) it downloads.
 
 An HTML page works as it would opened from disk: its scripts run, and it loads its scripts,
 styles, images and data by relative URL (`app.js`, `style.css`, `fetch('data.json')`), which
@@ -1198,7 +1180,10 @@ for where the session meant:
    names, `share_hidden`, credentials). If such a file exists but is refused, that refusal is the
    answer (with how to share its hidden folder, when that's why);
 2. otherwise, when the session's folder is in a git repo, the one tracked file (`git ls-files`)
-   whose path ends with it; two or more answer `no file named NAME in FOLDER or mentioned in this
+   whose path ends with it;
+3. with none, or two or more, the newest such path anywhere in the transcript, under the same rules
+   as 1 (a long session often names a file in full once and only by its name hours later). If that
+   finds nothing either, two or more tracked files answer `no file named NAME in FOLDER or mentioned in this
    session; N files in its repo end with NAME, which is ambiguous (a/NAME, b/NAME)`.
 
 A file in the session's folder always wins. The answer names the file really read: the agent's
