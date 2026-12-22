@@ -43,9 +43,35 @@ const READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
 /// Tools a run is refused even if some setting would offer them, and every MCP tool (`--tools`
 /// names built-in tools only).
 const REFUSED_TOOLS: &str = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,mcp__*";
-/// Settings laid over the profile's for the run: none of its hooks fire (a `PreToolUse` hook
-/// could widen what the run may read, and `Stop` or `Notification` hooks would sound for it).
-const NO_HOOKS: &str = r#"{"disableAllHooks":true}"#;
+/// What a run keeps of its profile's `settings.json`, apart from `env` and the rules that refuse
+/// (see [`run_settings`]): which model answers and how, how the profile signs in, and how long
+/// its transcripts are kept (so a run can never clear them out sooner than the owner said).
+/// Anything not named here is left out, so a setting that widens reads stays out until someone
+/// adds it.
+const KEPT_SETTINGS: &[&str] = &[
+    "model",
+    "modelSettings",
+    "modelOverrides",
+    "availableModels",
+    "enforceAvailableModels",
+    "fallbackModel",
+    "effortLevel",
+    "alwaysThinkingEnabled",
+    "fastMode",
+    "language",
+    "apiKeyHelper",
+    "proxyAuthHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "forceLoginMethod",
+    "forceLoginOrgUUID",
+    "cleanupPeriodDays",
+];
+/// The tools whose permission rules name a path.
+const PATH_RULE_TOOLS: &[&str] = &["Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"];
+/// Variables that pick the profile: a run's is picked already, whatever its settings say.
+const PROFILE_VARS: &[&str] = &["CLAUDE_CONFIG_DIR", "HOME"];
 
 /// The work folder under the agent's own state folder.
 pub fn work_dir(state_dir: &Path) -> PathBuf {
@@ -485,11 +511,14 @@ pub fn compare_prompt_fenced(
 }
 
 /// The arguments of a read-only, stateless run: `-p`, only the read-only tools, no MCP server or
-/// tool and no hooks, JSON out, the schema, the model if given, one `--add-dir` per folder, and
-/// the prompt after `--`.
+/// tool, JSON out, the schema, the model if given, one `--add-dir` per folder, and the prompt
+/// after `--`. [`run_claude`] adds the settings.
 ///
-/// No `--allowedTools`: that would pre-approve reads of any path. Without it, `-p` reads freely
-/// in the work folder and the `--add-dir` folders and is denied a read anywhere else.
+/// `--restricted` keeps reads inside the work folder and the `--add-dir` folders: Claude Code then
+/// loads no user, project or local settings file and refuses a path outside those folders even
+/// when a rule allows it. Leaving out `--allowedTools` is not enough, because a blanket `Read` in
+/// a loaded settings file approves every path. A Claude Code without the flag refuses to start,
+/// so the run fails rather than reads more.
 pub fn judge_args(
     schema: &str,
     model: Option<&str>,
@@ -526,8 +555,7 @@ fn run_args(
         // No `--mcp-config`: no MCP server of the profile, its plugins or `~/.claude.json`
         // starts.
         "--strict-mcp-config",
-        "--settings",
-        NO_HOOKS,
+        "--restricted",
         "--no-session-persistence",
     ]
     .map(String::from)
@@ -597,7 +625,106 @@ pub fn memory_dirs_for(cli: &ClaudeCli, session_cwd: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Run `claude -p` with `args` in `work_dir`; errors never carry the prompt.
+/// What a run is given of its profile's settings, which `--restricted` keeps it from loading.
+#[derive(Default)]
+struct RunSettings {
+    /// For `--settings`.
+    json: String,
+    /// The settings' `env`, for the process: it may hold a key, which must not show in the
+    /// arguments or be copied to a file.
+    env: Vec<(String, String)>,
+}
+
+/// The [`RunSettings`] from the `settings.json` in `config_dir`: [`KEPT_SETTINGS`], `env`, and the
+/// `permissions.deny` and `permissions.ask` rules (`-p` refuses what it would have to ask).
+/// `permissions.allow` and `permissions.additionalDirectories` would widen what the run may read,
+/// and hooks could do so or sound for it: they are left out.
+///
+/// No file is no settings. One that can't be read or understood is an error, as its rules would
+/// be lost; the error never quotes it.
+fn run_settings(config_dir: &Path) -> Result<RunSettings> {
+    let config_dir = std::path::absolute(config_dir).context("finding the profile's folder")?;
+    let text = match std::fs::read_to_string(config_dir.join("settings.json")) {
+        Ok(t) if t.trim().is_empty() => "{}".to_owned(),
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".to_owned(),
+        Err(e) => bail!("reading the profile's settings.json: {}", e.kind()),
+    };
+    let odd = |what: &str| anyhow!("the profile's settings.json has {what}");
+    let all: serde_json::Map<String, Value> =
+        serde_json::from_str(&text).map_err(|_| odd("no JSON object"))?;
+
+    let mut kept = serde_json::Map::new();
+    kept.insert("disableAllHooks".into(), true.into());
+    for k in KEPT_SETTINGS {
+        if let Some(v) = all.get(*k) {
+            kept.insert((*k).into(), v.clone());
+        }
+    }
+    let permissions = match all.get("permissions") {
+        None | Some(Value::Null) => &serde_json::Map::new(),
+        Some(v) => v.as_object().ok_or_else(|| odd("odd permissions"))?,
+    };
+    let mut rules = serde_json::Map::new();
+    for kind in ["deny", "ask"] {
+        let Some(list) = permissions.get(kind).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let list: Vec<Value> = list
+            .as_array()
+            .and_then(|l| {
+                l.iter()
+                    .map(|r| Some(rooted(r.as_str()?, &config_dir).into()))
+                    .collect()
+            })
+            .ok_or_else(|| odd("odd permission rules"))?;
+        rules.insert(kind.into(), list.into());
+    }
+    if !rules.is_empty() {
+        kept.insert("permissions".into(), rules.into());
+    }
+
+    let mut env = Vec::new();
+    match all.get("env") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            for (k, v) in v.as_object().ok_or_else(|| odd("an odd env"))? {
+                if PROFILE_VARS.contains(&k.as_str()) {
+                    continue;
+                }
+                let v = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(_) | Value::Bool(_) => v.to_string(),
+                    _ => return Err(odd("an odd env")),
+                };
+                env.push((k.clone(), v));
+            }
+        }
+    }
+    Ok(RunSettings {
+        json: Value::Object(kept).to_string(),
+        env,
+    })
+}
+
+/// A permission rule of the settings file in `config_dir`, for `--settings`: `Read(/x)` means `x`
+/// beside the file it is written in, so it is spelled out as `Read(//<config_dir>/x)`. Every other
+/// spelling means the same from both.
+fn rooted(rule: &str, config_dir: &Path) -> String {
+    match rule.split_once('(') {
+        Some((tool, path))
+            if PATH_RULE_TOOLS.contains(&tool.trim())
+                && path.starts_with('/')
+                && !path.starts_with("//") =>
+        {
+            format!("{tool}(/{}{path}", config_dir.display())
+        }
+        _ => rule.to_owned(),
+    }
+}
+
+/// Run `claude -p` with `args` in `work_dir`, with what [`run_settings`] keeps of the profile's
+/// settings; errors never carry the prompt.
 pub(super) async fn run_claude<T: DeserializeOwned>(
     cli: &ClaudeCli,
     work_dir: &Path,
@@ -605,11 +732,17 @@ pub(super) async fn run_claude<T: DeserializeOwned>(
     timeout: Duration,
 ) -> Result<T> {
     std::fs::create_dir_all(work_dir).context("creating the assistant's work folder")?;
+    let settings = run_settings(&cli.resolved_config_dir())?;
+    let mut cli = cli.clone();
+    cli.env.extend(settings.env);
+    let mut args = args.to_vec();
+    // Right after `-p`, before the prompt.
+    args.splice(1..1, ["--settings".to_owned(), settings.json]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = cli
         .run_for(&refs, Some(work_dir), timeout)
         .await
-        .map_err(|e| anyhow!(failure(&format!("{e:#}"), args)))?;
+        .map_err(|e| anyhow!(failure(&format!("{e:#}"), &args)))?;
     parse_output(&out)
 }
 
@@ -862,7 +995,7 @@ mod tests {
         ] {
             assert!(s.contains(want), "missing {want}: {s}");
         }
-        no_mcp_and_no_hooks(&a);
+        no_mcp_and_restricted(&a);
         // Pre-approving the tools would let a read reach any path, not just the folders given.
         assert!(!s.contains("--allowedTools") && !s.contains("--allowed-tools"));
         let tools = a.iter().position(|x| x == "--tools").unwrap();
@@ -874,8 +1007,8 @@ mod tests {
     }
 
     /// No MCP server is started (`--strict-mcp-config` with no `--mcp-config`), every MCP tool
-    /// is refused, and the profile's hooks do not fire.
-    fn no_mcp_and_no_hooks(a: &[String]) {
+    /// is refused, and no settings file is loaded.
+    fn no_mcp_and_restricted(a: &[String]) {
         let prompt_at = a.iter().position(|x| x == "--").unwrap();
         let flags = &a[..prompt_at];
         assert!(flags.iter().any(|x| x == "--strict-mcp-config"), "{a:?}");
@@ -888,9 +1021,154 @@ mod tests {
             flags[refused + 1].split(',').any(|t| t == "mcp__*"),
             "{a:?}"
         );
-        let settings = flags.iter().position(|x| x == "--settings").unwrap();
-        let v: Value = serde_json::from_str(&flags[settings + 1]).unwrap();
-        assert_eq!(v, json!({"disableAllHooks": true}));
+        assert!(flags.iter().any(|x| x == "--restricted"), "{a:?}");
+        assert!(!flags.iter().any(|x| x == "--setting-sources"), "{a:?}");
+    }
+
+    fn settings_of(file: &str) -> (Value, Vec<(String, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.json"), file).unwrap();
+        let s = run_settings(dir.path()).unwrap();
+        (serde_json::from_str(&s.json).unwrap(), s.env)
+    }
+
+    #[test]
+    fn a_run_keeps_the_model_sign_in_and_refusals_and_nothing_that_widens() {
+        let (v, env) = settings_of(
+            r#"{"model":"opus","effortLevel":"high","apiKeyHelper":"print-key",
+                "cleanupPeriodDays":3650,"disableAllHooks":false,
+                "hooks":{"PreToolUse":[]},"enabledPlugins":{"p@m":true},"sandbox":{},
+                "someNewSetting":true,
+                "env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1","ANTHROPIC_AUTH_TOKEN":"KEY",
+                       "N":5,"B":true,"CLAUDE_CONFIG_DIR":"/elsewhere","HOME":"/elsewhere"},
+                "permissions":{"allow":["Read"],"additionalDirectories":["/"],
+                    "defaultMode":"bypassPermissions","deny":["Read(.env)"],"ask":["Read(k)"]}}"#,
+        );
+        assert_eq!(
+            v,
+            json!({"disableAllHooks": true, "model": "opus", "effortLevel": "high",
+                "apiKeyHelper": "print-key", "cleanupPeriodDays": 3650,
+                "permissions": {"deny": ["Read(.env)"], "ask": ["Read(k)"]}})
+        );
+        let mut env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        env.sort();
+        assert_eq!(
+            env,
+            [
+                "ANTHROPIC_AUTH_TOKEN=KEY",
+                "ANTHROPIC_BASE_URL=http://127.0.0.1:1",
+                "B=true",
+                "N=5"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_beside_the_settings_file_still_names_the_same_path() {
+        let dir = Path::new("/p/.claude-work");
+        assert_eq!(
+            rooted("Read(/projects/**)", dir),
+            "Read(//p/.claude-work/projects/**)"
+        );
+        for same in [
+            "Read",
+            "Read(//etc/**)",
+            "Read(~/.ssh/**)",
+            "Read(.env)",
+            "Read(./k)",
+            "Bash(/bin/rm:*)",
+            "mcp__x",
+        ] {
+            assert_eq!(rooted(same, dir), same);
+        }
+    }
+
+    #[test]
+    fn no_settings_file_is_fine_and_a_broken_one_fails_without_quoting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = run_settings(dir.path()).unwrap();
+        assert_eq!(none.json, r#"{"disableAllHooks":true}"#);
+        assert!(none.env.is_empty());
+        for bad in [
+            "{SECRET",
+            r#"["SECRET"]"#,
+            r#"{"permissions":"SECRET"}"#,
+            r#"{"permissions":{"deny":"SECRET"}}"#,
+            r#"{"permissions":{"deny":["Read(.env)",{"SECRET":1}]}}"#,
+            r#"{"env":["SECRET"]}"#,
+            r#"{"env":{"K":["SECRET"]}}"#,
+        ] {
+            std::fs::write(dir.path().join("settings.json"), bad).unwrap();
+            let e = run_settings(dir.path()).err().expect(bad);
+            let e = format!("{e:#}");
+            assert!(e.contains("settings.json") && !e.contains("SECRET"), "{e}");
+        }
+    }
+
+    /// Every kind of run, started as the agent does: held to its folders, without the profile's
+    /// blanket allow, with its `env` in the process and never in the arguments.
+    #[tokio::test]
+    async fn every_run_is_restricted_and_keeps_the_profiles_env_out_of_its_arguments() {
+        let state = tempfile::tempdir().unwrap();
+        let work = work_dir(state.path());
+        let wait = Duration::from_secs(20);
+        for kind in ["judge", "compare", "summary"] {
+            let fake = Fake::new(match kind {
+                "judge" => VERDICT,
+                "compare" => r#"{"structured_output":{"matched":true,"reason":"same"}}"#,
+                _ => r#"{"structured_output":{"overall":"Built.","moving":"Nothing."}}"#,
+            });
+            let cli = fake.cli();
+            std::fs::create_dir_all(cli.resolved_config_dir()).unwrap();
+            std::fs::write(
+                cli.resolved_config_dir().join("settings.json"),
+                r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1/POOL","ANTHROPIC_AUTH_TOKEN":"KEY-1"},
+                    "permissions":{"allow":["Read"],"deny":["Read(.env)"]}}"#,
+            )
+            .unwrap();
+            match kind {
+                "judge" => {
+                    let guard = guard(&cli, state.path());
+                    let input = JudgeInput::default();
+                    judge(&cli, &work, input, None, wait, &guard).await.unwrap();
+                }
+                "compare" => {
+                    compare(&cli, &work, "q", "a", "b", None, wait)
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let input = Default::default();
+                    super::super::summarise::summarise(&cli, &work, "p", &input, None, wait)
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                fake.read("env"),
+                "http://127.0.0.1:1/POOL KEY-1\n",
+                "{kind}"
+            );
+            let args: Vec<String> = fake.read("args").lines().map(String::from).collect();
+            no_mcp_and_restricted(&args);
+            assert!(!args.iter().any(|a| a.contains("KEY-1")), "{args:?}");
+            assert_eq!(args[..2], ["-p", "--settings"], "{kind}");
+            let given: Value = serde_json::from_str(&args[2]).unwrap();
+            assert_eq!(
+                given,
+                json!({"disableAllHooks": true, "permissions": {"deny": ["Read(.env)"]}}),
+                "{kind}"
+            );
+            assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+
+            // Settings it can't make sense of: nothing runs.
+            std::fs::remove_file(fake.dir.path().join("args")).unwrap();
+            std::fs::write(cli.resolved_config_dir().join("settings.json"), "{").unwrap();
+            assert!(compare(&cli, &work, "q", "a", "b", None, wait)
+                .await
+                .is_err());
+            assert!(!fake.dir.path().join("args").exists());
+        }
     }
 
     #[test]
@@ -1022,7 +1300,7 @@ mod tests {
             assert!(s.contains(want), "missing {want}: {s}");
         }
         assert!(!s.contains("--add-dir") && !s.contains("--allowedTools"));
-        no_mcp_and_no_hooks(&a);
+        no_mcp_and_restricted(&a);
         assert_eq!(&a[a.len() - 2..], ["--", "P"]);
     }
 
@@ -1330,6 +1608,7 @@ mod tests {
                 dir.path().join("claude.sh"),
                 "#!/bin/sh\npwd -P > \"$FAKE_DIR/cwd\"\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$FAKE_DIR/args\"\n\
+                 echo \"$ANTHROPIC_BASE_URL $ANTHROPIC_AUTH_TOKEN\" > \"$FAKE_DIR/env\"\n\
                  [ -f \"$FAKE_DIR/fail\" ] && { echo \"$*\" >&2; exit 3; }\n\
                  cat \"$FAKE_DIR/answer.json\"\n",
             )
@@ -1595,7 +1874,7 @@ mod tests {
             assert!(!args.contains("--add-dir"), "{args}");
             assert!(!args.contains("Repo folder"), "{args}");
         }
-        no_mcp_and_no_hooks(
+        no_mcp_and_restricted(
             &fake
                 .read("args")
                 .lines()

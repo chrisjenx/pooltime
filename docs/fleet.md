@@ -2378,6 +2378,15 @@ two profiles has two, each written in its own profile. A work profile runs on it
 So a profile that does not use the pool stays at `off` until its `max_level` is raised here, and keeps no
 session text unless `store_text = true`.
 
+**What a run may read.** A judge run can only read: files in its own work folder, the session's folder, and
+that session's project folder in the profile (its transcript and memory). Compare and summary runs have no
+tools at all. Every run starts Claude Code with `--restricted`, which refuses a path outside those folders
+even when your settings allow `Read` everywhere, and loads neither your nor the project's
+settings files, and not your own `CLAUDE.md`. No hook runs. From the profile's `settings.json` the agent passes on only `env`, what picks the model and
+the sign-in, `cleanupPeriodDays`, and your `permissions.deny` and `permissions.ask` rules, so what you deny
+stays denied inside those folders too. With a `settings.json` it can't make sense of, or a Claude Code too old
+for `--restricted` (tested with 2.1.355), the run fails and the stall is held for you with "couldn't judge".
+
 ### What the config does not hold
 
 The config only sets defaults and per-profile policy. The level and care of an individual project or session
