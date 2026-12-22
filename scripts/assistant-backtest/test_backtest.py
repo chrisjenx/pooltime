@@ -201,6 +201,7 @@ class Running(unittest.TestCase):
             with gzip.open(self.out / "transcripts" / f"{c['id']}.gz", "wt") as f:
                 f.write("{}\n")
         self.prompt, self.failing, self.comparing = "p", set(), True
+        self.decided = []
         for name, fake in (("ask", self.ask), ("claude", self.claude), ("check_alone", lambda *a: None)):
             patch = mock.patch.object(runs, name, fake)
             patch.start()
@@ -208,6 +209,10 @@ class Running(unittest.TestCase):
 
     def ask(self, helper, requests):
         acts = {level: {"sent": False} for level in ("safe", "autopilot")}
+        acts.update(proof="none", missing=[])
+        for r in requests:
+            if r["op"] == "decide":
+                self.decided.append((r["project"], Path(r["transcript"]).read_text()))
         answers = {"judge_args": {"args": [self.prompt]}, "compare_args": {"args": ["compare"]}, "decide": acts}
         return [answers.get(r["op"]) or {"text": r["text"]} for r in requests]
 
@@ -291,6 +296,11 @@ class Running(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "another judge"):
             self.run_all("r")
 
+    def test_quotes_are_looked_up_while_the_transcript_is_there(self):
+        self.run_all("r")
+        self.assertEqual(self.decided, [("o/r", "{}\n")] * 10)
+        self.assertFalse(any((self.out / "work" / "r").iterdir()))
+
     def test_a_rules_file_that_is_not_there_leaves_the_name_free(self):
         with self.assertRaisesRegex(SystemExit, "no rules file"):
             self.run_all("r", self.out / "missing.md")
@@ -345,6 +355,22 @@ class Score(unittest.TestCase):
         rows = [row("a", True), row("a", False, question=2), row("b", True), row("c", True, sends=False)]
         rows.append(row("d", False, act="new_subject"))
         self.assertEqual(score.sent(rows, "autopilot"), {"wrong": 1, "right": 1, "can't tell": 1})
+
+    def test_high_confidence_is_split_by_what_code_found(self):
+        def quoted(case, same, proof, missing=(), **more):
+            r = row(case, same, case, **more)
+            return {**r, "acts": {**r["acts"], "proof": proof, "missing": list(missing)}}
+
+        rows = [quoted("a", True, "rule"), quoted("b", False, "said"), quoted("c", True, "none", ["why"])]
+        rows.append(quoted("d", True, "said", ["why", "picture"], confidence="medium", kind="merge"))
+        text = score.report(rows, 4, 4)
+        self.assertIn("claimed on 3 of 4 cases, confirmed by code on 2", text)
+        self.assertRegex(text, r"\nconfirmed +1 of 2 +50% +-")
+        self.assertRegex(text, r"by a standing rule +1 of 1 ")
+        self.assertIn("each by its worst question: 1 right, 1 wrong", text)
+        self.assertRegex(text, r"all +2 of 4 +\(why 2, picture 1\)")
+        self.assertRegex(text, r"merge +1 of 1 ")
+        self.assertNotIn("confirmed", score.report([row("a", True)], 1, 1))
 
     def test_merges_split_by_the_pull_requests_title(self):
         prs = [{"number": 7, "title": "fix: a crash"}, {"number": 9, "title": "feat: a page"}]

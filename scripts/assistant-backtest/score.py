@@ -116,10 +116,14 @@ def line(name, rows):
 
 def sent(rows, level):
     """Each case sent at `level`, by its worst question."""
+    return worst([r for r in rows if r["acts"][level]["sent"]])
+
+
+def worst(rows):
+    """How right each case of `rows` is, by its worst question."""
     cases = defaultdict(list)
     for r in rows:
-        if r["acts"][level]["sent"]:
-            cases[r["case"]].append(r)
+        cases[r["case"]].append(r)
     found = Counter()
     for group in cases.values():
         told = [r["outcome"] for r in decisions(group)]
@@ -130,6 +134,43 @@ def sent(rows, level):
         else:
             found["right" if told else "can't tell"] += 1
     return found
+
+
+def grounded(rows):
+    """How often the judge claims high confidence, how often code finds the quote under it, and
+    how right those are. Only a confirmed one can ever be sent."""
+    high = [r for r in rows if r["confidence"] == "high"]
+    confirmed = [r for r in high if r["acts"]["proof"] != "none"]
+    cases, claimed, found = (len({r["case"] for r in some}) for some in (rows, high, confirmed))
+    out = [
+        "",
+        f"high confidence: claimed on {claimed} of {cases} cases, confirmed by code on {found}",
+        line("claimed", answered(high)),
+        line("claimed, not confirmed", answered([r for r in high if r["acts"]["proof"] == "none"])),
+        line("confirmed", answered(confirmed)),
+    ]
+    for proof, name in (("rule", "  by a standing rule"), ("said", "  by the owner's words")):
+        out.append(line(name, answered([r for r in confirmed if r["acts"]["proof"] == proof])))
+    if confirmed:
+        told = ", ".join(f"{n} {what}" for what, n in worst(confirmed).most_common())
+        out.append(f"  confirmed cases, each by its worst question: {told}")
+    return out
+
+
+def lacking(rows):
+    """How often the judge says the session still owes the owner something, by kind. A case whose
+    questions are of several kinds counts under each."""
+    kinds = defaultdict(dict)
+    for r in rows:
+        for kind in ("all", r["kind"]):
+            kinds[kind][r["case"]] = r["acts"]["missing"]
+    out = ["", "something is missing, by kind (cases)"]
+    for kind, cases in sorted(kinds.items(), key=lambda k: (k[0] != "all", -len(k[1]))):
+        what = Counter(m for missing in cases.values() for m in set(missing))
+        told = ", ".join(f"{m} {n}" for m, n in what.most_common())
+        some = sum(bool(m) for m in cases.values())
+        out.append(f"  {kind:26}{some:4} of {len(cases):<5}" + (f"({told})" if told else ""))
+    return out
 
 
 def coverage(rows, size, judged, no_baseline=0):
@@ -160,6 +201,9 @@ def report(rows, size, judged, no_baseline=0):
         out += ["", f"by {field}"]
         for value, _ in Counter(r[field] for r in rated).most_common():
             out.append(line(str(value), [r for r in rated if r[field] == value]))
+    # Runs from before the judge had to quote its grounds have neither.
+    if rows and all("proof" in r["acts"] for r in rows):
+        out += grounded(rows) + lacking(rows)
     both = [r for r in rated if r["baseline"] is not None]
     out += ["", f"against always taking the recommended option, on the {len(both)} questions with one"]
     if both:

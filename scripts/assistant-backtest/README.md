@@ -67,6 +67,11 @@ the change: `collect --since YYYY-MM-DD` with another `--out`.
   told. A run with failures can look perfect, so finish it before trusting it.
 - **What would have been sent** at `safe` and `autopilot`, normal care, each case by its worst
   question. Read the wrong ones by hand: they matter most.
+- **High confidence**: how often the judge claims it, how often code finds the words it quotes for
+  it (a standing rule, or the owner's last typed message), and how right the confirmed ones are.
+  Only those can ever be sent, so this decides whether a level can go up.
+- **What is missing**: how often the judge says the session still owes the owner something before
+  they can decide, by kind.
 - `--against` compares two runs on the same cases. A question one of them has no answer or no
   verdict for is no match there, so a judge that only holds more, or fails, doesn't look better. The
   judge varies a little from run to run: trust a change only when its interval leaves zero out.
@@ -89,6 +94,11 @@ So a replay can't show what the live judge gains or loses from memory, the repos
 own edits to the rules (pass them with `--rules FILE`) or your past answers, which the levels that
 send don't show it anyway. Claude Code's own state is not in a transcript: the stall is inferred
 from the open dialog, the last words and the pull requests open at the time.
+
+Nor is there a record of the messages pooltime delivered itself, which never count as the owner's
+words. A replay takes what the transcript shows as typed as typed, so it may accept a quote the
+live server wouldn't: read "confirmed by the owner's words" as the most it can be. A transcript cut
+to its last `--keep-mb` can go the other way: its first message left never counts.
 
 ## Privacy
 
