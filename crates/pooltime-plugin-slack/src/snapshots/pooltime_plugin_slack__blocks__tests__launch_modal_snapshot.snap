@@ -46,14 +46,14 @@ expression: m
           {
             "label": {
               "type": "plain_text",
-              "text": "Any machine",
+              "text": "The fleet picks the machine",
               "emoji": true
             },
             "options": [
               {
                 "text": {
                   "type": "plain_text",
-                  "text": "app · any machine",
+                  "text": "app · the fleet picks",
                   "emoji": true
                 },
                 "value": "{\"m\":null,\"r\":\"app\"}"
@@ -61,7 +61,7 @@ expression: m
               {
                 "text": {
                   "type": "plain_text",
-                  "text": "site · any machine",
+                  "text": "site · the fleet picks",
                   "emoji": true
                 },
                 "value": "{\"m\":null,\"r\":\"site\"}"
@@ -114,7 +114,7 @@ expression: m
         "initial_option": {
           "text": {
             "type": "plain_text",
-            "text": "app · any machine",
+            "text": "app · the fleet picks",
             "emoji": true
           },
           "value": "{\"m\":null,\"r\":\"app\"}"

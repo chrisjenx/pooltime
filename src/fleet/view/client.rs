@@ -910,6 +910,18 @@ impl Client {
             .await
     }
 
+    /// `POST /start-on`: where sessions that name no machine start from now on.
+    pub async fn set_start_on(&self, on: crate::fleet::proto::StartOn) -> anyhow::Result<()> {
+        let _: Value = self
+            .write(
+                reqwest::Method::POST,
+                "/start-on",
+                Some(json!({ "start_on": on })),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// `POST /assistant/pause`.
     pub async fn assistant_pause(&self, paused: bool) -> anyhow::Result<Value> {
         self.assistant_write(

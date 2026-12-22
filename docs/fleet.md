@@ -592,7 +592,8 @@ otherwise (see [Targeting](#targeting-and-grouping)).
 The screen copies Claude Code's agent view: a header, the session list, a
 `❯ describe a task for a new session` input and a hint line. Sessions from other machines carry a dim
 machine tag. The right of the hint line says where the next new session runs
-(`on any machine · ctrl+o`, or a machine and project).
+(`on @remote → mini-1 in app · ctrl+o`: the place, the machine the server would most likely pick
+there, and the project).
 
 Beside "New sessions: …" the header shows the pool: accounts by state, the time to empty from
 the runway forecast, this week's usage beside the rolling headroom, and the mean 5-hour usage, for
@@ -697,7 +698,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `@` | mention a repo, folder or machine (completions appear); in a quick reply, a file in the session's folder |
 | `/` | slash command or skill (completions appear); in a quick reply, the session's machine and repo's own |
 | `Tab` (or `Enter`), `↑`/`↓`, `Esc` with completions open | take the highlighted one, move between them, hide them |
-| `Ctrl+O` | choose the machine for new sessions: automatic, then each machine, then automatic again; remembered for the next run |
+| `Ctrl+O` | choose where new sessions start: `@remote`, `@local` or a machine (the fleet's default is marked); remembered for the next run ([Where new sessions start](#where-new-sessions-start)) |
 | `p` on an empty prompt | switch profile: all, then each profile, then all again ([Profiles in the view](#profiles-in-the-view)) |
 | `Ctrl+G` | move the session to another machine: `@remote`, `@local` or a machine; on a moving session, abort the move ([Moving a session](#moving-a-session)) |
 | `Ctrl+X` | stop the session; again within 1.5 s to remove it. On a state group header, twice: remove the whole group |
@@ -872,8 +873,8 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 - `@remote` / `@local` lets the server pick among the online machines at that location (the
   agent's `location`; a machine that never set one is `remote`), by the rules below; it clones the
   repo first when it has no copy. Completions offer both while the online machines are
-  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1 (least
-  loaded remote machine · busy 2/8 …)`), or `no remote machine online`. A machine named `remote`
+  at both. The hint line shows the machine it would most likely pick (`@remote → mini-1`),
+  or `no remote machine online`. A machine named `remote`
   or `local` is meant by the word only while no machine is tagged with that location.
   `pooltime view start --machine @remote` does the same, and so does the phone app (`@remote` in the
   prompt, or "Any remote machine" in its Machine picker; see [mobile.md](mobile.md#where-a-session-goes)).
@@ -891,8 +892,32 @@ Type a task and press `Enter`. The name is the prompt's first few words. In the 
 
 If the fleet refuses the start, the prompt and its pasted images come back to the input.
 
-`Ctrl+O` sets a machine for every new session until you change it; an `@machine` in the prompt wins
-over it. A session whose repo that machine doesn't have is placed automatically instead (the hint line says `any machine (laptop lacks the repo)`). When the machine a
+### Where new sessions start
+
+A session that names no machine starts on a **remote** machine, one whose agent's `location` is
+`remote`, whoever starts it: you from the view, the phone app, Slack or `pooltime view start`, or an
+agent with `fleet_start`. Change that for the whole fleet, from an admin view:
+
+```sh
+pooltime view start-on          # show it
+pooltime view start-on local    # remote, local, or any (whichever has the most headroom)
+```
+
+It is `[fleet] start_on` in the server's `config.toml`. It is a preference: when no machine at that
+location can take the session (none is online, none has the repo or can clone it, or none serves the profile), it starts on
+another, and the hint line says so in amber before you press `Enter`
+(`no remote machine is online: this starts on laptop`). Busy machines don't count as unable. In a
+fleet with all its machines at one location it changes nothing, so tag the laptop with
+`pooltime agent set --location local`. Moves don't use it.
+
+To start one session elsewhere, put `@local`, `@remote` or `@machine` in the prompt. For several,
+`Ctrl+O` lists `@remote`, `@local` (the fleet's default first, marked) and each machine that can start sessions, with
+where it would land and the load; `↑`/`↓` (or `Ctrl+O` again) choose, `Enter` sets, `Esc` cancels.
+The choice is this view's own, remembered for its next run: it never changes the fleet's default, which
+agents, the phone app and other views keep following. The header shows it beside the default
+(`New sessions: @local (default @remote)`). An `@word` in the prompt wins over it. When it can't take
+a session (offline, or without the repo and unable to clone it), that session goes to the default
+instead, said in amber. An `@word` is never swapped for another place: the start is refused. When the machine a
 session would go to doesn't serve the profile the view shows, the hint line says so in amber
 before you press `Enter`. The session is selected in the list once its machine reports it.
 
@@ -1387,7 +1412,8 @@ pooltime fleet move --abort fix-login     # give the move up, until it is commit
 pooltime fleet move --abort m0123456789abcdef   # ... by the move's id (its source is offline)
 ```
 
-The session is its id, the start of its id, or its name. `--abort` also takes the move's id (`m`
+The session is its id (or another id it goes by: [below](#a-session-with-more-than-one-id)), the
+start of its id, or its name. `--abort` also takes the move's id (`m`
 and 16 hex digits, printed when the move starts): a session's row is gone while its machine is
 offline. With no target, the server picks the machine by the placement rules
 ([Targeting and grouping](#targeting-and-grouping)) among all online machines that can move
@@ -1434,7 +1460,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    (`409`, with the reason) when the target is the session's own machine, is offline, doesn't serve
    the session's Claude profile, or has an agent without the `move` capability; when either
    machine's agent is too old to move with (it lacks `move_check`, `move_tree` or
-   `move_git_ssh`): "<machine> needs a newer pooltime (update the fleet)", which is also the
+   `move_git_ssh`), or the source's lacks `move_resumed`
+   ([why](#a-session-with-more-than-one-id)): "<machine> needs a newer pooltime (update the fleet)", which is also the
    answer when no machine can take it (no target, `@remote` or `@local`) but such older ones
    could; when either machine's
    Claude Code is outside rewind's tested range (2.1.346 up to, not including, 2.2.0), or the
@@ -1504,8 +1531,8 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    timeout the move fails and the session is left
    running, and told the move was cancelled. A session with nothing running and no schedule is not
    asked. An agent restarted while it waits doesn't ask again.
-4. **Stop and pack.** `claude stop`, then one pack file: the conversation (the transcript and what
-   Claude Code keeps under the session's id in the profile), the code, the schedules, the
+4. **Stop and pack.** `claude stop`, then one pack file: the conversation the session runs now (its transcript and what
+   Claude Code keeps with it in the profile), the code, the schedules, the
    git-ignored files, and the session's pin, colour and place in its group. From here a failure restarts the
    session on the source. From the stop until the session runs on the target, replies to it are
    refused ("the session is stopped while it moves to mini-1"): one would start it again on the
@@ -1646,6 +1673,36 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    removed"), the marker goes, and the record is forgotten a week later like any other. The server
    also lets go of the copy when the source reports without that move any more (its agent's state
    was wiped) or leaves the fleet (its token revoked).
+
+#### A session with more than one id
+
+A session keeps the id it started with, and the fleet, its job, the refs and a move's records all go
+by that one. The conversation it runs can get another id: after a `/clear`, a resume or, in some
+Claude Code versions, a compaction. (In its job's `state.json` they are `sessionId` and
+`resumeSessionId`; `$CLAUDE_CODE_SESSION_ID` in the session is the second.)
+
+- `pooltime fleet move`, the fleet tools (`fleet_move`, `fleet_stop`, `fleet_remove`, `fleet_tag`)
+  and the session actions of the HTTP API find the session by either.
+- The move takes the conversation the session runs when it stops, with its rewind copies, tasks and
+  tool results, and the rewind copies and tool results kept under the first id (its tasks only when
+  the current conversation has none). On the target it is all filed under the first id, so the
+  session resumes there with the same id and job, whatever it had been cleared or resumed to. The
+  durable schedules made under either id go too.
+- The conversation from before a `/clear` is another one: its transcript stays in the source's
+  profile. When a session comes back to a machine that has it under the same file name, it is kept
+  there under a new id with its tasks and rewind copies, never written over (the agent's log says
+  the id; `claude --resume <id>` opens it).
+- The ids it had before the move keep finding it on the target (kept in the job's folder, in
+  `pooltime-former-ids.json`), also after the next move.
+- When the current conversation's transcript isn't on the source, or the job's file can't be read,
+  the check blocks the move and says so. The first conversation never goes in its place.
+
+Mixed versions: an older source would send the first conversation, not the current one, without
+knowing, so a move from one is refused ("<machine> needs a newer pooltime (update the fleet)"), by
+the fleet server before anything starts (`move_resumed`), or by a newer target before the commit,
+and the session carries on at the source. An older target takes the move as usual; the session is
+then found there by its first id only, and a conversation that machine has under the same file name
+is written over (the machine the session comes from normally has it too).
 
 **Failure notes.** Every failure says what failed and why, with the words of the command that
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
@@ -3066,7 +3123,9 @@ under the home directory (`~/…`).
 
 ## Placement and resources
 
-Without `@machine` or `Ctrl+O`, the server picks the machine. Candidates are machines that:
+Without `@machine` or `Ctrl+O`, the server picks the machine, among those at the fleet's default
+location while one of them can take it ([Where new sessions start](#where-new-sessions-start)).
+Candidates are machines that:
 
 - reported in the last 15 seconds;
 - have the repo (by name or GitHub project), or can clone it from GitHub;
@@ -3136,7 +3195,7 @@ applies the rules above among them (rule `location`).
 `mini-a: least loaded · busy 6/12 · load 6.0/18 · 22.0 GB free` (the rule is one of least loaded,
 least loaded remote (or local) machine for `@remote` / `@local`, heavy project kept off the light
 machines, light project on a light machine, all busy: least bad, all short of memory: least bad,
-asked for, the only machine that can take it). The view's status
+asked for, the only machine that can take it, no remote (or local) machine can take it). The view's status
 line shows it after a start, the phone app after a start and in the session's details, and the
 dispatch answer carries it (`placement`), as do rows of sessions the server placed lately.
 
@@ -4714,7 +4773,7 @@ a call to one answers with that pointer.
   [Automated sessions](#automated-sessions-fleet_tag)). `project` is `owner/repo[/subdir]`, as in the session's
   `git remote`, or a repo name the fleet knows; `folder: true` starts it with no project, in a new
   folder of its own (as `@home` in the view). Without `machine`, the server places it as for the view's new
-  sessions, among the machines that accept starts; `machine` may also be `@remote` or `@local`,
+  sessions (on a remote machine, unless [`start_on`](#where-new-sessions-start) says otherwise), among the machines that accept starts; `machine` may also be `@remote` or `@local`,
   placed the same way among the machines at that location. The session starts in the same
   profile, shows in `ListAgents` under its name (with ` (<machine>)` added when that name isn't
   unique there, as for any stand-in), and pushes like any other session. The tool's answer
@@ -4768,8 +4827,8 @@ tag of a session no machine has listed for 90 days is forgotten.
 - `fleet_move { to, session }`: moves a session in the same profile to `to` (a machine,
   `@remote` or `@local`; left out, the machine the fleet picks by load), exactly as
   `pooltime fleet move` without `--force`
-  ([Moving a session](#moving-a-session)). `session` is its id, job id or exact name; a session
-  moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
+  ([Moving a session](#moving-a-session)). `session` is its id (or another it goes by), job id or
+  exact name; a session moving itself passes its own id, which is in `$CLAUDE_CODE_SESSION_ID` (the tool says so when
   it is left out). It answers once the machines have checked the move (45 seconds for each at
   most; when the call is cancelled before its answer is out and the move is still checking, the
   move is aborted; once the check passed the move is on, and the session hears so from the

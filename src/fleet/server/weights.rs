@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::placement::{self, Weights};
 use crate::config::ProjectWeight;
-use crate::fleet::proto::MachineReport;
+use crate::fleet::proto::{MachineReport, StartOn};
 
 /// Samples older than this are dropped.
 pub const KEEP_SAMPLES: Duration = Duration::from_secs(7 * 86_400);
@@ -39,20 +39,31 @@ struct FileOnly {
 struct FleetOnly {
     #[serde(default)]
     weights: BTreeMap<String, ProjectWeight>,
+    #[serde(default)]
+    start_on: StartOn,
 }
 
 /// `[fleet.weights]` of the config file text.
 pub fn parse(text: &str) -> anyhow::Result<Weights> {
-    let f: FileOnly = toml::from_str(text)?;
-    Ok(crate::config::weight_map(&f.fleet.weights))
+    parse_all(text).map(|(w, _)| w)
 }
 
-/// The weights from `config.toml`, re-read when its modification time changes. A file that
-/// can't be read or parsed keeps the weights it last had.
+/// `[fleet.weights]` and `[fleet] start_on` of the config file text.
+fn parse_all(text: &str) -> anyhow::Result<(Weights, StartOn)> {
+    let f: FileOnly = toml::from_str(text)?;
+    Ok((
+        crate::config::weight_map(&f.fleet.weights),
+        f.fleet.start_on,
+    ))
+}
+
+/// The weights and `start_on` from `config.toml`, re-read when its modification time changes. A file that
+/// can't be read or parsed keeps what it last had.
 pub struct WeightsFile {
     path: Option<PathBuf>,
     seen: Option<SystemTime>,
     weights: Weights,
+    start_on: StartOn,
 }
 
 impl WeightsFile {
@@ -65,7 +76,19 @@ impl WeightsFile {
             path,
             seen,
             weights,
+            start_on: StartOn::default(),
         }
+    }
+
+    /// With `on` as `start_on` until the file changes.
+    pub fn starting_on(mut self, on: StartOn) -> WeightsFile {
+        self.start_on = on;
+        self
+    }
+
+    /// `start_on` as [`WeightsFile::current`] last saw it.
+    pub fn start_on(&self) -> StartOn {
+        self.start_on
     }
 
     /// Read the file at the next [`WeightsFile::current`], changed or not.
@@ -73,7 +96,7 @@ impl WeightsFile {
         self.seen = None;
     }
 
-    /// The current weights, and whether they changed since the last call.
+    /// The current weights, and whether they (or `start_on`) changed since the last call.
     pub fn current(&mut self) -> (&Weights, bool) {
         let Some(path) = &self.path else {
             return (&self.weights, false);
@@ -84,13 +107,14 @@ impl WeightsFile {
         }
         self.seen = mtime;
         let read = match std::fs::read_to_string(path) {
-            Ok(text) => parse(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Weights::new()),
+            Ok(text) => parse_all(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
             Err(e) => Err(e.into()),
         };
         match read {
-            Ok(w) if w != self.weights => {
+            Ok((w, on)) if w != self.weights || on != self.start_on => {
                 self.weights = w;
+                self.start_on = on;
                 (&self.weights, true)
             }
             Ok(_) => (&self.weights, false),
@@ -111,14 +135,39 @@ pub fn write(
 ) -> anyhow::Result<()> {
     let project = project.trim();
     anyhow::ensure!(!project.is_empty(), "name a project");
+    rewrite(paths, |text| edit_weights(text, project, weight))
+}
+
+/// Set `[fleet] start_on` in `paths`' `config.toml`, leaving the rest as it is.
+pub fn write_start_on(paths: &crate::config::Paths, on: StartOn) -> anyhow::Result<()> {
+    rewrite(paths, |text| edit_start_on(text, on))
+}
+
+/// `text` with `[fleet] start_on` set to `on`.
+fn edit_start_on(text: &str, on: StartOn) -> anyhow::Result<String> {
+    use toml_edit::{DocumentMut, Item, Table};
+    let mut doc: DocumentMut = text.parse()?;
+    doc.as_table_mut()
+        .entry("fleet")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("fleet is not a table")?
+        .insert("start_on", toml_edit::value(on.as_str()));
+    Ok(doc.to_string())
+}
+
+/// Replace `paths`' `config.toml` with `edit` of its text, when the result is a valid config.
+fn rewrite(
+    paths: &crate::config::Paths,
+    edit: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
     let _one = crate::config::config_write_lock();
     let text = match std::fs::read_to_string(&paths.config) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", paths.config.display())),
     };
-    let next = edit_weights(&text, project, weight)
-        .with_context(|| format!("editing {}", paths.config.display()))?;
+    let next = edit(&text).with_context(|| format!("editing {}", paths.config.display()))?;
     // The result must still be a valid config.
     toml::from_str::<crate::config::Config>(&next)
         .with_context(|| format!("{} would not parse after the edit", paths.config.display()))?;
@@ -463,6 +512,34 @@ mod tests {
         assert!(parse("[fleet.weights]\nx = 0\n").is_err());
         assert!(parse("[fleet.weights]\nx = 11\n").is_err());
         assert!(parse("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_on_is_written_in_place_and_read_again() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::under(d.path());
+        // No file yet, a [fleet] with other keys, and only [fleet.weights].
+        for before in [
+            "",
+            "# mine\nport = 3460\n[fleet]\nenabled = true # on\n",
+            "[fleet.weights]\napp = \"heavy\"\n",
+        ] {
+            std::fs::write(&paths.config, before).unwrap();
+            let mut f = WeightsFile::new(Some(paths.config.clone()), parse(before).unwrap());
+            assert_eq!(f.start_on(), StartOn::Remote);
+            for on in [StartOn::Local, StartOn::Any, StartOn::Remote] {
+                write_start_on(&paths, on).unwrap();
+                f.forget();
+                assert!(f.current().1, "{before:?} {on:?}");
+                assert_eq!(f.start_on(), on);
+            }
+            let text = std::fs::read_to_string(&paths.config).unwrap();
+            for line in before.lines() {
+                assert!(text.contains(line), "{line:?} kept in {text:?}");
+            }
+            assert_eq!(parse(&text).unwrap(), parse(before).unwrap());
+        }
+        assert!(parse("[fleet]\nstart_on = \"moon\"\n").is_err());
     }
 
     #[test]

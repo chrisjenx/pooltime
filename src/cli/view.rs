@@ -1,8 +1,10 @@
 //! `pooltime view`: the fleet's sessions on this terminal.
 
+use anyhow::Context as _;
 use clap::{Args, Subcommand};
 
 use crate::config::{Care, Level, Paths};
+use crate::fleet::proto::StartOn;
 use crate::fleet::view;
 use crate::fleet::view::assistant::{self, Target};
 use crate::fleet::view::client::{Client, Field, ViewConfig};
@@ -59,6 +61,7 @@ pub enum ViewCmd {
         /// The task.
         prompt: String,
         /// The machine to start it on, or `@remote` / `@local` for the server to pick one there.
+        /// By default, where `pooltime view start-on` says.
         #[arg(long, value_name = "M")]
         machine: Option<String>,
         /// Its name; by default the prompt's first words.
@@ -70,6 +73,15 @@ pub enum ViewCmd {
         /// Print the server's answer as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Show or set where new sessions start when nobody names a machine, for the whole fleet:
+    /// yours from the view, the phone app and Slack, and those agents start.
+    StartOn {
+        /// `remote`: a machine you reach over the network; `local`: one you work at; `any`:
+        /// whichever has the most headroom. When none at that location can take a session, it
+        /// starts on another.
+        #[arg(value_name = "remote|local|any", value_parser = StartOn::parse)]
+        place: Option<StartOn>,
     },
     /// Send TEXT to a session as the user's next message.
     Reply {
@@ -248,6 +260,15 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
         Some(ViewCmd::Assistant(cmd)) => {
             return run_assistant(&Client::new(&cfg)?, profile.filter.id(), cmd).await;
         }
+        Some(ViewCmd::StartOn { place }) => {
+            let client = Client::new(&cfg)?;
+            let was = client.snapshot().await?.start_on;
+            if let (Some(on), Some(_)) = (place, was) {
+                client.set_start_on(on).await?;
+            }
+            println!("{}", start_on_words(was, place)?);
+            return Ok(0);
+        }
         Some(
             cmd @ (ViewCmd::Start { .. }
             | ViewCmd::Reply { .. }
@@ -266,6 +287,37 @@ pub async fn run(paths: &Paths, args: ViewArgs) -> anyhow::Result<i32> {
     }
     view::run(cfg, &dir, paths, profile).await?;
     Ok(0)
+}
+
+/// What `pooltime view start-on` says: `was` is the server's setting before (`None`: an older
+/// server has none), `set` the one just made.
+fn start_on_words(was: Option<StartOn>, set: Option<StartOn>) -> anyhow::Result<String> {
+    let on = |o: StartOn| match o {
+        StartOn::Remote => "a remote machine",
+        StartOn::Local => "a local machine",
+        StartOn::Any => "any machine",
+    };
+    let was = was.context("the fleet server is too old for this setting: update pooltime there")?;
+    Ok(match set {
+        None => {
+            let others: Vec<&str> = StartOn::ALL
+                .into_iter()
+                .filter(|o| *o != was)
+                .map(StartOn::as_str)
+                .collect();
+            format!(
+                "New sessions start on {}. Change it: pooltime view start-on {}",
+                on(was),
+                others.join("|")
+            )
+        }
+        Some(new) if new == was => format!("New sessions already start on {}.", on(was)),
+        Some(new) => format!(
+            "New sessions now start on {} (was: {}).",
+            on(new),
+            was.as_str()
+        ),
+    })
 }
 
 /// `pooltime view assistant …`. `profile` is the profile the view is scoped to (`--profile`, or
@@ -697,6 +749,36 @@ mod tests {
             Some(ViewCmd::Assistant(a)) => a,
             other => panic!("not the assistant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn start_on_parses_and_says_what_it_did() {
+        let parse = |args: &[&str]| {
+            let argv = [&["pooltime", "start-on"], args].concat();
+            Cli::try_parse_from(argv).map(|c| match c.view.cmd {
+                Some(ViewCmd::StartOn { place }) => place,
+                other => panic!("not start-on: {other:?}"),
+            })
+        };
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&["local"]).unwrap(), Some(StartOn::Local));
+        assert_eq!(parse(&["@remote"]).unwrap(), Some(StartOn::Remote));
+        assert!(parse(&["moon"]).is_err());
+        use StartOn::{Any, Local, Remote};
+        let say = |was, set| start_on_words(was, set).unwrap();
+        assert_eq!(
+            say(Some(Remote), None),
+            "New sessions start on a remote machine. Change it: pooltime view start-on local|any"
+        );
+        assert_eq!(
+            say(Some(Remote), Some(Local)),
+            "New sessions now start on a local machine (was: remote)."
+        );
+        assert_eq!(
+            say(Some(Any), Some(Any)),
+            "New sessions already start on any machine."
+        );
+        assert!(start_on_words(None, Some(Any)).is_err(), "an older server");
     }
 
     #[test]

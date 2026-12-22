@@ -8,8 +8,8 @@ disable-model-invocation: true
 Start a new session on the pooltime fleet. The request: `$ARGUMENTS`
 
 1. If the request's first word is a machine name from `fleet_machines`, `@remote` or `@local`,
-   that is where it runs; the rest is the task. Otherwise the whole request is the task and the
-   fleet server picks the machine. If there is no task, ask what the new session should do and
+   that is where it runs; the rest is the task. Otherwise the whole request is the task and it
+   starts where the user's setting says (a remote machine unless they changed it). If there is no task, ask what the new session should do and
    stop.
 2. The project is this session's repo, as `owner/repo` from `git remote get-url origin` (with a
    subfolder after it, `owner/repo/sub`, when this session works in one). Outside a repo, start

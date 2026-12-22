@@ -17,7 +17,13 @@ use crate::fleet_server::{machine, start_in, Fleet};
 const SID: &str = "laptop-s0";
 
 /// The capabilities of an agent that moves sessions today.
-const MOVES: [&str; 4] = ["move", "move_check", "move_tree", "move_git_ssh"];
+const MOVES: [&str; 5] = [
+    "move",
+    "move_check",
+    "move_tree",
+    "move_git_ssh",
+    "move_resumed",
+];
 
 /// A machine that moves sessions (unless `can_move` is false), on a tested Claude Code, with
 /// repo `app` and, on the laptop, session [`SID`] working in it.

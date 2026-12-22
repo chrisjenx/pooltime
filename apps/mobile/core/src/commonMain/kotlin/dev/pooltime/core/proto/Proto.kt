@@ -491,6 +491,8 @@ data class Snapshot(
     @SerialName("offline_sessions") val offlineSessions: List<FleetSession> = emptyList(),
     /** The owner is active at a pooltime view (it reported input lately): the app posts no local notification. */
     @SerialName("owner_active") val ownerActive: Boolean = false,
+    /** Where a session that names no machine starts: `remote`, `local` or `any`; null from older servers (any machine). */
+    @SerialName("start_on") val startOn: String? = null,
 )
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */

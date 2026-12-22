@@ -118,7 +118,7 @@ Sessions tab's badge counts the sessions waiting in every profile, whatever the 
 New session has a **Claude profile** picker. It defaults to the chosen profile, or with All to the
 machine's default. It shows only when the server and the machine's agent both serve profiles; an
 older server would drop the choice, so the app never sends one there. With the machine left on
-Automatic, a profile only one machine serves sends the session to that machine. A session's header
+its default, a profile only one machine serves sends the session to that machine. A session's header
 shows its profile beside its machine ("laptop · Work").
 
 ### Where a session goes
@@ -126,8 +126,10 @@ shows its profile beside its machine ("laptop · Work").
 In New session, `@machine`, `@repo` and `@repo/sub/folder` in the prompt pick where it runs;
 `@remote` and `@local` pick any machine at that location, and the server chooses the least loaded
 one (it clones the repo first when it has no copy). A machine counts as `remote` unless its agent was set
-with `pooltime agent set --location local` (do that on the laptop). The Machine picker lists
-"Any remote machine" and "Any local machine" while the online machines sit at both locations. A
+with `pooltime agent set --location local` (do that on the laptop). The Machine picker starts
+on the fleet's default, "Any remote machine (default)" unless `pooltime view start-on` changed it
+([fleet.md](fleet.md#where-new-sessions-start)), then lists the other location while the online
+machines sit at both, and each machine. With an older server it starts on "Any machine". A
 machine named `remote` or `local` is meant by the word only while no machine is tagged with that
 location. The words need a server that knows locations; an older one answers "no machine named
 @remote".

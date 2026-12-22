@@ -1523,6 +1523,7 @@ async fn run_server(paths: &Paths, args: RunArgs) -> anyhow::Result<i32> {
             push: file.push,
             assistant: file.assistant,
             weights: file.weights,
+            start_on: file.start_on,
             mcp_adopt_refuse: file.mcp_adopt_refuse,
         },
     )?

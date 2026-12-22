@@ -105,6 +105,7 @@ The fleet server inside the daemon. See [Fleet mode](fleet.md#running-the-server
 | `port` | `3470` | fleet server port |
 | `advertise` | `[]` | hosts or IPs machines reach the server by; go into its certificate. Empty keeps the last list |
 | `inference_url` | (none) | this pool's own inference URL on the network. Set: each joining machine gets its own proxy key and its Claude Code is pointed here; its agent then relays that inference through the fleet server over TLS ([fleet.md](fleet.md#inference-over-the-fleet-servers-tls)), so only machines outside the fleet need to reach this URL |
+| `start_on` | `"remote"` | where a new session that names no machine starts: `remote`, `local` or `any` ([fleet.md](fleet.md#where-new-sessions-start)). Set it with `pooltime view start-on`; a running server re-reads it |
 
 ### `[fleet.push]`
 

@@ -22,7 +22,7 @@ use super::push::{PushConfigView, PushPrefs};
 use super::{CallError, FleetState};
 use crate::fleet::proto::{
     capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, ReportAnswer,
-    Snapshot, ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
+    Snapshot, StartOn, ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
@@ -185,6 +185,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/ssh/{id}/client", get(super::ssh::client))
         .route("/fleet/v1/ssh/{id}/agent", get(super::ssh::agent))
         .route("/fleet/v1/weights", get(weights_get).post(weights_set))
+        .route("/fleet/v1/start-on", post(start_on_set))
         .route("/fleet/v1/push", get(push_get))
         .route("/fleet/v1/push/register", post(push_register))
         .route("/fleet/v1/push/unregister", post(push_unregister))
@@ -959,7 +960,10 @@ pub(crate) async fn start_session(
         needs.push(capability::IMAGES);
     }
     let wanted_profile = req.profile.clone().unwrap_or_default();
-    let target = super::placement::parse_target(req.machine.as_deref());
+    let target = match super::placement::parse_target(req.machine.as_deref()) {
+        super::placement::Target::Auto => state.registry().default_target(),
+        named => named,
+    };
     let named = matches!(target, super::placement::Target::Machine(_));
     let repo = if req.folder {
         super::placement::FOLDER
@@ -968,12 +972,13 @@ pub(crate) async fn start_session(
     };
     let has_repo = |r: &MachineReport| super::placement::has_repo(r, repo);
     let allowed = |r: &MachineReport| match origin {
-        // A machine that has no copy is only picked when it serves the profile asked for; one
-        // named is told so by its agent.
+        // Only a machine that serves the profile asked for is picked (an older agent that
+        // doesn't list its profiles: one with a copy of the repo); one named is told so by its
+        // agent.
         StartOrigin::View => {
             named
                 || !profile
-                || has_repo(r)
+                || (r.profiles.is_empty() && has_repo(r))
                 || r.profiles.iter().any(|p| p.id == wanted_profile.trim())
         }
         StartOrigin::Fleet => {
@@ -988,8 +993,7 @@ pub(crate) async fn start_session(
     let deadline = Instant::now() + state.settings.command_wait.max(CLONE_WAIT);
     // A project no machine has is cloned only where someone asked for it: a mistyped one isn't
     // fetched and trusted on a machine nobody named.
-    if target == super::placement::Target::Auto && !req.folder && !state.registry().knows_repo(repo)
-    {
+    if req.machine.is_none() && !req.folder && !state.registry().knows_repo(repo) {
         return Err(super::placement::PlacementError::NoRepo {
             machine: None,
             repo: repo.to_owned(),
@@ -1194,6 +1198,11 @@ async fn session_action(
     body: Bytes,
 ) -> Result<Json<CommandOutcome>, ApiError> {
     authorize(&state, &headers, Role::View)?;
+    // Named by another of its ids: the one it is reported under, which all of this goes by.
+    let session_id = state
+        .registry()
+        .session_named(&session_id, Instant::now())
+        .map_or(session_id, |s| s.info.session_id);
     if action == "automated" {
         return tag_session(&state, &session_id, &body).map(Json);
     }
@@ -1414,6 +1423,32 @@ async fn pool(
 
 fn internal(e: anyhow::Error) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+#[derive(Deserialize)]
+struct StartOnSet {
+    start_on: String,
+}
+
+/// Set where a new session that names no machine goes: admins only; written to `config.toml`.
+/// Answers what is in use now, as [`Snapshot::start_on`](crate::fleet::proto::Snapshot) has it.
+async fn start_on_set(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<StartOnSet>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    authorize(&state, &headers, Role::Admin).map_err(|e| match e.0 {
+        StatusCode::FORBIDDEN => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only an admin view can change this: run it where `pooltime view` is an admin",
+        ),
+        _ => e,
+    })?;
+    let on =
+        StartOn::parse(&req.start_on).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+    state.set_start_on(on).map_err(internal)?;
+    let now = state.registry().start_on();
+    Ok(Json(serde_json::json!({ "start_on": now })))
 }
 
 /// Project weights next to what projects are seen to cost, with suggestions.

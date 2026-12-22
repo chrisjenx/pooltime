@@ -127,10 +127,12 @@ pub(crate) fn start_move(
         let now = Instant::now();
         let mut reg = state.registry();
         let row = reg
-            .session(&session_id, now)
+            .session_named(&session_id, now)
             .ok_or_else(|| super::no_holder(&reg, &session_id, now))?;
         let from = row.machine;
         let session = row.info;
+        // The move goes by its first id, whichever was asked for.
+        let session_id = session.session_id.clone();
         let source = reg
             .report_of(&from)
             .cloned()
@@ -186,6 +188,9 @@ pub(crate) fn start_move(
         let older = [&from, &to]
             .into_iter()
             .find(|m| !V2.iter().all(|c| reg.has_capability(m, c)))
+            // Nor from a source that could send an old conversation of the session's instead of
+            // the one it runs: it can't tell, so neither can anyone here.
+            .or_else(|| Some(&from).filter(|m| !reg.has_capability(m, capability::MOVE_RESUMED)))
             .cloned();
         if let Some(p) = session.profile.as_deref() {
             if !target.profiles.iter().any(|x| x.id == p) {

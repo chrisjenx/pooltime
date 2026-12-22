@@ -435,6 +435,8 @@ fn snapshot() -> Snapshot {
         owner_active: false,
         // Left out while empty.
         ssh_sessions: vec![],
+        // As an older server sends it.
+        start_on: None,
     }
 }
 
