@@ -1781,7 +1781,8 @@ async fn a_secret_only_the_index_has_keeps_its_checkout_which_is_no_home() {
                 &w,
                 &rec,
                 "it holds files the move did not carry (1: secrets, notes in build output, or \
-                 what .pooltime/move leaves)",
+                 what .pooltime/move leaves), one of them only staged, where ls doesn't show it \
+                 (git diff --cached --name-only does)",
             );
         }
         assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
