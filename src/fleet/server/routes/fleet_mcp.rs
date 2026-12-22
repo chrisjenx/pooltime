@@ -152,7 +152,7 @@ fn tools() -> Value {
                     "project": { "type": "string", "description": "The project as owner/repo[/subdir] (from `git remote get-url origin`), or a repo name the fleet knows" },
                     "prompt": { "type": "string", "description": "What the new session should do" },
                     "name": { "type": "string", "description": "A short name for the session (default: from the prompt)" },
-                    "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the user's setting (remote unless they changed it)" },
+                    "machine": { "type": "string", "description": "The machine to start it on (see fleet_machines), or @remote / @local for any machine at that location; default: the user's setting (remote unless they changed it). An automated session takes only a remote one" },
                     "model": { "type": "string", "description": "A model alias or id (default: the machine's)" },
                     "folder": { "type": "boolean", "description": "Start with no project, in a new folder of the session's own (leave `project` out)" },
                     "automated": { "type": "boolean", "description": "Tag it automated (see fleet_tag): for a session you start on a schedule or for an outside event, not because the user asked for it" },
@@ -183,7 +183,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location. Leave it out to let the fleet pick the least loaded machine" },
+                    "to": { "type": "string", "description": "The machine to move to (see fleet_machines), or @remote / @local for any machine at that location. Leave it out to let the fleet pick the least loaded machine. An automated session goes only to a remote one" },
                     "session": { "type": "string", "description": "The session to move: its id, job id or exact name. This session's id is in $CLAUDE_CODE_SESSION_ID (run `echo $CLAUDE_CODE_SESSION_ID`)" },
                     "check": { "type": "boolean", "description": "Only check whether the move can go ahead (the repo, free disk, git and Claude Code on the target, the checkout here) and say what was found; nothing is moved and the turn goes on" },
                 },
@@ -193,7 +193,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_tag",
-            "description": "Tag a Claude Code session in this profile automated, or untag it. Automated sessions list in a folded group apart from the user's, send no notifications, and are removed once they have been finished for 30 minutes with nothing keeping them (not while a pull request is open, work or a schedule is pending, or they are pinned; never one that has had a repeating schedule). If you run on a schedule or a loop and start sessions nobody asked for by hand, tag yourself and each one you start (fleet_start with `automated: true`, or this after `claude --bg`, with the job id it printed). Before an automated session ends its turn to wait for an answer from elsewhere (a chat, an inbox), it sets `waiting_on`, and clears it once answered, or it may be removed while it waits. Never tag a session the user started or talks to; one they untagged can't be tagged again from here.",
+            "description": "Tag a Claude Code session in this profile automated, or untag it. Automated sessions list in a folded group apart from the user's, send no notifications, start and move only to remote machines (one the user works at may go offline), and are removed once they have been finished for 30 minutes with nothing keeping them (not while a pull request is open, work or a schedule is pending, or they are pinned; never one that has had a repeating schedule). If you run on a schedule or a loop and start sessions nobody asked for by hand, tag yourself and each one you start (fleet_start with `automated: true`, which picks a remote machine, rather than `claude --bg`, which stays on this one and needs this tool with the job id it printed). Before an automated session ends its turn to wait for an answer from elsewhere (a chat, an inbox), it sets `waiting_on`, and clears it once answered, or it may be removed while it waits. Never tag a session the user started or talks to; one they untagged can't be tagged again from here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -231,6 +231,12 @@ async fn fleet_move(state: &Shared, caller: &str, profile: &str, args: &Value) -
     } else {
         format!("\"{}\"", row.info.name)
     };
+    if row.info.automated.is_some() && is_local(state, to) {
+        return local_refused(
+            to,
+            "leave `to` out for a remote one; the user can move it there from the view",
+        );
+    }
     if args.get("check").and_then(Value::as_bool) == Some(true) {
         return match super::moves::start_move(state, &row.info.session_id, to, false, true) {
             Ok((id, _)) => match state.wait_check(&id).await {
@@ -380,6 +386,30 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// The placement target of an automated session: the user's own machine may go offline.
+pub(super) const REMOTE: &str = "@remote";
+
+/// Whether `machine` (as a tool was given it) is a machine the user works at.
+fn is_local(state: &FleetState, machine: &str) -> bool {
+    use super::super::placement::{parse_target, Target};
+    use crate::fleet::proto::{effective_location, MachineLocation};
+    match parse_target(Some(machine)) {
+        Target::Location(l) => l == MachineLocation::Local,
+        Target::Machine(m) => state
+            .registry()
+            .report_of(m)
+            .is_some_and(|r| effective_location(r) == MachineLocation::Local),
+        Target::Auto | Target::Prefer(_) => false,
+    }
+}
+
+fn local_refused(machine: &str, instead: &str) -> Value {
+    tool_error(format!(
+        "automated sessions run only on remote machines, and {machine} is one the user works at \
+         and may take offline: {instead}"
+    ))
+}
+
 async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
     if !caller_serves(state, caller, profile) {
         return not_served(profile);
@@ -409,10 +439,18 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
     };
     let automated = args.get("automated").and_then(Value::as_bool) == Some(true)
         || arg(args, "started_by").is_some_and(|by| {
-            find_session(state, profile, by).is_ok_and(|s| s.info.automated.is_some())
+            // By its id also while no machine lists it.
+            state.registry().automated(by).is_some()
+                || find_session(state, profile, by).is_ok_and(|s| s.info.automated.is_some())
         });
     let machine = arg(args, "machine").map(str::to_owned);
     let now = Instant::now();
+    if let Some(m) = machine
+        .as_deref()
+        .filter(|m| automated && is_local(state, m))
+    {
+        return local_refused(m, "leave `machine` out");
+    }
     // `@remote` / `@local` are left to placement, which keeps to the machines that take starts
     // and serve the profile; a named machine is checked here, to say why it can't.
     let named = machine.as_deref().filter(|m| {
@@ -467,7 +505,7 @@ async fn fleet_start(state: &FleetState, caller: &str, profile: &str, args: &Val
         ..StartRequest::default()
     };
     // Dropped here (an error, or the request itself dropped mid-wait), the slot goes back.
-    let out = start_session(state, req, StartOrigin::Fleet).await;
+    let out = start_session(state, req, StartOrigin::Fleet { automated }).await;
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -1181,6 +1219,177 @@ mod tests {
             assert_eq!(result_text(&r).contains("tagged automated"), tagged, "{r}");
             task.abort();
         }
+    }
+
+    /// The user's own machine, which can start and move sessions.
+    fn own_machine() -> MachineReport {
+        let caps = [
+            STARTS,
+            &[
+                capability::STOP,
+                capability::REMOVE,
+                capability::MOVE,
+                capability::MOVE_CHECK,
+                capability::MOVE_TREE,
+                capability::MOVE_GIT_SSH,
+                capability::MOVE_RESUMED,
+            ],
+        ]
+        .concat();
+        let (a, b, c) = crate::fleet::claude::rewind::TESTED_FROM;
+        let mut r = machine(&caps, true);
+        r.location = Some(crate::fleet::proto::MachineLocation::Local);
+        r.cc_version = Some(format!("{a}.{b}.{c}"));
+        r
+    }
+
+    #[tokio::test]
+    async fn fleet_start_automated_never_starts_on_the_users_machine() {
+        let start = async |remote: bool, extra: Value| {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path());
+            let laptop = with_sessions(&state);
+            state.tag("s-1111", Some(Automated::default())).unwrap();
+            {
+                let mut reg = state.registry();
+                reg.report("laptop", own_machine(), Instant::now());
+                if !remote {
+                    reg.report("mini-1", machine(NO_STARTS, true), Instant::now());
+                }
+            }
+            let (on_laptop, _) = answer(&state, "laptop");
+            let (on_mini, _) = answer(&state, "mini-1");
+            let mut full = json!({"project": "acme/app", "prompt": "go"});
+            full.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let r = call(&state, "personal", &laptop, full).await;
+            on_laptop.abort();
+            on_mini.abort();
+            (r["isError"] == false, result_text(&r).to_owned())
+        };
+        // With no other machine to take it, one the user asked for goes to theirs.
+        let (ok, said) = start(false, json!({})).await;
+        assert!(ok && said.contains("on laptop"), "{said}");
+        for by in [json!({"automated": true}), json!({"started_by": "s-1111"})] {
+            let (ok, said) = start(false, by.clone()).await;
+            assert!(!ok && said.contains("no online remote machine"), "{said}");
+            let (ok, said) = start(true, by).await;
+            assert!(ok && said.contains("on mini-1"), "{said}");
+        }
+        // A project nobody knows is still not cloned where nobody named a machine.
+        let typo = json!({"automated": true, "project": "acme/ap"});
+        let (ok, said) = start(true, typo).await;
+        assert!(
+            !ok && said.contains("no machine has repo acme/ap"),
+            "{said}"
+        );
+        // With no project it is the same.
+        let home = json!({"automated": true, "folder": true, "project": null});
+        let (ok, said) = start(false, home).await;
+        assert!(!ok && said.contains("no online"), "{said}");
+        for named in ["laptop", "@local"] {
+            let (ok, said) = start(true, json!({"automated": true, "machine": named})).await;
+            assert!(!ok && said.contains("only on remote machines"), "{said}");
+            let (ok, said) = start(true, json!({"machine": named})).await;
+            assert!(ok && said.contains("on laptop"), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_start_knows_a_tagged_starter_no_machine_lists() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = three(&state);
+        state.tag("s-gone", Some(Automated::default())).unwrap();
+        let (task, _) = answer(&state, "mini-1");
+        let args = json!({"project": "acme/app", "prompt": "go", "started_by": "s-gone"});
+        let r = call(&state, "personal", &laptop, args).await;
+        task.abort();
+        assert!(tag_of(&state, "s-new").is_some(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn an_automated_session_is_moved_to_the_users_machine_only_by_them() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+        s.cwd = "/Users/me/git/app".into();
+        let mut m1 = own_machine();
+        m1.location = None;
+        m1.sessions = vec![s];
+        {
+            let mut reg = state.registry();
+            reg.report("mini-1", m1, Instant::now());
+            reg.report("laptop", own_machine(), Instant::now());
+        }
+        let start = |to: &str| {
+            super::super::moves::start_move(&state, "s-1111", to, false, false)
+                .map(|(_, to)| to)
+                .map_err(|e| e.1)
+        };
+        state.tag("s-1111", Some(Automated::default())).unwrap();
+        let none = start("").unwrap_err();
+        assert!(none.contains("remote machine"), "{none}");
+        for to in ["laptop", "@local"] {
+            let r = move_call(&state, &laptop, json!({"to": to, "session": "s-1111"})).await;
+            assert_eq!(r["isError"], true, "{r}");
+            assert!(
+                result_text(&r).contains("move it there from the view"),
+                "{r}"
+            );
+        }
+        let mut m2 = own_machine();
+        m2.location = None;
+        state.registry().report("mini-2", m2, Instant::now());
+        let r = json!({"to": "laptop", "session": "s-1111", "check": true});
+        let r = move_call(&state, &laptop, r).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(start("").as_deref(), Ok("mini-2"));
+    }
+
+    #[tokio::test]
+    async fn the_user_may_move_an_automated_session_to_their_machine() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        with_sessions(&state);
+        let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+        s.cwd = "/Users/me/git/app".into();
+        let mut m1 = own_machine();
+        m1.location = None;
+        m1.sessions = vec![s];
+        {
+            let mut reg = state.registry();
+            reg.report("mini-1", m1, Instant::now());
+            reg.report("laptop", own_machine(), Instant::now());
+        }
+        state.tag("s-1111", Some(Automated::default())).unwrap();
+        let start = |to: &str| {
+            super::super::moves::start_move(&state, "s-1111", to, false, false)
+                .map(|(_, to)| to)
+                .map_err(|e| e.1)
+        };
+        assert_eq!(start("laptop").as_deref(), Ok("laptop"), "from the view");
+    }
+
+    #[tokio::test]
+    async fn an_untagged_session_may_be_moved_to_the_users_machine_by_the_fleet() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        with_sessions(&state);
+        let mut s = row("s-1111", "11111111", "watch slack", Some("personal"));
+        s.cwd = "/Users/me/git/app".into();
+        let mut m1 = own_machine();
+        m1.location = None;
+        m1.sessions = vec![s];
+        {
+            let mut reg = state.registry();
+            reg.report("mini-1", m1, Instant::now());
+            reg.report("laptop", own_machine(), Instant::now());
+        }
+        let r = super::super::moves::start_move(&state, "s-1111", "", false, false);
+        assert_eq!(r.map(|(_, to)| to).map_err(|e| e.1), Ok("laptop".into()));
     }
 
     #[tokio::test]
