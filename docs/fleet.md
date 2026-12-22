@@ -3256,8 +3256,8 @@ for everything in it:
 - no process of this user has it open, mapped or as its working folder (by inode, so another name
   of the same file counts), no running process has its name anywhere on its command line, and no
   listed session or transcript written in the last 3 hours works in it;
-- it holds no socket, pipe or device, no lock or pid file, no mount point, no folder a container has
-  mounted (seen on Linux only), no disk image, no git
+- it holds no socket, pipe or device, no lock or pid file, no mount point (on Linux not in any
+  container or sandbox either), no folder a container has mounted (seen on Linux only), no disk image, no git
   (or jj, hg, svn) checkout or bare repository, nothing marked protected (macOS marks its services'
   folders so), and no folder that can't be read or changed;
 - it isn't itself a link or a hidden name (but for `.tmpXXXXXX`, the Rust `tempfile` crate's), its
@@ -3268,7 +3268,8 @@ for everything in it:
 Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
 everything. Some uses can't be seen: another user's process (root's too) that has a file of this
 user open without naming it, a program that only remembers a path, and one that only reads a file
-now and then and closes it again; on macOS also a folder given to a container or virtual machine. On
+now and then and closes it again; on macOS also a folder given to a container or
+virtual machine, on Linux one that only backs an overlay or a loop device. On
 Linux the few processes the kernel hides from their own user
 (`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over (`sshd` may be
 writing a file someone uploads with `sftp`, which is then recent); any other one keeps everything, and

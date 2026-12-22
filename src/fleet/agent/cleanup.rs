@@ -267,14 +267,19 @@ pub fn process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 /// The probe works: it lists `own`, the agent's own working directory (as given or resolved).
 /// A listing that misses it may miss anything.
 pub fn probe_ok(cwds: &[PathBuf], own: &Path) -> bool {
+    // As given first: resolving a folder on a dead network volume may never return.
+    if cwds.iter().any(|c| c == own) {
+        return true;
+    }
     let canon = own.canonicalize().ok();
+    if cwds.iter().any(|c| canon.as_deref() == Some(c.as_path())) {
+        return true;
+    }
     cwds.iter().any(|c| {
-        c == own
-            || canon.as_deref() == Some(c.as_path())
-            || c.canonicalize()
-                .ok()
-                .zip(canon.as_ref())
-                .is_some_and(|(a, b)| &a == b)
+        c.canonicalize()
+            .ok()
+            .zip(canon.as_ref())
+            .is_some_and(|(a, b)| &a == b)
     })
 }
 

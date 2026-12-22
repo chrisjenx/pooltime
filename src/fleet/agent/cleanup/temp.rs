@@ -363,10 +363,28 @@ pub fn in_mounts(mounts: &[PathBuf], dir: &Path, name: &OsStr) -> bool {
     mounts.iter().any(|m| m.starts_with(&p))
 }
 
+/// Everything mounted on, or from, a folder in `root`, by this process' `mountinfo` (`own`) and
+/// every process' (`all`). A sandbox can have mounts of its own on a folder that looks plain from
+/// here, and deleting that folder would take them away; its paths may also mean another folder
+/// than ours, which only keeps more.
+pub fn mounts_seen<'a>(
+    own: &str,
+    all: impl IntoIterator<Item = &'a String>,
+    root: &Path,
+) -> Option<Vec<PathBuf>> {
+    let mut out = mount_points(own);
+    for text in all {
+        out.extend(mount_points(text));
+        out.extend(mounted_elsewhere(own, text, root)?);
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 /// The mount points now, without asking the volumes (one may be dead). A mount of another device
 /// shows by its device number too; on Linux a bind mount of the same one shows only here. There
-/// it also has the folders of `root` that a container, say, has mounted elsewhere: such a mount
-/// shows only to the processes in it.
+/// it also has the mounts of other processes ([`mounts_seen`]): a container's show only to them.
 #[cfg(target_os = "linux")]
 fn mounts(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let own = std::fs::read_to_string("/proc/self/mountinfo")?;
@@ -395,14 +413,8 @@ fn mounts(root: &Path) -> std::io::Result<Vec<PathBuf>> {
             }
         }
     }
-    let mut out = mount_points(&own);
-    for text in &all {
-        out.extend(
-            mounted_elsewhere(&own, text, root)
-                .ok_or_else(|| std::io::Error::other("the folder's own volume isn't listed"))?,
-        );
-    }
-    Ok(out)
+    mounts_seen(&own, &all, root)
+        .ok_or_else(|| std::io::Error::other("the folder's own volume isn't listed"))
 }
 
 #[cfg(target_os = "macos")]
@@ -943,21 +955,43 @@ impl<'a> Aside<'a> {
             .map_err(|e| format!("can't be put back ({e}); it is in {}", self.path.display()))
     }
 
-    /// Delete `name`, which was just looked at. An error before anything of it is gone leaves it
-    /// among those to put back.
+    /// Delete `name`, which was just looked at. When nothing of it could be deleted it goes back
+    /// where it was; what is left of one that was partly deleted stays here.
     fn delete(&mut self, name: &CStr) -> Result<(), Outcome> {
+        let failed = |e: String| Outcome::Failed(format!("delete: {e}"));
         let n: u64 = rand::random();
-        let doomed = CString::new(format!("{DOOMED}{n:016x}"))
-            .map_err(|e| Outcome::Failed(format!("delete: {e}")))?;
-        rustix::fs::renameat_with(&self.fd, name, &self.fd, &doomed, RenameFlags::NOREPLACE)
-            .map_err(|e| Outcome::Failed(format!("delete: {e}")))?;
-        self.holds.retain(|n| n.as_c_str() != name);
-        delete(self.fd.as_fd(), &doomed, self.root.id.0).map_err(|e| {
-            Outcome::Failed(format!(
-                "delete: {e}; what is left of it is in {}",
-                self.path.display()
-            ))
-        })
+        let doomed =
+            CString::new(format!("{DOOMED}{n:016x}")).map_err(|e| failed(e.to_string()))?;
+        let mut gone = false;
+        let rename = |from: &CStr, to: &CStr| {
+            rustix::fs::renameat_with(&self.fd, from, &self.fd, to, RenameFlags::NOREPLACE)
+        };
+        let done = rename(name, &doomed)
+            .map_err(std::io::Error::from)
+            .and_then(|()| {
+                delete(self.fd.as_fd(), &doomed, self.root.id.0, &mut gone).inspect_err(|_| {
+                    if !gone && rename(&doomed, name).is_err() {
+                        gone = true;
+                    }
+                })
+            });
+        match done {
+            Ok(()) => {
+                self.holds.retain(|n| n.as_c_str() != name);
+                Ok(())
+            }
+            Err(e) if gone => {
+                self.holds.retain(|n| n.as_c_str() != name);
+                Err(failed(format!(
+                    "{e}; what is left of it is in {}",
+                    self.path.display()
+                )))
+            }
+            Err(e) => Err(failed(match self.put_back(name) {
+                Ok(()) => e.to_string(),
+                Err(more) => format!("{e}; {more}"),
+            })),
+        }
     }
 }
 
@@ -978,19 +1012,24 @@ fn put_back(from: BorrowedFd<'_>, to: BorrowedFd<'_>, name: &CStr) -> rustix::io
 }
 
 /// Delete `name` in `dir` and everything in it, never following a link nor leaving `device`.
-fn delete(dir: BorrowedFd<'_>, name: &CStr, device: u64) -> std::io::Result<()> {
+/// `gone` says whether anything of it was deleted, also after an error.
+fn delete(dir: BorrowedFd<'_>, name: &CStr, device: u64, gone: &mut bool) -> std::io::Result<()> {
     let st = lstat(dir, name)?;
     if dev(&st) != device {
         return Err(std::io::Error::other("it holds a mount point"));
     }
     if kind(&st) != FileType::Directory {
-        return Ok(rustix::fs::unlinkat(dir, name, AtFlags::empty())?);
+        rustix::fs::unlinkat(dir, name, AtFlags::empty())?;
+        *gone = true;
+        return Ok(());
     }
     let fd = open_folder(dir, name, &st)?;
     for n in list(&fd)? {
-        delete(fd.as_fd(), &n, device)?;
+        delete(fd.as_fd(), &n, device, gone)?;
     }
-    Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?)
+    rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+    *gone = true;
+    Ok(())
 }
 
 /// Put back what passes that died left aside in the system's temporary folders, whatever the
@@ -1030,7 +1069,7 @@ fn recover(root: &Root, uid: u32, finish: bool) {
         for n in list(&fd).unwrap_or_default() {
             if n.to_bytes().starts_with(DOOMED.as_bytes()) {
                 if finish {
-                    if let Err(e) = delete(fd.as_fd(), &n, root.id.0) {
+                    if let Err(e) = delete(fd.as_fd(), &n, root.id.0, &mut false) {
                         tracing::warn!("cleanup: what is left in {text}: {e}");
                     }
                 }

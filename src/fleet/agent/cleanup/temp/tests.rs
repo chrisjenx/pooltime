@@ -866,7 +866,7 @@ fn another_users_files_and_other_devices_stay() {
         .unwrap_err()
         .contains("another user"));
     assert!(see(uid, root.id.0 + 1).unwrap_err().contains("mount"));
-    assert!(delete(root.fd.as_fd(), c"entry", root.id.0 + 1).is_err());
+    assert!(delete(root.fd.as_fd(), c"entry", root.id.0 + 1, &mut false).is_err());
     assert!(f.root.join("entry/a.txt").exists());
 }
 
@@ -969,30 +969,74 @@ fn what_is_left_of_a_deletion_is_never_put_back() {
     assert_eq!(f.names(), ["entry"]);
 }
 
+/// Forbid deleting `p`, in a way its flags and mode don't show.
+#[cfg(target_os = "macos")]
+fn forbid(p: &Path) {
+    for (acl, p) in [
+        ("everyone deny delete", p),
+        ("everyone deny delete_child", p.parent().unwrap()),
+    ] {
+        let ok = std::process::Command::new("chmod")
+            .args(["+a", acl])
+            .arg(p)
+            .status();
+        assert!(ok.unwrap().success());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn allow(root: &Path) {
+    let ok = std::process::Command::new("chmod")
+        .args(["-R", "-N"])
+        .arg(root)
+        .status();
+    assert!(ok.unwrap().success());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_entry_nothing_of_could_be_deleted_goes_back_whole() {
+    let f = Fix::new();
+    let held = f.file("entry/sub/b.txt");
+    forbid(&held);
+    let ds = f.clean();
+    let left = f.names();
+    allow(&f.root);
+    assert_eq!(ds[0].action, Action::Failed);
+    let why = ds[0].why.join(", ");
+    assert!(!why.contains("what is left"), "{why}");
+    assert_eq!(left, ["entry"]);
+    assert!(held.exists());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_deletion_refused_midway_is_reported_and_not_passed_off_as_whole() {
     let f = Fix::new();
-    f.file("entry/a.txt");
-    let held = f.file("entry/sub/b.txt");
-    let acl = |arg: &[&str], p: &Path| {
-        let ok = std::process::Command::new("chmod")
-            .args(arg)
-            .arg(p)
-            .status();
-        assert!(ok.unwrap().success());
-    };
-    acl(&["+a", "everyone deny delete"], &held);
-    acl(
-        &["+a", "everyone deny delete_child"],
-        held.parent().unwrap(),
-    );
+    for i in 1..12 {
+        f.file(&format!("entry/sub/{i}/a.txt"));
+    }
+    // One of a dozen folders refuses; most orders delete something first.
+    let held = f.root.join("entry/sub/7/a.txt");
+    forbid(&held);
     let ds = f.clean();
     let left = f.names();
-    acl(&["-R", "-N"], &f.root);
-    let (action, why) = of(&ds, "entry");
-    assert_eq!(action, Action::Failed);
-    let why = ds[0].why.join(", ") + why;
-    assert!(why.contains("what is left of it is in"), "{why}");
-    assert!(!left.contains(&"entry".to_owned()), "{left:?}");
+    let whole = (1..12).all(|i| f.root.join(format!("entry/sub/{i}/a.txt")).exists());
+    allow(&f.root);
+    assert_eq!(ds[0].action, Action::Failed);
+    let why = ds[0].why.join(", ");
+    if left.contains(&"entry".to_owned()) {
+        assert!(whole, "back under its name only when nothing is missing");
+    } else {
+        assert!(why.contains("what is left of it is in"), "{why}");
+    }
+}
+
+#[test]
+fn a_mount_only_a_sandbox_sees_counts() {
+    let own = "30 1 8:1 / / rw - ext4 /dev/a rw\n";
+    let sandbox = "90 80 0:50 / / rw - overlay o rw\n91 90 0:77 / /tmp/foo rw - tmpfs t rw\n";
+    let seen = mounts_seen(own, [&sandbox.to_owned()], Path::new("/tmp")).unwrap();
+    assert!(in_mounts(&seen, Path::new("/tmp"), OsStr::new("foo")));
+    assert!(!in_mounts(&seen, Path::new("/tmp"), OsStr::new("bar")));
 }
