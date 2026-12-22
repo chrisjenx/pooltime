@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 mod brief;
 mod home;
 mod page;
+mod parts;
 pub(super) mod rich;
 mod sends;
 
@@ -25,12 +26,14 @@ use super::input::Input;
 use super::model::{age, pad, truncate, ProfileFilter, ViewMode};
 use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
+use crate::fleet::guess;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
 use crate::fleet::server::assistant::stall::waiting_sentence;
 use brief::{Brief, BriefIn, Rec};
 pub use home::Drawn;
 use home::Key;
 use page::{Page, Section};
+use parts::Picks;
 use rich::{CardLines, Linker};
 use sends::{Answered, Returned};
 pub use sends::{ALREADY, UNCONFIRMED};
@@ -63,6 +66,8 @@ const REST: Duration = Duration::from_millis(250);
 const CARD_RECENT: usize = 5;
 pub const CARD_RECENT_FETCH: usize = 8;
 pub const CARD_TRANSCRIPT_FETCH: u32 = 40;
+/// Rows of a card under which its several questions take the room of what it has open.
+const SHORT_CARD: usize = 20;
 /// An agree (`tab`) this soon after the card opened is dropped: a double press on the list
 /// can't agree. On a project's page `tab` and `enter` are, also after the cursor moved on by
 /// itself.
@@ -587,6 +592,8 @@ struct Card {
     /// What sending the agreed reply would do, when the card said to ask first, as it was
     /// when `tab` put it there: a brief that changes before `enter` doesn't drop the question.
     agreed_confirm: Option<String>,
+    /// What is picked of the questions, on a decision that asks several.
+    picks: Picks,
 }
 
 impl Card {
@@ -606,6 +613,7 @@ impl Card {
             opened: None,
             agreed: None,
             agreed_confirm: None,
+            picks: Picks::default(),
         }
     }
 
@@ -727,14 +735,20 @@ impl State {
     }
 
     /// What the footer says in the mode while something is being asked or written, if anything:
-    /// each names the item it is for.
-    fn prompt(&self) -> Option<String> {
+    /// each names the item it is for. `guesses`: how many of the assistant's the line has;
+    /// `room`: the characters there are, so a long reply never pushes the keys off.
+    /// `answers`: how many answers the line is built from, when it is.
+    fn prompt(&self, guesses: usize, answers: Option<usize>, room: usize) -> Option<String> {
         if let Some(c) = &self.confirm {
             if let Some(risk) = &c.risk {
-                return Some(format!(
-                    "{risk}: send \"{}\"? y send · n cancel",
-                    one_line(&c.text)
-                ));
+                // The whole reply is on the line right above: no quote cut short.
+                if let Some(n) = answers {
+                    return Some(format!("{risk}: send these {n} answers? y send · n cancel"));
+                }
+                let (lead, keys) = (format!("{risk}: send \""), "\"? y send · n cancel");
+                let words = one_line(&c.text);
+                let left = room.saturating_sub(lead.chars().count() + keys.chars().count());
+                return Some(format!("{lead}{}{keys}", home::clip(&words, left.max(12))));
             }
             // A reason that names the session needs no label before it.
             let lead = if c.reason.starts_with(&c.label) {
@@ -753,9 +767,20 @@ impl State {
                 c.label
             ));
         }
+        let guess = match guesses {
+            0 => "",
+            _ if self.building() && guesses == 1 => " · includes 1 guess",
+            1 => " · my guess, not your rule",
+            n => &format!(" · includes {n} guesses"),
+        };
         if self.writing() && !self.card_open() {
             let name = self.line_name().unwrap_or_else(|| "the session".into());
-            return Some(format!("to {name} · enter send · esc don't send"));
+            let esc = if self.building() {
+                "stop writing"
+            } else {
+                "don't send"
+            };
+            return Some(format!("to {name}{guess} · enter send · esc {esc}"));
         }
         if self.writing() {
             let label = self
@@ -767,7 +792,7 @@ impl State {
                 .is_some_and(|c| c.agreed_on(&self.draft.text))
             {
                 return Some(format!(
-                    "to {label} · enter send · esc don't send · type to change it"
+                    "to {label}{guess} · enter send · esc don't send · type to change it"
                 ));
             }
             return Some(format!(
@@ -831,6 +856,27 @@ impl State {
                         .into(),
                 )
             }
+            Some(Rec::Parts) => {
+                let picks = self.card.as_ref().map(|c| &c.picks);
+                let at = picks.map_or(0, |p| p.at);
+                let Some(p) = b?
+                    .parts
+                    .get(at)
+                    .filter(|_| !picks.is_some_and(Picks::settled))
+                else {
+                    return Some("enter to send".into());
+                };
+                let n = p.options.len();
+                let tab = if p.pick.is_some() {
+                    "tab to agree · "
+                } else {
+                    ""
+                };
+                return Some(format!(
+                    "{tab}1-{n} to answer question {} · space to write your own",
+                    at + 1
+                ));
+            }
             Some(Rec::NoLean(_)) | None => {}
         }
         if sent_and_open(&i) {
@@ -865,8 +911,12 @@ impl State {
         level: Option<Level>,
         b: Option<&Brief>,
     ) -> Option<String> {
-        let rec = b.map(|b| &b.rec);
-        self.card.as_ref()?;
+        let (at, settled) = self
+            .card
+            .as_ref()
+            .map(|c| (c.picks.at, c.picks.settled()))?;
+        let several = b.is_some_and(|b| matches!(b.rec, Rec::Parts));
+        let building = self.building();
         let item = self.card_item();
         let driving = item
             .as_ref()
@@ -893,10 +943,19 @@ impl State {
             // One order and one name for every other card: tab, picks, space, b, →, t, l, the
             // review keys, x.
             Some(i) => {
-                if !typed && rec.is_some_and(Rec::acts) {
+                if (!typed || building) && !settled && b.is_some_and(|b| b.acts(at)) {
                     keys.push("tab agree".into());
                 }
                 match self.card_picks(i, open, b).0.len() {
+                    _ if several => {
+                        if let Some(p) = b.and_then(|b| b.parts.get(at)).filter(|_| !settled) {
+                            let n = p.options.len();
+                            keys.push(format!("1-{n} answer question {}", at + 1));
+                        }
+                        if at > 0 {
+                            keys.push("backspace previous question".into());
+                        }
+                    }
                     0 => {}
                     1 => keys.push("1 pick".into()),
                     n => keys.push(format!("1-{n} pick")),
@@ -921,7 +980,9 @@ impl State {
             }
             None => {}
         }
-        if typed {
+        if building {
+            keys.insert(0, "enter send".into());
+        } else if typed {
             keys.insert(0, "enter to keep writing".into());
         }
         keys.push("← back".into());
@@ -1512,10 +1573,23 @@ pub fn item_text(i: &AItem) -> String {
 /// [`item_text`] in two parts without the snapshot (`pooltime view assistant`): see
 /// [`row_parts`].
 fn item_parts(i: &AItem) -> (String, Option<String>) {
+    // A guess of the judge's is no reply of the assistant's: named as one.
+    let held = i.kind != "would_reply";
+    if let Some(b) = i.brief.as_ref().filter(|b| held && b.is_guess()) {
+        let guess = b.recommend_reply.as_deref().map(one_line);
+        let tail = guess.map(|g| format!(" · my guess: \"{g}\""));
+        return (row_parts(i, None, None).0, tail);
+    }
     let would = match i.kind.as_str() {
         "would_reply" | "would_hold" => i.reply.as_deref(),
         _ => None,
     };
+    let backed = i.brief.as_ref().and_then(|b| b.recommend_basis.as_deref());
+    if let Some(r) = would.filter(|_| held && !crate::fleet::proto::ItemBrief::grounded(backed)) {
+        // Filed by a server from before guesses, with nothing under it.
+        let tail = format!(" · my guess: \"{}\"", one_line(r));
+        return (row_parts(i, None, None).0, Some(tail));
+    }
     row_parts(i, None, would)
 }
 
@@ -1528,7 +1602,7 @@ fn row_parts(i: &AItem, open: Option<&Open>, say: Option<&str>) -> (String, Opti
     if SENT_KINDS.contains(&i.kind.as_str()) {
         return (answered_text(i), None);
     }
-    let question = said(&i.question);
+    let question = said(&i.question).map(|q| guess::plain(&q));
     let main = question.clone().unwrap_or_else(|| match i.stall.as_str() {
         "loose_ends" => left_open_text(open),
         // The target only when known: never a guess at CI.
@@ -1562,7 +1636,10 @@ fn row_parts(i: &AItem, open: Option<&Open>, say: Option<&str>) -> (String, Opti
 /// A sent item as "answered …", any other as what it asks.
 fn answered_text(i: &AItem) -> String {
     let said = |text: &Option<String>| text.as_deref().map(one_line).filter(|t| !t.is_empty());
-    let asked = || said(&i.question).unwrap_or_else(|| stall_label(&i.stall).into());
+    let asked = || {
+        let q = said(&i.question).map(|q| guess::plain(&q));
+        q.unwrap_or_else(|| stall_label(&i.stall).into())
+    };
     match i.kind.as_str() {
         "guessed" => match said(&i.reply) {
             Some(r) => format!("answered \"{r}\" (a guess)"),
@@ -1937,8 +2014,14 @@ impl App {
                 option_label(&one_line(words))
             ));
         }
-        match self.card_brief()?.1.rec {
-            Rec::Say(text) => Some(format!("tab to say: {}", one_line(&option_label(&text)))),
+        let b = self.card_brief()?.1;
+        let say = if b.guess {
+            "tab to say my guess"
+        } else {
+            "tab to say"
+        };
+        match b.rec {
+            Rec::Say(text) => Some(format!("{say}: {}", one_line(&option_label(&text)))),
             _ => None,
         }
     }
@@ -2456,6 +2539,9 @@ impl App {
             if st.compose.is_none() && st.on_page() {
                 self.page_clear_line();
             } else {
+                if st.compose.is_none() {
+                    st.drop_picks();
+                }
                 st.draft.clear();
             }
             return true;
@@ -2491,6 +2577,11 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     // The agreed reply, as it was put there, comes back off the line.
+                    // One built from picks stays: `esc` again gives it up.
+                    if self.assistant.building() {
+                        self.card_typing(false);
+                        return Action::None;
+                    }
                     let agreed = self
                         .assistant
                         .card
@@ -2517,7 +2608,12 @@ impl App {
         }
         match key.code {
             KeyCode::Esc if self.help => self.help = false,
+            KeyCode::Esc if self.assistant.building() => {
+                self.assistant.drop_picks();
+                self.assistant.draft.clear();
+            }
             KeyCode::Esc => self.card_close(),
+            KeyCode::Backspace => self.part_back(),
             // Back to its decision on the page, as ← leaves a session in the session list; not
             // with words on the reply line.
             KeyCode::Left if key.modifiers.is_empty() && self.assistant.draft.is_empty() => {
@@ -2543,6 +2639,7 @@ impl App {
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
             KeyCode::Tab => return self.card_agree(now),
             // Back to writing, with what was left on the line; the next enter sends it.
+            KeyCode::Enter if self.assistant.building() => return self.card_send(now),
             KeyCode::Enter => self.card_typing(true),
             KeyCode::Char(' ') if !ctrl && !alt => self.card_typing(true),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
@@ -2576,6 +2673,9 @@ impl App {
         let text = self.assistant.draft.text.trim().to_owned();
         if text.is_empty() {
             self.set_status("write the answer first, or press its number", true, now);
+            return Action::None;
+        }
+        if self.part_unfinished(now) {
             return Action::None;
         }
         // Nothing is sent, and nothing typed is lost, for an item the server would refuse.
@@ -2634,7 +2734,9 @@ impl App {
             .card_brief()
             .filter(|(_, b)| matches!(&b.rec, Rec::Say(r) if r == draft))
             .and_then(|(_, b)| b.confirm);
-        stored.or(now).or_else(|| brief::screened_act(draft))
+        stored
+            .or(now)
+            .or_else(|| brief::picked_act(i, item_peek(i, card.peek.as_ref()), draft))
     }
 
     /// `tab` on the card, and on the page's open decision: agree with what it recommends. A
@@ -2649,6 +2751,9 @@ impl App {
         if card.opened.is_some_and(|t| now < t + AGREE_AFTER) {
             self.set_status("just opened: press again", false, now);
             return Action::None;
+        }
+        if let Some(a) = self.part_agree(now) {
+            return a;
         }
         if !self.assistant.draft.is_empty() {
             return Action::None;
@@ -2675,7 +2780,7 @@ impl App {
                 self.set_status("left as it is", false, now);
                 Action::None
             }
-            Rec::NoLean(_) => {
+            Rec::NoLean(_) | Rec::Parts => {
                 self.set_status("no suggestion here: space to write your own", false, now);
                 Action::None
             }
@@ -2687,6 +2792,9 @@ impl App {
         let i = self.assistant.card_item()?;
         let open = self.assistant_open_of(&i);
         if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
+            if self.part_marked().is_some() {
+                return self.part_answer(d as usize - 1, c, now);
+            }
             // A number fills the line with that answer (it isn't sent) and starts writing.
             let b = self.card_brief().map(|(_, b)| b);
             let (list, _) = self.assistant.card_picks(&i, open.as_ref(), b.as_ref());
@@ -2703,7 +2811,8 @@ impl App {
                 self.set_status("esc again to clear first", false, now);
                 return Some(Action::None);
             }
-            let answer = list.get(d as usize - 1)?.clone();
+            // Without Claude Code's mark: it is no part of the answer.
+            let answer = guess::plain(list.get(d as usize - 1)?);
             self.assistant.draft.set(&answer);
             self.card_typing(true);
             return Some(Action::None);
@@ -2749,7 +2858,13 @@ impl App {
     /// `b`: the item's pull request in the browser (the first open one), when it has one with a
     /// plain web link.
     fn open_pr(&mut self, i: &AItem, now: Instant) -> Action {
-        match self.assistant_open_of(i).and_then(|o| o.url()) {
+        // The one to look at first, where the brief names one.
+        let look = self
+            .card_brief()
+            .filter(|(_, b)| b.look_first.is_some())
+            .and_then(|(i, b)| self.page_pr(&i, &b))
+            .map(|p| p.url);
+        match look.or_else(|| self.assistant_open_of(i).and_then(|o| o.url())) {
             Some(url) => Action::OpenUrl(url),
             None => {
                 self.set_status("no pull request to open here", true, now);
@@ -3246,10 +3361,14 @@ impl App {
     /// The input line's hint in the mode: what is being asked or written, or what a card's keys
     /// do. The page's own lines say it, so its line stays empty.
     pub fn assistant_placeholder(&self) -> String {
-        if self.assistant.on_page() && self.assistant.compose.is_none() {
-            return self.page_placeholder();
-        }
         let b = self.card_brief().map(|(_, b)| b);
+        let several = b.as_ref().is_some_and(|b| matches!(b.rec, Rec::Parts));
+        if self.assistant.on_page() && self.assistant.compose.is_none() {
+            // Which question the keys answer is said on the line too.
+            if !several || !self.assistant.draft.is_empty() || !self.page_can_write() {
+                return self.page_placeholder();
+            }
+        }
         self.assistant
             .hint(self.assistant_card_open().as_ref(), b.as_ref())
             .unwrap_or_default()
@@ -3258,7 +3377,11 @@ impl App {
     /// The footer in the mode: the question or writing in hand, else the keys of the card, the
     /// page or the first screen.
     pub fn assistant_footer(&self, width: usize) -> String {
-        if let Some(p) = self.assistant.prompt() {
+        let room = width.saturating_sub(4);
+        if let Some(p) = self
+            .assistant
+            .prompt(self.guesses_on_line(), self.answers_on_line(), room)
+        {
             return p;
         }
         if self.assistant.on_page() {
@@ -3315,7 +3438,11 @@ impl App {
                 spans.push(Span::styled(" · ", grey));
             }
             // "to checkout-copy" is no key.
-            if n == 0 && writing {
+            let told = part.starts_with("includes ")
+                || part.starts_with("my guess")
+                || part.ends_with(" guess")
+                || part.ends_with(" guesses");
+            if (n == 0 && writing) || told {
                 spans.push(Span::styled(part.to_owned(), grey));
                 continue;
             }
@@ -3423,7 +3550,12 @@ impl App {
         let label = |l: &str| Span::styled(format!(" {}", pad(l, LABEL_W - 1)), grey);
         let indent = || Span::raw(" ".repeat(LABEL_W));
 
+        let several = matches!(b.rec, Rec::Parts);
+        // Several questions take the room on a short screen: the marked one has to show.
+        let short = several && self.page < SHORT_CARD;
+
         // What is going on, in two lines at most.
+        let from = out.len();
         out.wrapped(
             vec![label("Going on")],
             vec![indent()],
@@ -3433,13 +3565,15 @@ impl App {
             Some(2),
             Style::new(),
         );
+        // A pull request's number is only underlined there: its state is on its own row.
+        out.plain_links(from);
 
         // What it has open: its PRs, and the work still running.
         let mut lead = Some(label("Open"));
-        for p in &o.prs {
+        for p in o.prs.iter().filter(|_| !short) {
             out.push(pr_line(p, cw, lead.take().unwrap_or_else(indent)));
         }
-        if let Some(r) = &o.running {
+        if let Some(r) = o.running.as_ref().filter(|_| !short) {
             let quiet = now_ms.saturating_sub(i.created_at);
             let text = if quiet >= 3600 * 1000 && !sent {
                 format!("{r}, still running {how_long} after its last word")
@@ -3547,6 +3681,26 @@ impl App {
             }
             _ => key("tab", "agree"),
         };
+        let wide = width >= home::WIDE;
+        if several {
+            let place = parts::Place {
+                indent: 1,
+                text: LABEL_W,
+                edge: cw.saturating_sub(1),
+                wide,
+            };
+            // `b` is on the `Or` line under them.
+            let look = Vec::new();
+            let why = brief::why_line(&b, level_now, wide).filter(|_| !short);
+            out.keep = Some(parts::part_lines(
+                &mut out,
+                &b,
+                Some(card),
+                &place,
+                look,
+                why,
+            ));
+        }
         let right_w: usize = right.iter().map(Span::width).sum();
         let room_for = |w: usize| {
             if right_w > 0 {
@@ -3560,15 +3714,15 @@ impl App {
         let from_options = source == Source::Options;
         let (head, number, words, style) = match &b.rec {
             Rec::Say(t) => (
-                "I'd say",
+                b.says(),
                 rec_n
                     .filter(|_| from_options)
                     .map(|n| format!("{}  ", n + 1)),
                 format!("\"{t}\""),
-                bold,
+                if b.guess { Style::new() } else { bold },
             ),
             other => (
-                "I'd do",
+                b.looks().unwrap_or("I'd do"),
                 None,
                 other.words().unwrap_or_default(),
                 Style::new(),
@@ -3578,6 +3732,7 @@ impl App {
         for (n, l) in wrap(&words, room_for(text_w.saturating_sub(number_w)))
             .into_iter()
             .enumerate()
+            .filter(|_| !several)
         {
             let mut spans = vec![if n == 0 { label(head) } else { indent() }];
             match &number {
@@ -3591,7 +3746,7 @@ impl App {
                 out.right_align(right.clone(), cw.saturating_sub(1));
             }
         }
-        if let Some(why) = brief::why_line(&b, level_now) {
+        if let Some(why) = brief::why_line(&b, level_now, wide).filter(|_| !several) {
             for l in wrap(&why, text_w) {
                 out.push(Line::from(vec![indent(), Span::styled(l, grey)]));
             }
@@ -3600,7 +3755,7 @@ impl App {
         // The session's questions as it asked them, when its options aren't the numbered
         // answers (several questions, pick any, or the assistant's own answers).
         let questions = asked(peek);
-        if !questions.is_empty() && !from_options && !sent {
+        if !questions.is_empty() && !from_options && !sent && !several {
             let several = questions.len() > 1;
             for (n, q) in questions.iter().enumerate() {
                 out.push(Line::raw(""));
@@ -3610,12 +3765,12 @@ impl App {
                         .as_deref()
                         .map(str::trim)
                         .filter(|h| !h.is_empty())
-                        .map_or_else(|| format!("Question {}", n + 1), str::to_owned);
+                        .map_or_else(|| format!("Question {}", n + 1), guess::plain);
                     out.push(Line::styled(format!(" {head}"), bold));
                     out.wrapped(
                         vec![Span::raw(" ")],
                         vec![Span::raw(" ")],
-                        q.question.trim(),
+                        &guess::plain(q.question.trim()),
                         linker,
                         room,
                         None,
@@ -3666,8 +3821,13 @@ impl App {
                 Some(_) => (grey, grey),
             }
         };
-        let mine = Span::styled("  ← I'd pick", lavender.add_modifier(Modifier::BOLD));
-        let keys: Vec<Vec<Span<'static>>> = or_keys(&i, o)
+        let mine = if b.guess {
+            Span::styled("  ← my guess", grey)
+        } else {
+            Span::styled("  ← I'd pick", lavender.add_modifier(Modifier::BOLD))
+        };
+        let look = (b.look_first.as_ref()).and_then(|_| self.page_pr(&i, &b));
+        let keys: Vec<Vec<Span<'static>>> = or_keys(&i, o, look.as_ref())
             .into_iter()
             .map(|(k, w)| {
                 vec![
@@ -3747,7 +3907,7 @@ impl App {
             );
         } else {
             let mut items: Vec<Vec<Span<'static>>> = Vec::new();
-            if !sent {
+            if !sent && !several {
                 for (n, a) in list.iter().take(9).enumerate() {
                     let (num, words) = pick_style(n);
                     let mut item = vec![
@@ -4021,7 +4181,7 @@ fn strip_question(question: &str, labels: &[&str]) -> String {
 /// An option's label as the card shows it: one line, without Claude Code's "(Recommended)"
 /// mark (the card marks its pick itself).
 fn option_label(label: &str) -> String {
-    one_line(&label.replace("(Recommended)", ""))
+    one_line(&guess::plain(label))
 }
 
 /// An answer as compared with an option label: one line, any case, without Claude Code's
@@ -4253,7 +4413,8 @@ fn pr_line(p: &PrInfo, width: usize, lead: Span<'static>) -> Line<'static> {
         .max(2);
     Line::from(vec![
         lead,
-        Span::styled(number, tone),
+        // Only its state has a colour.
+        Span::styled(number, Style::new().fg(GREY)),
         Span::raw("  "),
         Span::raw(title),
         Span::raw(" ".repeat(gap)),
@@ -4264,7 +4425,7 @@ fn pr_line(p: &PrInfo, width: usize, lead: Span<'static>) -> Line<'static> {
 /// The keys that answer a card too, with what they do: `b` for its PR, `x`, `space`, and the
 /// review keys; on a permission prompt, `space` and `x`; on a sent reply, `u`, `w` and
 /// `space`.
-fn or_keys(i: &AItem, o: &Open) -> Vec<(&'static str, String)> {
+fn or_keys(i: &AItem, o: &Open, look: Option<&PrInfo>) -> Vec<(&'static str, String)> {
     if sent_and_open(i) {
         return vec![
             ("u", "undo it".into()),
@@ -4282,7 +4443,7 @@ fn or_keys(i: &AItem, o: &Open) -> Vec<(&'static str, String)> {
         ];
     }
     let mut keys = Vec::new();
-    if let Some(p) = o.pr_to_open() {
+    if let Some(p) = look.or_else(|| o.pr_to_open()) {
         keys.push(("b", format!("look at #{}", p.number)));
     }
     keys.push(("x", "take it off the list".into()));
@@ -4581,6 +4742,7 @@ mod tests {
             to_check: false,
             wrong_note: None,
             brief: None,
+            judged_at: None,
         }
     }
 

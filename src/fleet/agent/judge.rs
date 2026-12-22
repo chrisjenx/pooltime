@@ -84,7 +84,21 @@ pub fn verdict_schema() -> Value {
             "recommend_action": {"type": "string", "enum": ["reply", "dismiss", "open", "wait", "none"]},
             "recommend_reply": {"type": "string"},
             "recommend_why": {"type": "string"},
-            "recommend_basis": {"type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]}
+            "recommend_basis": {"type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]},
+            "topic": {"type": "string"},
+            "parts": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "ask": {"type": "string"},
+                    "options": strings,
+                    "pick": {"type": "integer", "minimum": 0},
+                    "basis": {"type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]},
+                    "sign_off": {"type": "boolean"}
+                },
+                "required": ["label", "ask", "options"]
+            }},
+            "look_first": {"type": "string"}
         },
         "required": [
             "stall", "verdict", "ask_type", "reason", "rule_cited", "confidence",
@@ -96,10 +110,11 @@ pub fn verdict_schema() -> Value {
 /// How the judge writes the owner's brief: appended to "How to decide".
 const BRIEF_PROMPT: &str = "\
 - Also write the owner's brief. The owner reads these lines and nothing else before deciding, so
-  make them exact and short: plain words, no markdown, no file paths, no praise.
-  - `summary`: what is going on, in one or two short sentences, at most 200 characters. Say what is
-    done and what is still open, and name the things (PR numbers, ticket ids, what still runs). Do
-    not retell the steps.
+  make them exact and short: plain words, no markdown, no file paths, no praise. Speak to the owner
+  as \"you\", never as \"the owner\", in `reason` too.
+  - `summary`: what is going on, in one or two short sentences, at most 160 characters. Put what
+    waits on the owner first, then what is done, and name the things (PR numbers, ticket ids, what
+    still runs). Do not retell the steps.
   - `needs`: the one thing the owner has to decide or do, as one sentence of at most 120
     characters. When nothing is needed, start with \"Nothing\" and add the only reason they might
     still act (\"Nothing, unless you want the 2 shells stopped\").
@@ -111,11 +126,46 @@ const BRIEF_PROMPT: &str = "\
     decided, no options. When the verdict is `reply` it is the same text as `reply`. When the
     verdict is `hold` it is one of `suggested_answers`, word for word.
   - `recommend_why`: one sentence of at most 120 characters, naming what it rests on.
+    Never say in it that it is a guess: that is shown already. With `parts` it speaks of all of
+    them (\"They follow the other pages\").
   - `recommend_basis`: `rule` (a standing rule), `habit` (the owner's past answers below),
     `precedent` (memory, the repo or the transcript), `session` (the session's own
     recommendation), or `guess`.
-- For an always-ask kind, still write the brief. Recommend a reply only when a rule, a habit or a
-  precedent backs it, else `none`. The verdict stays `hold`.
+  - `topic`: what is being decided, in two or three short words, at most 20 characters, as a noun
+    phrase with no verb and no session name (\"Empty-cart copy\", \"Badge colour\").
+  - `parts`: only when the session asks more than one separate thing. One entry per question, at
+    most 4: `label` (at most 20 characters), `ask` (one question, at most 80), `options` (2 to 4
+    short answers, at most 40 each). Do not fold several questions into combined answers; leave
+    `suggested_answers` empty when you write `parts`. `pick` is the option you would choose,
+    counted from 0, and `basis` what that rests on, as `recommend_basis`; leave both out where
+    you would not choose. `sign_off` is true when the question asks for a sign-off or an approval
+    of something shown, else false; always say which.
+  - `look_first`: when the owner has to see something before answering (a drawing, a screenshot, a
+    page) and nothing shows they opened it, name it in at most 40 characters (\"the new layout in PR
+    #88\"). Then give no guess on the sign-off itself; still give one on any other question asked
+    beside it (a colour, a wording).
+- Decide `verdict`, `reply`, `confidence` and `rule_cited` first, as if you would not guess. A
+  guess never changes them.
+- For an always-ask kind, still write the brief. The verdict stays `hold`.
+- When the verdict is `hold` and no rule, habit or precedent backs an answer, still give your best
+  guess if it is a taste or product call, or an ordinary question: `recommend_action` `reply`,
+  `recommend_reply` one of `suggested_answers` word for word, `recommend_basis` `guess` (or
+  `session` when it is the session's own recommendation), and in `recommend_why` what the guess
+  leans on. For `parts`, `pick` and `basis` per question.
+- Never guess for an act that can't be undone (merge, release, deploy, publish, delete, purge,
+  migrate, force-push, push to main, go live, roll out, reset --hard, wipe, erase,
+  destroy, remove, overwrite, revoke, pay, buy, purchase, subscribe, refund, cancel a
+  subscription, an order or an account, submit to a store, send to a client), a permission prompt, secrets,
+  money, going public, contacting someone, deleting, a physical or console step, or a sign-off of
+  something the owner has not opened. There, `recommend_action` is `none` unless a rule, habit or precedent backs a reply.
+- A suggested answer never states a result the owner has not produced. For a physical step offer
+  \"Done\", \"Not now\" and \"I can't do this\", with no made-up reason or result.
+- With the verdict `hold`, when the session asks nothing concrete, write no
+  `owner_question`; say what is open in `needs`.
+  When it stopped with loose ends and one of them asks the owner something, that is its
+  `owner_question`.
+- No \"(Recommended)\" in a reply or an answer.
+- Never add a standing instruction (\"don't ask again\") to a reply on an always-ask kind.
 - For a permission prompt, `recommend_action` is `open`.
 ";
 
@@ -245,7 +295,8 @@ fn examples_section(examples: &[JudgeExample], block: &dyn Fn(&str) -> String) -
          They never change `verdict`, `reply`, `confidence`, `precedent` or `rule_cited`: decide \
          those from the rules and the session above alone, as if these examples weren't here. \
          They show habit, not permission, and are never a standing rule. They never make an \
-         always-ask kind anything else. One marked wrong counts for more than several that were \
+         always-ask kind anything else. One that only agreed with a guess is never what `habit` or \
+         `precedent` rests on. One marked wrong counts for more than several that were \
          agreed.\n",
     );
     for (n, e) in examples.iter().enumerate() {
@@ -264,6 +315,9 @@ fn examples_section(examples: &[JudgeExample], block: &dyn Fn(&str) -> String) -
         let settled = match e.owner.as_str() {
             "answered" => "the owner answered it",
             "agreed" => "the owner agreed with what I said",
+            "agreed_guess" => {
+                "the owner agreed with a guess of mine: no habit, and no answer of their own"
+            }
             "dismissed" => "the owner took it off the list",
             "wrong" => "the owner marked what I said wrong",
             "undone" => "the owner undid what I sent",
@@ -686,7 +740,12 @@ pub async fn judge(
     }
     let schema = serde_json::to_string(&verdict_schema())?;
     let args = judge_args(&schema, model, &dirs, &judge_prompt(&input));
-    run_claude(cli, work_dir, &args, timeout).await
+    let mut verdict: JudgeVerdict = run_claude(cli, work_dir, &args, timeout).await?;
+    // A guess leaves this machine as one, so a server or view that doesn't know guesses never
+    // shows it as what the assistant would say.
+    // Whatever the verdict: the server may hold a reply too.
+    verdict.brief.mark_guess();
+    Ok(verdict)
 }
 
 /// Whether the owner's answer and what the assistant would have said mean the same. It reads no
@@ -1098,7 +1157,7 @@ mod tests {
         let session = p.find("## The stalled session").unwrap();
         assert!(decide < brief && brief < session, "{p}");
         for want in [
-            "`summary`: what is going on, in one or two short sentences, at most 200 characters.",
+            "`summary`: what is going on, in one or two short sentences, at most 160 characters.",
             "start with \"Nothing\"",
             "`recommend_action` is `open`.",
             "The verdict stays `hold`.",
@@ -1194,6 +1253,9 @@ mod tests {
             "recommend_reply",
             "recommend_why",
             "recommend_basis",
+            "topic",
+            "parts",
+            "look_first",
         ] {
             assert!(props.contains_key(k), "{k}");
             assert!(!required.contains(&json!(k)), "{k}");
@@ -1301,6 +1363,101 @@ mod tests {
     const VERDICT: &str = r#"{"structured_output":{"stall":"question","verdict":"hold",
         "ask_type":"money","owner_question":"Pay for it?","suggested_answers":["Yes","No"],
         "reason":"costs money","confidence":"high","decision_key":"money/spend"}}"#;
+
+    async fn judged_by(answer: &str) -> JudgeVerdict {
+        let fake = Fake::new(answer);
+        let state = tempfile::tempdir().unwrap();
+        let guard = Guard::new(None, state.path().join("home"), []);
+        let wait = Duration::from_secs(30);
+        judge(
+            &fake.cli(),
+            &work_dir(state.path()),
+            JudgeInput::default(),
+            None,
+            wait,
+            &guard,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_topic_parts_and_a_look_first_come_through_and_a_guess_goes_out_as_one() {
+        let with = |more: &str, verdict: &str| {
+            format!(
+                r#"{{"structured_output":{{"stall":"question","verdict":"{verdict}",
+                "ask_type":"direction","reason":"taste","confidence":"high",
+                "decision_key":"taste/badge","reply":"As it was"{more}}}}}"#
+            )
+        };
+        let v = judged_by(&with(
+            r#","topic":"Badge colour","look_first":"the badge drawing","parts":[
+                {"label":"Colour","ask":"Which colour?","options":["Green","Blue"],"pick":0,
+                 "basis":"guess"},
+                {"label":"Size","ask":"Which size?","options":["Small","Large"]}]"#,
+            "hold",
+        ))
+        .await;
+        assert_eq!(v.brief.topic.as_deref(), Some("Badge colour"));
+        assert_eq!(v.brief.look_first.as_deref(), Some("the badge drawing"));
+        assert_eq!(v.brief.parts.len(), 2);
+        assert!(v.brief.parts[0].guessed() && !v.brief.parts[1].guessed());
+        let back: JudgeVerdict = serde_json::from_value(serde_json::to_value(&v).unwrap()).unwrap();
+        assert_eq!(back, v);
+
+        // An older verdict has none of them; parts of another shape cost only themselves.
+        let v = judged_by(&with("", "hold")).await;
+        assert!(v.brief.is_empty());
+        let v = judged_by(&with(r#","topic":"T","parts":[{"pick":"first"}]"#, "hold")).await;
+        assert_eq!(
+            (v.brief.parts.len(), v.brief.topic.as_deref()),
+            (0, Some("T"))
+        );
+
+        // The guess has its own action, and changes nothing the assistant acts on.
+        let guess =
+            r#","recommend_action":"reply","recommend_reply":"Green","recommend_basis":"guess""#;
+        let v = judged_by(&with(guess, "hold")).await;
+        assert_eq!(v.brief.recommend_action.as_deref(), Some("guess"));
+        assert_eq!(v.reply.as_deref(), Some("As it was"));
+        assert_eq!(v.confidence, crate::fleet::proto::Confidence::High);
+        // On a reply too: the server may hold it, and then it is no more than a guess.
+        let v = judged_by(&with(guess, "reply")).await;
+        assert_eq!(v.brief.recommend_action.as_deref(), Some("guess"));
+        assert_eq!(v.reply.as_deref(), Some("As it was"));
+    }
+
+    #[test]
+    fn the_prompt_says_where_never_to_guess_before_any_session_text() {
+        let input = JudgeInput {
+            name: "SESSION-NAME".into(),
+            question: Some("SESSION-QUESTION never guess for".into()),
+            said: vec!["SESSION-SAID".into()],
+            ..JudgeInput::default()
+        };
+        let p = judge_prompt_fenced(&input, "F00D");
+        let rule = p
+            .find("- Never guess for an act that can't be undone")
+            .unwrap();
+        for w in crate::fleet::guess::CANT_UNDO
+            .iter()
+            .filter(|w| !w.contains(' '))
+        {
+            // Named in the prompt, or a form of one that is.
+            if !["paid", "bought", "overwritten", "rollout", "removal"].contains(w) {
+                assert!(p.contains(w), "{w}");
+            }
+        }
+        for text in ["SESSION-NAME", "SESSION-QUESTION", "SESSION-SAID"] {
+            let at = p.find(text).unwrap();
+            assert!(at > rule);
+            let open = p[..at].rfind("<<<session-text F00D").unwrap();
+            assert!(
+                !p[open..at].contains(">>>session-text F00D"),
+                "{text} is fenced"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn judge_uses_fake_claude_in_the_work_dir() {

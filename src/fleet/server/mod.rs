@@ -284,6 +284,12 @@ impl InFlight {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Take new requests again (a stop that didn't happen).
+    pub fn reopen(&self) {
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }

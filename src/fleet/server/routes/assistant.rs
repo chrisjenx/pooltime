@@ -30,7 +30,7 @@ use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::proto::{Command, FleetSession, ReportAnswer, Snapshot, StallKind};
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
-use crate::fleet::server::assistant::run::{figures_since, own_question, JUDGE_SLACK};
+use crate::fleet::server::assistant::run::{figures_since, shown_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
     answer_key, ActivityEntry, AssistantStore, Figures, Habit, Item, ItemKind, Outcome, Reopen,
@@ -593,7 +593,7 @@ async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Optio
         );
         return None;
     }
-    own_question(&s, &peek, item.stall)
+    shown_question(&s, &peek, item.stall)
 }
 
 // ---- POST /fleet/v1/assistant/items/{id}/answer ----
@@ -822,7 +822,7 @@ pub(super) async fn before_owner_reply(
     let mut item = with_text(a, item);
     if item.question.as_deref().is_none_or(|q| q.trim().is_empty()) {
         // In memory only: a profile that keeps no text after a restart.
-        item.question = own_question(&s, &peek, item.stall);
+        item.question = shown_question(&s, &peek, item.stall);
     }
     Some(PendingAnswer { item, policy })
 }
@@ -1903,6 +1903,7 @@ mod tests {
             to_check: false,
             wrong_note: None,
             brief: None,
+            judged_at: None,
         }
     }
 

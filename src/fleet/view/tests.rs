@@ -3614,9 +3614,10 @@ mod assistant {
             text.contains("3  Deploy without the purge  ← I'd pick"),
             "{text}"
         );
+        // Held, with nothing of the owner's under it, on a deploy: no guess at all.
         let text = open("would_hold", json!("Hold until Monday"));
-        assert!(text.contains("I'd say     \"Hold until Monday\""), "{text}");
-        assert!(text.contains("2  Hold until Monday  ← I'd pick"), "{text}");
+        assert!(text.contains("No suggestion: "), "{text}");
+        assert!(!text.contains("← my") && !text.contains("← I'd"), "{text}");
         let text = open("would_reply", json!("Ask the DBA first"));
         assert!(text.contains("I'd say     \"Ask the DBA first\""), "{text}");
         // Not one of the answers: first among them, the others after it.
@@ -4227,8 +4228,10 @@ mod assistant {
         let mut a = card_app();
         let now = Instant::now();
         ch(&mut a, '1');
-        let Action::AssistantAnswer { id, text, force } = press(&mut a, KeyCode::Enter) else {
-            panic!("enter sends");
+        // "Run it now" says yes to a deploy: asked first.
+        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        let Action::AssistantAnswer { id, text, force } = ch(&mut a, 'y') else {
+            panic!("y sends");
         };
         assert!(!force);
         // The card closed; the words are back on the decision, and asked about on its card.
@@ -4494,10 +4497,8 @@ mod assistant {
         let mut a = card_app();
         // (It closed when it was sent; opened again by the time the refusal lands.)
         ch(&mut a, '1');
-        assert!(matches!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer { .. }
-        ));
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(ch(&mut a, 'y'), Action::AssistantAnswer { .. }));
         assert!(a.assistant.draft.is_empty() && a.assistant.on_page());
         let mut a = card_app();
         a.assistant_restore(1, "Run it now".into(), "why".into(), false, Instant::now());
@@ -5691,7 +5692,8 @@ mod assistant {
         assert!(pr.ends_with("open · 14 checks passed"), "{pr}");
         // In the session list's PR colours: green for open and passing.
         let buf = rendered(&a, 140, 45);
-        assert_eq!(fg_at(&buf, "#412  PR").0, GREEN);
+        assert_eq!(fg_at(&buf, "open · 14 checks").0, GREEN);
+        assert_eq!(fg_at(&buf, "#412  PR").0, GREY);
         assert_eq!(
             lines[head + 4].trim(),
             "Needs you   Nothing was asked. #412 is ready and not merged."
@@ -6073,7 +6075,7 @@ mod assistant {
         assert!(row_with(&after, "The review found 3 gaps") >= q);
         // The numbers pick the session's options, never ready-made words.
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "All 4 PRs (Recommended)");
+        assert_eq!(a.assistant.draft.text, "All 4 PRs");
     }
 
     #[test]
@@ -6427,7 +6429,13 @@ mod assistant {
                 .map(|n| ask(n, &format!("s{n}"), &format!("Question number {n}?")))
                 .collect();
             let a = paged(home(all));
+            // First without the room between them, what each needs still under it.
             let lines = lines_of(&a, 120, 40);
+            let at = row_with(&lines, "Question number 2?");
+            assert!(lines[at + 1].contains("It stopped on a question"));
+            assert!(lines[at + 2].contains("Question number 3?"), "{lines:#?}");
+            row_with(&lines, "Question number 12?");
+            let lines = lines_of(&a, 120, 32);
             for n in 1..=12 {
                 row_with(&lines, &format!("Question number {n}?"));
             }
@@ -6731,7 +6739,8 @@ mod assistant {
             v["always_ask"] = json!(true);
             v["reason"] = json!("hard limit: money");
             v["brief"] = json!({
-                "recommend_action": "reply", "recommend_reply": "The newer one"
+                "recommend_action": "reply", "recommend_reply": "The newer one",
+                "recommend_basis": "rule"
             });
             v
         }
@@ -7317,7 +7326,8 @@ mod assistant {
             let why = |w: &str| {
                 let mut v = ask(1, "one", "A?");
                 v["brief"] = json!({
-                    "recommend_action": "reply", "recommend_reply": "Later", "recommend_why": w
+                    "recommend_action": "reply", "recommend_reply": "Later", "recommend_why": w,
+                    "recommend_basis": "rule"
                 });
                 screen(&paged(home(vec![v])), 120, 40)
             };
@@ -7461,8 +7471,8 @@ mod assistant {
                     presses += 1;
                     assert!(presses < 40, "stuck at {gap} ms a key");
                 }
-                // Ten would do; after each answer the first few come too soon.
-                assert!(gap != 300 || presses <= 10 + 4 * 2, "{presses} at {gap} ms");
+                // Two a decision; closer together than that, some enters come too soon.
+                assert!(gap < 300 || presses == 10, "{presses} at {gap} ms");
                 let sent = held_out(&mut a);
                 assert_eq!(sent, (1..=5).map(|n| answer(n, "Yes")).collect::<Vec<_>>());
             }
@@ -7473,7 +7483,7 @@ mod assistant {
         fn tab_and_enter_in_turn_never_stick() {
             let mut a = five();
             let mut t = Instant::now() + Duration::from_secs(5);
-            for n in 0..24 {
+            for n in 0..10 {
                 let code = [KeyCode::Tab, KeyCode::Enter][n % 2];
                 key_at(&mut a, code, t);
                 t += Duration::from_millis(300);
@@ -7506,6 +7516,16 @@ mod assistant {
             hold(&mut a, KeyCode::Enter, t);
             assert_eq!(a.assistant.card_id(), Some(2));
             assert!(a.assistant.draft.is_empty());
+            assert_eq!(held_out(&mut a), [answer(1, "Yes")]);
+            // The same with a `tab` in the middle that fills the next one's line.
+            let mut a = five();
+            key_at(&mut a, KeyCode::Tab, t);
+            key_at(&mut a, KeyCode::Enter, t);
+            key_at(&mut a, KeyCode::Tab, t + Duration::from_millis(300));
+            assert_eq!(a.assistant.draft.text, "Yes", "a pause is enough for tab");
+            for ms in (500..4000).step_by(33) {
+                key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(ms));
+            }
             assert_eq!(held_out(&mut a), [answer(1, "Yes")]);
             // `x`.
             let mut a = five();
@@ -7580,6 +7600,858 @@ mod assistant {
                     "{code:?}"
                 );
             }
+        }
+
+        // ---- guesses, topics and several questions ----
+
+        /// A decision that is always the owner's, a question of taste, with a guess at it.
+        fn taste(id: i64, name: &str, guess: &str) -> Value {
+            let mut v = ask(id, name, "Which kettle photo leads the page?");
+            v["kind"] = json!("would_hold");
+            v["level"] = json!("shadow");
+            v["always_ask"] = json!(true);
+            v["reason"] = json!("hard limit: direction: a product choice for the shop.");
+            v["suggested_answers"] = json!(["The red kettle", "The blue kettle"]);
+            v["brief"] = json!({
+                "summary": "Both photos are in.", "needs": "Pick the photo that leads.",
+                "topic": "Kettle photo", "recommend_action": "guess",
+                "recommend_reply": guess, "recommend_basis": "guess",
+                "recommend_why": "It is the brighter one."
+            });
+            v
+        }
+
+        /// The same asking three things, a guess at the first two.
+        fn several(id: i64, name: &str) -> Value {
+            let mut v = taste(id, name, "x");
+            v["question"] = json!("Which kettle, how large, and with a caption?");
+            v["suggested_answers"] = json!([]);
+            v["brief"] = json!({
+                "summary": "Both photos are in.", "needs": "Settle the photo, its size and text.",
+                "topic": "Kettle page", "recommend_action": "none",
+                "recommend_why": "It follows the other pages.",
+                "parts": [
+                    {"label": "Photo", "ask": "Which kettle leads?",
+                     "options": ["The red kettle", "The blue kettle"], "pick": 0,
+                     "basis": "guess"},
+                    {"label": "Size", "ask": "How large is it?",
+                     "options": ["Half the width", "All of it"], "pick": 1, "basis": "session"},
+                    {"label": "Caption", "ask": "Does it have a caption?",
+                     "options": ["Yes", "No", "Only on phones"]}
+                ]
+            });
+            v
+        }
+
+        fn bold_at(a: &App, text: &str) -> bool {
+            fg_at(&rendered(a, 120, 40), text).1
+        }
+
+        #[test]
+        fn a_guess_reads_my_guess_and_is_not_bold() {
+            let a = paged(home(vec![taste(1, "one", "The red kettle")]));
+            let text = screen(&a, 120, 40);
+            for t in [
+                "❯ Kettle photo",
+                "My guess   1  \"The red kettle\"",
+                "               No rule or past answer of yours covers this. It is the brighter one.",
+                "I'll ask y/n",
+                "1  The red kettle  ← my guess",
+                "❯ tab to say my guess: The red kettle",
+                "1 decision · 1 guess",
+            ] {
+                assert!(text.contains(t), "{t}: {text}");
+            }
+            assert!(!text.contains("I'd say"), "{text}");
+            assert!(!text.contains("answer ready"), "{text}");
+            assert!(!bold_at(&a, "\"The red kettle"));
+        }
+
+        #[test]
+        fn a_grounded_reply_reads_id_say() {
+            let mut v = taste(1, "one", "The red kettle");
+            v["brief"]["recommend_action"] = json!("reply");
+            v["brief"]["recommend_basis"] = json!("habit");
+            let a = paged(home(vec![v]));
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("I'd say    1  \"The red kettle\""), "{text}");
+            assert!(text.contains("← I'd say"));
+            assert!(text.contains("tab to say: The red kettle"));
+            assert!(!text.contains("guess"), "{text}");
+            assert!(bold_at(&a, "\"The red kettle"));
+        }
+
+        #[test]
+        fn a_guess_is_marked_on_every_screen() {
+            let mut a = home(vec![
+                taste(1, "one", "The red kettle"),
+                taste(2, "two", "The blue kettle"),
+            ]);
+            // The first screen, narrow, normal and wide (with the decisions beside it).
+            for (w, h) in [(80, 24), (120, 40), (170, 45)] {
+                let text = screen(&a, w, h);
+                assert!(text.contains("2 guesses"), "{text}");
+                assert!(
+                    text.contains("Kettle photo: guess \"The red kettle\""),
+                    "{text}"
+                );
+                assert!(
+                    !text.contains("I'd say") && !text.contains("ready"),
+                    "{text}"
+                );
+            }
+            press(&mut a, KeyCode::Enter);
+            for (w, h) in [(80, 24), (120, 40), (170, 45)] {
+                let text = screen(&a, w, h);
+                assert!(text.contains("My guess"), "{text}");
+                assert!(text.contains("guess \"The blue kettle\""), "closed: {text}");
+                assert!(!text.contains("I'd say"), "{text}");
+            }
+            // The line, once it is there.
+            later(&mut a, KeyCode::Tab);
+            assert_eq!(
+                footer(&a),
+                "to one · my guess, not your rule · enter send · esc don't send"
+            );
+            press(&mut a, KeyCode::Esc);
+            // Its card.
+            press(&mut a, KeyCode::Right);
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("My guess"), "{text}");
+            assert!(text.contains("← my guess"), "{text}");
+            assert!(text.contains("tab to say my guess"), "{text}");
+            assert!(!text.contains("I'd"), "{text}");
+            later(&mut a, KeyCode::Tab);
+            assert!(
+                footer(&a).contains("my guess, not your rule"),
+                "{}",
+                footer(&a)
+            );
+            // And what `pooltime view assistant` prints.
+            let i: super::super::super::assistant::AItem =
+                serde_json::from_value(taste(1, "one", "The red kettle")).unwrap();
+            let text = super::super::super::assistant::item_text(&i);
+            assert!(text.ends_with(" · my guess: \"The red kettle\""), "{text}");
+        }
+
+        #[test]
+        fn a_guess_from_any_mix_of_versions_is_marked_or_not_shown() {
+            // (the action and the basis as they arrive, what they come from)
+            for (action, basis) in [
+                (json!("guess"), json!("guess")),
+                (json!("guess"), json!("session")),
+                // A server from before guesses keeps a reply as it was written.
+                (json!("reply"), json!("guess")),
+                (json!("reply"), json!("session")),
+                (json!("reply"), Value::Null),
+                // And drops the action it doesn't know.
+                (Value::Null, json!("guess")),
+            ] {
+                let mut v = taste(1, "one", "The red kettle");
+                v["brief"]["recommend_action"] = action.clone();
+                v["brief"]["recommend_basis"] = basis.clone();
+                let text = screen(&paged(home(vec![v])), 120, 40);
+                assert!(text.contains("My guess"), "{action} {basis}: {text}");
+                assert!(!text.contains("I'd say"), "{action} {basis}: {text}");
+            }
+            // No brief, or one with nothing new in it.
+            let mut v = taste(1, "one", "x");
+            v.as_object_mut().unwrap().remove("brief");
+            let text = screen(&paged(home(vec![v])), 120, 40);
+            assert!(text.contains("No suggestion"), "{text}");
+        }
+
+        #[test]
+        fn a_guess_on_what_is_the_owners_alone_is_no_suggestion() {
+            let none = |f: &dyn Fn(&mut Value), why: &str| {
+                let mut v = taste(1, "one", "The red kettle");
+                f(&mut v);
+                let mut a = paged(home(vec![v]));
+                let text = screen(&a, 120, 40);
+                assert!(text.contains(why), "{why}: {text}");
+                assert!(
+                    !text.contains("My guess") && !text.contains("my guess"),
+                    "{text}"
+                );
+                later(&mut a, KeyCode::Tab);
+                assert!(a.assistant.draft.is_empty(), "nothing for tab");
+            };
+            let undone = "No suggestion: this merges, and that can't be undone.";
+            none(&|v| v["question"] = json!("Shall I merge it?"), undone);
+            none(
+                &|v| {
+                    v["suggested_answers"] = json!(["Merge it", "Wait"]);
+                    v["brief"]["recommend_reply"] = json!("Merge it");
+                },
+                undone,
+            );
+            for limit in [
+                "money",
+                "going public",
+                "contacting people",
+                "secrets",
+                "destructive",
+                "physical step",
+                "risky deploy",
+            ] {
+                none(
+                    &|v| v["reason"] = json!(format!("hard limit: {limit}: so.")),
+                    "No suggestion: this one is always yours.",
+                );
+            }
+            none(
+                &|v| v["brief"]["look_first"] = json!("the photo drafts"),
+                "Look first the photo drafts · no suggestion until you've seen it",
+            );
+        }
+
+        #[test]
+        fn look_first_says_so_and_offers_the_pull_request() {
+            let mut v = taste(1, "one", "x");
+            v["brief"]["recommend_action"] = json!("none");
+            v["brief"]["look_first"] = json!("the drafts in PR #88");
+            let prs = vec![open_pr(88, "open", 1, 0, 0)];
+            let mut other = taste(2, "two", "The red kettle");
+            other["project"] = json!(SHOP);
+            let mut a = paged(open_app(
+                vec![done_session("s-one", prs, None)],
+                vec![other, v],
+                vec![],
+            ));
+            assert!(screen(&a, 120, 40).contains("look first · 2 options"));
+            press(&mut a, KeyCode::Down);
+            let text = screen(&a, 120, 40);
+            assert!(
+                text.contains(
+                    "Look first the drafts in PR #88 · no suggestion until you've seen it"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("b look at #88"), "{text}");
+            // The one it names, not the newest or the first open one.
+            a.snap.sessions[0]
+                .info
+                .prs
+                .push(open_pr(90, "open", 1, 0, 0));
+            a.snap.sessions[0]
+                .info
+                .prs
+                .insert(0, open_pr(87, "open", 1, 0, 0));
+            assert!(screen(&a, 120, 40).contains("b look at #88"));
+            assert!(matches!(ch(&mut a, 'b'), Action::OpenUrl(u) if u.ends_with("/88")));
+            press(&mut a, KeyCode::Right);
+            assert!(screen(&a, 120, 40).contains("b  look at #88"));
+            assert!(matches!(ch(&mut a, 'b'), Action::OpenUrl(u) if u.ends_with("/88")));
+        }
+
+        #[test]
+        fn agreeing_to_a_guess_on_an_always_ask_item_asks_and_names_it() {
+            // Agreed with `tab`, and picked by its number.
+            for code in [KeyCode::Tab, KeyCode::Char('1')] {
+                let mut a = paged(home(vec![taste(1, "one", "The red kettle")]));
+                later(&mut a, code);
+                later(&mut a, KeyCode::Enter);
+                assert_eq!(
+                    footer(&a),
+                    "your product call, my guess: send \"The red kettle\"? y send · n cancel"
+                );
+                ch(&mut a, 'n');
+                assert!(held_out(&mut a).is_empty());
+                later(&mut a, KeyCode::Enter);
+                ch(&mut a, 'y');
+                assert_eq!(held_out(&mut a), [answer(1, "The red kettle")]);
+            }
+            let mut v = taste(1, "one", "The red kettle");
+            v["reason"] = json!("hard limit: direction: visual taste.");
+            let mut a = paged(home(vec![v]));
+            later(&mut a, KeyCode::Tab);
+            later(&mut a, KeyCode::Enter);
+            assert!(footer(&a).starts_with("your design call, my guess: "));
+        }
+
+        #[test]
+        fn home_counts_answers_ready_and_guesses_apart() {
+            let a = home(vec![
+                ready(1, "one", "Which region?", "West"),
+                taste(2, "two", "The red kettle"),
+                several(3, "three"),
+                ask(4, "four", "What next?"),
+            ]);
+            let text = screen(&a, 120, 40);
+            assert!(
+                text.contains("4 decisions · 1 answer ready · 2 guesses"),
+                "{text}"
+            );
+            assert!(screen(&a, 80, 24).contains("4 decisions · 1 ready · 2 guesses"));
+            // An answer ready first, then the guesses, then the rest.
+            let mut a = a;
+            press(&mut a, KeyCode::Enter);
+            let lines = lines_of(&a, 120, 40);
+            let at = |t: &str| row_with(&lines, t);
+            assert!(at("Which region?") < at("Kettle photo"));
+            assert!(at("Kettle photo") < at("Kettle page"));
+            assert!(at("Kettle page") < at("What next?"));
+        }
+
+        #[test]
+        fn tab_answers_one_question_at_a_time() {
+            let mut a = paged(home(vec![several(1, "one"), ask(2, "two", "B?")]));
+            let text = screen(&a, 120, 40);
+            for t in [
+                "My guess   on 2 of the 3 questions; none on caption",
+                "               No rule or past answer of yours covers these.",
+                "▸ 1 of 3   Which kettle leads?",
+                "1  The red kettle  ← my guess      2  The blue kettle",
+                "2  All of it  ← my guess",
+                "1  Yes      2  No      3  Only on phones",
+            ] {
+                assert!(text.contains(t), "{t}: {text}");
+            }
+            later(&mut a, KeyCode::Tab);
+            assert_eq!(a.assistant.draft.text, "Photo: the red kettle.");
+            assert!(!a.assistant.writing(), "picking never starts writing");
+            assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
+            // Not all answered: `enter` sends nothing.
+            assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+            assert!(!a.assistant.confirming());
+            assert!(held_out(&mut a).is_empty());
+            later(&mut a, KeyCode::Tab);
+            assert_eq!(
+                a.assistant.draft.text,
+                "Photo: the red kettle. Size: all of it."
+            );
+            // No suggestion for the third: `tab` does nothing.
+            later(&mut a, KeyCode::Tab);
+            assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
+            later(&mut a, KeyCode::Char('2'));
+            let all = "Photo: the red kettle. Size: all of it. Caption: no.";
+            assert_eq!(a.assistant.draft.text, all);
+            assert!(
+                footer(&a).starts_with("includes 2 guesses · enter send"),
+                "{}",
+                footer(&a)
+            );
+            later(&mut a, KeyCode::Enter);
+            assert!(
+                footer(&a).starts_with(
+                    "your product call, 2 guesses of mine: send these 3 answers? y send · n cancel"
+                ),
+                "{}",
+                footer(&a)
+            );
+            // Whole on a narrow screen too.
+            let narrow = lines_of(&a, 80, 24).pop().unwrap();
+            assert!(
+                narrow.contains("send these 3 answers? y send · n cancel"),
+                "{narrow}"
+            );
+            ch(&mut a, 'y');
+            assert_eq!(held_out(&mut a), [answer(1, all)]);
+        }
+
+        #[test]
+        fn a_held_key_answers_two_questions_at_most_and_sends_nothing() {
+            for (code, text) in [
+                (KeyCode::Tab, "Photo: the red kettle."),
+                (KeyCode::Char('2'), "Photo: the blue kettle."),
+            ] {
+                let mut a = paged(home(vec![several(1, "one")]));
+                let t = Instant::now() + Duration::from_secs(5);
+                hold_key(&mut a, code, t, 3000);
+                let draft = a.assistant.draft.text.clone();
+                assert!(draft.starts_with(text), "{code:?}: {draft}");
+                assert!(!draft.contains("Caption"), "{code:?}: {draft}");
+                assert!(!a.assistant.confirming());
+                assert!(held_out(&mut a).is_empty());
+            }
+        }
+
+        #[test]
+        fn after_a_press_too_fast_no_key_answers_until_a_pause() {
+            // `1 1 2` typed fast: the second `1` is lost, so the `2` meant for the third question
+            // must not answer the second.
+            let mut a = paged(home(vec![several(1, "one")]));
+            let t = Instant::now() + Duration::from_secs(5);
+            let ms = |n| t + Duration::from_millis(n);
+            key_at(&mut a, KeyCode::Char('1'), t);
+            for (c, n) in [('1', 100), ('2', 200), ('2', 340)] {
+                a.status = None;
+                key_at(&mut a, KeyCode::Char(c), ms(n));
+                assert_eq!(
+                    a.assistant.draft.text, "Photo: the red kettle.",
+                    "{c} at {n}"
+                );
+                let said = a.status.as_ref().map(|s| s.text.clone());
+                assert_eq!(
+                    said.as_deref(),
+                    Some("too fast, ignored: question 2 is next")
+                );
+            }
+            key_at(&mut a, KeyCode::Tab, ms(400));
+            assert_eq!(a.assistant.draft.text, "Photo: the red kettle.");
+            key_at(&mut a, KeyCode::Char('1'), ms(660));
+            let two = "Photo: the red kettle. Size: half the width.";
+            assert_eq!(a.assistant.draft.text, two);
+            // The same key again after a quarter of a second, and another at once, are both meant.
+            let mut a = paged(home(vec![several(1, "one")]));
+            key_at(&mut a, KeyCode::Char('1'), t);
+            key_at(&mut a, KeyCode::Char('1'), ms(260));
+            key_at(&mut a, KeyCode::Char('2'), ms(300));
+            assert_eq!(a.assistant.draft.text, format!("{two} Caption: no."));
+        }
+
+        #[test]
+        fn at_no_speed_does_a_key_answer_another_question_than_it_was_typed_for() {
+            let picks = [["1", "red kettle"], ["2", "blue kettle"]];
+            let sizes = [["1", "half the width"], ["2", "all of it"]];
+            let texts = [["1", "yes"], ["2", "no"], ["3", "only on phones"]];
+            for gap in (100..=400).step_by(20) {
+                for (p, z, c) in (0..12).map(|n| (n % 2, n / 2 % 2, n / 4)) {
+                    let mut a = paged(home(vec![several(1, "one")]));
+                    let t = Instant::now() + Duration::from_secs(5);
+                    let typed = [picks[p], sizes[z], texts[c]];
+                    let mut kept = 0;
+                    for (n, [key, _]) in typed.iter().enumerate() {
+                        a.status = None;
+                        let before = a.assistant.draft.text.clone();
+                        let key = KeyCode::Char(key.chars().next().unwrap());
+                        key_at(&mut a, key, t + Duration::from_millis(gap * n as u64));
+                        if a.assistant.draft.text == before {
+                            let said = a.status.as_ref().map(|s| s.text.clone());
+                            let said = said.unwrap_or_default();
+                            assert!(said.starts_with("too fast, ignored"), "{gap} ms: {said}");
+                        } else {
+                            assert_eq!(kept, n, "{gap} ms, {typed:?}: one was lost before it");
+                            kept += 1;
+                        }
+                    }
+                    let draft = &a.assistant.draft.text;
+                    for (n, [_, words]) in typed.iter().enumerate() {
+                        assert_eq!(draft.contains(words), n < kept, "{gap} ms: {draft}");
+                    }
+                    if gap >= 260 {
+                        assert_eq!(kept, 3, "{gap} ms");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn picking_yes_to_a_risky_question_asks_and_picking_no_does_not() {
+            let send = |question: &str, answers: &[&str], key: char, card: bool| {
+                let mut v = ask(1, "one", question);
+                v["suggested_answers"] = json!(answers);
+                let mut a = paged(home(vec![v]));
+                if card {
+                    press(&mut a, KeyCode::Right);
+                }
+                later(&mut a, KeyCode::Char(key));
+                later(&mut a, KeyCode::Enter);
+                (a.assistant.confirming(), a)
+            };
+            for card in [false, true] {
+                for yes in ["Yes", "Yes, go ahead", "OK", "Do it", "Go for it", "Now"] {
+                    let all = [yes, "Not yet", "Wait until Monday", "No, leave it"];
+                    let (asks, a) = send("Shall I deploy it now?", &all, '1', card);
+                    assert!(asks, "{yes}, card: {card}");
+                    let text = lines_of(&a, 120, 40).pop().unwrap();
+                    let want = format!("deploys: send \"{yes}\"? y send");
+                    assert!(text.contains(&want), "{text}");
+                    for no in ['2', '3', '4'] {
+                        let (asks, _) = send("Shall I deploy it now?", &all, no, card);
+                        assert!(!asks, "{no}, card: {card}");
+                    }
+                }
+                assert!(!send("Is the blue one fine?", &["Yes", "No"], '1', card).0);
+                assert!(!send("Which side is the price on?", &["Right", "Left"], '1', card).0);
+            }
+        }
+
+        #[test]
+        fn every_answer_of_a_built_reply_carries_its_own_label() {
+            let built = |labels: [&str; 3], asks: [&str; 3]| {
+                let mut v = several(1, "one");
+                for n in 0..3 {
+                    v["brief"]["parts"][n]["label"] = json!(labels[n]);
+                    v["brief"]["parts"][n]["ask"] = json!(asks[n]);
+                }
+                let mut a = paged(home(vec![v]));
+                assert!(screen(&a, 120, 40).contains("1 of 3"), "{labels:?}");
+                for c in ['1', '2', '3'] {
+                    later(&mut a, KeyCode::Char(c));
+                }
+                a.assistant.draft.text.clone()
+            };
+            let asks = ["Which kettle leads?", "How large is it?", "Any caption?"];
+            for (labels, want) in [
+                (["Photo", "Size", "Caption"], ["Photo", "Size", "Caption"]),
+                (
+                    ["", "Size", "  "],
+                    ["Which kettle leads", "Size", "Any caption"],
+                ),
+                (
+                    ["Page", "page", "Caption"],
+                    ["Which kettle leads", "How large is it", "Caption"],
+                ),
+                (
+                    ["?", "Size:", "- : -"],
+                    ["Which kettle leads", "Size", "Any caption"],
+                ),
+                (["Photo: top", "Size.", "Q3"], ["Photo top", "Size", "Q3"]),
+            ] {
+                let [a, b, c] = want;
+                assert_eq!(
+                    built(labels, asks),
+                    format!("{a}: the red kettle. {b}: all of it. {c}: only on phones."),
+                    "{labels:?}"
+                );
+            }
+            // Not even the questions tell them apart.
+            assert_eq!(
+                built(["", "", ""], ["Which?", "Which?", "Which?"]),
+                "Question 1: the red kettle. Question 2: all of it. Question 3: only on phones."
+            );
+        }
+
+        #[test]
+        fn all_answered_the_last_question_stays_marked() {
+            let mut a = paged(home(vec![several(1, "one")]));
+            for c in ['1', '2', '3'] {
+                later(&mut a, KeyCode::Char(c));
+            }
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("▸ 3 of 3"), "{text}");
+            assert!(!text.contains("tab agree"), "{text}");
+            assert!(footer(&a).contains("enter send · backspace previous question"));
+            let narrow = lines_of(&a, 80, 24).pop().unwrap();
+            for t in ["2 guesses", "enter send", "backspace previous", "esc clear"] {
+                assert!(narrow.contains(t), "{t}: {narrow}");
+            }
+            // The count is no key.
+            let buf = rendered(&a, 80, 24);
+            assert_eq!(fg_at(&buf, "2 guesses · enter").0, GREY);
+            assert_eq!(
+                fg_at(&buf, "enter send ·").0,
+                super::super::super::ui::LAVENDER
+            );
+            let all = a.assistant.draft.text.clone();
+            later(&mut a, KeyCode::Tab);
+            assert_eq!(a.assistant.draft.text, all, "tab changes no answer");
+            later(&mut a, KeyCode::Char('1'));
+            assert!(a.assistant.draft.text.ends_with("Caption: yes."));
+            later(&mut a, KeyCode::Backspace);
+            assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
+            assert!(
+                footer(&a).contains("1-2 answer question 2"),
+                "{}",
+                footer(&a)
+            );
+        }
+
+        #[test]
+        fn a_question_without_a_guess_says_what_to_press() {
+            let mut v = several(1, "one");
+            v["brief"]["look_first"] = json!("the page in PR #88");
+            v["brief"]["parts"][0]["sign_off"] = json!(false);
+            v["brief"]["parts"][1]["sign_off"] = json!(false);
+            v["brief"]["parts"][2]["sign_off"] = json!(true);
+            v["brief"]["parts"][2]["left_out"] = json!(1);
+            let prs = vec![open_pr(88, "open", 1, 0, 0)];
+            let mut a = paged(open_app(
+                vec![done_session("s-one", prs, None)],
+                vec![v],
+                vec![],
+            ));
+            let row = |a: &App, w: u16, h: u16| {
+                let lines = lines_of(a, w, h);
+                lines[row_with(&lines, "Does it have a caption?")].clone()
+            };
+            assert!(
+                row(&a, 120, 40).ends_with("b look at #88"),
+                "{}",
+                row(&a, 120, 40)
+            );
+            assert!(screen(&a, 120, 40).contains("1 longer answer not listed: o opens the session"));
+            later(&mut a, KeyCode::Tab);
+            later(&mut a, KeyCode::Tab);
+            let wide = row(&a, 120, 40);
+            assert!(
+                wide.ends_with("no guess · 1-3 answer · b look at #88"),
+                "{wide}"
+            );
+            let narrow = row(&a, 80, 24);
+            assert!(narrow.ends_with("no guess · b look at #88"), "{narrow}");
+            let text = screen(&a, 80, 24);
+            assert!(
+                text.contains("on 2 of the 3; none on caption: look first"),
+                "{text}"
+            );
+            press(&mut a, KeyCode::Right);
+            a.page = 34;
+            let text = screen(&a, 80, 40);
+            assert!(text.contains("Always yours: y/n first."), "{text}");
+            press(&mut a, KeyCode::Left);
+            // Still offered once all are answered.
+            later(&mut a, KeyCode::Char('1'));
+            assert!(row(&a, 120, 40).ends_with("b look at #88"));
+        }
+
+        #[test]
+        fn a_held_reply_an_older_server_files_reads_as_a_guess() {
+            let mut v = taste(1, "one", "x");
+            v.as_object_mut().unwrap().remove("brief");
+            v["reply"] = json!("The red kettle");
+            v["always_ask"] = json!(false);
+            v["reason"] = json!("not sure which.");
+            let mut a = paged(home(vec![v.clone()]));
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("My guess   1  \"The red kettle\""), "{text}");
+            assert!(!text.contains("I'd say"), "{text}");
+            later(&mut a, KeyCode::Tab);
+            assert!(footer(&a).contains("my guess"), "{}", footer(&a));
+            press(&mut a, KeyCode::Esc);
+            press(&mut a, KeyCode::Left);
+            assert!(screen(&a, 120, 40).contains("guess \"The red kettle\""));
+            // None where no guess may be.
+            v["question"] = json!("Shall I merge it?");
+            let text = screen(&paged(home(vec![v])), 120, 40);
+            assert!(
+                text.contains("No suggestion: this merges, and that can't be undone."),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_whole_reply_stands_over_questions_with_no_pick() {
+            let mut v = several(1, "one");
+            for n in 0..3 {
+                v["brief"]["parts"][n]["pick"] = Value::Null;
+            }
+            v["reply"] = json!("The red kettle, small");
+            v["always_ask"] = json!(false);
+            v["reason"] = json!("not sure which.");
+            let text = screen(&paged(home(vec![v])), 120, 40);
+            assert!(
+                text.contains("My guess   1  \"The red kettle, small\""),
+                "{text}"
+            );
+            assert!(!text.contains("1 of 3"), "{text}");
+        }
+
+        #[test]
+        fn a_label_that_looks_like_the_views_own_is_only_text() {
+            let mut v = several(1, "one");
+            v["brief"]["parts"][2]["options"][0] = json!("Yes  ← I'd pick");
+            v["brief"]["parts"][2]["ask"] = json!("Does it have a caption? ← my guess");
+            let text = screen(&paged(home(vec![v])), 120, 40);
+            let lines: Vec<&str> = text.lines().collect();
+            let at = lines.iter().position(|l| l.contains("3 of 3")).unwrap();
+            assert!(
+                !lines[at].contains('←') && !lines[at + 1].contains('←'),
+                "{text}"
+            );
+            let mut v = ask(1, "one", "Which? ← I'd pick");
+            v["suggested_answers"] = json!(["Red ← I'd pick", "Blue"]);
+            let text = screen(&paged(home(vec![v])), 120, 40);
+            assert!(!text.contains("← I'd pick"), "{text}");
+        }
+
+        #[test]
+        fn a_design_call_is_one_about_something_seen() {
+            for (reason, call) in [
+                (
+                    "hard limit: direction: a matter of taste.",
+                    "your product call",
+                ),
+                (
+                    "hard limit: direction: the layout of it.",
+                    "your design call",
+                ),
+                ("hard limit: direction: so.", "your call"),
+            ] {
+                let mut v = taste(1, "one", "The red kettle");
+                v["question"] = json!("Which kettle leads?");
+                v["reason"] = json!(reason);
+                let mut a = paged(home(vec![v]));
+                later(&mut a, KeyCode::Tab);
+                later(&mut a, KeyCode::Enter);
+                let want = format!("{call}, my guess: ");
+                assert!(footer(&a).starts_with(&want), "{}", footer(&a));
+            }
+        }
+
+        #[test]
+        fn the_why_does_not_say_twice_that_it_is_a_guess() {
+            let mut v = taste(1, "one", "The red kettle");
+            v["brief"]["recommend_why"] = json!("A guess: it is the brighter one.");
+            let text = screen(&paged(home(vec![v])), 120, 40);
+            assert!(
+                text.contains("covers this. It is the brighter one."),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn backspace_goes_back_a_question_and_keeps_picks() {
+            let mut a = paged(home(vec![several(1, "one")]));
+            for c in ['1', '2', '3'] {
+                ch(&mut a, c);
+            }
+            let all = "Photo: the red kettle. Size: all of it. Caption: only on phones.";
+            assert_eq!(a.assistant.draft.text, all);
+            press(&mut a, KeyCode::Backspace);
+            assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
+            assert_eq!(a.assistant.draft.text, all);
+            ch(&mut a, '1');
+            let changed = "Photo: the red kettle. Size: half the width. Caption: only on phones.";
+            assert_eq!(a.assistant.draft.text, changed);
+            assert!(footer(&a).starts_with("includes 1 guess"), "{}", footer(&a));
+            // `space` writes on, `esc` stops and keeps it, `esc` again clears the picks.
+            ch(&mut a, ' ');
+            assert!(a.assistant.writing());
+            assert!(footer(&a).contains("includes 1 guess"));
+            press(&mut a, KeyCode::Esc);
+            assert_eq!(a.assistant.draft.text, changed);
+            press(&mut a, KeyCode::Esc);
+            assert!(a.assistant.draft.is_empty());
+            assert!(screen(&a, 120, 40).contains("▸ 1 of 3"));
+            // Taken back, the picks are there again and it asks again.
+            for c in ['1', '2', '3'] {
+                ch(&mut a, c);
+            }
+            later(&mut a, KeyCode::Enter);
+            ch(&mut a, 'y');
+            ch(&mut a, 'u');
+            assert_eq!(a.assistant.draft.text, all);
+            assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
+            press(&mut a, KeyCode::Backspace);
+            assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
+            later(&mut a, KeyCode::Enter);
+            assert!(a.assistant.confirming());
+        }
+
+        #[test]
+        fn the_built_reply_is_screened_as_a_whole() {
+            // An ordinary question each: nothing asks.
+            let mut v = several(1, "one");
+            v["always_ask"] = json!(false);
+            v["reason"] = json!("judge held it for the owner: taste.");
+            let sent = |v: &Value| {
+                let mut a = paged(home(vec![v.clone()]));
+                for c in ['1', '1', '2'] {
+                    later(&mut a, KeyCode::Char(c));
+                }
+                later(&mut a, KeyCode::Enter);
+                (a.assistant.confirming(), footer(&a))
+            };
+            assert!(!sent(&v).0);
+            // One option picked, or one question, names a deploy: all of it asks.
+            let mut one = v.clone();
+            one["brief"]["parts"][2]["options"][1] = json!("Deploy it");
+            let (asks, text) = sent(&one);
+            assert!(
+                asks && text.starts_with("deploys, 1 guess of mine"),
+                "{text}"
+            );
+            let mut one = v.clone();
+            one["brief"]["parts"][1]["ask"] = json!("Which size do I deploy?");
+            assert!(sent(&one).0);
+        }
+
+        #[test]
+        fn three_questions_fit_80_columns() {
+            let mut a = paged(home(vec![several(1, "one"), ask(2, "two", "B?")]));
+            let text = screen(&a, 80, 24);
+            for t in [
+                "My guess",
+                "▸ 1 of 3   Which kettle leads?",
+                "2 of 3   How large is it?",
+                "3 of 3   Does it have a caption?",
+                "3  Only on phones",
+            ] {
+                assert!(text.contains(t), "{t}: {text}");
+            }
+            // On the shortest screens the question the keys answer stays in sight.
+            for c in ['1', '2'] {
+                ch(&mut a, c);
+            }
+            let text = screen(&a, 80, 16);
+            assert!(text.contains("▸ 3 of 3"), "{text}");
+        }
+
+        #[test]
+        fn several_questions_answer_the_same_on_the_card() {
+            let mut a = paged(home(vec![several(1, "one")]));
+            press(&mut a, KeyCode::Right);
+            let text = screen(&a, 120, 40);
+            assert!(
+                text.contains("My guess    on 2 of the 3 questions"),
+                "{text}"
+            );
+            assert!(text.contains("▸ 1 of 3"), "{text}");
+            // The question the keys answer stays in sight on a short screen.
+            (a.width, a.page) = (80, 13);
+            later(&mut a, KeyCode::Tab);
+            later(&mut a, KeyCode::Tab);
+            let text = screen(&a, 80, 24);
+            assert!(text.contains("3  Only on phones"), "{text}");
+            assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+            assert!(!a.assistant.confirming(), "one is left");
+            later(&mut a, KeyCode::Char('1'));
+            later(&mut a, KeyCode::Enter);
+            assert!(a.assistant.confirming());
+            assert!(matches!(
+                ch(&mut a, 'y'),
+                Action::AssistantAnswer { id: 1, .. }
+            ));
+        }
+
+        #[test]
+        fn a_short_card_leaves_out_what_is_open_to_keep_the_marked_question_in_sight() {
+            let mut v = several(1, "one");
+            v["brief"]["look_first"] = json!("the page in PR #88");
+            v["brief"]["parts"][0]["sign_off"] = json!(false);
+            let prs = vec![open_pr(88, "open", 1, 0, 0)];
+            let mut a = paged(open_app(
+                vec![done_session("s-one", prs, None)],
+                vec![v],
+                vec![],
+            ));
+            press(&mut a, KeyCode::Right);
+            a.page = 34;
+            let text = screen(&a, 120, 40);
+            assert!(text.contains(" Open "), "{text}");
+            // Its number is no warning: what state it is in has the colour.
+            assert_eq!(fg_at(&rendered(&a, 120, 40), "#88  ").0, GREY);
+            // What to look at has its key once, on the last line.
+            assert_eq!(text.matches("look at #88").count(), 1, "{text}");
+            a.page = 13;
+            let text = screen(&a, 80, 24);
+            assert!(!text.contains(" Open "), "{text}");
+            assert!(!text.contains("No rule or past answer"), "{text}");
+            assert!(
+                text.contains("▸ 1 of 3") && text.contains("2  The blue kettle"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_topic_names_the_decision_and_what_it_needs_goes_under_it() {
+            let mut a = home(vec![
+                taste(1, "one", "The red kettle"),
+                several(2, "two"),
+                ask(3, "three", "Which name?"),
+            ]);
+            let text = screen(&a, 120, 40);
+            assert!(
+                text.contains("Kettle photo: guess \"The red kettle\" · Kettle page · 1 more"),
+                "{text}"
+            );
+            press(&mut a, KeyCode::Enter);
+            let lines = lines_of(&a, 120, 40);
+            let at = row_with(&lines, "Kettle page");
+            assert!(lines[at + 1].contains("Settle the photo, its size and text."));
+            assert!(lines[at + 1].contains("3 questions · 2 guesses"));
         }
 
         #[test]
@@ -7997,6 +8869,32 @@ mod assistant {
     }
 
     #[test]
+    fn a_guess_on_the_card_never_says_how_sure_it_is() {
+        for basis in ["guess", "session"] {
+            let a = judged_card(
+                json!({
+                    "summary": "Two badge colours are drawn.",
+                    "needs": "Pick a badge colour.",
+                    "recommend_action": "guess",
+                    "recommend_reply": "The green one",
+                    "recommend_why": "It is the brighter one.",
+                    "recommend_basis": basis
+                }),
+                |v| {
+                    v["question"] = json!("Which badge colour?");
+                    v["suggested_answers"] = json!(["The green one", "The blue one"]);
+                    v["reason"] = json!("the owner picks colours");
+                },
+            );
+            let lines = lines_of(&a, 140, 45);
+            row_with(&lines, "My guess    \"The green one\"");
+            // The confidence is in holding the item, not in the guess.
+            let text = lines.join("\n");
+            assert!(!text.contains("How sure"), "{basis}: {text}");
+        }
+    }
+
+    #[test]
     fn the_judges_brief_replaces_the_rule_of_thumb() {
         let a = judged_card(
             json!({
@@ -8376,7 +9274,7 @@ mod assistant {
     fn an_always_ask_lean_says_it_asks_and_n_or_esc_sends_nothing() {
         let mut a = judged_card(
             json!({"recommend_action": "reply", "recommend_reply": "Run it now",
-                   "recommend_why": "You ran the last ones."}),
+                   "recommend_why": "You ran the last ones.", "recommend_basis": "rule"}),
             |v| {
                 v["always_ask"] = json!(true);
                 v["reason"] = json!("hard limit: destructive");
@@ -8386,7 +9284,7 @@ mod assistant {
         let say = row_with(&lines, "I'd say     \"Run it now\"");
         assert_eq!(
             lines[say + 1].trim(),
-            "Why: you ran the last ones. This one is always yours: I'll ask before sending."
+            "Why: you ran the last ones. Always yours: I'll ask y/n before it goes."
         );
         tab(&mut a);
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
@@ -8515,6 +9413,8 @@ mod assistant {
                 v["question"] = json!("Which way for the cleanup?");
                 v["reply"] = json!("Deploy without the purge");
                 v["reason"] = json!("keyword screen: deploy: the owner decides deploys");
+                v["brief"] = json!({"recommend_action": "reply", "recommend_basis": "rule",
+                    "recommend_reply": "Deploy without the purge"});
             })],
             vec![],
             vec![],

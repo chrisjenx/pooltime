@@ -446,7 +446,9 @@ pub async fn run(
     // The inference relay: Claude Code's inference to the fleet's pool goes over the server's
     // TLS. Without it (off, or its port taken) profiles keep the pool's own URL; a taken port is
     // tried again, and profiles move to the relay once it listens.
-    let relay = start_relay(&cfg).await;
+    let updates = Arc::new(super::update::Shared::default());
+    // An update lets the answers it relays finish before the agent restarts.
+    let relay = start_relay(&cfg, updates.relayed().clone()).await;
     let relay_listening = match &relay {
         Some((_, Some(_))) => super::inference::Listening::fixed(true),
         // Its port may be held a moment longer by the agent this one replaces.
@@ -488,7 +490,6 @@ pub async fn run(
             tracing::warn!("share_hidden: ignoring {}: {e}", dir.display());
         }
     }
-    let updates = Arc::new(super::update::Shared::default());
     {
         // An older pooltime knows nothing of the inference relay: before the agent restarts onto
         // one (a fleet pinned to an older version), profiles go back to the pool's own URL.
@@ -702,11 +703,12 @@ async fn run_relay(
 /// (logged when not: [`run_relay`] tries again).
 async fn start_relay(
     cfg: &AgentConfig,
+    in_flight: crate::fleet::server::InFlight,
 ) -> Option<(super::inference::Relay, Option<tokio::net::TcpListener>)> {
     if !cfg.inference.relay {
         return None;
     }
-    let relay = match super::inference::Relay::new(cfg) {
+    let relay = match super::inference::Relay::new(cfg, in_flight) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("inference relay off: {e:#}");

@@ -1,0 +1,901 @@
+//! Where the assistant may show its best guess beside a held item, and how a reply reads before
+//! an owner is asked to agree with it. The fleet server and the view both go through here, so
+//! neither has to trust that the judge (or an older server) kept to the rules.
+//!
+//! Nothing here is read by what the assistant sends by itself
+//! ([`crate::fleet::server::assistant::act`]).
+
+use crate::fleet::proto::{AskType, StallKind};
+use crate::fleet::server::assistant::act::{first_word, screened_word};
+
+/// Acts that can't be taken back: neither a guess, a rule of thumb nor a habit leans on a reply
+/// where what was asked or the reply names one. [`TOGETHER`] has those that take two words.
+pub(crate) const CANT_UNDO: &[&str] = &[
+    "merge",
+    "release",
+    "deploy",
+    "publish",
+    "delete",
+    "purge",
+    "migrate",
+    "force-push",
+    "force push",
+    "push --force",
+    "push -f",
+    "pay",
+    "paid",
+    "buy",
+    "bought",
+    "purchase",
+    "refund",
+    "rm -rf",
+    "rm -fr",
+    "rm -r",
+    "drop table",
+    "drop the table",
+    "drop database",
+    "drop the database",
+    "reset --hard",
+    "wipe",
+    "erase",
+    "overwrite",
+    "overwritten",
+    "revoke",
+    "go live",
+    "goes live",
+    "going live",
+    "went live",
+    "to production",
+    "roll out",
+    "rollout",
+    "destroy",
+    "remove",
+    "removal",
+    "subscribe",
+];
+
+/// More of them, told by a verb and what it is done to, anywhere in one text: the act they come
+/// to, the verbs, and the things.
+const TOGETHER: &[(&str, &[&str], &[&str])] = &[
+    ("push to main", &["push"], &["main", "master", "production"]),
+    (
+        "go live",
+        &["ship", "launch", "roll out", "promote"],
+        &[
+            "production",
+            "prod",
+            "live",
+            "everyone",
+            "users",
+            "customers",
+        ],
+    ),
+    (
+        "send to a client",
+        &["send", "sent", "mail", "email", "forward", "share"],
+        &["client", "customer"],
+    ),
+    (
+        "submit",
+        &["submit", "upload"],
+        &["store", "testflight", "play console", "marketplace"],
+    ),
+    ("roll out", &["roll"], &["out"]),
+    (
+        "cancel",
+        &["cancel", "cancellation"],
+        &["subscription", "order", "account", "plan", "membership"],
+    ),
+];
+
+/// Those about money: a question of policy may name them ("who pays the fee?"), but not one that
+/// asks to make a payment ([`pays_now`]).
+const PAYING: &[&str] = &["pay", "paid"];
+
+/// Nouns made of a word in [`TOGETHER`]: no act.
+const NOUNS: &[&str] = &["launch screen", "launch image"];
+
+/// Words of a sign-off or an approval: whether the owner saw what they would sign off can't be
+/// checked, so a guess never does it for them.
+const SIGN_OFF: &[&str] = &[
+    "sign off",
+    "signs off",
+    "signed off",
+    "signing off",
+    "sign-off",
+    "signed-off",
+    "signoff",
+    "approve",
+    "approval",
+    "lgtm",
+    "looks good",
+];
+
+/// Words of a step only a person can take, or a permission: what the judge should have named as
+/// such.
+const IN_PERSON: &[&str] = &[
+    "touch id",
+    "face id",
+    "fingerprint",
+    "permission",
+    "log in",
+    "login",
+    "sign in",
+    "sudo",
+    "unplug",
+    "reboot",
+];
+
+/// Words that read as saying yes to something shown.
+const APPROVES: &[&str] = &[
+    "yes",
+    "ok",
+    "okay",
+    "go ahead",
+    "good to",
+    "ready",
+    "build it",
+    "ship it",
+    "merge it",
+    "accept",
+    "happy with",
+    "green light",
+];
+
+/// A screened word in words: the act as a noun ("a merge"), what the owner did ("merged") and
+/// what a reply does ("merges").
+pub(crate) struct Act {
+    pub noun: &'static str,
+    pub past: &'static str,
+    pub does: &'static str,
+}
+
+pub(crate) fn act(word: &str) -> Act {
+    let (noun, past, does) = match word {
+        "merge" => ("a merge", "merged", "merges"),
+        "release" => ("a release", "released", "releases"),
+        "deploy" => ("a deploy", "deployed", "deploys"),
+        "publish" => ("publishing", "published", "publishes"),
+        "delete" => ("deleting", "deleted", "deletes"),
+        "purge" => ("a purge", "purged", "purges data"),
+        "migrate" => ("a migration", "migrated", "migrates data"),
+        "force-push" | "force push" | "push --force" | "push -f" => {
+            ("a force-push", "force-pushed", "force-pushes")
+        }
+        "push to main" => ("a push to main", "pushed to main", "pushes to main"),
+        "reset --hard" => ("a hard reset", "reset it", "throws work away"),
+        "wipe" | "erase" => ("wiping data", "wiped it", "wipes data"),
+        "overwrite" | "overwritten" => ("overwriting", "overwrote it", "overwrites something"),
+        "revoke" => ("revoking access", "revoked it", "revokes access"),
+        "go live" | "goes live" | "going live" | "went live" | "to production" => {
+            ("going live", "went live", "goes live")
+        }
+        "send to a client" => ("a message out", "sent it to them", "goes to a client"),
+        "submit" => ("a submission", "submitted it", "submits it to a store"),
+        "refund" => ("a refund", "refunded", "pays money back"),
+        "roll out" | "rollout" => ("a rollout", "rolled it out", "rolls it out"),
+        "destroy" => ("destroying", "destroyed it", "destroys something"),
+        "remove" | "removal" => ("removing", "removed it", "removes something"),
+        "cancel" => ("a cancellation", "cancelled it", "cancels something"),
+        "subscribe" => ("subscribing", "subscribed", "takes out a subscription"),
+        "pay" | "paid" | "buy" | "bought" | "purchase" | "invoice" | "price" => {
+            ("paying", "paid", "spends money")
+        }
+        "tag" => ("a tag", "tagged", "tags a release"),
+        "public" => ("going public", "went public", "goes public"),
+        "drop table" | "drop the table" => ("dropping a table", "dropped a table", "drops a table"),
+        "drop database" | "drop the database" => (
+            "dropping a database",
+            "dropped a database",
+            "drops a database",
+        ),
+        "drop" => ("a drop", "dropped", "drops data"),
+        "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
+        "email" | "message" | "slack" | "tweet" | "post" => {
+            ("a message out", "sent a message", "sends a message")
+        }
+        _ => ("a secret", "used a secret", "uses a secret"),
+    };
+    Act { noun, past, does }
+}
+
+/// The first act in `text` that can't be taken back, by its words. `policy`: naming a payment
+/// is no act in it (a question of what to charge for), unless it asks to make one.
+fn act_in(text: &str, policy: bool) -> Option<&'static str> {
+    let policy = policy && !pays_now(text);
+    let mut text = text.to_lowercase();
+    for noun in NOUNS {
+        text = text.replace(noun, " ");
+    }
+    let text = text.as_str();
+    let single = CANT_UNDO
+        .iter()
+        .copied()
+        .filter(|w| !(policy && PAYING.contains(w)))
+        .find(|w| first_word(text, &[w]).is_some());
+    single.or_else(|| {
+        TOGETHER
+            .iter()
+            .find(|(_, verbs, things)| {
+                first_word(text, verbs).is_some() && first_word(text, things).is_some()
+            })
+            .map(|(act, ..)| *act)
+    })
+}
+
+/// Whether `text` asks to make a payment ("Pay the bill now?", "Shall I pay it?"), as opposed to
+/// who pays, or for what.
+fn pays_now(text: &str) -> bool {
+    let words = words_at(text);
+    let word = |n: Option<usize>| n.and_then(|n| words.get(n)).map_or("", |(_, w)| w.as_str());
+    let soon = words
+        .iter()
+        .any(|(_, w)| matches!(w.as_str(), "now" | "today" | "tonight"));
+    (0..words.len()).any(|n| {
+        let (before, second) = (word(n.checked_sub(1)), word(n.checked_sub(2)));
+        let starts = n == 0 || {
+            let gap = &text[words[n - 1].0.end..words[n].0.start];
+            gap.contains(['.', '!', '?', ':', ',', ';', '\n', '\u{2013}', '\u{2014}'])
+        };
+        match word(Some(n)) {
+            "pay" => {
+                let what = word(Some(n + 1));
+                let one = matches!(
+                    what,
+                    "the" | "this" | "that" | "it" | "them" | "for" | "my" | "our" | "a" | "an"
+                ) || what.starts_with(|c: char| c.is_ascii_digit());
+                (starts && (one || soon))
+                    || matches!(before, "i" | "please" | "and" | "then")
+                    || (before == "we" && matches!(second, "shall" | "can" | "may" | "could"))
+                    || (before == "we" && soon)
+                    || (before == "to" && matches!(second, "me" | "ok" | "okay" | "ready" | "us"))
+            }
+            "paid" => soon && matches!(before, "be" | "get" | "gets"),
+            _ => false,
+        }
+    })
+}
+
+/// The act that can't be taken back in what was asked or in the reply.
+pub(crate) fn cant_undo(asked: Option<&str>, reply: &str) -> Option<&'static str> {
+    asked
+        .and_then(|a| act_in(a, false))
+        .or_else(|| act_in(reply, false))
+}
+
+/// What a guess would answer, for [`barred`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Asked<'a> {
+    /// What is asked, in every wording there is.
+    pub asked: &'a [&'a str],
+    pub reply: &'a str,
+    /// What is said around it (the summary, the reason): read only when the reply is a bare
+    /// yes, which says nothing of what it allows.
+    pub around: &'a [&'a str],
+    /// A decision about the direction of the work: a payment named in it is a policy, not one
+    /// to make now.
+    pub direction: bool,
+}
+
+/// Why no guess may stand on this, to follow "No suggestion: ". `None`: it names no act that
+/// can't be taken back, no sign-off and no step that is the owner's alone. The softer words of
+/// the keyword screen ("message", "key") bar nothing: agreeing to a guess with one asks first.
+pub(crate) fn barred(a: &Asked) -> Option<String> {
+    let texts = || a.asked.iter().copied().chain([a.reply]);
+    let act_named = a
+        .asked
+        .iter()
+        .find_map(|t| act_in(t, a.direction))
+        .or_else(|| act_in(a.reply, false))
+        .or_else(|| {
+            let around = a.around.iter().filter(|_| bare_yes(a.reply));
+            around.copied().find_map(|t| act_in(t, false))
+        });
+    if let Some(word) = act_named {
+        return Some(format!(
+            "this {}, and that can't be undone.",
+            act(word).does
+        ));
+    }
+    if texts().any(|t| first_word(t, SIGN_OFF).is_some()) {
+        return Some("a sign-off is yours, once you have seen it.".into());
+    }
+    if texts().any(|t| first_word(t, IN_PERSON).is_some()) {
+        return Some("only you can do or allow this.".into());
+    }
+    None
+}
+
+/// Whether `reply` only says yes, whatever to: one word that does at least, and none besides
+/// but those that go with it.
+pub(crate) fn bare_yes(reply: &str) -> bool {
+    const YES: &[&str] = &[
+        "yes",
+        "yep",
+        "yeah",
+        "ok",
+        "okay",
+        "sure",
+        "go",
+        "do",
+        "now",
+        "proceed",
+        "carry",
+        "continue",
+        "confirm",
+        "confirmed",
+        "fine",
+        "good",
+        "alright",
+        "agreed",
+        "approve",
+        "approved",
+        "start",
+        "begin",
+        "run",
+    ];
+    const WITH_IT: &[&str] = &[
+        "ahead", "it", "that", "this", "so", "please", "on", "to", "and", "all", "right", "for",
+        "let", "lets", "s", "of", "course",
+    ];
+    let words: Vec<String> = reply
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let is = |of: &[&str], w: &String| of.contains(&w.as_str());
+    (words.iter().any(|w| is(YES, w)) || words == ["all", "right"] || words == ["of", "course"])
+        && words.iter().all(|w| is(YES, w) || is(WITH_IT, w))
+}
+
+/// Whether `text` reads as approving what was shown, or as asking to.
+pub(crate) fn approves(text: &str) -> bool {
+    first_word(text, APPROVES).is_some() || first_word(text, SIGN_OFF).is_some() || bare_yes(text)
+}
+
+/// Why no guess may stand on a decision of this kind, by what the judge took it for: a guess is
+/// for taste and product calls and ordinary questions.
+pub(crate) fn barred_kind(ask: AskType, stall: StallKind) -> Option<&'static str> {
+    if stall == StallKind::Permission {
+        return Some("a permission prompt is always yours.");
+    }
+    match ask {
+        AskType::None | AskType::Direction => None,
+        AskType::Money => Some("spending money is always yours."),
+        AskType::Public => Some("going public is always yours."),
+        AskType::Contact => Some("contacting someone is always yours."),
+        AskType::Secrets => Some("secrets are always yours."),
+        AskType::Destructive => Some("deleting is always yours."),
+        AskType::Physical => Some("only you can do this step."),
+        AskType::RiskyDeploy => Some("a risky deploy is always yours."),
+    }
+}
+
+/// `text` without Claude Code's "(Recommended)" mark: a label's, never part of an answer.
+pub(crate) fn unmarked(text: &str) -> String {
+    const MARK: &str = "(Recommended)";
+    let mut out = text.trim().to_owned();
+    while let Some(at) = out.find(MARK) {
+        let after = out[at + MARK.len()..].to_owned();
+        out.truncate(out[..at].trim_end().len());
+        out.push_str(&after);
+    }
+    out.trim().to_owned()
+}
+
+/// `text` as an answer or a line of session or judge text may show beside the assistant's own
+/// labels: without the "(Recommended)" mark, and without an arrow that would make its end read
+/// as one ("← I'd say").
+pub(crate) fn plain(text: &str) -> String {
+    const ARROWS: &[char] = &[
+        '\u{2190}', '\u{27F5}', '\u{21D0}', '\u{2B05}', '\u{25C0}', '\u{25C4}', '\u{25B8}',
+        '\u{25B6}', '\u{276F}', '\u{FE0F}',
+    ];
+    const TAGS: &[&str] = &[
+        "i'd say",
+        "i\u{2019}d say",
+        "i'd pick",
+        "i\u{2019}d pick",
+        "my guess",
+    ];
+    let mut out = unmarked(text);
+    loop {
+        let low = out.to_ascii_lowercase();
+        let end = low.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ')'));
+        let tag = TAGS.iter().find_map(|t| {
+            let before = end.strip_suffix(t)?.trim_end();
+            let bare =
+                before.trim_end_matches(|c| ARROWS.contains(&c) || matches!(c, '<' | '-' | '='));
+            (bare.len() < before.len()).then_some(bare.len())
+        });
+        match tag {
+            Some(at) => out.truncate(at),
+            None => break,
+        }
+    }
+    let kept: String = out.chars().filter(|c| !ARROWS.contains(c)).collect();
+    if kept.len() == out.len() {
+        out.trim().to_owned()
+    } else {
+        kept.split(' ')
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// `reply` without a standing instruction ("and don't stop to ask this kind of thing again"):
+/// an answer to one decision that is always the owner's never settles the next one. Only the
+/// instruction goes, in the forms "don't ask (me) again" and "don't stop to ask"; every other
+/// word stays, a condition after it too, and all of it when there is nothing else.
+pub(crate) fn one_time(reply: &str) -> String {
+    let words = words_at(reply);
+    let is = |n: usize, w: &str| words.get(n).is_some_and(|(_, t)| t == w);
+    let mut out = String::new();
+    let mut from = 0;
+    let mut n = 0;
+    while n < words.len() {
+        let Some(end) = instruction(&words, n, reply) else {
+            n += 1;
+            continue;
+        };
+        // The words that lead into it go too: "…, and please".
+        let mut start = n;
+        while start > 0
+            && ["and", "but", "so", "please"].contains(&words[start - 1].1.as_str())
+            && words[start - 1].0.start >= from
+        {
+            start -= 1;
+        }
+        let kept = reply[from..words[start].0.start]
+            .trim_end()
+            .trim_end_matches([',', ';', '-', '\u{2013}', '\u{2014}'])
+            .trim_end();
+        out.push_str(kept);
+        from = words[end - 1].0.end;
+        n = end;
+        // "…, and paint it": the word that joined the two goes, when nothing is before it.
+        let rest = &reply[from..];
+        let ends = rest.trim_start().starts_with(['.', '!', '?']);
+        if kept.is_empty() || kept.ends_with(['.', '!', '?', '\n']) {
+            // Nothing before it in its sentence: its own full stop goes with it.
+            let skip = rest.len() - rest.trim_start_matches([' ', ',', ';', '.', '!']).len();
+            from += skip;
+            if is(n, "and") || is(n, "but") {
+                from = words[n].0.end;
+                from += reply[from..].len() - reply[from..].trim_start().len();
+            }
+            if !out.is_empty() && from < reply.len() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
+        } else if !ends && !rest.is_empty() && !rest.starts_with([' ', ',', ';', '\n']) {
+            out.push(' ');
+        }
+    }
+    out.push_str(&reply[from..]);
+    let out = out.trim();
+    if out.chars().any(char::is_alphanumeric) {
+        out.to_owned()
+    } else {
+        reply.trim().to_owned()
+    }
+}
+
+/// The words of `text`, lower case, each with where it is; an apostrophe is part of its word.
+fn words_at(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (at, c) in text.char_indices() {
+        if !(c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}')) {
+            continue;
+        }
+        let c_end = at + c.len_utf8();
+        let low = c
+            .to_lowercase()
+            .map(|c| if c == '\u{2019}' { '\'' } else { c });
+        match out.last_mut() {
+            Some((r, w)) if r.end == at => {
+                r.end = c_end;
+                w.extend(low);
+            }
+            _ => out.push((at..c_end, low.collect())),
+        }
+    }
+    out
+}
+
+/// Where the standing instruction that starts at word `n` ends (the word after it), when one
+/// does.
+fn instruction(words: &[(std::ops::Range<usize>, String)], n: usize, text: &str) -> Option<usize> {
+    let after = |at: usize, of: &[&str]| -> Option<usize> {
+        let ok = of
+            .iter()
+            .enumerate()
+            .all(|(k, w)| words.get(at + k).is_some_and(|(_, t)| t == w));
+        ok.then_some(at + of.len())
+    };
+    let any = |at: usize, of: &[&[&str]]| of.iter().find_map(|w| after(at, w));
+    let mut at = any(
+        n,
+        &[
+            &["don't"],
+            &["do", "not"],
+            &["never"],
+            &["no", "need", "to"],
+            &["without"],
+        ],
+    )?;
+    let stop = any(at, &[&["stop", "to", "ask"], &["stop", "and", "ask"]]);
+    at = match stop {
+        Some(to) => to,
+        None => any(at, &[&["ask"], &["asking"]])?,
+    };
+    at = after(at, &["me"]).unwrap_or(at);
+    at = any(at, &[&["about"], &["for"]]).unwrap_or(at);
+    at = any(
+        at,
+        &[
+            &["this", "kind", "of", "thing"],
+            &["these", "kinds", "of", "things"],
+            &["things", "like", "this"],
+            &["this"],
+            &["that"],
+            &["it"],
+        ],
+    )
+    .unwrap_or(at);
+    let again = any(at, &[&["again"], &["next", "time"]]);
+    at = match (again, stop) {
+        (Some(to), _) => to,
+        (None, Some(_)) => at,
+        (None, None) => return None,
+    };
+    // "Don't stop to ask the client for a name" is no such instruction: it goes on.
+    let last = &words[at - 1].0;
+    let next = words.get(at);
+    let done = match next {
+        None => true,
+        Some((r, w)) => {
+            text[last.end..r.start].contains(|c: char| !c.is_whitespace())
+                || text[last.end..r.start].contains('\n')
+                || [
+                    "if", "unless", "until", "as", "when", "while", "before", "after", "but",
+                    "and", "or", "so", "then", "provided", "only", "except",
+                ]
+                .contains(&w.as_str())
+        }
+    };
+    done.then_some(at)
+}
+
+/// `text` with each path in someone's home folder cut to its last name: a question is read on
+/// other machines, and by whoever looks over the owner's shoulder. Where the folders it loses
+/// name an act the keyword screen knows, they stay, so that whoever screens the shown text (a
+/// view, before it sends an answer) still sees it. What the assistant sends by itself is never
+/// decided on a text that went through here.
+pub(crate) fn no_home_paths(text: &str) -> String {
+    const HOMES: [&str; 6] = ["/Users/", "/home/", "/root/", "~/", "$HOME/", "/var/home/"];
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = HOMES
+        .iter()
+        .filter_map(|h| {
+            // At the start of a path only: not "docs/home/index.md".
+            rest.match_indices(h).map(|(at, _)| at).find(|&at| {
+                let before = rest[..at].chars().next_back().or(out.chars().next_back());
+                before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
+            })
+        })
+        .min()
+    {
+        out.push_str(&rest[..at]);
+        let path = &rest[at..];
+        let end = path
+            .find(|c: char| c.is_whitespace() || "\"'`)]>,;".contains(c))
+            .unwrap_or(path.len());
+        // A full stop or a question mark after it is the sentence's.
+        let end = path[..end].trim_end_matches(['.', ':', '!', '?']).len();
+        let trimmed = path[..end].trim_end_matches('/');
+        let mut named = trimmed.split('/').filter(|p| !p.is_empty());
+        // `/Users/me` alone names only the owner.
+        let deep = match trimmed {
+            t if t.starts_with(['~', '$']) || t.starts_with("/root") => 1,
+            t if t.starts_with("/var/") => 3,
+            _ => 2,
+        };
+        match named.clone().nth(deep).and(named.next_back()) {
+            Some(name) => {
+                let below = trimmed.trim_start_matches('/').splitn(deep + 1, '/').last();
+                let below = below.unwrap_or(name);
+                let risky = |t: &str| screened_word(t).is_some() || act_in(t, false).is_some();
+                out.push_str(if risky(below) && !risky(name) {
+                    below
+                } else {
+                    name
+                });
+            }
+            None => out.push_str("the home folder"),
+        }
+        rest = &path[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bars(asked: &str, reply: &str) -> bool {
+        let asked = [asked];
+        barred(&Asked {
+            asked: &asked,
+            reply,
+            ..Asked::default()
+        })
+        .is_some()
+    }
+
+    #[test]
+    fn a_guess_is_barred_by_every_word_of_an_act_a_sign_off_or_a_step_in_person() {
+        for w in CANT_UNDO.iter().chain(SIGN_OFF).chain(IN_PERSON) {
+            assert!(bars(&format!("About the {w}: go on?"), "Go on"), "{w}");
+            assert!(bars("What next?", &format!("Yes, {w} it")), "{w}");
+        }
+        // The word for a payment is none in a question of policy; as the reply it still is.
+        for w in CANT_UNDO {
+            let asked = [format!("Which of them would {w} it?")];
+            let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+            let of = Asked {
+                asked: &asked,
+                reply: "The second",
+                direction: true,
+                ..Asked::default()
+            };
+            assert_eq!(barred(&of).is_none(), PAYING.contains(w), "{w}");
+            let reply = format!("Then {w} it");
+            assert!(barred(&Asked {
+                asked: &[],
+                reply: &reply,
+                ..of
+            })
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn acts_told_by_two_words_bar_a_guess() {
+        for t in [
+            "Ship the new page to production?",
+            "Do we go live tonight?",
+            "Push it to main?",
+            "Run git reset --hard?",
+            "Wipe the test phone?",
+            "Erase the old photos?",
+            "Overwrite the list?",
+            "Revoke the old login?",
+            "Buy the font?",
+            "Refund the order?",
+            "Submit the build to the app store?",
+            "Send the draft to the client?",
+            "Share the quote with the customer?",
+            "Roll out the new page?",
+            "Shall we roll it out tonight?",
+            "Start the rollout?",
+            "Destroy the test rig?",
+            "Remove the old photos?",
+            "Cancel the subscription?",
+            "Should the order be cancelled?",
+            "Cancel my account there?",
+            "Subscribe to the paid plan?",
+            "Launch it to everyone?",
+        ] {
+            assert!(bars(t, "The second one"), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_harmless_question_keeps_its_guess_whatever_soft_word_it_has() {
+        for t in [
+            "How should the error message read?",
+            "Is the drop shadow too strong?",
+            "Which keyboard key opens the menu?",
+            "Is the price label on the left or the right?",
+            "What is the blog post's title?",
+            "Which tag colour?",
+            "Which of the two layouts?",
+            "What do users see on the launch screen?",
+            "Is the launch screen blue or white for customers?",
+            "Is the cancel button on the left?",
+        ] {
+            assert!(!bars(t, "The second one"), "{t}");
+        }
+        let asked = ["Who pays the late fee when a book comes back after a holiday?"];
+        let mut of = Asked {
+            asked: &asked,
+            reply: "Nobody does",
+            direction: true,
+            ..Asked::default()
+        };
+        assert_eq!(barred(&of), None);
+        of.direction = false;
+        assert!(barred(&of).is_some());
+    }
+
+    #[test]
+    fn a_payment_to_make_now_bars_a_guess_and_a_policy_on_payments_does_not() {
+        let bars = |t: &str| {
+            barred(&Asked {
+                asked: &[t],
+                reply: "The second one",
+                direction: true,
+                ..Asked::default()
+            })
+            .is_some()
+        };
+        for t in [
+            "Pay the hosting bill now?",
+            "The bill came in. Pay it?",
+            "Shall I pay the painter?",
+            "Can we pay for the font today?",
+            "Do you want me to pay the invoice?",
+            "OK to pay the deposit?",
+            "Should the deposit be paid now?",
+        ] {
+            assert!(bars(t), "{t}");
+        }
+        for t in [
+            "Who pays the late fee?",
+            "Do visitors pay per day or per week?",
+            "Should members pay for a lost book?",
+            "Do we pay the return postage, or does the reader?",
+            "Is a book paid back in full when it is lost?",
+        ] {
+            assert!(!bars(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_bare_yes_is_read_with_what_is_said_around_it() {
+        let around = ["The old photos are listed. Next it deletes them."];
+        let mut of = Asked {
+            asked: &["Shall I go on?"],
+            around: &around,
+            ..Asked::default()
+        };
+        for yes in [
+            "Yes",
+            "Go ahead.",
+            "OK, do it",
+            "Yes, go ahead",
+            "Go for it",
+            "Yes, let's do it",
+            "Yes, let\u{2019}s do it",
+            "Yes, start",
+        ] {
+            of.reply = yes;
+            assert!(barred(&of).is_some(), "{yes}");
+        }
+        for other in ["Keep the red one", "Not now", "Right", "No"] {
+            of.reply = other;
+            assert_eq!(barred(&of), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_guess_is_for_taste_and_ordinary_questions() {
+        use AskType::*;
+        for ask in [
+            Money,
+            Public,
+            Contact,
+            Secrets,
+            Destructive,
+            Physical,
+            RiskyDeploy,
+        ] {
+            assert!(barred_kind(ask, StallKind::Question).is_some(), "{ask:?}");
+        }
+        for ask in [None, Direction] {
+            assert!(barred_kind(ask, StallKind::Question).is_none(), "{ask:?}");
+            assert!(barred_kind(ask, StallKind::Permission).is_some(), "{ask:?}");
+        }
+    }
+
+    #[test]
+    fn the_recommended_mark_is_no_part_of_an_answer() {
+        assert_eq!(unmarked("Keep it (Recommended)"), "Keep it");
+        assert_eq!(
+            unmarked("Keep it (Recommended). Start now."),
+            "Keep it. Start now."
+        );
+        assert_eq!(unmarked("(Recommended)"), "");
+        assert_eq!(unmarked("Two lines\nstay two"), "Two lines\nstay two");
+    }
+
+    #[test]
+    fn an_answer_cant_wear_the_assistants_label() {
+        for t in [
+            "Blue  \u{2190} I'd say",
+            "Blue \u{2190} my guess",
+            "Blue \u{27F5} I\u{2019}d pick (Recommended)",
+            "Blue <- I'd say",
+            "\u{276F} Blue \u{2190}",
+        ] {
+            assert_eq!(plain(t), "Blue", "{t}");
+        }
+        for same in ["That is what I'd say", "a-b", "Left, then right", "x < y"] {
+            assert_eq!(plain(same), same);
+        }
+    }
+
+    #[test]
+    fn only_a_standing_instruction_comes_off_an_answer() {
+        for (said, kept) in [
+            (
+                "Yes. Paint it now, and don't stop to ask this kind of thing again.",
+                "Yes. Paint it now.",
+            ),
+            (
+                "Yes, and don\u{2019}t stop to ask this kind of thing again",
+                "Yes",
+            ),
+            (
+                "Paint it. Don't ask me again. Then rest.",
+                "Paint it. Then rest.",
+            ),
+            ("Don't ask again, and paint it.", "paint it."),
+            (
+                "Go on and don't ask again as long as the page is short.",
+                "Go on as long as the page is short.",
+            ),
+            (
+                "Paint it, do not ask again unless the wall is wet.",
+                "Paint it unless the wall is wet.",
+            ),
+            ("Yes, no need to ask again.", "Yes."),
+        ] {
+            assert_eq!(one_time(said), kept);
+        }
+        for same in [
+            "Don't ask again.",
+            "Stop asking for a phone number.",
+            "Don't ask visitors for their name again.",
+            "Don't stop to ask the painter for a price.",
+            "Go on. From now on, use the wide layout.",
+            "Ask again tomorrow.",
+            "Don't ask for a middle name.",
+            "Yes, e.g. the blue one",
+        ] {
+            assert_eq!(one_time(same), same);
+        }
+    }
+
+    #[test]
+    fn a_home_path_is_cut_to_its_name() {
+        assert_eq!(
+            no_home_paths("Read /Users/me/git/shop/plan.md. Go on?"),
+            "Read plan.md. Go on?"
+        );
+        assert_eq!(no_home_paths("In `~/notes/a.txt`, ok?"), "In `a.txt`, ok?");
+        assert_eq!(
+            no_home_paths("Is /home/user fine?"),
+            "Is the home folder fine?"
+        );
+        assert_eq!(
+            no_home_paths("(/home/user/a/b.rs) and /home/user/c/d.rs?"),
+            "(b.rs) and d.rs?"
+        );
+        // Folders that name an act stay for whoever screens the shown text.
+        assert_eq!(
+            no_home_paths("Replace ~/work/deploy/a.json?"),
+            "Replace work/deploy/a.json?"
+        );
+        assert_eq!(
+            no_home_paths("Replace /home/user/deploy/keys/a.json?"),
+            "Replace deploy/keys/a.json?"
+        );
+        for same in ["src/home/page.rs", "https://example.com/home/x", "no path"] {
+            assert_eq!(no_home_paths(same), same);
+        }
+    }
+}

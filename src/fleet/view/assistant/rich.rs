@@ -561,6 +561,8 @@ pub struct CardLink {
 pub struct CardLines {
     pub lines: Vec<Line<'static>>,
     pub links: Vec<CardLink>,
+    /// The lines of the question the keys answer now, on a decision that asks several.
+    pub keep: Option<(usize, usize)>,
 }
 
 impl CardLines {

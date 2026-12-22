@@ -168,7 +168,8 @@ Escalation timers live in memory: after a plugin restart, a session that still w
   - **Answer…** opens a form mirroring the terminal dialog: each question's options (radio
     buttons, or checkboxes for pick-any questions), plus "Or answer in your own words". A
     question left blank is flagged before sending. Several answers go as one line,
-    "Question = Answer; …", because one reply only fills the dialog's first question.
+    "Question = Answer; …": Claude Code files one reply under the dialog's first question and closes
+    the dialog, so each answer has to say which question it is for.
 - **Suggested reply** button when Claude Code offers one, and **Stop job** (asks to confirm).
 - **Dismiss** hides a card without answering. The session keeps waiting (still in the Home
   tab); you get a fresh card when it asks something new.

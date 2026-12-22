@@ -1604,24 +1604,196 @@ pub struct ItemBrief {
     /// `rule`, `habit`, `precedent`, `session` or `guess`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommend_basis: Option<String>,
+    /// What is being decided, as a short noun phrase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// The separate things a session asks at once (two or more), else empty.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "parts_or_none"
+    )]
+    pub parts: Vec<BriefPart>,
+    /// What the owner has to see before answering ("the new layout in PR #88").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_first: Option<String>,
+}
+
+/// The parts, or none where they aren't as expected: a judge's slip in them, or a later shape,
+/// never costs the verdict or the item they come with.
+fn parts_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BriefPart>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
+/// One question of a session that asks several.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BriefPart {
+    /// A word or two for it in the reply ("Colour").
+    pub label: String,
+    pub ask: String,
+    pub options: Vec<String>,
+    /// Which option (from 0) the judge would pick.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pick: Option<usize>,
+    /// What the pick rests on, as [`ItemBrief::recommend_basis`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
+    /// Whether it asks for a sign-off or an approval of something shown, as the judge read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_off: Option<bool>,
+    /// How many of its answers were too long to list. Set when it is tidied.
+    #[serde(skip_serializing_if = "none_left_out")]
+    pub left_out: usize,
+}
+
+impl BriefPart {
+    /// What each answer to `parts` is said under, so that whoever reads them all as one text knows
+    /// which is whose: its label, or the question's own words where that is empty, only
+    /// punctuation or another's too, or else its number.
+    pub fn labels(parts: &[BriefPart]) -> Vec<String> {
+        // One line, with no colon or stop: one follows it.
+        let tidy = |s: &str| {
+            let s = s.replace([':', '\n', '\r', '\t'], " ");
+            let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let s = s.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '(' | ')' | '"'));
+            if s.chars().any(char::is_alphanumeric) {
+                s.to_owned()
+            } else {
+                String::new()
+            }
+        };
+        let only_once = |all: &[String], n: usize| {
+            let same = |s: &&String| s.to_lowercase() == all[n].to_lowercase();
+            !all[n].is_empty() && all.iter().filter(same).count() == 1
+        };
+        let own: Vec<String> = parts.iter().map(|p| tidy(&p.label)).collect();
+        let asked: Vec<String> = (0..parts.len())
+            .map(|n| match only_once(&own, n) {
+                true => own[n].clone(),
+                false => tidy(&parts[n].ask),
+            })
+            .collect();
+        (0..parts.len())
+            .map(|n| match only_once(&asked, n) {
+                true => asked[n].clone(),
+                false => format!("Question {}", n + 1),
+            })
+            .collect()
+    }
+}
+
+fn none_left_out(n: &usize) -> bool {
+    *n == 0
+}
+
+impl BriefPart {
+    /// Whether its pick rests on nothing of the owner's.
+    pub fn guessed(&self) -> bool {
+        self.pick.is_some() && !ItemBrief::grounded(self.basis.as_deref())
+    }
+
+    /// Whether a guess may answer it where something has to be looked at first (`look`): only
+    /// when the judge said it is no sign-off, and neither the question nor `reply` reads as one.
+    pub(crate) fn guessable(&self, look: bool, reply: &str) -> bool {
+        use crate::fleet::guess::approves;
+        match self.sign_off {
+            Some(true) => false,
+            Some(false) => !look || ![&self.ask, &self.label, reply].into_iter().any(approves),
+            None => !look,
+        }
+    }
+}
+
+/// What the server knows of an item when it tidies its brief ([`ItemBrief::tidy`]).
+#[derive(Clone, Copy, Debug)]
+pub struct BriefOf<'a> {
+    /// Held for the owner: only then is anything a guess, or in parts.
+    pub held: bool,
+    pub suggested: &'a [String],
+    /// Everything that says what is asked: the session's own question and the judge's.
+    pub asked: &'a [&'a str],
+    pub ask_type: AskType,
+    pub stall: StallKind,
+    /// The verdict's own reply, when it was to reply and the item is held all the same.
+    pub reply: Option<&'a str>,
+    /// Why the judge decided as it did.
+    pub reason: &'a str,
+    /// Whether the judge said the reply can be undone.
+    pub reversible: bool,
 }
 
 impl ItemBrief {
+    /// The actions a judge writes. A stored brief may also say [`ItemBrief::GUESS`].
     pub const ACTIONS: [&'static str; 5] = ["reply", "dismiss", "open", "wait", "none"];
+    /// The action of a reply that is only a guess. Its own word, so that a server or view from
+    /// before guesses, which would show any `reply` as "I'd say", doesn't know it and shows
+    /// nothing.
+    pub const GUESS: &'static str = "guess";
     pub const BASES: [&'static str; 5] = ["rule", "habit", "precedent", "session", "guess"];
+    /// The longest option of a part that is kept. An option is what a number sends, so a longer
+    /// one is left out, never cut.
+    pub const OPTION_MAX: usize = 120;
 
     /// Whether it says nothing at all.
     pub fn is_empty(&self) -> bool {
         *self == ItemBrief::default()
     }
 
+    /// Whether the judge wrote none of it (it may still have the session's own questions as
+    /// parts).
+    pub fn unread(&self) -> bool {
+        self.summary.is_none() && self.needs.is_none() && self.recommend_action.is_none()
+    }
+
+    /// Whether a recommendation on `basis` rests on something of the owner's. One that doesn't
+    /// say is taken for a guess.
+    pub fn grounded(basis: Option<&str>) -> bool {
+        matches!(
+            basis.map(|b| b.trim().to_lowercase()).as_deref(),
+            Some("rule" | "habit" | "precedent")
+        )
+    }
+
+    /// Whether the reply it recommends for a held item is only a guess.
+    pub fn is_guess(&self) -> bool {
+        match self.recommend_action.as_deref().map(str::trim) {
+            Some(a) if a.eq_ignore_ascii_case(Self::GUESS) => true,
+            Some(a) if a.eq_ignore_ascii_case("reply") => {
+                !Self::grounded(self.recommend_basis.as_deref())
+            }
+            // A server from before guesses drops the action it doesn't know, not the reply.
+            None => {
+                self.recommend_reply.is_some()
+                    && self.recommend_basis.is_some()
+                    && !Self::grounded(self.recommend_basis.as_deref())
+            }
+            _ => false,
+        }
+    }
+
+    /// Give a held item's guess its own action ([`ItemBrief::GUESS`]).
+    pub fn mark_guess(&mut self) {
+        if self.is_guess() {
+            self.recommend_action = Some(Self::GUESS.into());
+            if self.recommend_basis.as_deref() != Some("session") {
+                self.recommend_basis = Some("guess".into());
+            }
+        }
+    }
+
     /// The brief as the server stores it: each field one paragraph of one line, cut to its
-    /// limit, an action or basis it doesn't know dropped, and on a held item (`held`) a
-    /// recommended reply that isn't one of its `suggested` answers dropped. `None` when nothing
-    /// is left.
-    pub fn tidy(self, held: bool, suggested: &[String]) -> Option<ItemBrief> {
-        fn line(s: Option<String>, max: usize) -> Option<String> {
-            let s = s?;
+    /// limit, no home folder in it, an action or basis it doesn't know dropped, and on a held
+    /// item a recommended reply that isn't one of its suggested answers dropped.
+    ///
+    /// A guess (see [`crate::fleet::guess`]) is kept only on a held item, only when it is one of
+    /// its answers, and never where the kind of decision, what is asked or the reply is one the
+    /// owner alone settles, or something has to be looked at first: it becomes "none", with
+    /// why. A part's pick the same. `None` when nothing is left.
+    pub fn tidy(self, of: &BriefOf) -> Option<ItemBrief> {
+        use crate::fleet::guess;
+        fn one_line(s: &str) -> String {
             let para = s.trim().split("\n\n").next().unwrap_or("");
             let one: String = para
                 .split_whitespace()
@@ -1630,14 +1802,41 @@ impl ItemBrief {
                 .chars()
                 .filter(|c| !c.is_control())
                 .collect();
-            if one.is_empty() {
-                return None;
-            }
+            guess::no_home_paths(&guess::plain(&one))
+        }
+        // At a word, where there is one to cut at.
+        fn cut(one: String, max: usize) -> String {
             if one.chars().count() <= max {
-                return Some(one);
+                return one;
             }
-            let cut: String = one.chars().take(max.saturating_sub(1)).collect();
-            Some(format!("{}…", cut.trim_end()))
+            let head: String = one.chars().take(max.saturating_sub(1)).collect();
+            let whole = one.chars().nth(max.saturating_sub(1)) == Some(' ');
+            let head = match head.rfind(' ') {
+                Some(at) if !whole => &head[..at],
+                _ => head.as_str(),
+            };
+            format!("{}…", head.trim_end_matches([' ', ',', ';', ':', '.', '…']))
+        }
+        fn line(s: Option<String>, max: usize) -> Option<String> {
+            let one = one_line(&s?);
+            (!one.is_empty()).then(|| cut(one, max))
+        }
+        // At the end of its last sentence that fits, when there is one.
+        fn sentences(s: Option<String>, max: usize) -> Option<String> {
+            let one = one_line(&s?);
+            if one.chars().count() > max {
+                let head: String = one.chars().take(max + 1).collect();
+                let end = head
+                    .char_indices()
+                    .zip(head.chars().skip(1))
+                    .filter(|((_, c), next)| matches!(c, '.' | '!' | '?') && *next == ' ')
+                    .map(|((at, c), _)| at + c.len_utf8())
+                    .last();
+                if let Some(end) = end {
+                    return Some(head[..end].to_owned());
+                }
+            }
+            (!one.is_empty()).then(|| cut(one, max))
         }
         fn known(s: Option<String>, of: &[&str]) -> Option<String> {
             let s = s?.trim().to_lowercase();
@@ -1649,18 +1848,167 @@ impl ItemBrief {
                 .join(" ")
                 .to_lowercase()
         };
-        let mut reply = line(self.recommend_reply, 500);
-        if held {
-            reply = reply.filter(|r| suggested.iter().any(|a| key(a) == key(r)));
+
+        // What is asked, whole: before anything is cut.
+        let needs = self.needs.clone().unwrap_or_default();
+        let topic = self.topic.clone().unwrap_or_default();
+        let summary = self.summary.clone().unwrap_or_default();
+        let around = [summary.as_str(), needs.as_str(), of.reason];
+        let direction = of.ask_type == AskType::Direction;
+        let unread = self.unread();
+        let look = line(self.look_first, 40);
+        let kind = guess::barred_kind(of.ask_type, of.stall)
+            .or_else(|| (!of.reversible).then_some("this can't be undone."))
+            .map(str::to_owned);
+
+        let mut parts: Vec<BriefPart> = Vec::new();
+        let asked_parts = if of.held { self.parts } else { Vec::new() };
+        let whole: Vec<String> = asked_parts.iter().map(|p| p.ask.clone()).collect();
+        for p in asked_parts {
+            let raw = p.ask.clone();
+            let basis = known(p.basis, &Self::BASES);
+            let mut pick = p.pick;
+            let mut options: Vec<String> = Vec::new();
+            let mut left_out = 0;
+            for (n, o) in p.options.iter().enumerate() {
+                let text = one_line(o);
+                let new = !text.is_empty() && !options.iter().any(|have| key(have) == key(&text));
+                let fits = text.chars().count() <= Self::OPTION_MAX && options.len() < 4;
+                let keep = new && fits;
+                left_out += usize::from(new && !fits);
+                if n == p.pick.unwrap_or(usize::MAX) {
+                    pick = keep.then_some(options.len());
+                }
+                if keep {
+                    options.push(text);
+                }
+            }
+            let pick = pick.filter(|n| *n < options.len());
+            let mut part = BriefPart {
+                label: cut(one_line(&p.label), 20),
+                ask: cut(one_line(&p.ask), 160),
+                options,
+                pick,
+                basis: None,
+                sign_off: p.sign_off,
+                left_out,
+            };
+            if part.guessed() && !Self::grounded(basis.as_deref()) {
+                let reply = pick.map_or("", |n| part.options[n].as_str());
+                let whole = BriefPart {
+                    ask: raw,
+                    ..part.clone()
+                };
+                let why = guess::barred(&guess::Asked {
+                    asked: &[whole.ask.as_str(), p.label.as_str()],
+                    reply,
+                    around: &around,
+                    direction,
+                });
+                if kind.is_some() || why.is_some() || !whole.guessable(look.is_some(), reply) {
+                    part.pick = None;
+                }
+            }
+            if part.pick.is_some() {
+                part.basis = Some(basis.unwrap_or_else(|| "guess".into()));
+            }
+            if part.ask.is_empty() || part.options.len() < 2 {
+                // One of them can't be answered by a number: then none is shown apart.
+                parts.clear();
+                break;
+            }
+            parts.push(part);
         }
-        let b = ItemBrief {
-            summary: line(self.summary, 200),
+        if !(2..=4).contains(&parts.len()) {
+            parts.clear();
+        }
+
+        let mut reply = line(self.recommend_reply, 500);
+        if of.held {
+            let own = of.reply.and_then(|r| line(Some(r.to_owned()), 500));
+            reply = reply.filter(|r| {
+                let mut any = of
+                    .suggested
+                    .iter()
+                    .map(String::as_str)
+                    .chain(own.as_deref());
+                any.any(|a| key(a) == key(r))
+            });
+        }
+        let mut b = ItemBrief {
+            summary: sentences(self.summary, 180),
             needs: line(self.needs, 120),
-            recommend_action: known(self.recommend_action, &Self::ACTIONS),
+            recommend_action: known(
+                self.recommend_action,
+                &["reply", "dismiss", "open", "wait", "none", Self::GUESS],
+            ),
             recommend_reply: reply,
             recommend_why: line(self.recommend_why, 120),
             recommend_basis: known(self.recommend_basis, &Self::BASES),
+            topic: line(self.topic, 24),
+            parts,
+            look_first: look,
         };
+        if !of.held && b.recommend_action.as_deref() == Some(Self::GUESS) {
+            // What it would send by itself is what it says.
+            b.recommend_action = Some("reply".into());
+        }
+        if of.stall == StallKind::Permission {
+            // Only the session itself can answer one, whatever the judge took it for.
+            b.parts.clear();
+            b.recommend_reply = None;
+            if !unread {
+                b.recommend_action = Some("open".into());
+            }
+            return (!b.is_empty()).then_some(b);
+        }
+        let picked = b.parts.iter().any(|p| p.pick.is_some());
+        if picked {
+            // Each question has its own: the why is about them.
+            b.recommend_action = Some("none".into());
+            b.recommend_reply = None;
+            b.recommend_basis = None;
+        }
+        if of.held && b.is_guess() {
+            let text = b.recommend_reply.clone().unwrap_or_default();
+            let mut asked: Vec<&str> = of.asked.to_vec();
+            asked.extend(whole.iter().map(String::as_str));
+            asked.extend([needs.as_str(), topic.as_str()]);
+            let why = if text.is_empty() {
+                // Not one of the answers: nothing to agree with, and the why is about it.
+                Some("none of the answers is backed by a rule or a past answer.".to_owned())
+            } else {
+                kind.or_else(|| b.look_first.as_ref().map(|l| format!("look at {l} first.")))
+                    .or_else(|| {
+                        guess::barred(&guess::Asked {
+                            asked: &asked,
+                            reply: &text,
+                            around: &around,
+                            direction,
+                        })
+                    })
+            };
+            match why {
+                Some(why) => {
+                    b.recommend_action = Some("none".into());
+                    b.recommend_reply = None;
+                    b.recommend_basis = None;
+                    b.recommend_why = Some(why);
+                }
+                None => b.mark_guess(),
+            }
+        }
+        if !picked && !b.parts.is_empty() {
+            let says = matches!(b.recommend_action.as_deref(), Some("reply" | Self::GUESS));
+            if says && b.recommend_reply.is_some() {
+                // One reply to all of it stands over questions nobody picked an answer for.
+                b.parts.clear();
+            } else {
+                b.recommend_action = Some("none".into());
+                b.recommend_reply = None;
+                b.recommend_basis = None;
+            }
+        }
         (!b.is_empty()).then_some(b)
     }
 }
@@ -2807,6 +3155,23 @@ mod tests {
         );
     }
 
+    fn held<'a>(suggested: &'a [String], asked: &'a [&'a str]) -> BriefOf<'a> {
+        BriefOf {
+            held: true,
+            suggested,
+            asked,
+            ask_type: AskType::Direction,
+            stall: StallKind::Question,
+            reply: None,
+            reason: "",
+            reversible: true,
+        }
+    }
+
+    fn list(of: &[&str]) -> Vec<String> {
+        of.iter().map(|s| (*s).to_owned()).collect()
+    }
+
     #[test]
     fn a_brief_is_tidied_before_it_is_kept() {
         let long = "word ".repeat(80);
@@ -2817,14 +3182,13 @@ mod tests {
             recommend_reply: Some("Region C".into()),
             recommend_why: Some("  ".into()),
             recommend_basis: Some("Habit".into()),
+            ..ItemBrief::default()
         };
-        let t = b
-            .clone()
-            .tidy(true, &["Region A".into(), "Region B".into()])
-            .unwrap();
+        let ab = list(&["Region A", "Region B"]);
+        let t = b.clone().tidy(&held(&ab, &[])).unwrap();
         let summary = t.summary.unwrap();
         assert!(
-            summary.chars().count() <= 200 && summary.ends_with('…'),
+            summary.chars().count() <= 180 && summary.ends_with("word…"),
             "{summary}"
         );
         assert!(!summary.contains("second paragraph"));
@@ -2837,11 +3201,321 @@ mod tests {
         assert_eq!(t.recommend_why, None);
         assert_eq!(t.recommend_basis.as_deref(), Some("habit"));
         // On a would-reply any reply stands; one of the answers, in any case, on a held one.
-        let t = b.clone().tidy(false, &[]).unwrap();
+        let would = BriefOf {
+            held: false,
+            ..held(&[], &[])
+        };
+        let t = b.clone().tidy(&would).unwrap();
         assert_eq!(t.recommend_reply.as_deref(), Some("Region C"));
-        let t = b.tidy(true, &["region  c".into()]).unwrap();
+        let c = list(&["region  c"]);
+        let t = b.tidy(&held(&c, &[])).unwrap();
         assert_eq!(t.recommend_reply.as_deref(), Some("Region C"));
-        assert_eq!(ItemBrief::default().tidy(false, &[]), None);
+        assert_eq!(ItemBrief::default().tidy(&would), None);
+    }
+
+    /// Two questions, the first with a pick on `basis`.
+    fn two_parts(ask: &str, basis: &str) -> Vec<BriefPart> {
+        vec![
+            BriefPart {
+                label: "Colour".into(),
+                ask: ask.into(),
+                options: list(&["Green (Recommended)", "Blue"]),
+                pick: Some(0),
+                basis: Some(basis.into()),
+                ..BriefPart::default()
+            },
+            BriefPart {
+                label: "Size".into(),
+                ask: "Which size is the badge?".into(),
+                options: list(&["Small", "Large"]),
+                ..BriefPart::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn tidy_cuts_the_new_fields() {
+        let b = ItemBrief {
+            topic: Some("The badge in the header of the page".into()),
+            look_first: Some("the third drawing of the badge in the design folder".into()),
+            needs: Some("See ~/work/badge/notes.md for the colours.".into()),
+            parts: two_parts("Which colour is it?", "rule"),
+            ..ItemBrief::default()
+        };
+        let t = b.clone().tidy(&held(&[], &[])).unwrap();
+        assert_eq!(t.topic.as_deref(), Some("The badge in the header…"));
+        let look = t.look_first.unwrap();
+        assert!(look.chars().count() <= 40 && look.ends_with('…'), "{look}");
+        assert_eq!(t.needs.as_deref(), Some("See notes.md for the colours."));
+        assert_eq!(t.parts[0].options, ["Green", "Blue"], "no mark of its own");
+        assert_eq!(t.parts[0].pick, Some(0));
+        assert_eq!(t.parts[1].pick, None);
+        assert_eq!(t.recommend_action.as_deref(), Some("none"));
+
+        // An answer is never cut: a long one goes, and the pick follows its option.
+        let mut long = b.clone();
+        long.parts[0].options = vec!["x".repeat(121), "Blue".into(), "Red".into()];
+        long.parts[0].pick = Some(1);
+        let t = long.clone().tidy(&held(&[], &[])).unwrap();
+        assert_eq!(t.parts[0].options, ["Blue", "Red"]);
+        assert_eq!((t.parts[0].left_out, t.parts[1].left_out), (1, 0));
+        assert_eq!(t.parts[0].pick, Some(0));
+        long.parts[0].pick = Some(0);
+        assert_eq!(long.tidy(&held(&[], &[])).unwrap().parts[0].pick, None);
+        let mut out = b.clone();
+        out.parts[0].pick = Some(7);
+        assert_eq!(out.tidy(&held(&[], &[])).unwrap().parts[0].pick, None);
+
+        // One question, or one without answers to pick: no parts at all.
+        let mut one = b.clone();
+        one.parts.truncate(1);
+        assert!(one.tidy(&held(&[], &[])).unwrap().parts.is_empty());
+        let mut open = b.clone();
+        open.parts[1].options.clear();
+        assert!(open.tidy(&held(&[], &[])).unwrap().parts.is_empty());
+        // And none on what the assistant would answer itself.
+        let would = BriefOf {
+            held: false,
+            ..held(&[], &[])
+        };
+        assert!(b.tidy(&would).unwrap().parts.is_empty());
+    }
+
+    #[test]
+    fn tidy_cuts_the_summary_at_a_sentence() {
+        let first = "The kettle page has its new photos and the text is in.";
+        let b = ItemBrief {
+            summary: Some(format!("{first} {}.", "and more ".repeat(30).trim())),
+            ..ItemBrief::default()
+        };
+        let t = b.tidy(&held(&[], &[])).unwrap();
+        assert_eq!(t.summary.as_deref(), Some(first));
+    }
+
+    fn guess(reply: &str, basis: Option<&str>) -> ItemBrief {
+        ItemBrief {
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some(reply.into()),
+            recommend_why: Some("It matches the other pages.".into()),
+            recommend_basis: basis.map(Into::into),
+            ..ItemBrief::default()
+        }
+    }
+
+    #[test]
+    fn a_guess_is_kept_only_on_a_held_item_and_only_as_one_of_its_answers() {
+        let answers = list(&["Wide", "Narrow"]);
+        let of = held(&answers, &["Which layout?"]);
+        for basis in [Some("guess"), Some("session"), Some("hunch"), None] {
+            let t = guess("Wide", basis).tidy(&of).unwrap();
+            assert_eq!(t.recommend_action.as_deref(), Some("guess"), "{basis:?}");
+            assert_eq!(t.recommend_reply.as_deref(), Some("Wide"));
+            assert!(t.is_guess());
+            let t = guess("Neither", basis).tidy(&of).unwrap();
+            assert_eq!(t.recommend_action.as_deref(), Some("none"), "{basis:?}");
+            assert_eq!(t.recommend_reply, None);
+            assert!(!t.is_guess());
+        }
+        for basis in ["rule", "habit", "precedent"] {
+            let t = guess("Wide", Some(basis)).tidy(&of).unwrap();
+            assert_eq!(t.recommend_action.as_deref(), Some("reply"));
+            assert_eq!(t.recommend_basis.as_deref(), Some(basis));
+        }
+        // What it would send itself is no guess to agree with.
+        let t = guess("Wide", Some("guess")).tidy(&BriefOf { held: false, ..of });
+        assert_eq!(t.unwrap().recommend_action.as_deref(), Some("reply"));
+    }
+
+    #[test]
+    fn a_guess_naming_an_act_that_cant_be_undone_is_dropped() {
+        for w in crate::fleet::guess::CANT_UNDO {
+            let does = format!("Yes, {w} it");
+            let answers = vec!["Go on".to_owned(), does.clone()];
+            let asked = format!("Shall I {w} it?");
+            // Of a question of policy a payment is no act; of any other it is.
+            let held = |s, a| BriefOf {
+                ask_type: AskType::None,
+                ..held(s, a)
+            };
+            let none: [String; 0] = [];
+            let asks = [asked.as_str()];
+            let next = ["What next?"];
+            let in_question = guess("Go on", Some("guess")).tidy(&held(&answers, &asks));
+            let in_reply = guess(&does, Some("session")).tidy(&held(&answers, &next));
+            let mut b = guess("Go on", Some("guess"));
+            b.needs = Some(asked.clone());
+            let in_needs = b.tidy(&held(&answers, &next));
+            for t in [in_question, in_reply, in_needs] {
+                let t = t.unwrap();
+                assert_eq!(t.recommend_action.as_deref(), Some("none"), "{w}");
+                assert_eq!(t.recommend_reply, None, "{w}");
+                assert!(t.recommend_why.unwrap().contains("can't be undone"), "{w}");
+            }
+            let mut b = ItemBrief {
+                parts: two_parts(&asked, "guess"),
+                ..ItemBrief::default()
+            };
+            assert_eq!(
+                b.clone().tidy(&held(&none, &[])).unwrap().parts[0].pick,
+                None
+            );
+            b.parts[0].ask = "What next?".into();
+            b.parts[0].options[0] = does;
+            assert_eq!(
+                b.tidy(&held(&none, &[])).unwrap().parts[0].pick,
+                None,
+                "{w}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guess_is_dropped_by_the_kind_of_decision_whatever_its_words() {
+        use AskType::*;
+        let answers = list(&["Wide", "Narrow"]);
+        let of = held(&answers, &["Which one?"]);
+        let kept = |of: &BriefOf| {
+            let whole = guess("Wide", Some("guess")).tidy(of).unwrap();
+            let parts = ItemBrief {
+                parts: two_parts("Which colour?", "guess"),
+                ..ItemBrief::default()
+            };
+            let part = parts.tidy(of).unwrap().parts[0].pick;
+            assert_eq!(whole.is_guess(), part.is_some());
+            whole.is_guess()
+        };
+        assert!(kept(&of));
+        assert!(kept(&BriefOf {
+            ask_type: None,
+            ..of
+        }));
+        for ask_type in [
+            Money,
+            Public,
+            Contact,
+            Secrets,
+            Destructive,
+            Physical,
+            RiskyDeploy,
+        ] {
+            assert!(!kept(&BriefOf { ask_type, ..of }), "{ask_type:?}");
+        }
+        assert!(!kept(&BriefOf {
+            reversible: false,
+            ..of
+        }));
+    }
+
+    #[test]
+    fn nothing_unseen_is_signed_off_by_a_guess() {
+        let answers = list(&["It is fine", "Changes first"]);
+        let mut b = guess("It is fine", Some("guess"));
+        b.look_first = Some("the badge drawing".into());
+        let t = b.tidy(&held(&answers, &["Is it fine?"])).unwrap();
+        assert_eq!(t.recommend_action.as_deref(), Some("none"));
+        assert_eq!(
+            t.recommend_why.as_deref(),
+            Some("look at the badge drawing first.")
+        );
+        // Of several questions only one the judge says is no sign-off, and that reads as none.
+        for (ask, option, sign_off, kept) in [
+            ("Which colour?", "Green", Some(false), true),
+            ("Which colour?", "Green", None, false),
+            ("Which colour?", "Green", Some(true), false),
+            ("Is the drawing ready?", "It is", Some(false), false),
+            ("What about the drawing?", "Yes", Some(false), false),
+            (
+                "What about the drawing?",
+                "Go ahead with it",
+                Some(false),
+                false,
+            ),
+            ("What next?", "Looks good, build it", Some(false), false),
+        ] {
+            let mut parts = two_parts(ask, "guess");
+            parts[0].options[0] = option.into();
+            parts[0].sign_off = sign_off;
+            let b = ItemBrief {
+                look_first: Some("the badge drawing".into()),
+                parts,
+                ..ItemBrief::default()
+            };
+            let t = b.clone().tidy(&held(&[], &[])).unwrap();
+            assert_eq!(
+                t.parts[0].pick.is_some(),
+                kept,
+                "{ask} {option} {sign_off:?}"
+            );
+            // With nothing to look at, only the judge's word for a sign-off drops it.
+            let mut other = b;
+            other.look_first = None;
+            let t = other.tidy(&held(&[], &[])).unwrap();
+            let reads = option.starts_with("Looks good") || sign_off == Some(true);
+            assert_eq!(t.parts[0].pick.is_none(), reads, "{ask} {option}");
+        }
+        // Nor without the judge saying what to look at, where the words are a sign-off's.
+        let t = guess("It is fine", Some("guess"))
+            .tidy(&held(&answers, &["Do you sign off the badge?"]))
+            .unwrap();
+        assert_eq!(t.recommend_action.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn a_permission_prompt_is_only_ever_opened() {
+        let answers = list(&["Wide", "Narrow"]);
+        let of = BriefOf {
+            stall: StallKind::Permission,
+            ..held(&answers, &["Allow it?"])
+        };
+        for basis in ["guess", "rule"] {
+            let mut b = guess("Wide", Some(basis));
+            b.parts = two_parts("Which colour?", basis);
+            let t = b.tidy(&of).unwrap();
+            assert_eq!(t.recommend_action.as_deref(), Some("open"));
+            assert_eq!(t.recommend_reply, None);
+            assert!(t.parts.is_empty() && !t.is_guess());
+        }
+        // One nobody judged says nothing of its own.
+        assert_eq!(ItemBrief::default().tidy(&of), None);
+    }
+
+    #[test]
+    fn one_reply_to_all_of_it_stands_over_questions_without_a_pick() {
+        let answers = list(&["Green and small", "Blue and large"]);
+        for (basis, action) in [("rule", "reply"), ("guess", "guess")] {
+            let mut b = guess("Green and small", Some(basis));
+            b.parts = two_parts("Which colour is it?", basis);
+            let picked = b.clone().tidy(&held(&answers, &[])).unwrap();
+            assert_eq!(picked.parts.len(), 2, "a pick of its own wins");
+            assert_eq!(picked.recommend_reply, None);
+            b.parts[0].pick = None;
+            let t = b.tidy(&held(&answers, &[])).unwrap();
+            assert_eq!(t.recommend_action.as_deref(), Some(action));
+            assert_eq!(t.recommend_reply.as_deref(), Some("Green and small"));
+            assert!(t.parts.is_empty());
+        }
+        // With no reply left to give, the questions are what there is.
+        let mut b = guess("Something else", Some("rule"));
+        b.parts = two_parts("Which colour is it?", "rule");
+        b.parts[0].pick = None;
+        let t = b.tidy(&held(&answers, &[])).unwrap();
+        assert_eq!((t.parts.len(), t.recommend_reply), (2, None));
+    }
+
+    #[test]
+    fn a_guess_from_a_newer_agent_is_no_reply_to_an_older_server() {
+        let mut b = guess("Wide", Some("guess"));
+        b.mark_guess();
+        assert_eq!(b.recommend_action.as_deref(), Some("guess"));
+        // The older server knows five actions and drops the rest; what is left is still a
+        // guess to a newer view.
+        assert!(!ItemBrief::ACTIONS.contains(&"guess"));
+        b.recommend_action = None;
+        assert!(b.is_guess());
+        // A grounded reply keeps its word.
+        let mut b = guess("Wide", Some("rule"));
+        b.mark_guess();
+        assert_eq!(b.recommend_action.as_deref(), Some("reply"));
     }
 
     #[test]

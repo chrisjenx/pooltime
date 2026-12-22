@@ -356,6 +356,27 @@ mod tests {
     }
 
     #[test]
+    fn a_long_value_reaches_the_command_and_is_masked() {
+        // The longest a note holds, printed around the pipe's 8 KiB reads and in pieces.
+        let long = crate::secrets::add::tests::fake_value(crate::secrets::add::NOTE_MAX);
+        let k = keys(&[("STORE", &long)]);
+        let (code, out, err) = run_sh(
+            k,
+            None,
+            r#"[ ${#STORE} -eq 7439 ] || exit 9
+               printf 'a %s b %s%s c\n' "$STORE" "$STORE" "$STORE"
+               printf '%s' "$STORE" | base64 | tr -d '\n'
+               printf '%s' "$STORE" | (dd bs=1000 2>/dev/null) >&2"#,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            out,
+            "a <redacted:STORE> b <redacted:STORE><redacted:STORE> c\n<redacted:STORE>"
+        );
+        assert_eq!(err, "<redacted:STORE>");
+    }
+
+    #[test]
     fn keys_override_the_parent_environment() {
         let k = keys(&[("PATH", "/nowhere-FAKE")]);
         let (_, out, _) = run_sh(k, None, r#"[ "$PATH" = /nowhere-FAKE ] && echo overridden"#);

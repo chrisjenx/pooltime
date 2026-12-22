@@ -91,7 +91,8 @@ impl From<BTreeMap<String, Secret>> for Keys {
 pub trait SecretSource {
     /// The collections this machine can read, by name.
     fn collections(&self) -> anyhow::Result<Vec<String>>;
-    /// The keys in `collection`, and the names skipped because they are not valid variables.
+    /// The keys in `collection`, and the names skipped: those that are not valid variables, and
+    /// valid ones of a marked note ([`KEY_NOTE_FIELD`]) with a line break in its text.
     fn keys(&self, collection: &str) -> anyhow::Result<(Keys, Vec<String>)>;
     /// The keys and the files in `collection`, read at once.
     fn entries(&self, collection: &str) -> anyhow::Result<Entries> {
@@ -111,6 +112,12 @@ pub const DEPLOY: &str = "Deploy";
 /// Note whose notes are the file's bytes in base64). Never a variable name, so
 /// `pooltime secrets run` never gives it to a command. Nothing restores one: it is only kept.
 pub const FILE_PREFIX: &str = "file:";
+
+/// The custom field, a ticked checkbox, that makes a Secure Note a key: its name is the variable
+/// and its notes the value. `add` keeps a value too long for a Login's password this way. Any
+/// other note stays a note. A checkbox, because a pooltime from before these notes reads only
+/// text and hidden fields as variables: to it the key is missing, never wrong.
+pub const KEY_NOTE_FIELD: &str = "pooltime-key";
 
 /// The largest file kept as an item: Bitwarden caps an encrypted note at about 10,000
 /// characters, and base64 (a third more) and encryption (base64 again, plus its header) must
