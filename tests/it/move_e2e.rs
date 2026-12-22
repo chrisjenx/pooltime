@@ -484,7 +484,7 @@ async fn e2e_whole_tree() {
     );
 
     let id = move_done(&rig, &s, "mini-1").await;
-    let there = rig.runs_there(&s.sid, &rig.mini).await;
+    let there = rig.runs_on(&s.sid, &rig.mini, &rig.laptop).await;
     assert_eq!(there, rig.mini.repo().join(".claude/worktrees/feat"));
     rig.has_wip(&there);
     assert!(!there.join("notes/deploy.local.sh").exists());
@@ -496,17 +496,31 @@ async fn e2e_whole_tree() {
     let tgt = rig.mini.record(&id).expect("the mini's record");
     assert!(!tgt.to_string().contains("ghp_"), "{tgt}");
 
-    // The secret the mini can't get back keeps the laptop's worktree, with its job, and the
-    // move says so; nothing is copied aside.
+    // The secret the mini can't get back keeps the laptop's worktree, locked, and the move says
+    // so; the job is gone (`runs_on` above: not listed there), and nothing is copied aside.
     rig.records_closed(&id).await;
     let src = rig.laptop.record(&id).expect("the laptop's record");
-    assert_eq!(src["kept"], true, "{src}");
+    assert!(src["kept"].is_null(), "{src}");
     assert!(
-        src["detail"].as_str().is_some_and(
-            |d| d.contains("the session's worktree holds files the move did not carry")
-        ),
+        src["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("it holds files the move did not carry")),
         "{src}"
     );
+    let locked = |wt: &Path| {
+        PathBuf::from(git(
+            wt,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "locked",
+            ],
+        ))
+        .is_file()
+    };
+    assert!(locked(&wt), "the kept worktree is not locked");
+    assert_eq!(git(&wt, &["branch", "--show-current"]), "feat");
     assert_eq!(
         read(&wt.join("notes/deploy.local.sh")),
         "#!/bin/sh\nexport GITHUB_TOKEN=ghp_placeholderplaceholder\n"
@@ -516,9 +530,15 @@ async fn e2e_whole_tree() {
         "a note in build output\n"
     );
     assert!(!rig.laptop.fleet.join(format!("moves/{id}.left")).exists());
-    // The kept copy's stopped job is still listed on the laptop, never running again.
-    let row = rig.laptop.row(&s.sid).await.unwrap().expect("the kept job");
-    assert!(!row["pid"].is_number(), "{row}");
+
+    // Moved back: into that same folder, the files that stayed in it, no longer locked.
+    let back = move_done(&rig, &s, "laptop").await;
+    let home = rig.runs_on(&s.sid, &rig.laptop, &rig.mini).await;
+    assert_eq!(home, wt, "the session did not come back to its folder");
+    rig.has_wip_unmoved(&home);
+    assert!(wt.join("notes/deploy.local.sh").is_file());
+    assert!(!locked(&wt), "the session's worktree is still locked");
+    rig.records_closed(&back).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
