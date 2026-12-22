@@ -1397,6 +1397,17 @@ impl AssistantStore {
             .map(|v| v as u64))
     }
 
+    /// When each reply the assistant sent session `sid` was filed, whether or not its text is kept.
+    pub fn sent_times(&self, sid: &str) -> anyhow::Result<Vec<u64>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT created_at FROM assistant_items \
+             WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
+        )?;
+        let rows = st.query_map([sid], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The replies the assistant sent session `sid` (its handled and guessed items, made just
     /// after each send), newest first, as (when the item was made, the reply). Items whose text
     /// is not stored have none to give.

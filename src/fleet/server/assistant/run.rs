@@ -992,7 +992,6 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         shown: None,
         answers: Vec::new(),
         parts: Vec::new(),
-        standing: false,
         examples: false,
         own_words: false,
     };
@@ -1049,7 +1048,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     }
     // `_judging` keeps the session marked (and its pushes deferred) until the job ends,
     // through the send.
-    let (mut verdict, standing, examples, _judging) = match judge(&state, &a, &job, stall).await {
+    let (mut verdict, examples, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
         Err(Fail::Offline) => return End::Retry(RETRY),
         Err(Fail::Paused(why)) => {
@@ -1075,7 +1074,6 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     );
     verdict.stall = acting_stall(stall, verdict.stall);
     let rec = Recorder {
-        standing,
         examples: examples.shown,
         own_words: examples.own_words,
         ..rec
@@ -1199,19 +1197,18 @@ async fn judge<'a>(
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
-) -> Result<(JudgeVerdict, bool, Examples, Judging<'a>), Fail> {
+) -> Result<(JudgeVerdict, Examples, Judging<'a>), Fail> {
     if !job.judges {
         return Err(Fail::Why("the agent cannot judge".into()));
     }
     let (a2, policy) = (a.clone(), job.policy.clone());
-    let (rules, standing) =
-        match tokio::task::spawn_blocking(move || a2.rules_for_judge(&policy)).await {
-            Ok(Ok(rules)) => rules,
-            _ => {
-                tracing::warn!(profile = %job.policy.profile, "assistant: rules file unreadable");
-                return Err(Fail::Why("the rules file is unreadable".into()));
-            }
-        };
+    let rules = match tokio::task::spawn_blocking(move || a2.rules_for_judge(&policy)).await {
+        Ok(Ok(rules)) => rules,
+        _ => {
+            tracing::warn!(profile = %job.policy.profile, "assistant: rules file unreadable");
+            return Err(Fail::Why("the rules file is unreadable".into()));
+        }
+    };
     // How the owner settled like stalls, from this profile's record only, and only below `safe`:
     // past answers shape the brief the owner reads, never what the assistant sends by itself.
     // A store that can't say gives none: the judge runs as before.
@@ -1280,7 +1277,7 @@ async fn judge<'a>(
             .judge
             .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
     }?;
-    Ok((verdict, standing, sent, judging))
+    Ok((verdict, sent, judging))
 }
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
@@ -1368,25 +1365,21 @@ fn dialog_parts(peek: &Peek, stall: StallKind) -> Vec<BriefPart> {
 }
 
 /// A verdict's texts as they are filed, shown and picked: no "(Recommended)" of Claude Code's,
-/// no label of the assistant's, no home folder in the question, and on a decision that is always
-/// the owner's no standing instruction for the next one. Never what is decided on: `decide` and
-/// the keyword screen read the verdict as the judge wrote it.
+/// no label of the assistant's, no home folder in the question, and no standing instruction for
+/// the next decision: that is the owner's to give. Never what is decided on: `decide` and the
+/// keyword screen read the verdict as the judge wrote it.
 fn cleaned(v: &JudgeVerdict, detected: StallKind) -> JudgeVerdict {
     let mut v = v.clone();
     let always = v.ask_type.always_ask() || detected == StallKind::Permission;
-    let clean = |t: &str| {
-        let t = guess::plain(t);
+    let clean = |t: &str| guess::one_time(&guess::plain(t));
+    // What was, or would be, sent keeps every other character of it but the mark.
+    v.reply = v.reply.as_deref().map(|t| {
         if always {
-            guess::one_time(&t)
+            clean(t)
         } else {
-            t
+            guess::one_time(&guess::unmarked(t))
         }
-    };
-    // What was, or would be, sent keeps every character of it but the mark.
-    v.reply = v
-        .reply
-        .as_deref()
-        .map(|t| if always { clean(t) } else { guess::unmarked(t) });
+    });
     v.reply = v.reply.filter(|t| !t.is_empty());
     let recommended = v.brief.recommend_reply.as_deref().map(clean);
     v.brief.recommend_reply = recommended.filter(|t| !t.is_empty());
@@ -1427,9 +1420,6 @@ struct Recorder<'a> {
     /// What the session's open dialog offers: its answers, or its questions when several.
     answers: Vec<String>,
     parts: Vec<BriefPart>,
-    /// Whether the profile's rules file has a standing rule to cite: only then may a cited rule
-    /// let a reply past the keyword screen.
-    standing: bool,
     /// The judge was shown the owner's past answers: its verdict may lean on them, so it is
     /// never acted on at a level that sends.
     examples: bool,
@@ -1456,6 +1446,43 @@ struct Draft {
     safe_would_send: Option<bool>,
     /// The judge's brief for the owner, tidied.
     brief: Option<ItemBrief>,
+}
+
+/// How a verdict is filed.
+struct Filed {
+    kind: ItemKind,
+    level: Level,
+    care: Care,
+    reason: String,
+    /// The words that go with it: sent, would have been sent, or held.
+    reply: Option<String>,
+    /// Held although the reply was let through: it may have gone, or could not.
+    tried: bool,
+    /// A would-reply: whether `safe` would have sent it too.
+    safe_would_send: Option<bool>,
+}
+
+impl Filed {
+    fn new(kind: ItemKind, level: Level, care: Care, reason: String) -> Filed {
+        Filed {
+            kind,
+            level,
+            care,
+            reason,
+            reply: None,
+            tried: false,
+            safe_would_send: None,
+        }
+    }
+
+    /// Held although `text` was let through.
+    fn tried(level: Level, care: Care, why: &str, text: String) -> Filed {
+        Filed {
+            reply: Some(text),
+            tried: true,
+            ..Filed::new(ItemKind::Held, level, care, why.to_owned())
+        }
+    }
 }
 
 impl Recorder<'_> {
@@ -1530,39 +1557,17 @@ impl Recorder<'_> {
         }
     }
 
-    /// File what the verdict `raw` came to. `reply`: the words that go with it (sent, would have
-    /// been sent, or held).
-    async fn judged(
-        &self,
-        kind: ItemKind,
-        level: Level,
-        care: Care,
-        raw: &JudgeVerdict,
-        reason: String,
-        reply: Option<String>,
-    ) {
-        self.file_judged(kind, level, care, raw, reason, reply, false)
-            .await;
-    }
-
-    /// Held although the reply `text` was let through: it may have gone, or could not.
-    async fn tried(&self, level: Level, care: Care, raw: &JudgeVerdict, why: &str, text: String) {
-        let kind = ItemKind::Held;
-        self.file_judged(kind, level, care, raw, why.to_owned(), Some(text), true)
-            .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn file_judged(
-        &self,
-        kind: ItemKind,
-        level: Level,
-        care: Care,
-        raw: &JudgeVerdict,
-        reason: String,
-        reply: Option<String>,
-        tried: bool,
-    ) {
+    /// File what the verdict `raw` came to.
+    async fn judged(&self, raw: &JudgeVerdict, f: Filed) {
+        let Filed {
+            kind,
+            level,
+            care,
+            reason,
+            reply,
+            tried,
+            safe_would_send,
+        } = f;
         let v = &cleaned(raw, self.stall);
         let reply = reply.and(v.reply.clone());
         let held = matches!(kind, ItemKind::Held | ItemKind::WouldHold);
@@ -1579,7 +1584,7 @@ impl Recorder<'_> {
             if own.is_some() && matches!(none, None | Some("reply" | ItemBrief::GUESS)) {
                 judged.recommend_action = Some("reply".into());
                 judged.recommend_reply.clone_from(&own);
-                if v.rule_cited && self.standing {
+                if v.rule_cited {
                     judged.recommend_basis = Some("rule".into());
                 }
             }
@@ -1625,8 +1630,7 @@ impl Recorder<'_> {
             confidence: Some(v.confidence),
             always_ask: v.ask_type.always_ask() || self.stall == StallKind::Permission,
             decision_key: Some(v.decision_key.clone()),
-            safe_would_send: (kind == ItemKind::WouldReply)
-                .then(|| act::safe_would_send(raw, care, self.own.as_deref())),
+            safe_would_send,
             brief,
             reply,
             ..self.plain(level, care, "")
@@ -1671,32 +1675,43 @@ impl Recorder<'_> {
             );
             return Decided::Done(End::Again);
         }
-        let (action, kind) = act::decide_with(v, level, care, self.own.as_deref(), self.standing);
+        // High only as far as code found what it rests on, as the rules and sends are now.
+        let (a, job) = (
+            self.a.clone(),
+            (self.job.policy.clone(), self.job.session.clone()),
+        );
+        let raw = v.clone();
+        let earned = tokio::task::spawn_blocking(move || a.earned(&job.0, &job.1, &raw)).await;
+        let Ok((earned, proof)) = earned else {
+            return Decided::Done(End::Retry(RETRY));
+        };
+        let v = &earned;
+        let own = self.own.as_deref();
+        let (action, kind) = act::decide(v, level, care, own, proof);
+        let filed = |reason: String| Filed::new(kind, level, care, reason);
         match action {
             Action::Send { text } => {
-                // Decided on as the judge wrote it; only Claude Code's mark is left out.
-                let text = guess::unmarked(&text);
-                if text.is_empty() {
-                    let kind = ItemKind::Held;
-                    self.judged(kind, level, care, v, "no reply to send".into(), None)
-                        .await;
-                    return Decided::Done(End::Settled);
-                }
+                // Decided on as the judge wrote it; only Claude Code's mark is left out, and a
+                // standing instruction, which is the owner's to give.
                 return Decided::Send {
                     level,
                     care,
                     kind,
-                    text,
+                    text: guess::one_time(&guess::unmarked(&text)),
                 };
             }
             Action::Hold { reason } => {
-                let reason = format!("{reason}: {}", v.reason);
-                self.judged(kind, level, care, v, reason, v.reply.clone())
-                    .await;
+                let filed = filed(format!("{reason}: {}", v.reason));
+                let reply = v.reply.clone();
+                self.judged(v, Filed { reply, ..filed }).await;
             }
             Action::Nothing if kind == ItemKind::WouldReply => {
-                self.judged(kind, level, care, v, v.reason.clone(), v.reply.clone())
-                    .await;
+                let filed = Filed {
+                    reply: v.reply.clone(),
+                    safe_would_send: Some(act::safe_would_send(v, care, own, proof)),
+                    ..filed(v.reason.clone())
+                };
+                self.judged(v, filed).await;
             }
             Action::Nothing => {
                 // Looked at again after a raise: the item stays (what it is about is still
@@ -1754,7 +1769,7 @@ impl Recorder<'_> {
             Some(false) => return self.moved_on().await,
             None => {
                 let why = "couldn't check the session before sending";
-                self.tried(level, care, v, why, text).await;
+                self.judged(v, Filed::tried(level, care, why, text)).await;
                 return End::Settled;
             }
         }
@@ -1798,13 +1813,15 @@ impl Recorder<'_> {
         };
         if let Some(reason) = failed {
             tracing::warn!(session = sid, "assistant: reply not confirmed; held");
-            self.tried(level, care, v, reason, text).await;
+            self.judged(v, Filed::tried(level, care, reason, text))
+                .await;
             return End::Settled;
         }
         self.a.note_sent(sid, now_ms());
         tracing::info!(session = sid, kind = ?kind, level = level.as_str(), "assistant: replied");
-        self.judged(kind, level, care, v, v.reason.clone(), Some(text))
-            .await;
+        let filed = Filed::new(kind, level, care, v.reason.clone());
+        let reply = Some(text);
+        self.judged(v, Filed { reply, ..filed }).await;
         End::Settled
     }
 
@@ -2093,12 +2110,14 @@ mod tests {
     use pooltime_plugin::Peek;
 
     use crate::config::{AssistantCfg, Care, Level, ProfileCfg};
+    use crate::fleet::grounds::{self, Grounds};
     use crate::fleet::proto::{
         capability, Activity, ActivityKind, AskType, Command, CommandResult, Confidence,
         FleetSession, JudgeVerdict, MachineReport, ProfileInfo, SessionInfo, SessionSetting,
         SessionState, StallKind, Verdict,
     };
     use crate::fleet::server::assistant::claims::Claim;
+    use crate::fleet::server::assistant::grounds::Proof;
     use crate::fleet::server::assistant::store::{
         Item, ItemKind, Outcome, Resolution, Scope, Setting,
     };
@@ -2372,7 +2391,27 @@ mod tests {
             decision_key: "region".into(),
             reversible: true,
             private: true,
+            grounds: (confidence == Confidence::High).then(|| owner_said(1)),
+            missing: vec![],
             brief: Default::default(),
+        }
+    }
+
+    /// The owner's own words, found by the agent as typed at `at`.
+    fn owner_said(at: u64) -> Grounds {
+        Grounds {
+            kind: grounds::Kind::Said,
+            quote: "Use region B for the shop.".into(),
+            found_at: Some(at),
+        }
+    }
+
+    /// A rule of the starting file.
+    fn a_rule() -> Grounds {
+        Grounds {
+            kind: grounds::Kind::Rule,
+            quote: "Small follow-ups.".into(),
+            found_at: None,
         }
     }
 
@@ -2719,6 +2758,10 @@ mod tests {
                     let base = JudgeVerdict {
                         stall: StallKind::Question,
                         rule_cited: lvl == Level::Safe,
+                        grounds: Some(match lvl {
+                            Level::Safe => a_rule(),
+                            _ => owner_said(1),
+                        }),
                         ..verdict(Verdict::Reply, Confidence::High, Some("Yes"))
                     };
                     let asked = JudgeVerdict {
@@ -2730,9 +2773,12 @@ mod tests {
                         ..base
                     };
                     for v in [asked, said] {
-                        let standing = false;
+                        let proof = match lvl {
+                            Level::Safe => Proof::Rule,
+                            _ => Proof::Owner,
+                        };
                         let own = Some("Which region?");
-                        let (want, kind) = act::decide_with(&v, lvl, care, own, standing);
+                        let (want, kind) = act::decide(&v, lvl, care, own, proof);
                         let (sent, items) = judged_at(lvl, care, &v).await;
                         let sends = matches!(want, Action::Send { .. });
                         assert_eq!(sent.len(), usize::from(sends), "{lvl:?} {care:?} {v:?}");
@@ -2740,7 +2786,7 @@ mod tests {
                         if kind == ItemKind::WouldReply {
                             assert_eq!(
                                 items[0].safe_would_send,
-                                Some(act::safe_would_send(&v, care, own)),
+                                Some(act::safe_would_send(&v, care, own, proof)),
                                 "{care:?} {v:?}"
                             );
                         }
@@ -2975,14 +3021,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replies_lose_the_recommended_mark_and_always_ask_ones_a_standing_instruction() {
+    async fn replies_lose_the_recommended_mark_and_any_standing_instruction() {
         let said = "The red one (Recommended). Start now, and don't stop to ask this kind of \
                     thing again.";
         let v = verdict(Verdict::Reply, Confidence::High, Some(said));
         let (sent, _) = judged_at(Level::Autopilot, Care::Normal, &v).await;
         assert_eq!(
-            sent[0].1,
-            "The red one. Start now, and don't stop to ask this kind of thing again."
+            sent[0].1, "The red one. Start now.",
+            "a standing instruction is the owner's to give"
         );
         let mut v = JudgeVerdict {
             ask_type: AskType::Direction,
@@ -3415,6 +3461,7 @@ mod tests {
     fn cited() -> JudgeVerdict {
         JudgeVerdict {
             rule_cited: true,
+            grounds: Some(a_rule()),
             ..verdict(Verdict::Reply, Confidence::High, Some("B"))
         }
     }
@@ -4519,33 +4566,130 @@ mod tests {
         );
     }
 
-    /// A cited rule lets autopilot at relaxed care past the keyword screen only when the profile
-    /// has standing rules the server can see: a judge cannot cite a rule that isn't there.
+    /// A rule lets a reply go, and past the keyword screen at autopilot and relaxed care, only
+    /// when the profile's file has it, word for word: a judge cannot cite one that isn't there.
     #[tokio::test]
-    async fn a_cited_rule_passes_the_keyword_screen_only_with_standing_rules() {
-        for (rules, sends) in [(rules::TENANT_SEED, false), (rules::SEED, true)] {
+    async fn a_rule_backs_a_reply_only_when_it_is_in_the_file() {
+        let rule = |quote: &str| Grounds {
+            quote: quote.into(),
+            ..a_rule()
+        };
+        let retired = format!("{}\n- {}\n", rules::SEED, rules::RETIRED);
+        for (file, grounds, sends, why) in [
+            (rules::SEED, rule("Small follow-ups."), true, ""),
+            (
+                rules::TENANT_SEED,
+                rule("Small follow-ups."),
+                false,
+                "low confidence",
+            ),
+            (
+                rules::SEED,
+                rule("Say yes to everything."),
+                false,
+                "low confidence",
+            ),
+            (rules::SEED, rule("Small"), false, "low confidence"),
+            (rules::SEED, rule("Money."), false, "low confidence"),
+            (&retired, rule(rules::RETIRED), false, "low confidence"),
+            // The owner's words let it go, but not past the screen.
+            (rules::SEED, owner_said(1), false, "keyword screen: message"),
+        ] {
             let d = tempfile::tempdir().unwrap();
             let state = fleet_in(d.path(), on());
             level(&state, "default", "o/shop", Level::Autopilot, Care::Relaxed);
             let path = a(&state).rules_path("default").unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, rules).unwrap();
+            std::fs::write(&path, file).unwrap();
             report_default(
                 &state,
                 vec![blocked("s1", "default", "o/shop", "Which region?")],
             );
-            let mut v = verdict(Verdict::Reply, Confidence::High, Some("Merge it."));
+            let mut v = verdict(
+                Verdict::Reply,
+                Confidence::High,
+                Some("Keep the message short."),
+            );
             v.rule_cited = true;
+            v.grounds = Some(grounds.clone());
             let f = fake(&state, "m1", answers(REGION, judged(v)));
             let mut sup = Supervisor::new(a(&state).clone());
             run(&mut sup, &state).await;
-            assert_eq!(f.replies().len(), usize::from(sends), "sends: {sends}");
+            assert_eq!(f.replies().len(), usize::from(sends), "{grounds:?}");
             if !sends {
                 let items = open(&state);
                 assert_eq!(items.len(), 1);
-                assert!(items[0].reason.starts_with("keyword screen: merge"));
+                assert!(items[0].reason.starts_with(why), "{}", items[0].reason);
+                let high = items[0].confidence == Some(Confidence::High);
+                assert_eq!(
+                    high,
+                    why.starts_with("keyword"),
+                    "shown as sure only when earned"
+                );
             }
         }
+    }
+
+    /// What the owner "said" was the assistant's own reply, by the time it was sent.
+    #[tokio::test]
+    async fn the_assistants_own_reply_never_backs_the_next() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let s = |needs: &str| vec![blocked("s1", "default", "o/shop", needs)];
+        report_default(&state, s("Which region?"));
+        let next = Arc::new(Mutex::new(verdict(
+            Verdict::Reply,
+            Confidence::High,
+            Some("Use region B for the shop."),
+        )));
+        let said = Arc::new(Mutex::new("Which region?".to_owned()));
+        let (n2, s2) = (next.clone(), said.clone());
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(&[s2.lock().unwrap().as_str()]),
+            Command::Judge { .. } => judged(n2.lock().unwrap().clone()),
+            _ => ok(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.replies().len(), 1);
+        next.lock().unwrap().grounds = Some(owner_said(now_ms()));
+        *said.lock().unwrap() = "And the zone?".into();
+        report_default(&state, s("And the zone?"));
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 2);
+        assert_eq!(f.replies().len(), 1, "it quoted itself");
+    }
+
+    /// A rules file from before is cleaned once, which is logged; the line put back by the owner
+    /// stays in the file, and is still not followed.
+    #[tokio::test]
+    async fn the_retired_starting_rule_leaves_a_file_once() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        let a = a(&state);
+        let path = a.rules_path("default").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = format!("## Never ask\n- Mine.\n- {}\n", rules::RETIRED);
+        std::fs::write(&path, &old).unwrap();
+        let policy = on().policy(Some("default"), true);
+        let logged = || {
+            let log = a.store().activity(10, None, Some("default")).unwrap();
+            log.into_iter().filter(|e| e.kind == "rules").count()
+        };
+        for _ in 0..2 {
+            let text = a.rules_for_judge(&policy).unwrap();
+            assert!(text.contains("- Mine.") && !text.contains(rules::RETIRED));
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "## Never ask\n- Mine.\n"
+            );
+            assert_eq!(logged(), 1);
+        }
+        std::fs::write(&path, &old).unwrap();
+        assert!(!a.rules_for_judge(&policy).unwrap().contains(rules::RETIRED));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(logged(), 1);
     }
 
     #[tokio::test]

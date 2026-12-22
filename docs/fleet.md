@@ -2245,10 +2245,25 @@ A level is how much the assistant may do. Order: `off < watch < shadow < safe < 
 | `safe` | yes | yes | only low-risk steps; the rest is held with its suggested answer ready | first real use |
 | `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
 
-Low-risk steps (what `safe` may send): continue with the session's own recommended next step when it is
-reversible and private; finish loose ends on its own branch; "continue" after a silent end; answer a question
-only when a standing rule answers it word for word. Never at `safe`: merges to a shared branch, releases,
-deploys, anything that leaves the machine or the repo.
+**Only high confidence is ever sent, and it has to be earned.** The judge must quote what its reply rests on,
+in whole sentences, and code looks the quote up:
+
+- a **standing rule** from the profile's rules file, whole and word for word: under an `owner/repo` heading only
+  for that project, and never one that says to ask. The fleet server checks it against the file as it is right
+  before sending;
+- **your own earlier words** in this session, as Claude Code records what you typed. The session's machine looks
+  them up. Its first message doesn't count (another session may have written it), nor a suggested reply you
+  accepted, a message from another session or from pooltime, or one the assistant sent itself;
+- a decision of yours in the project's **memory**, in a note last written before the session began, so a session
+  can't back itself.
+
+Whether the quote names this very decision is the judge's reading. A quote that isn't found, or none, makes the
+reply `medium` at most: it is held for you. The session's own recommendation is never a reason to answer (it may
+be shown as a guess), and the assistant never tells a session not to ask again.
+
+Low-risk steps (what `safe` may send, with those grounds): a reversible, private answer to an offered next step,
+loose ends, a silent end or a wait; to a question only when a standing rule answers it. Never at `safe`: merges
+to a shared branch, releases, deploys, anything that leaves the machine or the repo.
 
 A guess shown beside a held item is not a reply the assistant may send at any level.
 
@@ -2259,10 +2274,10 @@ is held with the reason "keyword screen: WORD": merge, release, tag, deploy, pub
 force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
 paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
 credential, key. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
-unless the care is `relaxed` and the judge cited one of your standing rules for the reply, and
-your rules file for that profile has a standing rule to cite (a list item outside `## Always
-ask`; a new profile's starting file has none, so nothing gets past the screen there until you
-add one); `shadow` files what autopilot would have done. It over-holds on purpose (a
+unless the care is `relaxed` and the reply rests on one of your standing rules that is in the
+profile's file (a new profile's starting file has none, so nothing gets past the screen there until
+you add one). Merge, release, tag, deploy and publish hold even then: those are yours.
+`shadow` files what autopilot would have done. It over-holds on purpose (a
 "commit message" is held): a held item only means you are asked. Like the hard limits it is code,
 not rules.
 
@@ -2271,16 +2286,16 @@ A session's level is its own setting, else its project's, else `default_level`; 
 
 ### Care
 
-Care is how sure the assistant must be, whatever the level.
+Care is how careful the assistant is with what it may send. Nothing below earned high confidence goes at any care.
 
-| Care | Sends at | Merges / releases |
-|---|---|---|
-| `strict` | high confidence only; guesses are always held | held unless a rule scoped to this project allows it |
-| `normal` | high; medium if reversible and private | per the rules |
-| `relaxed` | high; medium if reversible | per the rules |
+| Care | At `autopilot`, sends |
+|---|---|
+| `strict` | a reversible, private step, or what a rule scoped to this project (or to all personal repos) allows |
+| `normal` | any reply with grounds |
+| `relaxed` | the same, and a standing rule also gets a reply past the keyword screen, but never a merge, release or deploy |
 
 Learning rules from your answers and checking a session for drift from its plan come in a later
-phase; for now, care sets only how sure the assistant must be and which model judges.
+phase.
 
 Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
 `relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
@@ -2864,7 +2879,7 @@ until the config raises it:
 ```toml
 [fleet.assistant.profiles.claude-work]
 max_level = "safe"          # the most any work project may reach
-default_care = "strict"     # optional: high confidence only, guesses held
+default_care = "strict"     # optional: only private, reversible steps or what a rule allows
 daily_judge_cap = 30        # optional: judge and compare runs a day for this profile
 # store_text = true         # optional: keep this profile's session text in fleet.db (off by default)
 ```
@@ -2900,7 +2915,10 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
   made on first use: the pooled profile's with the personal starting rules, every other profile's
   with the always-ask list alone. Edit them in any editor; the next judge run reads the change. The
   hard limits (money, going public, contacting people, secrets, destructive actions, physical or
-  console steps, risky deploys) are code, not rules, and no rule loosens them.
+  console steps, risky deploys) are code, not rules, and no rule loosens them. Files made before had the
+  starting rule "Apply the session's own recommendation when it isn't marked ask-first.": it is no
+  longer followed. That line, exactly, is taken out of a file once, which the activity feed says;
+  the rest of the file is left alone.
 - `decisions.md`: one line per item, resolution and level or care change, with ids, levels, kinds
   and outcomes (and the judge's reason, only for a profile that keeps text). It is pruned with the
   rest after `retention`.

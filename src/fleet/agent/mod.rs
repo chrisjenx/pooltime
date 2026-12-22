@@ -9,6 +9,7 @@ pub mod config;
 pub mod credentials;
 pub mod doctor;
 pub mod files;
+pub mod grounds;
 pub mod guard_rules;
 pub mod images;
 pub mod inbox;

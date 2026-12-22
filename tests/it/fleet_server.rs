@@ -3072,7 +3072,9 @@ esac
 /// ("migration" would be held at `safe`).
 const STUCK_ASKS: &str = "Want me to run the remaining integration tests on this branch?";
 const STUCK_REPLY: &str = "Yes, run the remaining integration tests on this branch.";
-const STUCK_REASON: &str = "The standing rule says to apply the session's own recommendation.";
+const STUCK_REASON: &str = "The standing rule says to run them.";
+/// The standing rule the judge quotes, which the server looks up in the profile's file.
+const STUCK_RULE: &str = "Run the remaining integration tests on a branch.";
 /// The URL the pooled profile's settings point at (never contacted).
 const GATEWAY: &str = "https://127.0.0.1:9/inference";
 
@@ -3112,6 +3114,7 @@ impl Machine {
             "stall": "offer", "verdict": "reply", "ask_type": "none",
             "reply": STUCK_REPLY, "owner_question": null, "steps": [], "suggested_answers": [],
             "reason": STUCK_REASON, "precedent": null, "rule_cited": true,
+            "grounds": {"kind": "rule", "quote": STUCK_RULE},
             "confidence": "high", "decision_key": "run-remaining-tests",
             "reversible": true, "private": true,
         });
@@ -3274,6 +3277,14 @@ async fn assistant_fleet(cfg: AssistantCfg, push: PushCfg) -> Fleet {
     f
 }
 
+/// The owner's rules file for `profile`, with [`STUCK_RULE`] in it.
+fn stuck_rule(f: &Fleet, profile: &str) {
+    let dir = f.dir.path().join("assistant/rules");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = format!("## Never ask\n- {STUCK_RULE}\n");
+    std::fs::write(dir.join(format!("{profile}.md")), text).unwrap();
+}
+
 /// A view with one phone registered for pushes.
 async fn phone(f: &Fleet) -> String {
     let v = f.join(Role::View, "phone").await;
@@ -3343,6 +3354,7 @@ async fn assistant_answers_a_stuck_session_at_safe_end_to_end() {
     )
     .await;
     let view = phone(&f).await;
+    stuck_rule(&f, "claude-personal");
 
     let m = Machine::new(&[".claude-personal"]);
     m.pooled(".claude-personal");
@@ -3444,6 +3456,7 @@ async fn work_profile_runs_in_its_own_profile_end_to_end() {
     );
     let f = assistant_fleet(cfg, PushCfg::default()).await;
     let view = f.join(Role::View, "laptop").await;
+    stuck_rule(&f, "claude-work");
 
     let m = Machine::new(&[".claude-personal", ".claude-work"]);
     m.pooled(".claude-personal");

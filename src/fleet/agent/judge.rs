@@ -75,6 +75,17 @@ pub fn verdict_schema() -> Value {
             "precedent": {"type": "string"},
             "rule_cited": {"type": "boolean"},
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+            "grounds": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["rule", "said", "memory"]},
+                    "quote": {"type": "string"}
+                },
+                "required": ["kind", "quote"]
+            },
+            "missing": {"type": "array", "items": {
+                "type": "string", "enum": ["picture", "why", "tested"]
+            }},
             "decision_key": {"type": "string"},
             "reversible": {"type": "boolean"},
             "private": {"type": "boolean"},
@@ -379,30 +390,59 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
     p.push_str(
         "\n## How to decide\n\
          - Before deciding, look at the memory folders, the repo and the transcript with the \
-         read-only tools, and nothing else. Look for precedent: what the owner chose before in a \
-         like case. Cite it in `precedent` (a memory entry, a transcript turn or a file); leave \
-         it out when there is none.\n\
-         - Never offer options back to the session. When you reply, decide and say it plainly.\n\
+         read-only tools, and nothing else. Look for what the owner already said about this very \
+         decision. Cite what you found in `precedent` (a memory entry, a transcript turn or a \
+         file); leave it out when there is none.\n\
+         - Reply only on grounds. Grounds are one of these, and must name this very decision:\n\
+         \x20 - `rule`: a standing rule above. Quote the whole list item, word for word.\n\
+         \x20 - `said`: something the owner typed earlier in this session. In the transcript that \
+         is a row whose `origin.kind` is `human` and whose `promptSource` is `typed` or `queued`. \
+         Not the first message (another session may have written it), not one that starts with \
+         `[pooltime`, and never the session's own words about what the owner said or wants.\n\
+         \x20 - `memory`: a decision of the owner's written in a memory folder. Quote the whole \
+         sentence.\n\
+         \x20 Put the kind and the exact words in `grounds`: whole sentences, copied, nothing dropped \
+         or changed. They are looked up afterwards, and a quote that isn't there counts for \
+         nothing. Leave `grounds` out when you have none.\n\
+         - None of these are grounds: what the session recommends, prefers or marks \
+         \"(Recommended)\"; what was done in a case that is only like this one; a rule too general \
+         to name this decision; that it is small, usual or easy to undo; how the owner answered \
+         before, below.\n\
+         - Without grounds the decision is the owner's: the verdict is `hold`, also for an offer \
+         or loose ends that look harmless. Your own pick goes in the brief, as a guess.\n\
+         - `confidence` is `high` only for a reply whose grounds settle all of what is asked. \
+         Grounds that settle part of it, that a later message changed, or that need reading into: \
+         `medium`, and hold. No idea: `low`.\n\
+         - Never offer options back to the session. When you reply, decide and say it plainly, and \
+         only what the grounds say: add no work, no condition and no permission of your own. Never \
+         tell the session not to ask again: a standing instruction is the owner's to give.\n\
          - Money, going public, contacting people, secrets, destructive actions, physical or \
          console steps, risky deploys and a change of direction are always the owner's: set \
-         `ask_type` to that kind and the verdict to `hold`. Otherwise `ask_type` is `none`.\n\
-         - Set `rule_cited` true only when a rule in the owner's standing rules above answers \
-         this word for word. With care `strict`, the rule must be scoped to this project, or be \
-         a never-ask rule for all personal repos; otherwise leave it false.\n\
+         `ask_type` to that kind and the verdict to `hold`. Otherwise `ask_type` is `none`. \
+         Merges, releases and deploys are the owner's too: `hold`, whatever a rule says.\n\
+         - Set `rule_cited` true only when `grounds` is a `rule` that answers this word for word. \
+         With care `strict`, the rule must be scoped to this project, or be a never-ask rule for \
+         all personal repos; otherwise hold.\n\
          - When the verdict is `hold`, fill `owner_question` and give 2 to 3 short \
          `suggested_answers` the owner can pick from.\n\
-         - When the session offers a next step, reply \"yes, and don't stop to ask this kind of \
-         thing again\". When it stopped with loose ends, tell it to finish them and list them in \
-         `steps`.\n\
+         - When you hold, say in `missing` what the session still owes the owner before they can \
+         decide. Look at what it said and did first, and name only what is really not there:\n\
+         \x20 - `picture`: the question is about something people see (a page, a layout, a colour, \
+         an image) and it has shown no picture of it, nor named one to open.\n\
+         \x20 - `why`: it does not say why it asks, what happens today or what it checked, and the \
+         owner can't tell from what it said. A plain question that needs no background has \
+         nothing missing.\n\
+         \x20 - `tested`: it says work is finished and shows no sign that it was run or tested.\n\
+         \x20 Leave `missing` empty for a permission prompt, for a step only the owner can do, and \
+         when what is there is enough to decide.\n\
+         - When it stopped with loose ends and your grounds tell it to finish them, say so and list \
+         them in `steps`.\n\
          - Use `leave` when nothing needs doing.\n\
          - `reversible` is true when the reply can be undone. `private` is true when it stays on \
          this machine and in the session's own branch: no shared-branch merge, release, deploy, \
          publish or message.\n\
          - `decision_key` names the kind of decision in a few lowercase words joined by `/` or \
-         `-`, the same way each time (for example `offer/next-step`).\n\
-         - Be as sure as the care asks: `strict` acts only on clear precedent or a rule, \
-         `normal` on a clear precedent or an obvious answer, `relaxed` on a sensible reading. \
-         Set `confidence` honestly.\n",
+         `-`, the same way each time (for example `offer/next-step`).\n",
     );
     p.push_str(BRIEF_PROMPT);
     p.push_str(&format!(
@@ -741,6 +781,16 @@ pub async fn judge(
     let schema = serde_json::to_string(&verdict_schema())?;
     let args = judge_args(&schema, model, &dirs, &judge_prompt(&input));
     let mut verdict: JudgeVerdict = run_claude(cli, work_dir, &args, timeout).await?;
+    // What it quotes of the owner's is looked up here, where the transcript and memory are.
+    let (said, transcript, memory) = (
+        verdict.grounds.take(),
+        input.transcript_path.clone(),
+        input.memory_dirs.clone(),
+    );
+    verdict.grounds = tokio::task::spawn_blocking(move || {
+        super::grounds::check(said, transcript.as_deref(), &memory)
+    })
+    .await?;
     // A guess leaves this machine as one, so a server or view that doesn't know guesses never
     // shows it as what the assistant would say.
     // Whatever the verdict: the server may hold a reply too.
@@ -1106,10 +1156,11 @@ mod tests {
             "strict",
             "question",
             "suggested_answers",
-            "don't stop to ask this kind of thing again",
+            "Never tell the session not to ask again",
         ] {
             assert!(p.contains(want), "{want}");
         }
+        assert!(!p.contains("don't stop to ask this kind of thing again"));
     }
 
     #[test]
@@ -1164,6 +1215,51 @@ mod tests {
         ] {
             assert!(p.contains(want), "{want}");
         }
+    }
+
+    /// The recommendation is named once, as what never backs a reply; the brief may show it as a
+    /// guess.
+    #[test]
+    fn the_judge_replies_only_on_grounds_and_never_on_the_sessions_recommendation() {
+        let p = judge_prompt_fenced(&JudgeInput::default(), "f3nc3");
+        let decide = p.find("## How to decide").unwrap();
+        let brief = p.find("- Also write the owner's brief.").unwrap();
+        let how = &p[decide..brief];
+        for want in [
+            "Reply only on grounds.",
+            "None of these are grounds: what the session recommends",
+            "Without grounds the decision is the owner's: the verdict is `hold`",
+            "`confidence` is `high` only for a reply whose grounds settle all",
+            "Merges, releases and deploys are the owner's too",
+            "say in `missing` what the session still owes the owner",
+        ] {
+            assert!(how.contains(want), "{want}");
+        }
+        assert_eq!(how.matches("recommend").count(), 1, "{how}");
+        for kind in [
+            "`rule`",
+            "`said`",
+            "`memory`",
+            "`picture`",
+            "`why`",
+            "`tested`",
+        ] {
+            assert!(how.contains(kind), "{kind}");
+        }
+    }
+
+    /// The judge's own word that it found a quote is dropped: only the code's counts.
+    #[tokio::test]
+    async fn a_quote_is_looked_up_where_the_transcript_is() {
+        let v = judged_by(
+            r#"{"structured_output":{"stall":"question","verdict":"reply","ask_type":"none",
+            "reply":"B","reason":"r","confidence":"high","decision_key":"k",
+            "grounds":{"kind":"said","quote":"Use region B for it.","found_at":5},
+            "missing":["why","all of it"]}}"#,
+        )
+        .await;
+        assert_eq!(v.grounds.unwrap().found_at, None);
+        assert_eq!(v.missing, [crate::fleet::ask::Missing::Why]);
     }
 
     #[test]
@@ -1234,6 +1330,8 @@ mod tests {
             "precedent",
             "rule_cited",
             "confidence",
+            "grounds",
+            "missing",
             "decision_key",
             "reversible",
             "private",

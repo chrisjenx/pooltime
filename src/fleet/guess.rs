@@ -455,7 +455,7 @@ pub(crate) fn plain(text: &str) -> String {
 }
 
 /// `reply` without a standing instruction ("and don't stop to ask this kind of thing again"):
-/// an answer to one decision that is always the owner's never settles the next one. Only the
+/// an answer to one decision never settles the next one, unless the owner says so. Only the
 /// instruction goes, in the forms "don't ask (me) again" and "don't stop to ask"; every other
 /// word stays, a condition after it too, and all of it when there is nothing else.
 pub(crate) fn one_time(reply: &str) -> String {
@@ -509,6 +509,13 @@ pub(crate) fn one_time(reply: &str) -> String {
     } else {
         reply.trim().to_owned()
     }
+}
+
+/// Whether `reply` is nothing but a standing instruction, which [`one_time`] leaves as it is.
+pub(crate) fn only_standing(reply: &str) -> bool {
+    let left = one_time(reply);
+    let words = words_at(&left);
+    (0..words.len()).any(|n| instruction(&words, n, &left).is_some())
 }
 
 /// The words of `text`, lower case, each with where it is; an apostrophe is part of its word.

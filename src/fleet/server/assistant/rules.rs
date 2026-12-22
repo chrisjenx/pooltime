@@ -5,14 +5,17 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Range;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
+use serde::Serialize;
 
 use crate::config::ProfilePolicy;
-use crate::fsutil::atomic_write;
+use crate::fleet::grounds;
+use crate::fsutil::{atomic_write, guarded_patch, Patch, WriteOutcome};
 
 /// Starting rules for the pooled profile.
 pub const SEED: &str = "\
@@ -21,7 +24,6 @@ pub const SEED: &str = "\
 - pooltime releases.
 - Push commits that have been reviewed.
 - Re-arm CI and merge-queue watches.
-- Apply the session's own recommendation when it isn't marked ask-first.
 - Small follow-ups.
 - Split big tickets into chunks.
 - Fix flaky or pre-existing failures.
@@ -111,6 +113,14 @@ pub const KEYWORD_SCREEN: &[&str] = &[
     "key",
 ];
 
+/// The words of the screen that no rule gets a reply past: merges, releases and deploys are the
+/// owner's.
+pub const OWNERS_ACTS: &[&str] = &["merge", "release", "tag", "deploy", "publish"];
+
+/// A starting rule of earlier versions that is followed no longer, wherever it still stands: the
+/// owner takes a session's own recommendation about half the time, so it backs nothing.
+pub const RETIRED: &str = "Apply the session's own recommendation when it isn't marked ask-first.";
+
 const MAX_PROFILE_LEN: usize = 64;
 /// Reads of a rules file that keeps changing under the read, before the last one is kept.
 const RELOAD_TRIES: usize = 3;
@@ -128,18 +138,220 @@ fn check_profile(profile: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `text` holds a standing rule the judge could cite: a list item (`- ` or `* `) outside
-/// the `## Always ask` section. The tenant seed has none; a judge's claim that it cited a rule is
-/// then not believed.
-pub fn has_standing(text: &str) -> bool {
-    let mut always_ask = false;
-    text.lines().map(str::trim).any(|line| {
-        if let Some(heading) = line.strip_prefix("## ") {
-            always_ask = heading.trim().eq_ignore_ascii_case("always ask");
-            return false;
+/// One rule of a file: a list item, with the lines that go on from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Rule {
+    /// The `##` heading it is under; empty above the first.
+    pub section: String,
+    /// The `###` heading it is under: `owner/repo` for a rule of one project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Its words, as one line.
+    pub text: String,
+    /// It may back an answer: a standing rule, not one that says to ask.
+    pub standing: bool,
+    /// Its place in the file.
+    #[serde(skip)]
+    lines: Range<usize>,
+}
+
+impl Rule {
+    /// Whether it may back an answer in `project`.
+    pub fn backs(&self, project: &str) -> bool {
+        let scoped = |h: &String| h.contains('/') || self.section.eq_ignore_ascii_case(PER_PROJECT);
+        self.standing
+            && self
+                .project
+                .as_ref()
+                .is_none_or(|h| !scoped(h) || h == project)
+    }
+
+    fn is(&self, words: &str) -> bool {
+        grounds::is_whole(&self.text, words)
+    }
+}
+
+const NEVER_ASK: &str = "Never ask";
+const ALWAYS_ASK: &str = "Always ask";
+const PER_PROJECT: &str = "Per project";
+
+/// The longest rule that can be added.
+const RULE_MAX: usize = 300;
+
+enum Line<'a> {
+    Blank,
+    Heading(usize, &'a str),
+    Item(&'a str),
+    Text(&'a str),
+}
+
+/// Each line of `text` as markdown reads it; a fenced block is text.
+fn lines_of(text: &str) -> Vec<Line<'_>> {
+    let mut fenced = false;
+    text.lines()
+        .map(|raw| {
+            let line = raw.trim();
+            if line.starts_with("```") {
+                fenced = !fenced;
+                return Line::Text("");
+            }
+            if fenced {
+                return Line::Text(line);
+            }
+            if line.is_empty() {
+                return Line::Blank;
+            }
+            let level = line.bytes().take_while(|b| *b == b'#').count();
+            if level > 0 && line[level..].starts_with(' ') {
+                return Line::Heading(level, line[level..].trim());
+            }
+            let nested = raw.starts_with("  ") || raw.starts_with('\t');
+            match line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                Some(item) if !nested => Line::Item(item.trim()),
+                _ => Line::Text(line),
+            }
+        })
+        .collect()
+}
+
+/// Whether a heading or a rule says to ask the owner.
+fn says_ask(words: &str) -> bool {
+    let low = words.to_lowercase();
+    let mut w = low.split(|c: char| !c.is_alphanumeric() && c != '\'');
+    let asks = w.any(|w| w == "ask");
+    asks && !["never ask", "don't ask", "no need to ask"]
+        .iter()
+        .any(|n| low.contains(n))
+}
+
+/// The rules in a file's `text`, but for the one that is [`RETIRED`].
+pub fn parse(text: &str) -> Vec<Rule> {
+    let mut out: Vec<Rule> = Vec::new();
+    let (mut section, mut project) = (String::new(), None);
+    let mut open = false;
+    for (n, line) in lines_of(text).into_iter().enumerate() {
+        match line {
+            Line::Heading(level, h) => {
+                open = false;
+                if level <= 2 {
+                    section = h.to_owned();
+                    project = None;
+                } else {
+                    project = Some(h.to_owned());
+                }
+            }
+            Line::Item(item) => {
+                open = true;
+                out.push(Rule {
+                    section: section.clone(),
+                    project: project.clone(),
+                    text: item.to_owned(),
+                    standing: false,
+                    lines: n..n + 1,
+                });
+            }
+            Line::Text(more) => {
+                if let Some(r) = out.last_mut().filter(|_| open) {
+                    r.text = format!("{} {more}", r.text).trim().to_owned();
+                    r.lines.end = n + 1;
+                }
+            }
+            Line::Blank => open = false,
         }
-        !always_ask && (line.starts_with("- ") || line.starts_with("* "))
-    })
+    }
+    out.retain(|r| !r.is(RETIRED));
+    for r in &mut out {
+        r.standing = !says_ask(&r.section)
+            && !r.project.as_deref().is_some_and(says_ask)
+            && !says_ask(&r.text);
+    }
+    out
+}
+
+/// `text` without the lines that are the [`RETIRED`] starting rule exactly as it was seeded.
+fn without_retired(text: &str) -> String {
+    text.split_inclusive('\n')
+        .filter(|l| l.trim_end().strip_prefix("- ") != Some(RETIRED))
+        .collect()
+}
+
+/// `text` with `rule` as the last item of its section: `project`'s own, else always-ask or
+/// never-ask. Nothing else in it changes.
+fn with_rule(text: &str, rule: &str, project: Option<&str>, always_ask: bool) -> String {
+    let lines = lines_of(text);
+    let find = |level: usize, name: &str| {
+        lines.iter().position(
+            |l| matches!(l, Line::Heading(n, h) if *n == level && h.eq_ignore_ascii_case(name)),
+        )
+    };
+    // The line after the last one with something on it, before the next heading of its level.
+    let end = |at: usize, level: usize| {
+        let next = lines[at + 1..]
+            .iter()
+            .position(|l| matches!(l, Line::Heading(n, _) if *n <= level))
+            .map_or(lines.len(), |n| at + 1 + n);
+        let last = lines[at..next]
+            .iter()
+            .rposition(|l| !matches!(l, Line::Blank));
+        at + last.unwrap_or(0) + 1
+    };
+    let (at, new) = match project {
+        Some(p) => match (find(3, p), find(2, PER_PROJECT)) {
+            (Some(h), _) => (end(h, 3), format!("- {rule}\n")),
+            (None, Some(h)) => (end(h, 2), format!("\n### {p}\n- {rule}\n")),
+            (None, None) => (
+                lines.len(),
+                format!("\n## {PER_PROJECT}\n### {p}\n- {rule}\n"),
+            ),
+        },
+        None => {
+            let name = if always_ask { ALWAYS_ASK } else { NEVER_ASK };
+            match find(2, name) {
+                Some(h) => (end(h, 2), format!("- {rule}\n")),
+                None => (lines.len(), format!("\n## {name}\n- {rule}\n")),
+            }
+        }
+    };
+    let mut out = String::new();
+    for l in text.split_inclusive('\n').take(at) {
+        out.push_str(l);
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(if out.is_empty() {
+        new.trim_start()
+    } else {
+        &new
+    });
+    out.extend(text.split_inclusive('\n').skip(at));
+    out
+}
+
+/// `rule` as it is written in the file, or why it can't be.
+fn checked(rule: &str) -> Result<String, String> {
+    let rule = rule.trim();
+    let rule = rule.strip_prefix("- ").unwrap_or(rule).trim();
+    if !rule.chars().any(char::is_alphanumeric) {
+        return Err("the rule is empty".into());
+    }
+    if rule.chars().any(char::is_control) {
+        return Err("a rule is one line".into());
+    }
+    if rule.chars().count() > RULE_MAX {
+        return Err(format!("a rule is at most {RULE_MAX} characters"));
+    }
+    if rule.starts_with('#') || rule.starts_with("```") {
+        return Err("a rule can't start with # or ```: it would be read as something else".into());
+    }
+    if grounds::is_whole(RETIRED, rule) {
+        return Err(
+            "a session's own recommendation is never a reason to answer: \
+                    that rule is not followed"
+                .into(),
+        );
+    }
+    Ok(rule.to_owned())
 }
 
 /// One profile's rules file, as last read.
@@ -226,19 +438,94 @@ impl Rules {
         Ok(self.text != before)
     }
 
-    /// Whether the file has a standing rule ([`has_standing`]).
-    pub fn has_standing(&self) -> bool {
-        has_standing(&self.text)
+    /// The file's rules that are followed ([`parse`]).
+    pub fn list(&self) -> Vec<Rule> {
+        parse(&self.text)
     }
 
-    /// The file's text followed by the hard limits.
+    /// The file's text as it is followed, then the hard limits.
     pub fn for_judge(&self) -> String {
-        let sep = if self.text.is_empty() || self.text.ends_with('\n') {
+        let text = without_retired(&self.text);
+        let sep = if text.is_empty() || text.ends_with('\n') {
             ""
         } else {
             "\n"
         };
-        format!("{}{sep}\n{HARD_LIMITS}", self.text)
+        format!("{text}{sep}\n{HARD_LIMITS}")
+    }
+
+    /// Change the file's text by `f`, unless someone else is changing it, and read it again.
+    fn edit(&mut self, f: impl Fn(&str) -> String) -> Result<bool> {
+        let done = guarded_patch(&self.path, 0o600, 3, |now| {
+            let now = std::str::from_utf8(now.unwrap_or_default())?;
+            Ok(Patch::Write(f(now).into_bytes()))
+        })
+        .with_context(|| format!("writing {}", self.path.display()))?;
+        if done == WriteOutcome::GaveUp {
+            bail!("{} keeps changing", self.path.display());
+        }
+        self.reload()?;
+        Ok(done == WriteOutcome::Written)
+    }
+
+    /// Take the [`RETIRED`] starting rule out of the file, when it stands there as it was seeded.
+    /// Everything else stays as it is.
+    pub fn retire(&mut self) -> Result<bool> {
+        if without_retired(&self.text) == self.text {
+            return Ok(false);
+        }
+        self.edit(without_retired)
+    }
+
+    /// Add `rule`: to `project`'s own rules, else to the always-ask or the never-ask list. The
+    /// inner error says why it was refused.
+    pub fn add(
+        &mut self,
+        rule: &str,
+        project: Option<&str>,
+        always_ask: bool,
+    ) -> Result<Result<Rule, String>> {
+        self.refresh()?;
+        let rule = match checked(rule) {
+            Ok(r) => r,
+            Err(why) => return Ok(Err(why)),
+        };
+        if project.is_some_and(|p| {
+            p.contains(char::is_whitespace) || p.contains(char::is_control) || p.starts_with('#')
+        }) {
+            return Ok(Err("name the project as owner/repo".into()));
+        }
+        let there = |r: &Rule| r.project.as_deref() == project && r.is(&rule);
+        if self.list().iter().any(there) {
+            return Ok(Err("that rule is there already".into()));
+        }
+        self.edit(|now| with_rule(now, &rule, project, always_ask))?;
+        match self.list().into_iter().find(there) {
+            Some(r) => Ok(Ok(r)),
+            None => bail!("the rule did not reach {}", self.path.display()),
+        }
+    }
+
+    /// Remove the rule that says `rule`, word for word; of `project`'s own when it is named.
+    pub fn remove(&mut self, rule: &str, project: Option<&str>) -> Result<Result<Rule, String>> {
+        self.refresh()?;
+        let there = |r: &Rule| (project.is_none() || r.project.as_deref() == project) && r.is(rule);
+        let mut found = self.list().into_iter().filter(there);
+        let Some(gone) = found.next() else {
+            return Ok(Err("no rule says that, word for word".into()));
+        };
+        if found.next().is_some() {
+            return Ok(Err("more than one rule says that: name its project".into()));
+        }
+        self.edit(|now| {
+            let at = parse(now).into_iter().find(there).map(|r| r.lines);
+            let lines = now.split_inclusive('\n').enumerate();
+            lines
+                .filter(|(n, _)| !at.as_ref().is_some_and(|r| r.contains(n)))
+                .map(|(_, l)| l)
+                .collect()
+        })?;
+        Ok(Ok(gone))
     }
 }
 
@@ -286,16 +573,128 @@ mod tests {
         crate::config::AssistantCfg::default().policy(Some(profile), pooled)
     }
 
+    /// Whether any rule of `text` may back an answer in `project`.
+    fn backs(text: &str, project: &str) -> bool {
+        parse(text).iter().any(|r| r.backs(project))
+    }
+
     #[test]
-    fn standing_rules_are_bullets_outside_always_ask() {
-        assert!(has_standing(SEED));
-        assert!(!has_standing(TENANT_SEED));
-        assert!(!has_standing(""));
-        assert!(!has_standing("## Always ask\n- Money.\n"));
-        assert!(has_standing(&format!(
-            "{TENANT_SEED}\n### o/shop\n- Merge green PRs.\n"
-        )));
-        assert!(has_standing("* Re-arm CI watches.\n"));
+    fn standing_rules_are_bullets_that_dont_say_to_ask() {
+        assert!(backs(SEED, "o/shop"));
+        assert!(!backs(TENANT_SEED, "o/shop"));
+        for no in [
+            "",
+            "## Always ask\n- Money.\n",
+            "## Always ask me\n- Colours.\n",
+            "## Never ask\n### Ask first\n- Colours.\n",
+            "## Never ask\n- Always ask before a new page.\n",
+            "## Never ask\nPaint it blue.\n",
+            "## Never ask\n```\n- Paint it blue.\n```\n",
+        ] {
+            assert!(!backs(no, "o/shop"), "{no}");
+        }
+        assert!(backs("* Re-arm CI watches.\n", "o/shop"));
+        let scoped = format!("{TENANT_SEED}\n### o/shop\n- Paint it blue.\n");
+        assert!(backs(&scoped, "o/shop"));
+        assert!(!backs(&scoped, "o/other"), "another project's rule");
+        assert!(!backs(&scoped.replace("o/shop", "shop"), "o/shop"));
+        assert!(backs(
+            "## Never ask\n### Colours\n- Paint it blue.\n",
+            "o/shop"
+        ));
+    }
+
+    #[test]
+    fn a_rule_has_every_line_that_goes_on_from_it() {
+        let text = "## Never ask\n- Paint doors blue\n  unless they are new:\n  - oak\n\nNot a rule.\n- Small.\n";
+        let r = parse(text);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].text, "Paint doors blue unless they are new: - oak");
+        assert!(
+            !r[0].is("Paint doors blue"),
+            "never the part without its condition"
+        );
+        assert_eq!(r[1].text, "Small.");
+    }
+
+    #[test]
+    fn a_sessions_own_recommendation_backs_nothing_in_any_file() {
+        assert!(!SEED.contains("recommendation"));
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("rules")).unwrap();
+        let path = d.path().join("rules/default.md");
+        let mine = "## Never ask\r\n- Mine.\n- Apply the session's own recommendation, always.\n";
+        std::fs::write(&path, format!("{mine}- {RETIRED}\n- Last")).unwrap();
+        let mut r = Rules::load_or_seed(d.path(), "default", true).unwrap();
+        // Not followed even while it stands there.
+        assert!(!r.for_judge().contains(RETIRED));
+        assert!(!r.list().iter().any(|r| r.is(RETIRED)));
+        assert!(r.retire().unwrap());
+        // Only that line went.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{mine}- Last")
+        );
+        assert!(!r.retire().unwrap());
+        assert!(!r.refresh().unwrap());
+    }
+
+    #[test]
+    fn rules_are_added_where_they_belong_and_removed_word_for_word() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("rules/work.md");
+        let mut r = Rules::load_or_seed(d.path(), "work", false).unwrap();
+        let add = |r: &mut Rules, t: &str, p: Option<&str>, ask: bool| r.add(t, p, ask).unwrap();
+        assert_eq!(
+            add(&mut r, " - Paint it blue. ", None, false).unwrap().text,
+            "Paint it blue."
+        );
+        assert!(!add(&mut r, "New pages.", None, true).unwrap().standing);
+        add(&mut r, "Keep it small.", Some("o/shop"), false).unwrap();
+        add(&mut r, "Use region B.", Some("o/shop"), false).unwrap();
+        add(&mut r, "Use region B.", Some("o/other"), false).unwrap();
+        let want = TENANT_SEED
+            .replace("decide them.\n", "decide them.\n- Paint it blue.\n")
+            .replace("console steps.\n", "console steps.\n- New pages.\n")
+            + "\n### o/shop\n- Keep it small.\n- Use region B.\n\n### o/other\n- Use region B.\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+        for (bad, p) in [
+            ("", None),
+            ("two\nlines", None),
+            ("## Never ask", None),
+            ("Paint it blue", None),
+            (RETIRED, None),
+            ("x", Some("o/shop now")),
+        ] {
+            assert!(r.add(bad, p, false).unwrap().is_err(), "{bad:?}");
+        }
+        assert!(r.add(&"a".repeat(301), None, false).unwrap().is_err());
+        for (bad, p) in [
+            ("Paint it", None),
+            ("Use region B.", None),
+            ("Paint it blue.", Some("o/shop")),
+        ] {
+            assert!(r.remove(bad, p).unwrap().is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            want,
+            "refused: unchanged"
+        );
+        r.remove("Use region B.", Some("o/shop")).unwrap().unwrap();
+        r.remove("Paint it blue.", None).unwrap().unwrap();
+        let left = want
+            .replace("- Paint it blue.\n", "")
+            .replacen("- Use region B.\n", "", 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+        // An empty file is the owner's choice; a rule still finds a place in it.
+        std::fs::write(&path, "").unwrap();
+        add(&mut r, "Keep it small.", Some("o/shop"), false).unwrap();
+        add(&mut r, "Paint it blue.", None, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "## Per project\n### o/shop\n- Keep it small.\n\n## Never ask\n- Paint it blue.\n"
+        );
     }
 
     #[test]

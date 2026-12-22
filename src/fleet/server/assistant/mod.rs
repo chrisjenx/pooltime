@@ -5,6 +5,7 @@
 pub mod act;
 pub mod budget;
 pub mod claims;
+pub mod grounds;
 pub mod levels;
 pub mod rules;
 pub mod run;
@@ -22,14 +23,15 @@ use serde::Serialize;
 
 use self::budget::Budgets;
 use self::claims::{Claim, Claims, Fate};
-use self::rules::RulesSet;
+use self::grounds::Proof;
+use self::rules::{Rules, RulesSet};
 use self::stall::Gate;
-use self::store::{AssistantStore, Scope, Setting};
+use self::store::{ActivityEntry, AssistantStore, Scope, Setting};
 use super::Settings;
 use crate::config::{AssistantCfg, Care, Level, ProfilePolicy};
 use crate::fleet::proto::{
-    server_capability, AssistantBrief, FleetSession, MachineAssistant, ProjectSummary,
-    SessionSetting, Snapshot,
+    server_capability, AssistantBrief, FleetSession, JudgeVerdict, MachineAssistant,
+    ProjectSummary, SessionSetting, Snapshot,
 };
 use crate::util::now_ms;
 
@@ -756,13 +758,76 @@ impl Assistant {
         sh.push_claims.retain(present);
     }
 
-    /// The profile's rules for a judge run, re-read if the file changed, and whether they hold a
-    /// standing rule the judge could cite. Blocking file I/O.
-    pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<(String, bool)> {
+    /// Run `f` on the profile's rules, re-read if the file changed. The first time a profile's
+    /// are used, the starting rule that is followed no longer comes out of its file, once, and
+    /// that is logged ([`rules::RETIRED`]); it backs nothing wherever it stands. Blocking file
+    /// I/O.
+    pub(crate) fn with_rules<T>(
+        &self,
+        policy: &ProfilePolicy,
+        f: impl FnOnce(&mut Rules) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let mut set = self.rules.lock().unwrap_or_else(|e| e.into_inner());
         let rules = set.for_profile(policy)?;
         rules.refresh()?;
-        Ok((rules.for_judge(), rules.has_standing()))
+        let looked = format!("rules-retired/{}", policy.profile);
+        if self.store.note(&looked)?.is_none() {
+            // A file that can't be written is still read as if the rule were gone.
+            match rules.retire() {
+                Ok(true) => {
+                    tracing::info!(profile = %policy.profile, "assistant: starting rule removed");
+                    self.store.log(&ActivityEntry {
+                        at: now_ms(),
+                        profile: policy.profile.clone(),
+                        session_id: None,
+                        project: None,
+                        kind: "rules".into(),
+                        text: format!(
+                            "Removed a starting rule I no longer follow: {}",
+                            rules::RETIRED
+                        ),
+                        item_id: None,
+                        by_owner: false,
+                        text_stored: policy.store_text,
+                    })?;
+                    self.store.set_note(&looked, "removed")?;
+                }
+                Ok(false) => self.store.set_note(&looked, "none")?,
+                Err(e) => tracing::warn!(error = %format!("{e:#}"), "assistant: rules not updated"),
+            }
+        }
+        f(rules)
+    }
+
+    /// The profile's rules as a judge run gets them.
+    pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<String> {
+        self.with_rules(policy, |r| Ok(r.for_judge()))
+    }
+
+    /// `v` as far as it is earned, and what was found under it ([`grounds`]), by the rules file
+    /// and the sends as they are now. Where they can't be read, nothing was found. Blocking.
+    pub(crate) fn earned(
+        &self,
+        policy: &ProfilePolicy,
+        s: &FleetSession,
+        v: &JudgeVerdict,
+    ) -> (JudgeVerdict, Proof) {
+        let look = || -> anyhow::Result<Proof> {
+            let rules = self.with_rules(policy, |r| Ok(r.list()))?;
+            let mut sent = self.store.sent_times(&s.info.session_id)?;
+            sent.extend(self.sent_at(&s.info.session_id));
+            Ok(grounds::proof(
+                v,
+                &rules,
+                &repo_project(&s.info.project),
+                &sent,
+            ))
+        };
+        let proof = look().unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "assistant: grounds not checked");
+            Proof::None
+        });
+        (grounds::earned(v, proof), proof)
     }
 
     pub(crate) fn owner_quiet(
