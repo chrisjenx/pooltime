@@ -11,11 +11,18 @@ pub mod escapes;
 pub mod input;
 pub mod links;
 pub mod marks;
+mod mirror;
 pub mod model;
 pub mod pool;
 pub mod presence;
 pub mod relay;
+pub mod relink;
+#[cfg(test)]
+mod relink_terms;
+#[cfg(test)]
+mod testterm;
 pub mod ui;
+mod wrapped;
 
 use std::io::{self, Stdout, Write};
 use std::path::Path;
@@ -1272,9 +1279,14 @@ fn paint_links(links: &[ui::Link]) -> io::Result<()> {
         if l.underlined {
             crossterm::queue!(out, SetAttribute(Attribute::Underlined))?;
         }
+        // The same `id` on each row of one broken over rows: the terminal takes them for one.
+        let id = links.iter().position(|o| o.url == l.url).unwrap_or(0);
         crossterm::queue!(
             out,
-            Print(format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", l.url, l.text)),
+            Print(format!(
+                "\x1b]8;id=pt{id};{}\x1b\\{}\x1b]8;;\x1b\\",
+                l.url, l.text
+            )),
             SetAttribute(Attribute::Reset),
             ResetColor
         )?;

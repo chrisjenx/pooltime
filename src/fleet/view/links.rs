@@ -1,5 +1,5 @@
 //! Clickable files from remote sessions. A session shows paths on its own machine; while it is
-//! open, [`Rewrite`] points its `file://` links, its links to relative paths and the file paths
+//! open, [`super::relink::Relink`] points its `file://` links, its links to relative paths and the file paths
 //! it prints (absolute, `~/…`, or relative to the session's folder, with an optional `:LINE`) at
 //! a loopback server in the view ([`Links`]: one port per session, each its own origin), which
 //! fetches the file through the fleet server and hands it to the browser. Any terminal opens an
@@ -40,9 +40,6 @@ const NAMED_EXTS: &[&str] = &[
     "webm", "mp3", "wav", "lock", "gradle", "tf", "dart", "ex", "exs", "erl", "hs", "lua", "patch",
     "diff", "ipynb", "plist",
 ];
-/// Longest unfinished word [`tail_len`] holds back for the next read.
-const TAIL_MAX: usize = 1024;
-
 /// Where a session's file references point.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Target {
@@ -63,7 +60,7 @@ impl Target {
     }
 
     /// The link to `path` (absolute, or `~/…` for the session machine's home), at `line`.
-    fn url(&self, path: &[u8], line: Option<u32>) -> Option<String> {
+    pub(super) fn url(&self, path: &[u8], line: Option<u32>) -> Option<String> {
         match &self.base {
             Some(base) => {
                 let mut url = base.clone();
@@ -1418,87 +1415,6 @@ fn is_source(ct: &str) -> bool {
     )
 }
 
-/// A session's output on its way to the terminal, its file references pointed at a [`Target`]:
-/// `file://` hyperlinks and hyperlinks to relative or absolute paths are pointed at it, and file
-/// paths in the text become hyperlinks to it. Escape sequences other than those links, and the
-/// text of existing links, stay as they are. Whether a link is open carries over from one read
-/// to the next, and so does whether the last read ended between words; a caller holds back an
-/// unfinished escape sequence and the word at the end of a read ([`tail_len`]), so neither is
-/// cut in two.
-pub struct Rewrite {
-    target: Target,
-    in_link: bool,
-    /// The last read ended where a word may start (a space, an escape sequence, nothing yet).
-    word_start: bool,
-}
-
-impl Rewrite {
-    pub fn new(target: Target) -> Rewrite {
-        Rewrite {
-            target,
-            in_link: false,
-            word_start: true,
-        }
-    }
-
-    pub fn apply(&mut self, out: &[u8]) -> Vec<u8> {
-        if out.is_empty() {
-            return Vec::new();
-        }
-        let mut res = Vec::with_capacity(out.len());
-        // Just past an escape sequence (a colour change or a cursor move before a path, say),
-        // or where the last read left off between words.
-        let mut after_escape = self.word_start;
-        let mut i = 0;
-        while i < out.len() {
-            if out[i] == 0x1b {
-                let end = escape_end(out, i);
-                let seq = &out[i..end];
-                match osc8_uri(seq) {
-                    Some(uri) => {
-                        self.in_link = !uri.is_empty();
-                        let url = link_path(uri, &self.target.cwd)
-                            .and_then(|(path, line)| self.target.url(&path, line));
-                        match url {
-                            Some(url) => {
-                                let t = terminator_len(seq);
-                                res.extend_from_slice(&seq[..seq.len() - uri.len() - t]);
-                                res.extend_from_slice(url.as_bytes());
-                                res.extend_from_slice(&seq[seq.len() - t..]);
-                            }
-                            None => res.extend_from_slice(seq),
-                        }
-                    }
-                    None => res.extend_from_slice(seq),
-                }
-                i = end;
-                after_escape = true;
-                continue;
-            }
-            if !self.in_link && starts_ref(out, i, after_escape) {
-                let found = file_ref(&out[i..], &self.target.cwd)
-                    .and_then(|f| Some((self.target.url(&f.path, f.line)?, f.len)));
-                if let Some((url, len)) = found {
-                    res.extend_from_slice(b"\x1b]8;;");
-                    res.extend_from_slice(url.as_bytes());
-                    res.extend_from_slice(ST);
-                    res.extend_from_slice(&out[i..i + len]);
-                    res.extend_from_slice(b"\x1b]8;;");
-                    res.extend_from_slice(ST);
-                    i += len;
-                    after_escape = false;
-                    continue;
-                }
-            }
-            res.push(out[i]);
-            i += 1;
-            after_escape = false;
-        }
-        self.word_start = after_escape || out.last().is_some_and(|&b| before_word(b));
-        res
-    }
-}
-
 /// The file references in `text` (plain, no escapes) as (byte offset, length, link), for the
 /// view's own panes.
 pub fn refs(text: &str, target: &Target) -> Vec<(usize, usize, String)> {
@@ -1536,39 +1452,7 @@ pub fn address(uri: &str, target: &Target) -> Option<(String, String)> {
     Some((target.url(&path, line)?, shown))
 }
 
-/// Length of the word at the end of `out` that a reference could still be growing into (the
-/// next read may finish `/Users/me/no` as `/Users/me/notes.md`): from the last space, quote,
-/// bracket or escape sequence to the end. 0 when there is none, it has no `/` or `.` yet (so
-/// typed text isn't held back; a name cut before its dot then is not linked, see
-/// [`Rewrite`]), or it is too long to hold back.
-pub fn tail_len(out: &[u8]) -> usize {
-    let mut start = 0;
-    let mut i = 0;
-    while i < out.len() {
-        if out[i] == 0x1b {
-            i = escape_end(out, i);
-            start = i;
-            continue;
-        }
-        if is_stop(out[i]) {
-            start = i + 1;
-        }
-        i += 1;
-    }
-    let word = &out[start..];
-    if word.len() > TAIL_MAX || !word.iter().any(|&b| b == b'/' || b == b'.') {
-        return 0;
-    }
-    word.len()
-}
-
-/// End (exclusive) of the escape sequence at `i`, as the relay judges it
-/// ([`super::escapes::seq_end`]); an unfinished sequence runs to the end of `out`.
-fn escape_end(out: &[u8], i: usize) -> usize {
-    super::escapes::seq_end(out, i).unwrap_or(out.len())
-}
-
-fn terminator_len(seq: &[u8]) -> usize {
+pub(super) fn terminator_len(seq: &[u8]) -> usize {
     if seq.ends_with(ST) {
         2
     } else if seq.ends_with(b"\x07") {
@@ -1579,7 +1463,7 @@ fn terminator_len(seq: &[u8]) -> usize {
 }
 
 /// The URI of a complete OSC 8 hyperlink sequence (empty when it closes a link).
-fn osc8_uri(seq: &[u8]) -> Option<&[u8]> {
+pub(super) fn osc8_uri(seq: &[u8]) -> Option<&[u8]> {
     let body = seq.strip_prefix(b"\x1b]8;")?;
     let t = terminator_len(seq);
     if t == 0 {
@@ -1593,7 +1477,7 @@ fn osc8_uri(seq: &[u8]) -> Option<&[u8]> {
 /// The file a hyperlink's URI names, decoded, and its line (`#L12`): a `file://` URI, an
 /// absolute or `~/…` path, or a path relative to `cwd` (Claude Code links a markdown link to
 /// `docs/x.md` so). None for any other scheme.
-fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)> {
+pub(super) fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)> {
     let cut = uri
         .iter()
         .position(|&b| b == b'#' || b == b'?')
@@ -1675,7 +1559,7 @@ fn normalize(path: &[u8]) -> Vec<u8> {
 }
 
 /// Bytes a file reference in text never holds: whitespace, quotes, brackets and controls.
-fn is_stop(b: u8) -> bool {
+pub(super) fn is_stop(b: u8) -> bool {
     b <= b' '
         || matches!(
             b,
@@ -1693,31 +1577,45 @@ fn before_word(b: u8) -> bool {
 
 /// Whether a reference may start at `i`: at a word's start (`word_start`: `i` is just past an
 /// escape sequence, or at the start of text that begins between words), looking like a path.
-fn starts_ref(out: &[u8], i: usize, word_start: bool) -> bool {
+pub(super) fn starts_ref(out: &[u8], i: usize, word_start: bool) -> bool {
     let before_ok = word_start || (i > 0 && before_word(out[i - 1]));
     let s = &out[i..];
-    before_ok
-        && (PATH_STARTS.iter().any(|p| s.starts_with(p.as_bytes()))
-            || s.starts_with(b"~/")
-            || s[0].is_ascii_alphanumeric()
-            || matches!(s[0], b'.' | b'_'))
+    before_ok && (starts_abs(s) || s[0].is_ascii_alphanumeric() || matches!(s[0], b'.' | b'_'))
+}
+
+/// Whether `s` starts with an absolute path, or one in the home folder.
+pub(super) fn starts_abs(s: &[u8]) -> bool {
+    s.starts_with(b"~/") || PATH_STARTS.iter().any(|p| s.starts_with(p.as_bytes()))
+}
+
+/// Whether `ext` is one of [`NAMED_EXTS`], or with `start` the start of one.
+pub(super) fn named_ext(ext: &[u8], start: bool) -> bool {
+    NAMED_EXTS.iter().any(|e| {
+        let e = e.as_bytes();
+        let e = if start {
+            e.get(..ext.len()).unwrap_or(e)
+        } else {
+            e
+        };
+        e.eq_ignore_ascii_case(ext)
+    })
 }
 
 /// A file reference found in text.
 #[derive(Debug, PartialEq)]
-struct Found {
+pub(super) struct Found {
     /// Its length in the text, `:LINE` included.
-    len: usize,
+    pub len: usize,
     /// The file: absolute, or `~/…`.
-    path: Vec<u8>,
-    line: Option<u32>,
+    pub path: Vec<u8>,
+    pub line: Option<u32>,
 }
 
 /// The file reference at the start of `s`: up to a space, quote, bracket or escape, minus
 /// trailing punctuation, with an optional `:LINE`, `:LINE:COL` or `:LINE-LINE`. An absolute
 /// (under [`PATH_STARTS`]) or `~/…` path needs a short extension; a relative one, joined to
 /// `cwd`, one of [`NAMED_EXTS`], and no scheme or `:` in it.
-fn file_ref(s: &[u8], cwd: &str) -> Option<Found> {
+pub(super) fn file_ref(s: &[u8], cwd: &str) -> Option<Found> {
     let end = s.iter().position(|&b| is_stop(b)).unwrap_or(s.len());
     let token = &s[..end];
     if token.windows(3).any(|w| w == b"://") {
@@ -1739,10 +1637,7 @@ fn file_ref(s: &[u8], cwd: &str) -> Option<Found> {
     let ext_ok = dot > 0
         && (1..=8).contains(&ext.len())
         && ext.iter().all(u8::is_ascii_alphanumeric)
-        && (absolute
-            || NAMED_EXTS
-                .iter()
-                .any(|e| e.as_bytes().eq_ignore_ascii_case(ext)));
+        && (absolute || named_ext(ext, false));
     if !ext_ok {
         return None;
     }
@@ -1810,14 +1705,6 @@ mod tests {
         }
     }
 
-    fn rw(s: &str) -> String {
-        String::from_utf8(Rewrite::new(target()).apply(s.as_bytes())).unwrap()
-    }
-
-    fn link(uri: &str, text: &str) -> String {
-        format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\")
-    }
-
     fn at(path: &str) -> String {
         format!("{BASE}{path}")
     }
@@ -1858,290 +1745,6 @@ mod tests {
                 "{rel}"
             );
         }
-    }
-
-    #[test]
-    fn file_hyperlinks_point_at_the_view() {
-        assert_eq!(
-            rw(&link("file:///Users/me/app/shot%201.png", "shot")),
-            link(&at("/Users/me/app/shot%201.png"), "shot")
-        );
-        assert_eq!(
-            rw("\x1b]8;id=1;file://mini.lan/tmp/a.html\x07x\x1b]8;;\x07"),
-            format!("\x1b]8;id=1;{}\x07x\x1b]8;;\x07", at("/tmp/a.html"))
-        );
-        let web = link("https://example.com/Users/x.png", "/Users/me/a.png");
-        assert_eq!(rw(&web), web, "other links and their text are kept");
-        for other in [
-            "mailto:me@example.com",
-            "#top",
-            "//cdn.example.com/x.js",
-            "",
-        ] {
-            let l = link(other, "x");
-            assert_eq!(rw(&l), l, "{other:?}");
-        }
-    }
-
-    /// Claude Code links a markdown link's target as written: `[summary](docs/summary.md)`.
-    #[test]
-    fn hyperlinks_to_relative_paths_are_joined_to_the_sessions_folder() {
-        assert_eq!(
-            rw("\x1b]8;id=7;docs/summary.md\x07summary\x1b]8;;\x07"),
-            format!(
-                "\x1b]8;id=7;{}\x07summary\x1b]8;;\x07",
-                at("/Users/me/app/docs/summary.md")
-            )
-        );
-        assert_eq!(
-            rw(&link("../other/a%20b.md#L3", "a")),
-            link(&at("/Users/me/other/a%20b.md?line=3#L3"), "a")
-        );
-        assert_eq!(
-            rw(&link("~/notes/x.md", "x")),
-            link(&at("/~/notes/x.md"), "x")
-        );
-        let none = Target {
-            base: Some(BASE.into()),
-            cwd: String::new(),
-        };
-        let l = link("docs/summary.md", "s");
-        assert_eq!(
-            String::from_utf8(Rewrite::new(none).apply(l.as_bytes())).unwrap(),
-            l,
-            "without a folder a relative link is left alone"
-        );
-    }
-
-    #[test]
-    fn bare_file_paths_become_links() {
-        assert_eq!(
-            rw("saved to /Users/me/app/build/mock.png."),
-            format!(
-                "saved to {}.",
-                link(
-                    &at("/Users/me/app/build/mock.png"),
-                    "/Users/me/app/build/mock.png"
-                )
-            )
-        );
-        assert_eq!(
-            rw("see /tmp/a b.xyz"),
-            "see /tmp/a b.xyz",
-            "a path without an extension before the space is left alone"
-        );
-        assert_eq!(
-            rw("dir /Users/me/app/ and a/Users/x.xyz"),
-            "dir /Users/me/app/ and a/Users/x.xyz"
-        );
-        assert_eq!(
-            rw("at /etc/hosts.txt and ~/x/n.md"),
-            format!(
-                "at /etc/hosts.txt and {}",
-                link(&at("/~/x/n.md"), "~/x/n.md")
-            ),
-            "only usual absolute starts; `~/` is the machine's home"
-        );
-    }
-
-    #[test]
-    fn relative_file_names_join_the_sessions_folder_with_their_line() {
-        // As Claude Code draws them: words placed with cursor moves, a name after `(`.
-        assert_eq!(
-            rw("\x1b[1mWrite\x1b[22m(profile-compare.html)"),
-            format!(
-                "\x1b[1mWrite\x1b[22m({})",
-                link(
-                    &at("/Users/me/app/profile-compare.html"),
-                    "profile-compare.html"
-                )
-            )
-        );
-        assert_eq!(
-            rw("to\x1b[24G\x1b[1mdocs/summary.md\x1b[89G"),
-            format!(
-                "to\x1b[24G\x1b[1m{}\x1b[89G",
-                link(&at("/Users/me/app/docs/summary.md"), "docs/summary.md")
-            )
-        );
-        assert_eq!(
-            rw("see docs/notes.md:2, then ./a/../src/app.rs:10:4."),
-            format!(
-                "see {}, then {}.",
-                link(
-                    &at("/Users/me/app/docs/notes.md?line=2#L2"),
-                    "docs/notes.md:2"
-                ),
-                link(
-                    &at("/Users/me/app/src/app.rs?line=10#L10"),
-                    "./a/../src/app.rs:10:4"
-                )
-            )
-        );
-        for prose in [
-            "e.g. this",
-            "see example.com today",
-            "version v1.16.1",
-            "user@example.com",
-            "https://example.com/a.html",
-            "a.b.q",
-            ".env",
-            "scp host:notes.txt",
-            "word.md.",
-        ] {
-            let out = rw(prose);
-            if prose == "word.md." || prose == "scp host:notes.txt" {
-                assert!(out.contains("\x1b]8;;"), "{prose:?}: {out:?}");
-            } else {
-                assert_eq!(out, prose, "{prose:?}");
-            }
-        }
-        assert_eq!(
-            rw("mid-word x/y.md"),
-            format!("mid-word {}", link(&at("/Users/me/app/x/y.md"), "x/y.md"))
-        );
-    }
-
-    #[test]
-    fn escape_sequences_are_never_touched() {
-        let s = "\x1b[38;5;2m/Users/me/x.png\x1b[0m \x1b]0;/Users/me/t.txt notes.md\x07";
-        let out = rw(s);
-        assert!(out.starts_with(&format!("\x1b[38;5;2m\x1b]8;;{}", at("/Users/me/x.png"))));
-        assert!(
-            out.ends_with("\x1b[0m \x1b]0;/Users/me/t.txt notes.md\x07"),
-            "{out:?}"
-        );
-    }
-
-    #[test]
-    fn escape_sequences_end_where_the_relay_says() {
-        // A charset choice (nF) is three bytes, so the path after it starts a word.
-        assert_eq!(
-            rw("\x1b(B/tmp/x.png"),
-            format!("\x1b(B{}", link(&at("/tmp/x.png"), "/tmp/x.png"))
-        );
-        // BEL ends an OSC only: a DCS runs on to its ST, path and all.
-        let dcs = "\x1bPq\x07 /tmp/x.png\x1b\\";
-        assert_eq!(rw(dcs), dcs);
-    }
-
-    #[test]
-    fn text_inside_a_link_stays_plain_across_reads() {
-        let mut r = Rewrite::new(target());
-        let a = r.apply(b"\x1b]8;;https://example.com\x1b\\see ");
-        let b = r.apply(b"notes.md\x1b]8;;\x1b\\ then notes.md");
-        let (a, b) = (String::from_utf8(a).unwrap(), String::from_utf8(b).unwrap());
-        assert_eq!(a, "\x1b]8;;https://example.com\x1b\\see ");
-        assert_eq!(
-            b,
-            format!(
-                "notes.md\x1b]8;;\x1b\\ then {}",
-                link(&at("/Users/me/app/notes.md"), "notes.md")
-            )
-        );
-    }
-
-    /// A read can end anywhere; what is held back ([`tail_len`]) and put in front of the next
-    /// read gives the same output as one read, for every split, except a word cut before its
-    /// first `/` or `.` (not held back): that reference stays plain text, never a wrong link.
-    #[test]
-    fn a_reference_or_sequence_split_between_reads_is_rewritten_whole() {
-        let whole = "\x1b[1mWrote\x1b[22m to /Users/me/app/out/compare.html and \
-                     \x1b]8;id=3;docs/x.md\x07x\x1b]8;;\x07 (docs/notes.md:12)\r\n";
-        let one = rw(whole);
-        assert!(one.contains(&at("/Users/me/app/out/compare.html")));
-        assert!(one.contains(&at("/Users/me/app/docs/x.md")));
-        assert!(one.contains(&at("/Users/me/app/docs/notes.md?line=12#L12")));
-        let b = whole.as_bytes();
-        for cut in 0..=b.len() {
-            let mut r = Rewrite::new(target());
-            let mut shown = Vec::new();
-            let mut carry = Vec::new();
-            for part in [&b[..cut], &b[cut..]] {
-                let mut buf = std::mem::take(&mut carry);
-                buf.extend_from_slice(part);
-                // The relay holds back an unfinished escape sequence, else the last word.
-                let keep = match buf.len() - super::super::escapes::whole_len(&buf) {
-                    0 => tail_len(&buf),
-                    n => n,
-                };
-                carry = buf.split_off(buf.len() - keep);
-                shown.extend(r.apply(&buf));
-            }
-            shown.extend(r.apply(&carry));
-            let shown = String::from_utf8(shown).unwrap();
-            let cut_word = |w: &str| {
-                let at = whole.find(w).unwrap();
-                let sep = at + w.find(['/', '.']).unwrap();
-                (at + 1..=sep).contains(&cut)
-            };
-            if ["docs/notes.md", "compare.html", "/Users/me"]
-                .iter()
-                .any(|w| cut_word(w))
-                && shown != one
-            {
-                assert_eq!(plain(&shown), plain(&one), "cut at {cut}");
-                for url in urls(&shown) {
-                    assert!(urls(&one).contains(&url), "cut at {cut}: {url}");
-                }
-            } else {
-                assert_eq!(shown, one, "cut at {cut}");
-            }
-        }
-    }
-
-    /// `s` without its OSC 8 sequences.
-    fn plain(s: &str) -> String {
-        let mut out = String::new();
-        let mut rest = s;
-        while let Some(at) = rest.find("\x1b]8;") {
-            out.push_str(&rest[..at]);
-            let after = &rest[at..];
-            let end = [
-                after.find('\x07').map(|e| e + 1),
-                after.find("\x1b\\").map(|e| e + 2),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap();
-            rest = &after[end..];
-        }
-        out.push_str(rest);
-        out
-    }
-
-    fn urls(s: &str) -> Vec<String> {
-        s.split("\x1b]8;")
-            .skip(1)
-            .filter_map(|p| {
-                let p = &p[p.find(';')? + 1..];
-                let end = p.find(['\x07', '\x1b'])?;
-                Some(p[..end].to_owned()).filter(|u| !u.is_empty())
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_word_cut_before_a_read_ends_starts_no_reference() {
-        let mut r = Rewrite::new(target());
-        let a = String::from_utf8(r.apply(b"see profile-comp")).unwrap();
-        let b = String::from_utf8(r.apply(b"are.html, then ")).unwrap();
-        let c = String::from_utf8(r.apply(b"notes.md")).unwrap();
-        assert_eq!(a, "see profile-comp");
-        assert_eq!(b, "are.html, then ", "no link to a wrong `are.html`");
-        assert_eq!(c, link(&at("/Users/me/app/notes.md"), "notes.md"));
-    }
-
-    #[test]
-    fn the_tail_held_back_is_the_last_word_only() {
-        assert_eq!(tail_len(b"see /Users/me/no"), "/Users/me/no".len());
-        assert_eq!(tail_len(b"done\r\n"), 0);
-        assert_eq!(tail_len(b"x\x1b[1m"), 0, "never part of an escape sequence");
-        assert_eq!(tail_len(b"\x1b[1ma.b"), 3);
-        assert_eq!(tail_len(b"\x1b(Ba.b"), 3, "an nF escape is whole");
-        assert_eq!(tail_len(b"typing a word"), 0, "nothing like a path yet");
-        assert_eq!(tail_len(&[b'/'; TAIL_MAX + 1]), 0, "too long to hold");
     }
 
     #[test]

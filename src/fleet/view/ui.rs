@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthChar;
 
 use super::app::{App, Pointer};
 use super::model::{
@@ -14,6 +15,7 @@ use super::model::{
     state_group, state_label, summary, truncate, Entry, Group, Head, MoveTone, PrTone, RowId,
     ViewMode,
 };
+use super::wrapped::{self, Row};
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
 
@@ -394,42 +396,58 @@ pub fn safe_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// The files `line` names, as links, the line being drawn at `x`, `y`. `cut_before` and
-/// `cut_after`: a word too long for the box runs on from the line before or into the next one
-/// (it was cut to fit), so a reference touching that edge is only part of one and not linked.
+/// The files `lines` name, as links, the lines being drawn at `x`, `y` in `width` columns and
+/// `height` rows; one broken over lines gets a link on each, all to the whole file.
 fn file_links(
-    line: &Line,
+    lines: &[Line],
     target: &super::links::Target,
     (x, y): (u16, u16),
-    (cut_before, cut_after): (bool, bool),
+    (width, height): (u16, u16),
 ) -> Vec<Link> {
-    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    super::links::refs(&plain, target)
+    let rows: Vec<Row> = lines
+        .iter()
+        .map(|l| {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            Row::of(&text, width)
+        })
+        .collect();
+    let all = (0, rows.len().saturating_sub(1));
+    wrapped::refs(&rows, all, false, target, &|_| None)
         .into_iter()
-        .filter(|&(at, len, _)| !(cut_before && at == 0) && !(cut_after && at + len == plain.len()))
-        .map(|(at, len, url)| {
+        .flat_map(|r| r.at.into_iter().map(move |at| (at, r.url.clone())))
+        .filter(|((row, ..), _)| *row < usize::from(height))
+        .filter_map(|((row, from, to), url)| {
             // Painted over in the look of the span it starts in, and only that far (a `:LINE`
             // drawn otherwise keeps its look; it still opens the line).
-            let mut start = 0;
-            let (style, end) = line
-                .spans
-                .iter()
-                .find_map(|s| {
-                    start += s.content.len();
-                    (start > at).then_some((s.style, start))
-                })
-                .unwrap_or_default();
-            Link {
-                x: x + Span::raw(&plain[..at]).width() as u16,
-                y,
-                text: plain[at..(at + len).min(end.max(at))].to_owned(),
-                url,
-                fg: style.fg,
-                bold: style.add_modifier.contains(Modifier::BOLD),
-                underlined: false,
+            let mut col = 0;
+            for s in &lines[row].spans {
+                let start = col;
+                col += s.width() as u16;
+                if col <= from {
+                    continue;
+                }
+                let mut at = start;
+                let text: String = s
+                    .content
+                    .chars()
+                    .filter(|c| {
+                        let here = at;
+                        at += c.width().unwrap_or(0) as u16;
+                        (from..to).contains(&here)
+                    })
+                    .collect();
+                return Some(Link {
+                    x: x + from,
+                    y: y + row as u16,
+                    text,
+                    url,
+                    fg: s.style.fg,
+                    bold: s.style.add_modifier.contains(Modifier::BOLD),
+                    underlined: false,
+                });
             }
+            None
         })
-        .filter(|l| !l.text.is_empty())
         .collect()
 }
 
@@ -1713,17 +1731,12 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             }
             // Files it names open from wherever the session is ([`super::links`]).
             if let Some(target) = app.link_target(s) {
-                let full = |l: &Line| l.width() >= text.width as usize;
-                for (i, line) in body.iter().enumerate().take(text.height as usize) {
-                    let cut_before = i > 0 && full(&body[i - 1]);
-                    let cut_after = body.get(i + 1).is_some() && full(line);
-                    hit.links.extend(file_links(
-                        line,
-                        &target,
-                        (text.x, text.y + i as u16),
-                        (cut_before, cut_after),
-                    ));
-                }
+                hit.links.extend(file_links(
+                    &body,
+                    &target,
+                    (text.x, text.y),
+                    (text.width, text.height),
+                ));
             }
         }
         Peek {

@@ -96,12 +96,17 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
     let repo = repo.canonicalize().unwrap();
-    assert!(std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .unwrap()
-        .success());
+    let mcp_repo = dir.path().join("mcp-repo");
+    std::fs::create_dir_all(&mcp_repo).unwrap();
+    let mcp_repo = mcp_repo.canonicalize().unwrap();
+    for r in [&repo, &mcp_repo] {
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(r)
+            .status()
+            .unwrap()
+            .success());
+    }
     std::fs::write(
         config.join("settings.json"),
         json!({"env": {"ANTHROPIC_BASE_URL": fake.url(), "ANTHROPIC_AUTH_TOKEN": "compat"}})
@@ -111,7 +116,8 @@ async fn real_claude_code_matches_what_the_agent_reads() {
     std::fs::write(
         config.join(".claude.json"),
         json!({"hasCompletedOnboarding": true,
-               "projects": {repo.to_string_lossy(): {"hasTrustDialogAccepted": true}}})
+               "projects": {repo.to_string_lossy(): {"hasTrustDialogAccepted": true},
+                            mcp_repo.to_string_lossy(): {"hasTrustDialogAccepted": true}}})
         .to_string(),
     )
     .unwrap();
@@ -196,6 +202,9 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         "the session dropped the colour pooltime set: {row:?}"
     );
 
+    let mcp = json!({"mcpServers": {"probe": {"type": "http",
+                                              "url": format!("{}/mcp", fake.url())}}});
+    a_new_project_mcp_server_blocks_no_session(&cli, &config, &mcp_repo, &mcp).await;
     respawns_an_idle_session(&cli, &config, &d.session_id).await;
     attach_leaves_on_left_arrow(&config, &repo, &d.job_id);
     agent_view_shows_what_the_view_mirrors(&config, &repo);
@@ -208,6 +217,60 @@ async fn real_claude_code_matches_what_the_agent_reads() {
         (!rows.iter().any(|s| s.session_id == d.session_id)).then_some(())
     })
     .await;
+}
+
+/// A server nobody approved in a repo's `.mcp.json`, which Claude Code would hold a session on
+/// ("New MCP server found in this project") before it reads its prompt: neither a session started
+/// by hand before the server was added, when the agent restarts it, nor one the agent starts.
+async fn a_new_project_mcp_server_blocks_no_session(
+    cli: &ClaudeCli,
+    config: &Path,
+    repo: &Path,
+    mcp: &serde_json::Value,
+) {
+    let idle = |sid: String, not: Option<u32>| async move {
+        until("the session in a repo with an MCP server", async || {
+            let rows = cli.list().await.ok()?;
+            rows.into_iter().find(|s| {
+                s.session_id == sid
+                    && s.status == Some(SessionStatus::Idle)
+                    && s.detail.as_deref() == Some("ok")
+                    && s.pid.is_some()
+                    && s.pid != not
+            })
+        })
+        .await
+    };
+    let out = std::process::Command::new("claude")
+        .args(["--bg", "--name=by-hand", "--", "say ok"])
+        .env("CLAUDE_CONFIG_DIR", config)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let by_hand = until("the session started by hand", async || {
+        let rows = cli.list().await.ok()?;
+        rows.into_iter().find(|s| s.name == "by-hand")
+    })
+    .await
+    .session_id;
+    let before = idle(by_hand.clone(), None).await;
+    std::fs::write(repo.join(".mcp.json"), mcp.to_string()).unwrap();
+    until("the restart", async || {
+        (cli.respawn_session(&by_hand).await.expect("respawn") == "applied").then_some(())
+    })
+    .await;
+    idle(by_hand.clone(), before.pid).await;
+
+    let d = cli
+        .dispatch(repo, "mcp", "say ok")
+        .await
+        .expect("claude --bg");
+    idle(d.session_id.clone(), None).await;
+    for sid in [&by_hand, &d.session_id] {
+        cli.stop_session(sid).await.expect("stop");
+        cli.remove_session(sid).await.expect("remove");
+    }
 }
 
 /// The session's row says which version its process runs, and `claude respawn` (asked for, and by

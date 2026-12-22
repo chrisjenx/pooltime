@@ -1,0 +1,35 @@
+size 16 80
+\e7\e[r\e8\e[?25h
+\e[?2004h\e[?2031h\e[?1004h\e[<u\e[>5u\e[>4;2m
+\e]0;Claude Code\a
+\e[?1049h\e[2J\e[H\e[<u\e[>5u\e[>4;2m\e[?1000h\e[?1002h\e[?1003h\e[?1006h\e[?25l\e[?25l\e[?2026h\e[H\r\e[11C\e[1B\e[1mClaude Code\e[24G\e[22m\e[38;2;168;168;168mv2.1.354\r\e[11C\e[1BSonnet 5.6 · API Usage Billing\r\e[11C\e[1B~/work\r\e[2B\e[38;2;215;119;87m▎\e[3G\e[39m\e[1mAuto mode is now Claude Code's default permission mode.\r\e[1B\e[22m\e[38;2;215;119;87m▎\e[3G\e[38;2;168;168;168mAuto mode lets Claude handle permission prompts automatically. Claude checks \r\e[1B\e[38;2;215;119;87m▎\e[3G\e[38;2;168;168;168meach tool call for risky actions and prompt injection before executing, runs \r\e[1B\e[38;2;215;119;87m▎\e[3G\e[38;2;168;168;168mthe ones it assesses as lower-risk, and blocks the rest.\r\e[1B\e[38;2;215;119;87m▎\e[3G\e]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\a\e[38;2;168;168;168mhttps://code.claude.com/docs/en/permission-modes\e]8;;\a\r\e[60C\e[2B◐ medium · /effort\r\e[1B\e[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────\r\e[1B\e[39m❯ \e[7m \r\e[1B\e[27m\e[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────\r\e[2C\e[1B\e[38;2;255;193;7m⏵⏵ auto mode on\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e]0;✳ Claude Code\a
+\e[?2026h\e[H\r\e[17C\e[15B\e[38;2;168;168;168m (shift+tab to cycle) · ← for agents\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[>0q
+\e[?u\e]7501;?\a\e[c
+\e[?2026$p
+\e_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\e\\\e[16t
+\e[?1016$p
+\e[c
+\e[?2026h\e[H\r\e[1B\e[48;2;0;0;0m\e[38;2;215;119;87m█▟\r\e[1B█\e[49m█▀\r\e[1B▝▝ \e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[1B  \r\e[1B   \r\e[1B   \e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[1B\e[48;2;0;0;0m\e[38;2;215;119;87m██▟\r\e[1B██\e[49m█▀\r\e[1B ▝▝ \e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[2C\e[1B\e[48;2;0;0;0m\e[38;2;215;119;87m█▛█\e[49m▄\r\e[2C\e[1B\e[48;2;0;0;0m██\e[49m█▘\r\e[1C\e[1B  ▝▝ \e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[1B\e[38;2;215;119;87m▗▟\e[48;2;0;0;0m▛█\e[6G█▛█\e[49m▄\r\e[1B ▜\e[5G\e[48;2;0;0;0m███\e[49m█▘\r\e[1C\e[1B▝▝  \e[7G▝▝ \e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[1B         \r\e[1C\e[1B\e[38;2;215;119;87m▐\e[48;2;0;0;0m▛\e[7G▛█\e[39m\e[49m \r\e[1B\e[38;2;168;168;168m·\e[38;2;215;119;87m▜\e[48;2;0;0;0m█████\e[49m█\e[38;2;168;168;168m·\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[3B\e[38;2;168;168;168m~\e[9G~\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[1B\e[38;2;215;119;87m ▐\e[48;2;0;0;0m▛███▛█\r\e[1B\e[49m▝▜\e[48;2;0;0;0m█\e[7G█\e[49m█▀\r\e[1B ▝▝   ▝▝ \e[39m\e[16;1H\e[14;3H\e[?2026l
+\e(B\e[?2004h\e[<u\e[>5u\e[>4;2m\e[?1000h\e[?1002h\e[?1003h\e[?1006h
+\e[?2026h\e[H\r\e[2C\e[13Bgo\e[7m \r\e[38C\e[2B\e[27m\e[K\e[16;1H\e[14;5H\e[?2026l
+\e[?2026h\e[H\e[2;11r\e[3S\e[r\e[H\e[38;2;215;119;87m ▝▝   ▝▝ \e[12G\e[38;2;168;168;168m~/work\r\e[8B\e[48;2;50;50;50m❯ \e[38;2;255;255;255mgo\e[39m                                                                            \r\e[2B\e[49m\e[38;2;215;119;87m✶\e[3GIonizing… \r\e[3B\e[38;2;168;168;168m❯ \e[39m\e[7m \e[27m\e[K\r\e[38C\e[2B\e[38;2;168;168;168m · esc to interrupt · ← for agents\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e]0;◐ Claude Code\a
+\e[?2026h\e[H\r\e[10B\e[38;2;215;119;87m✳\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[10B\e[38;2;215;119;87m✢\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[10B\e[38;2;215;119;87m·\e[11G\e[38;2;235;159;127m…\e[39m\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\e[2;11r\e[2S\e[r\e[H\e[38;2;215;119;87m▎\e[39m \e[1mAuto mode is now Claude Code's default permission mode.\r\e[8B\e[22m\e[38;2;255;255;255m⏺\e[3G\e[39mThe mocks:\r\e[2C\e[2B/Users/me/git/app/.claude/worktrees/agent-x/docs/superpowers/mocks/2026-12-21-\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\e[2;11r\e[7S\e[r\e[H\e[K\r\e[2C\e[4Bnavigator-card/paywall-coming-soon-light.png\r\e[2C\e[1B/Users/me/git/app/.claude/worktrees/agent-x/docs/superpowers/mocks/2026-12-21-\r\e[2C\e[1Bnavigator-card/site-landing-412.png\r\e[2C\e[2BSee\e[7Gdocs/notes.md:12\e[24Gtoo.\r\e[2B\e[38;2;168;168;168m✻\e[3GCogitated for 0s · done 7:43 PM\r\e[3B\e[39m❯ \r\e[41C\e[2B\e[38;2;168;168;168m← for agents\e[39m\e[K\e[16;1H\e[14;3H\e[?2026l\e]0;✳ Claude Code\a
+\e[?2026h\e[H\r\e[60C\e[11B\e[K\e[16;1H\e[14;3H\e[?2026l
+\e[?2026h\e[H\r\e[38C\e[15B\e[K\e[16;1H\e[14;3H\e[?2026l
+size 16 70
+\e[?1000h\e[?1002h\e[?1003h\e[?1006h
+\e[?2026h\e[2J\e[H\r\e[1B\e[38;2;255;255;255m⏺\e[3G\e[39mThe\e[7Gmocks:\r\e[2C\e[2B/Users/me/git/app/.claude/worktrees/agent-x/docs/superpowers/mocks/2\r\e[2C\e[1B026-12-21-navigator-card/paywall-coming-soon-light.png\r\e[2C\e[1B/Users/me/git/app/.claude/worktrees/agent-x/docs/superpowers/mocks/2\r\e[2C\e[1B026-12-21-navigator-card/site-landing-412.png\r\e[2C\e[2BSee\e[7Gdocs/notes.md:12\e[24Gtoo.\r\e[2B\e[38;2;168;168;168m✻\e[3GCogitated for 0s · done 7:43 PM\r\e[2B\e[38;2;136;136;136m──────────────────────────────────────────────────────────────────────\r\e[1B\e[39m❯ \e[7m \r\e[1B\e[27m\e[38;2;136;136;136m──────────────────────────────────────────────────────────────────────\r\e[2C\e[1B\e[38;2;255;193;7m⏵⏵ auto mode on\e[38;2;168;168;168m (shift+tab to cycle)\e[39m\e[16;1H\e[14;3H\e[?2026l

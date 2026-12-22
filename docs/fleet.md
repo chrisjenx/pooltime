@@ -320,6 +320,13 @@ it never takes a trust back. A fleet dir with no record yet (a first pass, or a 
 fleet dir) starts it with every repo trusted at that moment, since the agent's earlier grants
 can't be told from yours; run `pooltime agent trust NAME` to claim one as yours, and it syncs.
 
+A session the agent starts, or resumes after a move, also uses the MCP servers of the repo's
+`.mcp.json` without asking (`--settings={"enableAllProjectMcpServers":true}`): Claude Code's "New
+MCP server found in this project" would hold it before it reads its prompt, with nobody there to
+answer. A session started any other way gets the same when the agent restarts it, unless it was
+started with a `--settings` of its own. To keep a server off, name it in `disabledMcpjsonServers` in the repo's
+`.claude/settings.local.json` or your user settings.
+
 `pooltime agent doctor` checks the machine: `agent.toml`, the fleet server and the agent's token,
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
@@ -991,8 +998,28 @@ on a port of that session's own:
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
 the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
-images, HTML mocks, PDFs and text show in place. A path Claude Code wraps onto two lines (a narrow
-pane) is not linked.
+images, HTML mocks, PDFs and text show in place.
+
+A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
+file on each of them, in answers, lists, quotes, tables, tool calls and their output, and the
+prompt. The view takes the end of one line and the start of the next for one path only when the
+first ends exactly where a full line of that kind of text does (Claude Code leaves 1 column free in
+your messages and in tables, 2 in the prompt, 5 in a tool's output, none elsewhere), the next
+starts where that text wraps to, and the two together would not have fit on a line (Claude Code
+breaks no word that does). Where it can't tell (a whole file name that ends right at the edge over
+a line that starts with another, or text whose first line is scrolled away), it links neither
+rather than the wrong file. The same goes for the rest of a path whose first line is scrolled off
+the top: it keeps its link if you scrolled there from the whole path a few lines at a time, else it
+stays text. One case can't be told apart and links wrongly: a folder's path that happens to fill
+its line exactly, with nothing after it, over a line that starts with a file name of its own
+(`/Users/you/docs/onboarding` over `README.md is new` then links to `…/onboardingREADME.md`). A web
+address broken over lines is linked only when Claude Code links it itself, which it does in
+terminals it knows to show links.
+
+To add a link the view draws those characters again in place, so it does that only where it is
+sure what your terminal shows. After a resize links are back once Claude Code has redrawn the
+screen, and text on the same line after a character that terminals disagree on the width of (some
+emoji) may stay unlinked.
 
 **Pictures, recordings and videos open in their app** when the view runs on a Mac: a link to a
 picture (`png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `heic`/`heif`, `tif`/`tiff`, `bmp`) clicked
@@ -3892,7 +3919,9 @@ pooltime agent mcp login --all            # each one in turn, one browser sign-i
   user settings and its `.claude.json` entry alone, so a cloned repo can't approve its own
   servers; trusted, also its shared settings, and its local settings unless git tracks them. For
   `enableAllProjectMcpServers` the most specific of those that sets it decides, the managed
-  settings above all. A server turned off for a project with `/mcp` (`disabledMcpServers`)
+  settings above all. The approval sessions the agent starts get
+  ([above](#2-each-agent)) isn't looked at: approve a server in Claude Code to have it signed in
+  here. A server turned off for a project with `/mcp` (`disabledMcpServers`)
   doesn't count either, nor, in any tier, one the machine's managed policy keeps out: a
   `managed-mcp.json` (then none of yours load), `deniedMcpServers` (by name or URL pattern, from
   any settings file), or an `allowedMcpServers` list it isn't on (the managed one alone with
