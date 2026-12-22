@@ -154,6 +154,10 @@ pub struct AgentMove {
     pub kept: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_job: Option<PathBuf>,
+    /// Source: the session's worktree stays here, locked, whatever becomes of its job: the note
+    /// for the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_stays: Option<String>,
     /// Source: the commits go with git ([`crate::fleet::proto::capability::MOVE_GIT_SSH`] on
     /// both ends: [`super::gitssh`]), first the way this plan says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +263,7 @@ impl AgentMove {
             ff_to: None,
             kept: false,
             kept_job: None,
+            folder_stays: None,
             git: None,
             git_bundle: false,
             git_pushed: None,

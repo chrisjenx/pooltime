@@ -1,6 +1,7 @@
-//! Where moved sessions lived here: a checkout a session left that stayed (a main checkout, or
-//! a worktree Claude Code did not make), as it was left, so that a move back can return the
-//! session there instead of to a new worktree. Kept in `<agent folder>/moves/homes.json`.
+//! Where moved sessions lived here: a checkout a session left that stayed (a main checkout, a
+//! worktree Claude Code did not make, or one kept for the files in it that did not move), as it
+//! was left, so that a move back can return the session there instead of to a new worktree. Kept
+//! in `<agent folder>/moves/homes.json`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
