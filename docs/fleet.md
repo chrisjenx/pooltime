@@ -2425,7 +2425,7 @@ A profile folder whose path has a `..`, a `[` or a backslash fails it too when a
 list: the rules, and commands such as `apiKeyHelper`, so keep keys out of those commands themselves.
 An organization's managed settings are not yours to leave out: they, their hooks included, may still apply.
 
-When the agent's `claude` command is a wrapper (a script by another name, or `env` with options such as
+When the agent's `claude` command is a wrapper (a program by another name, or `env` with options such as
 `-u NAME`), runs work only with its folder named by `pooltime agent set --claude-config-dir DIR`, and only when
 the script keeps the `CLAUDE_CONFIG_DIR` it is given (each run checks this for any script, one named `claude`
 too): otherwise a run could sign in as one profile with the rules of another. The rest of the agent needs

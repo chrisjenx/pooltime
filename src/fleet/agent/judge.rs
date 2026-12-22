@@ -774,7 +774,7 @@ async fn keeps_folder(cli: &ClaudeCli, work_dir: &Path) -> Result<()> {
         .run_capture(&["agents", "--json"], Some(work_dir), CLI_TIMEOUT)
         .await
         .context("checking which folder the claude command uses")?;
-    if std::fs::read_dir(empty.path())?.next().is_none() {
+    if !empty.path().join(".claude.json").exists() {
         if !ran.status.success() {
             bail!("the claude command failed ({})", ran.status);
         }
@@ -1299,11 +1299,14 @@ mod tests {
                 let work = work.clone();
                 async move { compare(&cli, &work, "q", "a", "b", None, Duration::from_secs(20)).await }
             };
-            let e = ask(run(&format!("export CLAUDE_CONFIG_DIR='{own_dir}'")))
-                .await
-                .unwrap_err();
-            assert!(format!("{e:#}").contains("CLAUDE_CONFIG_DIR"), "{e:#}");
-            assert!(!fake.dir.path().join("args").exists(), "{name}");
+            let picks = format!("export CLAUDE_CONFIG_DIR='{own_dir}'");
+            // The second one also leaves something in the folder it is given.
+            let touches = format!("mkdir -p \"$CLAUDE_CONFIG_DIR/logs\"\n{picks}");
+            for set in [&picks, &touches] {
+                let e = ask(run(set)).await.unwrap_err();
+                assert!(format!("{e:#}").contains("CLAUDE_CONFIG_DIR"), "{e:#}");
+                assert!(!fake.dir.path().join("args").exists(), "{name}: {set}");
+            }
             // One that keeps the folder it is given is fine.
             let keeps = format!("export CLAUDE_CONFIG_DIR=\"${{CLAUDE_CONFIG_DIR:-{own_dir}}}\"");
             assert!(ask(run(&keeps)).await.unwrap().matched, "{name}");
