@@ -1266,7 +1266,7 @@ fn before_send(sent: u64) -> u64 {
 /// for; and the judge may make a stall riskier than the detector found but never safer: a
 /// low-risk kind (an offer, loose ends, a silent end, waiting) it names over a riskier one the
 /// detector confirmed is ignored.
-fn acting_stall(detected: StallKind, judged: StallKind) -> StallKind {
+pub fn acting_stall(detected: StallKind, judged: StallKind) -> StallKind {
     let low_risk = |k: StallKind| {
         matches!(
             k,
@@ -1436,7 +1436,7 @@ async fn judge<'a>(
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
 /// question it put to the owner in its text.
-pub(crate) fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
+pub fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
     let buried = || stall::owner_questions(&peek.said).pop();
     if stall == StallKind::BuriedAsk {
         return buried();
