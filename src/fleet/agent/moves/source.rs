@@ -1453,8 +1453,7 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     // The move's temporary branch on the git remote, if the target left it: before the
     // session's worktree goes.
     let branch_kept = sweep_branches(ctx, id).await;
-    // A cleanup that fails (a busy background service, a locked file) or keeps something is
-    // tried again a few times, waiting longer each time; each try looks again at what it would
+    // A cleanup that fails (a busy background service, a locked file) is tried again a few times, waiting longer each time; each try looks again at what it would
     // remove. Then the old copy is kept for the owner to remove by hand.
     let (tries, mut wait) = (ctx.timing.cleanup_tries.max(1), ctx.timing.cleanup_backoff);
     let mut tried = 0;
@@ -1468,7 +1467,7 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             Err(e) => Err(e),
         };
         let why = match &res {
-            Ok(Cleaned::Done | Cleaned::CameBack | Cleaned::Kept(_)) => break res,
+            Ok(_) => break res,
             Err(e) => format!("{e:#}"),
         };
         if tried >= tries {
@@ -1505,6 +1504,15 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
             rec.detail = done_note(&rec);
             None
         }
+        Ok(Cleaned::FolderStays(note)) => {
+            tracing::info!(move_id = %id, "{note}");
+            let notes: Vec<String> = [done_note(&rec), Some(super::server_note(&note))]
+                .into_iter()
+                .flatten()
+                .collect();
+            rec.detail = Some(notes.join("; "));
+            None
+        }
         Ok(Cleaned::CameBack) => {
             rec.detail = Some(CAME_BACK.into());
             None
@@ -1527,20 +1535,6 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
                 .map(|p| (j.to_owned(), p))
         });
         let how = match &job {
-            // `claude rm` keeps a worktree with changes: they go first.
-            Some((j, _)) if why.starts_with(CHANGED) => format!(
-                "its old folder has changes since the move: commit or clean them, then remove \
-                 it by hand (claude rm {j} on {})",
-                ctx.machine
-            ),
-            Some((j, _)) if why.starts_with(OLDER) => format!(
-                "keep what you need of it, then remove it by hand (claude rm {j} on {})",
-                ctx.machine
-            ),
-            Some((j, _)) if why.starts_with(STAYS) => format!(
-                "keep what you need of them, then remove it by hand (claude rm {j} on {})",
-                ctx.machine
-            ),
             Some((j, _)) => format!("remove it by hand (claude rm {j} on {})", ctx.machine),
             None => "remove what is left by hand".into(),
         };
@@ -1566,30 +1560,65 @@ async fn finish_drive(ctx: &MoveCtx, id: &str) {
     }
 }
 
-/// Why a cleanup keeps the session's worktree: work there that the move did not carry.
-const CHANGED: &str = "the session's worktree changed after the move";
-/// Why a cleanup keeps the session's worktree: files the move left here, which the target
-/// can't get back ([`tree::Gathered::stays`]).
-const STAYS: &str = "the session's worktree holds files the move did not carry";
-/// Why a cleanup keeps the session's worktree: an older pooltime made the move, and what it
-/// left here is not listed ([`Carried::whole`]).
-const OLDER: &str =
-    "an older pooltime made the move, so what it left in the session's worktree is not known";
+/// Why the session's worktree stays here when its job goes: removing it would lose something.
+enum Stays {
+    /// Work there that the move did not carry (what changed).
+    Changed(String),
+    /// Another clone or worktree inside it (how many).
+    Nested(usize),
+    /// Files the move left here, which the target can't get back ([`tree::Gathered::stays`]).
+    Files(usize),
+    /// An older pooltime made the move, and what it left here is not listed
+    /// ([`Carried::whole`]).
+    Older,
+}
+
+impl Stays {
+    /// The worktree is as the session left it, and what may not go in a commit is known: a move
+    /// back can return the session there.
+    fn as_left(&self) -> bool {
+        matches!(self, Stays::Nested(_) | Stays::Files(_))
+    }
+
+    /// What the move's row says: why, and how to remove the folder `rel` (relative to the
+    /// repo's main checkout) by hand.
+    fn note(&self, rel: &Path, machine: &str) -> String {
+        let why = match self {
+            Stays::Changed(why) => format!("it changed after the move ({why})"),
+            Stays::Nested(n) => format!("it holds another checkout ({n})"),
+            Stays::Files(n) => format!(
+                "it holds files the move did not carry ({n}: secrets, notes in build output, or \
+                 what .pooltime/move leaves)"
+            ),
+            Stays::Older => {
+                "an older pooltime made the move, so what it left there is not known".to_owned()
+            }
+        };
+        format!(
+            "the session's old worktree stays on {machine}: {why}; keep what you need of it, then \
+             remove it in the repo there (git worktree remove -f -f {})",
+            rel.display()
+        )
+    }
+}
 
 /// How a cleanup ended.
 enum Cleaned {
     Done,
     /// The session was moved back here by a newer move: nothing of it is touched.
     CameBack,
+    /// The job is gone, the session's worktree stays, locked (the note for the owner).
+    FolderStays(String),
     /// The job and its folder stay (why): removing them would lose work, and trying again
-    /// changes nothing (the worktree changed after the move, say).
+    /// changes nothing.
     Kept(String),
 }
 
 /// Keep the moved work in `refs/pooltime/moved/…`, then remove the worktree Claude Code made
 /// for the session with `git worktree remove`, but only when the moved ref holds everything in
-/// it and nothing the move left here would go with it; then its job with `claude rm` and the
-/// moved durable crons. A session moved back here since is never touched.
+/// it and nothing the move left here would go with it (else it stays, locked: [`Stays`]); then
+/// its job with `claude rm` and the moved durable crons. A session moved back here since is
+/// never touched.
 async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Result<Cleaned> {
     if ctx.moves.came_back(&rec.id) {
         return Ok(Cleaned::CameBack);
@@ -1653,69 +1682,76 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
     // lose) or is not one Claude Code made (it stays). The untracked secrets never went in the
     // WIP commit: not a change.
     let carried = read_carried(&ctx.file(&rec.id, CARRIED))?;
+    let mut left: Option<Stays> = None;
     let worktree = match (&top, &rec.code) {
         (Some(top), Some(code)) => match removable_worktree(top, code, &carried.unsent) {
             Removable::Yes(main) => Some(main),
             Removable::NotClaudes => None,
-            Removable::Changed(why) => return Ok(Cleaned::Kept(format!("{CHANGED} ({why})"))),
+            Removable::Changed(why) => {
+                left = Some(Stays::Changed(why));
+                None
+            }
         },
         _ => None,
     };
     // The checkout stays here (a main checkout, or a worktree Claude Code did not make).
-    let stays = worktree.is_none() && top.is_some();
+    let not_claudes = worktree.is_none() && left.is_none() && top.is_some();
     if let (Some(main), Some(top), Some(code)) = (
         worktree.clone(),
         top.clone().filter(|t| t.is_dir()),
         rec.code.clone(),
     ) {
-        // A move an older version made: what it left here (it kept those aside itself) is not
-        // known, and would go with the worktree.
-        if !carried.whole {
-            return Ok(Cleaned::Kept(OLDER.into()));
-        }
         // Another clone or worktree inside it would go too, unpushed work and all, as would
         // what the move left here and the target can't get back: the worktree is kept then.
         // `git worktree remove --force` takes build folders too (the gather passed over
         // checkouts in them and in `.claude/worktrees/`): looked for there. In build output, a
         // clean dependency checkout on its remote goes; one with work stays.
         let (t, kept) = (top.clone(), carried.stays.clone());
-        let (nested, left) = tokio::task::spawn_blocking(move || {
-            let left = kept
+        let (nested, files) = tokio::task::spawn_blocking(move || {
+            let files = kept
                 .iter()
                 .filter(|r| super::clean_rel(r) && std::fs::symlink_metadata(t.join(r)).is_ok())
                 .count();
-            (tree::cleanup_blockers(&t).len(), left)
+            (tree::cleanup_blockers(&t).len(), files)
         })
         .await?;
-        if nested > 0 {
-            return Ok(Cleaned::Kept(format!(
-                "the session's worktree holds another checkout ({nested})"
-            )));
+        if !carried.whole {
+            // What an older version left here (it kept those aside itself) is not known, and
+            // would go with the worktree.
+            left = Some(Stays::Older);
+        } else if nested > 0 {
+            left = Some(Stays::Nested(nested));
+        } else if files > 0 {
+            left = Some(Stays::Files(files));
+        } else {
+            // The whole work tree moved and was verified there: the worktree goes with git,
+            // once it is looked at again as it is now (the job's record goes after, with
+            // `claude rm`).
+            if ctx.moves.came_back(&rec.id) {
+                return Ok(Cleaned::CameBack);
+            }
+            let unsent = carried.unsent.clone();
+            left = tokio::task::spawn_blocking(move || -> Result<Option<Stays>> {
+                if let Removable::Changed(why) = removable_worktree(&top, &code, &unsent) {
+                    return Ok(Some(Stays::Changed(why)));
+                }
+                let t = top.to_string_lossy().into_owned();
+                super::git_out(&main, &["worktree", "remove", "--force", &t])?;
+                Ok(None)
+            })
+            .await?
+            .context("removing the session's worktree")?;
         }
-        if left > 0 {
-            return Ok(Cleaned::Kept(format!(
-                "{STAYS} ({left}: secrets, notes in build output, or what .pooltime/move leaves)"
-            )));
-        }
-        // The whole work tree moved and was verified there: the worktree goes with git, once
-        // it is looked at again as it is now (the job's record goes after, with `claude rm`).
+    }
+    // Locked before the job goes: neither `claude rm` nor a cleanup (Claude Code's, pooltime's)
+    // deletes it then.
+    if let (Some(_), Some(top)) = (&left, top.clone()) {
         if ctx.moves.came_back(&rec.id) {
             return Ok(Cleaned::CameBack);
         }
-        let unsent = carried.unsent.clone();
-        let changed = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
-            if let Removable::Changed(why) = removable_worktree(&top, &code, &unsent) {
-                return Ok(Some(why));
-            }
-            let t = top.to_string_lossy().into_owned();
-            super::git_out(&main, &["worktree", "remove", "--force", &t])?;
-            Ok(None)
-        })
-        .await?
-        .context("removing the session's worktree")?;
-        if let Some(why) = changed {
-            return Ok(Cleaned::Kept(format!("{CHANGED} ({why})")));
-        }
+        tokio::task::spawn_blocking(move || git::lock_left(&top))
+            .await?
+            .context("keeping the session's worktree")?;
     }
     if let Some(job) = rec.job_id.clone() {
         let here =
@@ -1738,8 +1774,13 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
                     )
                     .await;
             }
-            // The job's record only: its worktree went above (a checkout that stays is not
-            // one `claude rm` removes).
+            // The job's record only: its worktree went above, or stays here. `claude rm` would
+            // delete one that stays with its ignored files (or, locked, refuse the job): the
+            // job lets go of it first.
+            if left.is_some() {
+                crate::fleet::claude::jobfiles::forget_worktree(&prof.dir, &job)
+                    .context("keeping the session's worktree when its job goes")?;
+            }
             prof.cli
                 .remove_discarding(&job)
                 .await
@@ -1756,7 +1797,11 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             crons::remove_from(&place, &rec.cron_ids).context("removing the moved schedules")?;
         }
     }
-    if stays {
+    let note = match (&left, &top) {
+        (Some(l), Some(top)) => Some(l.note(&under_main(top), &ctx.machine)),
+        _ => None,
+    };
+    if not_claudes || left.as_ref().is_some_and(Stays::as_left) {
         // The checkout stays as the session left it (its moved schedules gone): a move back
         // can return it there.
         if let (Some(top), Some(code)) = (top.filter(|t| t.is_dir()), &rec.code) {
@@ -1794,7 +1839,19 @@ async fn clean_up(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
             }
         }
     }
-    Ok(Cleaned::Done)
+    Ok(match note {
+        Some(n) => Cleaned::FolderStays(n),
+        None => Cleaned::Done,
+    })
+}
+
+/// A session's worktree `top` as said in the repo's main checkout: `.claude/worktrees/<name>`.
+fn under_main(top: &Path) -> PathBuf {
+    let parts: Vec<_> = top.components().collect();
+    let at = parts
+        .windows(2)
+        .rposition(|w| w[0].as_os_str() == ".claude" && w[1].as_os_str() == "worktrees");
+    parts[at.unwrap_or(0)..].iter().collect()
 }
 
 /// What the gather left here, as [`make_pack`] wrote it (none written: nothing).

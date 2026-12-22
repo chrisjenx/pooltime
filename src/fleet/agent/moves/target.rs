@@ -1278,8 +1278,12 @@ async fn go_steps(ctx: &MoveCtx, prof: &MoveProfile, rec: &mut AgentMove) -> Res
         // Kept before it is reported: from now on the move can't be undone here.
         rec.started_job = true;
         ctx.save(rec)?;
-        if rec.home.is_some() {
-            // Back home: the record of how it left is used up.
+        if let Some(h) = &rec.home {
+            // Back home: the record of how it left is used up, and a worktree kept for it is
+            // its own again.
+            if let Err(e) = git::unlock_left(&h.top) {
+                tracing::warn!(move_id = %rec.id, "unlocking the session's worktree: {e:#}");
+            }
             home::forget(&ctx.state_dir, &rec.session_id);
             drop_incoming(&wt, &rec.id);
         } else if let Some(repo) = wt.ancestors().nth(3) {

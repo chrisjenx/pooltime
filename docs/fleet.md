@@ -1577,39 +1577,37 @@ record on each agent, so a restart of either carries on or aborts cleanly.
    may be asleep long after the target took over): `claude rm` of its job, and the
    moved work is kept in a ref `refs/pooltime/moved/<session>/<UTC time>` in the source repo, which
    pooltime never deletes (`git for-each-ref refs/pooltime/moved` lists them). A worktree that
-   Claude Code made for the session is removed only while everything in it is in that ref. If the
-   worktree changed after the move (new commits, say), the source keeps the job and its row says
-   "remove it by hand"; so does a worktree with another checkout inside it (a nested clone or
-   worktree, which nothing carries). A main checkout or another worktree is left exactly as it
-   was, uncommitted changes included, so the same changes may sit in two places. A worktree
-   that still holds files the move did not carry and the target can't get back (secrets other
-   than env files, whose keys come back from Deploy, notes in build output, and what a `-` line
-   of `.pooltime/move` leaves) is kept too, with its job: "the session's worktree holds files
-   the move did not carry (N: secrets, notes in build output, or what .pooltime/move leaves)";
-   keep what you need of them, then remove it by hand. So is the worktree of a move an older
-   pooltime made (what that move left there is not known). The rest of the build output and
-   git-ignored links go with the worktree. The source remembers it as the session's home (for 30 days), so a move back can return there.
+   Claude Code made for the session is removed only while everything in it is in that ref. Otherwise
+   it stays, and only the job goes, so the session is listed on its new machine alone. That is so
+   when it changed after the move (new commits, say), holds another checkout (a nested clone or
+   worktree, which nothing carries), or holds files the move did not carry and the target can't
+   get back (secrets other than env files, whose keys come back from Deploy, notes in build
+   output, and what a `-` line of `.pooltime/move` leaves), and for a move an older pooltime made
+   (what that left there is not known). The row then says "the session's old worktree stays on
+   <machine>: <why>" and how to remove it. pooltime locks it (`git worktree lock`), so neither
+   its own cleanup nor Claude Code's deletes it, and makes the stopped job forget its worktree
+   before `claude rm`, which would delete the folder with every git-ignored file in it. A main
+   checkout or another worktree is left exactly as it was, uncommitted changes included, so the
+   same changes may sit in two places. The rest of the build output and git-ignored links go
+   with a worktree that goes. The source remembers a checkout that stays as the session's home
+   (for 30 days), so a move back can return there, which unlocks it (not a worktree that changed
+   after the move, nor an older pooltime's).
 
-   A cleanup that fails (a busy background service, a file in use) or finds something to keep is
-   tried three times, about a minute in all (after 20 seconds, then 40), each try checking again
-   that the worktree still holds only what the move carried. Meanwhile the row says `cleaning up
-   here failed (try 1 of 3; trying again in 20 s): <why>`. What no other try can change (the
-   worktree changed after the move, holds another checkout or files the move did not carry)
-   gives up at once. Then the move is
-   done, the old copy (its stopped job, its worktree) stays, and the row says "the session's old
-   copy here is kept: <why>; remove it by hand (claude rm <job> on <machine>)". When the worktree
-   changed after the move, it says first that the old folder has changes since the move, to
-   commit or clean before `claude rm` (which keeps a worktree with changes). Its work is in
-   the moved ref either way. The session stays marked as moved on the source, so nothing there
-   restarts the old copy (a reply, a stop, pooltime's remove) or claims its row back; the owner
-   gets one "Old copy kept" push (held like the others while you are at a view); and the server
-   keeps the move's record for as long as the copy is there, with the session's newest move
-   (which names the machine holding it, so a later move on keeps its place). A move back to that
-   machine is refused until it is gone. Once the job is removed by hand, the source's next
-   report says so ("the session's old copy here was removed"), the marker goes, and the record
-   is forgotten a week later like any other. The server also lets go of the copy when the
-   source reports without that move any more (its agent's state was wiped) or leaves the fleet
-   (its token revoked).
+   A cleanup that fails (a busy background service, a file in use) is tried three times, about a
+   minute in all (after 20 seconds, then 40), each try checking again that the worktree still
+   holds only what the move carried. Meanwhile the row says `cleaning up here failed (try 1 of 3;
+   trying again in 20 s): <why>`. Then the move is done, the old copy (its stopped job, its
+   worktree) stays, and the row says "the session's old copy here is kept: <why>; remove it by
+   hand (claude rm <job> on <machine>)". Its work is in the moved ref either way. The session
+   stays marked as moved on the source, so nothing there restarts the old copy (a reply, a stop,
+   pooltime's remove) or claims its row back; the owner gets one "Old copy kept" push (held like
+   the others while you are at a view); and the server keeps the move's record for as long as the
+   copy is there, with the session's newest move (which names the machine holding it, so a later
+   move on keeps its place). A move back to that machine is refused until it is gone. Once the job
+   is removed by hand, the source's next report says so ("the session's old copy here was
+   removed"), the marker goes, and the record is forgotten a week later like any other. The server
+   also lets go of the copy when the source reports without that move any more (its agent's state
+   was wiped) or leaves the fleet (its token revoked).
 
 **Failure notes.** Every failure says what failed and why, with the words of the command that
 failed (its first `fatal:` or `error:` line, else the first line that isn't a `hint:`, on its
@@ -1777,10 +1775,10 @@ files over it (nothing is deleted), and checks before the switch that its work t
 commit's tree (as for any move) and that every git-ignored file is there at its size (a `*.log`
 only has to be there). Into a checkout that was there already (back home, or a main checkout), a
 file it overwrites is kept in the move's folder first, so an abort puts it back. At cleanup the
-source keeps the worktree, with its job, while it holds files the move did not carry and the
+source keeps the worktree, without its job, while it holds files the move did not carry and the
 target can't get back (above); otherwise it checks the worktree against the captured tree again
 (its untracked secrets aside) and removes it with `git worktree remove --force` (a main checkout stays as it is), then the job with
-`claude rm`. A worktree holding another checkout is kept instead, with its job, and the move
+`claude rm`. A worktree holding another checkout is kept instead, and the move
 says so: any checkout outside build output (another session's worktree under
 `.claude/worktrees/`, a nested clone), and one in build output that holds work (changes,
 untracked files, a commit on no remote under any branch, tag or the stash, any commit when it
@@ -1812,7 +1810,7 @@ that files outside the work tree did not come.
 
 - **The job's tmp folder is deleted on the source.** Claude Code tells a session to put temporary
   files in `jobs/<id>/tmp` in its profile, and the cleanup's `claude rm` deletes the whole job
-  folder, that one included (a source copy the move keeps keeps its job too). So the check notes
+  folder, that one included. So the check notes
   how many files are there and their size (never their names, never blocking), and an idle session
   with a file there is wound down like a busy one. A folder that can't be read counts as holding
   files; links in it are not followed.
@@ -1874,7 +1872,11 @@ source is told when it returns.
 
 **When something is left over.**
 
-- **The source kept the session** ("remove it by hand"): its job and worktree stay and the session
+- **The session's old worktree stays** ("the session's old worktree stays on …"): the session itself
+  is gone from that machine. Keep what you need from the folder, then remove it in the repo there
+  with the command the row gives, `git worktree remove -f -f .claude/worktrees/<name>` (twice
+  `-f`: it is locked). `git worktree list` shows it as locked.
+- **The source kept the session** ("remove it by hand"): its cleanup failed. Its job and worktree stay and the session
   stays marked as moving there, so pooltime's own remove of it is refused. On that machine, run
   `claude rm <job id>` (Claude Code asks for `--discard-unpushed` when the worktree has commits on
   no remote; the moved work is in the `refs/pooltime/moved/…` ref either way). The source's next

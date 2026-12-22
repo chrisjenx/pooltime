@@ -98,6 +98,18 @@ pub fn rename(config_dir: &Path, job_id: &str, name: &str) -> Result<()> {
     })
 }
 
+/// Make the stopped job forget the worktree Claude Code made for it (`worktreePath` and
+/// `worktreeBranch`), so that `claude rm` removes the job alone: it would delete the folder too,
+/// git-ignored files and all.
+pub fn forget_worktree(config_dir: &Path, job_id: &str) -> Result<()> {
+    patch_state_if(config_dir, job_id, |obj| {
+        let path = obj.remove("worktreePath");
+        let branch = obj.remove("worktreeBranch");
+        path.is_some() || branch.is_some()
+    })
+    .map(drop)
+}
+
 /// Give the session the colour `/color NAME` would (`color` in `state.json`, which the agent
 /// view tints the name with and the session's prompt bar uses), unless it already has one: a
 /// colour the user picked is never replaced. Whether it was written.
@@ -291,5 +303,27 @@ mod tests {
         queue_prompt(dir.path(), "abc", "second").unwrap();
         assert_eq!(state(dir.path())["queuedPrompt"], "first\nsecond");
         assert_eq!(state(dir.path())["name"], "a");
+    }
+
+    #[test]
+    fn a_job_forgets_its_worktree_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("jobs/abc");
+        std::fs::create_dir_all(&job).unwrap();
+        let file = job.join("state.json");
+        std::fs::write(
+            &file,
+            r#"{"cwd":"/r/wt","worktreePath":"/r/wt","worktreeBranch":"feat"}"#,
+        )
+        .unwrap();
+        forget_worktree(dir.path(), "abc").unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&after).unwrap(),
+            serde_json::json!({"cwd": "/r/wt"})
+        );
+        // Nothing to forget: not written.
+        forget_worktree(dir.path(), "abc").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
     }
 }

@@ -56,6 +56,13 @@ case "$1" in
       fi
     fi
     [ -n "$FAKE_REPO" ] && git -C "$FAKE_REPO" for-each-ref --format='%(refname)' refs/pooltime/moved/ > "$FAKE_DIR/refs-at-rm"
+    # As Claude Code does: the worktree its job names goes too, ignored files and all; a locked
+    # one refuses the job.
+    wt="$(sed -n 's/.*"worktreePath":"\([^"]*\)".*/\1/p' "$FAKE_CFG/jobs/$2/state.json" 2>/dev/null)"
+    if [ -n "$wt" ] && [ -d "$wt" ]; then
+      [ -f "$(git -C "$wt" rev-parse --path-format=absolute --git-path locked)" ] && { echo "kept $2: its worktree is locked"; exit 1; }
+      rm -rf "$wt"
+    fi
     rm -rf "$FAKE_CFG/jobs/$2"
     echo "removed $2" ;;
   --bg)
@@ -538,6 +545,14 @@ impl World {
             &src_cfg.join("jobs").join(&job).join("state.json"),
             &json!({"sessionId": sid, "name": "feat work", "state": "working", "cwd": folder, "linkScanPath": transcript}).to_string(),
         );
+        if in_worktree {
+            let state = src_cfg.join("jobs").join(&job).join("state.json");
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+            v["worktreePath"] = json!(folder);
+            v["worktreeBranch"] = json!("worktree-feat");
+            write(&state, &v.to_string());
+        }
         let row = |state: &str, status: Option<&str>| {
             let mut r = json!({"id": job, "sessionId": sid, "name": "feat work", "cwd": folder, "kind": "background", "state": state});
             if let Some(s) = status {
@@ -1442,34 +1457,47 @@ async fn a_cleanup_that_keeps_failing_gives_up_and_keeps_the_old_copy() {
     assert!(!w.src.ctx.moves.progress().iter().any(|p| p.kept));
 }
 
+/// The move is done with the session's worktree still here, locked, and its job gone: the
+/// session is not marked, and the row says `why` and how to remove the folder.
+fn assert_only_folder_stays(w: &World, rec: &AgentMove, why: &str) {
+    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
+    assert_eq!(
+        rec.detail.as_deref(),
+        Some(
+            format!(
+                "the session's old worktree stays on laptop: {why}; keep what you need of it, \
+                 then remove it in the repo there (git worktree remove -f -f \
+                 .claude/worktrees/feat)"
+            )
+            .as_str()
+        )
+    );
+    assert!(!rec.kept && rec.kept_job.is_none());
+    assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
+    assert!(w.src.calls().contains(&format!("rm {}", w.job)));
+    assert_eq!(lock::moving_to(&w.sid), None);
+    assert!(w.folder.join(".git").is_file());
+    assert_eq!(
+        git(&w.folder, &["branch", "--show-current"]),
+        "worktree-feat"
+    );
+    let list = git(&w.repo, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains("\nlocked pooltime: "), "{list}");
+}
+
 #[tokio::test]
-async fn a_worktree_changed_after_the_move_keeps_its_job() {
+async fn a_worktree_changed_after_the_move_stays_without_its_job() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     w.uploaded().await;
     let id = w.move_id();
     write(&w.folder.join("later.txt"), "after the move\n");
     git(&w.folder, &["add", "later.txt"]);
     git(&w.folder, &["commit", "-qm", "after the move"]);
-    // Another try would wait longer than the settle below allows.
-    let mut ctx = clone_ctx(&w.src.ctx);
-    ctx.timing.cleanup_backoff = Duration::from_secs(60);
-    let ctx = Arc::new(ctx);
-    source::finish(&ctx, &id).unwrap();
-    let rec = settle_ctx(&ctx, &id).await;
-    assert_eq!(rec.step, MoveStep::Done);
-    let detail = rec.detail.unwrap();
-    assert!(
-        detail.starts_with("the session's old copy here is kept: ")
-            && detail.contains("worktree changed after the move")
-            && detail.ends_with(&format!(
-                "; its old folder has changes since the move: commit or clean them, then \
-                 remove it by hand (claude rm {} on laptop)",
-                w.job
-            )),
-        "{detail}"
-    );
-    assert_eq!(detail.matches("by hand").count(), 1, "{detail}");
-    // The report the server reads carries the note.
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert_only_folder_stays(&w, &rec, "it changed after the move (its HEAD moved)");
+    assert!(w.folder.join("later.txt").is_file());
+    // The report the server reads carries the note, and holds nothing for an old copy.
     let p = w
         .src
         .ctx
@@ -1478,17 +1506,36 @@ async fn a_worktree_changed_after_the_move_keeps_its_job() {
         .into_iter()
         .find(|p| p.move_id == id)
         .unwrap();
-    assert_eq!(p.step, MoveStep::Done);
-    assert_eq!(p.detail.as_deref(), Some(detail.as_str()));
-    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
-    assert!(w.src.cfg.join("jobs").join(&w.job).is_dir());
-    assert!(w.folder.join("later.txt").is_file());
-    // The moved work is kept all the same.
+    assert_eq!((p.step, p.kept), (MoveStep::Done, false));
+    assert_eq!(p.detail, rec.detail);
+    // The moved work is kept all the same; no way back into a folder that went on.
     assert!(rec.ref_name.unwrap().starts_with("refs/pooltime/moved/"));
-    // Nothing another try could change: given up at once, the session kept marked.
-    assert!(rec.kept && p.kept);
-    assert!(!detail.contains("try 1"), "{detail}");
-    assert_eq!(lock::moving_to(&w.sid).as_deref(), Some("mini-1"));
+    assert_eq!(
+        home::get(&w.src.ctx.state_dir, &w.sid, rec.profile.as_deref()),
+        None
+    );
+}
+
+/// The kept folder outlives a job that can't be removed at first: each try finds it locked.
+#[tokio::test]
+async fn a_worktree_that_stays_does_so_when_its_job_goes_only_later() {
+    let w = World::new(true, false, Duration::from_secs(20)).await;
+    write(&w.folder.join("target/notes.md"), "a note\n");
+    w.uploaded().await;
+    let id = w.move_id();
+    std::fs::write(w.src.fake.join("fail-rm"), "").unwrap();
+    source::finish(&w.src.ctx, &id).unwrap();
+    let rec = w.src.settle(&id).await;
+    assert!(rec.kept, "{:?}", rec.detail);
+    // `claude rm` by hand, as the row says to: the folder is still safe.
+    std::fs::remove_file(w.src.fake.join("fail-rm")).unwrap();
+    w.src.ctx.profiles[0]
+        .cli
+        .remove_discarding(&w.job)
+        .await
+        .unwrap();
+    assert!(!w.src.cfg.join("jobs").join(&w.job).exists());
+    assert!(w.folder.join("target/notes.md").is_file());
     lock::clear_moving(&w.sid);
 }
 
@@ -1546,7 +1593,7 @@ async fn go_counts_a_started_job_when_the_resume_errs() {
 }
 
 #[tokio::test]
-async fn files_the_target_cannot_get_back_keep_the_worktree_saying_so_once() {
+async fn files_the_target_cannot_get_back_keep_the_worktree_without_its_job() {
     let w = World::new(true, false, Duration::from_secs(20)).await;
     write(&w.folder.join(".pooltime/move"), "-notes/private/\n");
     write(&w.folder.join("notes/private/secret.md"), "mine\n");
@@ -1554,22 +1601,23 @@ async fn files_the_target_cannot_get_back_keep_the_worktree_saying_so_once() {
     let id = w.move_id();
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Done);
-    let detail = rec.detail.unwrap();
-    assert_eq!(
-        detail,
-        format!(
-            "the session's old copy here is kept: the session's worktree holds files the move \
-             did not carry (1: secrets, notes in build output, or what .pooltime/move \
-             leaves); keep what you need of them, then remove it by hand (claude rm {} on laptop)",
-            w.job
-        )
+    assert_only_folder_stays(
+        &w,
+        &rec,
+        "it holds files the move did not carry (1: secrets, notes in build output, or what \
+         .pooltime/move leaves)",
     );
-    assert!(rec.kept);
     assert!(w.folder.join("notes/private/secret.md").is_file());
     // Nothing is copied aside any more.
     assert!(!w.src.ctx.file(&id, "left").exists());
-    lock::clear_moving(&w.sid);
+    // As the session left it: a move back can return it there.
+    let h = home::get(&w.src.ctx.state_dir, &w.sid, rec.profile.as_deref()).expect("a home record");
+    assert_eq!(h.home.top, w.folder);
+    // Back there, the folder is the session's own again: no longer locked.
+    super::git::unlock_left(&h.home.top).unwrap();
+    super::git::unlock_left(&h.home.top).unwrap();
+    let list = git(&w.repo, &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked"), "{list}");
 }
 
 #[tokio::test]
@@ -1589,15 +1637,13 @@ async fn a_note_in_build_output_keeps_the_worktree_never_lost_with_it() {
         .any(|s| s.path == "target/notes.md"));
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Done);
-    assert!(rec.kept);
-    assert!(rec
-        .detail
-        .as_deref()
-        .is_some_and(|d| d.contains("the session's worktree holds files the move did not carry")));
+    assert_only_folder_stays(
+        &w,
+        &rec,
+        "it holds files the move did not carry (1: secrets, notes in build output, or what \
+         .pooltime/move leaves)",
+    );
     assert!(w.folder.join("target/notes.md").is_file());
-    assert!(!w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
-    lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
@@ -1613,20 +1659,17 @@ async fn a_move_an_older_version_packed_keeps_its_worktree_at_cleanup() {
     .unwrap();
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Done, "{:?}", rec.error);
-    assert!(rec.kept);
+    assert_only_folder_stays(
+        &w,
+        &rec,
+        "an older pooltime made the move, so what it left there is not known",
+    );
+    // What may not go in a commit is not known either: no way back into it.
     assert_eq!(
-        rec.detail.unwrap(),
-        format!(
-            "the session's old copy here is kept: an older pooltime made the move, so what it \
-             left in the session's worktree is not known; keep what you need of it, then \
-             remove it by hand (claude rm {} on laptop)",
-            w.job
-        )
+        home::get(&w.src.ctx.state_dir, &w.sid, rec.profile.as_deref()),
+        None
     );
     assert!(w.folder.join("notes/plan.md").is_file());
-    assert!(!w.src.calls().iter().any(|c| *c == format!("rm {}", w.job)));
-    lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
@@ -1816,18 +1859,8 @@ async fn a_whole_tree_move_keeps_a_worktree_with_a_checkout_in_its_build_output(
     let id = w.move_id();
     source::finish(&w.src.ctx, &id).unwrap();
     let rec = w.src.settle(&id).await;
-    assert_eq!(rec.step, MoveStep::Done);
-    assert!(
-        rec.detail
-            .as_deref()
-            .is_some_and(|d| d.contains("the session's worktree holds another checkout (1)")),
-        "{:?}",
-        rec.detail
-    );
-    assert!(rec.kept);
-    assert!(!w.src.calls().iter().any(|c| c.starts_with("rm")));
+    assert_only_folder_stays(&w, &rec, "it holds another checkout (1)");
     assert!(inner.join("wip.txt").is_file());
-    lock::clear_moving(&w.sid);
 }
 
 #[tokio::test]
@@ -3929,12 +3962,11 @@ async fn a_checkout_env_file_never_travels_and_its_keys_come_from_deploy() {
         done.error,
         done.detail
     );
-    assert!(done.kept);
+    assert!(!done.kept);
     assert!(
         done.detail
             .as_deref()
-            .is_some_and(|d| d
-                .contains("the session's worktree holds files the move did not carry (1: secrets")),
+            .is_some_and(|d| d.contains("it holds files the move did not carry (1: secrets")),
         "{:?}",
         done.detail
     );
