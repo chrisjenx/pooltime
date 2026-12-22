@@ -1752,7 +1752,8 @@ file in the checkout. Deploy's keys are shared by name, so before the session is
 the source reads Deploy itself: every key of every such env file must be there with the same
 value as here. A key that is missing or different refuses the move up front, naming the files
 and keys (never a value): save them in Deploy as they are here (`pooltime secrets add Deploy
---env <file>:<keys>` in the session's checkout), or add a line `-<file>` to `.pooltime/move`
+--env <file>:<keys>` in the session's checkout; it adds the missing ones, and exits 1 naming those
+Deploy holds with a different value, which you change in Bitwarden), or add a line `-<file>` to `.pooltime/move`
 at the checkout's top to move without it (it stays on the source, listed). `--check` lists those env files and keys.
 
 The check measures what would go against the target's free disk and the transport's limit; when

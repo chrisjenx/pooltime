@@ -102,8 +102,13 @@ Decide wording and other edits to instruction files yourself and say what you de
   - Anything else (a file on another machine, a key file, a value of several lines): never copy it
     between machines. List the file and names for the user to add in Bitwarden themselves.
 
-  Read what `add` answers for each name. "with a different value" means Bitwarden kept its old one:
-  the file may hold the only copy of the newer value, so leave it and tell the user. For the rest,
+  Read what `add` answers for each name; it exits 1 when it left any out, after adding the rest.
+  "added", or "already; left as it is" with nothing of a different value: it is there. "with a
+  different value" means Bitwarden kept its old one, and "was not added" that an item of that name
+  is in the way (it says why, and how to fix it in Bitwarden): the file may hold the only copy of
+  the value, so leave it and tell the user what `add` said. "bytes long, over the ..." means it is
+  too long for Bitwarden, and nothing in that command was added: run it again without that name,
+  leave the file and tell the user. For the keys that are there,
   rewrite what used the file to `pooltime secrets run <collection> [--only NAME,...] -- <cmd>` and
   test that with a harmless read-only command, never a deploy (none: ask the user). Only once the
   key is confirmed there and works, ask whether to delete the copy on disk.
