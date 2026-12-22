@@ -632,6 +632,34 @@ fn is_wrapper(argv: &[String]) -> bool {
     basename(program) != "claude"
 }
 
+/// Fail when the command is a wrapper and nothing says which folder it is to use: an Assistant run
+/// reads its profile's settings itself, and a wrapper may well run Claude Code in another one.
+pub(super) fn assistant_folder(cfg: &AgentConfig) -> anyhow::Result<()> {
+    let given = cfg.claude_config_dir.is_some()
+        || !cfg.claude_profiles.is_empty()
+        || super::config::prefix_config_dir(&cfg.claude).is_some();
+    if !given && is_wrapper(&cfg.claude) {
+        bail!(
+            "the claude command is a wrapper, so the agent can't tell which Claude Code folder it \
+             uses: name the folder with `pooltime agent set --claude-config-dir DIR`"
+        );
+    }
+    Ok(())
+}
+
+/// Whether `argv` could run Claude Code in another folder than `CLAUDE_CONFIG_DIR` says: a wrapper,
+/// or a program that is a script or isn't found, whatever its name.
+pub(super) fn may_pick_folder(argv: &[String]) -> bool {
+    use std::io::Read;
+    let script = |p: &Path| {
+        let mut start = [0; 2];
+        std::fs::File::open(p)
+            .and_then(|mut f| f.read_exact(&mut start))
+            .map_or(true, |()| start == *b"#!")
+    };
+    is_wrapper(argv) || super::update::resolve_program(argv).is_none_or(|p| script(&p))
+}
+
 fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| {
         !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -659,7 +687,7 @@ pub(crate) mod fake {
 printf '%s|%s|%s\n' "${CLAUDE_CONFIG_DIR-<unset>}" "$PWD" "$*" >> "$FAKE_LOG"
 case "$1" in
   --version) echo "2.1.99 (Claude Code)" ;;
-  agents) cat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || echo '[]' ;;
+  agents) cat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || { : > "$CLAUDE_CONFIG_DIR/.claude.json"; echo '[]'; } ;;
   -p) cat "$CLAUDE_CONFIG_DIR/judge-out.json" 2>/dev/null ;;
   --bg)
     job=$(cat "$CLAUDE_CONFIG_DIR/bg-job" 2>/dev/null || echo ffff6666)
@@ -982,6 +1010,33 @@ mod tests {
         assert!(err.contains("wrapper"), "{err}");
         base.argv = vec!["env".into(), "X=1".into(), "my-claude".into()];
         assert!(ProfileSet::new(&cfg, &base, &f.home()).is_err());
+    }
+
+    #[test]
+    fn the_assistant_needs_a_wrappers_folder_named() {
+        let f = FakeProfiles::new(&[".claude-a"]);
+        let mut cfg = f.cfg();
+        cfg.claude_profiles.clear();
+        let words = |c: &str| c.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for (claude, wrapper) in [
+            ("claude", false),
+            ("env X=1 /opt/claude", false),
+            ("env CLAUDE_CONFIG_DIR=/a my-wrapper", false),
+            ("my-wrapper", true),
+            ("sh /opt/claude", true),
+            ("env -u NAME X=1 claude", true),
+        ] {
+            cfg.claude = words(claude);
+            cfg.claude_config_dir = None;
+            let said = assistant_folder(&cfg).err().map(|e| e.to_string());
+            assert_eq!(
+                said.is_some_and(|e| e.contains("--claude-config-dir")),
+                wrapper,
+                "{claude}"
+            );
+            cfg.claude_config_dir = Some("/a".into());
+            assert!(assistant_folder(&cfg).is_ok(), "{claude}");
+        }
     }
 
     #[test]

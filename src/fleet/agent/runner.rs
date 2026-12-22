@@ -3467,6 +3467,12 @@ async fn handle(
     profiles: &ProfileSet,
     command: &Command,
 ) -> anyhow::Result<CommandResult> {
+    if matches!(
+        command,
+        Command::Judge { .. } | Command::Compare { .. } | Command::Summarise { .. }
+    ) {
+        super::profiles::assistant_folder(cfg)?;
+    }
     let routed = match session_of(command) {
         Some(sid) => Some(profiles.route(sid).await?),
         None => None,
@@ -4948,6 +4954,40 @@ esac
             let other = t.f.dir(0).to_string_lossy().into_owned();
             assert!(b[0].args.contains(&format!("--add-dir {own}/projects")));
             assert!(!b[0].args.contains(&other), "A's memory is never named");
+        }
+
+        #[tokio::test]
+        async fn a_wrapper_whose_folder_isnt_named_runs_nothing_for_the_assistant() {
+            let mut t = two();
+            std::fs::write(t.f.dir(1).join("judge-out.json"), VERDICT).unwrap();
+            t.cfg.claude_profiles.clear();
+            t.cfg.claude = vec!["my-wrapper".into()];
+            let profile = t.set.all()[1].id.clone();
+            for cmd in [
+                judge_cmd(SB),
+                Command::Compare {
+                    session_id: SB.into(),
+                    question: "q".into(),
+                    owner_text: "a".into(),
+                    would_text: "b".into(),
+                    model: None,
+                    timeout_secs: None,
+                },
+                Command::Summarise {
+                    profile,
+                    project: "acme/shop-app".into(),
+                    input: Default::default(),
+                    model: None,
+                    timeout_secs: None,
+                },
+            ] {
+                let e = handle(&t.cfg, &t.set, &cmd).await.unwrap_err();
+                assert!(e.to_string().contains("--claude-config-dir"), "{e}");
+            }
+            assert!(!t.f.calls().iter().any(|c| c.args.starts_with("-p ")));
+            // Once it is named, they run.
+            t.cfg.claude_config_dir = Some(t.f.dir(1));
+            assert!(handle(&t.cfg, &t.set, &judge_cmd(SB)).await.unwrap().ok);
         }
 
         #[tokio::test]
