@@ -55,6 +55,7 @@ impl Fix {
         TempFolders {
             roots: vec![self.root.clone()],
             min_age: 7 * DAY,
+            repo_age: Some(30 * DAY),
             keep: vec![],
             probe,
             plan_for: Duration::from_secs(60),
@@ -705,6 +706,7 @@ fn a_pass_reports_by_default_and_deletes_only_when_told_to() {
                 mode,
                 roots: vec![f.root.clone()],
                 min_age: 7 * DAY,
+                repo_age: None,
                 keep: vec![],
             }),
             ..Extras::default()
@@ -853,6 +855,7 @@ fn another_users_files_and_other_devices_stay() {
     let look = |uid, dev| Look {
         now: f.now,
         min_age: 7 * DAY,
+        repo_age: None,
         uid,
         dev,
         open: &open,
@@ -909,12 +912,26 @@ fn setup_follows_the_machine_and_its_settings() {
     );
     cfg.repos.insert("app".into(), "/tmp/app".into());
     let setup = |cfg: &AgentConfig| super::setup(cfg, Some(home), vec!["/tmp/p".into()], state);
-    cfg.location = Some(Local);
+    for at in [None, Some(Local), Some(Remote)] {
+        cfg.location = at;
+        let s = setup(&cfg).unwrap();
+        assert_eq!(s.mode, CleanupMode::On);
+        assert_eq!((s.min_age, s.repo_age), (7 * DAY, Some(30 * DAY)));
+    }
+    cfg.cleanup.temp_folders = CleanupMode::Off;
     assert_eq!(setup(&cfg), None);
-    cfg.location = Some(Remote);
+    cfg.cleanup.temp_folders = CleanupMode::Report;
+    cfg.cleanup.temp_repo_days = 3;
+    assert_eq!(
+        setup(&cfg).unwrap().repo_age,
+        Some(7 * DAY),
+        "not before the rest"
+    );
+    cfg.cleanup.temp_repo_days = 0;
     cfg.cleanup.temp_days = 0;
     let s = setup(&cfg).unwrap();
     assert_eq!(s.mode, CleanupMode::Report);
+    assert_eq!(s.repo_age, None, "0 keeps them");
     assert_eq!(s.min_age, DAY, "never less than a day");
     for p in ["/tmp/p", "/tmp/app", "/home/user", "/home/user/.pooltime"] {
         assert!(s.keep.contains(&PathBuf::from(p)), "{p}: {:?}", s.keep);
@@ -1039,4 +1056,119 @@ fn a_mount_only_a_sandbox_sees_counts() {
     let seen = mounts_seen(own, [&sandbox.to_owned()], Path::new("/tmp")).unwrap();
     assert!(in_mounts(&seen, Path::new("/tmp"), OsStr::new("foo")));
     assert!(!in_mounts(&seen, Path::new("/tmp"), OsStr::new("bar")));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=user@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{args:?}: {ok:?}");
+}
+
+/// Repositories git made: `name/repo`, with one commit.
+fn repo(f: &Fix, name: &str) -> PathBuf {
+    let dir = f
+        .file(&format!("{name}/repo/a.txt"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "one"]);
+    dir
+}
+
+#[test]
+fn a_repository_with_no_remote_goes_after_its_own_longer_wait() {
+    let mut f = Fix::new();
+    let start = SystemTime::now();
+    repo(&f, "plain-repo");
+    fs::create_dir(f.root.join("bare-repo")).unwrap();
+    git(&f.root.join("bare-repo"), &["init", "-q", "--bare"]);
+    let ds = f.clean();
+    for n in ["plain-repo", "bare-repo"] {
+        kept(&ds, n, "git repository changed in the last 30 days");
+    }
+    // Kept for good when so set.
+    f.now = start + 40 * DAY;
+    let mut c = f.cleaner(&open_files::sample);
+    c.repo_age = None;
+    let ds = f.run(&c, CleanupMode::On, &quiet());
+    kept(&ds, "plain-repo", "git");
+    // Looking at them is not using them.
+    for _ in 0..2 {
+        let c = f.cleaner(&open_files::sample);
+        let ds = f.run(&c, CleanupMode::Report, &quiet());
+        assert_eq!(of(&ds, "plain-repo").0, Action::WouldRemove);
+    }
+    let ds = f.clean();
+    for n in ["plain-repo", "bare-repo"] {
+        assert_eq!(of(&ds, n).0, Action::Removed, "{ds:?}");
+    }
+}
+
+#[test]
+fn our_own_reading_of_a_repositorys_config_is_not_use() {
+    let mut f = Fix::new();
+    let dir = repo(&f, "plain-repo");
+    f.now = SystemTime::now() + 40 * DAY;
+    let config = dir.join(".git/config");
+    let read = filetime::FileTime::from_system_time(f.now);
+    filetime::set_file_atime(&config, read).unwrap();
+    assert_eq!(of(&f.clean(), "plain-repo").0, Action::Removed);
+    // Anything else read there is.
+    let dir = repo(&f, "read-repo");
+    filetime::set_file_atime(dir.join(".git/HEAD"), read).unwrap();
+    kept(&f.clean(), "read-repo", "changed in the last 7");
+}
+
+#[test]
+fn a_repository_others_may_depend_on_or_with_a_remote_stays() {
+    let mut f = Fix::new();
+    git(
+        &repo(&f, "remote-repo"),
+        &["remote", "add", "origin", "https://example.com/a.git"],
+    );
+    git(
+        &repo(&f, "local-remote"),
+        &["remote", "add", "origin", "/srv/a.git"],
+    );
+    git(
+        &repo(&f, "included"),
+        &["config", "include.path", "/etc/more"],
+    );
+    let main = repo(&f, "has-worktree");
+    let wt = f.root.join("is-worktree");
+    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    let odd = repo(&f, "no-config");
+    fs::remove_file(odd.join(".git/config")).unwrap();
+    let linked = repo(&f, "linked-config");
+    let config = linked.join(".git/config");
+    fs::rename(&config, f.outside.join("config")).unwrap();
+    symlink(f.outside.join("config"), &config).unwrap();
+    // One repository of two has a remote.
+    repo(&f, "two-repos");
+    let second = f
+        .file("two-repos/other/a.txt")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    git(&second, &["init", "-q"]);
+    git(
+        &second,
+        &["remote", "add", "up", "https://example.com/b.git"],
+    );
+    fs::create_dir_all(f.root.join("jj-repo/.jj")).unwrap();
+    f.now = SystemTime::now() + 400 * DAY;
+    let before = f.names();
+    let ds = f.clean();
+    for n in &before {
+        kept(&ds, n, "git");
+    }
+    assert_eq!(f.names(), before);
 }
