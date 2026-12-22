@@ -3309,7 +3309,8 @@ Whatever can't be told keeps it, and a failed or incomplete list of processes or
 everything. Some uses can't be seen: another user's process (root's too) that has a file of this
 user open without naming it, a program that only remembers a path, and one that only reads a file
 now and then and closes it again (`git log` in a repository, say), and a repository elsewhere that
-borrows this one's objects (`git clone --shared`); on macOS also a folder given to a container or
+borrows this one's objects (`git clone --shared`) or keeps
+its files elsewhere while its own folder here is named `.git` (`git init --separate-git-dir`); on macOS also a folder given to a container or
 virtual machine, on Linux one that only backs an overlay or a loop device. On
 Linux the few processes the kernel hides from their own user
 (`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over (`sshd` may be
