@@ -113,6 +113,8 @@ pub struct Settings {
     pub relay_url_hint: Option<String>,
     /// Machines' inference being relayed now (answers included), so stopping waits for it.
     pub relays_in_flight: InFlight,
+    /// Port tunnels, attach streams and SSH connections being paired or open.
+    pub pairings: tunnel::Pairings,
 }
 
 /// The default server URL and trust a join code made by the server itself carries, the same
@@ -259,6 +261,7 @@ impl Default for Settings {
             relay_hosts: Vec::new(),
             relay_url_hint: None,
             relays_in_flight: InFlight::default(),
+            pairings: tunnel::Pairings::default(),
         }
     }
 }
@@ -365,8 +368,6 @@ pub struct FleetState {
     pub push: push::Push,
     /// Whether the owner is at a view ([`push::presence`]): pushes wait while they are.
     pub presence: push::presence::Presence,
-    /// Port tunnels being paired or open.
-    tunnels: Mutex<tunnel::Tunnels>,
     /// Files views upload for sessions' machines; `None` when this server takes none.
     pub uploads: Option<uploads::Uploads>,
     /// The supervising assistant; `None` when it is off.
@@ -555,7 +556,6 @@ impl FleetState {
             settings,
             changed: watch::channel(0).0,
             transcripts: Default::default(),
-            tunnels: Default::default(),
             weights_file: Mutex::new(weights_file),
             weight_store,
             automated,
@@ -759,37 +759,25 @@ impl FleetState {
     /// Close port tunnels, attach streams and SSH connections whose machine or asker lost its
     /// token (`pooltime server revoke`), on both sides. How many.
     pub fn close_revoked_pairings(&self) -> usize {
-        let names = |role| self.auth.active_names(role);
-        let (Ok(machines), Ok(admins), Ok(views)) =
-            (names(Role::Machine), names(Role::Admin), names(Role::View))
-        else {
-            tracing::warn!("listing live tokens failed; pairings left open");
-            return 0;
-        };
-        let mut any = views;
-        any.extend(admins.iter().cloned());
-        any.extend(machines.iter().cloned());
-        let live = tunnel::LiveNames {
-            machines,
-            admins,
-            any,
-        };
-        let n = self.tunnels().close_revoked(&live);
-        if n > 0 {
-            tracing::info!(closed = n, "closed connections of revoked tokens");
-        }
-        n
+        self.settings.pairings.close_revoked(&self.auth)
     }
 
-    /// Check for revoked machines now and then. Needs a tokio runtime.
+    /// Check for revoked machines now and then. Needs a tokio runtime. What is joined may outlast
+    /// this state ([`tunnel::Pairings`]): its tokens are checked until the last one ends.
     pub fn start_revoked_sweeps(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        let (pairings, auth) = (self.settings.pairings.clone(), self.auth.clone());
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(REVOKED_SWEEP).await;
-                let Some(state) = weak.upgrade() else { return };
-                state.forget_revoked();
-                state.close_revoked_pairings();
+                match weak.upgrade() {
+                    Some(state) => {
+                        state.forget_revoked();
+                    }
+                    None if pairings.lock().is_empty() => return,
+                    None => {}
+                }
+                pairings.close_revoked(&auth);
             }
         });
     }
@@ -884,7 +872,7 @@ impl FleetState {
     }
 
     fn tunnels(&self) -> MutexGuard<'_, tunnel::Tunnels> {
-        self.tunnels.lock().unwrap_or_else(|e| e.into_inner())
+        self.settings.pairings.lock()
     }
 
     /// Port tunnels being paired or open.
@@ -1177,6 +1165,8 @@ pub struct Pool {
 const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
 const REVOKED_SWEEP: Duration = Duration::from_secs(15);
+/// How often a server that handed off looks whether its connections have ended.
+const LINGER_POLL: Duration = Duration::from_millis(500);
 /// How often a running server checks whether the owner's cool-off at the views ran out.
 const PRESENCE_TICK: Duration = Duration::from_secs(1);
 /// How often a running server deletes expired uploads and move packs.
@@ -1246,6 +1236,8 @@ pub struct Hosted {
     tls: Arc<rustls::ServerConfig>,
     settings: Settings,
     pool: Arc<std::sync::OnceLock<Pool>>,
+    /// Set to true by [`Hosted::linger`]: requests still being served end.
+    ended: Arc<watch::Sender<bool>>,
 }
 
 impl Hosted {
@@ -1303,6 +1295,7 @@ impl Hosted {
                 ..Settings::default()
             },
             pool: Arc::default(),
+            ended: Arc::new(watch::channel(false).0),
         })
     }
 
@@ -1328,6 +1321,28 @@ impl Hosted {
     /// Machines' inference relayed now: stopping waits for it ([`InFlight::idle`]).
     pub fn relays_in_flight(&self) -> InFlight {
         self.settings.relays_in_flight.clone()
+    }
+
+    /// Port tunnels, attach streams and SSH connections being paired or open.
+    pub fn pairings(&self) -> &tunnel::Pairings {
+        &self.settings.pairings
+    }
+
+    /// After [`Hosted::run`]'s task was dropped for a newer generation: end the requests still
+    /// open here (event streams, polls: their clients open them again on that generation) and
+    /// with them this server's state and its background loops, but carry the SSH connections
+    /// and port tunnels already joined until the last one ends, or for `max`. A revoked token
+    /// still closes its own ([`FleetState::start_revoked_sweeps`]). How many are cut at `max`.
+    pub async fn linger(&self, max: Duration) -> usize {
+        self.ended.send_replace(true);
+        let until = tokio::time::Instant::now() + max;
+        loop {
+            let open = self.pairings().carried();
+            if open == 0 || tokio::time::Instant::now() >= until {
+                return open;
+            }
+            tokio::time::sleep(LINGER_POLL).await;
+        }
     }
 
     /// The port the server under `fleet_dir` was last opened on, for join codes' default URL.
@@ -1379,7 +1394,7 @@ impl Hosted {
         if let Some(p) = &state.settings.local_pool {
             tokio::spawn(p.clone().watch());
         }
-        serve(listener, self.tls, router(state)).await
+        serve_until_ended(listener, self.tls, router(state), self.ended.subscribe()).await
     }
 
     /// Bind, retrying while the port is taken (the generation before this one may still hold
@@ -1417,6 +1432,17 @@ pub async fn serve(
     tls: Arc<rustls::ServerConfig>,
     router: axum::Router,
 ) -> std::io::Result<()> {
+    let (_never, ended) = watch::channel(false);
+    serve_until_ended(listener, tls, router, ended).await
+}
+
+/// [`serve`]; once the task is dropped, the requests still open are cut when `ended` turns true.
+async fn serve_until_ended(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    router: axum::Router,
+    ended: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let acceptor = TlsAcceptor::from(tls);
     // Dropped with this loop (the pool's daemon hands off to a newer generation, or stops):
     // every open connection then finishes what it is serving and takes no new request, so a
@@ -1439,6 +1465,7 @@ pub async fn serve(
         let acceptor = acceptor.clone();
         let service = TowerToHyperService::new(router.clone());
         let mut closing = closing.clone();
+        let mut ended = ended.clone();
         tokio::spawn(async move {
             let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
@@ -1455,7 +1482,14 @@ pub async fn serve(
                 // Only ever an error: the sender is never used, only dropped.
                 _ = closing.changed() => conn.as_mut().graceful_shutdown(),
             }
-            let _ = conn.await;
+            tokio::select! {
+                _ = conn => {}
+                () = async {
+                    if ended.wait_for(|e| *e).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
         });
     }
 }
@@ -1476,6 +1510,129 @@ mod tests {
         assert!(!tcp.nodelay().unwrap());
         accept_tuned(&tcp);
         assert!(tcp.nodelay().unwrap());
+    }
+
+    /// A pool generation that handed off: its open requests end, and with them its state and
+    /// every loop that acts for the fleet, while it waits for what it carries.
+    #[tokio::test]
+    async fn a_lingering_server_ends_its_requests_and_keeps_no_state() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hosted = Hosted::open(
+            dir.path(),
+            &FleetCfg {
+                bind: "127.0.0.1".parse().unwrap(),
+                port: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(hosted.clone().serve_on(listener));
+        let pem = std::fs::read_to_string(dir.path().join("tls/cert.pem")).unwrap();
+        let token = hosted.auth.issue_internal("v:test", Role::View).unwrap();
+        let mut events = tls::pinned_client(&pem)
+            .unwrap()
+            .get(format!("https://{addr}/fleet/v1/events"))
+            .header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+            )
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes_stream();
+        events.next().await.unwrap().unwrap();
+        let pairings = hosted.pairings().clone();
+        // A real tunnel, joined through the server: what the generation carries.
+        let machine = hosted.auth.issue_internal("m:test", Role::Machine).unwrap();
+        let report = crate::fleet::proto::MachineReport {
+            machine: "m:test".into(),
+            capabilities: vec!["tunnel".into()],
+            ..Default::default()
+        };
+        tls::pinned_client(&pem)
+            .unwrap()
+            .post(format!("https://{addr}/fleet/v1/report"))
+            .header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION.to_string(),
+            )
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&report).unwrap())
+            .bearer_auth(&machine)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let port = tunnel::Kind::Port {
+            port: 5173,
+            any_port: false,
+        };
+        let id = pairings
+            .lock()
+            .grant("v:test", "m:test", port, Instant::now())
+            .unwrap();
+        let dial = |token: &str, half: &str| {
+            let cert = dir.path().join("tls/cert.pem");
+            let url = format!("https://{addr}");
+            let dialer =
+                crate::fleet::tunnel::client::Dialer::new(&url, tls::Trust::Pinned, &cert, token)
+                    .unwrap();
+            let path = format!("/fleet/v1/tunnels/{id}/{half}");
+            async move { dialer.dial(&path).await.unwrap() }
+        };
+        let mut view = dial(&token, "view").await;
+        let mut agent = dial(&machine, "agent").await;
+        let join = |kind| {
+            let mut t = pairings.lock();
+            let id = t.grant("v", "m", kind, Instant::now()).unwrap();
+            t.claim_view(&id, "v", Instant::now()).unwrap();
+            t.claim_agent(&id, "m").unwrap();
+            id
+        };
+        join(tunnel::Kind::Attach);
+        assert_eq!(pairings.carried(), 1, "an attach stream is not waited for");
+
+        // Handed off: the task is dropped, and the event stream stays open...
+        serving.abort();
+        let _ = serving.await;
+        let open = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(Ok(_)) = events.next().await {}
+        });
+        assert!(open.await.is_err(), "a request being served is not cut yet");
+        // ...until the generation lingers. (The state holds a copy of `pool`.)
+        let pool = hosted.pool.clone();
+        assert_eq!(Arc::strong_count(&pool), 3);
+        let lingering = tokio::spawn(async move { hosted.linger(Duration::from_secs(60)).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(_)) = events.next().await {}
+        })
+        .await
+        .expect("the event stream ends, so its view opens it on the next generation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&pool) > 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("nothing keeps the old generation's state");
+        assert!(!lingering.is_finished());
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        view.send(Message::Binary(b"still".to_vec().into()))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), agent.next());
+        let got = got.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.into_data().as_ref(), b"still");
+        drop((view, agent));
+        assert_eq!(lingering.await.unwrap(), 0);
     }
 
     fn machine(state: &FleetState, caps: &[&str]) {

@@ -107,6 +107,7 @@ fn placement() -> Placement {
 
 fn snapshot() -> Snapshot {
     let mini1 = MachineInfo {
+        ssh_open: None,
         update: None,
         location: None,
         name: "mini-1".into(),

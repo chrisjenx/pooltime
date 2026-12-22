@@ -69,6 +69,7 @@ pub fn build(
         } else {
             Vec::new()
         },
+        ssh_open: None,
     }
 }
 
@@ -231,6 +232,8 @@ fn same_ignoring_jitter(a: &MachineReport, b: &MachineReport) -> bool {
         peers_rev,
         ssh_host_key,
         ssh_allow_from,
+        // The next heartbeat says it soon enough.
+        ssh_open: _,
     } = a;
     *protocol == b.protocol
         && *machine == b.machine

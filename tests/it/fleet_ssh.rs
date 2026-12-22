@@ -433,6 +433,21 @@ async fn a_dropped_client_or_a_revoked_token_ends_the_remote_command() {
     let mut child = procs::spawn(&mut ssh);
     let pid = pid_in(&pidfile).await;
     assert!(alive(pid));
+    // The agent reports it, for `pooltime fleet update` to say what it would cut.
+    let view = r.f.join(Role::View, "phone").await;
+    crate::support::eventually("the open connection is reported", || async {
+        let v: Value =
+            r.f.req("GET", "/fleet/v1/sessions", Some(&view), None)
+                .await
+                .json()
+                .await
+                .unwrap();
+        let machines = v["machines"].as_array().unwrap();
+        machines
+            .iter()
+            .any(|m| m["name"] == "mini" && m["ssh_open"] == 1)
+    })
+    .await;
     r.f.auth.auth.revoke("laptop").unwrap();
     assert_eq!(r.f.auth.close_revoked_pairings(), 1);
     ends("the remote command ends once its asker is revoked", pid).await;

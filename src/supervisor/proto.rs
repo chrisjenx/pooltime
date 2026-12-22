@@ -34,6 +34,11 @@ pub enum FromWorker {
     Ready { version: String },
     /// Background tasks stopped after a [`ToWorker::Handoff`].
     Released,
+    /// Drained after a [`ToWorker::Handoff`], every write on disk, and staying only for the
+    /// connections its fleet server still carries. Said again every minute: a supervisor being
+    /// replaced in place may miss one. One that doesn't know it kills the worker at the drain's
+    /// limit.
+    Lingering,
 }
 
 impl ToWorker {
@@ -62,6 +67,7 @@ impl FromWorker {
         match self {
             FromWorker::Ready { version } => format!("ready {version}\n"),
             FromWorker::Released => "released\n".into(),
+            FromWorker::Lingering => "lingering\n".into(),
         }
     }
 
@@ -75,6 +81,7 @@ impl FromWorker {
                 version: String::new(),
             }),
             None if line == "released" => Some(FromWorker::Released),
+            None if line == "lingering" => Some(FromWorker::Lingering),
             _ => None,
         }
     }
@@ -92,6 +99,10 @@ pub struct SupervisorState {
     /// Older generations still finishing their requests.
     #[serde(default)]
     pub draining: Vec<u32>,
+    /// Those of `draining` with no request left, which stay for the SSH connections and port
+    /// tunnels their fleet server still carries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lingering: Vec<u32>,
     /// Restarts (`SIGHUP`) finished so far, successful or not: `service restart` waits for this
     /// to go up.
     #[serde(default)]
@@ -198,6 +209,7 @@ mod tests {
                 version: "1.2.3".into(),
             },
             FromWorker::Released,
+            FromWorker::Lingering,
         ] {
             assert_eq!(FromWorker::parse(&m.line()), Some(m));
         }
@@ -225,6 +237,7 @@ mod tests {
             worker_pid: Some(7),
             worker_version: Some("1.0.1".into()),
             draining: vec![6],
+            lingering: vec![6],
             restarts: 1,
             restarting: false,
             last_restart: Some(RestartResult {
