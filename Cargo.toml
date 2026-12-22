@@ -29,6 +29,8 @@ humantime-serde = "1.1.1"
 libc = "0.2"
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }
+# Already in the tree under tempfile; the temporary folder cleaner works through folder handles.
+rustix = { version = "1.1.6", features = ["fs"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "arbitrary_precision", "raw_value"] }

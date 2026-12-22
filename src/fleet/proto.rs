@@ -936,6 +936,10 @@ pub struct MachineReport {
     /// admin's view. The agent enforces it; the server refuses early with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ssh_allow_from: Vec<String>,
+    /// SSH connections the agent serves now (`pooltime ssh`), which its restart ends. `None`
+    /// from older agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_open: Option<u32>,
 }
 
 /// One live session a machine exports as a peer (its socket path never leaves the machine).
@@ -1086,6 +1090,9 @@ pub struct MachineInfo {
     /// [`MachineReport::update`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<MachineUpdate>,
+    /// [`MachineReport::ssh_open`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_open: Option<u32>,
 }
 
 /// Everything a view shows: machines (offline ones included) and the sessions of online ones.
@@ -2478,6 +2485,10 @@ pub struct ServerUpdate {
     /// Why, for `blocked` and `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// This server's restart keeps open SSH connections and port tunnels (it runs in a
+    /// supervised pool). False from older servers, whose restart cuts them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_ssh: bool,
 }
 
 /// One self-update of the server's host, as `self-update.json` keeps it.
@@ -4633,6 +4644,7 @@ mod tests {
             peers_rev: None,
             ssh_host_key: Some("ssh-ed25519 AAAAC3NzaFake".into()),
             ssh_allow_from: vec!["laptop".into()],
+            ssh_open: Some(1),
             protocol: PROTOCOL_VERSION,
             machine: "mini-1".into(),
             host: "mini-1.local".into(),

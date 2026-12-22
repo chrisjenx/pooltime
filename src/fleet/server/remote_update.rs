@@ -156,6 +156,7 @@ impl RemoteUpdate {
             nudge_ms: self.nudge_ms(now_ms),
             action: None,
             reason: None,
+            keeps_ssh: false,
         }
     }
 

@@ -92,6 +92,7 @@ impl FakeApi {
 fn machine(name: &str, online: bool, repos: &[&str], profiles: &[&str]) -> MachineInfo {
     MachineInfo {
         update: None,
+        ssh_open: None,
         name: name.into(),
         host: format!("{name}.example.lan"),
         user: "me".into(),

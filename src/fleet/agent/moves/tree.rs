@@ -1368,7 +1368,11 @@ pub fn deploy_refusal(
                     missing = true;
                     "missing"
                 }
-                (Some(a), Some(b)) if a.trim() == b.trim() => continue,
+                (Some(a), Some(b)) if a == b => continue,
+                (Some(a), Some(b)) if a.trim() == b.trim() => {
+                    different = true;
+                    "different, only in the spaces or line endings at its ends"
+                }
                 _ => {
                     different = true;
                     "different"
@@ -2151,6 +2155,21 @@ mod tests {
                 &envs[..1],
                 &deploy(&[("DATABASE_URL", "VALUE-P-FAKE"), ("A", "VALUE-A-FAKE")])
             ),
+            None
+        );
+        // Spaces at a value's ends are part of it, as a command gets it.
+        put(top, "a.env", "A=\" VALUE-A-FAKE\"\n");
+        let spaced = [EnvNeed {
+            path: "a.env".into(),
+            keys: vec!["A".into()],
+        }];
+        let why = deploy_refusal(top, &spaced, &deploy(&[("A", "VALUE-A-FAKE")])).unwrap();
+        assert!(
+            why.contains("A (different, only in the spaces or line endings at its ends)"),
+            "{why}"
+        );
+        assert_eq!(
+            deploy_refusal(top, &spaced, &deploy(&[("A", " VALUE-A-FAKE")])),
             None
         );
         let why = deploy_refusal(top, &envs, &|| anyhow::bail!("no login here")).unwrap();

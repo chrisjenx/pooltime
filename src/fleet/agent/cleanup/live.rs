@@ -151,7 +151,7 @@ fn tail_cwds_within(path: &Path, want: u64) -> Option<Option<Vec<PathBuf>>> {
 /// Whether the project folder name `dir` (under `projects/`) may be the one Claude Code made
 /// for `name` (see [`project_dir_name`]) or a folder inside it. A name longer than
 /// [`MAX_PROJECT_DIR`] was cut and hashed, so its leading characters are all there is to match.
-fn project_dir_matches(dir: &str, name: &str) -> bool {
+pub(super) fn project_dir_matches(dir: &str, name: &str) -> bool {
     if dir == name || dir.starts_with(&format!("{name}-")) {
         return true;
     }

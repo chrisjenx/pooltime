@@ -15,7 +15,8 @@
 //! - **When**: a minute after the agent starts, whenever the target changes, and every hour;
 //!   while a session is running a turn, a command that changes sessions is running, or a
 //!   session is moving (to or from this machine), the update waits (checked every 5 minutes),
-//!   for at most 6 hours.
+//!   for at most 6 hours. So it does while an SSH connection it serves is in use (a copy, a
+//!   build; not a terminal left open: [`Shells::in_use`]), as the restart ends it.
 //! - **Answers streaming through the agent's inference relay** end with the process, so right
 //!   before it re-executes itself (hurried or not) the agent lets them finish, for at most
 //!   [`RELAY_DRAIN`]; new requests wait in the relay meanwhile ([`super::inference`]).
@@ -41,6 +42,7 @@ use crate::fleet::proto::{
 };
 use crate::fleet::server::update::FIRST_FOLLOWING_RELEASE;
 use crate::fleet::server::InFlight;
+use crate::fleet::ssh::host::Shells;
 use crate::version::Version;
 
 /// The first release with fleet mode: an older release (a hotfix of an earlier line) would replace
@@ -112,6 +114,8 @@ pub struct Shared {
     before_downgrade: Mutex<Option<DowngradeHook>>,
     /// Inference requests the agent's relay carries now.
     relayed: InFlight,
+    /// The SSH connections the agent serves (`pooltime ssh`).
+    shells: Shells,
 }
 
 type DowngradeHook = Box<dyn Fn() + Send + Sync>;
@@ -149,6 +153,11 @@ impl Shared {
     /// What the inference relay counts its requests in.
     pub fn relayed(&self) -> &InFlight {
         &self.relayed
+    }
+
+    /// Where the agent's SSH server keeps its connections.
+    pub fn shells(&self) -> &Shells {
+        &self.shells
     }
 
     /// Hold new relayed requests and wait for the running ones, at most [`RELAY_DRAIN`], or
@@ -237,14 +246,26 @@ impl Shared {
             .is_some_and(|(_, at)| at.elapsed() < HURRY_FOR)
     }
 
-    /// Why an update should wait now, if it should; `hurried`: session turns don't count, only
-    /// commands that change sessions and moves.
+    /// Why an update should wait now, if it should; `hurried`: session turns and SSH
+    /// connections don't count, only commands that change sessions and moves.
     pub(crate) fn busy(&self, hurried: bool) -> Option<String> {
-        let turns = if hurried {
-            0
-        } else {
+        self.busy_with(!hurried, !hurried)
+    }
+
+    /// [`Shared::busy`] for `claude update`, which ends no SSH connection.
+    fn busy_running(&self) -> Option<String> {
+        self.busy_with(true, false)
+    }
+
+    /// Commands that change sessions and moves, and with `turns` session turns, with `ssh` SSH
+    /// connections in use.
+    fn busy_with(&self, turns: bool, ssh: bool) -> Option<String> {
+        let turns = if turns {
             self.turns.load(Ordering::Relaxed)
+        } else {
+            0
         };
+        let ssh = if ssh { self.shells.in_use() } else { 0 };
         let commands = self.commands.load(Ordering::SeqCst);
         let mut why = Vec::new();
         if turns > 0 {
@@ -259,6 +280,13 @@ impl Shared {
             .collect();
         if self.moves.load(Ordering::SeqCst) > 0 {
             why.push("a session is moving".into());
+        }
+        if ssh > 0 {
+            why.push(plural(
+                ssh,
+                "ssh connection in use",
+                "ssh connections in use",
+            ));
         }
         (!why.is_empty()).then(|| why.join(" and "))
     }
@@ -486,7 +514,7 @@ pub async fn check(
         }
         Plan::Install(t) => t,
     };
-    if let Some(why) = hold(shared, since, hurried) {
+    if let Some(why) = hold(shared.busy(hurried), since) {
         return Some(say(
             status,
             UpdateState::Deferred,
@@ -625,7 +653,7 @@ pub async fn check(
         sys.save(&s);
         Some(s)
     };
-    if let Some(why) = hold(shared, since, hurried) {
+    if let Some(why) = hold(shared.busy(hurried), since) {
         return deferred(status, why);
     }
     if shared.relayed.count() > 0 {
@@ -634,12 +662,14 @@ pub async fn check(
             RELAY_DRAIN.as_secs() / 60
         ));
     }
-    // Commands and moves that start during that wait put the restart off; turns don't: their
-    // requests are held in the relay, so a restart costs them a retry.
+    // Commands and moves that start during that wait put the restart off (and SSH connections,
+    // unless hurried); turns don't: their requests are held in the relay, so a restart costs
+    // them a retry.
+    let busy = || shared.busy_with(false, !hurried);
     let _held = shared
-        .drain_relay(|| shared.busy(true).is_some() && !deferred_enough(*since))
+        .drain_relay(|| busy().is_some() && !deferred_enough(*since))
         .await;
-    if let Some(why) = hold(shared, since, true) {
+    if let Some(why) = hold(busy(), since) {
         return deferred(status, why);
     }
     *since = None;
@@ -651,6 +681,10 @@ pub async fn check(
     if now < ctx.current {
         shared.downgrading();
     }
+    let ssh = shared.shells.open_count();
+    if ssh > 0 {
+        tracing::warn!(cut = ssh, "restart: open ssh connections end");
+    }
     let e = sys.restart(&bin);
     failed(s, format!("restarting onto {}: {e:#}", bin.display()))
 }
@@ -660,10 +694,10 @@ fn deferred_enough(since: Option<Instant>) -> bool {
     since.is_some_and(|first| first.elapsed() >= MAX_DEFER)
 }
 
-/// Why an update should wait now: turns or commands are running, and it hasn't waited
+/// Why an update should wait now: something is running (`busy`), and it hasn't waited
 /// [`MAX_DEFER`] yet (`since`: when it first had to wait). Past that it goes ahead.
-fn hold(shared: &Shared, since: &mut Option<Instant>, hurried: bool) -> Option<String> {
-    let why = shared.busy(hurried)?;
+fn hold(busy: Option<String>, since: &mut Option<Instant>) -> Option<String> {
+    let why = busy?;
     since.get_or_insert_with(Instant::now);
     if !deferred_enough(*since) {
         return Some(why);
@@ -822,7 +856,7 @@ async fn nudge_claude(
         }
         return;
     }
-    if shared.busy(false).is_some() {
+    if shared.busy_running().is_some() {
         return;
     }
     *tried = Some(Instant::now());
@@ -1736,6 +1770,61 @@ mod tests {
         assert_eq!(s.state, UpdateState::Deferred);
         assert!(!restarted(&sys));
         assert!(!shared.relayed().closed(), "held requests go on");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_waits_for_ssh_connections_in_use_but_not_a_hurried_one() {
+        let shared = Arc::new(told("1.20.0"));
+        let copy = shared.shells().place(8).unwrap();
+        let (sys, task) = spawn_update(&shared);
+        let s = task.await.unwrap().unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+        let detail = s.detail.unwrap();
+        assert!(detail.contains("1 ssh connection in use"), "{detail}");
+        assert!(!restarted(&sys));
+        assert!(shared.busy_running().is_none(), "`claude update` may run");
+
+        let (sys, task) = hurried_update(&shared);
+        task.await.unwrap();
+        assert!(restarted(&sys), "`pooltime fleet update` doesn't wait");
+
+        *shared.nudge.lock().unwrap() = None;
+        drop(copy);
+        let (sys, task) = spawn_update(&shared);
+        task.await.unwrap();
+        assert!(restarted(&sys));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ssh_connections_hold_an_update_only_so_long() {
+        let shared = Arc::new(told("1.20.0"));
+        let _copy = shared.shells().place(8).unwrap();
+        let sys = Fake {
+            installed: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        let mut since = Instant::now().checked_sub(MAX_DEFER);
+        assert!(since.is_some());
+        check(&sys, &ctx(script(), "1.19.0"), &shared, None, &mut since, 1).await;
+        assert!(restarted(&sys));
+    }
+
+    /// A copy that began while running answers finish puts an unhurried restart off, as a
+    /// command does.
+    #[tokio::test(start_paused = true)]
+    async fn an_ssh_connection_opened_while_answers_finish_puts_the_restart_off() {
+        let shared = Arc::new(told("1.20.0"));
+        let _answer = shared.relayed().enter();
+        let (sys, task) = spawn_update(&shared);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _copy = shared.shells().place(8).unwrap();
+        let s = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("put off at once")
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.state, UpdateState::Deferred);
+        assert!(!restarted(&sys));
     }
 
     #[tokio::test]

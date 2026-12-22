@@ -1,8 +1,9 @@
 //! Resource reporting and the safe automatic cleanup: worktrees whose work is already on the
 //! remote, the build output (untracked, git-ignored `target/` and `build/` folders) of merged
-//! worktrees, caches over their size cap (configured ones and the usual build caches), and the
-//! folders of sessions with no project once they are done with them. Nothing else is ever
-//! deleted.
+//! worktrees, caches over their size cap (configured ones and the usual build caches), the
+//! folders of sessions with no project once they are done with them, and, only when
+//! `temp_folders = "on"`, old leftovers in the system's temporary folders ([`temp`]). Nothing
+//! else is ever deleted.
 //!
 //! Since Part 1 of the cleanup design (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`):
 //! every cleaner has a mode ([`registry`]), every deletion asks the shared fail-closed
@@ -14,8 +15,10 @@ pub mod events;
 pub mod folders;
 pub mod live;
 pub mod log;
+pub mod open_files;
 pub mod prs;
 pub mod registry;
+pub mod temp;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -264,14 +267,19 @@ pub fn process_cwds() -> anyhow::Result<Vec<PathBuf>> {
 /// The probe works: it lists `own`, the agent's own working directory (as given or resolved).
 /// A listing that misses it may miss anything.
 pub fn probe_ok(cwds: &[PathBuf], own: &Path) -> bool {
+    // As given first: resolving a folder on a dead network volume may never return.
+    if cwds.iter().any(|c| c == own) {
+        return true;
+    }
     let canon = own.canonicalize().ok();
+    if cwds.iter().any(|c| canon.as_deref() == Some(c.as_path())) {
+        return true;
+    }
     cwds.iter().any(|c| {
-        c == own
-            || canon.as_deref() == Some(c.as_path())
-            || c.canonicalize()
-                .ok()
-                .zip(canon.as_ref())
-                .is_some_and(|(a, b)| &a == b)
+        c.canonicalize()
+            .ok()
+            .zip(canon.as_ref())
+            .is_some_and(|(a, b)| &a == b)
     })
 }
 
@@ -547,6 +555,8 @@ pub struct Extras<'a> {
     pub prs: &'a dyn prs::PrLookup,
     /// Where no-project folders are; `None` skips their cleaner.
     pub sessions_root: Option<PathBuf>,
+    /// The system's temporary folders; `None` skips their cleaner.
+    pub temp: Option<temp::Setup>,
 }
 
 impl Default for Extras<'_> {
@@ -554,6 +564,7 @@ impl Default for Extras<'_> {
         Extras {
             prs: &prs::NoPrs,
             sessions_root: None,
+            temp: None,
         }
     }
 }
@@ -621,6 +632,7 @@ fn decision(
         cleaner: cleaner.into(),
         target: target.to_string_lossy().into_owned(),
         bytes,
+        count: None,
         action,
         why,
     }
@@ -806,6 +818,9 @@ pub fn run_pass_with(
             report.decisions.push(d);
         }
     }
+    if let Some(setup) = &extras.temp {
+        clean_temp(setup, now, dry_run, &snap, live, &mut report);
+    }
     // Build output and cache entries, as their own decisions.
     let removed: std::collections::HashSet<&str> =
         report.removed.iter().map(|c| c.path.as_str()).collect();
@@ -826,12 +841,59 @@ pub fn run_pass_with(
             cleaner: cleaner.into(),
             target: c.path.clone(),
             bytes: Some(c.bytes),
+            count: None,
             action,
             why: vec![c.reason.clone()],
         });
     }
     report.decisions.extend(more);
     report
+}
+
+/// Old leftovers in the system's temporary folders ([`temp`]).
+fn clean_temp(
+    setup: &temp::Setup,
+    now: SystemTime,
+    dry_run: bool,
+    snap: &live::Snapshot,
+    live: &dyn Live,
+    report: &mut PassReport,
+) {
+    if !dry_run {
+        temp::recover_left_in(&setup.roots);
+    }
+    let fresh = || live.last_look();
+    let cx = registry::Pass {
+        now,
+        dry_run,
+        tier: registry::Tier::Normal,
+        snapshot: snap,
+        fresh: &fresh,
+    };
+    let ds = temp::collapse(registry::run(&setup.cleaner(), &cx, setup.mode));
+    if !dry_run {
+        for line in temp::describe(&ds, false) {
+            tracing::info!("cleanup: {line}");
+        }
+    }
+    for d in ds {
+        let n = d.count.unwrap_or(1);
+        match d.action {
+            log::Action::Removed => report.removed.push(Cleanup {
+                at: d.at,
+                path: d.target.clone(),
+                bytes: d.bytes.unwrap_or(0),
+                reason: format!("{n} old leftovers: {}", d.why.join(", ")),
+            }),
+            log::Action::Failed => {
+                report
+                    .errors
+                    .push(format!("{}: {n} entries: {}", d.target, d.why.join(", ")))
+            }
+            _ => {}
+        }
+        report.decisions.push(d);
+    }
 }
 
 fn cleaner_id(c: &dyn registry::Cleaner) -> &'static str {
@@ -1277,6 +1339,7 @@ impl Fresh {
 pub struct Options {
     pub prs: Option<std::sync::Arc<dyn prs::PrLookup>>,
     pub sessions_root: Option<PathBuf>,
+    pub temp: Option<temp::Setup>,
     /// Where the cleanup log is written (never on a dry run).
     pub log: Option<PathBuf>,
 }
@@ -1324,6 +1387,7 @@ pub async fn run_once(
         let extras = Extras {
             prs: opts.prs.as_deref().unwrap_or(&no),
             sessions_root: opts.sessions_root.clone(),
+            temp: opts.temp.clone(),
         };
         let report = run_pass_with(
             &repos,
@@ -1396,6 +1460,7 @@ fn write_log(path: &Path, report: &PassReport, event: Option<&str>) {
                 cleaner: "cleanup".into(),
                 target: String::new(),
                 bytes: None,
+                count: None,
                 action: log::Action::Failed,
                 why: vec![e.clone()],
             });
@@ -1746,6 +1811,7 @@ pub fn describe(report: &PassReport, dry_run: bool) -> Vec<String> {
             d.why.join(", ")
         ));
     }
+    lines.extend(temp::describe(&report.decisions, dry_run));
     for s in &report.skipped {
         lines.push(format!("skipped {s}"));
     }
@@ -2870,6 +2936,7 @@ mod tests {
             &Extras {
                 prs,
                 sessions_root: None,
+                temp: None,
             },
         )
     }

@@ -2422,6 +2422,7 @@ mod tests {
         use crate::fleet::proto::{MachineInfo, Repo};
         let machine = |name: &str, online: bool, repos: &[&str]| MachineInfo {
             update: None,
+            ssh_open: None,
             name: name.into(),
             host: String::new(),
             user: String::new(),
