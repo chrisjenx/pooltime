@@ -2,7 +2,9 @@
 
 import json
 import os
+import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -53,34 +55,81 @@ def claude_env(base):
     return env
 
 
-def without_git(args):
-    """`args` with git state left out of the prompt: today's commits may hold the answer too."""
+def alone(args):
+    """`args` for a run that knows only its case. Git state is left out of the prompt: today's
+    commits may hold the answer. The profile's settings are not loaded: a blanket `Read` among its
+    permissions would open every file on the machine, the owner's answers too. Every event is
+    printed, so what was read can be checked."""
     args = list(args)
     at = args.index("--settings") + 1
     args[at] = json.dumps({**json.loads(args[at]), "includeGitInstructions": False})
-    return args
+    args[args.index("--output-format") + 1] = "stream-json"
+    return [args[0], "--verbose", "--setting-sources", "project", *args[1:]]
 
 
-def claude(args, workdir, timeout=600):
-    """Run `claude`; its structured answer (None when it failed) and why it failed."""
-    Path(workdir).mkdir(parents=True, exist_ok=True)
-    try:
-        run = subprocess.run(
-            ["claude", *without_git(args)],
-            cwd=workdir,
-            env=claude_env(os.environ),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+def told(stdout):
+    """The result event of a run, and each file or folder it looked at: (tool, path, allowed)."""
+    calls, went, result = {}, {}, {}
+    for line in stdout.split("\n"):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "result":
+            result = event
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name") in ("Read", "Grep", "Glob"):
+                given = block.get("input") or {}
+                path = given.get("file_path") or given.get("path") or "."
+                calls[block["id"]] = (block["name"], path, given.get("pattern") or "")
+            elif block.get("type") == "tool_result":
+                went[block.get("tool_use_id")] = not block.get("is_error")
+    return result, [(*call, went.get(i, False)) for i, call in calls.items()]
+
+
+def outside(looks, folders, cwd):
+    """The looks that were let through beyond `folders` and the run's own empty folder."""
+    roots = [Path(f).resolve() for f in (*folders, cwd)]
+
+    def within(path):
+        path = (Path(cwd) / Path(path).expanduser()).resolve()
+        return any(path == r or r in path.parents for r in roots)
+
+    return [
+        look
+        for look in looks
+        if look[3]
+        and not (
+            within(look[1])
+            # A Glob's pattern can name another folder by itself.
+            and (look[0] != "Glob" or within(re.split(r"[*?\[{]", look[2])[0] or "."))
         )
-        out = json.loads(run.stdout)
-    except subprocess.TimeoutExpired:
-        return None, "timed out"
-    except ValueError:
-        return None, f"no JSON (exit {run.returncode})"
-    if isinstance(out, list):
-        out = next((o for o in reversed(out) if o.get("type") == "result"), {})
+    ]
+
+
+def claude(args, folders=(), timeout=600):
+    """Run `claude` in an empty folder of its own; its structured answer (None when it failed),
+    why it failed, and what it looked at. An answer that looked beyond `folders` is an error."""
+    with tempfile.TemporaryDirectory(prefix="pooltime-assistant-") as cwd:
+        try:
+            run = subprocess.run(
+                ["claude", *alone(args)],
+                cwd=cwd,
+                env=claude_env(os.environ),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return None, "timed out", []
+        out, looks = told(run.stdout)
+        if outside(looks, folders, cwd):
+            raise SystemExit("a run read files outside its case: its answer can't be trusted")
     if out.get("is_error") or not isinstance(out.get("structured_output"), dict):
-        return None, "claude gave no answer"
-    return out["structured_output"], None
+        return None, f"claude gave no answer (exit {run.returncode})", looks
+    return out["structured_output"], None, looks

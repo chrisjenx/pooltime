@@ -1,10 +1,13 @@
 """Tests on made-up transcripts; no network, no `claude`, no helper."""
 
+import gzip
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import backtest
 import cases
 import common
 import runs
@@ -122,8 +125,106 @@ class Isolation(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "c")
         self.assertEqual(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", env)
-        args = common.without_git(["-p", "--settings", '{"disableAllHooks":true}', "--", "x"])
-        self.assertEqual(json.loads(args[2]), {"disableAllHooks": True, "includeGitInstructions": False})
+        given = ["-p", "--output-format", "json", "--settings", '{"disableAllHooks":true}', "--", "x"]
+        args = common.alone(given)
+        self.assertEqual(args[args.index("--setting-sources") + 1], "project")
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertEqual(settings, {"disableAllHooks": True, "includeGitInstructions": False})
+
+    def test_a_look_beyond_the_case_is_found_when_it_was_let_through(self):
+        looks = [
+            ("Read", "/case/session.jsonl", "", True),
+            ("Grep", ".", "owner", True),
+            ("Read", "/out/tune.jsonl", "", False),
+            ("Read", "/case/../out/tune.jsonl", "", True),
+            ("Glob", ".", "/home/user/*.jsonl", True),
+        ]
+        self.assertEqual(common.outside(looks, ["/case"], "/work"), looks[3:])
+
+    def test_the_looks_of_a_run_are_read_from_its_events(self):
+        call = {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": "/a"}}
+        done = {"type": "tool_result", "tool_use_id": "1", "is_error": True}
+        events = [{"message": "just words"}, {"message": {"content": ["words", call]}}, {"message": {"content": [done]}}]
+        events.append({"type": "result", "structured_output": {"ok": 1}})
+        result, looks = common.told("\n".join(json.dumps(e) for e in events))
+        self.assertEqual(result["structured_output"], {"ok": 1})
+        self.assertEqual(looks, [("Read", "/a", "", False)])
+
+
+def offer(n):
+    return {
+        "id": f"c{n}", "session": f"s{n}", "project": "o/r", "form": "text", "reply": "yes",
+        "name": "", "state": "done", "needs": None, "stall": "offer", "said": ["Go on?"],
+        "question": None, "own_question": "Go on?", "open_prs": [],
+    }  # fmt: skip
+
+
+class Running(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.out = Path(folder.name)
+        (self.out / "transcripts").mkdir()
+        self.cases = [offer(n) for n in range(10)]
+        common.write_jsonl(self.out / "heldout.jsonl", self.cases)
+        for c in self.cases:
+            with gzip.open(self.out / "transcripts" / f"{c['id']}.gz", "wt") as f:
+                f.write("{}\n")
+        self.prompt, self.failing = "p", set()
+        for name, fake in (("ask", self.ask), ("claude", self.claude), ("check_alone", lambda *a: None)):
+            patch = mock.patch.object(runs, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def ask(self, helper, requests):
+        acts = {level: {"sent": False} for level in ("safe", "autopilot")}
+        answers = {"judge_args": {"args": [self.prompt]}, "compare_args": {"args": ["compare"]}, "decide": acts}
+        return [answers.get(r["op"]) or {"text": r["text"]} for r in requests]
+
+    def claude(self, args, folders=()):
+        if args == ["compare"]:
+            rows = [{"case": c["id"], "question": 1, "owner_act": "decided"} for c in self.cases]
+            return {"answers": [{**r, "outcome": "same", "kind": "next_step", "why": ""} for r in rows]}, None, []
+        if folders[0].name in self.failing:
+            return None, "timed out", []
+        return {"verdict": "reply", "reply": "Yes.", "confidence": "high"}, None, []
+
+    def run_all(self, name, rules=None):
+        run = runs.Run(self.out, name, "helper")
+        run.start("heldout", self.cases, None, "m", rules)
+        run.judge(self.cases, None, 2)
+        run.compare_judge(self.cases, "m", 2)
+        return backtest.scored(self.out, name)
+
+    def test_failed_runs_are_said_and_never_a_perfect_score(self):
+        self.failing = {"c0", "c1", "c2", "c3"}
+        rows, size, judged, _ = self.run_all("r")
+        text = score.report(rows, size, judged)
+        self.assertIn("10 cases in the set: 4 not judged, 0 not compared", text)
+        self.assertIn("INCOMPLETE", text)
+
+    def test_a_missing_case_counts_as_no_match_against_a_run_that_has_it(self):
+        before, *_ = self.run_all("before")
+        self.failing = {"c0", "c1", "c2", "c3"}
+        after, *_ = self.run_all("after")
+        text = score.versus(before, after)
+        self.assertIn("10 questions: 10 matched before, 6 after (0 gained, 4 lost)", text)
+        self.assertIn("missing: 0 before, 4 after", text)
+
+    def test_a_run_goes_on_where_it_stopped_but_never_with_another_judge(self):
+        self.failing = {"c0"}
+        self.run_all("r")
+        self.failing = set()
+        _, size, judged, _ = self.run_all("r")
+        self.assertEqual((size, judged), (10, 10))
+        self.prompt = "another"
+        with self.assertRaisesRegex(SystemExit, "another judge"):
+            self.run_all("r")
+
+    def test_a_rules_file_that_is_not_there_leaves_the_name_free(self):
+        with self.assertRaisesRegex(SystemExit, "no rules file"):
+            self.run_all("r", self.out / "missing.md")
+        self.run_all("r")
 
 
 class JudgeSays(unittest.TestCase):
@@ -160,12 +261,15 @@ class Score(unittest.TestCase):
         self.assertIn("100%     100%", score.line("all", rows))
         self.assertIn("100%        -", score.line("all", rows[:4]))
 
-    def test_the_baseline_needs_one_recommended_option(self):
-        q = {"options": ["A (Recommended)", "B"], "multi": False, "answer": "A (Recommended)"}
-        self.assertIs(score.recommended(q), True)
-        self.assertIs(score.recommended({**q, "answer": "A, but later"}), False)
-        self.assertIsNone(score.recommended({**q, "options": ["A", "B"]}))
-        self.assertIsNone(score.recommended({**q, "multi": True}))
+    def test_the_baseline_answers_only_questions_with_one_recommended_option(self):
+        q = {"question": "Which?", "options": ["A (Recommended)", "B"], "multi": False}
+        plain = {**q, "options": ["A", "B"]}
+        self.assertEqual(
+            runs.recommended_says({"questions": [q, plain]}),
+            "Which?: A (Recommended)\nWhich?: (no answer)",
+        )
+        self.assertEqual(runs.recommended_says({"questions": [plain, {**q, "multi": True}]}), "")
+        self.assertEqual(runs.recommended_says({}), "")
 
     def test_a_sent_case_is_as_good_as_its_worst_question(self):
         rows = [row("a", True), row("a", False, question=2), row("b", True), row("c", True, sends=False)]
@@ -179,18 +283,23 @@ class Score(unittest.TestCase):
         self.assertEqual(score.kind_of({**case, "own_question": "Merge it?"}, "merge"), "merge (feature)")
         self.assertEqual(score.kind_of({**case, "open_prs": []}, "merge"), "merge (unknown)")
 
-    def test_two_runs_are_compared_on_the_questions_they_share(self):
+    def test_what_one_run_cant_tell_is_left_out_and_said(self):
         before = [row("a", False, "a"), row("b", True, "b"), row("x", True, "x")]
-        after = [row("a", True, "a"), row("b", True, "b")]
-        self.assertIn("2 questions in common: 1 now match, 0 no longer do", score.versus(before, after))
+        after = [row("a", True, "a"), row("b", True, "b"), row("x", False, "x", outcome="cant_tell")]
+        text = score.versus(before, after)
+        self.assertIn("2 questions: 1 matched before, 2 after (1 gained, 0 lost)", text)
+        self.assertIn("one of the runs can't tell: 1", text)
+        self.assertIn("fewer than 5 sessions: no interval", text)
 
     def test_a_report_can_be_made_of_any_rows(self):
         rows = [row("a", True, baseline=True), row("b", False, "t", baseline=True)]
         rows.append(row("c", False, outcome="no_answer"))
-        text = score.report(rows)
-        self.assertIn("3 questions, 3 of them decisions; answered 2", text)
+        text = score.report(rows, 3, 3)
+        self.assertIn("1 the judge had no answer to", text)
         self.assertIn("judge 1, always recommended 2", text)
-        self.assertIn("0 questions", score.report([]))
+        self.assertIn("fewer than 5 sessions", text)
+        self.assertNotIn("INCOMPLETE", text)
+        self.assertIn("0 questions", score.report([], 0, 0))
 
 
 if __name__ == "__main__":

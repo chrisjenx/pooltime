@@ -7,7 +7,6 @@ import re
 from collections import Counter, defaultdict
 
 SMALL = re.compile(r"(fix|chore|docs|test|refactor|ci|build|perf|style|revert)\b", re.I)
-RECOMMENDED = "(recommended)"
 FEWEST_SESSIONS = 5
 
 
@@ -36,12 +35,20 @@ def by_session(rows, value, tail=0.05, rounds=2000):
     return sorted(means)[int(rounds * tail)]
 
 
-def recommended(question):
-    """Whether the owner took the recommended option; None when there was none to take."""
-    marked = [o for o in question["options"] if RECOMMENDED in o.lower()]
-    if len(marked) != 1 or question["multi"] or question["answer"] is None:
+def bounds(rows, value):
+    """The 95% interval of the mean of `value` by session, in words; None on too few sessions."""
+    if len({r["session"] for r in rows}) < FEWEST_SESSIONS:
         return None
-    return question["answer"] == marked[0]
+    return tuple(by_session(rows, value, tail) for tail in (0.025, 0.975))
+
+
+def change(rows, value):
+    found = bounds(rows, value)
+    if not found:
+        return f"fewer than {FEWEST_SESSIONS} sessions: no interval"
+    low, high = found
+    clear = "" if low > 0 or high < 0 else " (no clear difference)"
+    return f"95% by session: {low:+.0%} to {high:+.0%}{clear}"
 
 
 def kind_of(case, kind):
@@ -56,14 +63,19 @@ def kind_of(case, kind):
     return "merge (small)" if small else "merge (feature)"
 
 
-def rows_of(cases, verdicts, compared):
-    """One row per question the owner answered."""
+def rows_of(cases, verdicts, compared, baseline=()):
+    """One row per question the owner answered, of the cases judged and compared. `baseline` is
+    the same comparison made with the recommended options."""
+    took = {
+        (a["case"], a["question"]): a["outcome"] == "same"
+        for a in baseline
+        if a["outcome"] not in ("no_answer", "cant_tell")
+    }
     rows = []
     for a in compared:
         case, v = cases.get(a["case"]), verdicts.get(a["case"])
         if not case or not v:
             continue
-        dialog = case["form"] == "dialog"
         rows.append(
             {
                 "case": case["id"],
@@ -78,7 +90,7 @@ def rows_of(cases, verdicts, compared):
                 "verdict": v["verdict"]["verdict"],
                 "confidence": v["verdict"]["confidence"],
                 "acts": v["acts"],
-                "baseline": recommended(case["questions"][a["question"] - 1]) if dialog else None,
+                "baseline": took.get((a["case"], a["question"])),
             }
         )
     return rows
@@ -120,11 +132,27 @@ def sent(rows, level):
     return found
 
 
-def report(rows):
+def coverage(rows, size, judged):
+    """What the numbers leave out, always said first: a run with failures can look perfect."""
+    compared = len({r["case"] for r in rows})
+    unsure = sum(r["outcome"] == "cant_tell" for r in rows)
+    silent = sum(r["outcome"] == "no_answer" for r in decisions(rows))
+    out = [
+        f"{size} cases in the set: {size - judged} not judged, {judged - compared} not compared",
+        f"{len(rows)} questions compared: {unsure} can't be told, "
+        f"{len(rows) - unsure - len(decisions(rows))} were no decision, "
+        f"{silent} the judge had no answer to",
+    ]
+    if compared < size:
+        out.append("INCOMPLETE: run it again under the same --name before trusting the numbers")
+    return out
+
+
+def report(rows, size, judged):
     rated = answered(rows)
     head = f"{'':28}{'full matches':>14}{'':5}{'by session':>9}{'Wilson':>9}{'partly':>8}{'sessions':>10}"
-    out = [f"{len(rows)} questions, {len(decisions(rows))} of them decisions; answered {len(rated)}", "", head]
-    out.append(line("all", rated))
+    out = [*coverage(rows, size, judged), "", head, line("all it answered", rated)]
+    out.append(line("all decisions", decisions(rows)))
     for field in ("kind", "project", "form", "confidence", "verdict"):
         out += ["", f"by {field}"]
         for value, _ in Counter(r[field] for r in rated).most_common():
@@ -133,8 +161,7 @@ def report(rows):
     out += ["", f"against always taking the recommended option, on the {len(both)} questions with one"]
     if both:
         out.append(f"  judge {sum(r['same'] for r in both)}, always recommended {sum(r['baseline'] for r in both)}")
-        low, high = (by_session(both, lambda r: r["same"] - r["baseline"], t) for t in (0.025, 0.975))
-        out.append(f"  difference, 95% by session: {low:+.0%} to {high:+.0%}")
+        out.append("  difference, " + change(both, lambda r: r["same"] - r["baseline"]))
     out += ["", f"would have been sent, of {len({r['case'] for r in rows})} cases (each by its worst question)"]
     for level in ("safe", "autopilot"):
         found = sent(rows, level)
@@ -144,20 +171,31 @@ def report(rows):
 
 
 def versus(before, after):
-    """The change on the questions both runs decided on, an unanswered one counting as no match."""
-    old = {(r["case"], r["question"]): r for r in decisions(before)}
-    pairs = [
-        {"session": r["session"], "change": r["same"] - old[r["case"], r["question"]]["same"]}
-        for r in decisions(after)
-        if (r["case"], r["question"]) in old
-    ]
+    """The change over every question either run found to be a decision. One that a run has no
+    answer or no verdict for counts as no match there; one that either can't tell is left out."""
+    old, new = ({(r["case"], r["question"]): r for r in rows} for rows in (before, after))
+    pairs, unsure, missing = [], 0, Counter()
+    for key in sorted(set(old) | set(new)):
+        both = [run[key] for run in (old, new) if key in run]
+        if not decisions(both) and not any(r["outcome"] == "cant_tell" for r in both):
+            continue
+        if any(r["outcome"] == "cant_tell" for r in both):
+            unsure += 1
+            continue
+        missing["before"] += key not in old
+        missing["after"] += key not in new
+        was, now = (key in run and run[key]["same"] for run in (old, new))
+        pairs.append({"session": both[0]["session"], "change": now - was, "was": was, "now": now})
     if not pairs:
         return "no question in common"
     gained = sum(p["change"] > 0 for p in pairs)
     lost = sum(p["change"] < 0 for p in pairs)
-    low, high = (by_session(pairs, lambda p: p["change"], t) for t in (0.025, 0.975))
-    return (
-        f"on {len(pairs)} questions in common: {gained} now match, {lost} no longer do\n"
-        f"  change, 95% by session: {low:+.0%} to {high:+.0%}"
-        + ("" if low > 0 or high < 0 else " (no clear difference)")
+    return "\n".join(
+        [
+            f"{len(pairs)} questions: {sum(p['was'] for p in pairs)} matched before, "
+            f"{sum(p['now'] for p in pairs)} after ({gained} gained, {lost} lost)",
+            f"  change, {change(pairs, lambda p: p['change'])}",
+            f"  left out, one of the runs can't tell: {unsure}",
+            f"  counted as no match, missing: {missing['before']} before, {missing['after']} after",
+        ]
     )

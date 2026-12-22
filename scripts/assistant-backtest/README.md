@@ -28,8 +28,12 @@ cd scripts/assistant-backtest
 ./backtest.py score after --against before
 ```
 
-`run` goes on where it stopped when started again. It makes one judge run per case (about 25
-seconds each, 4 at a time) and one compare run per 5 cases, all on your subscription: look at the
+Put `--out DIR` before the command (`./backtest.py --out DIR score before`) to keep everything in
+another empty folder.
+
+`run` goes on where it stopped when started again, and refuses when the checkout, the prompt, the
+rules or the cases have changed since: a run is of one judge. It makes one judge run per case (about
+25 seconds each, 4 at a time) and one compare run per 5 cases, all on your subscription: look at the
 pool's headroom first. `--limit 10` tries it out.
 
 ## The two sets
@@ -51,27 +55,36 @@ the change: `collect --since YYYY-MM-DD` with another `--out`.
 - **Full matches only.** "Yes, and also do this" is partly right, listed apart and never counted.
 - **Each question of a dialog by itself.**
 - **Bounds by session**: the one-sided 95% lower bound from drawing whole sessions again, because
-  one session's questions are alike. The Wilson bound beside it is what a trust score would show
-  if every question were independent; it is too kind. Fewer than 5 sessions get no bound by session.
-- **Against the baseline** of always taking the option marked "(Recommended)". A judge that
-  doesn't beat it has learned nothing.
+  one session's questions are alike. The Wilson bound beside it is what a trust score would show if
+  every question were independent; it is too kind. Fewer than 5 sessions get no bound by session.
+- **Against the baseline** of always taking the option marked "(Recommended)", compared with the
+  owner's answer by the same model in the same way. A judge that doesn't beat it has learned
+  nothing.
+- **What is missing comes first**: cases not judged or not compared, and questions that can't be
+  told. A run with failures can look perfect, so finish it before trusting it.
 - **What would have been sent** at `safe` and `autopilot`, normal care, each case by its worst
   question. Read the wrong ones by hand: they matter most.
-- `--against` compares two runs on the questions both have. An unanswered question is no match, so
-  a judge that only holds more doesn't look better. The judge varies a little from run to run:
-  trust a change only when its interval leaves zero out.
+- `--against` compares two runs on the same cases. A question one of them has no answer or no
+  verdict for is no match there, so a judge that only holds more, or fails, doesn't look better. The
+  judge varies a little from run to run: trust a change only when its interval leaves zero out.
 
 A second model decides whether two answers mean the same. Check a sample by hand, or run the same
 verdicts with another `--compare-model`, before leaning on a small difference.
 
-## What the judge doesn't get
+## What the judge gets
 
-No CLAUDE.md, rules, memory, repository or git state: today's may already hold the answer. The live
-judge has them, so the numbers can be a little off in either direction. The seeded rules are used
-unless you pass `--rules FILE`. Past answers are not shown, as at the levels that send.
+Only the transcript up to the stop. Not the owner's CLAUDE.md, rules or memory, nor the
+repository or its git state: today's may already hold the answer. The profile's settings are not
+loaded either, because a blanket `Read` among its permissions would open the answers themselves.
 
-Claude Code's own state is not in a transcript. The stall is inferred from the open dialog, the
-last words and the pull requests open at the time.
+Before a run starts, it plants a file beside the cases and one elsewhere, and stops if the judge
+can read either. Every file a run looks at is checked too: one let through beyond its case ends
+the run.
+
+So a replay can't show what the live judge gains or loses from memory, the repository's code, your
+own edits to the rules (pass them with `--rules FILE`) or your past answers, which the levels that
+send don't show it anyway. Claude Code's own state is not in a transcript: the stall is inferred
+from the open dialog, the last words and the pull requests open at the time.
 
 ## Privacy
 

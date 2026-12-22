@@ -110,6 +110,13 @@ fn judge_args(r: &Value) -> Result<Value> {
     }))
 }
 
+/// The arguments of a run that compares: no tools and no folders, with the prompt and schema given.
+fn compare_args(r: &Value) -> Value {
+    json!({
+        "args": judge::compare_args(&text(r, "schema"), r["model"].as_str(), &text(r, "prompt")),
+    })
+}
+
 /// What the send rules do with a verdict at each level that sends, at normal care.
 fn decide(r: &Value) -> Result<Value> {
     let mut v: JudgeVerdict = serde_json::from_value(r["verdict"].clone())?;
@@ -134,6 +141,7 @@ fn answer(line: &str) -> Result<Value> {
     match r["op"].as_str() {
         Some("look") => look(&r),
         Some("judge_args") => judge_args(&r),
+        Some("compare_args") => Ok(compare_args(&r)),
         Some("decide") => decide(&r),
         Some("redact") => Ok(json!({"text": peek::redact(&text(&r, "text"))})),
         _ => bail!("unknown op"),

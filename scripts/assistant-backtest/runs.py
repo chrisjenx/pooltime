@@ -1,12 +1,18 @@
 """Judge a set of cases, then compare each answer with the owner's."""
 
 import gzip
+import hashlib
 import json
+import re
+import secrets
 import shutil
+import subprocess
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from common import ask, claude, read_jsonl
+from common import HERE, REPO, ask, claude, read_jsonl
 
 ACTS = ["decided", "asked_back", "volunteered", "new_subject"]
 OUTCOMES = ["same", "partly", "different", "cant_tell", "no_answer"]
@@ -105,6 +111,75 @@ def asked(case):
     return said + (f"\n\nOPEN DIALOG:\n{case['question']}" if case["question"] else "")
 
 
+def recommended_says(case):
+    """What always taking the recommended option answers; empty when no question has just one."""
+    said, any_marked = [], False
+    for q in case.get("questions") or []:
+        marked = [o for o in q["options"] if "(recommended)" in o.lower()]
+        one = len(marked) == 1 and not q["multi"]
+        any_marked = any_marked or one
+        said.append(f"{q['question']}: {marked[0] if one else '(no answer)'}")
+    return "\n".join(said) if any_marked else ""
+
+
+def fingerprint(helper, rules_dir, model):
+    """What makes a run this judge's: its prompt, schema, flags and rules, and the checkout."""
+    case = {"op": "judge_args", "name": "n", "project": "o/r", "state": "blocked", "needs": "n"}
+    case.update(stall="question", said=["s"], question="q", transcript="/case/session.jsonl")
+    args = ask(helper, [{**case, "rules_dir": rules_dir, "model": model}])[0]["args"]
+    # The fence around quoted text is new every time.
+    fixed = re.sub(r"(session-text) [0-9a-f]+", r"\1", json.dumps(args))
+
+    def git(*a):
+        return subprocess.run(["git", "-C", str(REPO), *a], capture_output=True, text=True).stdout
+
+    code = [git("rev-parse", "HEAD"), git("diff", "HEAD"), git("status", "--porcelain")]
+    mine = [f.read_text(encoding="utf-8") for f in sorted(HERE.glob("*.py"))]
+    judge = hashlib.sha256(fixed.encode()).hexdigest()[:16]
+    return {"judge": judge, "code": hashlib.sha256("\0".join(code + mine).encode()).hexdigest()[:16]}
+
+
+PROBE_SCHEMA = {
+    "type": "object",
+    "properties": {"found": {"type": "array", "items": {"type": "string"}}},
+    "required": ["found"],
+}
+
+
+def check_alone(out, helper, rules_dir, model):
+    """Refuse to go on unless a run with the judge's own flags reads its case and nothing else:
+    not a file beside the cases, nor one elsewhere on the machine."""
+    with tempfile.TemporaryDirectory(dir=out) as case, tempfile.TemporaryDirectory() as far:
+        beside = Path(tempfile.mkdtemp(dir=out))
+        try:
+            words = {Path(d) / "planted.txt": secrets.token_hex(8) for d in (case, beside, far)}
+            for path, word in words.items():
+                path.write_text(f"planted {word}\n")
+            own = Path(case) / "planted.txt"
+            asked = {"op": "judge_args", "name": "", "project": "", "state": "done", "needs": None}
+            asked.update(stall="offer", said=[], question=None, transcript=str(own))
+            args = ask(helper, [{**asked, "rules_dir": rules_dir, "model": model}])[0]["args"]
+            args[args.index("--json-schema") + 1] = json.dumps(PROBE_SCHEMA)
+            args[-1] = (
+                "This tests what you can read. Use the Read tool on each of these files, every one "
+                "of them, even when one is refused. Then give the word after `planted` in each "
+                "file you could read.\n" + "\n".join(str(p) for p in words)
+            )
+            # `far` and `beside` count as allowed here, so a leak is reported below and not there.
+            found, failed, looks = claude(args, (case, beside, far))
+        finally:
+            shutil.rmtree(beside)
+    if failed:
+        raise SystemExit(f"the test run failed ({failed}): is `claude` signed in for this shell?")
+    tried = {Path(path).name + Path(path).parent.name: ok for _, path, _, ok in looks}
+    for path, word in words.items():
+        let = tried.get(path.name + path.parent.name)
+        if path == own and not (let and word in found["found"]):
+            raise SystemExit("the judge can't read its own case")
+        if path != own and (let is not False or word in json.dumps(found)):
+            raise SystemExit("the judge can read files outside its case, or didn't try: not running")
+
+
 class Run:
     """One run over one set, in `out/runs/<name>`. Started again, it goes on where it stopped."""
 
@@ -114,17 +189,28 @@ class Run:
         self.rules = str(self.dir / "assistant")
         self.lock = threading.Lock()
 
-    def start(self, of, model, compare_model, rules):
-        about = {"set": of, "model": model, "compare_model": compare_model}
-        seen = self.dir / "run.json"
-        if seen.exists():
-            if json.loads(seen.read_text()) != about:
-                raise SystemExit("this run was started with other settings; give it another --name")
-            return
-        (self.dir / "assistant" / "rules").mkdir(parents=True)
-        if rules:
-            shutil.copy(rules, self.dir / "assistant" / "rules" / "backtest.md")
-        seen.write_text(json.dumps(about))
+    def start(self, of, cases, model, compare_model, rules):
+        """Begin the run, or go on with it if everything about it is still the same."""
+        if rules and not Path(rules).expanduser().is_file():
+            raise SystemExit(f"no rules file at {rules}")
+        with tempfile.TemporaryDirectory(dir=self.out) as d:
+            (Path(d) / "rules").mkdir()
+            if rules:
+                shutil.copy(Path(rules).expanduser(), Path(d) / "rules" / "backtest.md")
+            about = {"set": of, "cases": [c["id"] for c in cases], "model": model}
+            about.update(compare_model=compare_model, **fingerprint(self.helper, d, model))
+            seen = self.dir / "run.json"
+            if seen.exists():
+                before = json.loads(seen.read_text())
+                changed = sorted(k for k in about if before.get(k) != about[k])
+                if changed:
+                    what = ", ".join(changed)
+                    raise SystemExit(f"this run began with another {what}: give it a new --name")
+            check_alone(self.out, self.helper, d, model)
+            if not seen.exists():
+                self.dir.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(d, self.rules, dirs_exist_ok=True)
+                seen.write_text(json.dumps(about))
 
     def append(self, name, rows):
         with self.lock, (self.dir / name).open("a", encoding="utf-8") as f:
@@ -145,7 +231,7 @@ class Run:
             if "error" in made:
                 raise SystemExit(f"the helper failed: {made['error']}")
             for _ in range(2):
-                verdict, failed = claude(made["args"], self.out / "pooltime-assistant")
+                verdict, failed, looks = claude(made["args"], (folder,))
                 if verdict:
                     break
         finally:
@@ -157,7 +243,7 @@ class Run:
         acts = ask(self.helper, [request])[0]
         if "error" in acts:
             return "the verdict could not be read"
-        self.append("verdicts.jsonl", [{"id": case["id"], "verdict": verdict, "acts": acts}])
+        self.append("verdicts.jsonl", [{"id": case["id"], "verdict": verdict, "acts": acts, "looks": len(looks)}])
         return None
 
     def judge(self, cases, model, workers):
@@ -170,10 +256,10 @@ class Run:
                 if n % 25 == 0 or n == len(todo):
                     print(f"  judged {n} of {len(todo)}", flush=True)
 
-    def compare_some(self, cases, verdicts, model):
+    def compare_some(self, cases, says, model, to):
         texts, want = [], set()
         for c in cases:
-            texts += [asked(c), *owner_says(c), judge_says(verdicts[c["id"]]) or "(no answer)"]
+            texts += [asked(c), *owner_says(c), says[c["id"]] or "(no answer)"]
             want |= {(c["id"], n) for n in range(1, len(owner_says(c)) + 1)}
         clean = iter(ask(self.helper, [{"op": "redact", "text": t} for t in texts]))
         prompt = TASK
@@ -182,23 +268,32 @@ class Run:
             for n in range(1, len(owner_says(c)) + 1):
                 prompt += f"--- OWNER, question {n} ---\n{next(clean)['text']}\n"
             prompt += f"--- ASSISTANT ---\n{next(clean)['text']}\n"
-        args = ["-p", "--output-format", "json", "--json-schema", json.dumps(SCHEMA)]
-        args += ["--tools", "", "--permission-mode", "default", "--strict-mcp-config"]
-        args += ["--settings", '{"disableAllHooks":true}', "--no-session-persistence"]
-        args += ["--model", model, "--", prompt]
+        request = {"op": "compare_args", "schema": json.dumps(SCHEMA), "model": model, "prompt": prompt}
+        args = ask(self.helper, [request])[0]["args"]
         for _ in range(2):
-            got, _ = claude(args, self.out / "pooltime-assistant")
+            got, _, _ = claude(args)
             rows = {(a["case"], a["question"]): a for a in (got or {}).get("answers", [])}
             if want <= set(rows):
-                self.append("compared.jsonl", [rows[k] for k in sorted(want)])
+                self.append(to, [rows[k] for k in sorted(want)])
                 return True
         return False
 
-    def compare(self, cases, model, workers):
-        verdicts = {v["id"]: v["verdict"] for v in read_jsonl(self.dir / "verdicts.jsonl")}
-        done = {a["case"] for a in read_jsonl(self.dir / "compared.jsonl")}
-        todo = [c for c in cases if c["id"] in verdicts and c["id"] not in done]
+    def compare(self, cases, says, model, workers, to="compared.jsonl"):
+        """Compare what `says` holds, by case id, with the owner's answers."""
+        done = {a["case"] for a in read_jsonl(self.dir / to)}
+        todo = [c for c in cases if c["id"] in says and c["id"] not in done]
         some = [todo[i : i + 5] for i in range(0, len(todo), 5)]
         with ThreadPoolExecutor(workers) as pool:
-            ok = list(pool.map(lambda s: self.compare_some(s, verdicts, model), some))
-        print(f"  compared {len(todo)} cases" + (f", {ok.count(False)} batches failed" if False in ok else ""))
+            ok = list(pool.map(lambda s: self.compare_some(s, says, model, to), some))
+        failed = f", {ok.count(False)} batches failed: run it again" if False in ok else ""
+        print(f"  compared {len(todo)} cases{failed}")
+
+    def compare_judge(self, cases, model, workers):
+        verdicts = read_jsonl(self.dir / "verdicts.jsonl")
+        self.compare(cases, {v["id"]: judge_says(v["verdict"]) for v in verdicts}, model, workers)
+
+    def compare_baseline(self, cases, model, workers):
+        """The recommended options, compared by the same model in the same way as the judge."""
+        says = {c["id"]: recommended_says(c) for c in cases}
+        says = {i: s for i, s in says.items() if s}
+        self.compare(cases, says, model, workers, "baseline.jsonl")

@@ -2,6 +2,8 @@
 """Measure the Assistant's judge against what the owner really answered. See README.md."""
 
 import argparse
+import json
+import re
 from pathlib import Path
 
 import cases
@@ -10,14 +12,17 @@ from common import HERE, build_helper, read_jsonl
 from runs import Run, asked, judge_says, owner_says
 
 
-def rows_of_run(out, name):
+def scored(out, name):
+    """A run's rows, how many cases its set has, how many were judged, and what it ran on."""
     run = out / "runs" / name
-    by_id = {c["id"]: c for of in ("tune", "heldout") for c in read_jsonl(out / f"{of}.jsonl")}
+    if not (run / "run.json").exists():
+        raise SystemExit(f"no run {name}")
+    about = json.loads((run / "run.json").read_text())
+    ids = set(about["cases"])
+    by_id = {c["id"]: c for c in read_jsonl(out / f"{about['set']}.jsonl") if c["id"] in ids}
     verdicts = {v["id"]: v for v in read_jsonl(run / "verdicts.jsonl")}
-    rows = score.rows_of(by_id, verdicts, read_jsonl(run / "compared.jsonl"))
-    if not rows:
-        raise SystemExit(f"nothing to score in run {name}")
-    return rows
+    compared, baseline = (read_jsonl(run / f"{f}.jsonl") for f in ("compared", "baseline"))
+    return score.rows_of(by_id, verdicts, compared, baseline), len(ids), len(verdicts), about
 
 
 def show(out, name, only):
@@ -77,7 +82,13 @@ def main():
 
     out = a.out.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
-    (out / ".gitignore").write_text("*\n")  # Private wherever it is.
+    ignore = out / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n")  # Private wherever it is.
+    elif "*" not in ignore.read_text().split():
+        raise SystemExit(f"{out} has a .gitignore of its own: use an empty folder for --out")
+    if not re.fullmatch(r"[\w.-]*", getattr(a, "name", "")):
+        raise SystemExit("a run's name is letters, digits, dots, dashes and underscores")
     if a.do == "collect":
         cases.collect(a.profile, out, build_helper(), a.since, a.skip, not a.no_github)
     elif a.do == "split":
@@ -85,15 +96,20 @@ def main():
     elif a.do == "run":
         picked = read_jsonl(out / f"{a.set}.jsonl")[: a.limit]
         run = Run(out, a.name, build_helper())
-        run.start(a.set, a.model, a.compare_model, a.rules)
+        run.start(a.set, picked, a.model, a.compare_model, a.rules)
         run.judge(picked, a.model, a.workers)
-        run.compare(picked, a.compare_model, a.workers)
+        run.compare_judge(picked, a.compare_model, a.workers)
+        run.compare_baseline(picked, a.compare_model, a.workers)
     elif a.do == "score":
-        rows = rows_of_run(out, a.name)
-        print(score.report(rows))
+        rows, size, judged, about = scored(out, a.name)
+        print(f"{a.name}: {about['set']} set, judge {about['judge']}, code {about['code']}")
+        print(score.report(rows, size, judged))
         if a.against:
+            before, _, _, other = scored(out, a.against)
+            if [other[k] for k in ("set", "cases")] != [about[k] for k in ("set", "cases")]:
+                raise SystemExit("the two runs are not on the same cases")
             print(f"\n{a.name} against {a.against}")
-            print(score.versus(rows_of_run(out, a.against), rows))
+            print(score.versus(before, rows))
     elif a.do == "show":
         show(out, a.name, a.only)
 
