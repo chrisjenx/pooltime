@@ -375,7 +375,7 @@ async fn start_reply_peek_and_stop_from_the_command_line() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     use base64::Engine as _;
-    use pooltime::fleet::view::links;
+    use pooltime::fleet::view::{links, relink};
 
     let f = start(Settings::default()).await;
     let m = f.join(Role::Machine, "mini").await;
@@ -439,11 +439,14 @@ async fn the_link_server_opens_a_remote_sessions_files_through_the_fleet() {
     };
 
     let target = links.target("mini", "s-1", "/Users/me/app").unwrap();
-    let shown = links::Rewrite::new(target).apply(b"see docs/notes.md:2 and profile-compare.html");
+    let (rows, cols) = (24.try_into().unwrap(), 80.try_into().unwrap());
+    let shown = relink::Relink::new(target, rows, cols)
+        .apply(b"see docs/notes.md:2 and profile-compare.html");
     let shown = String::from_utf8(shown).unwrap();
     let urls: Vec<&str> = shown
-        .split("\x1b]8;;")
-        .filter_map(|s| s.split_once("\x1b\\").map(|(u, _)| u))
+        .split("\x1b]8;")
+        .filter_map(|s| s.split_once("\x1b\\")?.0.split_once(';'))
+        .map(|(_, u)| u)
         .filter(|u| !u.is_empty())
         .collect();
     assert_eq!(
