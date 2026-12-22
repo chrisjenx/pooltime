@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.52.0](https://github.com/chrisjenx/pooltime/compare/v1.51.0...v1.52.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** a new session can go to a machine that doesn't have the repo yet ([#308](https://github.com/chrisjenx/pooltime/issues/308)) ([2c70a98](https://github.com/chrisjenx/pooltime/commit/2c70a9872a6b6f2ebefe612a4c813b7a98dfbfb2))
+
 ## [1.51.0](https://github.com/chrisjenx/pooltime/compare/v1.50.0...v1.51.0) (2026-12-21)
 
 
