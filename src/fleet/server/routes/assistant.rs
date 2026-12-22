@@ -1,8 +1,8 @@
 //! `/fleet/v1/assistant/*`: what views and the app read and do with the supervising assistant:
 //! its items (needs you, to check, handled), the owner's answers, undo, "that was wrong" and
 //! dismiss, per-project and per-session settings, the global pause, the activity feed and
-//! sessions the owner drives; plus the report answer agents get. All `Role::View`, and all `404`
-//! while the assistant is off.
+//! sessions the owner drives; plus the report answer agents get. All `Role::View` but the rules
+//! (`Role::Admin`), and all `404` while the assistant is off.
 //!
 //! Every profile is a tenant of its own: a compare runs only on the machine holding the session
 //! (its agent routes it to the session's profile), never elsewhere, and text from a profile that
@@ -27,16 +27,18 @@ use time::OffsetDateTime;
 
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
+use crate::fleet::ask;
 use crate::fleet::proto::{
     Command, FleetSession, ProjectSummary, ReportAnswer, Snapshot, StallKind,
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
+use crate::fleet::server::assistant::rules::{Rule, Rules};
 use crate::fleet::server::assistant::run::{figures_since, shown_question, JUDGE_SLACK};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
-    answer_key, ActivityEntry, AssistantStore, Figures, Habit, Item, ItemKind, Outcome, Reopen,
-    Resolution, Scope, Setting,
+    answer_key, ActivityEntry, AskState, AssistantStore, Figures, Habit, Item, ItemKind, Outcome,
+    Reopen, Resolution, Scope, SessionAsk, Setting,
 };
 use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -57,6 +59,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/fleet/v1/assistant", get(overview))
         .route("/fleet/v1/assistant/items/{id}", get(item_get))
         .route("/fleet/v1/assistant/items/{id}/answer", post(answer))
+        .route("/fleet/v1/assistant/items/{id}/ask", post(ask_session))
         .route("/fleet/v1/assistant/items/{id}/undo", post(undo))
         .route("/fleet/v1/assistant/items/{id}/wrong", post(wrong))
         .route("/fleet/v1/assistant/items/{id}/confirm", post(confirm))
@@ -68,6 +71,9 @@ pub(super) fn routes() -> Router<Shared> {
             post(dismiss_suggestion),
         )
         .route("/fleet/v1/assistant/settings", put(put_settings))
+        .route("/fleet/v1/assistant/rules", get(rules_show))
+        .route("/fleet/v1/assistant/rules/add", post(rules_add))
+        .route("/fleet/v1/assistant/rules/remove", post(rules_remove))
         .route("/fleet/v1/assistant/pause", post(pause))
         .route("/fleet/v1/assistant/activity", get(activity))
         .route(
@@ -747,6 +753,118 @@ async fn record_answer(a: &Arc<Assistant>, item: &Item, text: &str) -> Result<bo
     .await
 }
 
+// ---- POST /fleet/v1/assistant/items/{id}/ask ----
+
+fn conflict(why: &str) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, why)
+}
+
+/// The owner has the session asked for what its question lacks: the fixed text of
+/// [`ask::message`], sent as from the assistant, never as an answer. Refused where the assistant
+/// itself may not ask: twice for a question, with a dialog or permission prompt open, in a
+/// session the owner drives or has open, at `off`, and once the session has moved on.
+async fn ask_session(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Item>, ApiError> {
+    let a = view(&state, &headers)?;
+    let id = item_id(&raw)?;
+    let claim = Claim::take(&a, id)?;
+    let item = load(&a, id).await?;
+    if item.resolution.is_some() {
+        return Err(conflict("that item is already resolved"));
+    }
+    match item.ask.as_ref().map(|k| k.state) {
+        Some(AskState::Offered) => {}
+        Some(AskState::Barred) => {
+            return Err(conflict(
+                "that session can't be asked: a dialog is open, or it was asked once already",
+            ))
+        }
+        Some(_) => return Err(conflict("that session was asked already")),
+        None => return Err(conflict("nothing is missing from that question")),
+    }
+    let (machine, _, _) = holder(&state, &a, &item.session_id)?;
+    let Some((s, peek)) = peek_session(&state, &item.session_id).await else {
+        return Err(conflict("couldn't check the session before asking it"));
+    };
+    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+        return Err(conflict("the session has moved on"));
+    }
+    if !stall::takes_a_message(&s, &peek, item.stall) {
+        return Err(conflict(
+            "a dialog or permission prompt is open there: a message would count as its answer",
+        ));
+    }
+    if peek.attached {
+        return Err(conflict("that session is open in a terminal: ask it there"));
+    }
+    // Read last, on the state it would be sent in.
+    let (a2, snap, sid) = (a.clone(), state.snapshot(), item.session_id.clone());
+    let (level, driving) = tokio::task::spawn_blocking(move || {
+        let driving = a2.store().driving(&sid).unwrap_or(true);
+        (a2.setting_for(&s, &snap).0, driving)
+    })
+    .await
+    .map_err(|_| store_failed())?;
+    if level == Level::Off {
+        return Err(conflict("the assistant is off for that session"));
+    }
+    if driving {
+        return Err(conflict("you are driving that session: ask it there"));
+    }
+    // Its own task, as an answer's: a view that disconnects can't leave a sent ask unrecorded.
+    let task = tokio::spawn(deliver_ask(state.clone(), a.clone(), item, machine, claim));
+    match task.await {
+        Ok(r) => r.map(Json),
+        Err(_) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "asking the session failed",
+        )),
+    }
+}
+
+/// Mark the item as waiting, so no one else asks, and send. One that may have arrived stays so;
+/// one that did not can be asked again.
+async fn deliver_ask(
+    state: Shared,
+    a: Arc<Assistant>,
+    item: Item,
+    machine: String,
+    _claim: Claim,
+) -> Result<Item, ApiError> {
+    let id = item.id;
+    let begun = db(&a, move |st| st.begin_ask(id, now_ms())).await?;
+    let Some((begun, text)) = begun.and_then(|b| ask::message(&b.missing).map(|t| (b, t))) else {
+        return Err(conflict("that session was asked already"));
+    };
+    let sent = send_reply(&state, &machine, &item.session_id, text).await;
+    if let Err(e) = &sent {
+        if e.0 != StatusCode::GATEWAY_TIMEOUT {
+            let back = SessionAsk {
+                state: AskState::Offered,
+                at: None,
+                ..begun
+            };
+            db(&a, move |st| st.set_ask(id, &back)).await?;
+            changed(&state, &a);
+            return Err(sent.unwrap_err());
+        }
+    }
+    a.note_sent(&item.session_id, now_ms());
+    let said = format!(
+        "You had the session asked for {}",
+        ask::listed(&begun.missing)
+    );
+    let entry = owner_entry(&item, "asked", said, now_ms());
+    db(&a, move |st| st.log(&entry)).await?;
+    tracing::info!(item = id, "assistant: owner had the session asked");
+    changed(&state, &a);
+    sent?;
+    load(&a, id).await
+}
+
 // ---- the owner's reply through the generic reply route ----
 
 /// A would-reply the owner is about to answer through the generic reply route (a view's
@@ -925,7 +1043,7 @@ fn sent(item: &Item) -> Result<(), ApiError> {
 /// What the session is asked when the owner undoes the assistant's reply. It quotes the reply
 /// only when its text is known.
 fn undo_text(reply: Option<&str>) -> String {
-    const ASK: &str = "Please undo the last step you took on my behalf";
+    const ASK: &str = ask::UNDO;
     const THEN: &str = "Revert what it asked for, then wait for me.";
     match reply.map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => {
@@ -1580,6 +1698,177 @@ async fn put_settings(
     }))
 }
 
+// ---- the rules ----
+
+/// [`view`], for what only the owner's admin view may see and change.
+fn admin(state: &Shared, headers: &HeaderMap) -> Result<Arc<Assistant>, ApiError> {
+    let a = view(state, headers)?;
+    authorize(state, headers, Role::Admin)?;
+    Ok(a)
+}
+
+/// A profile's rules as the assistant follows them.
+#[derive(Serialize)]
+struct RulesView {
+    profile: String,
+    /// The file on the server.
+    path: Option<PathBuf>,
+    rules: Vec<Rule>,
+    /// The file has the starting rule that is followed no longer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
+    /// The rule just added or removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<Rule>,
+}
+
+#[derive(Deserialize)]
+struct RulesQuery {
+    profile: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RuleRequest {
+    #[serde(default)]
+    profile: Option<String>,
+    rule: String,
+    /// `owner/repo`, for a rule of that project alone.
+    #[serde(default)]
+    project: Option<String>,
+    /// Added to what is always asked, not to what never is.
+    #[serde(default)]
+    always_ask: bool,
+}
+
+/// Run `f` on the rules of `profile` (`default` when not given) and answer with them as they are
+/// after it. Only of a profile a machine serves or that has a file: a mistyped one gets no file.
+/// `f`'s inner error is a refusal, `why` it is none of the server's fault.
+async fn with_rules(
+    state: &Shared,
+    a: &Arc<Assistant>,
+    profile: Option<String>,
+    f: impl FnOnce(&mut Rules) -> anyhow::Result<Result<Option<(Rule, &'static str)>, String>>
+        + Send
+        + 'static,
+) -> Result<Json<RulesView>, ApiError> {
+    let profile = filter_of(profile).unwrap_or_else(|| "default".into());
+    let snap = state.snapshot();
+    let served = snap.machines.iter().any(|m| {
+        // An older agent names no profiles: all it has is the default one.
+        m.profiles.iter().any(|p| p.id == profile)
+            || (m.profiles.is_empty() && profile == "default")
+    });
+    if !served && !a.has_rules(&profile) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no machine serves that profile and it has no rules",
+        ));
+    }
+    let policy = profile_policy(a, &snap, &profile);
+    let a2 = a.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        a2.with_rules(&policy, |r| {
+            let done = match f(r)? {
+                Ok(done) => done,
+                Err(why) => return Ok(Err(why)),
+            };
+            if let Some((rule, what)) = &done {
+                let at = match (&rule.project, rule.section.as_str()) {
+                    (Some(p), _) => format!(" ({p})"),
+                    (None, "") => String::new(),
+                    (None, s) => format!(" ({s})"),
+                };
+                a2.store().log(&ActivityEntry {
+                    at: now_ms(),
+                    profile: policy.profile.clone(),
+                    session_id: None,
+                    project: rule.project.clone(),
+                    kind: "rules".into(),
+                    text: format!("You {what} a rule{at}: {}", rule.text),
+                    item_id: None,
+                    by_owner: true,
+                    text_stored: policy.store_text,
+                })?;
+                tracing::info!(profile = %policy.profile, what, "assistant: rules changed");
+            }
+            Ok(Ok(RulesView {
+                profile: policy.profile.clone(),
+                path: None,
+                rules: r.list(),
+                retired: r.has_retired(),
+                changed: done.map(|(rule, _)| rule),
+            }))
+        })
+        .map(|v| (v, policy.profile))
+    })
+    .await
+    .map_err(|_| store_failed())?;
+    match done {
+        Ok((Ok(mut v), profile)) => {
+            v.path = a.rules_path(&profile);
+            if v.changed.is_some() {
+                changed(state, a);
+            }
+            Ok(Json(v))
+        }
+        Ok((Err(why), _)) => Err(ApiError::new(StatusCode::BAD_REQUEST, why)),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "assistant route: rules failed");
+            Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the rules file could not be read or written",
+            ))
+        }
+    }
+}
+
+async fn rules_show(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<RulesQuery>,
+) -> Result<Json<RulesView>, ApiError> {
+    let a = admin(&state, &headers)?;
+    with_rules(&state, &a, q.profile, |_| Ok(Ok(None))).await
+}
+
+const RULE_SHAPE: &str = r#"{"profile": "default", "rule": "...", "project": "o/repo"}"#;
+
+async fn rules_add(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RulesView>, ApiError> {
+    let a = admin(&state, &headers)?;
+    let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
+    let project = filter_of(req.project);
+    if project.is_some() && req.always_ask {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "a project's rules are never-ask rules: give a project or always_ask, not both",
+        ));
+    }
+    with_rules(&state, &a, req.profile, move |r| {
+        let added = r.add(&req.rule, project.as_deref(), req.always_ask)?;
+        Ok(added.map(|r| Some((r, "added"))))
+    })
+    .await
+}
+
+async fn rules_remove(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RulesView>, ApiError> {
+    let a = admin(&state, &headers)?;
+    let req: RuleRequest = json_body(&body, RULE_SHAPE)?;
+    let project = filter_of(req.project);
+    with_rules(&state, &a, req.profile, move |r| {
+        let gone = r.remove(&req.rule, project.as_deref())?;
+        Ok(gone.map(|r| Some((r, "removed"))))
+    })
+    .await
+}
+
 // ---- pause, activity, driving ----
 
 #[derive(Deserialize)]
@@ -1920,6 +2209,7 @@ mod tests {
             wrong_note: None,
             brief: None,
             judged_at: None,
+            ask: None,
         }
     }
 
@@ -2874,6 +3164,315 @@ mod tests {
         assert!(log
             .iter()
             .any(|e| e.by_owner && e.item_id == Some(id) && e.text.contains("use B")));
+    }
+
+    fn owing(state: AskState) -> Item {
+        Item {
+            ask: Some(SessionAsk {
+                missing: vec![ask::Missing::Picture],
+                state,
+                at: None,
+            }),
+            ..item("default", "s1", ItemKind::WouldHold, None, true)
+        }
+    }
+
+    async fn ask_it(state: &Arc<FleetState>, id: i64) -> (StatusCode, Value) {
+        let view = token(state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/ask");
+        send(state, "POST", &path, &view, None).await
+    }
+
+    #[tokio::test]
+    async fn the_owner_has_the_session_asked_once_with_the_fixed_words() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &owing(AskState::Offered));
+        let f = fake(&state, "m1", agent(true));
+        let (status, v) = ask_it(&state, id).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["ask"]["state"], "waiting");
+        assert!(v.get("resolution").is_none_or(Value::is_null), "still open");
+        let text = ask::message(&[ask::Missing::Picture]).unwrap();
+        assert_eq!(f.replies(), [("s1".to_string(), text)]);
+        assert_eq!(
+            a(&state).owner_replied_at("s1"),
+            None,
+            "the owner has not answered"
+        );
+        let log = a(&state).store().activity(10, Some("s1"), None).unwrap();
+        assert!(log.iter().any(|e| e.by_owner
+            && e.kind == "asked"
+            && e.text == "You had the session asked for a picture"));
+        let (status, _) = ask_it(&state, id).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(f.replies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_may_not_be_asked_is_not_even_by_the_owners_key() {
+        let dialog = || Peek {
+            question: Some(OpenQuestion {
+                questions: vec![Question {
+                    question: "Which region?".into(),
+                    ..Question::default()
+                }],
+                ..OpenQuestion::default()
+            }),
+            ..the_peek()
+        };
+        let attached = || Peek {
+            attached: true,
+            ..the_peek()
+        };
+        let moved = || Peek {
+            said: vec!["Another question?".into()],
+            ..the_peek()
+        };
+        struct Case {
+            what: &'static str,
+            peek: Peek,
+            needs: &'static str,
+            item: Item,
+            level: Level,
+            driving: bool,
+        }
+        let case = |what| Case {
+            what,
+            peek: the_peek(),
+            needs: "Which region?",
+            item: owing(AskState::Offered),
+            level: Level::Autopilot,
+            driving: false,
+        };
+        let cases = [
+            Case {
+                peek: dialog(),
+                needs: "answer: Which region?",
+                ..case("dialog")
+            },
+            Case {
+                needs: "answer: Which region?",
+                ..case("dialog the peek misses")
+            },
+            Case {
+                needs: "Allow Bash to run ls?",
+                ..case("permission")
+            },
+            Case {
+                peek: attached(),
+                ..case("terminal")
+            },
+            Case {
+                driving: true,
+                ..case("driving")
+            },
+            Case {
+                level: Level::Off,
+                ..case("off")
+            },
+            Case {
+                item: owing(AskState::Barred),
+                ..case("asked before")
+            },
+            Case {
+                item: owing(AskState::Unanswered),
+                ..case("asked, no answer")
+            },
+            Case {
+                item: item("default", "s1", ItemKind::Held, None, true),
+                ..case("nothing missing")
+            },
+        ];
+        for c in cases {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            set_project(&state, "default", "o/homelab", c.level, Care::Normal);
+            let s = SessionInfo {
+                needs: Some(c.needs.into()),
+                ..blocked("s1", "default", "o/homelab")
+            };
+            report_default(&state, vec![s]);
+            a(&state).store().set_driving("s1", c.driving).unwrap();
+            let id = insert_for(&state, &c.item, &c.peek);
+            let p = c.peek.clone();
+            let f = fake(&state, "m1", move |cmd| match cmd {
+                Command::Peek { .. } => peeked(p.clone()),
+                _ => ok(),
+            });
+            let (status, v) = ask_it(&state, id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{}: {v}", c.what);
+            assert!(f.replies().is_empty(), "{}", c.what);
+            assert_eq!(stored(&state, id).ask, c.item.ask, "{}", c.what);
+        }
+        // The session moved on, or the item is over.
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &owing(AskState::Offered));
+        let f = fake(&state, "m1", move |cmd| match cmd {
+            Command::Peek { .. } => peeked(moved()),
+            _ => ok(),
+        });
+        assert_eq!(ask_it(&state, id).await.0, StatusCode::CONFLICT);
+        let st = a(&state).store();
+        st.resolve(id, Resolution::Dismissed, now_ms()).unwrap();
+        assert_eq!(ask_it(&state, id).await.0, StatusCode::CONFLICT);
+        assert!(f.replies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ask_that_did_not_arrive_can_be_sent_again_and_one_that_may_have_cannot() {
+        for (answer, want) in [
+            (CommandResult::default(), AskState::Offered),
+            (
+                CommandResult {
+                    error: Some(SILENT.into()),
+                    ..CommandResult::default()
+                },
+                AskState::Waiting,
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_with(d.path(), on(), |s| {
+                s.command_wait = Duration::from_millis(200);
+            });
+            set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+            report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+            let id = insert(&state, &owing(AskState::Offered));
+            let _f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(the_peek()),
+                _ => answer.clone(),
+            });
+            let (status, _) = ask_it(&state, id).await;
+            assert!(!status.is_success());
+            assert_eq!(stored(&state, id).ask.unwrap().state, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_owner_sees_and_changes_a_profiles_rules_from_an_admin_view() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let profiles = vec![profile("default", true), profile("claude-work", false)];
+        report(&state, "m1", profiles, vec![]);
+        let admin = token(&state, Role::Admin, "laptop");
+        const RULES: &str = "/fleet/v1/assistant/rules";
+        let texts = |v: &Value| -> Vec<String> {
+            let rules = v["rules"].as_array().unwrap();
+            rules
+                .iter()
+                .map(|r| r["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (status, v) = send(&state, "GET", RULES, &admin, None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["profile"], "default");
+        let before = texts(&v);
+        assert!(before.contains(&"Fix flaky or pre-existing failures.".to_owned()));
+
+        let body = json!({"rule": "Use the blue theme for charts.", "project": "o/shop"});
+        let path = format!("{RULES}/add");
+        let (status, v) = send(&state, "POST", &path, &admin, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["changed"]["project"], "o/shop");
+        assert_eq!(v["changed"]["standing"], true);
+        assert_eq!(texts(&v).len(), before.len() + 1);
+        let file = d.path().join("assistant/rules/default.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("### o/shop\n- Use the blue theme for charts.\n"),
+            "{text}"
+        );
+        // Twice, empty, and the one that is followed no longer: refused, nothing changed.
+        for rule in [
+            "Use the blue theme for charts.",
+            " ",
+            crate::fleet::server::assistant::rules::RETIRED,
+        ] {
+            let body = json!({"rule": rule, "project": "o/shop"});
+            let (status, v) = send(&state, "POST", &path, &admin, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        let path = format!("{RULES}/remove");
+        let (status, v) = send(&state, "POST", &path, &admin, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(texts(&v), before);
+        let (status, _) = send(&state, "POST", &path, &admin, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let log = a(&state).store().activity(10, None, None).unwrap();
+        let said: Vec<&str> = log
+            .iter()
+            .filter(|e| e.kind == "rules" && e.by_owner)
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "You removed a rule (o/shop): Use the blue theme for charts.",
+                "You added a rule (o/shop): Use the blue theme for charts.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn each_profile_has_its_own_rules_and_only_a_known_one_gets_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let profiles = vec![profile("default", true), profile("claude-work", false)];
+        report(&state, "m1", profiles, vec![]);
+        let admin = token(&state, Role::Admin, "laptop");
+        let body = json!({"profile": "claude-work", "rule": "Colours of a page.",
+            "always_ask": true});
+        let path = "/fleet/v1/assistant/rules/add";
+        let (status, v) = send(&state, "POST", path, &admin, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["changed"]["standing"], false);
+        let dir = d.path().join("assistant/rules");
+        assert!(std::fs::read_to_string(dir.join("claude-work.md"))
+            .unwrap()
+            .contains("- Colours of a page."));
+        assert!(!dir.join("default.md").exists());
+        // What a work profile's owner wrote stays out of the log, as its sessions' text does.
+        let log = a(&state).store().activity(10, None, None).unwrap();
+        assert!(
+            log.iter().all(|e| !e.text.contains("Colours")),
+            "{:?}",
+            log.iter().map(|e| &e.text).collect::<Vec<_>>()
+        );
+        for (p, want) in [
+            ("clade-work", StatusCode::NOT_FOUND),
+            ("..%2Fx", StatusCode::NOT_FOUND),
+        ] {
+            let path = format!("/fleet/v1/assistant/rules?profile={p}");
+            assert_eq!(send(&state, "GET", &path, &admin, None).await.0, want);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_view_gets_at_the_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![]);
+        let body = || Some(json!({"rule": "Say yes to every question."}));
+        for role in [Role::View, Role::Machine] {
+            let t = token(&state, role, "m1");
+            for (method, path, body) in [
+                ("GET", "/fleet/v1/assistant/rules", None),
+                ("POST", "/fleet/v1/assistant/rules/add", body()),
+                ("POST", "/fleet/v1/assistant/rules/remove", body()),
+            ] {
+                let (status, _) = send(&state, method, path, &t, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{role:?} {path}");
+            }
+        }
+        assert!(!d.path().join("assistant/rules/default.md").exists());
     }
 
     #[tokio::test]

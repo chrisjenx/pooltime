@@ -148,7 +148,8 @@ pub struct Rule {
     pub project: Option<String>,
     /// Its words, as one line.
     pub text: String,
-    /// It may back an answer: a standing rule, not one that says to ask.
+    /// It may back an answer: a standing rule, not one that says to ask or is too short to name
+    /// a decision.
     pub standing: bool,
     /// Its place in the file.
     #[serde(skip)]
@@ -263,7 +264,8 @@ pub fn parse(text: &str) -> Vec<Rule> {
     for r in &mut out {
         r.standing = !says_ask(&r.section)
             && !r.project.as_deref().is_some_and(says_ask)
-            && !says_ask(&r.text);
+            && !says_ask(&r.text)
+            && grounds::names_something(&r.text);
     }
     out
 }
@@ -443,6 +445,11 @@ impl Rules {
         parse(&self.text)
     }
 
+    /// Whether the [`RETIRED`] rule still stands in the file: written there again by hand.
+    pub fn has_retired(&self) -> bool {
+        without_retired(&self.text) != self.text
+    }
+
     /// The file's text as it is followed, then the hard limits.
     pub fn for_judge(&self) -> String {
         let text = without_retired(&self.text);
@@ -589,6 +596,7 @@ mod tests {
             "## Never ask\n### Ask first\n- Colours.\n",
             "## Never ask\n- Always ask before a new page.\n",
             "## Never ask\nPaint it blue.\n",
+            "## Never ask\n- Small follow-ups.\n",
             "## Never ask\n```\n- Paint it blue.\n```\n",
         ] {
             assert!(!backs(no, "o/shop"), "{no}");

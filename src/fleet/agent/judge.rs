@@ -406,8 +406,8 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          nothing. Leave `grounds` out when you have none.\n\
          - None of these are grounds: what the session recommends, prefers or marks \
          \"(Recommended)\"; what was done in a case that is only like this one; a rule too general \
-         to name this decision; that it is small, usual or easy to undo; how the owner answered \
-         before, below.\n\
+         to name this decision (\"small things are fine\" names none); that it is small, usual or \
+         easy to undo; how the owner answered before, below.\n\
          - Without grounds the decision is the owner's: the verdict is `hold`, also for an offer \
          or loose ends that look harmless. Your own pick goes in the brief, as a guess.\n\
          - `confidence` is `high` only for a reply whose grounds settle all of what is asked. \

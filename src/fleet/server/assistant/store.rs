@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::repo_project;
 use crate::config::{Care, Level};
+use crate::fleet::ask::{self, Missing};
 use crate::fleet::proto::{
     BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
 };
@@ -70,6 +71,33 @@ pub enum Outcome {
     Undone,
     /// A sent reply the owner called wrong.
     Wrong,
+}
+
+/// Where asking the session for what the owner needs stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskState {
+    /// Nothing was sent; the owner can have it sent.
+    Offered,
+    /// Nothing was sent and nothing may be: a dialog is open, or it was asked once already.
+    Barred,
+    /// It was asked, and is at work on it.
+    Waiting,
+    /// It was asked and stopped again without a question of its own.
+    Answered,
+    /// It was asked and has not answered for a while.
+    Unanswered,
+}
+
+/// What a session owes the owner before they decide, and whether it was asked for it. Fixed words
+/// only, so it is kept for every profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAsk {
+    pub missing: Vec<Missing>,
+    pub state: AskState,
+    /// When it was asked (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -129,12 +157,20 @@ pub struct Item {
     /// `None`: when it was filed (older rows).
     #[serde(skip)]
     pub judged_at: Option<u64>,
+    /// What the session has not given the owner yet, on an item that waits on them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<SessionAsk>,
 }
 
 impl Item {
     /// When it was judged: when it was filed, where nothing says otherwise.
     pub fn judged(&self) -> u64 {
         self.judged_at.unwrap_or(self.created_at)
+    }
+
+    /// When its session was asked for something, if it was.
+    pub fn asked_at(&self) -> Option<u64> {
+        self.ask.as_ref()?.at
     }
 
     /// Whether this open item waits on the owner (Needs you), as opposed to being there to
@@ -328,7 +364,7 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at";
+    judged_at, ask";
 
 /// When an item was judged ([`Item::judged_at`]): what its level's figures go by.
 const JUDGED: &str = "COALESCE(judged_at, created_at)";
@@ -419,6 +455,9 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .get::<_, Option<String>>(30)?
             .and_then(|s| serde_json::from_str(&s).ok()),
         judged_at: row.get::<_, Option<i64>>(31)?.map(|v| v as u64),
+        ask: row
+            .get::<_, Option<String>>(32)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -588,6 +627,7 @@ impl AssistantStore {
             ("wrong_note", "TEXT"),
             ("brief", "TEXT"),
             ("judged_at", "INTEGER"),
+            ("ask", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -637,7 +677,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -676,6 +716,7 @@ impl AssistantStore {
                     .map(serde_json::to_string)
                     .transpose()?,
                 item.judged_at.map(|v| v as i64),
+                item.ask.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -1383,35 +1424,82 @@ impl AssistantStore {
         Ok(out)
     }
 
-    /// When the assistant last sent session `sid` a reply, by its handled and guessed items
-    /// (made just after the send).
-    pub fn last_sent_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT MAX(created_at) FROM assistant_items \
-                 WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
-                [sid],
-                |r| r.get::<_, Option<i64>>(0),
-            )?
-            .map(|v| v as u64))
+    /// Where asking the session for item `id` stands now. Only of an open item.
+    pub fn set_ask(&self, id: i64, ask: &SessionAsk) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET ask = ?2 WHERE id = ?1 AND resolution IS NULL",
+            params![id, serde_json::to_string(ask)?],
+        )?;
+        Ok(())
     }
 
-    /// When each reply the assistant sent session `sid` was filed, whether or not its text is kept.
+    /// Take open item `id` from offered to waiting at `at`, for one sender only: `None` when it
+    /// is not offered (any more).
+    pub fn begin_ask(&self, id: i64, at: u64) -> anyhow::Result<Option<SessionAsk>> {
+        let conn = self.conn();
+        let open = get_item(&conn, id)?.filter(|i| i.resolution.is_none());
+        let Some(ask) = open
+            .and_then(|i| i.ask)
+            .filter(|a| a.state == AskState::Offered)
+        else {
+            return Ok(None);
+        };
+        let ask = SessionAsk {
+            state: AskState::Waiting,
+            at: Some(at),
+            ..ask
+        };
+        conn.execute(
+            "UPDATE assistant_items SET ask = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&ask)?],
+        )?;
+        Ok(Some(ask))
+    }
+
+    /// When session `sid` was last asked for something.
+    pub fn last_asked_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
+        Ok(self.asks(sid)?.into_iter().map(|(at, _)| at).max())
+    }
+
+    /// Every time session `sid` was asked for something, and for what.
+    fn asks(&self, sid: &str) -> anyhow::Result<Vec<(u64, Vec<Missing>)>> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare("SELECT ask FROM assistant_items WHERE session_id = ?1 AND ask IS NOT NULL")?;
+        let rows = st.query_map([sid], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let ask = serde_json::from_str::<SessionAsk>(&r?).ok();
+            out.extend(ask.and_then(|a| Some((a.at?, a.missing))));
+        }
+        Ok(out)
+    }
+
+    /// When the assistant last sent session `sid` anything: a reply, by its handled and guessed
+    /// items (made just after the send), or a message asking for something.
+    pub fn last_sent_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
+        Ok(self.sent_times(sid)?.into_iter().max())
+    }
+
+    /// The time of everything the assistant sent session `sid`, whether or not its text is kept.
     pub fn sent_times(&self, sid: &str) -> anyhow::Result<Vec<u64>> {
+        let asked = self.asks(sid)?;
         let conn = self.conn();
         let mut st = conn.prepare(
             "SELECT created_at FROM assistant_items \
              WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
         )?;
         let rows = st.query_map([sid], |r| Ok(r.get::<_, i64>(0)? as u64))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut times = rows.collect::<Result<Vec<u64>, _>>()?;
+        times.extend(asked.into_iter().map(|(at, _)| at));
+        Ok(times)
     }
 
     /// The replies the assistant sent session `sid` (its handled and guessed items, made just
     /// after each send), newest first, as (when the item was made, the reply). Items whose text
-    /// is not stored have none to give.
+    /// is not stored have none to give. The messages asking for something count too.
     pub fn sent_replies(&self, sid: &str) -> anyhow::Result<Vec<(u64, String)>> {
+        let asked = self.asks(sid)?;
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT created_at, reply FROM assistant_items \
@@ -1422,7 +1510,11 @@ impl AssistantStore {
         let rows = stmt.query_map([sid], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut sent = rows.collect::<Result<Vec<(u64, String)>, _>>()?;
+        let said = |(at, m): (u64, Vec<Missing>)| Some((at, ask::message(&m)?));
+        sent.extend(asked.into_iter().filter_map(said));
+        sent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        Ok(sent)
     }
 
     pub fn set_note(&self, key: &str, value: &str) -> anyhow::Result<()> {
@@ -1632,6 +1724,7 @@ pub(crate) mod tests {
             wrong_note: None,
             brief: None,
             judged_at: None,
+            ask: None,
         }
     }
 
@@ -1725,6 +1818,53 @@ pub(crate) mod tests {
             vec![(30, "UTC".to_owned()), (10, "yes".to_owned())]
         );
         assert!(s.sent_replies("s2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ask_is_kept_for_every_profile_begun_once_and_known_as_sent() {
+        let (s, _d) = store();
+        let ask = |state, at| SessionAsk {
+            missing: vec![Missing::Picture],
+            state,
+            at,
+        };
+        let insert = |fp: &str, stored, a: Option<SessionAsk>| {
+            s.insert_item(&Item {
+                ask: a,
+                text_stored: stored,
+                ..held("s1", fp)
+            })
+            .unwrap()
+        };
+        assert_eq!(s.last_asked_at("s1").unwrap(), None);
+        // Fixed words: kept where the session's own text is not.
+        let id = insert("a", false, Some(ask(AskState::Offered, None)));
+        let read = |id| s.item(id).unwrap().unwrap().ask;
+        assert_eq!(read(id), Some(ask(AskState::Offered, None)));
+        assert_eq!(s.last_asked_at("s1").unwrap(), None, "nothing was sent");
+        assert_eq!(s.last_sent_at("s1").unwrap(), None);
+        // One sender only.
+        let begun = ask(AskState::Waiting, Some(70));
+        assert_eq!(s.begin_ask(id, 70).unwrap(), Some(begun.clone()));
+        assert_eq!(s.begin_ask(id, 80).unwrap(), None);
+        assert_eq!(read(id), Some(begun.clone()));
+        // The message is the assistant's, not the owner's.
+        assert_eq!(s.last_asked_at("s1").unwrap(), Some(70));
+        assert_eq!(s.last_sent_at("s1").unwrap(), Some(70));
+        assert_eq!(s.sent_times("s1").unwrap(), [70]);
+        let text = ask::message(&[Missing::Picture]).unwrap();
+        assert_eq!(s.sent_replies("s1").unwrap(), [(70, text)]);
+        assert_eq!(s.last_asked_at("s2").unwrap(), None);
+        // Neither one that may not be asked nor a closed one.
+        let barred = insert("b", true, Some(ask(AskState::Barred, None)));
+        let none = insert("c", true, None);
+        let closed = insert("d", true, Some(ask(AskState::Offered, None)));
+        s.resolve(closed, Resolution::Dismissed, 90).unwrap();
+        for id in [barred, none, closed, 999] {
+            assert_eq!(s.begin_ask(id, 99).unwrap(), None);
+        }
+        s.set_ask(closed, &begun).unwrap();
+        assert_eq!(read(closed), Some(ask(AskState::Offered, None)));
     }
 
     #[test]

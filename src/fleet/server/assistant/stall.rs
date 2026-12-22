@@ -196,6 +196,26 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
     }
 }
 
+/// Whether a message can be put to a session stopped on `stall` without answering anything: it
+/// has stopped, its transcript was read, and no dialog and no permission prompt is open. In
+/// doubt, no: whatever is typed into one of those counts as its answer.
+pub fn takes_a_message(s: &FleetSession, peek: &Peek, stall: StallKind) -> bool {
+    let needs = s.info.needs.as_deref().unwrap_or_default();
+    // A tool still running while the session waits is one waiting on approval.
+    let tool_running = peek
+        .tools
+        .last()
+        .is_some_and(|t| t.status == ToolStatus::Running);
+    matches!(s.info.state, SessionState::Blocked | SessionState::Done)
+        && !matches!(stall, StallKind::Permission | StallKind::BuriedAsk)
+        && peek.transcript
+        && peek.question.is_none()
+        && !tool_running
+        && !is_permission(Some(needs))
+        // How Claude Code puts an open dialog.
+        && !needs.trim_start().starts_with("answer:")
+}
+
 /// The question sentences in the session's own text that are addressed to the owner. A question
 /// is dropped when it has no cue for the reader, when a later sentence in its paragraph answers
 /// it, or when the very next sentence is the session going to look for itself (unless the
@@ -594,6 +614,51 @@ mod tests {
             name: "Bash".into(),
             summary: "cargo test".into(),
             status,
+        }
+    }
+
+    #[test]
+    fn a_message_is_only_put_where_it_answers_nothing() {
+        use StallKind::{BuriedAsk, LooseEnds, Offer, Permission, Question};
+        let read = || peek(&["Which region?"]);
+        let open = || Peek {
+            question: Some(Default::default()),
+            ..read()
+        };
+        let running = || Peek {
+            tools: vec![tool(ToolStatus::Ok), tool(ToolStatus::Running)],
+            ..read()
+        };
+        let asks = Some("Which region?");
+        for (s, p, stall, takes) in [
+            (sess(Blocked, asks), read(), Question, true),
+            (sess(Blocked, None), read(), Question, true),
+            (sess(Done, None), read(), Offer, true),
+            (sess(Done, None), read(), LooseEnds, true),
+            // An open dialog, by the transcript or by Claude Code's word for it.
+            (sess(Blocked, asks), open(), Question, false),
+            (
+                sess(Blocked, Some("answer: Which region?")),
+                read(),
+                Question,
+                false,
+            ),
+            // A permission prompt, by any sign of it.
+            (sess(Blocked, asks), read(), Permission, false),
+            (sess(Blocked, asks), running(), Question, false),
+            (
+                sess(Blocked, Some("approve Bash: ls")),
+                read(),
+                Question,
+                false,
+            ),
+            // At work, or not read.
+            (sess(Working, asks), read(), Question, false),
+            (sess(Working, None), read(), BuriedAsk, false),
+            (sess(Blocked, asks), Peek::default(), Question, false),
+        ] {
+            let got = takes_a_message(&s, &p, stall);
+            assert_eq!(got, takes, "{:?} {p:?} {stall:?}", s.info);
         }
     }
 

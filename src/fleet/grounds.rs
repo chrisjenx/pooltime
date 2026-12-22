@@ -36,7 +36,7 @@ pub fn or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Grounds>, D::Er
     Ok(serde_json::from_value(v).ok())
 }
 
-/// The owner's words must say more than "yes" or "do it" to name a decision.
+/// Words must say more than "yes" or "do it" to name a decision.
 const MIN_WORDS: usize = 3;
 
 struct Word {
@@ -110,6 +110,11 @@ fn quoted(quote: &str) -> Vec<String> {
 fn same_word(a: &str, b: &str, last: bool) -> bool {
     let bare = |w: &str| w.trim_end_matches(['.', '!', '"', '\u{201D}']).to_owned();
     a == b || (last && bare(a) == bare(b))
+}
+
+/// Whether `text` says enough to name a decision: "Small follow-ups." names none.
+pub fn names_something(text: &str) -> bool {
+    words(text, false).len() >= MIN_WORDS
 }
 
 /// Whether `quote` is all of `text`, word for word.

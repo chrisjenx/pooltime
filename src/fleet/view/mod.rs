@@ -114,7 +114,7 @@ enum Msg {
         arrived: Option<bool>,
     },
     /// What an open item card asked for.
-    AssistantCard(assistant::CardFetched),
+    AssistantCard(Box<assistant::CardFetched>),
     /// The tail of an open card's conversation (`None`: it couldn't be read).
     AssistantTranscript {
         id: i64,
@@ -572,7 +572,7 @@ fn ui_turns(
             }
             let (c, tx) = (client.clone(), tx.clone());
             rt.spawn(async move {
-                let _ = tx.send(Msg::AssistantCard(fetch_card(&c, req).await));
+                let _ = tx.send(Msg::AssistantCard(Box::new(fetch_card(&c, req).await)));
             });
         }
 
@@ -1354,7 +1354,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             } => app.files_answered(session_id, query, files),
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
-            Msg::AssistantCard(fetched) => app.assistant_card_loaded(fetched),
+            Msg::AssistantCard(fetched) => app.assistant_card_loaded(*fetched),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
             Msg::AssistantSettingStored {

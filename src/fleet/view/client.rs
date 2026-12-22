@@ -936,6 +936,61 @@ impl Client {
         .await
     }
 
+    /// `POST /assistant/items/{id}/ask`: have the session asked for what its question lacks.
+    pub async fn assistant_ask(&self, id: i64) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/ask"),
+            None,
+        )
+        .await
+    }
+
+    /// `GET /assistant/rules` (an admin view): the profile's rules, `default`'s when none is
+    /// named.
+    pub async fn assistant_rules(&self, profile: Option<&str>) -> anyhow::Result<Value> {
+        let query: Vec<String> = profile
+            .map(|p| format!("profile={}", crate::cli::client::seg(p)))
+            .into_iter()
+            .collect();
+        self.assistant_get(&with_query("/assistant/rules", &query))
+            .await
+    }
+
+    /// `POST /assistant/rules/add` (an admin view): a rule of the profile, or of one `project`.
+    pub async fn assistant_rule_add(
+        &self,
+        profile: Option<&str>,
+        rule: &str,
+        project: Option<&str>,
+        always_ask: bool,
+    ) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            "/assistant/rules/add",
+            Some(
+                json!({ "profile": profile, "rule": rule, "project": project,
+                "always_ask": always_ask }),
+            ),
+        )
+        .await
+    }
+
+    /// `POST /assistant/rules/remove` (an admin view): the rule that says `rule`, word for word.
+    pub async fn assistant_rule_remove(
+        &self,
+        profile: Option<&str>,
+        rule: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            "/assistant/rules/remove",
+            Some(json!({ "profile": profile, "rule": rule, "project": project })),
+        )
+        .await
+    }
+
     pub async fn assistant_undo(&self, id: i64) -> anyhow::Result<Value> {
         self.assistant_write(
             reqwest::Method::POST,

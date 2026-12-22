@@ -2249,7 +2249,8 @@ A level is how much the assistant may do. Order: `off < watch < shadow < safe < 
 in whole sentences, and code looks the quote up:
 
 - a **standing rule** from the profile's rules file, whole and word for word: under an `owner/repo` heading only
-  for that project, and never one that says to ask. The fleet server checks it against the file as it is right
+  for that project, never one that says to ask, and never one of a word or two, which names no decision
+  ("Small follow-ups."). The fleet server checks it against the file as it is right
   before sending;
 - **your own earlier words** in this session, as Claude Code records what you typed. The session's machine looks
   them up. Its first message doesn't count (another session may have written it), nor a suggested reply you
@@ -2280,6 +2281,25 @@ you add one). Merge, release, tag, deploy and publish hold even then: those are 
 `shadow` files what autopilot would have done. It over-holds on purpose (a
 "commit message" is held): a held item only means you are asked. Like the hard limits it is code,
 not rules.
+
+### Asking the session first
+
+A question should reach you with what you need to decide it: a picture of anything visible, why it asks, what
+happens today and what it checked, and proof that finished work was really tested. When the judge finds one of
+those missing from a stall it holds for you, the assistant can ask the session for it instead of answering.
+
+- The message is fixed text in code that names which of the three are missing. Nothing the judge or the session
+  wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
+  no approval.
+- **At `shadow` nothing is sent**: the item says what the assistant would ask for, and
+  `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself.
+- Once per question: not again until you have written in that session yourself.
+- Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
+  are driving or have open in a terminal, and never when the session has moved on. The command is refused there too.
+
+The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
+`safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
+answer, or when the session stops without asking anything more.
 
 A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
 `max_level`. The global Pause caps everything at `shadow`.
@@ -2312,7 +2332,7 @@ the session moves on: it goes back to work, finishes with nothing left of that s
 again on something else.
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
-session with a PR up for review), guesses the assistant sent that you have not kept yet, and any
+session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any
 other open item of a session that has more than one (the one in Needs you is a held item before
 a would-hold before a would-reply, the newest of its kind). Loose ends whose text does ask you something
 still need you. Nothing in To check pushes a notification.
@@ -2793,7 +2813,15 @@ pooltime view assistant level homelab default    # back to the default level
 pooltime view assistant level SESSION-ID autopilot
 pooltime view assistant pause
 pooltime view assistant resume
+pooltime view assistant ask 12           # have item 12's session asked for what its question lacks
+pooltime view assistant rules            # the rules it may answer on, numbered (admin view)
+pooltime view assistant rules add "Fix flaky tests without asking." --project o/shop-app
+pooltime view assistant rules add "A new colour or font." --always-ask
+pooltime view assistant rules remove 3   # by number, or by its exact words
 ```
+
+`rules` is of one profile: `--profile ID`, else the one `CLAUDE_CONFIG_DIR` names, else `default`. It needs an
+admin view (`pooltime server promote NAME`), and an older server says so instead.
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
@@ -2913,7 +2941,9 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
 - `rules/<profile>.md`: your standing rules for one profile, in plain markdown (`## Never ask`,
   `## Always ask`, and `### owner/repo` headings for rules that apply to one project only). Each is
   made on first use: the pooled profile's with the personal starting rules, every other profile's
-  with the always-ask list alone. Edit them in any editor; the next judge run reads the change. The
+  with the always-ask list alone. See and change them with `pooltime view assistant rules` (an admin
+  view; each change is in the activity feed, without its words for a profile that keeps no text), or in any editor; the next judge run reads the change.
+  Any session on a machine with an admin view can run that command too, so look at the feed. The
   hard limits (money, going public, contacting people, secrets, destructive actions, physical or
   console steps, risky deploys) are code, not rules, and no rule loosens them. Files made before had the
   starting rule "Apply the session's own recommendation when it isn't marked ask-first.": it is no

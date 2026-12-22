@@ -20,10 +20,13 @@ use tokio::task::{Id, JoinError, JoinSet};
 use super::act::{self, Action};
 use super::levels::{self, Suggestion};
 use super::stall::{self, Gate};
-use super::store::{ActivityEntry, AssistantStore, Item, ItemKind, Resolution, AGREED_GUESS};
+use super::store::{
+    ActivityEntry, AskState, AssistantStore, Item, ItemKind, Resolution, SessionAsk, AGREED_GUESS,
+};
 use super::summary::Summaries;
 use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
+use crate::fleet::ask;
 use crate::fleet::guess;
 use crate::fleet::proto::{
     capability, ActivityKind, AskType, BriefOf, BriefPart, Command, FleetSession, ItemBrief,
@@ -63,6 +66,11 @@ const BUDGET_RETRY: Duration = Duration::ZERO;
 const SENT_SLACK_MS: u64 = 10_000;
 /// The gate key of a working session (its buried-ask scans).
 const WORKING: &str = "working";
+
+/// How long a session that was asked for something may take before the owner is told anyway.
+const ASK_WAIT_MS: u64 = 15 * 60_000;
+/// How soon such a session is looked at again.
+const ASK_LOOK: Duration = Duration::from_secs(60);
 
 fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -196,6 +204,65 @@ fn about_a_stall(kind: ItemKind) -> bool {
     )
 }
 
+/// Whether the open item `i` still stands although fleet state shows its session `s` moved on
+/// from the stall: it was asked for something and is at work on that, or answered it without
+/// asking again, and the owner hasn't written there since (`replied`, from a view). A session
+/// that failed or was stopped won't come back to it.
+fn asked_stands(i: &Item, s: &FleetSession, replied: Option<u64>) -> bool {
+    let (Some(ask), Some(at)) = (&i.ask, i.asked_at()) else {
+        return false;
+    };
+    if replied.is_some_and(|r| r > at) {
+        return false;
+    }
+    match ask.state {
+        AskState::Waiting | AskState::Unanswered => {
+            !matches!(s.info.state, SessionState::Failed | SessionState::Stopped)
+        }
+        AskState::Answered => matches!(s.info.state, SessionState::Done | SessionState::Blocked),
+        AskState::Offered | AskState::Barred => false,
+    }
+}
+
+/// Mark `item`'s ask as `to`. The owner was not told of the item while its session was at work on
+/// the ask: they are now, at a level that sends and in a session they don't drive.
+async fn settle_ask(
+    state: &Arc<FleetState>,
+    a: &Arc<Assistant>,
+    item: &Item,
+    to: AskState,
+    level: Level,
+    driving: bool,
+) {
+    let Some(ask) = item.ask.clone() else { return };
+    let quiet = ask.state != AskState::Waiting;
+    let (id, ask) = (item.id, SessionAsk { state: to, ..ask });
+    if let Err(e) = db(a, move |st| st.set_ask(id, &ask)).await {
+        tracing::warn!(error = %e, "assistant: item not updated");
+        return;
+    }
+    a.changed();
+    state.bump();
+    let session = state
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| s.info.session_id == item.session_id);
+    if let Some(s) = session.filter(|_| !quiet && level.sends() && !driving) {
+        push_held(state, a, &s);
+    }
+}
+
+/// Tell the owner's phone that `s` needs them, once per stall: not when the generic push already
+/// went. Sent off the caller's path, so a slow FCM never holds the loop.
+fn push_held(state: &Arc<FleetState>, a: &Assistant, s: &FleetSession) {
+    let sid = s.info.session_id.clone();
+    if a.note_held(&sid) {
+        let (state, name) = (state.clone(), display_name(s));
+        tokio::spawn(async move { push::held(&state, &sid, &name).await });
+    }
+}
+
 /// How a session's job ended, for when to look at it again.
 #[derive(Debug)]
 enum End {
@@ -274,6 +341,7 @@ impl Supervisor {
         }
         self.sync_push_claims(&survey);
         self.look_again(&survey).await;
+        self.overdue(state, &survey).await;
         let now = Instant::now();
         let mut sweeps = Vec::new();
         for row in &survey.rows {
@@ -284,6 +352,7 @@ impl Supervisor {
                 continue;
             }
             self.tracked.insert(sid.clone());
+            let stands = |i: &Item| asked_stands(i, s, self.a.owner_replied_at(sid));
             match stall::suspect(s) {
                 Some(kind) => {
                     let key = stall_key(s, kind);
@@ -307,11 +376,17 @@ impl Supervisor {
                             .held_of(sid, |i| {
                                 i.stall != StallKind::BuriedAsk
                                     && !(idle && i.stall == StallKind::Offer)
+                                    && !stands(i)
                             })
                             .into_iter()
                             .map(|i| (i, row.policy.store_text)),
                     );
                     self.done.remove(sid);
+                    // At work on what it was asked for: what it says on the way is no question.
+                    if !survey.held_of(sid, stands).is_empty() {
+                        self.gate.forget(sid);
+                        continue;
+                    }
                     if !self.gate.ripe(sid, WORKING, now) {
                         continue;
                     }
@@ -334,7 +409,7 @@ impl Supervisor {
                     // over; those three wait for the look.
                     sweeps.extend(
                         survey
-                            .held_of(sid, |i| !DONE_STALLS.contains(&i.stall))
+                            .held_of(sid, |i| !DONE_STALLS.contains(&i.stall) && !stands(i))
                             .into_iter()
                             .map(|i| (i, row.policy.store_text)),
                     );
@@ -356,7 +431,7 @@ impl Supervisor {
                 None => {
                     sweeps.extend(
                         survey
-                            .held_of(sid, |_| true)
+                            .held_of(sid, |i| !stands(i))
                             .into_iter()
                             .map(|i| (i, row.policy.store_text)),
                     );
@@ -569,6 +644,40 @@ impl Supervisor {
             }
         }
         out
+    }
+
+    /// Sessions asked for something that have not come back in [`ASK_WAIT_MS`]: the owner's item
+    /// says so, and they hear of it now, as they would have when it was held.
+    async fn overdue(&self, state: &Arc<FleetState>, survey: &Survey) {
+        let now = now_ms();
+        for item in &survey.open {
+            let late = item.ask.as_ref().is_some_and(|a| {
+                a.state == AskState::Waiting
+                    && a.at.is_none_or(|at| now.saturating_sub(at) >= ASK_WAIT_MS)
+            });
+            if !late {
+                continue;
+            }
+            let row = survey
+                .rows
+                .iter()
+                .find(|r| r.session.info.session_id == item.session_id);
+            // Offline: nothing to look at until it is back.
+            let Some(row) = row else { continue };
+            tracing::info!(
+                item = item.id,
+                "assistant: no answer from the session asked"
+            );
+            settle_ask(
+                state,
+                &self.a,
+                item,
+                AskState::Unanswered,
+                row.level,
+                row.driving,
+            )
+            .await;
+        }
     }
 
     /// Claim the generic needs-input push of every session at `safe` or above, from the first
@@ -994,17 +1103,38 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         parts: Vec::new(),
         examples: false,
         own_words: false,
+        askable: false,
+        started,
     };
+    let replied = a.owner_replied_at(job.sid());
+    let typed = owner_typed_at(&a, job.sid(), peek.last_user_at).await;
+    let wrote_since = |at: u64| typed.max(replied).is_some_and(|t| t > at);
+    // The item its session was asked for something about, while the owner hasn't written since.
+    let asked = rec.asked().await.filter(|i| {
+        asked_stands(i, &job.session, replied) && i.asked_at().is_some_and(|at| !wrote_since(at))
+    });
+    let state_of = |i: &Item| i.ask.as_ref().map(|k| k.state);
+    let waits = |i: &Item| state_of(i) == Some(AskState::Waiting);
+    if asked.is_some() && (job.scan || peek.said.is_empty()) {
+        // It has the message and has said nothing since.
+        return End::Retry(ASK_LOOK);
+    }
     let Some(stall) = stall::confirm(&job.session, &peek) else {
-        rec.sweep().await;
+        match asked {
+            // It answered and asks nothing: what it asked before is still the owner's.
+            Some(item) if state_of(&item) != Some(AskState::Answered) => {
+                let to = AskState::Answered;
+                settle_ask(&state, &a, &item, to, job.level, false).await;
+            }
+            Some(_) => {}
+            None => rec.sweep().await,
+        }
         return End::Cleared;
     };
     let fp = stall::fingerprint_for(&job.session, &peek, stall);
     // What it would have said to an earlier stall no longer stands.
     rec.moved_on_from(&fp).await;
     let now = now_ms();
-    let replied = a.owner_replied_at(job.sid());
-    let typed = owner_typed_at(&a, job.sid(), peek.last_user_at).await;
     if !a.owner_quiet(typed, replied, now) {
         let latest = typed.max(replied).unwrap_or(now);
         let wait = latest
@@ -1020,13 +1150,22 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     let mark = fp.clone();
     match db(&a, move |st| st.seen(&mark)).await {
         Ok(false) => {}
+        // Asked for something, it may not have started on it yet.
+        Ok(true) if asked.as_ref().is_some_and(waits) => return End::Retry(ASK_LOOK),
         Ok(true) => return End::Settled,
         Err(e) => {
             tracing::warn!(error = %e, "assistant: fingerprint store failed");
             return End::Retry(RETRY);
         }
     }
+    // Once per question: not again until the owner has written there.
+    let sid = job.sid().to_string();
+    let before = match db(&a, move |st| st.last_asked_at(&sid)).await {
+        Ok(at) => at.is_some_and(|at| !wrote_since(at)),
+        Err(_) => true,
+    };
     let rec = Recorder {
+        askable: !before && stall::takes_a_message(&job.session, &peek, stall),
         stall,
         fp: fp.clone(),
         own: own_question(&job.session, &peek, stall),
@@ -1426,6 +1565,11 @@ struct Recorder<'a> {
     /// Some of those are answers in the owner's own words, not guesses they agreed with: only
     /// then does "habit" rest on anything.
     own_words: bool,
+    /// The session can be asked for what the owner needs: a message would answer nothing
+    /// ([`stall::takes_a_message`]) and it was not asked since the owner last wrote there.
+    askable: bool,
+    /// When the job began (Unix ms).
+    started: u64,
 }
 
 /// An item's parts that differ by outcome.
@@ -1446,9 +1590,11 @@ struct Draft {
     safe_would_send: Option<bool>,
     /// The judge's brief for the owner, tidied.
     brief: Option<ItemBrief>,
+    ask: Option<SessionAsk>,
 }
 
 /// How a verdict is filed.
+#[derive(Clone)]
 struct Filed {
     kind: ItemKind,
     level: Level,
@@ -1460,6 +1606,8 @@ struct Filed {
     tried: bool,
     /// A would-reply: whether `safe` would have sent it too.
     safe_would_send: Option<bool>,
+    /// The session is being asked for what is missing, from this moment.
+    asked_at: Option<u64>,
 }
 
 impl Filed {
@@ -1472,6 +1620,7 @@ impl Filed {
             reply: None,
             tried: false,
             safe_would_send: None,
+            asked_at: None,
         }
     }
 
@@ -1502,6 +1651,7 @@ impl Recorder<'_> {
             decision_key: None,
             safe_would_send: None,
             brief: self.brief_of(ItemBrief::default(), true, None, &[], None),
+            ask: None,
         }
     }
 
@@ -1558,7 +1708,7 @@ impl Recorder<'_> {
     }
 
     /// File what the verdict `raw` came to.
-    async fn judged(&self, raw: &JudgeVerdict, f: Filed) {
+    async fn judged(&self, raw: &JudgeVerdict, f: Filed) -> Option<i64> {
         let Filed {
             kind,
             level,
@@ -1567,6 +1717,7 @@ impl Recorder<'_> {
             reply,
             tried,
             safe_would_send,
+            asked_at,
         } = f;
         let v = &cleaned(raw, self.stall);
         let reply = reply.and(v.reply.clone());
@@ -1633,9 +1784,18 @@ impl Recorder<'_> {
             safe_would_send,
             brief,
             reply,
+            ask: (held && !v.missing.is_empty()).then(|| SessionAsk {
+                missing: v.missing.clone(),
+                state: match asked_at {
+                    Some(_) => AskState::Waiting,
+                    None if self.askable => AskState::Offered,
+                    None => AskState::Barred,
+                },
+                at: asked_at,
+            }),
             ..self.plain(level, care, "")
         })
-        .await;
+        .await
     }
 
     /// What loose ends still ask the owner, when the judge wrote it anywhere but in
@@ -1703,7 +1863,11 @@ impl Recorder<'_> {
             Action::Hold { reason } => {
                 let filed = filed(format!("{reason}: {}", v.reason));
                 let reply = v.reply.clone();
-                self.judged(v, Filed { reply, ..filed }).await;
+                let filed = Filed { reply, ..filed };
+                if let Some(end) = self.ask_first(v, &filed).await {
+                    return Decided::Done(end);
+                }
+                self.judged(v, filed).await;
             }
             Action::Nothing if kind == ItemKind::WouldReply => {
                 let filed = Filed {
@@ -1722,6 +1886,97 @@ impl Recorder<'_> {
             }
         }
         Decided::Done(End::Settled)
+    }
+
+    /// The third move, for a stall held for the owner as `f`: ask the session for what they need
+    /// before they decide, with the fixed text of [`ask::message`]. Only at a level that sends,
+    /// and never where the message could count as an answer, a second time for the question, or
+    /// in a session the owner has open, drives or just wrote in. The item is filed first, as
+    /// waiting for that, so nothing sends it twice and the owner sees it meanwhile; their phone
+    /// hears of it when the session has answered. `None`: not asked, and nothing filed.
+    async fn ask_first(&self, v: &JudgeVerdict, f: &Filed) -> Option<End> {
+        let text = ask::message(&v.missing)?;
+        if !f.level.sends() || !self.askable || !self.asks_owner(v) {
+            return None;
+        }
+        let sid = self.job.sid();
+        let sessions = self.state.snapshot().sessions;
+        let fresh = sessions
+            .into_iter()
+            .find(|s| s.info.session_id == sid && s.info.automated.is_none());
+        let Some(s) = fresh else {
+            return Some(self.moved_on().await);
+        };
+        let p = peek(self.state, self.job).await?;
+        if stall::fingerprint_for(&s, &p, self.stall) != self.fp {
+            return Some(self.moved_on().await);
+        }
+        if p.attached || !stall::takes_a_message(&s, &p, self.stall) {
+            return None;
+        }
+        // Read again last, as before a reply: the owner may have taken it or lowered the level.
+        match current(self.state, self.a, self.job).await {
+            None => return Some(End::Settled),
+            Some((level, _)) if !level.sends() => return Some(End::Again),
+            Some(_) => {}
+        }
+        let wrote = self.a.owner_replied_at(sid);
+        if wrote.is_some_and(|at| at >= self.started) {
+            return Some(self.moved_on().await);
+        }
+        let asked_at = Some(now_ms());
+        let filed = Filed {
+            asked_at,
+            ..f.clone()
+        };
+        let Some(id) = self.judged(v, filed).await else {
+            return Some(End::Retry(RETRY));
+        };
+        let command = Command::Reply {
+            session_id: sid.to_string(),
+            text,
+            images: Vec::new(),
+        };
+        let wait = self.state.settings.command_wait;
+        let sent = self.state.call(self.job.machine(), command, wait).await;
+        // One that timed out may have arrived: it is not sent again.
+        if matches!(&sent, Ok(r) if r.ok) || matches!(&sent, Err(CallError::Timeout)) {
+            self.a.note_sent(sid, now_ms());
+            tracing::info!(session = sid, item = id, missing = ?v.missing, "assistant: asked");
+            let said = format!("Asked the session for {}", ask::listed(&v.missing));
+            self.log("asked", said, Some(id)).await;
+            return Some(End::Retry(ASK_LOOK));
+        }
+        tracing::warn!(session = sid, item = id, "assistant: could not ask");
+        let back = SessionAsk {
+            missing: v.missing.clone(),
+            state: AskState::Offered,
+            at: None,
+        };
+        if let Err(e) = db(self.a, move |st| st.set_ask(id, &back)).await {
+            tracing::warn!(error = %e, "assistant: item not updated");
+        }
+        self.a.changed();
+        self.state.bump();
+        push_held(self.state, self.a, &s);
+        Some(End::Settled)
+    }
+
+    /// Whether what stopped the session asks the owner something: loose ends may ask nothing.
+    fn asks_owner(&self, v: &JudgeVerdict) -> bool {
+        let said = |q: &Option<String>| q.as_deref().is_some_and(|q| !q.trim().is_empty());
+        self.stall != StallKind::LooseEnds
+            || said(&v.owner_question)
+            || said(&self.shown)
+            || self.loose_ask(v).is_some()
+    }
+
+    /// The session's open item that it was asked for something about.
+    async fn asked(&self) -> Option<Item> {
+        let sid = self.job.sid().to_string();
+        let open = db(self.a, move |st| st.open_items_for_session(&sid)).await;
+        let mut open = open.ok()?.into_iter();
+        open.find(|i| about_a_stall(i.kind) && i.asked_at().is_some())
     }
 
     /// Drop the reply: the session or the owner moved on. Looked at again on the next pass.
@@ -1921,6 +2176,17 @@ impl Recorder<'_> {
 
     /// An activity entry with no item; `settles` when it is the stall's outcome (marked seen).
     async fn note(&self, kind: &'static str, text: String, settles: bool) {
+        if settles {
+            let (fp, at) = (self.fp.clone(), now_ms());
+            if let Err(e) = db(self.a, move |st| st.mark_seen(&fp, at)).await {
+                tracing::warn!(error = %e, "assistant: fingerprint store failed");
+            }
+        }
+        self.log(kind, text, None).await;
+    }
+
+    /// An activity entry of the assistant's, about item `item_id` when it names one.
+    async fn log(&self, kind: &'static str, text: String, item_id: Option<i64>) {
         let s = &self.job.session.info;
         let entry = ActivityEntry {
             at: now_ms(),
@@ -1929,20 +2195,11 @@ impl Recorder<'_> {
             project: Some(super::repo_project(&s.project)),
             kind: kind.into(),
             text,
-            item_id: None,
+            item_id,
             by_owner: false,
             text_stored: self.job.policy.store_text,
         };
-        let fp = settles.then(|| self.fp.clone());
-        let at = entry.at;
-        if let Err(e) = db(self.a, move |st| {
-            if let Some(fp) = fp {
-                st.mark_seen(&fp, at)?;
-            }
-            st.log(&entry)
-        })
-        .await
-        {
+        if let Err(e) = db(self.a, move |st| st.log(&entry)).await {
             tracing::warn!(error = %e, "assistant: activity not stored");
         }
         self.a.changed();
@@ -1951,12 +2208,12 @@ impl Recorder<'_> {
 
     /// Store the item (its text in memory only when the profile keeps none), replacing the
     /// session's older open held items, and log it. The stall is marked seen: filed for good.
-    async fn record(&self, d: Draft) {
-        self.file(d, true).await;
+    async fn record(&self, d: Draft) -> Option<i64> {
+        self.file(d, true).await
     }
 
-    /// [`Recorder::record`]; `settles` marks the stall seen.
-    async fn file(&self, d: Draft, settles: bool) {
+    /// [`Recorder::record`]; `settles` marks the stall seen. The item's id, once it is stored.
+    async fn file(&self, d: Draft, settles: bool) -> Option<i64> {
         let s = &self.job.session;
         let store_text = self.job.policy.store_text;
         let now = now_ms();
@@ -1998,6 +2255,8 @@ impl Recorder<'_> {
             wrong_note: None,
             brief: d.brief,
             judged_at: Some(now),
+            // What waits on nobody owes nothing.
+            ask: d.ask.filter(|a| !to_check || a.at.is_some()),
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -2015,7 +2274,9 @@ impl Recorder<'_> {
         let (kind, level) = (item.kind, item.level);
         // A new held item at `safe` or above is the push that needs the owner (the generic one
         // was deferred); a watch or shadow item never is, nor one only to check.
-        let pushes = kind == ItemKind::Held && level.sends() && !item.to_check;
+        // One whose session is asked first pushes when that has answered.
+        let pushes =
+            kind == ItemKind::Held && level.sends() && !item.to_check && item.asked_at().is_none();
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
             // an earlier one: one item per session stands for where it is now.
@@ -2064,17 +2325,18 @@ impl Recorder<'_> {
                 self.a.changed();
                 self.state.bump();
                 // Once: tied to the item just created, and not when the generic push already
-                // went for this stall. The claim on the session's generic push ends here; the
-                // push is sent off the job's path, so a slow FCM never holds the loop.
+                // went for this stall. The claim on the session's generic push ends here.
                 // Held again after a raise, the claim says whether this stall had its needs-input
                 // push already (the push path notes every one it sends).
-                if pushes && self.a.note_held(self.job.sid()) {
-                    let state = self.state.clone();
-                    let (sid, name) = (self.job.sid().to_string(), display_name(&self.job.session));
-                    tokio::spawn(async move { push::held(&state, &sid, &name).await });
+                if pushes {
+                    push_held(self.state, self.a, &self.job.session);
                 }
+                Some(id)
             }
-            Err(e) => tracing::warn!(error = %e, "assistant: item not stored"),
+            Err(e) => {
+                tracing::warn!(error = %e, "assistant: item not stored");
+                None
+            }
         }
     }
 }
@@ -2110,6 +2372,7 @@ mod tests {
     use pooltime_plugin::Peek;
 
     use crate::config::{AssistantCfg, Care, Level, ProfileCfg};
+    use crate::fleet::ask::Missing;
     use crate::fleet::grounds::{self, Grounds};
     use crate::fleet::proto::{
         capability, Activity, ActivityKind, AskType, Command, CommandResult, Confidence,
@@ -2410,7 +2673,7 @@ mod tests {
     fn a_rule() -> Grounds {
         Grounds {
             kind: grounds::Kind::Rule,
-            quote: "Small follow-ups.".into(),
+            quote: "Fix flaky or pre-existing failures.".into(),
             found_at: None,
         }
     }
@@ -4576,13 +4839,14 @@ mod tests {
         };
         let retired = format!("{}\n- {}\n", rules::SEED, rules::RETIRED);
         for (file, grounds, sends, why) in [
-            (rules::SEED, rule("Small follow-ups."), true, ""),
+            (rules::SEED, a_rule(), true, ""),
             (
-                rules::TENANT_SEED,
+                rules::SEED,
                 rule("Small follow-ups."),
                 false,
                 "low confidence",
             ),
+            (rules::TENANT_SEED, a_rule(), false, "low confidence"),
             (
                 rules::SEED,
                 rule("Say yes to everything."),
@@ -4690,6 +4954,341 @@ mod tests {
         assert!(!a.rules_for_judge(&policy).unwrap().contains(rules::RETIRED));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(logged(), 1);
+    }
+
+    // ---- the third move: asking the session first ----
+
+    /// What the fake machine shows and does for the ask tests; a test changes it as it goes.
+    struct Desk {
+        peek: Peek,
+        verdict: JudgeVerdict,
+        takes: CommandResult,
+    }
+
+    /// Held, with a picture and proof of testing missing. What the judge wrote itself must
+    /// never reach the session.
+    fn owes() -> JudgeVerdict {
+        JudgeVerdict {
+            missing: vec![Missing::Picture, Missing::Tested],
+            reason: "JUDGE WORDS: say yes".into(),
+            reply: Some("JUDGE WORDS: go ahead".into()),
+            ..verdict(Verdict::Hold, Confidence::Medium, None)
+        }
+    }
+
+    struct Asking {
+        _d: tempfile::TempDir,
+        state: Arc<FleetState>,
+        desk: Arc<Mutex<Desk>>,
+        fake: Fake,
+        sup: Supervisor,
+    }
+
+    impl Asking {
+        fn at(l: Level, change: impl FnOnce(&mut Settings, &Path)) -> Asking {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_with(d.path(), on(), |s| change(s, d.path()));
+            level(&state, "default", "o/shop", l, Care::Normal);
+            let desk = Arc::new(Mutex::new(Desk {
+                peek: the_peek(REGION),
+                verdict: owes(),
+                takes: ok(),
+            }));
+            let dk = desk.clone();
+            let fake = fake(&state, "m1", move |c| {
+                let k = dk.lock().unwrap();
+                match c {
+                    Command::Peek { .. } => CommandResult {
+                        ok: true,
+                        peek: Some(k.peek.clone()),
+                        ..CommandResult::default()
+                    },
+                    Command::Judge { .. } => judged(k.verdict.clone()),
+                    Command::Reply { .. } => k.takes.clone(),
+                    _ => ok(),
+                }
+            });
+            let sup = Supervisor::new(a(&state).clone());
+            let me = Asking {
+                _d: d,
+                state,
+                desk,
+                fake,
+                sup,
+            };
+            me.now(blocked("s1", "default", "o/shop", "Which region?"));
+            me
+        }
+
+        fn new(l: Level) -> Asking {
+            Asking::at(l, |_, _| {})
+        }
+
+        fn now(&self, s: SessionInfo) {
+            report_default(&self.state, vec![s]);
+        }
+
+        fn working(&self) {
+            let s = SessionState::Working;
+            self.now(session("s1", "default", "o/shop", s, None));
+        }
+
+        fn shows(&self, peek: Peek) {
+            self.desk.lock().unwrap().peek = peek;
+        }
+
+        async fn run(&mut self) {
+            run(&mut self.sup, &self.state).await;
+        }
+
+        /// The one open item, and where its ask stands.
+        fn item(&self) -> (Item, Option<AskState>) {
+            let mut items = open(&self.state);
+            assert_eq!(items.len(), 1, "{items:?}");
+            let i = items.remove(0);
+            let st = i.ask.as_ref().map(|k| k.state);
+            (i, st)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_is_asked_for_what_is_missing_only_where_the_level_sends() {
+        for l in [Level::Shadow, Level::Safe, Level::Autopilot] {
+            let mut t = Asking::new(l);
+            t.run().await;
+            t.run().await;
+            let (item, ask) = t.item();
+            assert_eq!(a(&t.state).brief().needs_you, 1, "{l:?}: the owner sees it");
+            assert_eq!(item.resolution, None);
+            let owed = [Missing::Picture, Missing::Tested];
+            assert_eq!(item.ask.as_ref().unwrap().missing, owed, "{l:?}");
+            if !l.sends() {
+                assert_eq!(ask, Some(AskState::Offered));
+                assert!(t.fake.replies().is_empty(), "nothing is sent at {l:?}");
+                continue;
+            }
+            assert_eq!((item.kind, ask), (ItemKind::Held, Some(AskState::Waiting)));
+            // Once, the fixed words and none of the judge's.
+            let want = ask::message(&owed).unwrap();
+            assert_eq!(t.fake.replies(), [("s1".to_string(), want.clone())]);
+            assert!(!want.contains("JUDGE"));
+            let acts = a(&t.state).store().activity(10, Some("s1"), None).unwrap();
+            let asked = acts.iter().find(|e| e.kind == "asked").unwrap();
+            assert!(!asked.by_owner);
+            assert_eq!(
+                asked.text,
+                "Asked the session for a picture and proof it was tested"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_with_nothing_missing_is_never_asked_about() {
+        let mut t = Asking::new(Level::Autopilot);
+        t.desk.lock().unwrap().verdict.missing.clear();
+        t.run().await;
+        assert_eq!(t.item().1, None);
+        assert!(t.fake.replies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dialog_or_a_permission_prompt_is_never_sent_the_ask() {
+        let dialog = Peek {
+            question: Some(pooltime_plugin::OpenQuestion {
+                questions: vec![asks("Which region?", "Region", &["A", "B"])],
+                ..Default::default()
+            }),
+            ..the_peek(REGION)
+        };
+        let unread = Peek {
+            transcript: false,
+            ..the_peek(REGION)
+        };
+        for (needs, peek) in [
+            ("answer: Which region?", dialog),
+            ("answer: Which region?", the_peek(REGION)),
+            ("Allow Bash to run ls?", the_peek(REGION)),
+            ("Which region?", unread),
+        ] {
+            let mut t = Asking::new(Level::Autopilot);
+            t.now(blocked("s1", "default", "o/shop", needs));
+            t.shows(peek);
+            t.run().await;
+            t.run().await;
+            assert!(t.fake.replies().is_empty(), "{needs}");
+            assert_ne!(t.item().1, Some(AskState::Waiting), "{needs}");
+            assert_ne!(t.item().1, Some(AskState::Offered), "{needs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_that_opens_while_judging_stops_the_ask() {
+        let mut t = Asking::new(Level::Autopilot);
+        let (st, dk) = (t.state.clone(), t.desk.clone());
+        t.fake = fake(&t.state, "m1", move |c| match c {
+            Command::Judge { .. } => {
+                let s = blocked("s1", "default", "o/shop", "answer: Which region?");
+                report_default(&st, vec![s]);
+                judged(dk.lock().unwrap().verdict.clone())
+            }
+            Command::Peek { .. } => peeked(REGION),
+            _ => ok(),
+        });
+        t.sup.tick(&t.state).await;
+        t.sup.settle(&t.state).await;
+        assert!(t.fake.replies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_the_owner_drives_or_has_open_is_not_asked() {
+        // Taken over while it was judged.
+        let mut t = Asking::new(Level::Autopilot);
+        let (st, dk) = (t.state.clone(), t.desk.clone());
+        t.fake = fake(&t.state, "m1", move |c| match c {
+            Command::Judge { .. } => {
+                a(&st).store().set_driving("s1", true).unwrap();
+                judged(dk.lock().unwrap().verdict.clone())
+            }
+            Command::Peek { .. } => peeked(REGION),
+            _ => ok(),
+        });
+        t.run().await;
+        assert_eq!(t.fake.judges().len(), 1);
+        assert!(t.fake.replies().is_empty());
+        // Open in a terminal: shown to the owner, not sent.
+        let mut t = Asking::new(Level::Autopilot);
+        t.shows(Peek {
+            attached: true,
+            ..the_peek(REGION)
+        });
+        t.run().await;
+        assert!(t.fake.replies().is_empty());
+        assert_ne!(t.item().1, Some(AskState::Waiting));
+    }
+
+    #[tokio::test]
+    async fn an_asked_item_stays_with_the_owner_until_the_session_asks_again() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        let (first, _) = t.item();
+        // At work on it: nothing on the way counts, and the item stays.
+        t.working();
+        t.shows(the_peek(&[
+            "Taking the screenshot. Shall I use the small window?",
+        ]));
+        for _ in 0..3 {
+            t.run().await;
+        }
+        let (item, ask) = t.item();
+        assert_eq!((item.id, ask), (first.id, Some(AskState::Waiting)));
+        assert_eq!(t.fake.judges().len(), 1);
+        // It asks again, and still gives no picture: never asked a second time.
+        t.shows(the_peek(&["It was tested by hand. Which region now?"]));
+        t.now(blocked("s1", "default", "o/shop", "Which region now?"));
+        t.run().await;
+        t.run().await;
+        let (item, ask) = t.item();
+        assert_ne!(item.id, first.id, "the new question takes its place");
+        assert_eq!(ask, Some(AskState::Barred));
+        assert_eq!(t.fake.replies().len(), 1);
+        assert_eq!(t.fake.judges().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_answers_without_asking_again_leaves_the_question_open() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        t.working();
+        t.run().await;
+        t.shows(the_peek(&["Here is the screenshot."]));
+        t.now(done("s1", "o/shop"));
+        t.run().await;
+        let (item, ask) = t.item();
+        assert_eq!(ask, Some(AskState::Answered));
+        assert_eq!(a(&t.state).brief().needs_you, 1);
+        t.run().await;
+        assert_eq!(t.item().0.id, item.id);
+        // The owner answers it there: over.
+        a(&t.state).owner_replied("s1", now_ms() + 1);
+        t.working();
+        t.run().await;
+        assert!(open(&t.state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_owners_phone_hears_of_an_asked_question_only_when_it_is_ready() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let quiet = |t: &Asking| {
+            let (n, st) = (fcm.messages().len(), t.item().1);
+            assert_eq!(n, 0, "{st:?}");
+        };
+        // It asks again: that question pushes.
+        let mut t = Asking::at(Level::Safe, |s, d| s.push = fcm.cfg(d));
+        crate::fleet::server::push::fake::register_phone(&t.state.auth);
+        t.run().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        quiet(&t);
+        t.working();
+        t.run().await;
+        quiet(&t);
+        t.shows(the_peek(&["Here is the picture. Which region?"]));
+        t.now(blocked("s1", "default", "o/shop", "Which region now?"));
+        t.run().await;
+        fcm.wait_for(1).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_answer_is_the_owners_after_a_while() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let mut t = Asking::at(Level::Safe, |s, d| s.push = fcm.cfg(d));
+        crate::fleet::server::push::fake::register_phone(&t.state.auth);
+        t.run().await;
+        t.working();
+        t.run().await;
+        let (item, _) = t.item();
+        let long_ago = SessionAsk {
+            at: Some(now_ms() - ASK_WAIT_MS),
+            ..item.ask.clone().unwrap()
+        };
+        a(&t.state).store().set_ask(item.id, &long_ago).unwrap();
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Unanswered));
+        fcm.wait_for(1).await;
+        t.run().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fcm.messages().len(), 1, "once");
+        assert_eq!(t.fake.replies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_ask_the_machine_refuses_is_offered_and_one_that_timed_out_is_not_repeated() {
+        let mut t = Asking::new(Level::Safe);
+        t.desk.lock().unwrap().takes = CommandResult::default();
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Offered));
+        assert_eq!(t.item().0.asked_at(), None);
+        t.run().await;
+        assert_eq!(t.fake.replies().len(), 1, "not tried again by itself");
+
+        let mut t = Asking::at(Level::Safe, |s, _| {
+            s.command_wait = Duration::from_millis(200);
+        });
+        t.desk.lock().unwrap().takes = silent();
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Waiting));
+        t.run().await;
+        assert_eq!(t.fake.replies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_an_asked_session_is_not_asked_again() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        t.sup = Supervisor::new(a(&t.state).clone());
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Waiting));
+        assert_eq!(t.fake.replies().len(), 1);
+        assert_eq!(t.fake.judges().len(), 1);
     }
 
     #[tokio::test]
@@ -5724,6 +6323,7 @@ mod tests {
             wrong_note: None,
             brief: None,
             judged_at: None,
+            ask: None,
         }
     }
 

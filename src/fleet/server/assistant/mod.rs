@@ -799,6 +799,11 @@ impl Assistant {
         f(rules)
     }
 
+    /// Whether the profile's rules file is there. Its path is only a name otherwise.
+    pub(crate) fn has_rules(&self, profile: &str) -> bool {
+        self.rules_path(profile).is_some_and(|p| p.exists())
+    }
+
     /// The profile's rules as a judge run gets them.
     pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<String> {
         self.with_rules(policy, |r| Ok(r.for_judge()))
@@ -842,8 +847,14 @@ impl Assistant {
     /// Add the brief and the server capability to a snapshot.
     pub(crate) fn annotate(&self, snap: &mut Snapshot) {
         snap.assistant = Some(self.brief());
-        snap.server_capabilities
-            .push(server_capability::ASSISTANT.into());
+        snap.server_capabilities.extend(
+            [
+                server_capability::ASSISTANT,
+                server_capability::ASSISTANT_ASK,
+                server_capability::ASSISTANT_RULES,
+            ]
+            .map(String::from),
+        );
     }
 }
 

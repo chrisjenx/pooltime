@@ -1061,6 +1061,11 @@ pub mod server_capability {
     /// Runs the assistant: `judge`/`compare` commands, [`Snapshot::assistant`] and a
     /// [`ReportAnswer`] body on `POST report`.
     pub const ASSISTANT: &str = "assistant";
+    /// Asks a session for what the owner needs before they decide
+    /// (`POST /fleet/v1/assistant/items/{id}/ask`).
+    pub const ASSISTANT_ASK: &str = "assistant_ask";
+    /// Shows and changes the assistant's rules (`/fleet/v1/assistant/rules`, admin).
+    pub const ASSISTANT_RULES: &str = "assistant_rules";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).

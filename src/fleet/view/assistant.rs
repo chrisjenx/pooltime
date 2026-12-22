@@ -147,6 +147,22 @@ pub struct AItem {
     /// What the owner did with the last like items (a newer server; open items only).
     #[serde(default)]
     pub habit: Option<Habit>,
+    /// What the session has not given the owner yet, and whether it was asked for it (a newer
+    /// server).
+    #[serde(default)]
+    pub ask: Option<Box<AAsk>>,
+}
+
+/// An item's `ask`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AAsk {
+    #[serde(default, deserialize_with = "crate::fleet::ask::known")]
+    pub missing: Vec<crate::fleet::ask::Missing>,
+    /// `offered`, `barred`, `waiting`, `answered` or `unanswered`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub at: Option<u64>,
 }
 
 /// What the owner did with the last like items: same profile, project, kind of stall and
@@ -4629,6 +4645,9 @@ pub fn report(ov: &Overview, projects: &[ProjectRow], now_ms: u64) -> String {
                 i.level.as_str(),
                 age(now_ms, Some(i.created_at))
             ));
+            if let Some(line) = ask_words(i, now_ms) {
+                out.push_str(&format!("    {line}\n"));
+            }
         }
         out.push('\n');
     };
@@ -4675,6 +4694,105 @@ pub fn report(ov: &Overview, projects: &[ProjectRow], now_ms: u64) -> String {
         out.push('\n');
     }
     out
+}
+
+/// What the session owes the owner before item `i` is theirs to decide, as a line under it.
+fn ask_words(i: &AItem, now_ms: u64) -> Option<String> {
+    let ask = i.ask.as_deref().filter(|a| !a.missing.is_empty())?;
+    let what = crate::fleet::ask::listed(&ask.missing);
+    let ago = age(now_ms, ask.at);
+    Some(match ask.state.as_str() {
+        "offered" => format!(
+            "I'd ask for {what} first: pooltime view assistant ask {}",
+            i.id
+        ),
+        "waiting" => format!("asked the session for {what} {ago} ago"),
+        "answered" => format!("the session answered: I had asked for {what}"),
+        "unanswered" => format!("asked the session for {what} {ago} ago: no answer yet"),
+        _ => format!("it still lacks {what}"),
+    })
+}
+
+/// `GET /assistant/rules` and what a change of them answers.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RulesAnswer {
+    pub profile: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<ARule>,
+    #[serde(default)]
+    pub retired: bool,
+    #[serde(default)]
+    pub changed: Option<ARule>,
+}
+
+/// One rule of the file.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ARule {
+    #[serde(default)]
+    pub section: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub text: String,
+    /// It may back an answer.
+    #[serde(default)]
+    pub standing: bool,
+}
+
+/// The rules `pooltime view assistant rules` prints, numbered as `remove` takes them.
+pub fn rules_report(r: &RulesAnswer) -> String {
+    let mut out = format!("Rules of profile {}\n", r.profile);
+    if r.rules.is_empty() {
+        out.push_str("\n  none yet: pooltime view assistant rules add \"…\"\n");
+    }
+    let w = r.rules.len().to_string().len();
+    let mut under: Option<(&str, Option<&str>)> = None;
+    for (n, rule) in r.rules.iter().enumerate() {
+        let here = (rule.section.as_str(), rule.project.as_deref());
+        if under != Some(here) {
+            under = Some(here);
+            let title = match here {
+                ("", None) => "Rules",
+                (s, None) => s,
+                (_, Some(p)) => p,
+            };
+            out.push_str(&format!("\n{title}\n"));
+        }
+        out.push_str(&format!("  {:>w$}  {}\n", n + 1, rule.text));
+    }
+    if r.rules.iter().any(|r| r.standing) {
+        out.push_str("\nOnly a rule that names the decision backs an answer.\n");
+    } else {
+        out.push_str("\nNone of these can back an answer: nothing is answered on a rule.\n");
+    }
+    if r.retired {
+        out.push_str(
+            "The file also says to take a session's own recommendation: I don't follow that.\n",
+        );
+    }
+    if let Some(p) = &r.path {
+        out.push_str(&format!("On the server: {p}\n"));
+    }
+    out
+}
+
+/// The rule `remove` names: its number in the list, or its words.
+pub fn pick_rule(arg: &str, project: Option<&str>, rules: &[ARule]) -> Result<ARule, String> {
+    if let Ok(n) = arg.trim().parse::<usize>() {
+        return n
+            .checked_sub(1)
+            .and_then(|n| rules.get(n))
+            .filter(|r| project.is_none() || r.project.as_deref() == project)
+            .cloned()
+            .ok_or_else(|| format!("no rule {n}: `pooltime view assistant rules` numbers them"));
+    }
+    Ok(ARule {
+        section: String::new(),
+        project: project.map(str::to_owned),
+        text: arg.to_owned(),
+        standing: false,
+    })
 }
 
 /// What `level` names: a project (optionally in a profile) or a session.
@@ -4775,6 +4893,7 @@ mod tests {
             wrong_note: None,
             brief: None,
             judged_at: None,
+            ask: None,
         }
     }
 
@@ -5006,6 +5125,81 @@ mod tests {
         assert!(
             text.contains("default: budget 4% of 15% this week"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn the_report_says_what_the_session_still_owes() {
+        use crate::fleet::ask::Missing;
+        use crate::fleet::server::assistant::store::{AskState, SessionAsk};
+        let line = |state, at| {
+            let mut i = server_item(ItemKind::Held);
+            i.ask = Some(SessionAsk {
+                missing: vec![Missing::Picture, Missing::Tested],
+                state,
+                at,
+            });
+            let i: AItem = serde_json::from_value(serde_json::to_value(i).unwrap()).unwrap();
+            let ov = Overview {
+                needs_you: vec![i],
+                ..serde_json::from_value(json!({})).unwrap()
+            };
+            let text = report(&ov, &[], 4 * 60_000);
+            let line = text.lines().find(|l| l.starts_with("    ")).unwrap();
+            line.trim().to_owned()
+        };
+        assert_eq!(
+            line(AskState::Offered, None),
+            "I'd ask for a picture and proof it was tested first: \
+             pooltime view assistant ask 7"
+        );
+        assert_eq!(
+            line(AskState::Waiting, Some(60_000)),
+            "asked the session for a picture and proof it was tested 3m ago"
+        );
+        assert!(line(AskState::Unanswered, Some(60_000)).ends_with("3m ago: no answer yet"));
+        assert!(line(AskState::Answered, Some(60_000)).starts_with("the session answered"));
+        assert_eq!(
+            line(AskState::Barred, None),
+            "it still lacks a picture and proof it was tested"
+        );
+        // A state or a name of a newer server.
+        let i: AItem = serde_json::from_value(json!({"id": 1, "level": "safe", "care": "normal",
+            "kind": "held", "ask": {"missing": ["later"], "state": "later"}}))
+        .unwrap();
+        assert_eq!(ask_words(&i, 0), None);
+    }
+
+    #[test]
+    fn the_rules_are_numbered_as_remove_takes_them() {
+        let r: RulesAnswer = serde_json::from_value(json!({
+            "profile": "default", "path": "/srv/rules/default.md", "retired": true,
+            "rules": [
+                {"section": "Never ask", "text": "Fix flaky tests.", "standing": true},
+                {"section": "Always ask", "text": "Money.", "standing": false},
+                {"section": "Per project", "project": "o/shop", "text": "Paint it blue.",
+                 "standing": true}]
+        }))
+        .unwrap();
+        assert_eq!(
+            rules_report(&r),
+            "Rules of profile default\n\
+             \nNever ask\n  1  Fix flaky tests.\n\
+             \nAlways ask\n  2  Money.\n\
+             \no/shop\n  3  Paint it blue.\n\
+             \nOnly a rule that names the decision backs an answer.\n\
+             The file also says to take a session's own recommendation: I don't follow that.\n\
+             On the server: /srv/rules/default.md\n"
+        );
+        assert_eq!(pick_rule("3", None, &r.rules).unwrap(), r.rules[2]);
+        for no in ["0", "4"] {
+            assert!(pick_rule(no, None, &r.rules).is_err(), "{no}");
+        }
+        assert!(pick_rule("1", Some("o/shop"), &r.rules).is_err());
+        let said = pick_rule("Paint it blue.", Some("o/shop"), &r.rules).unwrap();
+        assert_eq!(
+            (said.text.as_str(), said.project.as_deref()),
+            ("Paint it blue.", Some("o/shop"))
         );
     }
 

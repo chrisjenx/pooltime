@@ -144,6 +144,38 @@ pub enum AssistantSub {
     Pause,
     /// Resume after a pause.
     Resume,
+    /// Have the session of an item asked for what its question lacks (a picture, why it asks,
+    /// proof it was tested). It answers nothing for you. The item's number is in the list.
+    Ask { id: i64 },
+    /// The rules the assistant may answer on, of one profile (`--profile`, else `default`).
+    /// Needs an admin view.
+    Rules {
+        #[command(subcommand)]
+        cmd: Option<RulesSub>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RulesSub {
+    /// List them, numbered.
+    Show,
+    /// Add one, in your own words: say which decision it settles.
+    Add {
+        rule: String,
+        /// For this project alone (`owner/repo`).
+        #[arg(long, value_name = "OWNER/REPO", conflicts_with = "always_ask")]
+        project: Option<String>,
+        /// Something to always ask you, not something to never ask.
+        #[arg(long)]
+        always_ask: bool,
+    },
+    /// Remove one, by its number in the list or its exact words.
+    Remove {
+        rule: String,
+        /// The project it is for, when several rules say the same.
+        #[arg(long, value_name = "OWNER/REPO")]
+        project: Option<String>,
+    },
 }
 
 fn level_arg(s: &str) -> Result<Field<Level>, String> {
@@ -244,7 +276,8 @@ async fn run_assistant(
     cmd: AssistantCmd,
 ) -> anyhow::Result<i32> {
     // An older server (or one with the assistant off) has none of its routes: say so, not 404.
-    if let Some(why) = no_assistant(&client.snapshot().await?) {
+    let snap = client.snapshot().await?;
+    if let Some(why) = no_assistant(&snap).or_else(|| too_old(&snap, cmd.cmd.as_ref())) {
         anyhow::bail!(why);
     }
     match cmd.cmd {
@@ -271,6 +304,30 @@ async fn run_assistant(
             client.assistant_pause(false).await?;
             println!("resumed");
         }
+        Some(AssistantSub::Ask { id }) => {
+            let item = client.assistant_ask(id).await?;
+            if cmd.json {
+                println!("{}", serde_json::to_string_pretty(&item)?);
+            } else {
+                let item: assistant::AItem = serde_json::from_value(item)?;
+                let missing = item.ask.map(|a| a.missing).unwrap_or_default();
+                println!(
+                    "asked the session for {}",
+                    crate::fleet::ask::listed(&missing)
+                );
+            }
+        }
+        Some(AssistantSub::Rules { cmd: sub }) => {
+            let answer = run_rules(client, profile, sub.unwrap_or(RulesSub::Show))
+                .await
+                .map_err(admin_only)?;
+            if cmd.json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+            } else {
+                let r: assistant::RulesAnswer = serde_json::from_value(answer)?;
+                print!("{}", assistant::rules_report(&r));
+            }
+        }
         Some(AssistantSub::Level {
             target,
             level,
@@ -296,6 +353,54 @@ async fn run_assistant(
         }
     }
     Ok(0)
+}
+
+/// `pooltime view assistant rules …`: the rules as they are after it, as the server gives them.
+async fn run_rules(
+    client: &Client,
+    profile: Option<&str>,
+    cmd: RulesSub,
+) -> anyhow::Result<serde_json::Value> {
+    let (answer, did) = match cmd {
+        RulesSub::Show => return client.assistant_rules(profile).await,
+        RulesSub::Add {
+            rule,
+            project,
+            always_ask,
+        } => {
+            let add = client.assistant_rule_add(profile, &rule, project.as_deref(), always_ask);
+            (add.await?, "added")
+        }
+        RulesSub::Remove { rule, project } => {
+            let now: assistant::RulesAnswer =
+                serde_json::from_value(client.assistant_rules(profile).await?)?;
+            let r = assistant::pick_rule(&rule, project.as_deref(), &now.rules)
+                .map_err(|why| anyhow::anyhow!(why))?;
+            let gone = client.assistant_rule_remove(profile, &r.text, r.project.as_deref());
+            (gone.await?, "removed")
+        }
+    };
+    let r: assistant::RulesAnswer = serde_json::from_value(answer.clone())?;
+    if let Some(rule) = r.changed {
+        eprintln!("{did}: {}", rule.text);
+        let asks = rule.section.eq_ignore_ascii_case("always ask");
+        if did == "added" && !rule.standing && !asks {
+            eprintln!("it backs no answer: say in a few words which decision it settles");
+        }
+    }
+    Ok(answer)
+}
+
+/// `e`, saying what to do when it is that this view is no admin.
+fn admin_only(e: anyhow::Error) -> anyhow::Error {
+    let refused = e.downcast_ref::<crate::fleet::retry::Refused>();
+    if refused.is_some_and(|r| r.status == reqwest::StatusCode::FORBIDDEN) {
+        return anyhow::anyhow!(
+            "only an admin view may see or change the rules: run `pooltime server promote NAME` \
+             on the fleet server with this view's name"
+        );
+    }
+    e
 }
 
 /// `pooltime view start|reply|peek|stop|remove`, through the same fleet API the view uses. `profile`
@@ -543,6 +648,27 @@ fn no_assistant(snap: &crate::fleet::proto::Snapshot) -> Option<&'static str> {
     )
 }
 
+/// Why the server can't do `cmd` though it runs the assistant: it is older than this pooltime.
+fn too_old(
+    snap: &crate::fleet::proto::Snapshot,
+    cmd: Option<&AssistantSub>,
+) -> Option<&'static str> {
+    use crate::fleet::proto::server_capability::{ASSISTANT_ASK, ASSISTANT_RULES};
+    let (needs, why) = match cmd? {
+        AssistantSub::Ask { .. } => (
+            ASSISTANT_ASK,
+            "the fleet server's pooltime is too old to ask a session: upgrade it",
+        ),
+        AssistantSub::Rules { .. } => (
+            ASSISTANT_RULES,
+            "the fleet server's pooltime is too old to show or change rules from here: upgrade \
+             it (until then they are only in its rules files)",
+        ),
+        _ => return None,
+    };
+    (!snap.server_capabilities.iter().any(|c| c == needs)).then_some(why)
+}
+
 /// The management API of the server's pool, reached with this view's token.
 fn pool_client(cfg: &ViewConfig) -> anyhow::Result<crate::cli::client::Client> {
     let http = crate::fleet::tls::client_for(cfg.trust, &cfg.cert)?;
@@ -644,6 +770,86 @@ mod tests {
         let plain = assistant(&[]);
         assert!(plain.cmd.is_none() && !plain.json);
         assert!(assistant(&["--json"]).json);
+    }
+
+    #[test]
+    fn cli_knows_ask_and_the_rules() {
+        assert!(matches!(
+            assistant(&["ask", "12"]).cmd,
+            Some(AssistantSub::Ask { id: 12 })
+        ));
+        let rules = |args: &[&str]| {
+            let mut argv = vec!["rules"];
+            argv.extend_from_slice(args);
+            match assistant(&argv).cmd {
+                Some(AssistantSub::Rules { cmd }) => cmd,
+                other => panic!("not the rules: {other:?}"),
+            }
+        };
+        assert!(rules(&[]).is_none(), "shows them");
+        assert!(matches!(rules(&["show"]), Some(RulesSub::Show)));
+        let add = rules(&["add", "Paint it blue.", "--project", "o/shop"]);
+        assert!(
+            matches!(&add, Some(RulesSub::Add { rule, project: Some(p), always_ask: false })
+                if rule == "Paint it blue." && p == "o/shop"),
+            "{add:?}"
+        );
+        assert!(matches!(
+            rules(&["add", "Colours.", "--always-ask"]),
+            Some(RulesSub::Add {
+                project: None,
+                always_ask: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rules(&["remove", "3"]),
+            Some(RulesSub::Remove { project: None, .. })
+        ));
+        for bad in [
+            &["rules", "add"][..],
+            &["rules", "add", "x", "--project", "o/a", "--always-ask"],
+            &["ask", "twelve"],
+            &["ask"],
+        ] {
+            let argv = ["pooltime", "assistant"].iter().chain(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_server_is_said_to_be_too_old_for_ask_and_rules_only() {
+        let mut snap = crate::fleet::proto::Snapshot {
+            server_capabilities: vec!["assistant".into()],
+            ..Default::default()
+        };
+        let ask = AssistantSub::Ask { id: 1 };
+        let rules = AssistantSub::Rules { cmd: None };
+        assert_eq!(too_old(&snap, None), None);
+        assert_eq!(too_old(&snap, Some(&AssistantSub::Pause)), None);
+        for cmd in [&ask, &rules] {
+            assert!(too_old(&snap, Some(cmd)).unwrap().contains("too old"));
+        }
+        snap.server_capabilities
+            .extend(["assistant_ask".into(), "assistant_rules".into()]);
+        assert_eq!(too_old(&snap, Some(&ask)), None);
+        assert_eq!(too_old(&snap, Some(&rules)), None);
+    }
+
+    #[test]
+    fn a_view_that_is_no_admin_is_told_how_to_become_one() {
+        use crate::fleet::retry::Refused;
+        let refused = |status| {
+            anyhow::Error::from(Refused {
+                status,
+                retry_after: None,
+                message: "this needs a admin token".into(),
+            })
+        };
+        let said = admin_only(refused(reqwest::StatusCode::FORBIDDEN)).to_string();
+        assert!(said.contains("pooltime server promote"), "{said}");
+        let other = admin_only(refused(reqwest::StatusCode::BAD_REQUEST)).to_string();
+        assert_eq!(other, "this needs a admin token");
     }
 
     #[test]
