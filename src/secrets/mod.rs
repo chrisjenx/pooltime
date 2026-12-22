@@ -91,7 +91,8 @@ impl From<BTreeMap<String, Secret>> for Keys {
 pub trait SecretSource {
     /// The collections this machine can read, by name.
     fn collections(&self) -> anyhow::Result<Vec<String>>;
-    /// The keys in `collection`, and the names skipped because they are not valid variables.
+    /// The keys in `collection`, and the names skipped: those that are not valid variables, and
+    /// valid ones of a marked note ([`KEY_NOTE_FIELD`]) with a line break in its text.
     fn keys(&self, collection: &str) -> anyhow::Result<(Keys, Vec<String>)>;
     /// The keys and the files in `collection`, read at once.
     fn entries(&self, collection: &str) -> anyhow::Result<Entries> {

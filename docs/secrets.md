@@ -246,7 +246,10 @@ How items become keys:
   fields are ignored.
 - A Secure Note gives `<item name>=<notes>` only when it is marked as a key: a custom field of
   type checkbox (boolean) named `pooltime-key`, ticked. `add` makes one for a value too long for a
-  password ([what fits](#what-fits)). Any other note is never a variable. An older pooltime
+  password ([what fits](#what-fits)). A line ending at the end of the notes, as an edit by hand
+  may leave, is taken off (spaces are not). A marked note with a line break inside its text gives
+  no variable: a key's note is one line, so pooltime can't tell what was meant, and `list` and
+  `run` name it on stderr. Any other note is never a variable. An older pooltime
   doesn't know these notes: to it the key is missing (`--only` says so, and a move refuses), never
   a wrong value, so update a machine before it needs one.
 - A name that is not a valid variable is skipped, and `list` and `run` name it on stderr.
@@ -285,7 +288,13 @@ pooltime secrets add Deploy --env '.env:API_TOKEN,DB_URL'
   into a [marked Secure Note](#what-fits) instead) and one Secure Note per file
   (`file:~/<path>`), in the collection's organization. An item already there under the same name
   is left as it is; when its value differs from yours, that is said by name (the two are
-  compared by hash, in memory). To change one, edit it in Bitwarden. When one fails partway,
+  compared by hash, in memory). To change one, edit it in Bitwarden. An item of that name that no
+  machine reads as a key (a note that isn't marked, one with a line break inside, an empty
+  password or note, or another type, such as an SSH key) is left too, and `add` says
+  `was not added`, why, and how to fix it.
+- `add` exits 0 when everything given is in the collection with your value, whether it was just
+  added or already there. When one is there with a different value, or was not added, it adds
+  the rest first, then names those on stderr and exits 1. When one fails partway,
   the keys it said it added are in the collection: run it again to add the rest.
 - Each `NAME` (a variable name, such as `LINODE_TOKEN`) is asked for at a `NAME: ` prompt that
   doesn't echo. When stdin is not a terminal, the values are read from it instead: one line per
@@ -358,7 +367,7 @@ pooltime secrets add Deploy --env <(printf 'UPLOAD_KEYSTORE=%s\n' "$(base64 < up
 ```
 
 To make a long key by hand, create the note in the collection and give it that checkbox field. A
-note named as the key but without it is left alone: `add` says that it is there and isn't a key.
+note named as the key but without it is left alone: `add` says it was not added, and why.
 
 ## Checking a machine
 

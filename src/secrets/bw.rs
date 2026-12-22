@@ -293,8 +293,30 @@ pub(super) struct Item {
 }
 
 impl Item {
+    /// The value of the key this item is under its own name (its custom fields are keys of their
+    /// own): a Login's password, or a marked note's text without the line ending an edit by hand
+    /// may have left. Else why no machine reads one from it.
+    pub(super) fn own_value(&self) -> std::result::Result<Secret, NoValue> {
+        let value = match self.kind {
+            LOGIN => self.login.as_ref().and_then(|l| l.password.clone()),
+            SECURE_NOTE if self.is_key_note() => self
+                .notes
+                .as_ref()
+                .map(|n| Secret::new(n.expose().trim_end_matches(['\r', '\n']))),
+            SECURE_NOTE => return Err(NoValue::Unmarked),
+            _ => return Err(NoValue::OtherType),
+        };
+        let value = value
+            .filter(|v| !v.expose().is_empty())
+            .ok_or(NoValue::Empty)?;
+        if self.kind == SECURE_NOTE && value.expose().contains(['\r', '\n']) {
+            return Err(NoValue::LineBreak);
+        }
+        Ok(value)
+    }
+
     /// A Secure Note marked as a key ([`super::KEY_NOTE_FIELD`]).
-    pub(super) fn is_key_note(&self) -> bool {
+    fn is_key_note(&self) -> bool {
         self.kind == SECURE_NOTE
             && self.fields.iter().flatten().any(|f| {
                 f.kind == CHECKBOX_FIELD
@@ -302,6 +324,20 @@ impl Item {
                     && f.value.as_ref().is_some_and(|v| v.expose() == "true")
             })
     }
+}
+
+/// Why an item is no key under its own name ([`Item::own_value`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoValue {
+    /// A Secure Note without the mark ([`super::KEY_NOTE_FIELD`]).
+    Unmarked,
+    /// No password, or a marked note with no text.
+    Empty,
+    /// A marked note whose text has a line break inside: `add` makes notes of one line, so what
+    /// the value is meant to be can't be told.
+    LineBreak,
+    /// Neither a Login nor a Secure Note.
+    OtherType,
 }
 
 #[derive(Deserialize)]
@@ -317,7 +353,7 @@ pub(super) struct Field {
     #[serde(default)]
     pub(super) value: Option<Secret>,
     #[serde(rename = "type")]
-    kind: u8,
+    pub(super) kind: u8,
 }
 
 /// Bitwarden's item type for a Login.
@@ -325,7 +361,7 @@ pub(super) const LOGIN: u8 = 1;
 /// Bitwarden's item type for a Secure Note.
 pub(super) const SECURE_NOTE: u8 = 2;
 /// Custom field types that hold a value: text and hidden (not boolean or linked).
-const VALUE_FIELDS: [u8; 2] = [0, 1];
+pub(super) const VALUE_FIELDS: [u8; 2] = [0, 1];
 /// The custom field type of a checkbox (its value is `true` or `false`).
 pub(super) const CHECKBOX_FIELD: u8 = 2;
 
@@ -581,6 +617,7 @@ fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
 fn to_keys(items: Vec<Item>, id: &str, collection: &str) -> Result<(Keys, Vec<String>)> {
     let mut keys = BTreeMap::new();
     let mut skipped = Vec::new();
+    let mut broken = Vec::new();
     let mut add = |name: String, value: Secret| -> Result<()> {
         if !valid_name(&name) {
             if !skipped.contains(&name) {
@@ -601,15 +638,11 @@ fn to_keys(items: Vec<Item>, id: &str, collection: &str) -> Result<(Keys, Vec<St
         if !in_collection(&item, id) || item.name.starts_with(super::FILE_PREFIX) {
             continue;
         }
-        let value = if item.is_key_note() {
-            item.notes
-        } else if item.kind == LOGIN {
-            item.login.and_then(|l| l.password)
-        } else {
-            None
-        };
-        if let Some(v) = value.filter(|v| !v.expose().is_empty()) {
-            add(item.name, v)?;
+        match item.own_value() {
+            Ok(v) => add(item.name, v)?,
+            // Never half a value, nor one with a line break nobody meant: named instead.
+            Err(NoValue::LineBreak) => broken.push(item.name),
+            Err(_) => {}
         }
         for f in item.fields.unwrap_or_default() {
             if let (true, Some(name), Some(value)) =
@@ -617,6 +650,11 @@ fn to_keys(items: Vec<Item>, id: &str, collection: &str) -> Result<(Keys, Vec<St
             {
                 add(name, value)?;
             }
+        }
+    }
+    for n in broken {
+        if !skipped.contains(&n) {
+            skipped.push(n);
         }
     }
     Ok((Keys::from(keys), skipped))
@@ -1112,6 +1150,40 @@ esac
         );
         assert!(e.contains("LONG_KEY appears more than once"), "{e}");
         assert!(!e.contains(&long[..12]), "the value is shown");
+    }
+
+    #[test]
+    fn a_marked_note_edited_by_hand_gives_one_line_or_nothing() {
+        let note = |notes: &str| {
+            serde_json::json!([{"name": "K", "type": 2, "notes": notes,
+                "fields": [{"name": "pooltime-key", "value": "true", "type": 2}]}])
+        };
+        for (notes, want) in [
+            ("v-FAKE\n", "v-FAKE"),
+            ("v-FAKE\r\n\n", "v-FAKE"),
+            (" v-FAKE \n", " v-FAKE "),
+        ] {
+            let (keys, skipped) = items(&note(notes).to_string())
+                .source()
+                .keys("Deploy")
+                .unwrap();
+            assert_eq!(keys.get("K").unwrap().expose(), want);
+            assert!(skipped.is_empty());
+        }
+        // A line break inside: not given, and named.
+        for notes in ["one-FAKE\ntwo-FAKE", "one-FAKE\rtwo-FAKE\n", "\nv-FAKE"] {
+            let (keys, skipped) = items(&note(notes).to_string())
+                .source()
+                .keys("Deploy")
+                .unwrap();
+            assert!(keys.is_empty());
+            assert_eq!(skipped, ["K"]);
+        }
+        let (keys, skipped) = items(&note("\n").to_string())
+            .source()
+            .keys("Deploy")
+            .unwrap();
+        assert!(keys.is_empty() && skipped.is_empty());
     }
 
     #[test]
