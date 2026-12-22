@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.54.0](https://github.com/chrisjenx/pooltime/compare/v1.53.0...v1.54.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** sessions know a new session means one in the fleet, a subagent one inside theirs ([#316](https://github.com/chrisjenx/pooltime/issues/316)) ([6f086d6](https://github.com/chrisjenx/pooltime/commit/6f086d646aeaf3a39fd672bbfbcdfa7642b98bc4))
+
+
+### Bug Fixes
+
+* **fleet:** a moved session is no longer listed on the machine it left ([#319](https://github.com/chrisjenx/pooltime/issues/319)) ([2312e7f](https://github.com/chrisjenx/pooltime/commit/2312e7f827a7ce68caee7b98bcd3ddcfa1cc2177))
+
 ## [1.53.0](https://github.com/chrisjenx/pooltime/compare/v1.52.0...v1.53.0) (2026-12-22)
 
 
