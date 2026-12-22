@@ -12,13 +12,6 @@ use super::{App, Field, State, ViewMode, OWN_MOVE_FOR};
 use crate::fleet::view::app::{Action, ANY_MACHINE};
 use crate::fleet::view::input::Input;
 
-/// A session the line started, while the footer says that `o` opens it.
-#[derive(Clone, Debug)]
-pub(super) struct Fresh {
-    client_ref: String,
-    session_id: Option<String>,
-}
-
 impl State {
     /// Whether the line is being written.
     pub fn on_line(&self) -> bool {
@@ -120,47 +113,32 @@ impl App {
         }
     }
 
-    /// What the line of `project` started runs on `machine`: said until the next key, which opens
-    /// it when it is `o`.
-    pub(in crate::fleet::view) fn line_started(
-        &mut self,
-        project: &str,
-        machine: &str,
-        client_ref: &str,
-        session_id: Option<String>,
-    ) {
-        if self.mode != ViewMode::Assistant {
-            return;
+    /// ` (Personal)`: the profile of `key`'s line, where several are on screen.
+    fn line_of(&self, key: &Key) -> String {
+        if self.profile.id().is_none() && self.profiles().len() > 1 {
+            format!(" ({})", self.profile_label(&key.0))
+        } else {
+            String::new()
         }
-        let st = &mut self.assistant;
-        let mut said = format!("started in {project}, on {machine}");
-        if !st.writing() && !st.confirming() && st.picker.is_none() {
-            said.push_str(" · o opens it");
-            st.fresh = Some(Fresh {
-                client_ref: client_ref.to_owned(),
-                session_id,
-            });
-        }
-        st.said = Some(said);
     }
 
-    pub(super) fn line_open_started(&mut self, f: &Fresh, now: Instant) -> Action {
-        self.open_started(&f.client_ref, f.session_id.as_deref(), now)
+    /// What the line `key` started runs on `machine`: said until the next key, with where it is.
+    pub(in crate::fleet::view) fn line_started(&mut self, key: &Key, machine: &str) {
+        if self.mode == ViewMode::Assistant {
+            let of = self.line_of(key);
+            let said = format!("started in {}{of}, on {machine} · under Working", key.1);
+            self.assistant.said = Some(said);
+        }
     }
 
     /// The footer while the line is written: what `enter` does, and where.
     pub(super) fn line_footer(&self, width: usize) -> String {
-        let Some((profile, project)) = self.line_key() else {
+        let Some(key) = self.line_key() else {
             return String::new();
         };
         let place = self.destination().place;
         let place = place.as_deref().unwrap_or(ANY_MACHINE);
-        // With several profiles on screen, it says which.
-        let of = if self.profile.id().is_none() && self.profiles().len() > 1 {
-            format!(" ({})", self.profile_label(&profile))
-        } else {
-            String::new()
-        };
+        let (project, of) = (&key.1, self.line_of(&key));
         let keys = vec![
             (
                 format!("enter start a new session in {project}{of}, on {place}"),

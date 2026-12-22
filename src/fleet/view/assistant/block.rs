@@ -448,6 +448,8 @@ impl App {
             let (num, words) = match picked {
                 _ if own || shown.waiting => (grey, grey),
                 Some(p) if p == n => (bold, bold),
+                // Another can still be picked.
+                _ if one.is_some() && !shown.asked => (lavender, grey),
                 _ if one.is_some() => (grey, grey),
                 _ if on => (lavender, said),
                 _ => (lavender, Style::new()),

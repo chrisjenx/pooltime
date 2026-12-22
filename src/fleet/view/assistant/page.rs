@@ -28,7 +28,7 @@ use super::{
 use crate::config::Level;
 use crate::fleet::proto::{FleetSession, PrInfo};
 use crate::fleet::view::app::{Action, App};
-use crate::fleet::view::model::{age, pad, summary, truncate};
+use crate::fleet::view::model::{age, pad, row_age, summary, truncate};
 use crate::fleet::view::ui::{safe_url, AMBER, DARK_GREY, GREY, LAVENDER, RED};
 
 /// From this width the page keeps its left [`PAGE_WIDTH`] columns and shows what the open
@@ -2164,7 +2164,7 @@ impl App {
                 let l = match &sel {
                     Sel::Session(id) => {
                         let mut l = CardLines::default();
-                        l.push(self.session_row(id, selected, width, now));
+                        l.push(self.session_row(id, selected, width, now_ms, now));
                         if let Some(say) = self.assistant.says.get(id).filter(|_| selected) {
                             self.words_under(&mut l, *say, edge);
                         }
@@ -2215,7 +2215,15 @@ impl App {
     }
 
     /// A session's row: what it is doing, or how the owner's words to it stand.
-    fn session_row(&self, id: &str, selected: bool, width: usize, now: Instant) -> Line<'static> {
+    /// At its right its age, as the sessions list has it.
+    fn session_row(
+        &self,
+        id: &str,
+        selected: bool,
+        width: usize,
+        now_ms: u64,
+        now: Instant,
+    ) -> Line<'static> {
         let edge = width.saturating_sub(1);
         let grey = Style::new().fg(GREY);
         let amber = Style::new().fg(AMBER);
@@ -2227,7 +2235,12 @@ impl App {
             (None, Some(i)) => i.name.clone(),
             _ => String::new(),
         };
-        let room = edge.saturating_sub(4 + 34);
+        // The owner's words need the room where it is narrow.
+        let out = say.is_some_and(|say| st.answer_of(say).is_some());
+        let when = (s.filter(|_| width >= WIDE || !out))
+            .map(|s| age(now_ms, row_age(&s.info)))
+            .unwrap_or_default();
+        let room = edge.saturating_sub(4 + 34 + 2 + when.chars().count());
         let out = say.and_then(|say| {
             if let Some(a) = st.answer_of(say) {
                 let (tail, back) = self.answer_tail(a, true, now);
@@ -2259,11 +2272,9 @@ impl App {
             Some(s) => one_line(&summary(s)),
             None => "no longer in the fleet".to_owned(),
         };
-        session_line(
-            &name,
-            selected,
-            out.unwrap_or_else(|| vec![Span::styled(clip(&doing(), room), grey)]),
-        )
+        let rest = out.unwrap_or_else(|| vec![Span::styled(clip(&doing(), room), grey)]);
+        let left = session_line(&name, selected, rest).spans;
+        ends(left, vec![Span::styled(when, grey)], edge)
     }
 
     fn assistant_session(&self, id: &str) -> Option<&FleetSession> {

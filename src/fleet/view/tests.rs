@@ -3530,7 +3530,7 @@ mod assistant {
             &lines,
             " Here        The session stopped on a question for you.",
         );
-        let why = row_with(&lines, " Left to you Deletes data (always asked).");
+        let why = row_with(&lines, " Yours       Deletes data (always asked).");
         assert!(needs < more && more < here && here < why);
 
         // The list is not drawn behind the card.
@@ -3667,7 +3667,7 @@ mod assistant {
         };
         let held = card("held", "shadow", Value::Null);
         assert!(held[row_with(&held, "shop-app · checkout-v2")].contains("waiting 12m"));
-        row_with(&held, " Left to you Deletes data (always asked).");
+        row_with(&held, " Yours       Deletes data (always asked).");
         let would = card("would_reply", "shadow", json!("Run it now"));
         assert!(would[row_with(&would, "shop-app · checkout-v2")].contains("waiting 12m"));
         // The judge's reason is the why-line, not said again in Notes.
@@ -4769,7 +4769,7 @@ mod assistant {
     }
 
     #[test]
-    fn a_picked_answer_has_the_tick_and_the_others_are_grey() {
+    fn a_picked_answer_has_the_tick_and_the_others_words_are_grey() {
         let mut a = card_app();
         let buf = rendered(&a, 120, 34);
         assert_eq!(fg_at(&buf, "2  Hold").0, Color::Rgb(0xb1, 0xb9, 0xf9));
@@ -4782,7 +4782,8 @@ mod assistant {
             assert_eq!(c.fg, Color::Reset);
             assert!(c.modifier.contains(Modifier::BOLD));
         }
-        assert_eq!(fg_at(&buf, "1  Run").0, Color::Rgb(0x99, 0x99, 0x99));
+        // The others can still be picked: their numbers keep the keys' colour.
+        assert_eq!(fg_at(&buf, "1  Run").0, Color::Rgb(0xb1, 0xb9, 0xf9));
         assert_eq!(fg_at(&buf, "Run it now").0, Color::Rgb(0x99, 0x99, 0x99));
         let lines = lines_of(&a, 120, 34);
         assert_eq!(
@@ -5161,7 +5162,7 @@ mod assistant {
         ] {
             assert!(tall.contains(t), "{t}: {tall}");
         }
-        assert!(!tall.contains("Left to you"), "{tall}");
+        assert!(!tall.contains(" Yours "), "{tall}");
         let buf = rendered(&a, 120, 45);
         assert_eq!(
             fg_at(&buf, "1  All 4 PRs").0,
@@ -5999,7 +6000,7 @@ mod assistant {
         let left = at("shadow", "the owner decides releases");
         assert!(!left.contains("Listed at"), "{left}");
         assert!(
-            left.contains(" Left to you The owner decides releases."),
+            left.contains(" Yours       The owner decides releases."),
             "{left}"
         );
     }
@@ -11209,7 +11210,7 @@ mod assistant {
         assert!(lines[row_with(&lines, "Run the purge or hold it.")].contains("y/n"));
         assert!(!text.contains("rule of thumb"), "{text}");
         // Notes: the judge's reason, and what it rests on.
-        row_with(&lines, " Left to you The owner decides deploys.");
+        row_with(&lines, " Yours       The owner decides deploys.");
         let sure = row_with(&lines, " How sure    High.");
         assert_eq!(
             lines[sure + 1].trim(),
@@ -11820,7 +11821,7 @@ mod assistant {
         to_card(&mut a);
         row_with(
             &lines_of(&a, 140, 60),
-            " Left to you Going public is always yours.",
+            " Yours       Going public is always yours.",
         );
     }
 

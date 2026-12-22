@@ -317,6 +317,7 @@ pub(super) fn part_lines(
             let ticked = picked == Some(k);
             let (num, words) = match picked {
                 Some(_) if ticked => (bold, bold),
+                Some(_) if on && !own => (lavender, grey),
                 _ if own || picked.is_some() => (grey, grey),
                 None if on => (lavender, Style::new()),
                 _ => (grey, Style::new()),

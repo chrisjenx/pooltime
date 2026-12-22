@@ -125,10 +125,16 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
         None if !app.profiles().is_empty() => Some(" · All profiles".to_owned()),
         None => None,
     };
+    let profile = profile.unwrap_or_default();
     let mut version = format!(" · pooltime v{}", env!("CARGO_PKG_VERSION"));
     if let Some(cc) = app.cc_version() {
         let cc = cc.strip_suffix(" (Claude Code)").unwrap_or(cc);
-        version.push_str(&format!(" · Claude Code v{cc}"));
+        let cc = format!(" · Claude Code v{cc}");
+        // Left out before it is cut.
+        let used = LOGO_WIDTH + "Claude Code fleet".len() + profile.chars().count();
+        if used + version.chars().count() + cc.chars().count() <= width as usize {
+            version.push_str(&cc);
+        }
     }
     vec![
         Line::raw(""),
@@ -138,7 +144,7 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
                 "Claude Code fleet",
                 Style::new().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(profile.unwrap_or_default(), Style::new().fg(LAVENDER)),
+            Span::styled(profile, Style::new().fg(LAVENDER)),
             Span::styled(version, grey()),
         ]),
         Line::from({
@@ -997,10 +1003,12 @@ fn page_line(app: &App, width: u16) -> Option<(Vec<Line<'static>>, (usize, usize
     let on = app.assistant.on_line();
     let input = app.line_text().filter(|i| !i.is_empty());
     if let Some(input) = input.filter(|_| on) {
-        return Some(wrapped("❯ ", grey(), input, width));
+        return Some(wrapped("❯ ", Style::new().fg(LAVENDER), input, width));
     }
     let room = input_room(width);
-    let mut spans = vec![Span::styled("❯ ", grey())];
+    // Lavender where the keys are.
+    let lead = if on { LAVENDER } else { GREY };
+    let mut spans = vec![Span::styled("❯ ", Style::new().fg(lead))];
     match input {
         Some(i) => {
             let mut rows = i.text.trim().lines();
@@ -1008,8 +1016,10 @@ fn page_line(app: &App, width: u16) -> Option<(Vec<Line<'static>>, (usize, usize
             if rows.next().is_some() {
                 text.push('…');
             }
+            // The key that goes back to them.
+            spans.push(Span::styled("/ ", Style::new().fg(LAVENDER)));
             spans.push(Span::styled(
-                truncate(&text, room),
+                truncate(&text, room.saturating_sub(2)),
                 grey().add_modifier(Modifier::DIM),
             ));
         }

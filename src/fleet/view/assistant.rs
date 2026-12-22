@@ -572,8 +572,6 @@ pub struct State {
     says: HashMap<String, i64>,
     /// What is written on each project's line and not started, also after its page is left.
     starts: HashMap<Key, Input>,
-    /// What the line just started, while `o` opens it.
-    fresh: Option<line::Fresh>,
     /// Where what is typed goes; none while keys are commands.
     field: Option<Field>,
     /// Where keys would type with no field open.
@@ -781,7 +779,6 @@ impl State {
     /// A newer status line: what the last setting did no longer shows.
     pub(super) fn said_yields(&mut self) {
         self.said = None;
-        self.fresh = None;
     }
 
     /// Leaving the mode: nothing asked carries over, what is held goes now, and answers that were
@@ -2212,8 +2209,7 @@ impl App {
     /// Keys in the Assistant mode. Bare letters are commands here (there is no new-session
     /// prompt); the input line only takes text while an answer or a "wrong" note is written.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
-        // What the last setting did shows until the next key, and `o` opens what was started.
-        let fresh = self.assistant.fresh.take();
+        // What the last setting or start did shows until the next key.
         self.assistant.said = None;
         self.reply_fit(now);
         let paused = self.assistant.enter_after.is_some_and(|(t, _)| now < t);
@@ -2261,11 +2257,6 @@ impl App {
         }
         if self.assistant.on_line() && !leaves_mode(key) {
             return self.line_key_press(key, now);
-        }
-        if let Some(f) = fresh.filter(|_| key.code == KeyCode::Char('o')) {
-            if key.modifiers.is_empty() && !self.assistant.writing() {
-                return self.line_open_started(&f, now);
-            }
         }
         if self.assistant.card_open() {
             return self.card_key(key, now);
@@ -3088,6 +3079,13 @@ impl App {
             return d;
         }
         let mut d = self.assistant_page(width, height, now_ms, now);
+        if self.assistant.on_line() {
+            // The keys are the line's: none of the page's does anything now.
+            let spans = d.out.lines.iter_mut().flat_map(|l| l.spans.iter_mut());
+            for s in spans.filter(|s| s.style.fg == Some(LAVENDER)) {
+                s.style.fg = Some(GREY);
+            }
+        }
         if width >= page::SIDE_FROM {
             d.side = self
                 .assistant_side(width - x, height)
@@ -3454,12 +3452,11 @@ impl App {
                         .and_then(|r| r.split_once(": "))
                         .map(|(_, own)| own.trim())
                         .filter(|own| i.always_ask && !own.is_empty());
-                    let (name, why) = match own {
-                        Some(own) => ("Yours", own.to_owned()),
-                        None if i.always_ask => ("Yours", plain_reason(&r, i.level).0),
-                        None => ("Left to you", plain_reason(&r, i.level).0),
+                    let why = match own {
+                        Some(own) => own.to_owned(),
+                        None => plain_reason(&r, i.level).0,
                     };
-                    notes.push((name, sentence(&why)));
+                    notes.push(("Yours", sentence(&why)));
                 }
             }
             if let Some(rests) = brief::rests_on(&b, i.confidence.as_deref()) {

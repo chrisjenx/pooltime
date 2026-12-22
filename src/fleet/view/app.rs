@@ -1152,9 +1152,8 @@ impl App {
         // Listed already (its report beat the answer): the placeholder goes now, and the cursor
         // on it moves to the session. Otherwise that happens when a snapshot lists it.
         self.refresh_starting(now);
-        if let Some((_, project)) = line {
-            let id = new.session_id.clone();
-            self.line_started(&project, &new.machine, client_ref, id);
+        if let Some(key) = line {
+            self.line_started(&key, &new.machine);
         }
         if open {
             self.pending_attach = Some(Awaited {
@@ -2961,29 +2960,6 @@ impl App {
         Some(format!(
             "{machine} doesn't serve profile {label}: ctrl+o or @machine to pick another"
         ))
-    }
-
-    /// Open the session the start `client_ref` made, as →  on its row in the list does.
-    pub(super) fn open_started(
-        &mut self,
-        client_ref: &str,
-        session_id: Option<&str>,
-        now: Instant,
-    ) -> Action {
-        let starting = (self.starting.iter())
-            .find(|s| s.client_ref == client_ref)
-            .map(|s| s.row.info.session_id.clone());
-        let listed = self.snap.sessions.iter().find(|s| {
-            s.info.client_ref.as_deref() == Some(client_ref)
-                || session_id == Some(s.info.session_id.as_str())
-        });
-        let id = starting.or_else(|| listed.map(|s| s.info.session_id.clone()));
-        if let Some(id) = id {
-            self.selected = Some(RowId::session(&id));
-            return self.attach_selected(now);
-        }
-        self.set_status("that session is not listed yet", false, now);
-        Action::None
     }
 
     /// The repo (and folder in it) the next new session goes to, when that is settled.

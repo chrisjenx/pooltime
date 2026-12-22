@@ -224,10 +224,10 @@ fn words_on_the_line_stay_with_their_project() {
     on_line(&mut a, "add gift cards");
     press(&mut a, KeyCode::Esc);
     assert!(a.assistant.on_page() && !a.assistant.writing());
-    row_with(&lines_of(&a, 120, 40), "❯ add gift cards");
+    row_with(&lines_of(&a, 120, 40), "❯ / add gift cards");
     // A card shows it too, and its keys are the card's.
     press(&mut a, KeyCode::Right);
-    row_with(&lines_of(&a, 80, 24), "❯ add gift cards");
+    row_with(&lines_of(&a, 80, 24), "❯ / add gift cards");
     press(&mut a, KeyCode::Left);
     press(&mut a, KeyCode::Left);
     press(&mut a, KeyCode::Down);
@@ -244,7 +244,7 @@ fn words_on_the_line_stay_with_their_project() {
     );
     ctrl_n(&mut a);
     press(&mut a, KeyCode::Enter);
-    row_with(&lines_of(&a, 120, 40), "❯ add gift cards");
+    row_with(&lines_of(&a, 120, 40), "❯ / add gift cards");
     assert!(a
         .assistant_unsent()
         .iter()
@@ -294,32 +294,81 @@ fn a_double_enter_on_the_line_only_starts() {
 }
 
 #[test]
-fn what_the_line_started_opens_with_o() {
+fn what_the_line_started_says_where_it_is() {
     let mut a = on_page();
-    let id = |a: &mut App| {
-        on_line(a, "add gift cards");
-        starts(press(a, KeyCode::Enter)).1
-    };
-    let new = || Started {
+    on_line(&mut a, "add gift cards");
+    let (_, id) = starts(press(&mut a, KeyCode::Enter));
+    let new = Started {
         machine: "b".into(),
         job_id: "j9".into(),
         session_id: Some("s-new".into()),
         attach: false,
         row: Some(done_session("s-new", vec![], None)),
     };
-    let r = id(&mut a);
-    a.started(&r, Some(new()), Instant::now());
-    assert_eq!(footer(&a), "started in acme/shop-app, on b · o opens it");
-    let Action::Attach(s) = ch(&mut a, 'o') else {
-        panic!("not opened");
-    };
-    assert_eq!(s.info.session_id, "s-new");
-    // Only while it is said.
-    let r = id(&mut a);
-    a.started(&r, Some(new()), Instant::now());
-    press(&mut a, KeyCode::Down);
-    assert!(!footer(&a).contains("opens it"));
+    a.started(&id, Some(new), Instant::now());
+    let said = "started in acme/shop-app, on b · under Working";
+    assert_eq!(footer(&a), said);
+    // `o` still opens the decision's own session.
     assert_eq!(ch(&mut a, 'o'), Action::None);
+    assert!(!footer(&a).contains("started in"));
+}
+
+#[test]
+fn with_several_profiles_on_screen_the_line_names_its_own() {
+    let mut a = on_page();
+    let mut snap = a.snap.clone();
+    for m in &mut snap.machines {
+        m.profiles = serde_json::from_value(json!([
+            {"id": "default", "label": "Personal"}, {"id": "work", "label": "Work"}
+        ]))
+        .unwrap();
+    }
+    a.set_snapshot(snap);
+    on_line(&mut a, "add gift cards");
+    let whole = "enter start a new session in acme/shop-app (Personal), on any machine";
+    assert!(footer(&a).starts_with(whole), "{}", footer(&a));
+    // The header leaves a version out before it cuts one.
+    let text = screen(&a, 80, 24);
+    assert!(text.contains("All profiles · pooltime v"), "{text}");
+    assert!(!text.contains("Claude Code v"), "{text}");
+    assert!(screen(&a, 120, 24).contains("· Claude Code v"));
+    let (_, id) = starts(press(&mut a, KeyCode::Enter));
+    let new = Started {
+        machine: "b".into(),
+        job_id: "j9".into(),
+        session_id: None,
+        attach: false,
+        row: None,
+    };
+    a.started(&id, Some(new), Instant::now());
+    let said = "started in acme/shop-app (Personal), on b · under Working";
+    assert_eq!(footer(&a), said);
+}
+
+/// The keys are where the lavender is.
+#[test]
+fn only_the_field_that_has_the_keys_looks_like_it() {
+    use crate::fleet::view::ui::{GREY, LAVENDER};
+    let mut a = fleet(paged(home(vec![several(1, "one")])));
+    let colors = |a: &App| {
+        let buf = rendered(a, 120, 40);
+        let (x, y) = find(&buf, "Decisions");
+        let cursor = buf[(x - 1, y + 1)].fg;
+        let page = [fg_at(&buf, "▸ 1 of 3").0, fg_at(&buf, "1  The red").0];
+        let (_, bottom) = find_below(&buf, "acme/shop-app", y + 1);
+        assert!([page[0], page[1]].contains(&cursor));
+        (page, buf[(0, bottom)].fg)
+    };
+    assert_eq!(colors(&a), ([LAVENDER; 2], GREY));
+    ch(&mut a, '/');
+    assert_eq!(colors(&a), ([GREY; 2], LAVENDER));
+    type_text(&mut a, "in acme/shop-app");
+    assert_eq!(colors(&a), ([GREY; 2], LAVENDER));
+    press(&mut a, KeyCode::Esc);
+    assert_eq!(colors(&a), ([LAVENDER; 2], GREY));
+    // What was left there names the key that goes back to it.
+    let buf = rendered(&a, 120, 40);
+    assert_eq!(fg_at(&buf, "/ in acme/shop-app").0, LAVENDER);
 }
 
 /// The item under the cursor goes while the line is written: every key is still text.

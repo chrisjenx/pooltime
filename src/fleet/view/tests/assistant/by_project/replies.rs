@@ -751,6 +751,7 @@ fn an_older_server_without_questions_takes_ticks_and_words() {
 fn words_to_a_working_session_go_from_its_row() {
     let mut s = done_session("s-x", vec![], None);
     s.info.name = "Search index".into();
+    s.info.created_at = Some(NOW - 12 * 60_000);
     s.info.project = SHOP.into();
     s.info.state = crate::fleet::proto::SessionState::Working;
     s.info.status = Some(crate::fleet::proto::SessionStatus::Busy);
@@ -763,6 +764,10 @@ fn words_to_a_working_session_go_from_its_row() {
     };
     let mut a = on();
     assert!(footer(&a).starts_with("space write"), "{}", footer(&a));
+    // How old it is, at the right as in the sessions list.
+    let lines = lines_of(&a, 120, 40);
+    let line = &lines[row_with(&lines, "Search index")];
+    assert!(line.ends_with("  12m"), "{line}");
     ch(&mut a, ' ');
     row_with(
         &lines_of(&a, 120, 40),
@@ -1171,4 +1176,53 @@ fn an_answer_from_the_card_is_held_like_one_from_the_page() {
     assert!(held_out(&mut a).is_empty());
     assert_eq!(a.assistant.card_id(), Some(1));
     assert!(text_of(&a).starts_with("Photo: the red kettle."));
+}
+
+#[test]
+fn a_question_back_has_one_name_and_goes_last() {
+    let mut v = two_things(1, "one");
+    v["brief"]["look_first"] = json!("the lid in PR #12");
+    let prs = vec![open_pr(12, "open", 1, 0, 0)];
+    let on = open_app(vec![done_session("s-one", prs, None)], vec![v], vec![]);
+    let mut a = paged(on);
+    later(&mut a, KeyCode::Tab);
+    for w in [60, 80, 120] {
+        let foot = a.assistant_footer(w);
+        assert!(foot.contains("backspace question 1"), "{foot}");
+        assert!(!foot.contains("backspace back"), "{foot}");
+        // It is at the answer already.
+        assert!(!foot.contains("tab agree"), "{foot}");
+    }
+    assert!(!a.assistant_footer(60).contains("b PR"));
+    assert!(a.assistant_footer(120).contains("b PR #12"));
+}
+
+#[test]
+fn what_was_said_stays_in_its_column() {
+    let long = "Which of the two kettles";
+    let mut a = paged(home(vec![ask(1, "one", "A?"), ask(2, "two", long)]));
+    let at = |a: &App| {
+        let lines = lines_of(a, 120, 40);
+        let line = &lines[row_with(&lines, "you said \"first\"")];
+        line.find("you said")
+    };
+    say(&mut a, "first");
+    later(&mut a, KeyCode::Enter);
+    let was = at(&a);
+    say(&mut a, "second");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(at(&a), was);
+}
+
+/// A question of another kind beside the words that are typed leaves both the keys and them be.
+#[test]
+fn a_note_is_still_there_when_its_item_goes() {
+    let mut v = ready(1, "one", "Which region?", "West");
+    v["kind"] = json!("would_reply");
+    let mut a = paged(home(vec![v, ask(2, "two", "B?")]));
+    ch(&mut a, 'w');
+    type_text(&mut a, "wrong reg");
+    reread(&mut a, vec![ask(2, "two", "B?")]);
+    type_text(&mut a, "ion");
+    row_with(&lines_of(&a, 120, 40), "Note       wrong region");
 }
