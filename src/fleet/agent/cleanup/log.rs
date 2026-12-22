@@ -52,6 +52,9 @@ pub struct Decision {
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// How many targets inside `target` this stands for; unset for one, `target` itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
     pub action: Action,
     #[serde(default)]
     pub why: Vec<String>,
@@ -62,6 +65,10 @@ impl Decision {
     pub fn logged(&self) -> bool {
         !matches!(self.action, Action::Kept | Action::WouldRemove)
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What one cleaner did in one pass.
@@ -75,6 +82,11 @@ pub struct CleanerCounts {
     pub skipped: u32,
     /// Bytes freed (or, on a dry run, that would be).
     pub bytes: u64,
+    /// Targets a cleaner in report mode would have removed, and their bytes.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub would_remove: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub would_bytes: u64,
     /// Kept (or spared) targets counted by their first reason.
     pub kept_why: BTreeMap<String, u32>,
 }
@@ -106,17 +118,22 @@ impl PassSummary {
         };
         for d in decisions {
             let c = s.cleaners.entry(d.cleaner.clone()).or_default();
+            let n = d.count.unwrap_or(1);
             match d.action {
+                Action::WouldRemove if !dry_run => {
+                    c.would_remove += u64::from(n);
+                    c.would_bytes = c.would_bytes.saturating_add(d.bytes.unwrap_or(0));
+                }
                 Action::Removed | Action::Trashed | Action::Reaped | Action::WouldRemove => {
-                    c.removed += 1;
+                    c.removed += n;
                     c.bytes = c.bytes.saturating_add(d.bytes.unwrap_or(0));
                 }
                 Action::Kept | Action::Spared => {
-                    c.kept += 1;
+                    c.kept += n;
                     let why = d.why.first().cloned().unwrap_or_else(|| "kept".into());
-                    *c.kept_why.entry(why).or_default() += 1;
+                    *c.kept_why.entry(why).or_default() += n;
                 }
-                Action::Failed => c.failed += 1,
+                Action::Failed => c.failed += n,
                 Action::BackedUp | Action::Unlocked | Action::Unknown => {}
             }
         }
@@ -197,7 +214,16 @@ impl Log {
     }
 }
 
-/// Human lines for `pooltime agent cleanup --log`, oldest first.
+/// `/tmp (40 entries)` for a decision that stands for several targets.
+fn target_text(d: &Decision) -> String {
+    match d.count {
+        Some(n) => format!("{} ({n} entries)", d.target),
+        None => d.target.clone(),
+    }
+}
+
+/// Human lines for `pooltime agent cleanup --log`, oldest first, then what cleaners in report
+/// mode would have removed on the last scheduled pass.
 pub fn describe(log: &Log) -> Vec<String> {
     let mut lines: Vec<String> = log
         .decisions
@@ -221,11 +247,22 @@ pub fn describe(log: &Log) -> Vec<String> {
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default(),
                 d.cleaner,
-                d.target,
+                target_text(d),
                 d.why.join(", ")
             )
         })
         .collect();
+    let last = log.passes.iter().rev().find(|p| p.event.is_none());
+    for (id, c) in last.iter().flat_map(|p| &p.cleaners) {
+        if c.would_remove > 0 {
+            lines.push(format!(
+                "report mode: {id} would remove {} [{}], keeps {}",
+                c.would_remove,
+                crate::util::human_bytes(c.would_bytes, false),
+                c.kept
+            ));
+        }
+    }
     if lines.is_empty() {
         lines.push("the cleanup log is empty".into());
     }
@@ -242,6 +279,7 @@ mod tests {
             cleaner: "worktrees".into(),
             target: format!("/wt/{at}"),
             bytes: Some(10),
+            count: None,
             action,
             why: vec![why.into()],
         }
@@ -265,6 +303,31 @@ mod tests {
         assert_eq!((c.removed, c.kept, c.failed, c.bytes), (1, 3, 1, 10));
         assert_eq!(c.kept_why["in use"], 2);
         assert_eq!(c.kept_why["unpushed commits"], 1);
+    }
+
+    #[test]
+    fn report_mode_is_counted_apart_and_shown() {
+        let many = Decision {
+            count: Some(40),
+            ..d(NOW, Action::Removed, "old")
+        };
+        let ds = [
+            many,
+            d(NOW, Action::WouldRemove, "old"),
+            d(NOW, Action::WouldRemove, "old"),
+        ];
+        let mut log = Log::default();
+        log.add(&ds, PassSummary::of(NOW, false, None, &ds), NOW);
+        let c = &log.passes[0].cleaners["worktrees"];
+        assert_eq!((c.removed, c.bytes), (40, 10), "nothing it did not do");
+        assert_eq!((c.would_remove, c.would_bytes), (2, 20));
+        assert_eq!(log.decisions.len(), 1);
+        let text = describe(&log).join("\n");
+        assert!(text.contains("would remove 2"), "{text}");
+        assert!(text.contains("40 entries"), "{text}");
+        // A dry run's summary counts what would go as before.
+        let dry = PassSummary::of(NOW, true, None, &ds);
+        assert_eq!(dry.cleaners["worktrees"].removed, 42);
     }
 
     #[test]

@@ -2381,6 +2381,12 @@ async fn resource_loop(cfg: &AgentConfig, profiles: &ProfileSet, tracker: &Mutex
     let opts = cleanup::Options {
         prs: gh.clone().map(|g| g as Arc<dyn cleanup::prs::PrLookup>),
         sessions_root: sessions_root.clone(),
+        temp: cleanup::temp::setup(
+            cfg,
+            home.as_deref(),
+            profiles.all().iter().map(|p| p.dir.clone()).collect(),
+            &state_dir(cfg),
+        ),
         log: Some(cleanup::log::Log::path(&state_dir(cfg))),
     };
     // Every profile's sessions keep their worktrees.

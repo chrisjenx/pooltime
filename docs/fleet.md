@@ -498,7 +498,7 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 enabled = true                    # automatic cleanup on or off
 mode = "on"                       # on | report (plan and log only, delete nothing) | off
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
-                                  # session-folders
+                                  # session-folders, temp-folders
 report_only = []                  # cleaners that only plan and log here
 worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
@@ -512,6 +512,9 @@ builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Saf
 sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
 folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
 folder_trash_days = 2             # and is deleted from the trash this much later
+# temp_folders = "on"             # delete old leftovers in $TMPDIR and /tmp; unset: "report" (log
+                                  # only) on a remote machine, "off" on a local one
+temp_days = 7                     # a leftover there is old once nothing in it changed this long
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -3236,11 +3239,49 @@ changed for that long. It stays while its session is pinned or not finished, whi
 (the checks above), and while it holds a git repository with commits no remote has. After
 `folder_trash_days` (2) in the trash it is deleted.
 
+**Temporary folders.** What sessions, tests and tools left in `/tmp`, and on macOS in the user's own
+`$TMPDIR` too, long ago. **By default the agent only reports here:** on a remote machine every pass
+logs how many entries it would remove and their size, and deletes nothing. Deleting is a setting of
+its own, `[cleanup] temp_folders = "on"` in that machine's `agent.toml` (restart the agent);
+`mode = "on"` doesn't turn it on. On a `local` machine it is off unless `temp_folders` is set (a
+machine with no `location` counts as remote). The folders are the system's own (`$TMPDIR` as macOS
+defines it, whatever the environment says), and an agent running as root cleans none.
+
+An entry directly in one of them goes only as a whole, and only when all of this holds for it and
+for everything in it:
+
+- it belongs to this user, and for `temp_days` (7, at least 1) nothing in it was written or changed
+  and no file in it was read (a time in the future counts as recent);
+- no process of this user has it open, mapped or as its working folder (by inode, so another name
+  of the same file counts), no running process has its name anywhere on its command line, and no
+  listed session or transcript written in the last 3 hours works in it;
+- it holds no socket, pipe or device, no lock or pid file, no mount point, no disk image, no git
+  (or jj, hg, svn) checkout or bare repository, nothing marked protected (macOS marks its services'
+  folders so), and no folder that can't be read or changed;
+- it isn't itself a link or a hidden name (but for `.tmpXXXXXX`, the Rust `tempfile` crate's), its
+  name isn't one pooltime, Claude Code, ssh, tmux, launchd, systemd, Docker, emulators or simulators
+  use (nor, while a Gradle or Kotlin daemon runs, one of theirs), and it holds no folder pooltime
+  uses (its data, profiles, repos, the home folder).
+
+Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
+everything. Two uses can't be seen: another user's process (root's too) that has a file of this user
+open without naming it, and a program that only remembers a path. On Linux the few processes the
+kernel hides from their own user (`sshd`, `ssh-agent`, `(sd-pam)`) are passed over; any other one
+keeps everything.
+
+To delete, the agent samples the machine again, checks the entry again and moves it into a private
+`.pooltime-cleanup-…` folder beside it, where no path leads any more. Then it samples and checks once
+more, and deletes it from there or puts it back. Links are never followed. If the agent is killed
+in between, a later pass that deletes puts back what was left there. A pass spends at most about a
+minute looking and two deleting; the rest waits for the next one. The cleanup log has one line per
+folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
+with the last report's counts, and `pooltime agent cleanup --dry-run` lists every entry.
+
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
-`build-output`, `caches`, `session-folders`). Every removal and failure is written to
+`build-output`, `caches`, `session-folders`, `temp-folders`). Every removal and failure is written to
 `~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
-that counts what each cleaner kept, by reason.
+that counts what each cleaner kept, by reason, and what one in report mode would have removed.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
@@ -3263,7 +3304,7 @@ Built in (`[cleanup] builtin_caches`, on by default), each only when it exists: 
 `~/Library/Developer/Xcode/DerivedData` (40 GB), Gradle's `~/.gradle/caches/build-cache-1` and each
 transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and cargo's
 `~/.cargo/registry/cache/<registry>` (10 GB). A `[[cleanup.caches]]` entry with the same path sets
-another cap. Nothing else is deleted.
+another cap.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of

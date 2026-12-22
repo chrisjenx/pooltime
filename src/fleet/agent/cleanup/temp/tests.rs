@@ -1,0 +1,788 @@
+use super::*;
+use crate::fleet::agent::cleanup::live::{Snapshot, TranscriptHit};
+use crate::fleet::agent::cleanup::log::{Action, Decision};
+use crate::fleet::agent::cleanup::open_files;
+use crate::fleet::agent::cleanup::registry::{self, Tier};
+use crate::fleet::agent::config::CleanupMode;
+use crate::fleet::proto::SessionInfo;
+use std::cell::Cell;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::Path;
+use std::time::SystemTime;
+
+const DAY: Duration = Duration::from_secs(86_400);
+
+/// A temporary folder of our own standing in for the system's. A file's status change time
+/// can't be set, so the passes run eight days from now instead: what a test makes is old by
+/// then unless it is stamped otherwise.
+struct Fix {
+    _tmp: tempfile::TempDir,
+    outside: PathBuf,
+    root: PathBuf,
+    now: SystemTime,
+}
+
+impl Fix {
+    fn new() -> Fix {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let (root, outside) = (top.join("T"), top.join("outside"));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        Fix {
+            _tmp: tmp,
+            outside,
+            root,
+            now: SystemTime::now() + 8 * DAY,
+        }
+    }
+
+    fn file(&self, rel: &str) -> PathBuf {
+        let p = self.root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, vec![b'x'; 5000]).unwrap();
+        p
+    }
+
+    /// Stamp `p` as written a day before the pass.
+    fn recent(&self, p: &Path) {
+        touch(p, self.now - DAY);
+    }
+
+    fn cleaner<'a>(&self, probe: &'a dyn Fn() -> anyhow::Result<OpenFiles>) -> TempFolders<'a> {
+        TempFolders {
+            roots: vec![self.root.clone()],
+            min_age: 7 * DAY,
+            keep: vec![],
+            probe,
+            plan_for: Duration::from_secs(60),
+            apply_for: Duration::from_secs(60),
+        }
+    }
+
+    fn run(&self, c: &TempFolders<'_>, mode: CleanupMode, snap: &Snapshot) -> Vec<Decision> {
+        let fresh = || snap.clone();
+        let cx = Pass {
+            now: self.now,
+            dry_run: false,
+            tier: Tier::Normal,
+            snapshot: snap,
+            fresh: &fresh,
+        };
+        registry::run(c, &cx, mode)
+    }
+
+    /// Delete for real, with the real list of open files and nothing else running.
+    fn clean(&self) -> Vec<Decision> {
+        self.run(
+            &self.cleaner(&open_files::sample),
+            CleanupMode::On,
+            &quiet(),
+        )
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(&self.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The entry moved aside, while a pass holds one there.
+    fn aside(&self, name: &str) -> Option<PathBuf> {
+        let q = self.names().into_iter().find(|n| n.starts_with(ASIDE))?;
+        let p = self.root.join(q).join(name);
+        p.symlink_metadata().is_ok().then_some(p)
+    }
+}
+
+fn touch(p: &Path, at: SystemTime) {
+    filetime::set_file_mtime(p, filetime::FileTime::from_system_time(at)).unwrap();
+}
+
+fn quiet() -> Snapshot {
+    Snapshot {
+        processes: Some(vec![]),
+        commands: Some(vec!["/sbin/launchd".into()]),
+        sessions: Some(vec![]),
+        transcripts: Some(vec![]),
+    }
+}
+
+/// What was done with `name`, and the first reason.
+fn of<'a>(ds: &'a [Decision], name: &str) -> (Action, &'a str) {
+    let d = ds
+        .iter()
+        .find(|d| Path::new(&d.target).file_name().is_some_and(|n| n == name))
+        .unwrap_or_else(|| panic!("no decision for {name}: {ds:?}"));
+    (d.action, d.why.first().map_or("", String::as_str))
+}
+
+#[track_caller]
+fn kept(ds: &[Decision], name: &str, why: &str) {
+    let (action, got) = of(ds, name);
+    assert_eq!(action, Action::Kept, "{name}: {got}");
+    assert!(got.contains(why), "{name}: {got:?} should say {why:?}");
+}
+
+#[test]
+fn old_files_and_folders_go_and_the_rest_stays() {
+    let f = Fix::new();
+    f.file("raw123/a/b.txt");
+    f.file("notes.txt");
+    let new = f.file("fresh.txt");
+    f.recent(&new);
+    let ds = f.clean();
+    assert_eq!(of(&ds, "raw123").0, Action::Removed);
+    assert_eq!(of(&ds, "notes.txt").0, Action::Removed);
+    kept(&ds, "fresh.txt", "changed in the last 7");
+    assert_eq!(f.names(), ["fresh.txt"], "and no folder of its own is left");
+    assert!(ds
+        .iter()
+        .all(|d| d.action != Action::Removed || d.bytes >= Some(4096)));
+}
+
+#[test]
+fn report_mode_only_says_what_would_go() {
+    let f = Fix::new();
+    f.file("raw123/a.txt");
+    let c = f.cleaner(&open_files::sample);
+    let ds = f.run(&c, CleanupMode::Report, &quiet());
+    assert_eq!(of(&ds, "raw123").0, Action::WouldRemove);
+    assert!(ds[0].bytes >= Some(4096));
+    assert_eq!(f.names(), ["raw123"]);
+    assert!(f.run(&c, CleanupMode::Off, &quiet()).is_empty());
+}
+
+#[test]
+fn something_recent_deep_inside_keeps_the_whole_entry() {
+    let f = Fix::new();
+    f.recent(&f.file("written/a/b/c/d/e/f/g/h/i.txt"));
+    f.file("written/old.txt");
+    // Not written, but read since: someone still uses it.
+    let read = f.file("read/a.txt");
+    filetime::set_file_atime(&read, filetime::FileTime::from_system_time(f.now - DAY)).unwrap();
+    // A clock that ran ahead says nothing about age.
+    touch(&f.file("ahead/a.txt"), f.now + 30 * DAY);
+    let ds = f.clean();
+    for n in ["written", "read", "ahead"] {
+        kept(&ds, n, "changed in the last 7");
+    }
+    assert!(f.root.join("written/old.txt").exists());
+}
+
+#[test]
+fn an_open_file_or_a_working_folder_keeps_its_entry() {
+    let f = Fix::new();
+    let held = fs::File::open(f.file("open/deep/a.log")).unwrap();
+    f.file("worked-in/sub/a.txt");
+    f.file("free/a.txt");
+    // Open through another name of the same file.
+    let linked = f.file("linked.txt");
+    let other = f.outside.join("other");
+    fs::hard_link(&linked, &other).unwrap();
+    let held2 = fs::File::open(&other).unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(f.root.join("worked-in/sub"))
+        .spawn()
+        .unwrap();
+    let ds = f.clean();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    for n in ["open", "worked-in", "linked.txt"] {
+        kept(&ds, n, "process");
+    }
+    assert_eq!(of(&ds, "free").0, Action::Removed);
+    drop((held, held2));
+    let ds = f.clean();
+    assert!(ds.iter().all(|d| d.action == Action::Removed), "{ds:?}");
+    assert!(other.exists());
+}
+
+#[test]
+fn a_name_on_a_command_line_keeps_its_entry_however_it_is_written() {
+    let f = Fix::new();
+    for n in ["one-dir", "two-dir", "three-dir", "free-dir"] {
+        f.file(&format!("{n}/a.txt"));
+    }
+    let snap = Snapshot {
+        commands: Some(vec![
+            format!("java -Dtmp={}//one-dir/x", f.root.display()),
+            "python3 two-dir/a.txt".into(),
+            "sh -c 'cd /elsewhere/link/THREE-DIR; run'".into(),
+        ]),
+        ..quiet()
+    };
+    let ds = f.run(&f.cleaner(&open_files::sample), CleanupMode::On, &snap);
+    for n in ["one-dir", "two-dir", "three-dir"] {
+        kept(&ds, n, "process names it");
+    }
+    assert_eq!(f.names(), ["one-dir", "three-dir", "two-dir"]);
+}
+
+#[test]
+fn a_name_the_process_list_cannot_show_stays() {
+    let f = Fix::new();
+    f.file("caf\u{e9}/a.txt");
+    f.file("two\nlines");
+    let ds = f.clean();
+    kept(&ds, "caf\u{e9}", "name");
+    kept(&ds, "two\nlines", "name");
+}
+
+#[test]
+fn sessions_and_transcripts_keep_their_folders() {
+    let f = Fix::new();
+    for n in ["s-cwd", "t-cwd", "t-project", "free"] {
+        f.file(&format!("{n}/a.txt"));
+    }
+    // A session listed through a link to the folder.
+    let link = f.outside.join("link");
+    symlink(&f.root, &link).unwrap();
+    let hit = |project: &str, cwds: Option<Vec<PathBuf>>| TranscriptHit {
+        session_id: "s".into(),
+        project_dir: project.into(),
+        cwds,
+        written: f.now,
+    };
+    let project =
+        crate::fleet::agent::cleanup::live::project_dir_name(&f.root.join("t-project/sub"));
+    let mut snap = Snapshot {
+        sessions: Some(vec![SessionInfo {
+            cwd: link.join("s-cwd").to_string_lossy().into_owned(),
+            ..SessionInfo::default()
+        }]),
+        transcripts: Some(vec![
+            hit("-x", Some(vec![f.root.join("t-cwd/a")])),
+            hit(&project, Some(vec![])),
+        ]),
+        ..quiet()
+    };
+    let c = f.cleaner(&open_files::sample);
+    let ds = f.run(&c, CleanupMode::On, &snap);
+    for n in ["s-cwd", "t-cwd", "t-project"] {
+        kept(&ds, n, "session");
+    }
+    assert_eq!(of(&ds, "free").0, Action::Removed);
+    // A transcript nobody can read may name anything.
+    snap.transcripts = Some(vec![hit("-x", None)]);
+    snap.sessions = Some(vec![]);
+    let ds = f.run(&c, CleanupMode::On, &snap);
+    assert!(ds.iter().all(|d| d.action == Action::Kept), "{ds:?}");
+}
+
+#[test]
+fn anything_unknown_keeps_everything() {
+    let f = Fix::new();
+    f.file("entry/a.txt");
+    let c = f.cleaner(&open_files::sample);
+    for snap in [
+        Snapshot {
+            processes: None,
+            ..quiet()
+        },
+        Snapshot {
+            commands: None,
+            ..quiet()
+        },
+        Snapshot {
+            sessions: None,
+            ..quiet()
+        },
+        Snapshot {
+            transcripts: None,
+            ..quiet()
+        },
+    ] {
+        kept(&f.run(&c, CleanupMode::On, &snap), "entry", "unknown");
+    }
+    let failed = || anyhow::bail!("no lsof");
+    kept(
+        &f.run(&f.cleaner(&failed), CleanupMode::On, &quiet()),
+        "entry",
+        "unknown",
+    );
+    // A listing that misses the handle this very process holds may miss anything.
+    let blind = || Ok(OpenFiles::default());
+    kept(
+        &f.run(&f.cleaner(&blind), CleanupMode::On, &quiet()),
+        "entry",
+        "unknown",
+    );
+    // It worked for the plan, and fails before or after the move: back it goes.
+    for good in [1, 2] {
+        let n = Cell::new(0);
+        let probe = || {
+            n.set(n.get() + 1);
+            if n.get() > good {
+                anyhow::bail!("gone");
+            }
+            open_files::sample()
+        };
+        let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
+        assert_eq!(n.get(), good + 1);
+        kept(&ds, "entry", "unknown");
+        assert_eq!(f.names(), ["entry"]);
+        assert!(f.root.join("entry/a.txt").exists());
+    }
+}
+
+#[test]
+fn sockets_pipes_locks_and_checkouts_are_never_touched() {
+    use std::os::unix::net::UnixListener;
+    let f = Fix::new();
+    let cases: &[(&str, &str)] = &[
+        ("a.lock", "lock file"),
+        ("daemon.pid", "lock file"),
+        ("compiler-client-12-is-running", "lock file"),
+        ("inner-lock/x/build.lock", "lock file"),
+        ("image/disk.dmg", "disk image"),
+        ("checkout/.git/HEAD", "git"),
+        ("bare/objects/x", "git"),
+        (".hidden", "hidden"),
+    ];
+    for (rel, _) in cases {
+        f.file(rel);
+    }
+    f.file("bare/HEAD");
+    f.file("bare/refs/x");
+    f.file("manifest/Cargo.lock");
+    // Bound by a short relative name elsewhere (socket paths are short), then moved in.
+    let short = tempfile::Builder::new()
+        .prefix("s")
+        .tempdir_in("/tmp")
+        .unwrap();
+    for (i, to) in ["sock", "inner-sock/s"].iter().enumerate() {
+        let s = short.path().join(i.to_string());
+        drop(UnixListener::bind(&s).unwrap());
+        let to = f.root.join(to);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::rename(&s, &to).unwrap();
+    }
+    fs::create_dir(f.root.join("inner-fifo")).unwrap();
+    for p in ["fifo", "inner-fifo/p"] {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(f.root.join(p))
+            .status()
+            .unwrap()
+            .success());
+    }
+    let before = f.names().len();
+    let ds = f.clean();
+    for (rel, why) in cases {
+        kept(&ds, rel.split('/').next().unwrap(), why);
+    }
+    for n in ["sock", "inner-sock", "fifo", "inner-fifo"] {
+        kept(&ds, n, "socket, pipe or device");
+    }
+    assert_eq!(
+        of(&ds, "manifest").0,
+        Action::Removed,
+        "not that kind of lock"
+    );
+    assert_eq!(f.names().len(), before - 1);
+}
+
+#[test]
+fn names_of_running_services_stay() {
+    let f = Fix::new();
+    let always = [
+        "pooltime-x",
+        "claude-501",
+        "Claude",
+        "cc-daemon-501",
+        "ssh-AbC",
+        "tmux-501",
+        "com.apple.launchd.x",
+        "android-me",
+        "hsperfdata_me",
+        "CoreSimulator",
+        "systemd-private-x",
+    ];
+    let gradle = ["gradle-worker-1", "kotlin-daemon.2026.log"];
+    for n in always.iter().chain(&gradle) {
+        f.file(&format!("{n}/a.txt"));
+    }
+    let snap = Snapshot {
+        commands: Some(vec![
+            "java org.gradle.launcher.daemon.bootstrap.GradleDaemon".into(),
+        ]),
+        ..quiet()
+    };
+    let c = f.cleaner(&open_files::sample);
+    let ds = f.run(&c, CleanupMode::On, &snap);
+    for n in always.iter().chain(&gradle) {
+        kept(&ds, n, "service");
+    }
+    let ds = f.clean();
+    for n in always {
+        kept(&ds, n, "service");
+    }
+    for n in gradle {
+        assert_eq!(of(&ds, n).0, Action::Removed, "no daemon runs");
+    }
+}
+
+#[test]
+fn links_are_never_followed() {
+    let f = Fix::new();
+    let secret = f.outside.join("keep.txt");
+    fs::write(&secret, "x").unwrap();
+    f.file("dir/a.txt");
+    symlink(&f.outside, f.root.join("dir/out")).unwrap();
+    symlink(&secret, f.root.join("dir/file")).unwrap();
+    symlink(&f.outside, f.root.join("top-link")).unwrap();
+    let ds = f.clean();
+    assert_eq!(of(&ds, "dir").0, Action::Removed);
+    kept(&ds, "top-link", "link");
+    assert_eq!(fs::read(&secret).unwrap(), b"x");
+    // A root that is itself a link is not cleaned.
+    let link = f.outside.join("root-link");
+    symlink(&f.root, &link).unwrap();
+    f.file("again/a.txt");
+    let mut c = f.cleaner(&open_files::sample);
+    c.roots = vec![link];
+    let ds = f.run(&c, CleanupMode::On, &quiet());
+    assert!(ds.iter().all(|d| d.action == Action::Kept), "{ds:?}");
+    assert!(f.root.join("again/a.txt").exists());
+}
+
+#[test]
+fn a_folder_it_could_only_partly_delete_stays_whole() {
+    let f = Fix::new();
+    for (n, mode) in [("read-only", 0o555), ("unreadable", 0o000)] {
+        f.file(&format!("{n}/sub/a.txt"));
+        f.file(&format!("{n}/b.txt"));
+        fs::set_permissions(f.root.join(n).join("sub"), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let ds = f.clean();
+    for n in ["read-only", "unreadable"] {
+        kept(&ds, n, "can't change");
+        assert!(f.root.join(n).join("b.txt").exists());
+        fs::set_permissions(
+            f.root.join(n).join("sub"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn folders_pooltime_uses_and_other_roots_stay() {
+    let f = Fix::new();
+    f.file("tmp-user/a.txt");
+    f.file("home-dir/me/a.txt");
+    f.file("free/a.txt");
+    let mut c = f.cleaner(&open_files::sample);
+    c.roots.push(f.root.join("tmp-user"));
+    c.keep = vec![f.root.join("home-dir/me"), f.outside.clone()];
+    let ds = f.run(&c, CleanupMode::On, &quiet());
+    kept(&ds, "tmp-user", "pooltime uses");
+    kept(&ds, "home-dir", "pooltime uses");
+    assert_eq!(of(&ds, "free").0, Action::Removed);
+    assert_eq!(
+        of(&ds, "a.txt").0,
+        Action::Removed,
+        "inside the second root"
+    );
+}
+
+/// Runs `hook` just before the last look at the open files, when the entries are moved aside.
+fn after_the_move<'a>(hook: impl Fn() + 'a) -> impl Fn() -> anyhow::Result<OpenFiles> + 'a {
+    let n = Cell::new(0);
+    move || {
+        n.set(n.get() + 1);
+        if n.get() == 3 {
+            hook();
+        }
+        open_files::sample()
+    }
+}
+
+#[test]
+fn use_that_starts_between_the_check_and_the_removal_brings_it_back() {
+    let f = Fix::new();
+    f.file("opened/a.txt");
+    f.file("written/a.txt");
+    f.file("quiet/a.txt");
+    let held = Cell::new(None);
+    let probe = after_the_move(|| {
+        held.set(fs::File::open(f.aside("opened").unwrap().join("a.txt")).ok());
+        f.recent(&f.aside("written").unwrap().join("a.txt"));
+    });
+    let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
+    kept(&ds, "opened", "process");
+    kept(&ds, "written", "changed");
+    assert_eq!(of(&ds, "quiet").0, Action::Removed);
+    assert_eq!(f.names(), ["opened", "written"]);
+    assert!(f.root.join("opened/a.txt").exists());
+    assert!(held.take().is_some());
+}
+
+#[test]
+fn an_entry_made_anew_under_the_same_name_is_untouched() {
+    let f = Fix::new();
+    f.file("name/old.txt");
+    f.file("back/old.txt");
+    let held = Cell::new(None);
+    let probe = after_the_move(|| {
+        f.file("name/new.txt");
+        // This one is in use, and its name is taken when it should go back.
+        held.set(fs::File::open(f.aside("back").unwrap().join("old.txt")).ok());
+        f.file("back/new.txt");
+    });
+    let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
+    assert_eq!(of(&ds, "name").0, Action::Removed);
+    assert!(f.root.join("name/new.txt").exists());
+    assert_eq!(of(&ds, "back").0, Action::Failed);
+    assert!(f.root.join("back/new.txt").exists());
+    assert!(
+        f.aside("back").unwrap().join("old.txt").exists(),
+        "nothing is lost"
+    );
+}
+
+#[test]
+fn an_entry_swapped_after_the_plan_is_judged_as_it_is_now() {
+    let f = Fix::new();
+    f.file("swapped/a.txt");
+    f.file("linked/a.txt");
+    let precious = f.outside.join("precious.txt");
+    fs::write(&precious, "x").unwrap();
+    let n = Cell::new(0);
+    let probe = || {
+        n.set(n.get() + 1);
+        if n.get() == 2 {
+            fs::remove_dir_all(f.root.join("swapped")).unwrap();
+            f.recent(&f.file("swapped/new.txt"));
+            fs::remove_dir_all(f.root.join("linked")).unwrap();
+            symlink(&f.outside, f.root.join("linked")).unwrap();
+        }
+        open_files::sample()
+    };
+    let ds = f.run(&f.cleaner(&probe), CleanupMode::On, &quiet());
+    kept(&ds, "swapped", "changed");
+    kept(&ds, "linked", "link");
+    assert!(f.root.join("swapped/new.txt").exists());
+    assert!(precious.exists());
+}
+
+#[test]
+fn what_an_interrupted_pass_left_aside_is_put_back() {
+    let f = Fix::new();
+    // No process has this id.
+    let left = format!("{ASIDE}{}-1", i32::MAX);
+    f.recent(&f.file(&format!("{left}/entry/a.txt")));
+    f.file(&format!("{left}/taken"));
+    f.recent(&f.file("taken"));
+    // Another pass that runs now.
+    let running = format!("{ASIDE}{}-1", std::process::id());
+    f.file(&format!("{running}/theirs/a.txt"));
+    f.clean();
+    assert!(f.root.join("entry/a.txt").exists());
+    assert!(f.root.join(&left).join("taken").exists());
+    assert!(f.root.join(&running).join("theirs/a.txt").exists());
+}
+
+#[test]
+fn out_of_time_means_kept() {
+    let f = Fix::new();
+    f.file("entry/a.txt");
+    let mut c = f.cleaner(&open_files::sample);
+    c.plan_for = Duration::ZERO;
+    kept(
+        &f.run(&c, CleanupMode::On, &quiet()),
+        "entry",
+        "out of time",
+    );
+    let mut c = f.cleaner(&open_files::sample);
+    c.apply_for = Duration::ZERO;
+    kept(
+        &f.run(&c, CleanupMode::On, &quiet()),
+        "entry",
+        "out of time",
+    );
+    assert_eq!(f.names(), ["entry"]);
+}
+
+#[test]
+fn mounts_are_read_with_their_escapes() {
+    let text =
+        "36 35 98:0 / /tmp/a\\040b rw - ext4 /dev/x rw\n37 35 0:5 /x /tmp/c rw - tmpfs t rw\n";
+    assert_eq!(
+        mount_points(text),
+        [PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")]
+    );
+}
+
+#[test]
+fn a_mount_point_keeps_its_entry() {
+    let f = Fix::new();
+    f.file("holds/mnt/a.txt");
+    let mounts = [f.root.join("holds/mnt")];
+    let why = in_mounts(&mounts, &f.root, std::ffi::OsStr::new("holds"));
+    assert!(why);
+    assert!(!in_mounts(&mounts, &f.root, std::ffi::OsStr::new("hold")));
+}
+
+#[test]
+fn the_folders_are_the_systems_own_and_none_for_root() {
+    assert!(system_roots(0).is_empty());
+    let roots = system_roots(crate::fsutil::uid());
+    assert!(!roots.is_empty());
+    for r in &roots {
+        assert_eq!(&r.canonicalize().unwrap(), r, "resolved");
+        assert!(["/private/tmp", "/private/var/folders", "/tmp"]
+            .iter()
+            .any(|p| r.starts_with(p)));
+    }
+}
+
+#[test]
+fn removals_are_logged_as_one_line_per_folder_and_reason() {
+    let d = |target: &str, action, why: &str| Decision {
+        at: 1,
+        cleaner: ID.into(),
+        target: target.into(),
+        bytes: Some(10),
+        count: None,
+        action,
+        why: vec![why.into()],
+    };
+    let ds = collapse(vec![
+        d("/t/a", Action::Removed, "old"),
+        d("/t/b", Action::Removed, "old"),
+        d("/u/c", Action::Removed, "old"),
+        d("/t/d", Action::Failed, "busy"),
+        d("/t/e", Action::Kept, "recent"),
+        d("/t/f", Action::WouldRemove, "old"),
+    ]);
+    let got: Vec<_> = ds
+        .iter()
+        .map(|d| (d.target.as_str(), d.action, d.count, d.bytes))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("/t/e", Action::Kept, None, Some(10)),
+            ("/t/f", Action::WouldRemove, None, Some(10)),
+            ("/t", Action::Removed, Some(2), Some(20)),
+            ("/u", Action::Removed, Some(1), Some(10)),
+            ("/t", Action::Failed, Some(1), Some(10)),
+        ]
+    );
+}
+
+/// A whole pass over a folder of our own, as the agent runs it.
+#[test]
+fn a_pass_reports_by_default_and_deletes_only_when_told_to() {
+    use crate::fleet::agent::cleanup::{describe, run_pass_with, Extras, Live, PassReport};
+    struct Quiet;
+    impl Live for Quiet {
+        fn cwds(&self) -> Option<Vec<PathBuf>> {
+            Some(vec![])
+        }
+        fn commands(&self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+        fn snapshot(&self) -> Snapshot {
+            quiet()
+        }
+    }
+    let f = Fix::new();
+    f.file("raw1/a.txt");
+    f.file("raw2/a.txt");
+    f.file(".hidden");
+    let pass = |mode, dry_run| -> PassReport {
+        let policy = crate::fleet::agent::config::CleanupConfig {
+            builtin_caches: false,
+            ..Default::default()
+        };
+        let extras = Extras {
+            temp: Some(Setup {
+                mode,
+                roots: vec![f.root.clone()],
+                min_age: 7 * DAY,
+                keep: vec![],
+            }),
+            ..Extras::default()
+        };
+        run_pass_with(
+            &Default::default(),
+            &policy,
+            Some(&[]),
+            &Default::default(),
+            dry_run,
+            f.now,
+            None,
+            &Quiet,
+            &extras,
+        )
+    };
+    let r = pass(CleanupMode::Report, false);
+    assert!(r.removed.is_empty() && r.errors.is_empty());
+    assert_eq!(f.names().len(), 3);
+    let text = describe(&r, false).join("\n");
+    assert!(text.contains("would remove 2"), "{text}");
+    assert!(text.contains("hidden: 1"), "{text}");
+    assert!(!text.contains("raw1"), "thousands of names: {text}");
+    // A dry run is someone reading the list.
+    let text = describe(&pass(CleanupMode::On, true), true).join("\n");
+    assert!(text.contains("raw1") && text.contains("raw2"), "{text}");
+    assert_eq!(f.names().len(), 3);
+    let r = pass(CleanupMode::On, false);
+    assert_eq!(f.names(), [".hidden"]);
+    assert_eq!(r.removed.len(), 1, "one line for all of them");
+    assert!(r.removed[0].bytes >= 8192);
+    assert!(describe(&r, false).join("\n").contains("removed 2"));
+}
+
+/// macOS marks its services' own folders in `$TMPDIR` so (`sunlnk`), running or not.
+#[test]
+fn what_the_system_marked_stays() {
+    const SF_NOUNLINK: u32 = 0x0010_0000;
+    const SF_RESTRICTED: u32 = 0x0008_0000;
+    const UF_IMMUTABLE: u32 = 0x2;
+    const UF_HIDDEN: u32 = 0x8000;
+    for f in [SF_NOUNLINK, SF_RESTRICTED, UF_IMMUTABLE] {
+        assert!(marked(f) && marked(f | UF_HIDDEN), "{f:x}");
+    }
+    assert!(!marked(0) && !marked(UF_HIDDEN));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_immutable_file_inside_keeps_the_entry_whole() {
+    let f = Fix::new();
+    let p = f.file("flagged/sub/a.txt");
+    f.file("flagged/b.txt");
+    let chflags = |flag: &str| {
+        let ok = std::process::Command::new("chflags")
+            .arg(flag)
+            .arg(&p)
+            .status();
+        assert!(ok.unwrap().success());
+    };
+    chflags("uchg");
+    let ds = f.clean();
+    chflags("nouchg");
+    kept(&ds, "flagged", "can't change");
+    assert!(f.root.join("flagged/b.txt").exists());
+}
+
+#[test]
+fn the_rust_tempfile_crates_names_are_not_hidden_things() {
+    let f = Fix::new();
+    for n in [".tmpAb12Cd", ".tmpfile", ".tmp-Ab12C", ".tmpAb12Cde"] {
+        f.file(&format!("{n}/a.txt"));
+    }
+    let ds = f.clean();
+    assert_eq!(of(&ds, ".tmpAb12Cd").0, Action::Removed);
+    for n in [".tmpfile", ".tmp-Ab12C", ".tmpAb12Cde"] {
+        kept(&ds, n, "hidden");
+    }
+}

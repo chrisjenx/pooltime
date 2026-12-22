@@ -15,7 +15,13 @@ use super::log::{Action, Decision};
 use crate::fleet::agent::config::CleanupMode;
 
 /// Every cleaner id, in the order a pass runs them (for `off` / `report_only` in `agent.toml`).
-pub const IDS: [&str; 4] = ["worktrees", "build-output", "caches", "session-folders"];
+pub const IDS: [&str; 5] = [
+    "worktrees",
+    "build-output",
+    "caches",
+    "session-folders",
+    super::temp::ID,
+];
 
 /// How short of disk the machine is; only `Normal` until disk tiers land.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +82,11 @@ pub trait Cleaner {
     fn plan(&self, cx: &Pass<'_>) -> Vec<Candidate>;
     /// Re-check, then do it.
     fn apply(&self, cx: &Pass<'_>, c: &Candidate) -> Outcome;
+    /// [`Cleaner::apply`] for all that go, one outcome each in order: a cleaner with thousands
+    /// of targets samples the machine once for many.
+    fn apply_all(&self, cx: &Pass<'_>, go: &[&Candidate]) -> Vec<Outcome> {
+        go.iter().map(|c| self.apply(cx, c)).collect()
+    }
 }
 
 /// Run `cleaner` as `mode` says: off does nothing; report and dry runs only plan.
@@ -83,13 +94,22 @@ pub fn run(cleaner: &dyn Cleaner, cx: &Pass<'_>, mode: CleanupMode) -> Vec<Decis
     if mode == CleanupMode::Off {
         return Vec::new();
     }
+    let plan = cleaner.plan(cx);
+    let mut outcomes = if cx.dry_run || mode == CleanupMode::Report {
+        Vec::new()
+    } else {
+        let go: Vec<&Candidate> = plan.iter().filter(|c| c.keep.is_empty()).collect();
+        cleaner.apply_all(cx, &go)
+    }
+    .into_iter();
     let mut out = Vec::new();
-    for c in cleaner.plan(cx) {
+    for c in &plan {
         let decision = |action, why: Vec<String>, bytes| Decision {
             at: crate::util::now_ms(),
             cleaner: cleaner.id().into(),
             target: c.target.to_string_lossy().into_owned(),
             bytes,
+            count: None,
             action,
             why,
         };
@@ -101,7 +121,10 @@ pub fn run(cleaner: &dyn Cleaner, cx: &Pass<'_>, mode: CleanupMode) -> Vec<Decis
             out.push(decision(Action::WouldRemove, c.why.clone(), c.bytes));
             continue;
         }
-        match cleaner.apply(cx, &c) {
+        let outcome = outcomes
+            .next()
+            .unwrap_or_else(|| Outcome::Failed("nothing came of it".into()));
+        match outcome {
             Outcome::Done(bytes) => {
                 tracing::info!(
                     cleaner = cleaner.id(),
