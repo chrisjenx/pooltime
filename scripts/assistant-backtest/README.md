@@ -1,0 +1,83 @@
+# Assistant backtest
+
+Measures the Assistant's judge against what the owner really answered. It takes past points where
+a session stopped and the owner replied, asks the judge what it would have said knowing only what
+came before, and counts how often that is the same decision.
+
+Run it before and after a change to the judge's prompt, its schema, the seeded rules, the stall
+detector or the send rules. It uses this checkout's own code for all of them (`helper.rs`).
+
+Needs `cargo`, `python3`, a signed-in `claude`, and `gh` to tell which pull requests were open.
+
+## Use
+
+```sh
+cd scripts/assistant-backtest
+
+# Once: find the cases in one profile's transcripts, then freeze the two sets.
+./backtest.py collect --profile "$HOME/.claude"
+./backtest.py split --heldout 200 --tune 200
+
+# For each version of the judge:
+./backtest.py run --set tune --name before
+./backtest.py score before
+./backtest.py show before --only different
+
+# With the changed judge checked out:
+./backtest.py run --set tune --name after
+./backtest.py score after --against before
+```
+
+`run` goes on where it stopped when started again. It makes one judge run per case (about 25
+seconds each, 4 at a time) and one compare run per 5 cases, all on your subscription: look at the
+pool's headroom first. `--limit 10` tries it out.
+
+## The two sets
+
+- **Tuning set**: read it, change the prompt, run again as often as you like.
+- **Held-out set**: only to measure, once a change is final. `show` never prints its cases. A
+  prompt changed because of a held-out result is tuned on it: collect a new set.
+
+`split` freezes both with their transcripts, cut where the session stopped, and never replaces
+them. Pass the ids of cases someone already read or tuned on with `--used FILE`: they only ever go
+to the tuning set. A case's id is a hash of the reply's row id, so it is the same on every machine.
+
+The two sets may share sessions, so the held-out one shows whether a change works on other
+questions, not on another owner or a new kind of project. For a stricter test, use cases from after
+the change: `collect --since YYYY-MM-DD` with another `--out`.
+
+## How it scores
+
+- **Full matches only.** "Yes, and also do this" is partly right, listed apart and never counted.
+- **Each question of a dialog by itself.**
+- **Bounds by session**: the one-sided 95% lower bound from drawing whole sessions again, because
+  one session's questions are alike. The Wilson bound beside it is what a trust score would show
+  if every question were independent; it is too kind. Fewer than 5 sessions get no bound by session.
+- **Against the baseline** of always taking the option marked "(Recommended)". A judge that
+  doesn't beat it has learned nothing.
+- **What would have been sent** at `safe` and `autopilot`, normal care, each case by its worst
+  question. Read the wrong ones by hand: they matter most.
+- `--against` compares two runs on the questions both have. An unanswered question is no match, so
+  a judge that only holds more doesn't look better. The judge varies a little from run to run:
+  trust a change only when its interval leaves zero out.
+
+A second model decides whether two answers mean the same. Check a sample by hand, or run the same
+verdicts with another `--compare-model`, before leaning on a small difference.
+
+## What the judge doesn't get
+
+No CLAUDE.md, rules, memory, repository or git state: today's may already hold the answer. The live
+judge has them, so the numbers can be a little off in either direction. The seeded rules are used
+unless you pass `--rules FILE`. Past answers are not shown, as at the levels that send.
+
+Claude Code's own state is not in a transcript. The stall is inferred from the open dialog, the
+last words and the pull requests open at the time.
+
+## Privacy
+
+Transcripts are private and may hold secrets. The scripts read the one profile you name, send
+nothing to any session, and write only to the output folder (`out/` here, or `--out DIR`), which
+git ignores. Never put its contents in a commit, an issue or a pull request; the numbers `score`
+prints are fine once project names are taken out.
+
+Tests, on made-up transcripts: `python3 -m unittest`.

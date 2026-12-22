@@ -75,6 +75,11 @@ toml_edit = "0.25.22"
 # server's relay) and the in-process client used by its tests.
 russh = { version = "0.66.2", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr"] }
 
+# The real judge prompt, stall detector and send rules for scripts/assistant-backtest.
+[[example]]
+name = "assistant-backtest"
+path = "scripts/assistant-backtest/helper.rs"
+
 [dev-dependencies]
 assert_cmd = "2"
 insta = "1"
