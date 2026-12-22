@@ -1,6 +1,6 @@
 [package]
 name = "pooltime-release-sign"
-version = "1.54.0"
+version = "1.55.0"
 edition = "2021"
 license = "MIT"
 publish = false

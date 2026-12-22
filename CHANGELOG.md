@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.55.0](https://github.com/chrisjenx/pooltime/compare/v1.54.0...v1.55.0) (2026-12-22)
+
+
+### Features
+
+* **assistant:** best guesses marked as guesses, a topic per decision, and an answer per question ([#321](https://github.com/chrisjenx/pooltime/issues/321)) ([1d14df5](https://github.com/chrisjenx/pooltime/commit/1d14df5aedc4c2acc648135fbe0d0bfc22652f63))
+
+
+### Bug Fixes
+
+* **fleet:** an agent update lets the answers it relays finish ([#329](https://github.com/chrisjenx/pooltime/issues/329)) ([eb983cb](https://github.com/chrisjenx/pooltime/commit/eb983cb64173f2f365b09be184dddc2ba768887d))
+* **secrets:** secrets add stores values up to 7,439 bytes instead of failing over 3,695 ([#314](https://github.com/chrisjenx/pooltime/issues/314)) ([d157c87](https://github.com/chrisjenx/pooltime/commit/d157c87f58875065c0c0c303c520134620991b14))
+
 ## [1.54.0](https://github.com/chrisjenx/pooltime/compare/v1.53.0...v1.54.0) (2026-12-22)
 
 
