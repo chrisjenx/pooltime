@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.58.1](https://github.com/chrisjenx/pooltime/compare/v1.58.0...v1.58.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **fleet:** a session that was cleared, resumed or compacted moves with the conversation it runs now ([#346](https://github.com/chrisjenx/pooltime/issues/346)) ([e815bba](https://github.com/chrisjenx/pooltime/commit/e815bba39e9a822b2e16ca275052f6352694e1fb)), refs [#342](https://github.com/chrisjenx/pooltime/issues/342)
+
 ## [1.58.0](https://github.com/chrisjenx/pooltime/compare/v1.57.0...v1.58.0) (2026-12-22)
 
 
