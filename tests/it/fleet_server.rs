@@ -3165,7 +3165,7 @@ fi
 printf '%s|%s|%s\n' "${CLAUDE_CONFIG_DIR-<unset>}" "$PWD" "$*" >> "$FAKE_DIR/calls.log"
 case "$1" in
   --version) echo "2.1.99 (Claude Code)" ;;
-  agents) cat "$CLAUDE_CONFIG_DIR/agents.json" ;;
+  agents) cat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || { : > "$CLAUDE_CONFIG_DIR/.claude.json"; echo '[]'; } ;;
   *) true ;;
 esac
 "#;

@@ -3178,6 +3178,7 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "russh",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",

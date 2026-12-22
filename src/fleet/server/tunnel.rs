@@ -8,9 +8,14 @@
 //! Attach streams (a terminal into a session, `POST /fleet/v1/attach`) pair the same way, with
 //! [`Command::OpenAttach`], tighter limits and a shorter ping, and are logged with the view, the
 //! machine and byte counts (never the session or any bytes).
+//!
+//! A joined pairing needs nothing of the server but its two sockets: it holds no [`FleetState`],
+//! so a pool generation that handed off can carry it on ([`super::Hosted::linger`]) without
+//! keeping the rest of its fleet server alive.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -181,6 +186,74 @@ pub struct Claimed {
 #[derive(Default)]
 pub struct Tunnels {
     map: HashMap<String, Tunnel>,
+}
+
+/// The pairing table, shared by a server's state and whoever outlives it
+/// ([`super::Hosted::linger`]).
+#[derive(Clone, Default)]
+pub struct Pairings {
+    table: Arc<Mutex<Tunnels>>,
+    /// A restart of this server keeps what [`Pairings::carried`] counts.
+    outlast: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for Pairings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pairings")
+            .field("open", &self.lock().open_count())
+            .finish()
+    }
+}
+
+impl Pairings {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Tunnels> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The SSH connections and port tunnels joined now: what a generation that handed off stays
+    /// for. Not attach streams: views open them again by themselves, and keep spare ones open.
+    pub fn carried(&self) -> usize {
+        self.lock()
+            .map
+            .values()
+            .filter(|t| matches!(t.stage, Stage::Open) && !matches!(t.kind, Kind::Attach))
+            .count()
+    }
+
+    /// This server is a supervised pool's: its restarts keep what is joined.
+    pub fn outlast_restarts(&self) {
+        self.outlast.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a restart keeps the joined SSH connections and port tunnels.
+    pub fn outlasts_restarts(&self) -> bool {
+        self.outlast.load(Ordering::Relaxed)
+    }
+
+    /// Close every pairing whose machine or asker lost its token in `auth`, on both sides. How
+    /// many.
+    pub fn close_revoked(&self, auth: &super::auth::FleetAuth) -> usize {
+        let names = |role| auth.active_names(role);
+        let (Ok(machines), Ok(admins), Ok(views)) =
+            (names(Role::Machine), names(Role::Admin), names(Role::View))
+        else {
+            tracing::warn!("listing live tokens failed; pairings left open");
+            return 0;
+        };
+        let mut any = views;
+        any.extend(admins.iter().cloned());
+        any.extend(machines.iter().cloned());
+        let live = LiveNames {
+            machines,
+            admins,
+            any,
+        };
+        let n = self.lock().close_revoked(&live);
+        if n > 0 {
+            tracing::info!(closed = n, "closed connections of revoked tokens");
+        }
+        n
+    }
 }
 
 /// A random 128-bit id, hex.
@@ -420,16 +493,17 @@ pub async fn create(
 
 /// Removes the tunnel (and its command, if nobody answered it) however its task ends.
 struct Cleanup {
-    state: Arc<FleetState>,
+    pairings: Pairings,
+    state: Weak<FleetState>,
     id: String,
     command: Option<String>,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        self.state.tunnels().remove(&self.id);
-        if let Some(c) = self.command.take() {
-            self.state.registry().cancel(&c);
+        self.pairings.lock().remove(&self.id);
+        if let (Some(c), Some(state)) = (self.command.take(), self.state.upgrade()) {
+            state.registry().cancel(&c);
         }
     }
 }
@@ -604,7 +678,8 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
         ),
     };
     let mut cleanup = Cleanup {
-        state: state.clone(),
+        pairings: state.settings.pairings.clone(),
+        state: Arc::downgrade(&state),
         id: id.clone(),
         command: None,
     };
@@ -633,6 +708,8 @@ async fn pair(state: Arc<FleetState>, id: String, claimed: Claimed, socket: WebS
     };
     tracing::info!(%view, %machine, port, "{label} open");
     let _shown = (kind == Kind::Ssh).then(|| super::ssh::Shown::new(&state, &id, &machine, &view));
+    // From here on this server's state isn't needed: see the module docs.
+    drop(state);
     // Dropping the splice drops both sockets: a revoked token ends the pairing at once.
     let stats = tokio::select! {
         s = splice(socket, agent, ping, dead) => Some(s),

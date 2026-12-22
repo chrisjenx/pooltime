@@ -62,6 +62,10 @@ pub const UPGRADE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// refresh drain and store flush come first).
 const DRAIN_BACKSTOP: Duration = Duration::from_secs(shutdown::DRAIN_TIMEOUT.as_secs() + 120);
 
+/// The same for one that stays for its fleet server's connections ([`FromWorker::Lingering`]).
+const LINGER_BACKSTOP: Duration =
+    Duration::from_secs(DRAIN_BACKSTOP.as_secs() + shutdown::LINGER_MAX.as_secs());
+
 /// The pause before respawning after `failures` unexpected exits in a row: none for the first,
 /// then 1, 2, 4, 8 s.
 pub fn backoff(failures: u32) -> Duration {
@@ -272,6 +276,20 @@ struct Worker {
     since: Instant,
     /// Sent `SIGKILL` by a backstop; just waiting for its exit now.
     killed: bool,
+    /// Draining, and staying only for its fleet server's connections.
+    lingering: bool,
+}
+
+impl Worker {
+    /// When this draining worker is killed if it is still there.
+    fn backstop(&self) -> Instant {
+        self.since
+            + if self.lingering {
+                LINGER_BACKSTOP
+            } else {
+                DRAIN_BACKSTOP
+            }
+    }
 }
 
 enum Event {
@@ -414,6 +432,7 @@ impl<L: Launcher> Supervisor<L> {
                         version: w.version.clone(),
                         since,
                         killed: false,
+                        lingering: w.lingering && !w.active,
                     });
                 }
                 // Its control socket is closed now, so it hands off and drains on its own.
@@ -505,6 +524,7 @@ impl<L: Launcher> Supervisor<L> {
                     version: None,
                     since: Instant::now(),
                     killed: false,
+                    lingering: false,
                 });
                 self.boot = Some(Boot {
                     gen,
@@ -587,6 +607,17 @@ impl<L: Launcher> Supervisor<L> {
             FromWorker::Released => {
                 if self.release.as_ref().is_some_and(|r| r.old == gen) {
                     self.released();
+                }
+            }
+            FromWorker::Lingering => {
+                let draining = |w: &&mut Worker| w.phase == Phase::Draining && !w.lingering;
+                if let Some(w) = self.worker_mut(gen).filter(draining) {
+                    w.lingering = true;
+                    tracing::info!(
+                        generation = gen,
+                        "old generation drained; it stays for the connections its fleet server \
+                         carries"
+                    );
                 }
             }
         }
@@ -743,10 +774,7 @@ impl<L: Launcher> Supervisor<L> {
             self.finish_upgrade(false, Some(why.into()));
         }
         for w in &self.workers {
-            if w.phase == Phase::Draining
-                && !w.killed
-                && now.duration_since(w.since) >= DRAIN_BACKSTOP
-            {
+            if w.phase == Phase::Draining && !w.killed && now >= w.backstop() {
                 tracing::error!(
                     generation = w.gen,
                     "old generation still running; killing it"
@@ -773,7 +801,7 @@ impl<L: Launcher> Supervisor<L> {
             .workers
             .iter()
             .filter(|w| w.phase == Phase::Draining && !w.killed)
-            .map(|w| w.since + DRAIN_BACKSTOP);
+            .map(Worker::backstop);
         [
             boot,
             self.release.as_ref().map(|r| r.deadline),
@@ -895,6 +923,7 @@ impl<L: Launcher> Supervisor<L> {
                     active: w.phase == Phase::Active,
                     version: w.version.clone(),
                     age_secs: w.since.elapsed().as_secs(),
+                    lingering: w.lingering,
                 })
                 .collect(),
         };
@@ -1013,6 +1042,12 @@ impl<L: Launcher> Supervisor<L> {
             .workers
             .iter()
             .filter(|w| w.phase == Phase::Draining)
+            .map(|w| w.pid)
+            .collect();
+        self.state.lingering = self
+            .workers
+            .iter()
+            .filter(|w| w.lingering)
             .map(|w| w.pid)
             .collect();
         self.state.restarting = self.restarting();
@@ -1509,6 +1544,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lingering_worker_outlives_the_drains_limit_and_a_re_exec() {
+        let (_d, mut s, log) = sup();
+        s.start(Why::Initial);
+        s.on_message(1, ready(1));
+        // Only a generation that handed off can linger.
+        s.on_message(1, FromWorker::Lingering);
+        s.publish();
+        assert!(s.state.lingering.is_empty());
+        s.on_restart();
+        s.on_message(2, ready(2));
+        s.on_message(1, FromWorker::Released);
+        s.on_message(1, FromWorker::Lingering);
+        s.publish();
+        assert_eq!(s.state.lingering, [1001]);
+        take(&log);
+        s.worker_mut(1).unwrap().since = Instant::now() - DRAIN_BACKSTOP * 2;
+        s.on_timer();
+        assert!(take(&log).is_empty(), "it carries connections: not killed");
+
+        // The supervisor that replaces this one knows it too.
+        s.on_upgrade();
+        s.on_probed(Ok("9.9.9".into()));
+        s.maybe_reexec();
+        s.exec_at = Some(Instant::now());
+        s.maybe_reexec();
+        let resume = s.launcher.execed.clone().unwrap();
+        let resume = Resume::parse(&resume.to_arg()).unwrap();
+        let (_d, mut next, log) = sup();
+        next.adopt(resume);
+        next.on_timer();
+        assert_eq!(take(&log), ["1 adopt", "2 adopt"]);
+        next.worker_mut(1).unwrap().since = Instant::now() - LINGER_BACKSTOP;
+        next.on_timer();
+        assert_eq!(take(&log), ["kill 1001"], "not for ever");
+    }
+
+    #[test]
+    fn a_worker_from_an_older_supervisor_is_not_lingering() {
+        let old = r#"{"gen":1,"pid":7,"ctl_fd":4,"active":false,"version":null,"age_secs":3}"#;
+        let w: ResumedWorker = serde_json::from_str(old).unwrap();
+        assert!(!w.lingering);
+    }
+
+    #[tokio::test]
     async fn the_first_worker_failing_stops_the_supervisor_with_1() {
         let (_d, mut s, _log) = sup();
         s.start(Why::Initial);
@@ -1705,6 +1784,7 @@ mod tests {
             active,
             version: Some("1.2.9".into()),
             age_secs: 1,
+            lingering: false,
         }
     }
 

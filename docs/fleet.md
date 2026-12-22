@@ -296,7 +296,7 @@ one's saves it within a minute, and the setup script installs `bw`. See
 | `--repo-root DIR` | a folder whose subfolders are offered too, git repos or not (so a new project can get its first session before `git init`); hidden ones aren't (repeatable; replaces the list). Only `--repo` repos are cleaned up automatically |
 | `--ssh [USER@]HOST` | how a view on another machine reaches this one over ssh. Only needed when this machine runs a pooltime older than the attach relay (see [Opening a session](#opening-a-session)) and for `pooltime fleet onboard`; a current agent opens sessions through the fleet server with no ssh |
 | `--claude-config-dir DIR` | Claude Code's config dir when it isn't `~/.claude`. Set as `CLAUDE_CONFIG_DIR` for every `claude` the agent runs and every attach a view runs here. `""` clears it. No spaces |
-| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script |
+| `--claude "CMD"` | the command that runs Claude Code here, split on whitespace, e.g. a wrapper script (set `--claude-config-dir` too: the [Assistant](#profiles-are-separate-tenants) needs it) |
 | `--probe "CMD"` | a command that prints one number (lower = more room); added to the placement score |
 | `--role heavy\|light` | what the machine is for: `heavy` (the default: a desktop or Mac mini) or `light` (a laptop). Heavy projects stay off light machines while a heavy one has room; light projects prefer a light machine. See [Placement](#placement-and-resources) |
 | `--location local\|remote` | where the machine sits relative to you: `local` is the one you work at (set it on your laptop yourself), `remote` one you reach over the network. Unset counts as `remote`; `agent service install --headless` sets `remote` when it is unset. Sessions can be targeted by it with `@local` / `@remote` |
@@ -331,7 +331,8 @@ started with a `--settings` of its own. To keep a server off, name it in `disabl
 that `claude` resolves (a bare `claude` gets a `!`: a service's `PATH` may lack `~/.local/bin`, so
 pin it with `pooltime agent set --claude "$(command -v claude)"`), each repo's folder and trust,
 inference from the default profile's `settings.json`, and that the default profile's id is one the
-other machines serve. On a machine that isn't `light` it warns when config sync is off or secrets
+other machines serve. It warns when no [Assistant](#profiles-are-separate-tenants) run can work in a profile
+because of its settings or the `claude` command. On a machine that isn't `light` it warns when config sync is off or secrets
 go nowhere (or into another profile than the default); it says whether the
 [pool's MCP](#the-pools-mcp-server-on-every-machine) is set up here or why not, and names (never the
 values) the MCP servers [kept on this machine](#mcp-servers-kept-on-one-machine) because they hold a
@@ -498,7 +499,7 @@ auto_update = true                # agent set --auto-update: keep pooltime on th
 enabled = true                    # automatic cleanup on or off
 mode = "on"                       # on | report (plan and log only, delete nothing) | off
 off = []                          # cleaners turned off here: worktrees, build-output, caches,
-                                  # session-folders
+                                  # session-folders, temp-folders
 report_only = []                  # cleaners that only plan and log here
 worktree_idle_hours = 24          # how long a merged worktree sits untouched before removal
 on_remote_days = 30               # ... one whose HEAD is on a remote branch, not merged (backup ref first)
@@ -512,6 +513,9 @@ builtin_caches = true             # trim Xcode, Gradle and cargo caches (see Saf
 sessions_root = "~/pooltime-sessions"  # folders of sessions with no project (@home)
 folder_finished_days = 7          # a no-project folder goes to the trash this long after its session finished
 folder_trash_days = 2             # and is deleted from the trash this much later
+# temp_folders = "on"             # delete old leftovers in $TMPDIR and /tmp; unset: "report" (log
+                                  # only) on a remote machine, "off" on a local one
+temp_days = 7                     # a leftover there is old once nothing in it changed this long
 
 [rewind]                          # see "Rewinding a session"
 enabled = true                    # false: refuse rewinds on this machine
@@ -1911,7 +1915,7 @@ done, and in the session's first message on the target (its first five).
 **Env files and Deploy.** An env file's keys are restored on the target from Bitwarden's Deploy collection, into the same
 file in the checkout. Deploy's keys are shared by name, so before the session is told anything
 the source reads Deploy itself: every key of every such env file must be there with the same
-value as here. A key that is missing or different refuses the move up front, naming the files
+value as here (spaces and line endings at its ends count). A key that is missing or different refuses the move up front, naming the files
 and keys (never a value): save the missing ones in Deploy (`pooltime secrets add Deploy
 --env <file>:<keys>` in the session's checkout; it exits 1 naming those Deploy holds with a
 different value), change a different one in Bitwarden or in the env file, or add a line `-<file>` to `.pooltime/move`
@@ -2457,6 +2461,27 @@ two profiles has two, each written in its own profile. A work profile runs on it
 
 So a profile that does not use the pool stays at `off` until its `max_level` is raised here, and keeps no
 session text unless `store_text = true`.
+
+**What a run may read.** A judge run can only read: files in its own work folder, the session's folder, and
+that session's project folder in the profile (its transcript and memory). Compare and summary runs have no
+tools at all. Every run starts Claude Code with `--restricted`, which refuses a path outside those folders
+even when your settings allow `Read` everywhere, and loads neither your nor the project's settings files,
+and not your own `CLAUDE.md`. No hook of yours runs. From the profile's `settings.json` the agent passes on
+only `env`, what picks the model and the sign-in, `cleanupPeriodDays`, and your `permissions.deny` and `permissions.ask` rules, so what you deny
+stays denied inside those folders too. With a `settings.json` it can't make sense of, or a Claude Code too old
+for `--restricted` (tested with 2.1.355), the run fails and the stall is held for you with "couldn't judge".
+A profile folder whose path has a `..`, a `[` or a backslash fails it too when a rule starts with a single `/`
+(`Read(/x)`, a path beside the settings file): name the folder by a plain path. What is passed on, other than
+`env` without its `PATH`, is in the run's arguments, which other users of the machine can see in its process
+list: the rules, and commands such as `apiKeyHelper`, so keep keys out of those commands themselves.
+An organization's managed settings are not yours to leave out: they, their hooks included, may still apply.
+
+When the agent's `claude` command is a wrapper (a program by another name, or `env` with options such as
+`-u NAME`), runs work only with its folder named by `pooltime agent set --claude-config-dir DIR`, and only when
+the script keeps the `CLAUDE_CONFIG_DIR` it is given (each run checks this for any script, one named `claude`
+too): otherwise a run could sign in as one profile with the rules of another. The rest of the agent needs
+neither. `pooltime agent doctor` names each profile where no run can work for such a reason, or for its
+`settings.json`.
 
 ### What the config does not hold
 
@@ -3304,11 +3329,58 @@ changed for that long. It stays while its session is pinned or not finished, whi
 (the checks above), and while it holds a git repository with commits no remote has. After
 `folder_trash_days` (2) in the trash it is deleted.
 
+**Temporary folders.** What sessions, tests and tools left in `/tmp`, and on macOS in the user's own
+`$TMPDIR` too, long ago. **By default the agent only reports here:** on a remote machine every pass
+logs how many entries it would remove and their size, and deletes nothing. Deleting is a setting of
+its own, `[cleanup] temp_folders = "on"` in that machine's `agent.toml` (restart the agent);
+`mode = "on"` doesn't turn it on. On a `local` machine it is off unless `temp_folders` is set (a
+machine with no `location` counts as remote). The folders are the system's own (`$TMPDIR` as macOS
+defines it, whatever the environment says), and an agent running as root cleans none.
+
+An entry directly in one of them goes only as a whole, and only when all of this holds for it and
+for everything in it:
+
+- it belongs to this user, and for `temp_days` (7, at least 1) nothing in it was written or changed
+  (a time in the future counts as recent). A recent read time keeps it too, but reads often leave
+  none: macOS stamps only the first read after a write, and a `noatime` volume none;
+- no process of this user has it open, mapped or as its working folder (by inode, so another name
+  of the same file counts), no running process has its name anywhere on its command line, and no
+  listed session or transcript written in the last 3 hours works in it;
+- it holds no socket, pipe or device, no lock or pid file, no mount point (on Linux not in any
+  container or sandbox either), no folder a container has mounted (seen on Linux only), no disk image, no git
+  (or jj, hg, svn) checkout or bare repository, nothing marked protected (macOS marks its services'
+  folders so), and no folder that can't be read or changed;
+- it isn't itself a link or a hidden name (but for `.tmpXXXXXX`, the Rust `tempfile` crate's), its
+  name isn't one pooltime, Claude Code, ssh, tmux, launchd, systemd, Docker, emulators or simulators
+  use (nor, while a Gradle or Kotlin daemon runs, one of theirs), and it holds no folder pooltime
+  uses (its data, profiles, repos, the home folder).
+
+Whatever can't be told keeps it, and a failed or incomplete list of processes or open files keeps
+everything. Some uses can't be seen: another user's process (root's too) that has a file of this
+user open without naming it, a program that only remembers a path, and one that only reads a file
+now and then and closes it again; on macOS also a folder given to a container or
+virtual machine, on Linux one that only backs an overlay or a loop device. On
+Linux the few processes the kernel hides from their own user
+(`sshd`, `ssh-agent`, `(sd-pam)` and the user's `systemd` manager) are passed over (`sshd` may be
+writing a file someone uploads with `sftp`, which is then recent); any other one keeps everything, and
+so does a `/proc` that hides processes (`hidepid`, `ProtectProc`).
+
+To delete, the agent samples the machine again, checks the entry again and moves it into a private
+`.pooltime-cleanup-…` folder beside it, where no path leads any more. Then it samples and checks once
+more, and deletes it from there or puts it back. Links are never followed. An update waits until
+the pass is done; if the agent is killed in between, the next one puts back what was left there soon
+after it starts, whatever its settings (an entry whose name is taken by then stays in that folder,
+which is never deleted, only counted). What is left of an entry it was already deleting is not put back:
+the next pass that deletes finishes it. A pass spends about a minute looking and two deleting, and a
+little longer to settle what it already moved (one huge entry can take longer); the rest waits for the next one. The cleanup log has
+one line per folder for what went (the agent's own log names each entry). `pooltime agent cleanup --log` ends
+with the last report's counts, and `pooltime agent cleanup --dry-run` lists every entry.
+
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
-`build-output`, `caches`, `session-folders`). Every removal and failure is written to
+`build-output`, `caches`, `session-folders`, `temp-folders`). Every removal and failure is written to
 `~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
-that counts what each cleaner kept, by reason.
+that counts what each cleaner kept, by reason, and what one in report mode would have removed.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
@@ -3331,7 +3403,7 @@ Built in (`[cleanup] builtin_caches`, on by default), each only when it exists: 
 `~/Library/Developer/Xcode/DerivedData` (40 GB), Gradle's `~/.gradle/caches/build-cache-1` and each
 transforms folder (`transforms-*`, `<version>/transforms`; 20 GB each), and cargo's
 `~/.cargo/registry/cache/<registry>` (10 GB). A `[[cleanup.caches]]` entry with the same path sets
-another cap. Nothing else is deleted.
+another cap.
 
 The first pass runs 2 minutes after the agent starts, then every `interval_minutes` (default 30),
 and at once (at most every 10 minutes) while free disk is under the low-disk floor (10 GiB or 5% of
@@ -3371,10 +3443,13 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   wait for session turns (sessions keep running; only a command changing sessions still holds it
   for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
   Before it restarts, an agent lets the answers its inference relay carries finish (up to 5
-  minutes; new requests wait meanwhile). Restarting an agent does cut its open port tunnels,
-  `pooltime ssh` connections (an `rsync` or `scp` over one stops: use `rsync --partial`
-  for large files, so running it again carries on), uploads in flight and transcript watches; the fleet server's restart cuts every
-  tunnel and ssh connection and briefly breaks brokered MCP calls.
+  minutes; new requests wait meanwhile). Restarting an agent does cut the port tunnels and
+  `pooltime ssh` connections to its machine (an `rsync` or `scp` over one stops), uploads in
+  flight and transcript watches. The command says how many ssh connections it ends and to which
+  machines, `--check` too: to spare a long copy, wait for it, or leave the update to the agents,
+  which [wait for it themselves](#how-an-agent-updates). The fleet server's restart briefly
+  breaks brokered MCP calls; whether it cuts connections depends on how it runs
+  ([below](#ssh-connections-and-restarts)).
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
@@ -3435,6 +3510,11 @@ whenever the server's target changes, and every hour:
   minutes. It looks again just before the restart too: a turn that started during the install
   holds the restart (the new binary stays installed). After 6 hours of waiting it goes ahead
   anyway: restarting the agent never stops a session.
+- **Not mid-copy.** An ssh connection to this machine that is in use holds the update the same
+  way, within the same 6 hours: one running a command without a terminal (`rsync`, `scp`,
+  `sftp`, a build), or a terminal with something typed or shown in the last 10 minutes. A
+  terminal left open doesn't hold it, and neither does a port tunnel. `pooltime fleet update`
+  doesn't wait for any of them.
 - **Not mid-answer.** Last, it lets the answers its inference relay still carries finish (a
   subagent's, or any session's after `pooltime fleet update`), for up to 5 minutes. New requests
   wait in the relay until the agent has restarted. A command or a move that starts meanwhile puts
@@ -5091,6 +5171,27 @@ agent starts. The server logs open and close as for tunnels. `pooltime view`'s m
 attach streams within 15 seconds, both those it opened and those to it. The commands they ran are
 hung up.
 
+<a id="ssh-connections-and-restarts"></a>**Restarts.** What an update or a restart does to open
+connections:
+
+- **The fleet server in the pool's daemon** (`[fleet] enabled`, run as the service) keeps them:
+  the generation that hands off stays until its last ssh connection or port tunnel ends, for up
+  to 12 hours, while the new one serves everything else. `pooltime service status` counts such
+  generations. They cost only memory; tokens you revoke still close their connections; the
+  machines screen lists only connections the new generation opened. Stopping the service (or
+  its supervisor crashing) ends them.
+- **A standalone fleet server** cuts them all when it restarts: nothing takes over from it.
+- **An agent** ends the connections to its machine when it restarts, so its update
+  [waits for those in use](#how-an-agent-updates). Restarting it by hand
+  (`pooltime agent service`) doesn't wait. The machine a connection comes from may restart its
+  agent freely.
+- **A session move** tries its `rsync` three times, then sends the files through the server.
+- The fleet server and each agent need this version: the first update to it still cuts connections, as the versions
+  before did.
+
+For a copy that must get through, run `rsync --partial` again until it succeeds: it skips the files
+that arrived.
+
 **Large copies.** SSH's own flow control, the agent's pipe (which waits for a slow reader instead
 of dropping it) and the server's splice (one frame of at most 1 MiB held each way) keep memory
 bounded, so an `rsync` of a gigabyte streams at the link's speed. A command that stops reading its
@@ -5434,15 +5535,17 @@ pooltime agent set --claude-config-dir /Users/me/.claude-fleet --ssh me@mini-1 \
 pooltime agent run
 ```
 
-Instead of `--claude-config-dir`, a wrapper script works too:
+A wrapper script works too. Name its folder with `--claude-config-dir` all the same, and have the script keep
+the folder it is given, or the Assistant can't run on this machine:
 
 ```sh
 cat > ~/bin/claude-fleet <<'EOF'
 #!/bin/sh
-exec env CLAUDE_CONFIG_DIR="$HOME/.claude-fleet" claude "$@"
+export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude-fleet}"
+exec claude "$@"
 EOF
 chmod +x ~/bin/claude-fleet
-pooltime agent set --claude /Users/me/bin/claude-fleet
+pooltime agent set --claude /Users/me/bin/claude-fleet --claude-config-dir /Users/me/.claude-fleet
 ```
 
 Trust the repo once: `cd ~/git/app`, run Claude Code with that config dir and accept the workspace

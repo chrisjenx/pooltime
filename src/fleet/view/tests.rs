@@ -19,6 +19,7 @@ const NOW: u64 = 1_800_000_000_000;
 fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
     MachineInfo {
         update: None,
+        ssh_open: None,
         name: name.into(),
         host: host.into(),
         user: "x".into(),

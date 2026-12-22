@@ -659,6 +659,7 @@ impl Registry {
                 location: e.report.location,
                 capacity: e.report.capacity.or(e.report.max_sessions),
                 update: e.report.update.clone(),
+                ssh_open: e.report.ssh_open,
             })
             .collect()
     }

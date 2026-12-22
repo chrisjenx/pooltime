@@ -533,12 +533,12 @@ async fn update_status(
     admin_view(&state, &headers)?;
     let agents = state.fleet_update().version;
     let policy = state.update_policy();
-    Ok(Json(
-        state
-            .remote_update
-            .status(&policy, agents, crate::util::now_ms())
-            .await,
-    ))
+    let mut st = state
+        .remote_update
+        .status(&policy, agents, crate::util::now_ms())
+        .await;
+    st.keeps_ssh = state.settings.pairings.outlasts_restarts();
+    Ok(Json(st))
 }
 
 /// `POST /fleet/v1/update` (admin view): update the server's host to the newest release (or
@@ -551,10 +551,11 @@ async fn update_now(
     let p = admin_view(&state, &headers)?;
     let agents = state.fleet_update().version;
     let policy = state.update_policy();
-    let st = state
+    let mut st = state
         .remote_update
         .request(&policy, agents, req.check, crate::util::now_ms())
         .await;
+    st.keeps_ssh = state.settings.pairings.outlasts_restarts();
     if !req.check {
         tracing::info!(
             admin = %p.name,
