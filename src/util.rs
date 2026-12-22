@@ -29,6 +29,26 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// The variable that gives a child UTF-8 text when `env` names no locale, as under launchd: there
+/// a script's `${bar:0:3}` cuts bytes, not characters. `None` when a locale is set, whatever it
+/// is. Only `LC_CTYPE`: sorting, dates and messages stay as they were.
+pub fn utf8_locale(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<(&'static str, &'static str)> {
+    // An empty value counts as unset (POSIX).
+    let set = |k| env(k).is_some_and(|v| !v.is_empty());
+    if ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(set) {
+        return None;
+    }
+    // Every macOS has en_US.UTF-8 and older ones no C.UTF-8; a small Linux has only C.UTF-8.
+    let locale = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    Some(("LC_CTYPE", locale))
+}
+
 /// `bytes` random bytes as lowercase hex.
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
@@ -123,6 +143,20 @@ mod tests {
         assert_eq!(human_bytes(200 << 30, false), "200.0 GB");
         assert_eq!(human_bytes(200 << 30, true), "200 GB");
         assert_eq!(human_bytes(1536 << 20, true), "1.5 GB");
+    }
+
+    #[test]
+    fn utf8_locale_only_when_none_is_set() {
+        let with = |k: &'static str, v: &'static str| {
+            utf8_locale(move |n| (n == k).then(|| std::ffi::OsString::from(v)))
+        };
+        let (k, v) = utf8_locale(|_| None).unwrap();
+        assert_eq!(k, "LC_CTYPE");
+        assert!(v.ends_with(".UTF-8"));
+        assert!(with("LANG", "").is_some());
+        for k in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            assert_eq!(with(k, "C"), None, "{k}");
+        }
     }
 
     #[test]
