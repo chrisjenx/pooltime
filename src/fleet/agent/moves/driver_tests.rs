@@ -3788,7 +3788,8 @@ async fn files_go_with_rsync_over_ssh_and_only_the_manifest_through_the_server()
 }
 
 /// A fleet server or agent restarting under a move cuts its rsync (ssh exits 255): the move
-/// tries again and its files all arrive, still over ssh.
+/// tries again and its files all arrive, still over ssh. The cut is made with `dd`, as GNU
+/// `head` keeps the first bytes to itself, so the two rsyncs would wait for each other.
 #[tokio::test]
 async fn a_move_whose_ssh_connection_is_cut_copies_again() {
     if !have_rsync() {
@@ -3799,7 +3800,7 @@ async fn a_move_whose_ssh_connection_is_cut_copies_again() {
     let cut_once = FAKE_SSH.replace(
         "exec sh -c",
         "case \"$*\" in *--server*)\n  if [ ! -e \"$SSH_LOG.cut\" ]; then\n    \
-         : > \"$SSH_LOG.cut\"\n    head -c 700 | sh -c \"$*\"\n    exit 255\n  fi ;;\nesac\n\
+         : > \"$SSH_LOG.cut\"\n    dd bs=1 count=700 2>/dev/null | sh -c \"$*\"\n    exit 255\n  fi ;;\nesac\n\
          exec sh -c",
     );
     let src = shipping(&w.src, Some(local_ship(&w, &w.tgt, &cut_once)));
