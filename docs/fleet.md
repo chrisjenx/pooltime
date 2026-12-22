@@ -154,7 +154,9 @@ pool's host).
   again every 30 seconds; profiles are on the relay only while it listens. Sessions started on the relay
   while it listened keep its URL, and if another program takes the port meanwhile, they send it
   their pool key: give one of the agents another `port`.
-- **The agent is now on the inference path.** While it restarts (an update takes a few seconds)
+- **The agent is now on the inference path.** Before it restarts for an update, it lets the
+  answers it is relaying finish, for up to 5 minutes (its log says how many it then cut off);
+  new requests wait in the relay meanwhile. While it restarts (a few seconds)
   Claude Code's requests fail to connect and Claude Code retries them. `pooltime agent service
   uninstall` points the profiles on the relay back at the pool's own URL, and so does an agent
   about to restart onto an older pooltime (a fleet pinned to an older version), which may not
@@ -3092,8 +3094,11 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
 - **Every machine's agent** is asked to update now (for 30 minutes after the command): it doesn't
   wait for session turns (sessions keep running; only a command changing sessions still holds it
   for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
-  Restarting an agent does cut its open port tunnels, uploads in flight and transcript watches,
-  and the fleet server's restart briefly breaks brokered MCP calls.
+  Before it restarts, an agent lets the answers its inference relay carries finish (up to 5
+  minutes; new requests wait meanwhile). Restarting an agent does cut its open port tunnels,
+  `pooltime ssh` connections (an `rsync` or `scp` over one stops: use `rsync --partial`
+  for large files, so running it again carries on), uploads in flight and transcript watches; the fleet server's restart cuts every
+  tunnel and ssh connection and briefly breaks brokered MCP calls.
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
@@ -3154,6 +3159,10 @@ whenever the server's target changes, and every hour:
   minutes. It looks again just before the restart too: a turn that started during the install
   holds the restart (the new binary stays installed). After 6 hours of waiting it goes ahead
   anyway: restarting the agent never stops a session.
+- **Not mid-answer.** Last, it lets the answers its inference relay still carries finish (a
+  subagent's, or any session's after `pooltime fleet update`), for up to 5 minutes. New requests
+  wait in the relay until the agent has restarted. A command or a move that starts meanwhile puts
+  the restart off, and the waiting requests go on.
 - **One at a time.** Whatever replaces the binary (an agent, `server self-update`) holds
   `.pooltime.update.lock` beside it (in the fleet dir when that folder can't hold it) through the
   install, the pool move and any rollback; a second updater waits for its next check. Leftover

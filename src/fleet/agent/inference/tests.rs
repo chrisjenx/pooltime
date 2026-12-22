@@ -561,6 +561,52 @@ async fn after_a_handoff_new_requests_reach_the_server_that_serves_now() {
     again.abort();
 }
 
+/// An agent about to restart: the answer streaming through the relay reaches its end, and a new
+/// request waits, unsent, until the relay takes requests again.
+#[tokio::test]
+async fn a_closed_relay_finishes_its_answers_and_holds_new_requests() {
+    use futures_util::StreamExt;
+    let seen = Seen::default();
+    let rig = Rig::start(streaming_pool(
+        5,
+        Duration::from_millis(100),
+        seen.clone(),
+        Arc::default(),
+    ))
+    .await;
+    let in_flight = InFlight::default();
+    let relay = Relay::with_client(rig.client(), &rig.url, &rig.token(Role::Machine, "mini"))
+        .counted_in(in_flight.clone());
+    let (url, _relay) = serve_relay(relay).await;
+    let mut first = claude(&url, "/v1/messages")
+        .send()
+        .await
+        .unwrap()
+        .bytes_stream();
+    first.next().await.unwrap().unwrap();
+    assert_eq!(in_flight.count(), 1);
+
+    in_flight.close();
+    let held = tokio::spawn(claude(&url, "/v1/messages").send());
+    let mut rest = Vec::new();
+    while let Some(chunk) = first.next().await {
+        rest.extend_from_slice(&chunk.unwrap());
+    }
+    assert!(String::from_utf8(rest).unwrap().contains(r#"{"i":4}"#));
+    tokio::time::timeout(Duration::from_secs(5), in_flight.idle())
+        .await
+        .expect("the ended answer is no longer counted");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!held.is_finished(), "a new request is held");
+    assert_eq!(seen.lock().unwrap().len(), 1, "and reaches no pool");
+
+    in_flight.reopen();
+    let resp = held.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.bytes().await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
 /// What the relay adds to a request on loopback, measured: the same small request to the
 /// stand-in pool served directly over plain HTTP, and through the relay and the TLS server.
 #[tokio::test]
