@@ -2111,7 +2111,9 @@ impl Recorder<'_> {
             return Decided::Done(End::Retry(RETRY));
         };
         let unfound = Unfound::of(v, proof);
-        if earned.missing.is_empty() {
+        // What an earlier look found missing holds it, but only the owner asks for that.
+        let named = !earned.missing.is_empty();
+        if !named {
             let Ok(missing) = self.still_missing().await else {
                 return Decided::Done(End::Retry(RETRY));
             };
@@ -2140,8 +2142,10 @@ impl Recorder<'_> {
                 let filed = filed(format!("{reason}: {why}"));
                 let reply = v.reply.clone();
                 let filed = Filed { reply, ..filed };
-                if let Some(end) = self.ask_first(v, &filed).await {
-                    return Decided::Done(end);
+                if named {
+                    if let Some(end) = self.ask_first(v, &filed).await {
+                        return Decided::Done(end);
+                    }
                 }
                 self.judged(v, filed).await;
             }
@@ -2689,7 +2693,7 @@ mod tests {
     use crate::fleet::server::assistant::claims::Claim;
     use crate::fleet::server::assistant::grounds::Proof;
     use crate::fleet::server::assistant::store::{
-        Item, ItemKind, Outcome, Resolution, Scope, Setting,
+        Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
     };
     use crate::fleet::server::assistant::{rules, stall, Assistant};
     use crate::fleet::server::auth::FleetAuth;
@@ -4091,6 +4095,18 @@ mod tests {
         second: JudgeVerdict,
         between: impl Fn(&FleetState, i64) + Send + Sync + 'static,
     ) -> (Item, Item) {
+        let (was, is, _) = marked_and_looked_at_twice(first, |_, _| {}, second, between).await;
+        (was, is)
+    }
+
+    /// [`looked_at_twice`], with `mark` done to the open item after the first look, and the
+    /// project's figures at the end.
+    async fn marked_and_looked_at_twice(
+        first: JudgeVerdict,
+        mark: impl Fn(&FleetState, i64),
+        second: JudgeVerdict,
+        between: impl Fn(&FleetState, i64) + Send + Sync + 'static,
+    ) -> (Item, Item, Figures) {
         const FACTS: &[&str] = &[
             capability::PEEK,
             capability::REPLY,
@@ -4129,6 +4145,7 @@ mod tests {
         });
         run(&mut Supervisor::new(a(&state).clone()), &state).await;
         let was = open(&state)[0].clone();
+        mark(&state, was.id);
         tokio::time::sleep(Duration::from_millis(3)).await;
         let mut sup = Supervisor::new(a(&state).clone());
         run(&mut sup, &state).await;
@@ -4137,7 +4154,8 @@ mod tests {
         assert!(f.replies().is_empty(), "nothing is sent at shadow");
         let mut is = open(&state);
         assert_eq!(is.len(), 1);
-        (was, is.remove(0))
+        let figures = a(&state).store().figures("default", "o/shop", 0).unwrap();
+        (was, is.remove(0), figures)
     }
 
     /// Held before facts were written, for want of a picture; `suggests` "Region B" on `basis`.
@@ -4328,6 +4346,144 @@ mod tests {
             let kept = (basis == "precedent").then_some("Region B");
             assert_eq!(is.brief.unwrap().recommend_reply.as_deref(), kept);
             assert_eq!(is.reply.as_deref(), kept);
+        }
+    }
+
+    /// The owner's own mark on what it would have replied counts whatever a later look says, also
+    /// when they give it while that look runs, and when that look files the stall anew.
+    #[tokio::test]
+    async fn a_mark_of_the_owners_counts_after_a_second_look() {
+        // As `safe` would have sent it, and as only autopilot would.
+        let first = |safe: bool| {
+            let mut v = verdict(Verdict::Reply, Confidence::High, Some("Region B"));
+            if safe {
+                v = JudgeVerdict {
+                    reply: Some("Region B".into()),
+                    ..cited()
+                };
+            }
+            v.brief.summary = Some("The map is in.".into());
+            v.brief.recommend_action = Some("reply".into());
+            v.brief.recommend_reply = Some("Region B".into());
+            v.brief.recommend_basis = Some("precedent".into());
+            v
+        };
+        let stricter = |v: JudgeVerdict| JudgeVerdict {
+            reversible: false,
+            ..v
+        };
+        let looks = [
+            ("held", second_look(Verdict::Hold), true),
+            ("left", second_look(Verdict::Leave), true),
+            ("filed anew", stricter(second_look(Verdict::Hold)), false),
+        ];
+        let marks = [
+            (Outcome::Matched, Some(false)),
+            (Outcome::Differed, None),
+            (Outcome::Differed, Some(true)),
+        ];
+        for (name, second, same) in looks {
+            for (outcome, always) in marks {
+                for (safe, during) in [(false, false), (true, false), (true, true)] {
+                    let what = format!("{name}, {outcome:?}, safe {safe}, during {during}");
+                    let mark = move |state: &FleetState, id: i64| {
+                        let st = a(state).store();
+                        st.set_judged_by_owner(id, outcome, always).unwrap();
+                    };
+                    let (was, is, figures) = marked_and_looked_at_twice(
+                        first(safe),
+                        move |state, id| {
+                            if !during {
+                                mark(state, id);
+                            }
+                        },
+                        second.clone(),
+                        move |state, id| {
+                            if during {
+                                mark(state, id);
+                            }
+                        },
+                    )
+                    .await;
+                    assert_eq!(was.safe_would_send, Some(safe), "{what}");
+                    let n = |yes: bool| u32::from(yes);
+                    let matched = outcome == Outcome::Matched;
+                    let want = (
+                        n(matched),
+                        n(!matched),
+                        n(safe && matched),
+                        n(safe && !matched),
+                    );
+                    let have = (
+                        figures.shadow_matched,
+                        figures.shadow_differed,
+                        figures.safe_matched,
+                        figures.safe_differed,
+                    );
+                    assert_eq!(have, want, "{what}");
+                    assert_eq!(is.id == was.id, same, "{what}");
+                    if same {
+                        assert_eq!(is.kind, ItemKind::WouldReply, "{what}");
+                        assert_eq!(is.safe_would_send, Some(safe), "{what}");
+                        assert_eq!((is.reply, is.reason), (was.reply, was.reason), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A merge may rest on a rule or a past answer, never on a rule that code did not find.
+    #[tokio::test]
+    async fn a_merge_on_a_rule_nobody_found_is_not_suggested() {
+        for (basis, grounds, suggested) in [
+            ("rule", Some(a_rule()), true),
+            ("rule", None, false),
+            ("precedent", None, true),
+            ("guess", None, false),
+        ] {
+            let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+            v.owner_question = Some("Merge #12?".into());
+            v.suggested_answers = vec!["Merge it".into(), "Leave it open".into()];
+            v.grounds = grounds;
+            v.precedent = (basis == "precedent").then(|| "You merged one like it.".into());
+            v.brief.recommend_action = Some("reply".into());
+            v.brief.recommend_reply = Some("Merge it".into());
+            v.brief.recommend_basis = Some(basis.into());
+            let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+            let b = items[0].brief.as_ref().unwrap();
+            let says = b.recommend_action.as_deref() == Some("reply");
+            assert_eq!(says, suggested, "{basis}: {b:?}");
+        }
+    }
+
+    /// Raised to a level that asks by itself: what an earlier look found missing still holds the
+    /// item and is the owner's to ask for, but the assistant asks only for what its latest look
+    /// named.
+    #[tokio::test]
+    async fn the_assistant_asks_only_for_what_its_latest_look_named() {
+        for (named, sent) in [(vec![], 0), (vec![Missing::Why], 1)] {
+            for says in [Verdict::Hold, Verdict::Reply] {
+                let mut t = Asking::new(Level::Shadow);
+                t.run().await;
+                assert_eq!(t.item().1, Some(AskState::Offered));
+                t.desk.lock().unwrap().verdict = JudgeVerdict {
+                    missing: named.clone(),
+                    ..verdict(says, Confidence::High, Some("Region B"))
+                };
+                level(&t.state, "default", "o/shop", Level::Safe, Care::Normal);
+                t.run().await;
+                assert_eq!(t.fake.judges().len(), 2);
+                let texts: Vec<String> = t.fake.replies().into_iter().map(|(_, x)| x).collect();
+                let want: Vec<String> = ask::message(&named).into_iter().collect();
+                assert_eq!((texts.len(), &texts), (sent, &want), "{says:?}");
+                let (item, ask) = t.item();
+                assert_eq!(item.kind, ItemKind::Held);
+                if sent == 0 {
+                    assert_eq!(ask, Some(AskState::Offered), "the owner's to send");
+                    let owed = item.ask.unwrap().missing;
+                    assert_eq!(owed, [Missing::Picture, Missing::Tested]);
+                }
+            }
         }
     }
 

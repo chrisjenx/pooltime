@@ -1147,7 +1147,8 @@ impl AssistantStore {
     /// Open item `id` has `brief` now (kept only for a profile that stores text), and its session
     /// owes the owner `owes`: what was missing before stays when that names nothing, and an ask
     /// that was made always. `held`: why a new look holds or leaves it, and how sure it was; one
-    /// that would have been replied to is then no longer that. Returns whether it was still open.
+    /// that would have been replied to is then no longer that, unless it has an outcome: the owner's
+    /// mark on it counts. Returns whether it was still open.
     pub fn set_brief(
         &self,
         id: i64,
@@ -1163,7 +1164,7 @@ impl AssistantStore {
         if item.asked_at().is_none() {
             item.ask = owes.cloned().or(item.ask);
         }
-        if item.kind == ItemKind::WouldReply {
+        if item.kind == ItemKind::WouldReply && item.outcome.is_none() {
             item.kind = ItemKind::WouldHold;
             item.safe_would_send = None;
             item.reason = held.0.to_owned();

@@ -2370,7 +2370,8 @@ those missing from a stall it holds for you, the assistant can ask the session f
   wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
   no approval.
 - **At `shadow` nothing is sent**: `pooltime view assistant` says what it would ask for, and
-  `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself.
+  `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
+  question named; what only an earlier look found missing still holds the item, and is yours to ask for.
 - Once per question: not again until you have written in that session yourself, by the command neither.
 - Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
   are driving or have open in a terminal, and never when the session has moved on. The command is refused there too.
@@ -2909,7 +2910,8 @@ the new facts; but not when the new look says that it is always yours, can't be 
 to look at first: then the item is filed anew, as that look has it, also when that look would leave it, and
 so it is when that look has a reply with grounds. What the session still owes you (a picture, say) stays as long as
 its question does, unless the new look names something else, and an item whose session was asked for it is not read again. A reply
-the assistant would have sent, which the new look holds or leaves, no longer counts for a raise. When it finds nothing left to do, the item says that. Raising the level while such a
+the assistant would have sent, which the new look holds or leaves, no longer counts for a raise, unless you marked it
+right or wrong (`k`, `w`): your mark counts. When it finds nothing left to do, the item says that. Raising the level while such a
 look runs can send its reply, as any raise from `shadow` can.
 
 **Mixed versions.** A guess travels as its own action, which an older server or view doesn't know:
