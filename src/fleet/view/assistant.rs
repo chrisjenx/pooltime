@@ -1335,7 +1335,7 @@ fn care_sentence(c: Care) -> &'static str {
         }
         Care::Normal => "normal: I only answer from your rules or your own words, never a guess.",
         Care::Relaxed => {
-            "relaxed: as normal, and your rules also cover risky-sounding steps, never a merge."
+            "relaxed: as normal, but rules also cover risky-sounding steps, never a merge."
         }
     }
 }
