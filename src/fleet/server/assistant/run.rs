@@ -64,6 +64,9 @@ const BUDGET_RETRY: Duration = Duration::ZERO;
 /// is that reply (the send is noted once the machine confirms it). Never after the send: that is
 /// the owner typing.
 const SENT_SLACK_MS: u64 = 10_000;
+/// Between two items that are read again only for their facts, so an upgrade spends its runs a few
+/// at a time and a new stall never waits behind them.
+const FACTS_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The gate key of a working session (its buried-ask scans).
 const WORKING: &str = "working";
 
@@ -167,6 +170,8 @@ pub(super) struct Row {
     peeks: bool,
     /// Its machine answers judge runs.
     judges: bool,
+    /// Its judge writes facts.
+    facts: bool,
 }
 
 /// What a pass reads up front: the fleet, the settings and the open items.
@@ -195,6 +200,15 @@ impl Survey {
             .cloned()
             .collect()
     }
+}
+
+/// An open item's own record of the stall `fp`, judged at `level`, where nothing is sent.
+fn judged_before(i: &Item, fp: &str, level: Level) -> bool {
+    about_a_stall(i.kind)
+        && i.fingerprint == fp
+        && i.decision_key.is_some()
+        && i.level == level
+        && !level.sends()
 }
 
 /// An item about a stall that is still there or not: held, would-hold and would-reply (a sent
@@ -302,6 +316,8 @@ pub(crate) struct Supervisor {
     /// When this loop started (Unix ms), and the stalls it looked at again for a brief.
     started_at: u64,
     rebriefed: HashSet<String>,
+    /// When an item was last read again for its facts ([`Supervisor::without_facts`]).
+    faced: Option<Instant>,
     last_daily: Option<Instant>,
     /// Where each project stands, and the runs that write it.
     summaries: Summaries,
@@ -321,6 +337,7 @@ impl Supervisor {
             levels: HashMap::new(),
             started_at: now_ms(),
             rebriefed: HashSet::new(),
+            faced: None,
             last_daily: None,
             summaries: Summaries::default(),
         }
@@ -504,7 +521,8 @@ impl Supervisor {
     /// below `shadow`). A raise from `shadow` made while the loop was down is not seen.
     ///
     /// Once after a start, an item judged before the judge wrote briefs is looked at again too
-    /// ([`Supervisor::without_brief`]).
+    /// ([`Supervisor::without_brief`]), and one judged before it wrote facts, one item at a time
+    /// ([`Supervisor::without_facts`]).
     async fn look_again(&mut self, survey: &Survey) {
         let paused = survey.lookup.paused();
         let mut fps = Vec::new();
@@ -518,9 +536,20 @@ impl Supervisor {
                 continue;
             }
             let bare = self.without_brief(survey, row);
-            let bare = self.not_reread(bare).await;
+            let mut bare = self.not_reread(bare, "brief").await;
+            if bare.is_empty() {
+                // Not under the pause: lifted while the judge runs, it could end in a reply.
+                let old = self.without_facts(survey, row).filter(|_| !paused);
+                if let Some(fp) = old {
+                    self.rebriefed.insert(fp.clone());
+                    bare = self.not_reread(vec![fp], "facts").await;
+                    if !bare.is_empty() {
+                        self.faced = Some(Instant::now());
+                    }
+                }
+            }
             if !bare.is_empty() {
-                tracing::info!(session = %sid, items = bare.len(), "assistant: no brief; looking again");
+                tracing::info!(session = %sid, items = bare.len(), "assistant: no brief or no facts; looking again");
                 fps.extend(bare);
                 self.done.remove(sid);
                 self.scanned.remove(sid);
@@ -598,10 +627,10 @@ impl Supervisor {
         }
     }
 
-    /// Those of `fps` not looked at again for a brief before, in this run or an earlier one; they
-    /// are marked now. One the judge then leaves as it is keeps no brief, and is not read again
-    /// at every start.
-    async fn not_reread(&self, fps: Vec<String>) -> Vec<String> {
+    /// Those of `fps` not looked at again for `what` they lack (a brief, facts) before, in this run
+    /// or an earlier one; they are marked now. One the judge then leaves as it is keeps no brief,
+    /// and is not read again at every start.
+    async fn not_reread(&self, fps: Vec<String>, what: &'static str) -> Vec<String> {
         if fps.is_empty() {
             return fps;
         }
@@ -609,7 +638,7 @@ impl Supervisor {
         let left = db(&self.a, move |st| {
             let mut left = Vec::new();
             for fp in fps {
-                let mark = format!("brief:{fp}");
+                let mark = format!("{what}:{fp}");
                 if !st.seen(&mark)? {
                     st.mark_seen(&mark, now)?;
                     left.push(fp);
@@ -634,13 +663,7 @@ impl Supervisor {
         let sid = &row.session.info.session_id;
         let mut out = Vec::new();
         for i in survey.open.iter().filter(|i| i.session_id == *sid) {
-            let bare = about_a_stall(i.kind)
-                && i.text_stored
-                && !i.level.sends()
-                && i.level.judges()
-                && i.decision_key.is_some()
-                && i.judged() < self.started_at
-                && i.brief.as_ref().is_none_or(ItemBrief::unread);
+            let bare = self.older_than_start(i) && i.brief.as_ref().is_none_or(ItemBrief::unread);
             if bare && self.rebriefed.insert(i.fingerprint.clone()) {
                 out.push(i.fingerprint.clone());
             }
@@ -680,6 +703,72 @@ impl Supervisor {
             )
             .await;
         }
+    }
+
+    /// One open item of `row`'s session that was judged before this start, by a judge that wrote no
+    /// facts, when its agent's writes them now and [`FACTS_EVERY`] has passed since the last one.
+    /// Never at a level that sends, as with [`Supervisor::without_brief`].
+    fn without_facts(&self, survey: &Survey, row: &Row) -> Option<String> {
+        let soon = self.faced.is_some_and(|t| t.elapsed() < FACTS_EVERY);
+        if soon || row.level.sends() || !row.judges || !row.facts {
+            return None;
+        }
+        let sid = &row.session.info.session_id;
+        let old = survey.open.iter().find(|i| {
+            i.session_id == *sid
+                && self.older_than_start(i)
+                && !self.rebriefed.contains(&i.fingerprint)
+                && (i.brief.as_ref()).is_some_and(|b| !b.unread() && b.facts.is_empty())
+        });
+        old.map(|i| i.fingerprint.clone())
+    }
+
+    /// Whether `i` was judged before this start, where nothing is sent, and has its text. Not one
+    /// whose session was asked for something: a new look would forget that it was.
+    fn older_than_start(&self, i: &Item) -> bool {
+        about_a_stall(i.kind)
+            && i.asked_at().is_none()
+            && i.text_stored
+            && !i.level.sends()
+            && i.level.judges()
+            && i.decision_key.is_some()
+            && i.judged() < self.started_at
+    }
+
+    /// Those of `open` that wait to be read again, for the brief or the facts they lack: as
+    /// [`Supervisor::look_again`] will, and none that was tried before.
+    async fn to_reread(&self, survey: &Survey, open: &[Item]) -> BTreeSet<i64> {
+        let mut waits: Vec<(i64, String)> = Vec::new();
+        for i in open.iter().filter(|i| self.older_than_start(i)) {
+            let row = survey.rows.iter().find(|r| {
+                let reads = r.judges && !r.driving && r.level.judges() && !r.level.sends();
+                reads && r.session.info.session_id == i.session_id
+            });
+            let Some(row) = row.filter(|_| !self.rebriefed.contains(&i.fingerprint)) else {
+                continue;
+            };
+            let what = match &i.brief {
+                None => "brief",
+                Some(b) if b.unread() => "brief",
+                Some(b) if b.facts.is_empty() && row.facts && !survey.lookup.paused() => "facts",
+                Some(_) => continue,
+            };
+            waits.push((i.id, format!("{what}:{}", i.fingerprint)));
+        }
+        if waits.is_empty() {
+            return BTreeSet::new();
+        }
+        db(&self.a, move |st| {
+            let mut left = BTreeSet::new();
+            for (id, mark) in waits {
+                if !st.seen(&mark)? {
+                    left.insert(id);
+                }
+            }
+            Ok(left)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Claim the generic needs-input push of every session at `safe` or above, from the first
@@ -829,6 +918,7 @@ impl Supervisor {
                 driving: driving.contains(&s.info.session_id),
                 peeks: caps(&s.machine, capability::PEEK),
                 judges: caps(&s.machine, capability::JUDGE),
+                facts: caps(&s.machine, capability::JUDGE_FACTS),
                 session: s.clone(),
                 policy,
                 level,
@@ -882,6 +972,11 @@ impl Supervisor {
         let waiting: BTreeSet<(&str, &str)> = open
             .iter()
             .filter(|i| i.waits())
+            // What the assistant would leave as it is needs nobody.
+            .filter(|i| {
+                let brief = self.a.with_text((*i).clone()).brief;
+                !brief.is_some_and(|b| b.leaves())
+            })
             .map(|i| (i.profile.as_str(), i.session_id.as_str()))
             .collect();
         let mut needs_you: BTreeMap<String, u32> = BTreeMap::new();
@@ -894,7 +989,9 @@ impl Supervisor {
             .filter(|r| r.level.judges())
             .map(|r| (r.session.info.session_id.clone(), r.level))
             .collect();
-        if self.a.publish(needs_you, levels, survey.lookup.paused()) || closed > 0 {
+        let rereads = self.to_reread(survey, &open).await;
+        let paused = survey.lookup.paused();
+        if self.a.publish(needs_you, levels, paused, rereads) || closed > 0 {
             state.bump();
         }
     }
@@ -1209,6 +1306,10 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         }
         Err(Fail::Why(why)) => {
             tracing::info!(session = job.sid(), why = %why, "assistant: couldn't judge");
+            // Read again for what an older judge didn't write: that it failed takes nothing away.
+            if rec.stands(job.level).await {
+                return End::Settled;
+            }
             rec.couldnt(&format!("couldn't judge: {why}"), job.level, job.care)
                 .await;
             return End::Settled;
@@ -1698,6 +1799,10 @@ impl Recorder<'_> {
             reply,
             reason: v.map_or("", |v| v.reason.as_str()),
             reversible: v.is_none_or(|v| v.reversible),
+            cited: v.is_some_and(|v| {
+                let found = v.precedent.as_deref().unwrap_or_default();
+                !found.trim().is_empty()
+            }),
         })
     }
 
@@ -1709,6 +1814,91 @@ impl Recorder<'_> {
     /// Held without a verdict (`reason` is fixed text).
     async fn couldnt(&self, reason: &str, level: Level, care: Care) {
         self.record(self.plain(level, care, reason)).await;
+    }
+
+    /// Whether this stall was judged before at `level`, where nothing is sent, and is still open.
+    /// It then stays as it was and counts as seen.
+    async fn stands(&self, level: Level) -> bool {
+        let (sid, fp, now) = (self.job.sid().to_string(), self.fp.clone(), now_ms());
+        db(self.a, move |st| {
+            let open = st.open_items_for_session(&sid)?;
+            let stands = open.iter().any(|i| judged_before(i, &fp, level));
+            if stands {
+                st.mark_seen(&fp, now)?;
+            }
+            Ok(stands)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// The suggestion of the owner's own (a rule, a past answer) that this stall's open item has
+    /// is not lost to a run that found none: the item stays, with what is going on from `new`.
+    /// Whether it did. Never where that run, of verdict `v`, is `stricter`. `owes`: what the
+    /// session still owes the owner, by `v`.
+    async fn keeps_grounded(
+        &self,
+        level: Level,
+        v: &JudgeVerdict,
+        new: &ItemBrief,
+        owes: Option<&SessionAsk>,
+    ) -> bool {
+        !self.stricter(v) && !new.suggests_grounded() && self.rebrief(level, new, owes, true).await
+    }
+
+    /// Whether `v` leaves no room for an answer given before it: it is always the owner's, can't
+    /// be undone, or has something to look at first.
+    fn stricter(&self, v: &JudgeVerdict) -> bool {
+        let look = v.brief.look_first.as_deref();
+        v.ask_type.always_ask()
+            || self.stall == StallKind::Permission
+            || !v.reversible
+            || look.is_some_and(|l| !l.trim().is_empty())
+    }
+
+    /// Put `new` in this stall's item as judged before ([`judged_before`]: only where nothing is
+    /// sent), for a look that is no `stricter`. One with a grounded suggestion keeps it and only
+    /// gets what is going on; `only`: no other is touched. What the session owes is `owes` now.
+    async fn rebrief(
+        &self,
+        level: Level,
+        new: &ItemBrief,
+        owes: Option<&SessionAsk>,
+        only: bool,
+    ) -> bool {
+        let (sid, fp, now) = (self.job.sid().to_string(), self.fp.clone(), now_ms());
+        let (new, owes) = (new.clone(), owes.cloned());
+        let kept = db(self.a, move |st| {
+            let open = st.open_items_for_session(&sid)?;
+            let old = open
+                .into_iter()
+                .find(|i| judged_before(i, &fp, level) && i.text_stored);
+            let Some(old) = old else {
+                return Ok(false);
+            };
+            let owes = owes.filter(|_| !old.to_check);
+            let id = old.id;
+            let brief = match old.brief.filter(ItemBrief::suggests_grounded) {
+                Some(mut b) => {
+                    b.told_by(new);
+                    b
+                }
+                None if only => return Ok(false),
+                None => new,
+            };
+            let kept = st.set_brief(id, &brief, owes.as_ref())?;
+            if kept {
+                st.mark_seen(&fp, now)?;
+            }
+            Ok(kept)
+        })
+        .await
+        .unwrap_or(false);
+        if kept {
+            self.a.changed();
+            self.state.bump();
+        }
+        kept
     }
 
     /// Held without a verdict for now (`reason` is fixed text), once per stall, and not marked
@@ -1768,10 +1958,19 @@ impl Recorder<'_> {
             }
         }
         let mut brief = self.brief_of(judged, held, Some(v), &suggested, own.as_deref());
+        let owes = held.then(|| self.owes(v, asked_at)).flatten();
         if let Some(b) = brief.as_mut().filter(|_| kind == ItemKind::WouldReply) {
             // A would-reply recommends the reply it would have sent, word for word: the one
             // that passed the screen.
             b.recommend_reply.clone_from(&reply);
+        }
+        if let Some(b) = &brief {
+            // Nothing that was sent comes here: an item where replies go out never stands. One that
+            // would have been has its grounds, found by code: better than what the item had.
+            let proven = kind == ItemKind::WouldReply;
+            if !proven && self.keeps_grounded(level, v, b, owes.as_ref()).await {
+                return None;
+            }
         }
         // Filed as the assistant's reply only when it is one: sent, let through, or held with
         // something of the owner's under it. A guess is the brief's alone, or nowhere.
@@ -1799,18 +1998,24 @@ impl Recorder<'_> {
             safe_would_send,
             brief,
             reply,
-            ask: (held && !v.missing.is_empty()).then(|| SessionAsk {
-                missing: v.missing.clone(),
-                state: match asked_at {
-                    Some(_) => AskState::Waiting,
-                    None if self.askable => AskState::Offered,
-                    None => AskState::Barred,
-                },
-                at: asked_at,
-            }),
+            ask: owes,
             ..self.plain(level, care, "")
         })
         .await
+    }
+
+    /// What the session owes the owner before they decide, by `v`; `asked_at`: it is being asked
+    /// for it from then.
+    fn owes(&self, v: &JudgeVerdict, asked_at: Option<u64>) -> Option<SessionAsk> {
+        (!v.missing.is_empty()).then(|| SessionAsk {
+            missing: v.missing.clone(),
+            state: match asked_at {
+                Some(_) => AskState::Waiting,
+                None if self.askable => AskState::Offered,
+                None => AskState::Barred,
+            },
+            at: asked_at,
+        })
     }
 
     /// What loose ends still ask the owner, when the judge wrote it anywhere but in
@@ -1890,10 +2095,22 @@ impl Recorder<'_> {
                 };
                 self.judged(v, filed).await;
             }
+            Action::Nothing if self.stricter(v) && self.stands(level).await => {
+                // The item stays, but not as it was: the new look is stricter, and is filed whole.
+                let filed = Filed::new(ItemKind::WouldHold, level, care, v.reason.clone());
+                let reply = v.reply.clone();
+                self.judged(v, Filed { reply, ..filed }).await;
+            }
             Action::Nothing => {
                 // Looked at again after a raise: the item stays (what it is about is still
                 // there), at the new level and with why it is left, so the look shows.
                 self.relevel(level, &v.reason, self.loose_ask(v)).await;
+                // And says what is going on now, not what the look before said.
+                let suggested = &v.suggested_answers;
+                let brief = self.brief_of(v.brief.clone(), true, Some(v), suggested, None);
+                if let Some(b) = brief.filter(|b| !b.unread()) {
+                    self.rebrief(level, &b, None, false).await;
+                }
                 self.note("left", format!("Nothing to do: {}", v.reason), true)
                     .await;
             }
@@ -2388,9 +2605,9 @@ mod tests {
     use crate::fleet::ask::Missing;
     use crate::fleet::grounds::{self, Grounds};
     use crate::fleet::proto::{
-        capability, Activity, ActivityKind, AskType, Command, CommandResult, Confidence,
-        FleetSession, JudgeVerdict, MachineReport, ProfileInfo, SessionInfo, SessionSetting,
-        SessionState, StallKind, Verdict,
+        capability, Activity, ActivityKind, AskType, BriefFact, Command, CommandResult, Confidence,
+        FactState, FleetSession, JudgeVerdict, MachineReport, ProfileInfo, SessionInfo,
+        SessionSetting, SessionState, StallKind, Verdict,
     };
     use crate::fleet::server::assistant::claims::Claim;
     use crate::fleet::server::assistant::grounds::Proof;
@@ -2960,8 +3177,9 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn nothing_in_the_brief_changes_what_is_sent_at_any_level() {
+    /// Every verdict at `lvl` and each care, without a brief and with each: what is sent and what
+    /// is filed is the same. Returns how many replies went out.
+    async fn no_brief_changes_what_is_sent_at(lvl: Level) -> usize {
         let guess = ItemBrief {
             recommend_action: Some("reply".into()),
             recommend_reply: Some("Region A".into()),
@@ -2980,6 +3198,21 @@ mod tests {
                 parts: guessed_parts(),
                 ..ItemBrief::default()
             },
+            // Facts that name every kind of act, and a summary of them, as an agent sends it.
+            {
+                let texts = ["The deploy is next", "The old table is deleted on yes"];
+                let mut b = ItemBrief {
+                    facts: texts
+                        .map(|t| BriefFact {
+                            state: FactState::Blocked,
+                            text: t.into(),
+                        })
+                        .to_vec(),
+                    ..guess.clone()
+                };
+                b.sum_up();
+                b
+            },
             guess,
         ];
         let verdicts = [
@@ -2994,35 +3227,77 @@ mod tests {
             cited(),
         ];
         let mut sent = 0;
-        for lvl in [Level::Shadow, Level::Safe, Level::Autopilot] {
-            for care in [Care::Strict, Care::Normal, Care::Relaxed] {
-                for v in &verdicts {
-                    let (plain, items) = judged_at(lvl, care, v).await;
-                    sent += plain.len();
-                    for b in &briefs {
-                        let v = JudgeVerdict {
-                            brief: b.clone(),
-                            ..v.clone()
-                        };
-                        let (replies, with) = judged_at(lvl, care, &v).await;
-                        assert_eq!(replies, plain, "{lvl:?} {care:?} {v:?}");
-                        let facts = |i: &[Item]| -> Vec<_> {
-                            i.iter()
-                                .map(|i| {
-                                    (
-                                        (i.kind, i.reply.clone(), i.confidence, i.always_ask),
-                                        (i.precedent.clone(), i.reason.clone()),
-                                        (i.safe_would_send, i.decision_key.clone()),
-                                    )
-                                })
-                                .collect()
-                        };
-                        assert_eq!(facts(&with), facts(&items), "{lvl:?} {care:?}");
-                    }
+        for care in [Care::Strict, Care::Normal, Care::Relaxed] {
+            // A session for each, all judged in one pass.
+            let mut cases = Vec::new();
+            for v in &verdicts {
+                cases.push(v.clone());
+                cases.extend(briefs.iter().map(|b| JudgeVerdict {
+                    brief: b.clone(),
+                    ..v.clone()
+                }));
+            }
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", lvl, care);
+            let sid = |n: usize| format!("s{n}");
+            let sessions = (0..cases.len())
+                .map(|n| blocked(&sid(n), "default", "o/shop", "Which region?"))
+                .collect();
+            report_default(&state, sessions);
+            let of = cases.clone();
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { session_id, .. } => {
+                    judged(of[session_id[1..].parse::<usize>().unwrap()].clone())
                 }
+                _ => ok(),
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            assert_eq!(f.judges().len(), cases.len());
+            let (replies, items) = (f.replies(), open(&state));
+            sent += replies.len();
+            let of = |n: usize| {
+                let texts: Vec<_> = (replies.iter())
+                    .filter(|(s, _)| *s == sid(n))
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let items: Vec<_> = (items.iter())
+                    .filter(|i| i.session_id == sid(n))
+                    .map(|i| {
+                        (
+                            (i.kind, i.reply.clone(), i.confidence, i.always_ask),
+                            (i.precedent.clone(), i.reason.clone()),
+                            (i.safe_would_send, i.decision_key.clone()),
+                        )
+                    })
+                    .collect();
+                (texts, items)
+            };
+            for (n, case) in cases.iter().enumerate() {
+                let plain = n - n % (briefs.len() + 1);
+                let what = format!("{lvl:?} {care:?} {case:?}");
+                assert_eq!(of(n), of(plain), "{what}");
+                assert!(!of(n).0.is_empty() || !of(n).1.is_empty(), "{what}");
             }
         }
-        assert!(sent > 0, "some of them do go out");
+        sent
+    }
+
+    #[tokio::test]
+    async fn nothing_in_the_brief_changes_what_is_sent_at_shadow() {
+        assert_eq!(no_brief_changes_what_is_sent_at(Level::Shadow).await, 0);
+    }
+
+    #[tokio::test]
+    async fn nothing_in_the_brief_changes_what_is_sent_at_safe() {
+        assert!(no_brief_changes_what_is_sent_at(Level::Safe).await > 0);
+    }
+
+    #[tokio::test]
+    async fn nothing_in_the_brief_changes_what_is_sent_at_autopilot() {
+        assert!(no_brief_changes_what_is_sent_at(Level::Autopilot).await > 0);
     }
 
     /// What is cut from a text before it is shown or sent is never cut from what is decided on:
@@ -3435,6 +3710,516 @@ mod tests {
             assert_eq!(f.judges().len(), 1 + usize::from(starts > 0));
         }
         assert_eq!(open(&state).len(), 1);
+    }
+
+    /// What was judged before the judge wrote facts is read again for them: once ever, one item at
+    /// a time, only where nothing can be sent and the agent's judge writes them now.
+    #[tokio::test]
+    async fn an_open_item_without_facts_is_read_again_once() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let tell = |caps: &[&str]| {
+            let s = ["s1", "s2"].map(|s| blocked(s, "default", "o/shop", "Which region?"));
+            report(
+                &state,
+                "m1",
+                caps,
+                vec![profile("default", true)],
+                s.to_vec(),
+            );
+        };
+        tell(ALL);
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } => {
+                let mut v = verdict(Verdict::Reply, Confidence::High, Some("Region B"));
+                v.rule_cited = true;
+                v.brief.summary = Some("The map is in.".into());
+                v.brief.recommend_action = Some("reply".into());
+                judged(v)
+            }
+            _ => ok(),
+        });
+        let start = || async {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            sup
+        };
+        start().await;
+        assert_eq!(f.judges().len(), 2);
+        let waits = || a(&state).rereads().len();
+        assert_eq!(waits(), 0);
+        // An agent whose judge writes none: nothing to gain, and the one time isn't spent.
+        start().await;
+        assert_eq!((f.judges().len(), waits()), (2, 0));
+        tell(FACTS);
+        // Not under the pause, nor at a level that sends.
+        a(&state).store().set_paused(true).unwrap();
+        start().await;
+        assert_eq!(waits(), 0);
+        a(&state).store().set_paused(false).unwrap();
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        start().await;
+        assert_eq!((f.judges().len(), waits()), (2, 0));
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        // One, and the other after a while.
+        let mut sup = start().await;
+        assert_eq!(
+            (f.judges().len(), waits()),
+            (3, 1),
+            "the other waits for it"
+        );
+        run(&mut sup, &state).await;
+        assert_eq!((f.judges().len(), waits()), (3, 1));
+        let left = *a(&state).rereads().iter().next().unwrap();
+        assert!(open(&state).iter().any(|i| i.id == left));
+        sup.faced = None;
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!((f.judges().len(), waits()), (4, 0));
+        // Both still have none (this judge wrote none): never again.
+        for _ in 0..3 {
+            start().await;
+            assert_eq!(waits(), 0, "tried already");
+        }
+        assert_eq!(f.judges().len(), 4);
+        assert!(f.replies().is_empty(), "nothing is sent for it");
+        assert_eq!(open(&state).len(), 2);
+    }
+
+    /// `failing` is what the second and later judge runs answer: a look again that fails changes
+    /// nothing. The item is as it was, and the stall is not tried once more.
+    #[tokio::test]
+    async fn a_look_again_that_fails_leaves_the_item_as_it_was() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        let failed = CommandResult {
+            ok: false,
+            error: Some("no".into()),
+            ..CommandResult::default()
+        };
+        // For its facts, and for the whole brief.
+        for (brief, failing) in [(true, failed.clone()), (false, failed), (true, ok())] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            let who = vec![profile("default", true)];
+            report(&state, "m1", FACTS, who, vec![s]);
+            let runs = AtomicUsize::new(0);
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } if runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    let mut v = verdict(Verdict::Reply, Confidence::High, Some("Region B"));
+                    if brief {
+                        v.brief.summary = Some("The map is in.".into());
+                        v.brief.recommend_action = Some("reply".into());
+                    }
+                    judged(v)
+                }
+                Command::Judge { .. } => failing.clone(),
+                _ => ok(),
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let was = open(&state);
+            assert_eq!(was[0].kind, ItemKind::WouldReply);
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+                let mut sup = Supervisor::new(a(&state).clone());
+                run(&mut sup, &state).await;
+                run(&mut sup, &state).await;
+                assert_eq!(f.judges().len(), 2, "tried once");
+                let is = open(&state);
+                assert_eq!(is.len(), 1);
+                assert_eq!(
+                    (
+                        is[0].id,
+                        is[0].kind,
+                        &is[0].reply,
+                        &is[0].brief,
+                        &is[0].reason
+                    ),
+                    (
+                        was[0].id,
+                        was[0].kind,
+                        &was[0].reply,
+                        &was[0].brief,
+                        &was[0].reason
+                    )
+                );
+            }
+        }
+    }
+
+    /// What rests on the owner's own answer or rule stays when the item is read again for its
+    /// facts and that run finds no suggestion of its own: it gets the facts, and keeps the rest.
+    #[tokio::test]
+    async fn a_grounded_suggestion_is_not_lost_when_an_item_is_read_again() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        for (basis, kept) in [("precedent", true), ("guess", false)] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            let who = vec![profile("default", true)];
+            report(&state, "m1", FACTS, who, vec![s]);
+            let runs = AtomicUsize::new(0);
+            let _f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } => {
+                    let mut v = verdict(Verdict::Hold, Confidence::High, None);
+                    v.brief.needs = Some("Pick a region.".into());
+                    if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                        v.brief.summary = Some("The map is in.".into());
+                        v.brief.recommend_action = Some("reply".into());
+                        v.brief.recommend_reply = Some("Region B".into());
+                        v.brief.recommend_basis = Some(basis.into());
+                        v.brief.mark_guess();
+                    } else {
+                        v.brief.topic = Some("Region".into());
+                        v.brief.recommend_action = Some("none".into());
+                        v.brief.facts = vec![BriefFact {
+                            state: FactState::Done,
+                            text: "The map is in".into(),
+                        }];
+                    }
+                    judged(v)
+                }
+                _ => ok(),
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let was = open(&state)[0].clone();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            let is = open(&state);
+            assert_eq!(is.len(), 1);
+            let b = is[0].brief.as_ref().unwrap();
+            assert_eq!(b.facts.len(), 1, "{basis}");
+            assert_eq!(b.topic.as_deref(), Some("Region"));
+            let says = b.recommend_reply.as_deref();
+            assert_eq!(says, kept.then_some("Region B"), "{basis}");
+            assert_eq!(is[0].id == was.id, kept);
+        }
+    }
+
+    /// What a new look finds missing is said of the item that stays. A reply that would have been
+    /// sent, with grounds code found, takes its place. And one whose session was asked for
+    /// something is not read again: that it was asked would be forgotten.
+    #[tokio::test]
+    async fn an_item_read_again_knows_what_is_missing_and_what_was_asked() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        for case in ["missing", "proven", "asked"] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            let who = vec![profile("default", true)];
+            report(&state, "m1", FACTS, who, vec![s]);
+            let runs = AtomicUsize::new(0);
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } if runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+                    v.brief.summary = Some("The map is in.".into());
+                    v.brief.recommend_action = Some("reply".into());
+                    v.brief.recommend_reply = Some("Region B".into());
+                    v.brief.recommend_basis = Some("precedent".into());
+                    judged(v)
+                }
+                Command::Judge { .. } if case == "proven" => {
+                    let mut v = verdict(Verdict::Reply, Confidence::High, Some("Region A"));
+                    v.brief.topic = Some("Region".into());
+                    judged(v)
+                }
+                Command::Judge { .. } => {
+                    let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+                    v.brief.topic = Some("Region".into());
+                    v.brief.recommend_action = Some("none".into());
+                    v.missing = vec![Missing::Picture];
+                    judged(v)
+                }
+                _ => ok(),
+            });
+            run(&mut Supervisor::new(a(&state).clone()), &state).await;
+            let was = open(&state)[0].clone();
+            assert_eq!(was.ask, None);
+            let asked = SessionAsk {
+                missing: vec![Missing::Why],
+                state: AskState::Unanswered,
+                at: Some(now_ms()),
+            };
+            if case == "asked" {
+                a(&state).store().set_ask(was.id, &asked).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            let is = open(&state);
+            assert_eq!(is.len(), 1, "{case}");
+            let is = &is[0];
+            let says = is.brief.as_ref().unwrap().recommend_reply.as_deref();
+            match case {
+                "missing" => {
+                    assert_eq!((is.id, says), (was.id, Some("Region B")));
+                    let owes = is.ask.as_ref().map(|a| a.missing.clone());
+                    assert_eq!(owes, Some(vec![Missing::Picture]));
+                }
+                "proven" => {
+                    assert_eq!(is.kind, ItemKind::WouldReply);
+                    assert_eq!(says, Some("Region A"));
+                }
+                _ => {
+                    assert_eq!((f.judges().len(), is.id), (1, was.id));
+                    assert_eq!(is.ask.as_ref(), Some(&asked));
+                }
+            }
+            assert!(f.replies().is_empty(), "nothing is sent for it");
+        }
+    }
+
+    /// A new look that is stricter is filed as it is, though it suggests nothing: an old answer
+    /// never stands beside what only the new look knows.
+    #[tokio::test]
+    async fn a_stricter_look_again_never_keeps_the_old_suggestion() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        type Look = fn(&mut JudgeVerdict);
+        let looks: [(&str, bool, Look); 6] = [
+            ("same", true, |_| {}),
+            ("left", true, |v| v.verdict = Verdict::Leave),
+            ("always asked", false, |v| v.ask_type = AskType::Destructive),
+            ("for good", false, |v| v.reversible = false),
+            ("look first", false, |v| {
+                v.brief.look_first = Some("the new map".into());
+            }),
+            ("left, for good", false, |v| {
+                v.verdict = Verdict::Leave;
+                v.reversible = false;
+            }),
+        ];
+        for (name, kept, stricter) in looks {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            let who = vec![profile("default", true)];
+            report(&state, "m1", FACTS, who, vec![s]);
+            let runs = AtomicUsize::new(0);
+            let _f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } => {
+                    let mut v = verdict(Verdict::Hold, Confidence::High, None);
+                    v.brief.needs = Some("Pick a region.".into());
+                    if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                        v.brief.summary = Some("The map is in.".into());
+                        v.brief.recommend_action = Some("reply".into());
+                        v.brief.recommend_reply = Some("Region B".into());
+                        v.brief.recommend_basis = Some("precedent".into());
+                    } else {
+                        v.brief.recommend_action = Some("none".into());
+                        v.brief.facts = vec![BriefFact {
+                            state: FactState::Done,
+                            text: "The map is in".into(),
+                        }];
+                        stricter(&mut v);
+                    }
+                    judged(v)
+                }
+                _ => ok(),
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let first = open(&state)[0].id;
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            let is = open(&state);
+            assert_eq!(is.len(), 1, "{name}");
+            let b = is[0].brief.as_ref().unwrap();
+            assert_eq!(b.facts.len(), 1, "{name}");
+            let says = b.recommend_reply.as_deref();
+            assert_eq!(says, kept.then_some("Region B"), "{name}");
+            assert_eq!(is[0].always_ask, name == "always asked", "{name}");
+            // Filed whole, a `leave` too: nothing of the old verdict stands beside it.
+            let for_good = name.ends_with("for good");
+            assert_eq!(b.irreversible, for_good, "{name}");
+            let new = is[0].id != first;
+            assert_eq!(new, !kept, "{name}");
+            let look = (name == "look first").then_some("the new map");
+            assert_eq!(b.look_first.as_deref(), look);
+        }
+    }
+
+    /// Only the item's own stall, at its own level, and never where replies go out: there a held
+    /// item is filed anew, whatever it said before.
+    #[tokio::test]
+    async fn an_item_stands_only_for_its_own_stall_and_where_nothing_is_sent() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let s = blocked("s1", "default", "o/shop", "Which region?");
+        report(&state, "m1", ALL, vec![profile("default", true)], vec![s]);
+        let v = verdict(Verdict::Hold, Confidence::High, None);
+        let _f = fake(&state, "m1", answers(REGION, judged(v)));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let i = open(&state)[0].clone();
+        let fp = i.fingerprint.clone();
+        assert!(judged_before(&i, &fp, Level::Shadow));
+        assert!(!judged_before(&i, "another stall", Level::Shadow));
+        assert!(!judged_before(&i, &fp, Level::Safe), "filed lower");
+        for level in [Level::Safe, Level::Autopilot] {
+            let at = Item { level, ..i.clone() };
+            assert!(!judged_before(&at, &fp, level), "{level:?}");
+        }
+    }
+
+    /// Nothing to do any more: the item stays until its session moves, with what the new look says.
+    #[tokio::test]
+    async fn an_item_read_again_and_left_says_what_the_new_look_does() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        for grounded in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            let who = vec![profile("default", true)];
+            report(&state, "m1", FACTS, who, vec![s]);
+            let runs = AtomicUsize::new(0);
+            let _f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } if runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    let mut v = verdict(Verdict::Hold, Confidence::High, None);
+                    v.brief.summary = Some("The map is in.".into());
+                    v.brief.needs = Some("Pick a region, or wait for the map.".into());
+                    if grounded {
+                        v.brief.recommend_action = Some("reply".into());
+                        v.brief.recommend_reply = Some("Region B".into());
+                        v.brief.recommend_basis = Some("precedent".into());
+                    }
+                    judged(v)
+                }
+                Command::Judge { .. } => {
+                    let mut v = verdict(Verdict::Leave, Confidence::High, None);
+                    v.brief = serde_json::from_value(serde_json::json!({
+                        "topic": "Region", "needs": "Nothing, unless you know the region",
+                        "recommend_action": "wait",
+                        "facts": [{"state": "blocked", "text": "The map waits on the printer"}]
+                    }))
+                    .unwrap();
+                    judged(v)
+                }
+                _ => ok(),
+            });
+            for _ in 0..3 {
+                let mut sup = Supervisor::new(a(&state).clone());
+                run(&mut sup, &state).await;
+                run(&mut sup, &state).await;
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            let items = open(&state);
+            assert_eq!(items.len(), 1);
+            let b = items[0].brief.clone().unwrap();
+            assert_eq!(b.facts.len(), 1);
+            assert_eq!(b.topic.as_deref(), Some("Region"));
+            let (needs, action) = if grounded {
+                ("Pick a region, or wait for the map.", "reply")
+            } else {
+                ("Nothing, unless you know the region", "wait")
+            };
+            assert_eq!(b.needs.as_deref(), Some(needs));
+            assert_eq!(b.recommend_action.as_deref(), Some(action));
+        }
+    }
+
+    /// Never what was filed at a level that sends, though the level is lower now, nor for a
+    /// profile that keeps no text: its item can't say that it has no facts.
+    #[tokio::test]
+    async fn items_filed_where_replies_go_out_or_without_text_are_not_read_again() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        for (brief, filed, store_text, reads) in [
+            (true, Level::Shadow, true, 2),
+            (true, Level::Safe, true, 1),
+            (true, Level::Shadow, false, 1),
+            (false, Level::Shadow, true, 2),
+            (false, Level::Safe, true, 1),
+            (false, Level::Shadow, false, 1),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = on();
+            cfg.profiles.insert(
+                "default".into(),
+                ProfileCfg {
+                    store_text: Some(store_text),
+                    ..ProfileCfg::default()
+                },
+            );
+            let state = fleet_in(d.path(), cfg);
+            level(&state, "default", "o/shop", filed, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            let who = vec![profile("default", true)];
+            report(&state, "m1", FACTS, who, vec![s]);
+            let mut v = verdict(Verdict::Hold, Confidence::High, None);
+            if brief {
+                v.brief.summary = Some("The map is in.".into());
+            }
+            let f = fake(&state, "m1", answers(REGION, judged(v)));
+            run(&mut Supervisor::new(a(&state).clone()), &state).await;
+            assert_eq!(f.judges().len(), 1);
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            assert_eq!(
+                f.judges().len(),
+                reads,
+                "brief {brief}, filed at {filed:?}, text {store_text}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4175,6 +4960,27 @@ mod tests {
         );
         assert_eq!(items[0].suggested_answers, ["Region A", "Region B"]);
         assert_eq!(a(&state).brief().needs_you, 1);
+    }
+
+    /// One the judge would leave as it is needs nobody: it is listed, and not counted.
+    #[tokio::test]
+    async fn an_item_to_leave_is_not_counted_as_needing_you() {
+        for (action, counted) in [("wait", 0), ("none", 1)] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            report_default(&state, vec![s]);
+            let mut v = verdict(Verdict::Hold, Confidence::High, None);
+            v.brief.needs = Some("Nothing, unless you want to.".into());
+            v.brief.recommend_action = Some(action.into());
+            let _f = fake(&state, "m1", answers(REGION, judged(v)));
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            assert_eq!(open(&state).len(), 1);
+            assert_eq!(a(&state).brief().needs_you, counted, "{action}");
+        }
     }
 
     #[tokio::test]

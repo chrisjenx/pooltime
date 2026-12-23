@@ -6,7 +6,7 @@ default-members = [".", "harness", "crates/pooltime-plugin", "crates/pooltime-pl
 
 [package]
 name = "pooltime"
-version = "1.58.1"
+version = "1.61.0"
 edition = "2021"
 description = "Pool Claude Max and ChatGPT/Codex accounts behind one local Anthropic-compatible endpoint"
 license = "MIT"
@@ -27,6 +27,8 @@ http = "1.5.0"
 http-body = "1"
 humantime-serde = "1.1.1"
 libc = "0.2"
+# Already in the tree under regex and others; searches whole transcripts for a file's name.
+memchr = "2"
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }
 # Already in the tree under tempfile; the temporary folder cleaner works through folder handles.

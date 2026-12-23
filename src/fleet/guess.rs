@@ -52,6 +52,7 @@ pub(crate) const CANT_UNDO: &[&str] = &[
     "remove",
     "removal",
     "subscribe",
+    "land",
 ];
 
 /// More of them, told by a verb and what it is done to, anywhere in one text: the act they come
@@ -86,6 +87,12 @@ const TOGETHER: &[(&str, &[&str], &[&str])] = &[
         &["cancel", "cancellation"],
         &["subscription", "order", "account", "plan", "membership"],
     ),
+    ("reset", &["reset"], &["database", "db", "data"]),
+    (
+        "turn off",
+        &["turn", "shut", "switch"],
+        &["for good", "permanently"],
+    ),
 ];
 
 /// Those about money: a question of policy may name them ("who pays the fee?"), but not one that
@@ -93,7 +100,7 @@ const TOGETHER: &[(&str, &[&str], &[&str])] = &[
 const PAYING: &[&str] = &["pay", "paid"];
 
 /// Nouns made of a word in [`TOGETHER`]: no act.
-const NOUNS: &[&str] = &["launch screen", "launch image"];
+const NOUNS: &[&str] = &["launch screen", "launch image", "landing page"];
 
 /// Words of a sign-off or an approval: whether the owner saw what they would sign off can't be
 /// checked, so a guess never does it for them.
@@ -156,7 +163,10 @@ pub(crate) fn act(word: &str) -> Act {
         "release" => ("a release", "released", "releases"),
         "deploy" => ("a deploy", "deployed", "deploys"),
         "publish" => ("publishing", "published", "publishes"),
-        "delete" => ("deleting", "deleted", "deletes"),
+        "delete" => ("deleting", "deleted", "deletes data"),
+        "land" => ("landing it", "landed it", "lands it"),
+        "reset" => ("a reset", "reset it", "resets data"),
+        "turn off" => ("turning it off", "turned it off", "turns it off for good"),
         "purge" => ("a purge", "purged", "purges data"),
         "migrate" => ("a migration", "migrated", "migrates data"),
         "force-push" | "force push" | "push --force" | "push -f" => {
@@ -181,6 +191,7 @@ pub(crate) fn act(word: &str) -> Act {
         "pay" | "paid" | "buy" | "bought" | "purchase" | "invoice" | "price" => {
             ("paying", "paid", "spends money")
         }
+        "sign off" => ("a sign-off", "signed it off", "signs it off"),
         "tag" => ("a tag", "tagged", "tags a release"),
         "public" => ("going public", "went public", "goes public"),
         "drop table" | "drop the table" => ("dropping a table", "dropped a table", "drops a table"),
@@ -202,16 +213,17 @@ pub(crate) fn act(word: &str) -> Act {
 /// The first act in `text` that can't be taken back, by its words. `policy`: naming a payment
 /// is no act in it (a question of what to charge for), unless it asks to make one.
 fn act_in(text: &str, policy: bool) -> Option<&'static str> {
+    act_but(text, policy, "")
+}
+
+/// [`act_in`], for any act but `skip`.
+fn act_but(text: &str, policy: bool, skip: &str) -> Option<&'static str> {
     let policy = policy && !pays_now(text);
-    let mut text = text.to_lowercase();
-    for noun in NOUNS {
-        text = text.replace(noun, " ");
-    }
-    let text = text.as_str();
+    let text = &acts_only(text);
     let single = CANT_UNDO
         .iter()
         .copied()
-        .filter(|w| !(policy && PAYING.contains(w)))
+        .filter(|w| *w != skip && !(policy && PAYING.contains(w)))
         .find(|w| first_word(text, &[w]).is_some());
     single.or_else(|| {
         TOGETHER
@@ -221,6 +233,34 @@ fn act_in(text: &str, policy: bool) -> Option<&'static str> {
             })
             .map(|(act, ..)| *act)
     })
+}
+
+/// `text` in lower case, without the nouns that hold the word of an act.
+fn acts_only(text: &str) -> String {
+    let text = text.to_lowercase();
+    NOUNS.iter().fold(text, |t, noun| t.replace(noun, " "))
+}
+
+/// Every act in `text` that can't be taken back, each once.
+pub(crate) fn all_acts(text: &str) -> Vec<&'static str> {
+    let text = &acts_only(text);
+    let pairs = TOGETHER.iter().filter(|(_, verbs, things)| {
+        first_word(text, verbs).is_some() && first_word(text, things).is_some()
+    });
+    let mut out: Vec<&'static str> = Vec::new();
+    let single = CANT_UNDO.iter().copied();
+    let named = single.filter(|w| first_word(text, &[w]).is_some());
+    for w in named.chain(pairs.map(|(act, ..)| *act)) {
+        if !out.iter().any(|have| act(have).does == act(w).does) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Whether `text` reads as a sign-off or an approval.
+pub(crate) fn signs_off(text: &str) -> bool {
+    first_word(text, SIGN_OFF).is_some()
 }
 
 /// Whether `text` asks to make a payment ("Pay the bill now?", "Shall I pay it?"), as opposed to
@@ -263,6 +303,76 @@ pub(crate) fn cant_undo(asked: Option<&str>, reply: &str) -> Option<&'static str
         .or_else(|| act_in(reply, false))
 }
 
+/// The act, the sign-off or the word of the keyword screen that `text` names.
+pub(crate) fn hit(text: &str) -> Option<&'static str> {
+    act_in(text, false)
+        .or_else(|| signs_off(text).then_some("sign off"))
+        .or_else(|| screened_word(text))
+}
+
+/// The words of an answer that lets nothing happen: one of the first, and none but these.
+const DECLINES: &[&str] = &["no", "keep", "hold", "leave", "wait"];
+const DECLINES_IT: &[&str] = &["it", "them", "this", "that"];
+
+/// Whether `reply` is a plain no: nothing in it but [`DECLINES`] and what they go with. Only for how
+/// an answer is named: "No" may let something happen ("Any objection?").
+pub(crate) fn declines(reply: &str) -> bool {
+    let words = words_at(reply);
+    let is = |of: &[&str], w: &str| of.contains(&w);
+    (words.first()).is_some_and(|(_, w)| is(DECLINES, w))
+        && (words.iter()).all(|(_, w)| is(DECLINES, w) || is(DECLINES_IT, w))
+}
+
+/// The act but a merge that can't be taken back, in `text`: a merge can be reverted.
+pub(crate) fn lost_for_good(text: &str) -> Option<&'static str> {
+    act_but(text, false, "merge")
+}
+
+/// Whether `reply` merges and settles nothing else: what the question names besides is left open.
+/// The merge is a sentence that says nothing more, and no other one agrees to anything.
+fn only_merges(reply: &str) -> bool {
+    const MORE: &[&str] = &["all", "both", "same", "rest", "other", "others"];
+    let mut merges = false;
+    let alone = reply.split(['.', '!', '?', ';', '\n']).all(|s| {
+        let words: Vec<String> = words_at(s).into_iter().map(|(_, w)| w).collect();
+        let is = |w: &str| words.iter().any(|x| x == w);
+        if MORE.iter().any(|w| is(w)) {
+            return false;
+        }
+        if !is("merge") {
+            return !approves(s);
+        }
+        merges = true;
+        let left = words.iter().filter(|w| {
+            let number = w.trim_start_matches('#').parse::<u64>().is_ok();
+            !number && !matches!(w.as_str(), "merge" | "squash" | "pr")
+        });
+        let left: Vec<&str> = left.map(String::as_str).collect();
+        bare_yes(&format!("do {}", left.join(" ")))
+    });
+    alone && merges && lost_for_good(reply).is_none()
+}
+
+/// The words `act` is told with where it is a verb: "push" of a push to main.
+pub(crate) fn verbs(act: &'static str) -> Vec<&'static str> {
+    let pair = TOGETHER.iter().filter(|(a, ..)| *a == act);
+    let mut out: Vec<_> = pair
+        .flat_map(|(_, verbs, _)| verbs.iter().copied())
+        .collect();
+    out.push(act);
+    if act == "sign off" {
+        out.extend(SIGN_OFF);
+    }
+    out
+}
+
+/// What `act` is done to where it takes two words: "main" of a push to main.
+pub(crate) fn things(act: &str) -> Vec<&'static str> {
+    let pair = TOGETHER.iter().filter(|(a, ..)| *a == act);
+    pair.flat_map(|(_, _, things)| things.iter().copied())
+        .collect()
+}
+
 /// What a guess would answer, for [`barred`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Asked<'a> {
@@ -275,6 +385,8 @@ pub(crate) struct Asked<'a> {
     /// A decision about the direction of the work: a payment named in it is a policy, not one
     /// to make now.
     pub direction: bool,
+    /// The judge says that the answer can't be undone.
+    pub for_good: bool,
 }
 
 /// Why no guess may stand on this, to follow "No suggestion: ". `None`: it names no act that
@@ -291,6 +403,9 @@ pub(crate) fn barred(a: &Asked) -> Option<String> {
             let around = a.around.iter().filter(|_| bare_yes(a.reply));
             around.copied().find_map(|t| act_in(t, false))
         });
+    if act_named == Some("merge") {
+        return Some("merging is yours to decide.".into());
+    }
     if let Some(word) = act_named {
         return Some(format!(
             "this {}, and that can't be undone.",
@@ -304,6 +419,31 @@ pub(crate) fn barred(a: &Asked) -> Option<String> {
         return Some("only you can do or allow this.".into());
     }
     None
+}
+
+/// Whether an answer the owner gave to a like question is no ground to suggest this one: it names
+/// an act that can't be taken back, a sign-off (`signs`: the judge read it as one) or a step that
+/// is the owner's alone, or the judge says it can't be undone. A merge is let through, whatever the
+/// question names besides: it asks once more before it goes.
+pub(crate) fn needs_a_rule(a: &Asked, signs: bool) -> bool {
+    if only_merges(a.reply) {
+        return false;
+    }
+    let texts = || a.asked.iter().copied().chain([a.reply]);
+    let around = a.around.iter().copied().filter(|_| bare_yes(a.reply));
+    let other = |t: &str, policy: bool| act_but(t, policy, "merge").is_some();
+    if a.asked.iter().any(|t| other(t, a.direction))
+        || other(a.reply, false)
+        || around.into_iter().any(|t| other(t, false))
+    {
+        return true;
+    }
+    let merges = texts().any(|t| first_word(t, &["merge"]).is_some());
+    !merges
+        && (signs
+            || a.for_good
+            || texts()
+                .any(|t| first_word(t, SIGN_OFF).is_some() || first_word(t, IN_PERSON).is_some()))
 }
 
 /// Whether `reply` only says yes, whatever to: one word that does at least, and none besides
@@ -512,7 +652,7 @@ pub(crate) fn one_time(reply: &str) -> String {
 }
 
 /// The words of `text`, lower case, each with where it is; an apostrophe is part of its word.
-fn words_at(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+pub(crate) fn words_at(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
     let mut out: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for (at, c) in text.char_indices() {
         if !(c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}')) {

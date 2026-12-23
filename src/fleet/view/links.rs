@@ -5,9 +5,7 @@
 //! fetches the file through the fleet server and hands it to the browser. Any terminal opens an
 //! `http://` link, so no custom URL scheme is needed. The peek box links the paths it shows the
 //! same way ([`refs`]). Audio and video come in parts, as the browser asks for them (`Range`),
-//! so a player can start and seek before the whole file came; an image, recording or video
-//! opened from the terminal is downloaded and opened in its own app instead, on a Mac
-//! ([`Opener`]).
+//! so a player can start and seek before the whole file came.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -114,7 +112,6 @@ enum How {
     Serve {
         client: Client,
         rt: tokio::runtime::Handle,
-        opener: Option<Opener>,
     },
     /// Bases under one fixed prefix, nothing served (tests); a machine named `fail…` fails.
     #[cfg(test)]
@@ -160,103 +157,14 @@ enum Slot {
 }
 
 /// The view's link server, serving on the current runtime. Nothing listens until a session's
-/// links are first made. On a Mac, media opened from the terminal opens in its own app
-/// ([`Opener::system`]).
+/// links are first made.
 pub fn serve(client: Client) -> std::io::Result<Links> {
-    serve_with(client, Opener::system())
-}
-
-/// [`serve`], opening media from the terminal with `opener` (none: always in the browser).
-pub fn serve_with(client: Client, opener: Option<Opener>) -> std::io::Result<Links> {
     let rt = tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
-    Ok(Links::with(How::Serve { client, rt, opener }))
+    Ok(Links::with(How::Serve { client, rt }))
 }
 
-/// How a link to a picture, recording or video opened from the terminal is shown in an app of
-/// this machine instead of a browser tab: the file is downloaded into a folder of its own under
-/// [`Opener::dir`] (made private, `0700`; the file `0600`, never executable) and handed to
-/// [`Opener::open`] with the app to open it in ([`OPEN_EXTS`]: Preview or QuickTime Player, by
-/// bundle id), which on a Mac is `open -b APP FILE`. The app is pinned: a plain `open` would
-/// hand a recording to Music (which imports it into the library) or a video to TV. Only the
-/// types in [`OPEN_EXTS`] are opened so, by their extension, which the saved file keeps: never
-/// an app, script, installer or anything else that runs. Downloads older than [`OPEN_KEEP`], and
-/// the oldest past [`OPEN_TOTAL`] in all, are removed when another is made.
-#[derive(Clone)]
-pub struct Opener {
-    pub dir: std::path::PathBuf,
-    /// Open the file (first) in the app with this bundle id (second).
-    #[allow(clippy::type_complexity)]
-    pub open: Arc<dyn Fn(&std::path::Path, &str) -> std::io::Result<()> + Send + Sync>,
-}
-
-impl Opener {
-    /// `/usr/bin/open`, downloads in the pooltime home's `opened/` folder; none but on a Mac.
-    pub fn system() -> Option<Opener> {
-        if !cfg!(target_os = "macos") {
-            return None;
-        }
-        Some(Opener {
-            dir: crate::config::Paths::resolve().home.join("opened"),
-            open: Arc::new(|file: &std::path::Path, app: &str| {
-                // The path is absolute, so `open` never takes it for an option.
-                let status = std::process::Command::new("/usr/bin/open")
-                    .arg("-b")
-                    .arg(app)
-                    .arg(file)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!("open exited with {status}")))
-                }
-            }),
-        })
-    }
-}
-
-/// Preview's bundle id.
-pub const PREVIEW: &str = "com.apple.Preview";
-/// QuickTime Player's bundle id.
-pub const QUICKTIME: &str = "com.apple.QuickTimePlayerX";
-
-/// What a link opened from the terminal opens in an app of this machine rather than the browser
-/// ([`Opener`]), and in which: pictures in Preview, and the recordings and videos QuickTime
-/// Player lists among its own types (MP3, MPEG-4 audio and video, AAC, WAV, AIFF, QuickTime
-/// movies). Kinds the browser shows as well or better stay there: PDFs (the browser's own viewer,
-/// no download), SVG (often a web page's drawing), WebM, Ogg and FLAC (not among QuickTime's
-/// types), and HTML, text and code.
-pub const OPEN_EXTS: &[(&str, &str)] = &[
-    ("png", PREVIEW),
-    ("jpg", PREVIEW),
-    ("jpeg", PREVIEW),
-    ("gif", PREVIEW),
-    ("webp", PREVIEW),
-    ("avif", PREVIEW),
-    ("heic", PREVIEW),
-    ("heif", PREVIEW),
-    ("tif", PREVIEW),
-    ("tiff", PREVIEW),
-    ("bmp", PREVIEW),
-    ("mp3", QUICKTIME),
-    ("m4a", QUICKTIME),
-    ("aac", QUICKTIME),
-    ("wav", QUICKTIME),
-    ("aif", QUICKTIME),
-    ("aiff", QUICKTIME),
-    ("mp4", QUICKTIME),
-    ("m4v", QUICKTIME),
-    ("mov", QUICKTIME),
-];
-/// How long a download opened in an app is kept.
-pub const OPEN_KEEP: Duration = Duration::from_secs(24 * 3600);
-/// The most the downloads opened in apps take in all; the oldest go first. A bigger file shows
-/// in the browser (in parts) instead.
-pub const OPEN_TOTAL: u64 = 2 << 30;
-/// Most bytes asked of a machine at once, for a part of a file a browser asked for or a
-/// download (under the agent's own cap per part).
+/// Most bytes asked of a machine at once, for a part of a file a browser asked for
+/// (under the agent's own cap per part).
 const PART: u64 = 4 << 20;
 
 impl Links {
@@ -373,10 +281,9 @@ impl Links {
             .listens
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match &self.inner.how {
-            How::Serve { client, rt, opener } => {
+            How::Serve { client, rt } => {
                 let links = Arc::downgrade(&self.inner);
-                let (base, stop) =
-                    listen(client.clone(), rt, opener.clone(), links, machine, session)?;
+                let (base, stop) = listen(client.clone(), rt, links, machine, session)?;
                 Ok((base, Some(stop)))
             }
             #[cfg(test)]
@@ -523,7 +430,6 @@ fn bind_loopback(
 fn listen(
     client: Client,
     rt: &tokio::runtime::Handle,
-    opener: Option<Opener>,
     links: std::sync::Weak<LinksInner>,
     machine: &str,
     session: &str,
@@ -545,7 +451,6 @@ fn listen(
             session: session.to_owned(),
             cleared: Arc::new(AtomicBool::new(false)),
             links,
-            opener,
         });
     let (stop, stopped) = oneshot::channel::<()>();
     rt.spawn(async move {
@@ -577,8 +482,6 @@ struct Origin {
     cleared: Arc<AtomicBool>,
     /// The link server it belongs to, told of each request it serves ([`LinksInner::touch`]).
     links: std::sync::Weak<LinksInner>,
-    /// Opens media opened from the terminal in an app of this machine.
-    opener: Option<Opener>,
 }
 
 impl Origin {
@@ -587,16 +490,6 @@ impl Origin {
     fn our_host(&self, headers: &HeaderMap) -> bool {
         let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
         host == Some(&format!("127.0.0.1:{}", self.port))
-    }
-
-    /// The path of the link to `path` on the machine (absolute, or `~/…`), under the token.
-    fn link_path(&self, path: &str) -> String {
-        let sep = if path.starts_with('/') { "" } else { "/" };
-        format!(
-            "{}{sep}{}",
-            self.base_path(),
-            String::from_utf8_lossy(&encode(path.as_bytes()))
-        )
     }
 
     /// The links' base path: `/<token>/<machine>/<session>`.
@@ -682,13 +575,7 @@ async fn fetch(
         .get("sec-fetch-dest")
         .is_some_and(|v| v == "document")
         && !origin.cleared.swap(true, Ordering::Relaxed);
-    let mut res = match open_in_app(&origin, &headers, &path, &query) {
-        Some(_) if reload(&headers) => {
-            to_browser(&origin.link_path(&machine_path(path.clone())), &query)
-        }
-        Some(opener) => opened(&origin, opener, &machine, &session, path).await,
-        None => answer(&origin, &machine, &session, path, &query, &headers).await,
-    };
+    let mut res = answer(&origin, &machine, &session, path, &query, &headers).await;
     if clear {
         res.headers_mut().insert(
             HeaderName::from_static("clear-site-data"),
@@ -754,8 +641,9 @@ async fn answer(
         .and_then(|l| l.parse::<u32>().ok())
         .filter(|n| *n > 0);
     let sid = Some(session).filter(|s| *s != "-");
-    // A part of the file (a player asking for the bytes it needs), or audio and video, which
-    // come in parts as the browser reads them. A `:LINE` link is a page of the whole file.
+    // A part of the file (a player asking for the bytes it needs), or audio, video and
+    // pictures, which come in parts as the browser reads them. A `:LINE` link is a page of the
+    // whole file.
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -828,10 +716,13 @@ fn resolve_range(range: ByteRange, size: u64) -> Option<std::ops::Range<u64>> {
     }
 }
 
-/// Whether the file at `path` is audio or video, by its name.
+/// Whether the file at `path` is audio, video or a picture, by its name: read in parts, since
+/// the agent sends those bigger in parts than any file whole.
 fn is_media(path: &str) -> bool {
     let ct = content_type(path, b"\xff");
-    ct.starts_with("audio/") || ct.starts_with("video/")
+    ["audio/", "video/", "image/"]
+        .iter()
+        .any(|kind| ct.starts_with(kind))
 }
 
 /// A file a browser reads in parts: the part a `Range` asks for (206), else the whole file
@@ -977,298 +868,6 @@ fn part_stream(
     futures_util::stream::iter(head).chain(rest)
 }
 
-/// Whether this request opens its file in an app of this machine ([`Opener`]): a picture,
-/// recording or video ([`OPEN_EXTS`]) opened from outside any page (the terminal, the address
-/// bar: `Sec-Fetch-Site: none` on a top-level navigation, which a web page can't send), not a
-/// prerender or prefetch (`Sec-Purpose`), with no `?browser` (the link back to the browser) or
-/// `?line`. A reload of such a link (the tab saying the file was opened) is sent to the browser
-/// instead ([`reload`]), so it never downloads the file again.
-fn open_in_app<'a>(
-    origin: &'a Origin,
-    headers: &HeaderMap,
-    path: &str,
-    query: &HashMap<String, String>,
-) -> Option<&'a Opener> {
-    let opener = origin.opener.as_ref()?;
-    let is = |name: &str, want: &str| headers.get(name).is_some_and(|v| v == want);
-    // A prerender or prefetch (the address bar guessing what you'll open) is not a click.
-    let guessed = ["sec-purpose", "purpose", "x-purpose", "x-moz"]
-        .iter()
-        .any(|h| headers.contains_key(*h));
-    let from_outside = is("sec-fetch-dest", "document")
-        && is("sec-fetch-mode", "navigate")
-        && is("sec-fetch-site", "none")
-        && !guessed;
-    (from_outside
-        && !query.contains_key("browser")
-        && !query.contains_key("line")
-        && open_ext(path).is_some())
-    .then_some(opener)
-}
-
-/// `path`'s extension, lowercase, and the app it opens in, when it is one opened in an app
-/// ([`OPEN_EXTS`]).
-fn open_ext(path: &str) -> Option<(String, &'static str)> {
-    let name = path.rsplit('/').next()?;
-    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    let app = OPEN_EXTS.iter().find(|(e, _)| *e == ext)?.1;
-    Some((ext, app))
-}
-
-/// Whether a navigation is a reload (the browser asks to revalidate: `Cache-Control: max-age=0`
-/// or `no-cache`, or `Pragma: no-cache`).
-fn reload(headers: &HeaderMap) -> bool {
-    let has = |name: &str, what: &str| {
-        headers
-            .get_all(name)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|v| v.to_ascii_lowercase().contains(what))
-    };
-    has("cache-control", "max-age=0")
-        || has("cache-control", "no-cache")
-        || has("pragma", "no-cache")
-}
-
-/// Send the browser to the file itself (`?browser=1`), keeping the rest of the query.
-fn to_browser(uri_path: &str, query: &HashMap<String, String>) -> Response {
-    let mut q: Vec<String> = query
-        .iter()
-        .filter(|(k, _)| k.as_str() != "browser")
-        .map(|(k, v)| {
-            format!(
-                "{}={}",
-                crate::cli::client::seg(k),
-                crate::cli::client::seg(v)
-            )
-        })
-        .collect();
-    q.sort();
-    q.push("browser=1".into());
-    let to = format!("{uri_path}?{}", q.join("&"));
-    match HeaderValue::from_str(&to) {
-        Ok(v) => (
-            StatusCode::TEMPORARY_REDIRECT,
-            file_headers("text/plain; charset=utf-8"),
-            [(header::LOCATION, v)],
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-/// A safe name for a download of `path` that keeps its (allowed) extension `ext`: letters,
-/// digits, spaces and `.-_+,()` of its name, others replaced, never starting with a dot or a
-/// dash, at most 80 characters before the extension.
-fn download_name(path: &str, ext: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or("");
-    let stem = name
-        .rsplit_once('.')
-        .map_or(name, |(s, _)| s)
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+' | ',' | '(' | ')') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    let stem = stem.trim_start_matches(['.', '-', ' ']).trim_end();
-    let stem: String = stem.chars().take(80).collect();
-    let stem = if stem.is_empty() { "file" } else { &stem };
-    format!("{stem}.{ext}")
-}
-
-/// Download the file at `path` (absolute or `~/…` on the machine, as the URL had it) and open it
-/// in its app ([`Opener`]); the browser tab says so, with a link to show it there instead.
-async fn opened(
-    origin: &Origin,
-    opener: &Opener,
-    machine: &str,
-    session: &str,
-    path: String,
-) -> Response {
-    let path = machine_path(path);
-    let sid = Some(session).filter(|s| *s != "-");
-    let here = origin.link_path(&path);
-    match download(origin, opener, machine, sid, &path).await {
-        // Too big to keep: shown in the browser, in parts.
-        Ok(None) => to_browser(&here, &HashMap::new()),
-        Ok(Some((file, name, app))) => {
-            let shown = name.clone();
-            let open = opener.open.clone();
-            let done = tokio::task::spawn_blocking(move || open(&file, app))
-                .await
-                .map_err(std::io::Error::other)
-                .and_then(|r| r);
-            let (title, said) = match done {
-                Ok(()) => (
-                    shown.clone(),
-                    format!(
-                        "Opened <b>{}</b> from {} in its app on this Mac.",
-                        html_escape(&shown),
-                        html_escape(machine)
-                    ),
-                ),
-                Err(e) => (
-                    shown.clone(),
-                    format!(
-                        "Could not open <b>{}</b> in an app: {}.",
-                        html_escape(&shown),
-                        html_escape(&e.to_string())
-                    ),
-                ),
-            };
-            (numbered_headers(), opened_page(&title, &said)).into_response()
-        }
-        Err(e) => not_found(&path, machine, &e),
-    }
-}
-
-/// pooltime's own page saying what happened, with a link to the file in the browser.
-fn opened_page(title: &str, said: &str) -> String {
-    format!(
-        "<!doctype html><meta charset=utf-8><title>{}</title><style>\
-         body{{font:15px/1.5 -apple-system,system-ui,sans-serif;margin:3em auto;max-width:40em;\
-         padding:0 1em}}@media(prefers-color-scheme:dark){{body{{background:#1e1e1e;color:#ddd}}\
-         a{{color:#8ab4f8}}}}</style><p>{said}</p>\
-         <p><a href=\"?browser=1\">Show it in the browser instead</a></p>",
-        html_escape(title)
-    )
-}
-
-/// Download the file at `path` into a new private folder under [`Opener::dir`] (making room
-/// first, [`prune_downloads`]), a part at a time; where it is, its name and its app. `None` when
-/// it is bigger than [`OPEN_TOTAL`].
-async fn download(
-    origin: &Origin,
-    opener: &Opener,
-    machine: &str,
-    sid: Option<&str>,
-    path: &str,
-) -> anyhow::Result<Option<(std::path::PathBuf, String, &'static str)>> {
-    let first = origin
-        .client
-        .file_part(machine, path, sid, Some((0, PART)))
-        .await?;
-    // Found elsewhere: that file, by its own name (which must be one opened so, too).
-    let read = first
-        .at
-        .clone()
-        .filter(|at| at.starts_with('/'))
-        .unwrap_or_else(|| path.to_owned());
-    let (ext, app) = open_ext(&read)
-        .ok_or_else(|| anyhow::anyhow!("{read} is not a picture, recording or video"))?;
-    let name = download_name(&read, &ext);
-    let size = first.size.unwrap_or(first.bytes.len() as u64);
-    if size > OPEN_TOTAL {
-        return Ok(None);
-    }
-    let dir = opener.dir.clone();
-    let file = {
-        let name = name.clone();
-        tokio::task::spawn_blocking(move || new_download(&dir, &name, OPEN_KEEP, OPEN_TOTAL - size))
-            .await??
-    };
-    let write = |file: std::path::PathBuf, bytes: bytes::Bytes| async move {
-        tokio::task::spawn_blocking(move || {
-            use std::io::Write;
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&file)?
-                .write_all(&bytes)
-        })
-        .await?
-    };
-    write(file.clone(), first.bytes.clone()).await?;
-    let mut offset = first.bytes.len() as u64;
-    if first.size.is_some() {
-        while offset < size {
-            let len = (size - offset).min(PART);
-            let got = origin
-                .client
-                .file_part(machine, &read, sid, Some((offset, len)))
-                .await?;
-            if got.bytes.len() as u64 != len {
-                anyhow::bail!("{read} changed while it was downloaded");
-            }
-            write(file.clone(), got.bytes).await?;
-            offset += len;
-        }
-    }
-    Ok(Some((file, name, app)))
-}
-
-/// A new empty file `name` (`0600`) in a new folder of its own in `dir` (both private, `0700`),
-/// after removing the folders in `dir` older than `keep` and the oldest others until they take
-/// at most `room` bytes.
-fn new_download(
-    dir: &std::path::Path,
-    name: &str,
-    keep: Duration,
-    room: u64,
-) -> std::io::Result<std::path::PathBuf> {
-    use std::os::unix::fs::OpenOptionsExt;
-    crate::fsutil::create_private_dir(dir)?;
-    prune_downloads(dir, keep, room);
-    let folder = dir.join(crate::util::random_hex(8));
-    crate::fsutil::create_private_dir(&folder)?;
-    let file = folder.join(name);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&file)?;
-    Ok(file)
-}
-
-/// Remove the folders in `dir` last changed more than `keep` ago (with what is in them), then
-/// the oldest of the others until what is left takes at most `room` bytes.
-fn prune_downloads(dir: &std::path::Path, keep: Duration, room: u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut kept: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
-    for e in entries.flatten() {
-        let path = e.path();
-        let Ok(meta) = path.symlink_metadata() else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        let old = modified.elapsed().is_ok_and(|age| age > keep);
-        if old {
-            let _ = std::fs::remove_dir_all(&path);
-            continue;
-        }
-        // Each folder holds one download; links are not followed.
-        let size = std::fs::read_dir(&path)
-            .map(|files| {
-                files
-                    .flatten()
-                    .filter_map(|f| f.path().symlink_metadata().ok())
-                    .filter(|m| m.is_file())
-                    .map(|m| m.len())
-                    .sum()
-            })
-            .unwrap_or(0);
-        kept.push((modified, size, path));
-    }
-    kept.sort();
-    let mut total: u64 = kept.iter().map(|k| k.1).sum();
-    for (_, size, path) in kept {
-        if total <= room {
-            break;
-        }
-        if std::fs::remove_dir_all(&path).is_ok() {
-            total -= size;
-        }
-    }
-}
-
 /// Headers for a file from a session. Its session's port is its own origin, so a page runs as
 /// it would from disk (no sandbox: its scripts run and read its sibling files). `nosniff` keeps
 /// text from being taken for HTML or a script, `Cross-Origin-Resource-Policy: same-origin` keeps
@@ -1302,8 +901,8 @@ fn ranged_headers(content_type: &'static str) -> HeaderMap {
     h
 }
 
-/// Headers for pooltime's own pages (numbered lines, [`numbered`]; a file opened in an app,
-/// [`opened`]): they have no scripts and load nothing, and their policy keeps them so.
+/// Headers for pooltime's own pages (numbered lines, [`numbered`]): they have no scripts
+/// and load nothing, and their policy keeps them so.
 fn numbered_headers() -> HeaderMap {
     let mut h = file_headers("text/html; charset=utf-8");
     h.insert(
@@ -2054,140 +1653,19 @@ mod tests {
     }
 
     #[test]
-    fn audio_and_video_are_known_by_their_names() {
+    fn media_is_known_by_its_name() {
         for f in [
             "a.mp3", "a.M4A", "a.wav", "a.ogg", "a.opus", "a.flac", "a.aac", "a.aiff", "v.mp4",
-            "v.m4v", "v.mov", "v.webm", "v.ogv",
+            "v.m4v", "v.mov", "v.webm", "v.ogv", "p.png", "p.GIF", "p.heic",
         ] {
             assert!(is_media(f), "{f}");
         }
-        for f in ["a.png", "a.html", "a.vtt", "noext", "a.pdf"] {
+        for f in ["a.html", "a.vtt", "noext", "a.pdf"] {
             assert!(!is_media(f), "{f}");
         }
         assert_eq!(content_type("s.vtt", b""), "text/vtt; charset=utf-8");
         assert_eq!(content_type("v.mov", b""), "video/quicktime");
         assert_eq!(content_type("p.heic", b""), "image/heic");
-    }
-
-    #[test]
-    fn only_pictures_recordings_and_videos_open_in_an_app() {
-        for f in [
-            "/a/shot.PNG",
-            "/a/b.jpeg",
-            "/a/c.heic",
-            "/a/d.mp3",
-            "/a/e.mov",
-            "/a/f.m4a",
-        ] {
-            assert!(open_ext(f).is_some(), "{f}");
-        }
-        for f in [
-            "/a/x.app",
-            "/a/x.command",
-            "/a/x.sh",
-            "/a/x.pkg",
-            "/a/x.dmg",
-            "/a/x.html",
-            "/a/x.svg",
-            "/a/x.pdf",
-            "/a/x.webm",
-            "/a/x.ogg",
-            "/a/x.flac",
-            "/a/x.png.command",
-            "/a/x.terminal",
-            "/a/x.workflow",
-            "/a/x",
-            "/a.png/x",
-        ] {
-            assert_eq!(open_ext(f), None, "{f}");
-        }
-        assert_eq!(open_ext("/a/Shot.PNG"), Some(("png".into(), PREVIEW)));
-        // Pinned apps: never Music (which imports a recording), Books or TV.
-        for (f, app) in [
-            ("/a/x.jpg", PREVIEW),
-            ("/a/x.heic", PREVIEW),
-            ("/a/x.mp3", QUICKTIME),
-            ("/a/x.m4a", QUICKTIME),
-            ("/a/x.wav", QUICKTIME),
-            ("/a/x.aif", QUICKTIME),
-            ("/a/x.aiff", QUICKTIME),
-            ("/a/x.aac", QUICKTIME),
-            ("/a/x.m4v", QUICKTIME),
-            ("/a/x.mp4", QUICKTIME),
-            ("/a/x.MOV", QUICKTIME),
-        ] {
-            assert_eq!(open_ext(f).map(|(_, a)| a), Some(app), "{f}");
-        }
-        // Not among QuickTime's types: the browser plays it.
-        assert_eq!(open_ext("/a/x.flac"), None);
-    }
-
-    #[test]
-    fn a_reload_is_told_from_a_click() {
-        let h = |pairs: &[(&'static str, &'static str)]| {
-            let mut m = HeaderMap::new();
-            for (k, v) in pairs {
-                m.append(*k, HeaderValue::from_static(v));
-            }
-            m
-        };
-        assert!(reload(&h(&[("cache-control", "max-age=0")])));
-        assert!(reload(&h(&[("cache-control", "no-cache")])));
-        assert!(reload(&h(&[("pragma", "no-cache")])));
-        assert!(!reload(&h(&[])));
-        assert!(!reload(&h(&[("cache-control", "max-age=60")])));
-    }
-
-    #[test]
-    fn a_download_gets_a_safe_name_with_its_extension() {
-        assert_eq!(
-            download_name("/a/Screen Shot (2).PNG", "png"),
-            "Screen Shot (2).png"
-        );
-        assert_eq!(download_name("/a/..hidden.mp4", "mp4"), "hidden.mp4");
-        assert_eq!(download_name("/a/-rf.mov", "mov"), "rf.mov");
-        assert_eq!(download_name("/a/.png", "png"), "file.png");
-        assert_eq!(
-            download_name("/a/a;b$c`d\u{202e}e.mp3", "mp3"),
-            "a_b_c_d_e.mp3"
-        );
-        assert_eq!(download_name("/a/café.jpg", "jpg"), "café.jpg");
-        let long = format!("/a/{}.png", "x".repeat(300));
-        assert_eq!(
-            download_name(&long, "png"),
-            format!("{}.png", "x".repeat(80))
-        );
-    }
-
-    /// A download goes into a new private folder of its own, as a private file; folders past
-    /// their time go when the next one is made.
-    #[test]
-    fn downloads_are_private_and_old_ones_go() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        let dir = d.path().join("opened");
-        let a = new_download(&dir, "a.png", OPEN_KEEP, OPEN_TOTAL).unwrap();
-        let b = new_download(&dir, "a.png", OPEN_KEEP, OPEN_TOTAL).unwrap();
-        assert_ne!(a, b, "each in a folder of its own");
-        let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(a.parent().unwrap()), 0o700);
-        assert_eq!(mode(&a), 0o600);
-        assert_eq!(a.file_name().unwrap(), "a.png");
-        // Nothing is kept for a zero time: the next download removes both earlier ones.
-        std::thread::sleep(Duration::from_millis(20));
-        let c = new_download(&dir, "c.mp4", Duration::ZERO, OPEN_TOTAL).unwrap();
-        assert!(!a.exists() && !b.exists());
-        assert!(c.exists());
-        // Past the room left, the oldest go first.
-        std::fs::write(&c, vec![0u8; 100]).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        let d2 = new_download(&dir, "d.mp4", OPEN_KEEP, OPEN_TOTAL).unwrap();
-        std::fs::write(&d2, vec![0u8; 100]).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        let e = new_download(&dir, "e.mp4", OPEN_KEEP, 150).unwrap();
-        assert!(!c.exists(), "the oldest went");
-        assert!(d2.exists() && e.exists(), "the rest fit");
     }
 
     #[test]

@@ -55,6 +55,8 @@ pub mod capability {
     /// Answers [`super::Command::Judge`] and [`super::Command::Compare`]: a read-only model run
     /// over one session's stall.
     pub const JUDGE: &str = "judge";
+    /// Its judge writes what is going on as separate facts ([`super::ItemBrief`]'s `facts`).
+    pub const JUDGE_FACTS: &str = "judge_facts";
     /// Answers [`super::Command::Summarise`]: two lines on where a project stands.
     pub const SUMMARISE: &str = "summarise";
     /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
@@ -1738,8 +1740,17 @@ pub struct JudgeExample {
 /// ([`ItemBrief::tidy`]) before storing, and a view never trusts its lengths either.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemBrief {
+    /// What is going on as one text: written by older agents, and else made from the facts
+    /// ([`ItemBrief::sum_up`]) for the servers and views that know only it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// What is going on, one fact each, the one that matters most first.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "facts_or_none"
+    )]
+    pub facts: Vec<BriefFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<String>,
     /// `reply`, `dismiss`, `open`, `wait` or `none`.
@@ -1765,6 +1776,53 @@ pub struct ItemBrief {
     /// What the owner has to see before answering ("the new layout in PR #88").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<String>,
+    /// The judge said that the answer can't be undone. Set by the server when it is tidied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub irreversible: bool,
+}
+
+/// The facts that read as facts: a slip in one, or a later shape, costs neither the others nor the
+/// verdict or the item they come with.
+fn facts_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BriefFact>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let all = v.as_array().cloned().unwrap_or_default();
+    Ok(all
+        .into_iter()
+        .filter_map(|f| serde_json::from_value(f).ok())
+        .collect())
+}
+
+/// One thing that is going on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefFact {
+    #[serde(default)]
+    pub state: FactState,
+    pub text: String,
+}
+
+/// How a fact stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FactState {
+    /// Finished: it needs nothing more.
+    Done,
+    /// Not finished, or still running; any state this version doesn't know too.
+    #[default]
+    Open,
+    /// It waits on someone or something outside the session.
+    Blocked,
+}
+
+impl<'de> Deserialize<'de> for FactState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<FactState, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        let s = v.as_str().unwrap_or_default().trim().to_lowercase();
+        Ok(match s.as_str() {
+            "done" => FactState::Done,
+            "blocked" => FactState::Blocked,
+            _ => FactState::Open,
+        })
+    }
 }
 
 /// The parts, or none where they aren't as expected: a judge's slip in them, or a later shape,
@@ -1870,6 +1928,8 @@ pub struct BriefOf<'a> {
     pub reason: &'a str,
     /// Whether the judge said the reply can be undone.
     pub reversible: bool,
+    /// Whether the judge pointed at what it found (a memory entry, a turn of the transcript).
+    pub cited: bool,
 }
 
 impl ItemBrief {
@@ -1883,6 +1943,13 @@ impl ItemBrief {
     /// The longest option of a part that is kept. An option is what a number sends, so a longer
     /// one is left out, never cut.
     pub const OPTION_MAX: usize = 120;
+    /// The longest recommended reply that is kept: the same, never cut.
+    pub const REPLY_MAX: usize = 2000;
+    /// The longest topic, and fact, that is kept whole.
+    pub const TOPIC_MAX: usize = 28;
+    pub const FACT_MAX: usize = 72;
+    /// The most facts that are kept.
+    pub const FACTS: usize = 4;
 
     /// Whether it says nothing at all.
     pub fn is_empty(&self) -> bool {
@@ -1892,7 +1959,34 @@ impl ItemBrief {
     /// Whether the judge wrote none of it (it may still have the session's own questions as
     /// parts).
     pub fn unread(&self) -> bool {
-        self.summary.is_none() && self.needs.is_none() && self.recommend_action.is_none()
+        self.summary.is_none()
+            && self.facts.is_empty()
+            && self.needs.is_none()
+            && self.recommend_action.is_none()
+    }
+
+    /// Put every fact the summary doesn't say in it, whole: an older server screens a guess by the
+    /// summary and an older view shows it, and neither knows facts.
+    pub fn sum_up(&mut self) {
+        let mut all = self.summary.take().unwrap_or_default().trim().to_owned();
+        for f in &self.facts {
+            let text = f.text.trim().trim_end_matches('.');
+            if text.is_empty() || all.contains(text) {
+                continue;
+            }
+            if !all.is_empty() {
+                all.push_str(if all.ends_with(['.', '!', '?', '…']) {
+                    " "
+                } else {
+                    ". "
+                });
+            }
+            all.push_str(text);
+            if !text.ends_with(['!', '?', '…']) {
+                all.push('.');
+            }
+        }
+        self.summary = (!all.is_empty()).then_some(all);
     }
 
     /// Whether a recommendation on `basis` rests on something of the owner's. One that doesn't
@@ -1902,6 +1996,29 @@ impl ItemBrief {
             basis.map(|b| b.trim().to_lowercase()).as_deref(),
             Some("rule" | "habit" | "precedent")
         )
+    }
+
+    /// Whether it suggests an answer, to all of it or to one of its questions, that rests on
+    /// something of the owner's.
+    pub fn suggests_grounded(&self) -> bool {
+        let reply = self.recommend_reply.is_some()
+            && Self::grounded(self.recommend_basis.as_deref())
+            && !self.is_guess();
+        reply || self.parts.iter().any(|p| p.pick.is_some() && !p.guessed())
+    }
+
+    /// Say what is going on as `new` does, and keep what this one asks and suggests.
+    pub fn told_by(&mut self, new: ItemBrief) {
+        if !new.facts.is_empty() {
+            self.facts = new.facts;
+            self.summary = new.summary;
+        }
+        self.topic = self.topic.take().or(new.topic);
+    }
+
+    /// Whether it says to leave the item as it is: nothing is needed of the owner.
+    pub fn leaves(&self) -> bool {
+        self.recommend_action.as_deref() == Some("wait")
     }
 
     /// Whether the reply it recommends for a held item is only a guess.
@@ -1956,13 +2073,34 @@ impl ItemBrief {
         let needs = self.needs.clone().unwrap_or_default();
         let topic = self.topic.clone().unwrap_or_default();
         let summary = self.summary.clone().unwrap_or_default();
-        let around = [summary.as_str(), needs.as_str(), of.reason];
+        let facts = self.facts.clone();
+        let rec_why = self.recommend_why.clone().unwrap_or_default();
+        // Every fact, those that are cut or left out below too, and the answers beside a bare yes:
+        // what "no" would keep from happening is what "yes" does.
+        let around: Vec<&str> = [
+            summary.as_str(),
+            needs.as_str(),
+            of.reason,
+            rec_why.as_str(),
+        ]
+        .into_iter()
+        .chain(facts.iter().map(|f| f.text.as_str()))
+        .chain(of.suggested.iter().map(String::as_str))
+        .collect();
         let direction = of.ask_type == AskType::Direction;
         let unread = self.unread();
         let look = line(self.look_first, 40);
         let kind = guess::barred_kind(of.ask_type, of.stall)
             .or_else(|| (!of.reversible).then_some("this can't be undone."))
             .map(str::to_owned);
+
+        // On the owner's own ground: a rule, or their words on this very thing.
+        let ruled = |basis: Option<&str>| match basis {
+            Some("rule") => true,
+            Some("precedent") => of.cited,
+            _ => false,
+        };
+        let mut dropped = false;
 
         let mut parts: Vec<BriefPart> = Vec::new();
         let asked_parts = if of.held { self.parts } else { Vec::new() };
@@ -1988,7 +2126,7 @@ impl ItemBrief {
             }
             let pick = pick.filter(|n| *n < options.len());
             let mut part = BriefPart {
-                label: cut(one_line(&p.label), 20),
+                label: cut(one_line(&p.label), 40),
                 ask: cut(one_line(&p.ask), 160),
                 options,
                 pick,
@@ -1996,20 +2134,32 @@ impl ItemBrief {
                 sign_off: p.sign_off,
                 left_out,
             };
-            if part.guessed() && !Self::grounded(basis.as_deref()) {
+            if pick.is_some() && !ruled(basis.as_deref()) {
                 let reply = pick.map_or("", |n| part.options[n].as_str());
                 let whole = BriefPart {
                     ask: raw,
                     ..part.clone()
                 };
-                let why = guess::barred(&guess::Asked {
-                    asked: &[whole.ask.as_str(), p.label.as_str()],
+                let mut around = around.clone();
+                around.extend(p.options.iter().map(String::as_str));
+                let asked = [whole.ask.as_str(), p.label.as_str()];
+                let asked = guess::Asked {
+                    asked: &asked,
                     reply,
                     around: &around,
                     direction,
-                });
-                if kind.is_some() || why.is_some() || !whole.guessable(look.is_some(), reply) {
+                    for_good: !of.reversible,
+                };
+                let no = if Self::grounded(basis.as_deref()) {
+                    guess::needs_a_rule(&asked, p.sign_off == Some(true))
+                } else {
+                    kind.is_some()
+                        || guess::barred(&asked).is_some()
+                        || !whole.guessable(look.is_some(), reply)
+                };
+                if no {
                     part.pick = None;
+                    dropped = true;
                 }
             }
             if part.pick.is_some() {
@@ -2026,9 +2176,12 @@ impl ItemBrief {
             parts.clear();
         }
 
-        let mut reply = line(self.recommend_reply, 500);
+        let whole_reply = |r: Option<String>| {
+            line(r, usize::MAX).filter(|r| r.chars().count() <= Self::REPLY_MAX)
+        };
+        let mut reply = whole_reply(self.recommend_reply);
         if of.held {
-            let own = of.reply.and_then(|r| line(Some(r.to_owned()), 500));
+            let own = whole_reply(of.reply.map(str::to_owned));
             reply = reply.filter(|r| {
                 let mut any = of
                     .suggested
@@ -2038,8 +2191,34 @@ impl ItemBrief {
                 any.any(|a| key(a) == key(r))
             });
         }
+        let mut kept: Vec<BriefFact> = Vec::new();
+        for f in self.facts {
+            let text = one_line(&f.text);
+            let text = cut(text.trim_end_matches(['.', ' ']).to_owned(), Self::FACT_MAX);
+            let new = !text.is_empty() && !kept.iter().any(|have| key(&have.text) == key(&text));
+            if new {
+                kept.push(BriefFact {
+                    state: f.state,
+                    text,
+                });
+            }
+        }
+        // Too many: the last ones go, what blocks it only when nothing else is left.
+        while kept.len() > Self::FACTS {
+            let last = kept.iter().rposition(|f| f.state != FactState::Blocked);
+            kept.remove(last.unwrap_or(kept.len() - 1));
+        }
+        let mut told = ItemBrief {
+            summary: self.summary,
+            facts: kept,
+            ..ItemBrief::default()
+        };
+        if told.summary.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            told.sum_up();
+        }
         let mut b = ItemBrief {
-            summary: sentences(self.summary, 180),
+            summary: sentences(told.summary, 180),
+            facts: told.facts,
             needs: line(self.needs, 120),
             recommend_action: known(
                 self.recommend_action,
@@ -2048,9 +2227,10 @@ impl ItemBrief {
             recommend_reply: reply,
             recommend_why: line(self.recommend_why, 120),
             recommend_basis: known(self.recommend_basis, &Self::BASES),
-            topic: line(self.topic, 24),
+            topic: line(self.topic, Self::TOPIC_MAX),
             parts,
             look_first: look,
+            irreversible: false,
         };
         if !of.held && b.recommend_action.as_deref() == Some(Self::GUESS) {
             // What it would send by itself is what it says.
@@ -2065,31 +2245,46 @@ impl ItemBrief {
             }
             return (!b.is_empty()).then_some(b);
         }
+        let says = |b: &ItemBrief| {
+            let reply = matches!(b.recommend_action.as_deref(), Some("reply" | Self::GUESS));
+            reply && b.recommend_reply.is_some()
+        };
         let picked = b.parts.iter().any(|p| p.pick.is_some());
         if picked {
-            // Each question has its own: the why is about them.
+            // Each question has its own: the why is about them, and says which.
+            let why = b.recommend_why.take();
+            b.recommend_why = why
+                .map(|w| if dropped { why_kept(&b.parts, &w) } else { w })
+                .map(|w| cut(why_named(&b.parts, &w), 120))
+                .filter(|w| !w.is_empty());
             b.recommend_action = Some("none".into());
             b.recommend_reply = None;
             b.recommend_basis = None;
         }
-        if of.held && b.is_guess() {
-            let text = b.recommend_reply.clone().unwrap_or_default();
+        let text = b.recommend_reply.clone().unwrap_or_default();
+        if of.held && (b.is_guess() || (says(&b) && !ruled(b.recommend_basis.as_deref()))) {
             let mut asked: Vec<&str> = of.asked.to_vec();
             asked.extend(whole.iter().map(String::as_str));
             asked.extend([needs.as_str(), topic.as_str()]);
-            let why = if text.is_empty() {
+            let asked = guess::Asked {
+                asked: &asked,
+                reply: &text,
+                around: &around,
+                direction,
+                for_good: !of.reversible,
+            };
+            let why = if !b.is_guess() {
+                // Their answer to a like question is no ground for what can't be undone.
+                guess::needs_a_rule(&asked, false).then(|| {
+                    let named = guess::barred(&asked);
+                    named.unwrap_or_else(|| "this can't be undone.".to_owned())
+                })
+            } else if text.is_empty() {
                 // Not one of the answers: nothing to agree with, and the why is about it.
                 Some("none of the answers is backed by a rule or a past answer.".to_owned())
             } else {
                 kind.or_else(|| b.look_first.as_ref().map(|l| format!("look at {l} first.")))
-                    .or_else(|| {
-                        guess::barred(&guess::Asked {
-                            asked: &asked,
-                            reply: &text,
-                            around: &around,
-                            direction,
-                        })
-                    })
+                    .or_else(|| guess::barred(&asked))
             };
             match why {
                 Some(why) => {
@@ -2102,8 +2297,7 @@ impl ItemBrief {
             }
         }
         if !picked && !b.parts.is_empty() {
-            let says = matches!(b.recommend_action.as_deref(), Some("reply" | Self::GUESS));
-            if says && b.recommend_reply.is_some() {
+            if says(&b) {
                 // One reply to all of it stands over questions nobody picked an answer for.
                 b.parts.clear();
             } else {
@@ -2112,7 +2306,81 @@ impl ItemBrief {
                 b.recommend_basis = None;
             }
         }
-        (!b.is_empty()).then_some(b)
+        if b.is_empty() {
+            return None;
+        }
+        b.irreversible = !of.reversible;
+        Some(b)
+    }
+}
+
+/// What `why` says of the questions of `parts` that kept their pick: only the sentences that open
+/// with the label of one. The rest may argue for a pick that was dropped.
+pub(crate) fn why_kept(parts: &[BriefPart], why: &str) -> String {
+    let told = |s: &&str| {
+        let s = s.trim_start().to_lowercase();
+        let mut picked = parts.iter().filter(|p| p.pick.is_some());
+        picked
+            .any(|p| !p.label.is_empty() && s.starts_with(&format!("{}:", p.label.to_lowercase())))
+    };
+    let all = why.split_inclusive(['.', '!', '?']).filter(told);
+    all.map(str::trim).collect::<Vec<_>>().join(" ")
+}
+
+/// The why of a decision with several questions, opening with the label of the one it is about: put
+/// there when the judge opened with its answer or another name for it, or when only one question
+/// has a pick. What it says of a question whose pick was dropped goes.
+fn why_named(parts: &[BriefPart], why: &str) -> String {
+    let opens = |s: &str, with: &str| {
+        let with = format!("{}:", with.to_lowercase());
+        with.len() > 1 && s.to_lowercase().starts_with(&with)
+    };
+    let first = |s: &str| {
+        let w = s
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|w| !w.is_empty());
+        w.unwrap_or_default().to_lowercase()
+    };
+    // A sentence each, where one after the other opens with a label.
+    let mut said: Vec<String> = Vec::new();
+    for s in why.split_inclusive(['.', '!', '?']) {
+        let label = parts.iter().any(|p| opens(s.trim_start(), &p.label));
+        match said.last_mut().filter(|_| !label) {
+            Some(last) => last.push_str(s),
+            None => said.push(s.trim_start().to_owned()),
+        }
+    }
+    said.retain(|s| {
+        let about = parts.iter().find(|p| opens(s, &p.label));
+        about.is_none_or(|p| p.pick.is_some())
+    });
+    let why = said
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if why.is_empty() || parts.iter().any(|p| opens(&why, &p.label)) {
+        return why;
+    }
+    let picked = || {
+        let all = parts.iter().filter(|p| p.pick.is_some());
+        all.filter(|p| !p.label.is_empty())
+    };
+    if let Some((head, rest)) = why.split_once(':') {
+        let about = picked().find(|p| {
+            let answer = p.pick.and_then(|n| p.options.get(n));
+            answer.is_some_and(|a| a.eq_ignore_ascii_case(head)) || first(&p.label) == first(head)
+        });
+        if let Some(p) = about.filter(|_| head.chars().count() <= 40) {
+            return format!("{}: {}", p.label, rest.trim_start());
+        }
+    }
+    match (
+        picked().next(),
+        parts.iter().filter(|p| p.pick.is_some()).count(),
+    ) {
+        (Some(p), 1) => format!("{}: {why}", p.label),
+        _ => why,
     }
 }
 
@@ -2272,8 +2540,18 @@ impl ProjectSummary {
     }
 }
 
+/// Endings of files and technologies that no address has.
+const NO_HOST: [&str; 29] = [
+    "js", "mjs", "cjs", "ts", "tsx", "jsx", "json", "jsonl", "toml", "yaml", "yml", "html", "css",
+    "txt", "lock", "go", "rb", "php", "java", "kt", "kts", "sql", "swift", "csv", "xml", "png",
+    "svg", "pdf", "log",
+];
+/// Endings of files that are countries too: a file only beside another one.
+const FILE_OR_HOST: [&str; 5] = ["md", "rs", "py", "sh", "cc"];
+
 /// Where in `word` an address without a scheme starts: a host with a name for its last part, and
-/// something after it (`evil.example/pay`, not `Node.js` or `v1.2/v1.3`).
+/// something after it (`evil.example/pay`, not `Node.js/Deno`, `README.md/CHANGELOG.md` or
+/// `v1.2/v1.3`).
 fn bare_address(word: &str) -> Option<usize> {
     let end = word.find(['/', '?', '#'])?;
     if word[end + 1..].is_empty() && !word[end..].starts_with('/') {
@@ -2293,6 +2571,13 @@ fn bare_address(word: &str) -> Option<usize> {
         .last()?
         .0;
     let (name, last) = host[at..].rsplit_once('.')?;
+    let ending = |list: &[&str], e: &str| list.iter().any(|l| l.eq_ignore_ascii_case(e));
+    let after = word[end + 1..].trim_end_matches(|c: char| !c.is_alphanumeric());
+    let beside = after.rsplit_once('.').map_or("", |(_, e)| e);
+    let file = |e: &str| ending(&NO_HOST, e) || ending(&FILE_OR_HOST, e);
+    if ending(&NO_HOST, last) || (ending(&FILE_OR_HOST, last) && file(beside)) {
+        return None;
+    }
     (!name.is_empty() && last.chars().count() >= 2 && last.chars().all(char::is_alphabetic))
         .then_some(at)
 }
@@ -3549,6 +3834,7 @@ mod tests {
             reply: None,
             reason: "",
             reversible: true,
+            cited: false,
         }
     }
 
@@ -3627,7 +3913,7 @@ mod tests {
             ..ItemBrief::default()
         };
         let t = b.clone().tidy(&held(&[], &[])).unwrap();
-        assert_eq!(t.topic.as_deref(), Some("The badge in the header…"));
+        assert_eq!(t.topic.as_deref(), Some("The badge in the header of…"));
         let look = t.look_first.unwrap();
         assert!(look.chars().count() <= 40 && look.ends_with('…'), "{look}");
         assert_eq!(t.needs.as_deref(), Some("See notes.md for the colours."));
@@ -3674,6 +3960,451 @@ mod tests {
         };
         let t = b.tidy(&held(&[], &[])).unwrap();
         assert_eq!(t.summary.as_deref(), Some(first));
+    }
+
+    fn facts(of: &[(&str, &str)]) -> Vec<BriefFact> {
+        let v: Vec<_> = of
+            .iter()
+            .map(|(state, text)| json!({"state": state, "text": text}))
+            .collect();
+        serde_json::from_value(v.into()).unwrap()
+    }
+
+    #[test]
+    fn tidy_cuts_facts_and_writes_the_summary_for_older_views() {
+        let long = "The kettle page has nine photos in it, and each of them has a caption under it";
+        let b = ItemBrief {
+            facts: facts(&[
+                ("done", "The photos are in ~/shop/kettles/new."),
+                ("later", "The captions\nwait for a price"),
+                ("done", "the photos are in new"),
+                ("open", "  "),
+                ("Blocked", long),
+                ("open", "The menu is unchanged"),
+                ("open", "One too many"),
+            ]),
+            ..ItemBrief::default()
+        };
+        let t = b.tidy(&held(&[], &[])).unwrap();
+        let kept: Vec<_> = t.facts.iter().map(|f| (f.state, f.text.as_str())).collect();
+        assert_eq!(
+            kept,
+            [
+                (FactState::Done, "The photos are in new"),
+                (FactState::Open, "The captions wait for a price"),
+                (
+                    FactState::Blocked,
+                    "The kettle page has nine photos in it, and each of them has a caption…"
+                ),
+                (FactState::Open, "The menu is unchanged"),
+            ]
+        );
+        assert!(kept[2].1.chars().count() <= ItemBrief::FACT_MAX);
+        assert_eq!(
+            t.summary.as_deref(),
+            Some(
+                "The photos are in new. The captions wait for a price. The kettle page has nine \
+                 photos in it, and each of them has a caption… The menu is unchanged."
+            )
+        );
+        // One the judge wrote stands.
+        let b = ItemBrief {
+            summary: Some("The photos are in.".into()),
+            facts: t.facts,
+            ..ItemBrief::default()
+        };
+        let t = b.tidy(&held(&[], &[])).unwrap();
+        assert_eq!(t.summary.as_deref(), Some("The photos are in."));
+        assert_eq!(t.facts.len(), 4);
+    }
+
+    #[test]
+    fn what_blocks_it_is_the_last_fact_to_go() {
+        let of = |v: &[(&str, &str)]| {
+            let b = ItemBrief {
+                facts: facts(v),
+                ..ItemBrief::default()
+            };
+            let t = b.tidy(&held(&[], &[])).unwrap();
+            t.facts.iter().map(|f| f.text.clone()).collect::<Vec<_>>()
+        };
+        let all = [
+            ("done", "One"),
+            ("blocked", "Two"),
+            ("open", "Three"),
+            ("done", "Four"),
+            ("open", "Five"),
+            ("blocked", "Six"),
+        ];
+        assert_eq!(of(&all), ["One", "Two", "Three", "Six"]);
+        let held_up: Vec<_> = all.iter().map(|(_, t)| ("blocked", *t)).collect();
+        assert_eq!(of(&held_up), ["One", "Two", "Three", "Four"]);
+    }
+
+    /// A decision that asks two things, with these picks and this why.
+    fn two(picks: [Option<usize>; 2], basis: &str, why: &str) -> ItemBrief {
+        serde_json::from_value(json!({
+            "needs": "Settle both.", "recommend_action": "none", "recommend_why": why,
+            "parts": [
+                {"label": "Kettle", "ask": "Which kettle leads?",
+                 "options": ["Red one", "Blue one"], "pick": picks[0], "basis": basis},
+                {"label": "Lid", "ask": "Is the lid on?",
+                 "options": ["Yes", "No"], "pick": picks[1], "basis": basis}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_why_of_several_questions_says_which_one_it_is_about() {
+        let one = [Some(0), None];
+        let both = [Some(0), Some(1)];
+        for (picks, why, want) in [
+            (one, "Kettle: it is brighter.", "Kettle: it is brighter."),
+            (one, "It is brighter.", "Kettle: It is brighter."),
+            (one, "Red one: it is brighter.", "Kettle: it is brighter."),
+            (both, "red one: it is brighter.", "Kettle: it is brighter."),
+            // Another name for it, and one whose pick isn't there.
+            (
+                both,
+                "Kettle-lead choice: it is brighter.",
+                "Kettle: it is brighter.",
+            ),
+            (
+                one,
+                "Kettle: it is no. 1. Lid: it keeps the dust out.",
+                "Kettle: it is no. 1.",
+            ),
+            // About both of them, or nobody knows which.
+            (both, "They match the shop.", "They match the shop."),
+        ] {
+            let t = two(picks, "guess", why).tidy(&held(&[], &[])).unwrap();
+            assert_eq!(t.parts.len(), 2);
+            assert_eq!(t.recommend_why.as_deref(), Some(want), "{why}");
+        }
+    }
+
+    /// Whatever is beside a bare yes is read, the other answers to its own question too.
+    #[test]
+    fn a_bare_yes_to_a_part_is_barred_by_its_other_answers() {
+        let with = |other: &str| {
+            let mut b = two([None, Some(0)], "guess", "Lid: it is on.");
+            b.parts[1].options[1] = other.into();
+            b.tidy(&held(&[], &[])).unwrap().parts[1].pick
+        };
+        assert_eq!(with("No, off"), Some(0));
+        assert_eq!(with("No, keep the old table, delete nothing"), None);
+    }
+
+    /// The owner's habit, or a like case the judge can't point at, picks nothing that can't be
+    /// undone and signs nothing off. A merge is let through: it asks once more before it goes.
+    #[test]
+    fn a_like_answer_picks_nothing_that_cant_be_undone() {
+        let pick = |basis: &str, cited: bool, ask: &str, option: &str| {
+            let mut b = two([None, Some(0)], basis, "Lid: you said so once.");
+            b.parts[1].ask = ask.into();
+            b.parts[1].options[0] = option.into();
+            b.tidy(&BriefOf {
+                cited,
+                ..held(&[], &[])
+            })
+            .unwrap()
+            .parts[1]
+                .pick
+                .is_some()
+        };
+        for (ask, option) in [
+            ("Delete the old table?", "Yes"),
+            ("What about the old table?", "Wipe it"),
+            ("Refund them?", "Yes, all of it"),
+            ("Where does it go?", "To production"),
+            ("Is the mock signed off?", "Yes"),
+            ("What do you say to it?", "Looks good"),
+            ("Merge #12 and delete the table?", "Yes"),
+        ] {
+            assert!(!pick("habit", true, ask, option), "{ask} {option}");
+            assert!(!pick("precedent", false, ask, option), "{ask} {option}");
+            // A rule, or their own words on this very thing.
+            assert!(pick("rule", false, ask, option), "{ask} {option}");
+            assert!(pick("precedent", true, ask, option), "{ask} {option}");
+        }
+        for (ask, option) in [
+            ("Merge #12 now?", "Yes, merge it"),
+            ("Approve the merge of #12?", "Yes"),
+            ("Which side is it on?", "Left"),
+        ] {
+            assert!(pick("habit", false, ask, option), "{ask} {option}");
+        }
+        // A bare yes answers what the facts say it does.
+        let mut b = two([None, Some(0)], "habit", "Lid: you said so once.");
+        b.facts = facts(&[("open", "The old table is deleted on yes")]);
+        assert_eq!(b.tidy(&held(&[], &[])).unwrap().parts[1].pick, None);
+    }
+
+    /// The same for one reply to all of it; and where the judge says that it can't be undone,
+    /// whatever it is called.
+    #[test]
+    fn a_like_answer_suggests_no_reply_that_cant_be_undone() {
+        let says = |basis: &str, cited: bool, reversible: bool, ask: &str, reply: &str| {
+            let b = ItemBrief {
+                needs: Some("Settle it.".into()),
+                recommend_action: Some("reply".into()),
+                recommend_reply: Some(reply.into()),
+                recommend_basis: Some(basis.into()),
+                ..ItemBrief::default()
+            };
+            let suggested = [reply.to_owned(), "Not yet".to_owned()];
+            let b = b.tidy(&BriefOf {
+                cited,
+                reversible,
+                ..held(&suggested, &[ask])
+            });
+            let b = b.unwrap();
+            assert_eq!(b.irreversible, !reversible);
+            assert_eq!(b.suggests_grounded(), b.recommend_reply.is_some());
+            b.recommend_reply.is_some()
+        };
+        for (ask, reply) in [
+            ("Delete the old table?", "Yes"),
+            ("What about the old table?", "Wipe it"),
+            ("Is the mock signed off?", "Yes"),
+            ("What about the server?", "Turn it off for good"),
+        ] {
+            for rev in [true, false] {
+                assert!(!says("habit", true, rev, ask, reply), "{ask} {reply}");
+                assert!(!says("precedent", false, rev, ask, reply), "{ask} {reply}");
+                assert!(says("precedent", true, rev, ask, reply), "{ask} {reply}");
+                assert!(says("rule", false, rev, ask, reply), "{ask} {reply}");
+            }
+        }
+        for rev in [true, false] {
+            assert!(says("habit", false, rev, "Merge #12 now?", "Yes, merge it"));
+            assert_eq!(
+                says("habit", false, rev, "Which side is it on?", "Left"),
+                rev
+            );
+        }
+    }
+
+    /// A reply that merges is suggested on a like answer, whatever the question it leaves open
+    /// names; not one that says yes to that as well.
+    #[test]
+    fn a_like_answer_still_suggests_a_merge_beside_another_question() {
+        let ask = "OK to merge PR #12, and should closing the page remove its draft note?";
+        for (reply, kept) in [
+            (
+                "OK to merge #12. I'll answer the note question later.",
+                true,
+            ),
+            ("Merge #12. Yes to the rest.", false),
+            ("Merge #12 and remove the note.", false),
+            ("Yes", false),
+        ] {
+            let b = ItemBrief {
+                needs: Some("OK the #12 merge, and decide if closing removes the note.".into()),
+                recommend_action: Some("reply".into()),
+                recommend_reply: Some(reply.into()),
+                recommend_why: Some("You OK'd a like merge today.".into()),
+                recommend_basis: Some("habit".into()),
+                ..ItemBrief::default()
+            };
+            let suggested = [reply.to_owned(), "Not yet".to_owned()];
+            let b = b.tidy(&held(&suggested, &[ask])).unwrap();
+            assert_eq!(b.recommend_reply.is_some(), kept, "{reply}");
+            let why = b.recommend_why.unwrap();
+            assert_eq!(why.starts_with("You OK'd"), kept, "{reply}: {why}");
+        }
+    }
+
+    /// A merge with more agreed to beside it, however it is said, needs a rule as the more does.
+    #[test]
+    fn a_merge_that_agrees_to_more_is_not_suggested_from_a_habit() {
+        for (reply, kept) in [
+            ("Merge #12", true),
+            ("Yes, merge it", true),
+            ("Squash and merge", true),
+            ("Merge both", false),
+            ("Merge it, yes to both", false),
+            ("Yes to both, merge first", false),
+            ("Merge it and the rest too", false),
+            ("Merge #12, go ahead with the rest", false),
+            ("Merge #12, then the other", false),
+            ("Merge #12 and clean up", false),
+            ("Merge and get rid of the branch", false),
+            ("Yes, merge and the rest as well", false),
+            ("Yes, merge all", false),
+            ("Merge it. Same for the other", false),
+            ("Merge it. Both, please", false),
+        ] {
+            let b = ItemBrief {
+                needs: Some("Merge #12 and delete the branch?".into()),
+                recommend_action: Some("reply".into()),
+                recommend_reply: Some(reply.into()),
+                recommend_why: Some("You OK'd a like merge today.".into()),
+                recommend_basis: Some("habit".into()),
+                ..ItemBrief::default()
+            };
+            let suggested = [reply.to_owned(), "Not yet".to_owned()];
+            let asked = ["Merge #12 and delete the branch?"];
+            let b = b.tidy(&held(&suggested, &asked)).unwrap();
+            assert_eq!(b.recommend_reply.is_some(), kept, "{reply}");
+        }
+    }
+
+    /// Where a pick was dropped, only what is said of the picks that stay is kept.
+    #[test]
+    fn the_why_of_a_dropped_pick_goes_with_it() {
+        for (why, want) in [
+            (
+                "It is safe to do. Size: it fills the page.",
+                Some("Size: it fills the page."),
+            ),
+            (
+                "Size: it fills the page. Nobody uses the lid.",
+                Some("Size: it fills the page."),
+            ),
+            ("Lid: nobody uses it.", None),
+            ("Nobody uses it.", None),
+        ] {
+            let mut b = two([Some(0), Some(0)], "habit", why);
+            b.parts[0].label = "Size".into();
+            b.parts[1].ask = "Delete the lid?".into();
+            let b = b.tidy(&held(&[], &[])).unwrap();
+            assert!(b.parts[0].pick.is_some() && b.parts[1].pick.is_none());
+            assert_eq!(b.recommend_why.as_deref(), want, "{why}");
+        }
+    }
+
+    /// The judge wrote them: it is not asked again for what it left out.
+    #[test]
+    fn a_brief_of_facts_alone_was_read() {
+        let b = ItemBrief {
+            facts: facts(&[("open", "The page is up")]),
+            ..ItemBrief::default()
+        };
+        assert!(!b.unread(), "{b:?}");
+        assert!(ItemBrief::default().unread());
+    }
+
+    #[test]
+    fn a_slip_in_a_fact_costs_only_that_fact() {
+        let b: ItemBrief = serde_json::from_value(json!({
+            "needs": "Pick one.",
+            "facts": [{"state": 7, "text": "The page is up"}, "words", {"state": "done"}]
+        }))
+        .unwrap();
+        assert_eq!(b.facts, facts(&[("open", "The page is up")]));
+        for odd in [json!(null), json!("words"), json!({"text": "x"})] {
+            let b: ItemBrief =
+                serde_json::from_value(json!({"needs": "Pick one.", "facts": odd})).unwrap();
+            assert_eq!(b.needs.as_deref(), Some("Pick one."));
+            assert!(b.facts.is_empty());
+        }
+    }
+
+    /// What leaves the agent says every fact in the summary too, whole: a server from before
+    /// facts screens a guess by it.
+    #[test]
+    fn a_summary_says_every_fact_to_an_older_server() {
+        let mut b = ItemBrief {
+            summary: Some("The page is up".into()),
+            facts: facts(&[
+                ("open", "The old table is deleted on yes."),
+                ("done", "The page is up"),
+            ]),
+            ..ItemBrief::default()
+        };
+        b.sum_up();
+        let once = "The page is up. The old table is deleted on yes.";
+        assert_eq!(b.summary.as_deref(), Some(once));
+        b.sum_up();
+        assert_eq!(b.summary.as_deref(), Some(once));
+        let mut none = ItemBrief::default();
+        none.sum_up();
+        assert_eq!(none.summary, None);
+    }
+
+    /// It is what would be sent: half of it would say something else.
+    #[test]
+    fn a_long_recommended_reply_is_kept_whole_or_not_at_all() {
+        let of = |reply: &str| ItemBrief {
+            needs: Some("Pick one.".into()),
+            ..guess(reply, Some("guess"))
+        };
+        let long = "The red one, with its lid. ".repeat(40).trim().to_owned();
+        assert!(long.chars().count() > 1000);
+        let ab = list(&[&long, "The blue one"]);
+        let t = of(&long).tidy(&held(&ab, &["Which one?"])).unwrap();
+        assert_eq!(t.recommend_reply.as_deref(), Some(long.as_str()));
+        let long = long.repeat(2);
+        let ab = list(&[&long, "The blue one"]);
+        let t = of(&long).tidy(&held(&ab, &["Which one?"])).unwrap();
+        assert_eq!(t.recommend_reply, None);
+    }
+
+    /// A bare yes says nothing of what it allows: whatever text around it names an act that
+    /// can't be undone bars it, however far down the list and however short the reason is.
+    #[test]
+    fn a_bare_yes_is_barred_by_an_act_in_any_fact() {
+        let ab = list(&["Yes", "Not yet"]);
+        let texts = [
+            "The photos are in",
+            "The captions are in",
+            "The menu is done",
+            "The page is up",
+        ];
+        let calm: Vec<_> = texts.iter().map(|t| ("done", *t)).collect();
+        let yes = |facts_: &[(&str, &str)]| ItemBrief {
+            facts: facts(facts_),
+            ..guess("Yes", Some("guess"))
+        };
+        let q = ["Shall I go on?"];
+        let t = yes(&calm).tidy(&held(&ab, &q)).unwrap();
+        assert!(t.is_guess(), "{t:?}");
+        let long = format!("{} and then the old photos are deleted", "word ".repeat(30));
+        for act in [
+            "The old photos are deleted next",
+            "PR #7 merges on a yes",
+            &long,
+        ] {
+            for at in 0..=calm.len() {
+                let mut all = calm.clone();
+                all.insert(at, ("open", act));
+                let t = yes(&all).tidy(&held(&ab, &q)).unwrap();
+                assert_eq!(t.recommend_action.as_deref(), Some("none"), "{act} {at}");
+                assert_eq!(t.recommend_reply, None);
+                // From an agent that says it in the summary, an older server bars it as well.
+                let mut b = yes(&all);
+                b.sum_up();
+                b.facts.clear();
+                let t = b.tidy(&held(&ab, &q)).unwrap();
+                assert_eq!(t.recommend_action.as_deref(), Some("none"), "{act} {at}");
+            }
+        }
+        // A pick of one of several questions the same.
+        let parts = |facts_: Vec<BriefFact>| {
+            let mut parts = two_parts("Shall I go on?", "guess");
+            parts[0].options = ab.clone();
+            ItemBrief {
+                facts: facts_,
+                parts,
+                ..ItemBrief::default()
+            }
+        };
+        let t = parts(facts(&calm)).tidy(&held(&[], &q)).unwrap();
+        assert_eq!(t.parts[0].pick, Some(0));
+        let t = parts(facts(&[("open", "The old photos are deleted next")]))
+            .tidy(&held(&[], &q))
+            .unwrap();
+        assert_eq!(t.parts[0].pick, None);
+        // So does the why, and the answer beside it.
+        let b = ItemBrief {
+            recommend_why: Some("You merged the last one.".into()),
+            ..yes(&calm)
+        };
+        assert!(!b.tidy(&held(&ab, &q)).unwrap().is_guess());
+        let beside = list(&["Yes", "No, don't delete them"]);
+        assert!(!yes(&calm).tidy(&held(&beside, &q)).unwrap().is_guess());
     }
 
     fn guess(reply: &str, basis: Option<&str>) -> ItemBrief {
@@ -3733,7 +4464,12 @@ mod tests {
                 let t = t.unwrap();
                 assert_eq!(t.recommend_action.as_deref(), Some("none"), "{w}");
                 assert_eq!(t.recommend_reply, None, "{w}");
-                assert!(t.recommend_why.unwrap().contains("can't be undone"), "{w}");
+                let want = if *w == "merge" {
+                    "merging is yours to decide."
+                } else {
+                    "can't be undone"
+                };
+                assert!(t.recommend_why.unwrap().contains(want), "{w}");
             }
             let mut b = ItemBrief {
                 parts: two_parts(&asked, "guess"),
@@ -3995,6 +4731,14 @@ mod tests {
             (
                 "The and/or rule of v1.2/v1.3 needs Node.js.",
                 "The and/or rule of v1.2/v1.3 needs Node.js.",
+            ),
+            (
+                "It runs on Node.js/Deno, see README.md/CHANGELOG.md and main.rs/lib.rs.",
+                "It runs on Node.js/Deno, see README.md/CHANGELOG.md and main.rs/lib.rs.",
+            ),
+            (
+                "Pay at evil.md/pay, evil.net/index.html or evil.rs/#a now",
+                "Pay at, or now",
             ),
             ("[ ] The cart [draft] waits.", "[ ] The cart [draft] waits."),
         ] {
@@ -4503,6 +5247,7 @@ mod tests {
     #[test]
     fn assistant_capabilities_are_named() {
         assert_eq!(capability::JUDGE, "judge");
+        assert_eq!(capability::JUDGE_FACTS, "judge_facts");
         assert_eq!(capability::SUMMARISE, "summarise");
         assert_eq!(server_capability::ASSISTANT, "assistant");
     }

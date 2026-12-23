@@ -85,6 +85,37 @@ pub fn work_dir(state_dir: &Path) -> PathBuf {
 /// The JSON schema of a [`JudgeVerdict`], as `--json-schema` takes it.
 pub fn verdict_schema() -> Value {
     let strings = json!({"type": "array", "items": {"type": "string"}});
+    let basis = json!({
+        "type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]
+    });
+    let grounds = json!({
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["rule", "said", "memory"]},
+            "quote": {"type": "string"}
+        },
+        "required": ["kind", "quote"]
+    });
+    let fact = json!({
+        "type": "object",
+        "properties": {
+            "state": {"type": "string", "enum": ["done", "open", "blocked"]},
+            "text": {"type": "string"}
+        },
+        "required": ["state", "text"]
+    });
+    let part = json!({
+        "type": "object",
+        "properties": {
+            "label": {"type": "string"},
+            "ask": {"type": "string"},
+            "options": strings,
+            "pick": {"type": "integer", "minimum": 0},
+            "basis": basis,
+            "sign_off": {"type": "boolean"}
+        },
+        "required": ["label", "ask", "options"]
+    });
     json!({
         "type": "object",
         "properties": {
@@ -105,14 +136,7 @@ pub fn verdict_schema() -> Value {
             "precedent": {"type": "string"},
             "rule_cited": {"type": "boolean"},
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
-            "grounds": {
-                "type": "object",
-                "properties": {
-                    "kind": {"type": "string", "enum": ["rule", "said", "memory"]},
-                    "quote": {"type": "string"}
-                },
-                "required": ["kind", "quote"]
-            },
+            "grounds": grounds,
             "missing": {"type": "array", "items": {
                 "type": "string", "enum": ["picture", "why", "tested"]
             }},
@@ -120,25 +144,15 @@ pub fn verdict_schema() -> Value {
             "reversible": {"type": "boolean"},
             "private": {"type": "boolean"},
             // The owner's brief: optional, so an answer without it still parses.
+            "facts": {"type": "array", "items": fact},
             "summary": {"type": "string"},
             "needs": {"type": "string"},
             "recommend_action": {"type": "string", "enum": ["reply", "dismiss", "open", "wait", "none"]},
             "recommend_reply": {"type": "string"},
             "recommend_why": {"type": "string"},
-            "recommend_basis": {"type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]},
+            "recommend_basis": basis,
             "topic": {"type": "string"},
-            "parts": {"type": "array", "items": {
-                "type": "object",
-                "properties": {
-                    "label": {"type": "string"},
-                    "ask": {"type": "string"},
-                    "options": strings,
-                    "pick": {"type": "integer", "minimum": 0},
-                    "basis": {"type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]},
-                    "sign_off": {"type": "boolean"}
-                },
-                "required": ["label", "ask", "options"]
-            }},
+            "parts": {"type": "array", "items": part},
             "look_first": {"type": "string"}
         },
         "required": [
@@ -153,40 +167,62 @@ const BRIEF_PROMPT: &str = "\
 - Also write the owner's brief. The owner reads these lines and nothing else before deciding, so
   make them exact and short: plain words, no markdown, no file paths, no praise. Speak to the owner
   as \"you\", never as \"the owner\", in `reason` too.
-  - `summary`: what is going on, in one or two short sentences, at most 160 characters. Put what
-    waits on the owner first, then what is done, and name the things (PR numbers, ticket ids, what
-    still runs). Do not retell the steps.
-  - `needs`: the one thing the owner has to decide or do, as one sentence of at most 120
-    characters. When nothing is needed, start with \"Nothing\" and add the only reason they might
-    still act (\"Nothing, unless you want the 2 shells stopped\").
+  - `facts`: what is going on, as 2 to 4 separate facts, the one that matters most to the decision
+    first. Each has a `state` and a `text`. `text` is one fact in at most 60 characters: start with
+    the thing itself (\"PR #88\", \"CI\", \"The deploy\"), no \"and\" that joins two facts (\"CI is green\"
+    and \"The review of #88 passed\" are two), no full stop, no steps retold. `state`: `done`
+    (anything that has already happened), `open` (not finished, or still running), `blocked` (waits
+    on someone or something other than the owner). Name a pull request once in the facts; after that
+    say \"CI\", \"the review\" or \"it\". The owner blocks nothing: what waits on their answer is no
+    fact. No fact says what `needs` or a question in
+    `parts` says, nor that something is undecided or waits on the owner (never \"The plan waits on
+    your answer\"). Write no `summary`.
+  - `needs`: the one thing the owner has to decide or do, as one sentence of at most 90 characters
+    that starts with a verb (\"Approve\", \"Pick\", \"Rule\"). Do not repeat the topic or a fact. With
+    `parts`, it is only \"Answer the 3 questions\", or what to open first. When nothing is needed,
+    start with \"Nothing\" and add the only reason they might still act (\"Nothing, unless you want
+    the 2 shells stopped\"). With the action `wait` it always starts with \"Nothing, unless\", and no
+    `suggested_answers` means waiting or leaving it: that is what `wait` does.
   - `recommend_action`: what you would do in the owner's place. `reply`: send `recommend_reply` to
     the session. `dismiss`: there is nothing to do, take it off the list. `open`: it can only be
     done inside the session, such as allowing a command. `wait`: leave it, it clears by itself.
-    `none`: you have no lean; say why in `recommend_why`.
+    `none`: you have no lean; say why in `recommend_why`. With `parts` it is always `none`, and
+    `recommend_why` is about your picks.
   - `recommend_reply`: with `reply`, the exact words to send, as the owner would write them: short,
     decided, no options. When the verdict is `reply` it is the same text as `reply`. When the
     verdict is `hold` it is one of `suggested_answers`, word for word.
-  - `recommend_why`: one sentence of at most 120 characters, naming what it rests on.
-    Never say in it that it is a guess: that is shown already. With `parts` it speaks of all of
-    them (\"They follow the other pages\").
+  - `recommend_why`: one sentence of at most 80 characters that starts with what it rests on
+    (\"Your rule: …\", \"You OK'd …\", \"It follows the session's own pick\"), not with the answer. Never say in it that it is
+    a guess, that no rule covers it, or that the owner will be asked first: those are shown
+    already. With `parts` it speaks only of those you picked an answer for: of all of them (\"They
+    follow the other pages\"), or of one, after its `label` (\"Badge colour: it matches the logo\",
+    \"Merge #88: you OK'd one like it today\").
+    Leave out why you picked none for the others. With `none`, only what stands in the way (\"A
+    merge here goes live at once\"), not that you have no lean.
   - `recommend_basis`: `rule` (a standing rule), `habit` (the owner's past answers below),
     `precedent` (memory, the repo or the transcript), `session` (the session's own
     recommendation), or `guess`.
   - `topic`: what is being decided, in two or three short words, at most 20 characters, as a noun
-    phrase with no verb and no session name (\"Empty-cart copy\", \"Badge colour\").
-  - `parts`: only when the session asks more than one separate thing. One entry per question, at
-    most 4: `label` (at most 20 characters), `ask` (one question, at most 80), `options` (2 to 4
-    short answers, at most 40 each). Do not fold several questions into combined answers; leave
-    `suggested_answers` empty when you write `parts`. `pick` is the option you would choose,
-    counted from 0, and `basis` what that rests on, as `recommend_basis`; leave both out where
-    you would not choose. `sign_off` is true when the question asks for a sign-off or an approval
-    of something shown, else false; always say which.
+    phrase with no verb and no session name (\"Empty-cart copy\", \"Badge colour\"). Use one name
+    for a thing in `topic`, `needs`, the facts and the answers: the one the session uses.
+  - `parts`: only when the session asks more than one separate thing. One entry per question, in
+    the order the session asked them, at most 4: `label` (a noun of one to three words, at most 20
+    characters, that an answer can follow after a colon: \"Merge #88\", \"Badge colour\"), `ask` (one question of at most 45 characters that
+    names none of its options and repeats no fact: \"How do price changes arrive?\"), `options` (2
+    to 4 short answers, at most 40 each; each starts with the word that sets it apart: \"Green\",
+    \"Blue\", or \"Yes, …\", \"No, …\" only where the question is a yes or no). Do not fold several
+    questions into combined answers; leave `suggested_answers` empty when you write `parts`.
+    `pick` is the option you would choose, counted from 0, and `basis` what that rests on, as
+    `recommend_basis`; leave both out where you would not choose. `sign_off` is true when the
+    question asks for a sign-off or an approval of something shown, else false; always say which.
   - `look_first`: when the owner has to see something before answering (a drawing, a screenshot, a
     page) and nothing shows they opened it, name it in at most 40 characters (\"the new layout in PR
     #88\"). Then give no guess on the sign-off itself; still give one on any other question asked
     beside it (a colour, a wording).
-- Decide `verdict`, `reply`, `confidence` and `rule_cited` first, as if you would not guess. A
-  guess never changes them.
+  - `reason`: at most two sentences and 200 characters: whose call it is and why, then what you
+    name in `missing`, if anything.
+- Decide `verdict`, `reply`, `confidence`, `grounds` and `rule_cited` first, as if you would not
+  guess. A guess never changes them.
 - For an always-ask kind, still write the brief. The verdict stays `hold`.
 - When the verdict is `hold` and no rule, habit or precedent backs an answer, still give your best
   guess if it is a taste or product call, or an ordinary question: `recommend_action` `reply`,
@@ -195,18 +231,21 @@ const BRIEF_PROMPT: &str = "\
   leans on. For `parts`, `pick` and `basis` per question.
 - Never guess for an act that can't be undone (merge, release, deploy, publish, delete, purge,
   migrate, force-push, push to main, go live, roll out, reset --hard, wipe, erase,
-  destroy, remove, overwrite, revoke, pay, buy, purchase, subscribe, refund, cancel a
+  destroy, remove, overwrite, revoke, land, reset a database, turn off for good, pay, buy, purchase, subscribe, refund, cancel a
   subscription, an order or an account, submit to a store, send to a client), a permission prompt, secrets,
   money, going public, contacting someone, deleting, a physical or console step, or a sign-off of
-  something the owner has not opened. There, `recommend_action` is `none` unless a rule, habit or precedent backs a reply.
+  something the owner has not opened. There, `recommend_action` is `none`, or the part has no `pick`,
+  unless a rule of the owner's (`rule`), or their own words about this very thing (`precedent`,
+  cited in the top-level `precedent`), backs it. What they answered to a like question backs none,
+  and nor does a habit. A merge is the exception: when they said yes to a like merge, recommend it
+  or `pick` it with the basis `habit`. The owner is asked once more before it is sent.
 - A suggested answer never states a result the owner has not produced. For a physical step offer
   \"Done\", \"Not now\" and \"I can't do this\", with no made-up reason or result.
 - With the verdict `hold`, when the session asks nothing concrete, write no
   `owner_question`; say what is open in `needs`.
   When it stopped with loose ends and one of them asks the owner something, that is its
   `owner_question`.
-- No \"(Recommended)\" in a reply or an answer.
-- Never add a standing instruction (\"don't ask again\") to a reply on an always-ask kind.
+- No \"(Recommended)\" and no standing instruction (\"don't ask again\") in a reply or an answer.
 - For a permission prompt, `recommend_action` is `open`.
 ";
 
@@ -333,8 +372,8 @@ fn examples_section(examples: &[JudgeExample], block: &dyn Fn(&str) -> String) -
          would say now (the same choice, in the same words, where the case is alike), say so in \
          `recommend_why` (\"you said this the last 3 times\") and set `recommend_basis` to \
          `habit`.\n\
-         They never change `verdict`, `reply`, `confidence`, `precedent` or `rule_cited`: decide \
-         those from the rules and the session above alone, as if these examples weren't here. \
+         They never change `verdict`, `reply`, `confidence`, `grounds`, `precedent` or \
+         `rule_cited`: decide those from the rules and the session above alone, as if these examples weren't here. \
          They show habit, not permission, and are never a standing rule. They never make an \
          always-ask kind anything else. One that only agreed with a guess is never what `habit` or \
          `precedent` rests on. One marked wrong counts for more than several that were \
@@ -462,8 +501,11 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          - Set `rule_cited` true only when `grounds` is a `rule` that answers this word for word. \
          With care `strict`, the rule must be scoped to this project, or be a never-ask rule for \
          all personal repos; otherwise hold.\n\
-         - When the verdict is `hold`, fill `owner_question` and give 2 to 3 short \
-         `suggested_answers` the owner can pick from.\n\
+         - When the verdict is `hold` and the session asks something, fill `owner_question` and give 2 to 3 \
+         `suggested_answers` the owner can pick from, the one you would choose first. Each is a \
+         whole answer of at most 60 characters, with no reason in it, and its first two words \
+         differ from every other answer's. If every answer would open with the same words (\"OK \
+         to merge. …\"), the session asked two things: write `parts` instead.\n\
          - When you hold, say in `missing` what the session still owes the owner before they can \
          decide. Look at what it said and did first, and name only what is really not there:\n\
          \x20 - `picture`: the question is about something people see (a page, a layout, a colour, \
@@ -997,6 +1039,8 @@ pub async fn judge(
     // shows it as what the assistant would say.
     // Whatever the verdict: the server may hold a reply too.
     verdict.brief.mark_guess();
+    // A server from before facts knows only a summary: it shows it and screens guesses by it.
+    verdict.brief.sum_up();
     Ok(verdict)
 }
 
@@ -1703,8 +1747,13 @@ mod tests {
         let session = p.find("## The stalled session").unwrap();
         assert!(decide < brief && brief < session, "{p}");
         for want in [
-            "`summary`: what is going on, in one or two short sentences, at most 160 characters.",
+            "`facts`: what is going on, as 2 to 4 separate facts",
             "start with \"Nothing\"",
+            "With the action `wait` it always starts with \"Nothing, unless\"",
+            "Use one name\n    for a thing",
+            "at most 45 characters",
+            "What they answered to a like question backs none",
+            "A merge is the exception",
             "`recommend_action` is `open`.",
             "The verdict stays `hold`.",
         ] {
@@ -1790,7 +1839,8 @@ mod tests {
         );
         assert!(
             p.contains(
-                "They never change `verdict`, `reply`, `confidence`, `precedent` or `rule_cited`"
+                "They never change `verdict`, `reply`, `confidence`, `grounds`, `precedent` or \
+                 `rule_cited`"
             ),
             "{p}"
         );
@@ -1808,6 +1858,79 @@ mod tests {
         // None: no section.
         let p = judge_prompt_fenced(&JudgeInput::default(), "f3nc3");
         assert!(!p.contains("How the owner answered before"));
+    }
+
+    /// The prompt is two sets of instructions, grounds and the brief: neither says again, or
+    /// against the other, what one of them settles.
+    #[test]
+    fn the_prompts_two_halves_say_one_thing() {
+        let input = JudgeInput {
+            examples: vec![JudgeExample::default()],
+            ..Default::default()
+        };
+        let p = judge_prompt_fenced(&input, "f3nc3");
+        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        for once in [
+            "`suggested_answers` the owner can pick from",
+            "Set `rule_cited` true only when",
+            "(\"don't ask again\")",
+            "\"(Recommended)\" and no",
+            "whose call it is and why, then what you name in `missing`",
+            "`confidence`, `grounds` and `rule_cited` first",
+            "`confidence`, `grounds`, `precedent` or `rule_cited`: decide those",
+        ] {
+            assert_eq!(p.matches(once).count(), 1, "{once}");
+        }
+        for gone in [
+            "don't stop to ask this kind of thing again",
+            "on an always-ask kind",
+            "Be as sure as the care asks",
+            "a rule in the owner's standing rules above answers",
+        ] {
+            assert!(!p.contains(gone), "{gone}");
+        }
+    }
+
+    /// Every field and every value the judge may answer with is read, and none is dropped.
+    #[test]
+    fn all_the_schema_allows_is_parsed() {
+        fn values(s: &Value) -> Vec<Value> {
+            if let Some(all) = s["enum"].as_array() {
+                return all.clone();
+            }
+            match s["type"].as_str().unwrap() {
+                "string" => vec![json!("some words")],
+                "boolean" => vec![json!(true)],
+                "integer" => vec![json!(1)],
+                "array" => vec![Value::Array(values(&s["items"]))],
+                "object" => {
+                    let props = s["properties"].as_object().unwrap();
+                    let of: Vec<_> = props.iter().map(|(k, s)| (k, values(s))).collect();
+                    let most = of.iter().map(|(_, v)| v.len()).max().unwrap();
+                    let nth = |n: usize| {
+                        let one =
+                            |(k, v): &(&String, Vec<Value>)| ((*k).clone(), v[n % v.len()].clone());
+                        Value::Object(of.iter().map(one).collect())
+                    };
+                    (0..most).map(nth).collect()
+                }
+                other => panic!("{other}"),
+            }
+        }
+        let all = values(&verdict_schema());
+        assert!(all.len() >= 9, "every kind of question");
+        for said in all {
+            let v: JudgeVerdict = serde_json::from_value(said.clone()).unwrap();
+            let read = serde_json::to_value(&v).unwrap();
+            for (k, want) in said.as_object().unwrap() {
+                if k == "grounds" {
+                    assert_eq!(read[k]["kind"], want["kind"]);
+                    assert_eq!(read[k]["quote"], want["quote"]);
+                } else {
+                    assert_eq!(&read[k], want, "{k}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1841,6 +1964,7 @@ mod tests {
         // older one) still gives a verdict.
         let required = s["required"].as_array().unwrap();
         for k in [
+            "facts",
             "summary",
             "needs",
             "recommend_action",
@@ -2023,6 +2147,52 @@ mod tests {
         let v = judged_by(&with(guess, "reply")).await;
         assert_eq!(v.brief.recommend_action.as_deref(), Some("guess"));
         assert_eq!(v.reply.as_deref(), Some("As it was"));
+    }
+
+    #[test]
+    fn the_judge_is_asked_for_facts_not_a_summary() {
+        let p = judge_prompt_fenced(&JudgeInput::default(), "F00D");
+        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(p.contains("Write no `summary`."), "{p}");
+        assert!(!p.contains("- `summary`:"));
+        assert!(p.contains("no \"and\" that joins two facts"));
+        // Optional, as an older server's answer has neither.
+        let s = verdict_schema();
+        assert_eq!(
+            s["properties"]["facts"]["items"]["properties"]["state"]["enum"],
+            json!(["done", "open", "blocked"])
+        );
+        assert!(s["properties"]["summary"].is_object());
+        assert!(!s["required"].as_array().unwrap().contains(&json!("facts")));
+    }
+
+    #[test]
+    fn answers_are_asked_to_differ_in_their_first_words() {
+        let p = judge_prompt_fenced(&JudgeInput::default(), "F00D");
+        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(p.contains("its first two words differ from every other answer's"));
+        assert!(p.contains("each starts with the word that sets it apart"));
+    }
+
+    /// The facts come through, and are said in the summary for a server that doesn't know them.
+    #[tokio::test]
+    async fn facts_leave_the_agent_with_a_summary_of_them() {
+        let v = judged_by(
+            r#"{"structured_output":{"stall":"question","verdict":"hold","ask_type":"none",
+            "reason":"r","confidence":"high","decision_key":"k",
+            "facts":[{"state":"done","text":"The page is up"},
+                     {"state":"blocked","text":"The photos wait for a price"}]}}"#,
+        )
+        .await;
+        assert_eq!(v.brief.facts.len(), 2);
+        assert_eq!(
+            v.brief.facts[1].state,
+            crate::fleet::proto::FactState::Blocked
+        );
+        assert_eq!(
+            v.brief.summary.as_deref(),
+            Some("The page is up. The photos wait for a price.")
+        );
     }
 
     #[test]

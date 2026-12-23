@@ -183,7 +183,9 @@ fn enhance_keys(on: bool) {
 }
 
 impl Screen {
-    fn enter() -> anyhow::Result<(Screen, Term)> {
+    /// The terminal is never dropped: [`Screen`] shows the cursor again, and a dropped one says
+    /// on stderr that it could not, which panics when the window was closed.
+    fn enter() -> anyhow::Result<(Screen, std::mem::ManuallyDrop<Term>)> {
         enable_raw_mode()?;
         let mut out = io::stdout();
         execute!(out, EnterAlternateScreen)?;
@@ -197,7 +199,7 @@ impl Screen {
             EnableFocusChange
         )?;
         let term = Terminal::new(CrosstermBackend::new(out))?;
-        Ok((Screen, term))
+        Ok((Screen, std::mem::ManuallyDrop::new(term)))
     }
 }
 
@@ -269,6 +271,10 @@ pub async fn run(
     app.profile = profile.filter;
     links::raise_open_files();
     app.links = links::serve(client.clone()).ok();
+    // Copies of media earlier versions downloaded to open in the Mac's apps.
+    std::thread::spawn(|| {
+        let _ = std::fs::remove_dir_all(crate::config::Paths::resolve().home.join("opened"));
+    });
     let state = ViewState::load(fleet_dir);
     app.place = state.place;
     app.assistant.since = state

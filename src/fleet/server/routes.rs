@@ -891,8 +891,9 @@ pub(crate) enum StartOrigin {
     /// A view (`POST /fleet/v1/dispatch`): any machine that can take it.
     View,
     /// A session through `fleet_start`: only machines that accept such starts
-    /// ([`capability::PEERS_STARTS`]) and serve the request's profile.
-    Fleet,
+    /// ([`capability::PEERS_STARTS`]) and serve the request's profile. An automated one that
+    /// names no machine goes to a remote one: the user's own may go offline.
+    Fleet { automated: bool },
 }
 
 /// How long a start that clones the repo first may take ([`crate::fleet::agent::clone`]).
@@ -962,6 +963,9 @@ pub(crate) async fn start_session(
     }
     let wanted_profile = req.profile.clone().unwrap_or_default();
     let target = match super::placement::parse_target(req.machine.as_deref()) {
+        super::placement::Target::Auto if origin == (StartOrigin::Fleet { automated: true }) => {
+            super::placement::Target::Location(crate::fleet::proto::MachineLocation::Remote)
+        }
         super::placement::Target::Auto => state.registry().default_target(),
         named => named,
     };
@@ -982,7 +986,7 @@ pub(crate) async fn start_session(
                 || (r.profiles.is_empty() && has_repo(r))
                 || r.profiles.iter().any(|p| p.id == wanted_profile.trim())
         }
-        StartOrigin::Fleet => {
+        StartOrigin::Fleet { .. } => {
             r.capabilities.iter().any(|c| c == capability::PEERS_STARTS)
                 && super::peers::serves(r, &wanted_profile)
         }

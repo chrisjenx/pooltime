@@ -303,6 +303,7 @@ fn run_original(
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
+        .envs(crate::util::utf8_locale(|k| std::env::var_os(k)))
         .envs(envs.iter().map(|(k, v)| (k, v)))
         .env(INNER_ENV, "1")
         .process_group(0)

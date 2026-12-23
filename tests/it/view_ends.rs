@@ -169,7 +169,7 @@ async fn holding(server: &str) -> View {
     v.shows("space write").await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     v.keys(b" West");
-    v.shows("❯ West").await;
+    v.shows("You say    West").await;
     v.keys(b"\r");
     v.shows("sends in").await;
     v

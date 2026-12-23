@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.61.0](https://github.com/chrisjenx/pooltime/compare/v1.60.0...v1.61.0) (2026-12-23)
+
+
+### Features
+
+* **view:** each decision reads line by line, and the assistant says what an answer does before it goes ([#366](https://github.com/chrisjenx/pooltime/issues/366)) ([4fa2acc](https://github.com/chrisjenx/pooltime/commit/4fa2acc59fd47f499576b320ca6abd8c249494ff))
+
+
+### Bug Fixes
+
+* **statusline:** bars and other non-ASCII text are no longer cut into broken characters ([#373](https://github.com/chrisjenx/pooltime/issues/373)) ([a2a4cc2](https://github.com/chrisjenx/pooltime/commit/a2a4cc2890152eebbef5c0bdef1cef50eaee4b21))
+
+## [1.60.0](https://github.com/chrisjenx/pooltime/compare/v1.59.0...v1.60.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** automated sessions run only on remote machines ([#340](https://github.com/chrisjenx/pooltime/issues/340)) ([0de7bb5](https://github.com/chrisjenx/pooltime/commit/0de7bb5ad5888d4dfd7d9f3d0ca5c6f2d9d1a77e))
+* **fleet:** cleanup deletes old leftovers in $TMPDIR and /tmp on every machine ([#368](https://github.com/chrisjenx/pooltime/issues/368)) ([0b8a304](https://github.com/chrisjenx/pooltime/commit/0b8a30421d4b7da3b0057d95e300fd7fde728620))
+
+
+### Bug Fixes
+
+* **view:** a link finds a file named long ago, and every file opens in the browser ([#371](https://github.com/chrisjenx/pooltime/issues/371)) ([d024cb4](https://github.com/chrisjenx/pooltime/commit/d024cb472113bf6c988d89a54931571c3c5eb5aa))
+
+## [1.59.0](https://github.com/chrisjenx/pooltime/compare/v1.58.1...v1.59.0) (2026-12-22)
+
+
+### Features
+
+* **fleet:** cleanup reports old leftovers in $TMPDIR and /tmp on remote machines ([#351](https://github.com/chrisjenx/pooltime/issues/351)) ([8d355ce](https://github.com/chrisjenx/pooltime/commit/8d355ce867fa07ddee098935869bc82edb95443b))
+
+
+### Bug Fixes
+
+* **assistant:** the judge reads only its session, project and memory, whatever the profile allows ([#355](https://github.com/chrisjenx/pooltime/issues/355)) ([03a30d8](https://github.com/chrisjenx/pooltime/commit/03a30d8206d5e9be4ec80148a62413b73a414924))
+* **fleet:** a move finds secrets in more places and refuses less ordinary work ([#363](https://github.com/chrisjenx/pooltime/issues/363)) ([db9361f](https://github.com/chrisjenx/pooltime/commit/db9361f54dda2ed31ee86de32a9e9c334ff187b6))
+* **fleet:** ssh connections outlast a fleet server restart, and agent updates wait for them ([#353](https://github.com/chrisjenx/pooltime/issues/353)) ([7c5682e](https://github.com/chrisjenx/pooltime/commit/7c5682e4df388cc12731aebdc0ec35639be1a00d))
+* **secrets:** add compares values exactly and keeps Bitwarden's message ([#354](https://github.com/chrisjenx/pooltime/issues/354)) ([dac6fd2](https://github.com/chrisjenx/pooltime/commit/dac6fd257ef45367acf8d2f77fe3b8b80da48f67))
+
 ## [1.58.1](https://github.com/chrisjenx/pooltime/compare/v1.58.0...v1.58.1) (2026-12-22)
 
 

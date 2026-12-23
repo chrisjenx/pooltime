@@ -13,8 +13,8 @@ use crate::fleet::claude::jobfiles::job_path;
 
 /// The largest file sent back whole.
 pub const MAX_FILE: u64 = 25 << 20;
-/// The largest file sent back in parts ([`Span`]): a video or recording a page plays, or one
-/// the view downloads to open in an app of its machine. Only for those types ([`SPAN_EXT`]);
+/// The largest file sent back in parts ([`Span`]): a video, recording or picture a
+/// browser shows. Only for those types ([`SPAN_EXT`]);
 /// any other file read in parts is held to [`MAX_FILE`].
 pub const MAX_SPANNED_FILE: u64 = 8 << 30;
 /// The types a file may be up to [`MAX_SPANNED_FILE`] for, in parts: audio, video and pictures.
@@ -557,8 +557,11 @@ const MAX_TRACKED: usize = 200_000;
 ///    ([`crate::fleet::claude::refs::mentions_ending`]) that ends with the relative path and is a
 ///    file, opened under the same rules as any read (roots, session grants, `share_hidden`,
 ///    sensitive files). When one such file exists but is refused, that refusal is the answer.
-/// 2. Otherwise the one file git tracks in the folder's repo whose path ends with it; two or more
-///    are ambiguous and open none.
+/// 2. Otherwise the one file git tracks in the folder's repo whose path ends with it.
+/// 3. With none, or two or more, the newest such path anywhere in the transcript
+///    ([`crate::fleet::claude::refs::mentions_ending_anywhere`]), as in 1: a long session names a
+///    file in full once and by its name hours later. Still none: two or more tracked files are
+///    ambiguous and open none (whatever an old mention was refused for).
 ///
 /// [`Located::at`] says which file was read then (and for a relative path, where it is).
 ///
@@ -630,22 +633,25 @@ fn read_located_span_in(
     }
     let rel_s = rel.to_string_lossy().into_owned();
     let open = |p: &Path| read(&p.to_string_lossy()).map(|r| located(r, Some(p.to_path_buf())));
-    // 1. Where the session's transcript says such a file is, newest first.
-    if let Some(t) = lookup.transcript {
+    // The first of these paths that is a file and may be read; the first refusal when there are
+    // such files but none may.
+    let first_of = |cands: Vec<PathBuf>| -> Result<Option<Located>, String> {
         let mut refused = None;
-        for cand in crate::fleet::claude::refs::mentions_ending(t, &rel_s, home) {
-            if !cand.is_file() {
-                continue;
-            }
-            match open(&cand) {
-                Ok(found) => return Ok(found),
+        for cand in cands.iter().filter(|c| c.is_file()) {
+            match open(cand) {
+                Ok(found) => return Ok(Some(found)),
                 Err(e) => {
                     refused.get_or_insert(e);
                 }
             }
         }
-        if let Some(e) = refused {
-            return Err(e);
+        refused.map_or(Ok(None), Err)
+    };
+    // 1. Where the end of the session's transcript says such a file is, newest first.
+    if let Some(t) = lookup.transcript {
+        let cands = crate::fleet::claude::refs::mentions_ending(t, &rel_s, home);
+        if let Some(found) = first_of(cands)? {
+            return Ok(found);
         }
     }
     let missing = format!(
@@ -653,26 +659,41 @@ fn read_located_span_in(
         folder.display()
     );
     // 2. The one file of that name git tracks in the folder's repo.
-    let Some(top) = git_toplevel(&folder) else {
-        return Err(missing);
-    };
-    let mut hits: Vec<PathBuf> = git_tracked(&top)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|f| Path::new(f).ends_with(&rel))
-        .map(|f| top.join(f))
+    let top = git_toplevel(&folder);
+    let mut hits: Vec<PathBuf> = top
+        .iter()
+        .flat_map(|top| {
+            git_tracked(top)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| Path::new(f).ends_with(&rel))
+                .map(|f| top.join(f))
+        })
         .filter(|p| p.is_file())
         .collect();
     hits.dedup();
+    if let [one] = hits.as_slice() {
+        return open(one);
+    }
+    // 3. Where the session said it is any time before.
+    if let Some(t) = lookup.transcript {
+        let cands = crate::fleet::claude::refs::mentions_ending_anywhere(t, &rel_s, home);
+        match first_of(cands) {
+            Ok(Some(found)) => return Ok(found),
+            // Which tracked files it could be says more than why an old mention won't open.
+            Err(e) if hits.is_empty() => return Err(e),
+            _ => {}
+        }
+    }
     match hits.as_slice() {
         [] => Err(missing),
-        [one] => open(one),
         many => {
             let shown: Vec<String> = many
                 .iter()
                 .take(3)
                 .map(|p| {
-                    p.strip_prefix(&top)
+                    top.as_ref()
+                        .and_then(|top| p.strip_prefix(top).ok())
                         .unwrap_or(p)
                         .to_string_lossy()
                         .into_owned()
@@ -3378,6 +3399,44 @@ mod tests {
         let b = t.put("<home>/out/b/report.html", "new");
         let got = t.read(&s(&t.wt.join("report.html")), &[]).unwrap();
         assert_eq!((got.bytes.as_slice(), got.at), (&b"new"[..], Some(b)));
+    }
+
+    #[test]
+    fn a_mention_long_ago_still_finds_the_file() {
+        // More than the transcript's searched end since the session named the files in full.
+        let filler = "x ".repeat(crate::fleet::claude::refs::MENTION_TAIL as usize / 2 + 1);
+        let t = Elsewhere::new(&[
+            "sed -n 1,70p ~/git/infra/playbooks/deploy.yml",
+            "old <home>/out/notes.md",
+            "new <home>/out/z/notes.md, and <home>/out/only.md",
+            &filler,
+            "run the playbook (deploy.yml)",
+        ]);
+        let play = t.put("<home>/git/infra/playbooks/deploy.yml", "the play");
+        let got = t.read(&s(&t.wt.join("deploy.yml")), &[]).unwrap();
+        assert_eq!(got.bytes, b"the play");
+        assert_eq!(got.at, Some(play));
+        // Two tracked files of that name: the one the session named last, not neither.
+        t.put("<home>/out/notes.md", "old");
+        let named = t.put("<home>/out/z/notes.md", "new");
+        let got = t.read(&s(&t.wt.join("notes.md")), &[]).unwrap();
+        assert_eq!(got.at, Some(named));
+        // An old mention that may not be read: refused, but not in place of the tracked ones.
+        let t = Elsewhere::new(&["<tmp>/x/notes.md and <tmp>/x/far.md", &filler]);
+        t.put("<tmp>/x/notes.md", "x");
+        t.put("<tmp>/x/far.md", "x");
+        let err = t.read(&s(&t.wt.join("notes.md")), &[]).unwrap_err();
+        assert!(err.contains("which is ambiguous"), "{err}");
+        let err = t.read(&s(&t.wt.join("far.md")), &[]).unwrap_err();
+        assert!(
+            err.contains("is referenced by this session but not under"),
+            "{err}"
+        );
+        // The one tracked file goes before an old mention.
+        let t = Elsewhere::new(&["<home>/out/only.md", &filler]);
+        t.put("<home>/out/only.md", "elsewhere");
+        let got = t.read(&s(&t.wt.join("only.md")), &[]).unwrap();
+        assert_eq!(got.bytes, b"docs/only.md");
     }
 
     #[test]

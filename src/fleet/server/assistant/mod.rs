@@ -74,6 +74,8 @@ struct Shared {
     /// Sessions at `shadow` or above, with their level.
     levels: BTreeMap<String, Level>,
     paused: bool,
+    /// The open items that will be read again for what they lack.
+    rereads: BTreeSet<i64>,
     /// Sessions being judged now, with the level they were judged at.
     judging: BTreeMap<String, Level>,
     /// When the owner last replied to a session from a view (Unix ms).
@@ -227,6 +229,26 @@ pub(crate) fn repo_project(project: &str) -> String {
         }
         _ => project.to_string(),
     }
+}
+
+/// Whether `project` is a folder of a session's own: one started with no project runs in
+/// `<sessions_root>/<yyyy-mm-dd>-<name>-<8 hex>` (`[cleanup] sessions_root`), which says nothing of
+/// what it works on.
+pub(crate) fn own_folder(project: &str) -> bool {
+    if !project.starts_with(['~', '/']) {
+        return false;
+    }
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let made = |name: &str| {
+        let mut p = name.splitn(4, '-');
+        let mut next = || p.next().unwrap_or_default();
+        let dated = digits(next(), 4) && digits(next(), 2) && digits(next(), 2);
+        let id = next().rsplit_once('-').map_or("", |(_, id)| id);
+        dated && id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let parts: Vec<&str> = project.split('/').collect();
+    let under = |w: &[&str]| w[0] == "pooltime-sessions" && !w[1].is_empty();
+    parts.windows(2).any(under) || parts.iter().any(|p| made(p))
 }
 
 impl Assistant {
@@ -749,16 +771,24 @@ impl Assistant {
         needs_you: BTreeMap<String, u32>,
         levels: BTreeMap<String, Level>,
         paused: bool,
+        rereads: BTreeSet<i64>,
     ) -> bool {
         let mut sh = self.shared();
-        if sh.needs_you == needs_you && sh.levels == levels && sh.paused == paused {
+        let same = sh.needs_you == needs_you && sh.levels == levels && sh.paused == paused;
+        if same && sh.rereads == rereads {
             return false;
         }
+        sh.rereads = rereads;
         sh.needs_you = needs_you;
         sh.levels = levels;
         sh.paused = paused;
         sh.version = sh.version.wrapping_add(1);
         true
+    }
+
+    /// The open items that wait to be read again, as last published.
+    pub(crate) fn rereads(&self) -> BTreeSet<i64> {
+        self.shared().rereads.clone()
     }
 
     /// Forget per-session memory of sessions no longer listed.
@@ -934,5 +964,23 @@ mod repo_project_tests {
         assert_eq!(repo_project("~/notes/drafts"), "~/notes/drafts");
         assert_eq!(repo_project("/srv/tool"), "/srv/tool");
         assert_eq!(repo_project(""), "");
+        // A session's own folder, wherever its machine keeps them.
+        for own in [
+            "~/pooltime-sessions/2026-03-04-sort-the-kettles-1a2b3c4d",
+            "~/pooltime-sessions/2026-03-04-sort",
+            "/srv/work/2026-03-04-sort-the-kettles-1a2b3c4d/notes",
+        ] {
+            assert!(super::own_folder(own), "{own}");
+        }
+        for not in [
+            "",
+            "o/app",
+            "o/2026-03-04-sort-1a2b3c4d",
+            "~/notes/2026-03-04-meeting",
+            "~/pooltime-sessions",
+            "~/notes",
+        ] {
+            assert!(!super::own_folder(not), "{not}");
+        }
     }
 }

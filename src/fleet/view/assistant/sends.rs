@@ -4,24 +4,21 @@
 
 use std::time::{Duration, Instant};
 
-use super::parts::Picks;
-use super::{clock, item_label, AItem, App, Confirm, State, ViewMode};
+use super::reply::Reply;
+use super::{clock, item_label, AItem, App, State, ViewMode, AGREE_AFTER};
 use crate::fleet::view::app::Action;
 use crate::fleet::view::model::move_under_way;
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back.
 pub(super) const HOLD: Duration = Duration::from_secs(5);
 
-/// The words of an answer, with what the card's risk check knew of them: that they are the
-/// agreed reply as it was put on the line, and what sending it would do. Kept with the words
-/// wherever they go, so words that come back ask again before they go again.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// The words of an answer, with the answers at their questions they are made from and what
+/// sending the ticked ones does ([`Reply::asks`]). Kept with the words wherever they go, so words
+/// that come back are at their questions, and ask again before they go again.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Words {
     pub text: String,
-    pub agreed: Option<String>,
-    pub agreed_confirm: Option<String>,
-    /// What was picked of several questions, when the reply is built from them.
-    pub picks: Picks,
+    pub reply: Reply,
 }
 
 /// How far an answer has got.
@@ -166,20 +163,13 @@ impl State {
 }
 
 impl App {
-    /// Put an answer on its way: held for [`HOLD`], or (`held` false: from the full card, which
-    /// has no hold) sent by the caller now.
-    pub(super) fn assistant_give(
-        &mut self,
-        item: AItem,
-        words: Words,
-        force: bool,
-        held: bool,
-        now: Instant,
-    ) {
+    /// Put an answer on its way, held for [`HOLD`].
+    pub(super) fn assistant_give(&mut self, item: AItem, words: Words, force: bool, now: Instant) {
         let st = &mut self.assistant;
         let id = item.id;
         let returned = st.returned.remove(&id).map(Box::new);
-        let more = returned.as_ref().is_some_and(|r| r.more)
+        let more = id < 0
+            || returned.as_ref().is_some_and(|r| r.more)
             || st
                 .answer_of(id)
                 .is_some_and(|a| matches!(a.way, Way::Sent { .. }));
@@ -193,14 +183,10 @@ impl App {
             words,
             force,
             more,
-            way: if held {
-                Way::Held {
-                    due: now + HOLD,
-                    now: false,
-                    waits: false,
-                }
-            } else {
-                Way::Sending
+            way: Way::Held {
+                due: now + HOLD,
+                now: false,
+                waits: false,
             },
             before,
             returned,
@@ -336,12 +322,30 @@ impl App {
             // Session text: nothing in it may reach the terminal as a control.
             l.chars().filter(|c| !c.is_control()).collect::<String>()
         };
-        st.returned
-            .values()
-            .map(|r| {
+        // As they are now, where they were taken up again.
+        let up = |id: &i64| (st.replies.get(id)).filter(|r| r.answers() > 0);
+        (st.returned.iter())
+            .map(|(id, r)| {
                 let why = (!r.unconfirmed).then_some(r.reason.as_str());
-                line(&r.item, &r.words.text, why)
+                let text = up(id).map_or_else(|| r.words.text.clone(), Reply::text);
+                line(&r.item, &text, why)
             })
+            .chain((st.replies.iter()).filter_map(|(id, r)| {
+                let own = r.has_typed() && !st.returned.contains_key(id);
+                let kept = r.kept().iter().filter_map(|g| g.typed()).map(str::to_owned);
+                let text: Vec<String> = own.then(|| r.text()).into_iter().chain(kept).collect();
+                let why = Some("you had not sent it");
+                (!text.is_empty()).then(|| line(&r.item, &text.join(" "), why))
+            }))
+            .chain(
+                (st.starts.iter())
+                    .filter(|(_, i)| !i.text.trim().is_empty())
+                    .map(|((_, project), i)| {
+                        let words = super::one_line(&i.text);
+                        let l = format!("pooltime: not started in {project}: \"{words}\".");
+                        l.chars().filter(|c| !c.is_control()).collect()
+                    }),
+            )
             .chain(
                 st.answered
                     .iter()
@@ -381,24 +385,9 @@ impl App {
     }
 
     /// The server refused an answer in a way `force` gets past: the words go back to their
-    /// decision with why, and `enter` there asks before it sends them anyway. On the item's own
-    /// card, with nothing typed, it asks now.
+    /// decision with why, and `enter` there asks before it sends them anyway.
     pub fn assistant_conflict(&mut self, id: i64, text: String, reason: String, now: Instant) {
-        self.assistant_returned(id, &text, reason.clone(), true, false);
-        let st = &self.assistant;
-        let on_card = st.card.as_ref().is_some_and(|c| c.full && c.id == id);
-        if self.mode == ViewMode::Assistant && on_card && !st.typed_over() && !st.confirming() {
-            self.assistant.confirm = Some(Confirm {
-                id,
-                label: self.assistant_label(id),
-                text,
-                reason,
-                force: true,
-                risk: None,
-                fingerprint: String::new(),
-            });
-            return;
-        }
+        self.assistant_returned(id, &text, reason, true, false);
         self.assistant_came_back(id, &text, now);
     }
 
@@ -413,15 +402,6 @@ impl App {
         now: Instant,
     ) {
         self.assistant_returned(id, &text, reason, false, unconfirmed);
-        let st = &mut self.assistant;
-        if self.mode == ViewMode::Assistant && !st.confirming() && st.compose.is_none() {
-            if let Some(card) = st.card.as_mut().filter(|c| c.full && c.id == id) {
-                if st.draft.is_empty() {
-                    card.typing = true;
-                    st.draft.set(&text);
-                }
-            }
-        }
         self.assistant_came_back(id, &text, now);
     }
 
@@ -441,11 +421,11 @@ impl App {
                 id,
                 Returned {
                     reason: name_it(&reason, &item),
-                    item: Box::new(item),
                     words: Words {
                         text: text.to_owned(),
-                        ..Words::default()
+                        reply: Reply::own(item.clone(), text),
                     },
+                    item: Box::new(item),
                     force,
                     unconfirmed,
                     more: false,
@@ -460,7 +440,7 @@ impl App {
     }
 
     /// Say that the answer to `id` came back: on its own line of its page, which takes neither
-    /// the footer nor the reply line from what is being written; elsewhere in the status line.
+    /// the footer nor the keys from what is being written; elsewhere in the status line.
     fn assistant_came_back(&mut self, id: i64, text: &str, now: Instant) {
         let Some(r) = self.assistant.returned.get(&id) else {
             // Nothing here knows the item: the words are said once at least.
@@ -503,12 +483,16 @@ impl App {
                     return;
                 };
                 let st = &mut self.assistant;
-                // Its words were waiting on the line of its decision: they are the session's now.
-                if st.card.as_ref().is_some_and(|c| c.id == id) && st.draft.text == r.words.text {
-                    st.draft.clear();
-                    st.card_reads();
+                let same = (st.replies.get(&id)).is_some_and(|x| x.text() == r.words.text);
+                if st.says_at(id) {
+                    // More words for its session from now on: seen first.
+                    st.enter_after =
+                        Some((now + AGREE_AFTER, "your answer did arrive: look again"));
+                } else if same {
+                    // Taken up again and as they were: they are the session's now.
+                    self.reply_words(id);
                 }
-                st.answered.push(Answered {
+                self.assistant.answered.push(Answered {
                     item: r.item,
                     words: r.words,
                     force: false,
@@ -547,16 +531,27 @@ impl App {
             .map(|i| i.id)
             .collect();
         let st = &mut self.assistant;
+        let profile = st.fetched.as_ref().and_then(|(_, p, _)| p.clone());
         let page: Vec<i64> = st.page.iter().flat_map(|p| p.order.clone()).collect();
         st.answered.retain(|a| match a.way {
             Way::Sent { asked, .. } => {
                 if listed.contains(&a.item.id) {
                     seq <= asked
                 } else {
-                    page.contains(&a.item.id)
+                    // A session's row has its own words again after the next fetch.
+                    page.contains(&a.item.id) || (a.item.id < 0 && seq <= asked)
                 }
             }
             _ => true,
+        });
+        // What is ticked for a decision that closed is done with; the owner's own words never are.
+        st.replies.retain(|id, r| {
+            let here = profile.as_ref().is_none_or(|p| *p == r.item.profile);
+            if *id < 0 || !here || listed.contains(id) {
+                return true;
+            }
+            r.drop_picks();
+            r.has_words()
         });
         let ask: Vec<(i64, String)> = st
             .returned

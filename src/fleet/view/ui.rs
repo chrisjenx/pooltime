@@ -125,10 +125,16 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
         None if !app.profiles().is_empty() => Some(" · All profiles".to_owned()),
         None => None,
     };
+    let profile = profile.unwrap_or_default();
     let mut version = format!(" · pooltime v{}", env!("CARGO_PKG_VERSION"));
     if let Some(cc) = app.cc_version() {
         let cc = cc.strip_suffix(" (Claude Code)").unwrap_or(cc);
-        version.push_str(&format!(" · Claude Code v{cc}"));
+        let cc = format!(" · Claude Code v{cc}");
+        // Left out before it is cut.
+        let used = LOGO_WIDTH + "Claude Code fleet".len() + profile.chars().count();
+        if used + version.chars().count() + cc.chars().count() <= width as usize {
+            version.push_str(&cc);
+        }
     }
     vec![
         Line::raw(""),
@@ -138,7 +144,7 @@ fn header(app: &App, width: u16) -> Vec<Line<'static>> {
                 "Claude Code fleet",
                 Style::new().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(profile.unwrap_or_default(), Style::new().fg(LAVENDER)),
+            Span::styled(profile, Style::new().fg(LAVENDER)),
             Span::styled(version, grey()),
         ]),
         Line::from({
@@ -594,7 +600,7 @@ fn rule(width: u16) -> Line<'static> {
 
 /// The hint line under the input, as Claude Code words it for each state.
 fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
-    if app.mode == ViewMode::Assistant {
+    if app.mode == ViewMode::Assistant && app.place_pick.is_none() {
         return truncate(&app.assistant_footer(width), width.saturating_sub(2));
     }
     if !app.armed(now).is_empty() {
@@ -680,10 +686,8 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
         return line;
     }
     if app.mode == ViewMode::Assistant && app.assistant.confirming() {
-        return Line::styled(
-            format!("  {}", footer_text(app, now, width, head)),
-            Style::new().fg(AMBER),
-        );
+        // The question is under its answers, with its keys: no other acts.
+        return Line::raw("");
     }
     if let Some(said) = app
         .assistant_said()
@@ -714,7 +718,7 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
     }
     if let Some(line) = app
         .assistant_footer_line(width)
-        .filter(|_| app.mode == ViewMode::Assistant)
+        .filter(|_| app.mode == ViewMode::Assistant && app.place_pick.is_none())
     {
         return line;
     }
@@ -723,8 +727,11 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
 
 /// The footer is about the task being typed (what [`footer_text`] says as "enter to create").
 fn new_session_footer(app: &App, now: Instant) -> bool {
-    app.mode != ViewMode::Assistant
-        && app.armed(now).is_empty()
+    if app.mode == ViewMode::Assistant {
+        let typed = app.line_text().is_some_and(|i| !i.is_empty());
+        return app.assistant.on_line() && typed && app.place_pick.is_none();
+    }
+    app.armed(now).is_empty()
         && app.renaming.is_none()
         && !app.peek
         && app.place_pick.is_none()
@@ -780,9 +787,9 @@ fn help_cells(app: &App) -> Vec<&'static str> {
 }
 
 /// The rows the help table takes, when it shows.
-fn help_rows(app: &App) -> u16 {
+fn help_rows(app: &App, width: usize) -> u16 {
     if app.help {
-        (help_cells(app).len() / 4) as u16
+        help_lines(app, width).len() as u16
     } else {
         0
     }
@@ -796,8 +803,8 @@ fn picker_detail(app: &App) -> Option<Line<'static>> {
 
 /// The footer's rows: the help table, else the hint row and, under the Assistant's picker, its
 /// second line.
-fn foot_rows(app: &App) -> u16 {
-    match help_rows(app) {
+fn foot_rows(app: &App, width: usize) -> u16 {
+    match help_rows(app, width) {
         0 if picker_detail(app).is_some() => 2,
         n => n,
     }
@@ -805,21 +812,26 @@ fn foot_rows(app: &App) -> u16 {
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let cells = help_cells(app);
-    let rows = cells.len() / 4;
-    let widths: Vec<usize> = (0..4)
-        .map(|c| {
-            (0..rows)
-                .map(|r| cells[r * 4 + c].chars().count())
-                .max()
-                .unwrap_or(0)
-                + 4
-        })
-        .collect();
-    (0..rows)
-        .map(|r| {
+    let widths = |cols: usize| -> Vec<usize> {
+        let mut out = vec![0; cols];
+        for (n, cell) in cells.iter().enumerate() {
+            out[n % cols] = out[n % cols].max(cell.chars().count() + 4);
+        }
+        out
+    };
+    // The Assistant's are cut nowhere: two to a row where four don't fit.
+    let four = widths(4);
+    let fits = four.iter().sum::<usize>() <= width + 2;
+    let widths = match app.mode == ViewMode::Assistant && !fits {
+        true => widths(2),
+        false => four,
+    };
+    cells
+        .chunks(widths.len())
+        .map(|row| {
             let mut line = String::from("  ");
-            for c in 0..4 {
-                line.push_str(&pad(cells[r * 4 + c], widths[c]));
+            for (cell, w) in row.iter().zip(&widths) {
+                line.push_str(&pad(cell, *w));
             }
             Line::styled(truncate(line.trim_end(), width), grey())
         })
@@ -967,48 +979,66 @@ fn reply_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
 /// The bottom input's lines (ctrl+j adds lines, long ones wrap at `width`) and where its cursor
 /// is: (line, column).
 fn input_lines(app: &App, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
+    if app.mode == ViewMode::Assistant {
+        return page_line(app, width).unwrap_or_default();
+    }
     let (prefix, input) = if app.finding {
         ("⌕ ", &app.filter_text)
-    } else if app.mode == ViewMode::Assistant {
-        ("❯ ", &app.assistant.draft)
     } else {
         ("❯ ", &app.input)
     };
-    // A reply being written in the Assistant mode: the ❯ says so.
-    let lead = if app.mode == ViewMode::Assistant && app.assistant.writing() && !app.finding {
-        Style::new().fg(LAVENDER)
-    } else {
-        grey()
-    };
-    if input.is_empty() && !app.finding && app.mode == ViewMode::Assistant {
-        // The recommended reply, dim, as Claude Code shows its prompt suggestion.
-        // Only the reply: the footer has the keys.
-        if let Some(ghost) = app.assistant_ghost() {
-            let ghost = truncate(&ghost, input_room(width));
-            let line = Line::from(vec![
-                Span::styled(prefix, lead),
-                Span::styled(ghost, grey().add_modifier(Modifier::DIM)),
-            ]);
-            return (vec![line], (0, 2));
-        }
-    }
     if input.is_empty() {
-        let assistant_hint;
         let hint = if app.finding {
             "name or summary · s:state · n:name"
-        } else if app.mode == ViewMode::Assistant {
-            assistant_hint = truncate(&app.assistant_placeholder(), input_room(width));
-            assistant_hint.as_str()
         } else {
             PLACEHOLDER
         };
         let line = Line::from(vec![
-            Span::styled(prefix, lead),
+            Span::styled(prefix, grey()),
             Span::styled(hint.to_owned(), grey()),
         ]);
         return (vec![line], (0, 2));
     }
-    wrapped(prefix, lead, input, width)
+    wrapped(prefix, grey(), input, width)
+}
+
+/// The line at the bottom of a project's page: written like the box, else on one row in grey.
+fn page_line(app: &App, width: u16) -> Option<(Vec<Line<'static>>, (usize, usize))> {
+    let (_, project) = app.line_key()?;
+    let on = app.assistant.on_line();
+    let input = app.line_text().filter(|i| !i.is_empty());
+    if let Some(input) = input.filter(|_| on) {
+        return Some(wrapped("❯ ", Style::new().fg(LAVENDER), input, width));
+    }
+    let room = input_room(width);
+    // Lavender where the keys are.
+    let lead = if on { LAVENDER } else { GREY };
+    let mut spans = vec![Span::styled("❯ ", Style::new().fg(lead))];
+    match input {
+        Some(i) => {
+            let mut rows = i.text.trim().lines();
+            let mut text = rows.next().unwrap_or_default().to_owned();
+            if rows.next().is_some() {
+                text.push('…');
+            }
+            // The key that goes back to them.
+            spans.push(Span::styled("/ ", Style::new().fg(LAVENDER)));
+            spans.push(Span::styled(
+                truncate(&text, room.saturating_sub(2)),
+                grey().add_modifier(Modifier::DIM),
+            ));
+        }
+        None if on => {
+            let hint = format!("what to do in {project}, as a new session");
+            spans.push(Span::styled(truncate(&hint, room), grey()));
+        }
+        None => {
+            spans.push(Span::styled("/", Style::new().fg(LAVENDER)));
+            let hint = format!(" to start new work in {project}");
+            spans.push(Span::styled(truncate(&hint, room - 1), grey()));
+        }
+    }
+    Some((vec![Line::from(spans)], (0, 2)))
 }
 
 /// `input` after `prefix`, its lines wrapped at `width`, and where its cursor is: (line, column).
@@ -1459,7 +1489,7 @@ fn peek_room(area: Rect, help: u16) -> u16 {
 
 /// `peek` is the peek box's wanted height (when it shows), `input` the bottom input's line count,
 /// `suggestions` how many completions there are; `help` the help table's rows (0: hidden).
-/// An `input` of no lines takes its rules with it (the Assistant's first screen has none).
+/// An `input` of no lines takes its rules with it (most of the Assistant mode has none).
 fn layout(area: Rect, help: u16, peek: Option<u16>, input: usize, suggestions: usize) -> Areas {
     let foot = help.max(1);
     // The peek box takes the input's place, as in Claude Code.
@@ -1519,10 +1549,13 @@ struct List {
 enum Assist {
     Screen {
         lines: Vec<Line<'static>>,
+        /// Where the cursor is in it, while something is typed.
+        cursor: Option<(usize, usize)>,
         side: Option<(Rect, Vec<Line<'static>>)>,
     },
     Card {
         lines: Vec<Line<'static>>,
+        cursor: Option<(usize, usize)>,
         body: Rect,
         offset: usize,
         up: bool,
@@ -1531,10 +1564,23 @@ enum Assist {
 }
 
 /// Where a card of `total` lines goes in `area` scrolled to `scroll`: all of `area` from the
-/// top when it fits; else its body between two rows of its own, which say where there is more.
-fn card_window(area: Rect, total: usize, scroll: usize) -> (Rect, usize, bool, bool) {
+/// top when it fits; else its body above a row that says there is more, and once it is scrolled
+/// under one too. `whole`: the lines of each answer: at the top, one that doesn't fit is not begun.
+fn card_window(
+    area: Rect,
+    total: usize,
+    scroll: usize,
+    whole: &[(usize, usize)],
+) -> (Rect, usize, bool, bool) {
     let height = area.height as usize;
     if total > height && height >= 3 {
+        if scroll == 0 {
+            let rows = height - 1;
+            let cut = whole.iter().find(|(from, end)| *from < rows && *end > rows);
+            let rows = cut.map_or(rows, |(from, _)| *from).max(1);
+            let body = Rect::new(area.x, area.y, area.width, rows as u16);
+            return (body, 0, false, true);
+        }
         let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
         let rows = body.height as usize;
         let offset = scroll.min(total - rows);
@@ -1650,7 +1696,8 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, foot_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(area, foot_rows(app, area.width as usize))
+            .saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
@@ -1658,13 +1705,9 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
     let areas = layout(
         area,
-        foot_rows(app),
+        foot_rows(app, area.width as usize),
         wanted,
-        if app.mode == ViewMode::Assistant && !app.assistant.has_line() {
-            0
-        } else {
-            input.0.len()
-        },
+        input.0.len(),
         suggestions.len(),
     );
     let mut hit = Hit {
@@ -1751,12 +1794,21 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     });
     let assist = (app.mode == ViewMode::Assistant).then(|| {
         if app.assistant.card_open() {
-            let card = app.assistant_card_lines(width, now_ms);
-            let (body, offset, up, down) =
-                card_window(areas.list, card.lines.len(), app.assistant.card_scroll());
+            let rows = (areas.list.height as usize).saturating_sub(1);
+            let mut card = app.assistant_card_lines(width, rows, now_ms);
+            let (total, scroll) = (card.lines.len(), app.assistant.card_scroll());
+            let (body, offset, up, down) = card_window(areas.list, total, scroll, &card.whole);
+            let last = offset + body.height as usize;
+            if let Some(l) = card.lines.get_mut(last.wrapping_sub(1)).filter(|_| down) {
+                // The rule over what is under `more`, with nothing of it in view.
+                if l.to_string().starts_with(super::assistant::MORE_RULE) {
+                    *l = Line::raw("");
+                }
+            }
             // Its links, where they are on screen.
             hit.links.extend(card_links(card.links, body, offset));
             Assist::Card {
+                cursor: card.cursor,
                 lines: card.lines,
                 body,
                 offset,
@@ -1783,7 +1835,11 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                 (at, out.lines)
             });
             hit.assistant = (drawn.rows, side.as_ref().map_or(area.width, |(r, _)| r.x));
-            Assist::Screen { lines, side }
+            Assist::Screen {
+                lines,
+                cursor: drawn.out.cursor,
+                side,
+            }
         }
     });
     let model = Model {
@@ -1802,6 +1858,14 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
 /// changed the screen within one frame).
 pub fn hit(app: &App, area: Rect, now: Instant, now_ms: u64) -> Hit {
     model(app, area, now, now_ms).1
+}
+
+/// The terminal's cursor at `at` (line, column) of `area`, where that is in it.
+fn typed_at(frame: &mut Frame, at: Option<(usize, usize)>, area: Rect) {
+    if let Some((line, col)) = at.filter(|(line, _)| *line < area.height as usize) {
+        let x = (area.x + col as u16).min(area.right().saturating_sub(1));
+        frame.set_cursor_position((x, area.y + line as u16));
+    }
 }
 
 /// Draw the screen; returns where things went, for links, the mouse and page keys.
@@ -1832,12 +1896,15 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         None if m.assist.is_some() => match m.assist {
             Some(Assist::Card {
                 lines,
+                cursor,
                 body,
                 offset,
                 up,
                 down,
             }) => {
                 frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), body);
+                let line = cursor.and_then(|(line, col)| Some((line.checked_sub(offset)?, col)));
+                typed_at(frame, line, body);
                 // At the card's right edge, not the terminal's.
                 let right = a.list.x + a.list.width.min(super::assistant::CARD_WIDTH as u16);
                 let mark = |frame: &mut Frame, text: &str, y: u16| {
@@ -1858,8 +1925,13 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                     mark(frame, "↓ more", a.list.bottom() - 1);
                 }
             }
-            Some(Assist::Screen { lines, side }) => {
+            Some(Assist::Screen {
+                lines,
+                cursor,
+                side,
+            }) => {
                 frame.render_widget(Paragraph::new(lines), a.list);
+                typed_at(frame, cursor, a.list);
                 if let Some((at, lines)) = side {
                     let bar =
                         vec![Line::styled("│", Style::new().fg(DARK_GREY)); at.height as usize];
@@ -1917,7 +1989,8 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             let (lines, (cl, cc)) = m.input;
             let skip = (cl + 1).saturating_sub(a.input.height as usize);
             frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), a.input);
-            if !renaming_shown && a.input.height > 0 {
+            let typed = app.mode != ViewMode::Assistant || app.assistant.on_line();
+            if !renaming_shown && typed && a.input.height > 0 {
                 let cursor_x = a.input.x + cc as u16;
                 let cursor_y = a.input.y + cl.saturating_sub(skip) as u16;
                 frame.set_cursor_position((
@@ -1929,7 +2002,13 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         }
     }
     if app.help {
-        frame.render_widget(Paragraph::new(help_lines(app, width)), a.foot);
+        let mut lines = help_lines(app, width);
+        let rows = a.foot.height as usize;
+        if app.mode == ViewMode::Assistant && (1..lines.len()).contains(&rows) {
+            // The last row says how to close it.
+            lines.drain(rows - 1..lines.len() - 1);
+        }
+        frame.render_widget(Paragraph::new(lines), a.foot);
     } else {
         let mut lines = vec![hint_row(app, now, width, selected_head.as_ref())];
         lines.extend(picker_detail(app));

@@ -563,6 +563,12 @@ pub struct CardLines {
     pub links: Vec<CardLink>,
     /// The lines of the question the keys answer now, on a decision that asks several.
     pub keep: Option<(usize, usize)>,
+    /// The lines of each answer: none is broken off at the end of a screen.
+    pub whole: Vec<(usize, usize)>,
+    /// The lines that stay on screen under the rest, however long that is; the y/n is the last.
+    pub pinned: Vec<(usize, usize)>,
+    /// Where the cursor is (line, column), in what is being typed.
+    pub cursor: Option<(usize, usize)>,
 }
 
 impl CardLines {
@@ -572,6 +578,70 @@ impl CardLines {
 
     pub fn len(&self) -> usize {
         self.lines.len()
+    }
+
+    /// `more` under what is here, with its links.
+    pub fn append(&mut self, more: CardLines) {
+        let at = self.lines.len();
+        self.lines.extend(more.lines);
+        if let Some((line, col)) = more.cursor {
+            self.cursor = Some((line + at, col));
+        }
+        let whole = more.whole.into_iter();
+        self.whole.extend(whole.map(|(a, b)| (a + at, b + at)));
+        self.links.extend(more.links.into_iter().map(|mut l| {
+            l.line += at;
+            l
+        }));
+    }
+
+    /// Take the title (the first line) and the pinned lines out, for a screen of `rows`. One too
+    /// small for them has the y/n alone.
+    pub fn unpin(&mut self, rows: usize) -> (Option<CardLines>, Vec<Line<'static>>) {
+        // The rows that say how much is cut, and some of the text.
+        const REST: usize = 4;
+        let mut pins = std::mem::take(&mut self.pinned);
+        let Some(yn) = pins.last().copied() else {
+            return (None, Vec::new());
+        };
+        let of = |pins: &[(usize, usize)]| pins.iter().map(|(a, b)| b - a).sum::<usize>();
+        if 1 + of(&pins) + REST > rows {
+            pins = vec![yn];
+        }
+        let titled = 1 + of(&pins) + REST <= rows;
+        let mut out = Vec::new();
+        for (from, end) in pins.into_iter().rev() {
+            out.splice(0..0, self.lines.drain(from..end));
+        }
+        let title = titled.then(|| {
+            let (own, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.links)
+                .into_iter()
+                .partition(|l| l.line == 0);
+            rest.iter_mut().for_each(|l| l.line -= 1);
+            self.links = rest;
+            CardLines {
+                lines: vec![self.lines.remove(0)],
+                links: own,
+                ..CardLines::default()
+            }
+        });
+        let up = usize::from(titled);
+        let len = self.lines.len();
+        self.keep = (self.keep).map(|(from, end)| (from.saturating_sub(up), end.min(len)));
+        (title, out)
+    }
+
+    /// The lines to have in sight on a screen of `rows`: those of [`CardLines::keep`], but where
+    /// they don't all fit the ones up to the cursor.
+    pub fn in_sight(&self, rows: usize) -> Option<(usize, usize)> {
+        match self.cursor {
+            Some((line, _)) => {
+                let (from, end) = self.keep.unwrap_or((line, line + 1));
+                let fits = end.saturating_sub(from) <= rows;
+                Some(if fits { (from, end) } else { (from, line + 1) })
+            }
+            None => self.keep,
+        }
     }
 
     /// One line: `lead`, then `pieces` in `style`, the linked ones underlined.

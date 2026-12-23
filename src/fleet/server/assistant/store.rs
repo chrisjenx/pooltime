@@ -1080,6 +1080,35 @@ impl AssistantStore {
         Ok(n == 1)
     }
 
+    /// Open item `id` has `brief` now (kept only for a profile that stores text), and its session
+    /// owes the owner `owes`, unless it was asked for something already. Returns whether it was
+    /// still open.
+    pub fn set_brief(
+        &self,
+        id: i64,
+        brief: &ItemBrief,
+        owes: Option<&SessionAsk>,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let Some(old) = get_item(&conn, id)? else {
+            return Ok(false);
+        };
+        let ask = match &old.ask {
+            Some(asked) if asked.at.is_some() => Some(asked),
+            _ => owes,
+        };
+        let n = conn.execute(
+            "UPDATE assistant_items SET brief = ?2, ask = ?3 \
+             WHERE id = ?1 AND resolution IS NULL AND text_stored = 1",
+            params![
+                id,
+                serde_json::to_string(brief)?,
+                ask.map(serde_json::to_string).transpose()?
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
     /// Open item `id`, filed as only to check, asks the owner `question` after all: it needs
     /// them. The question is kept only for a profile that stores text.
     pub fn asks_after_all(&self, id: i64, question: &str) -> anyhow::Result<()> {

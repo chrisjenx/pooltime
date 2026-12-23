@@ -29,6 +29,11 @@ pub(super) const WIDE: usize = 100;
 const NAME_WIDTH: usize = 26;
 const SESSIONS_WIDTH: usize = 18;
 const LEVEL_COLUMN: usize = 11;
+/// The decisions listed under the cursor on a screen with at least this many rows for the list (30
+/// of the terminal's), and the width of their titles.
+const TALL: usize = 24;
+const PREVIEWS: usize = 3;
+const PREVIEW_TITLE: usize = 28;
 
 /// A screen as drawn: at most the lines asked for, and what each is a row of.
 #[derive(Default)]
@@ -37,6 +42,10 @@ pub struct Drawn {
     pub rows: Vec<Option<Sel>>,
     /// Lines of the block under the cursor that don't fit under one another.
     pub over: usize,
+    /// The first of its lines that shows.
+    pub at: usize,
+    /// How many of its lines a page key goes on by, so none is passed unread.
+    pub step: usize,
     /// What stands beside it on a wide screen, and from which column.
     pub side: Option<(u16, CardLines)>,
 }
@@ -52,6 +61,9 @@ impl Drawn {
         let at = self.out.len();
         self.rows
             .extend(std::iter::repeat_n(sel.cloned(), block.len()));
+        if let Some((line, col)) = block.cursor {
+            self.out.cursor = Some((line + at, col));
+        }
         self.out.lines.extend(block.lines);
         self.out.links.extend(block.links.into_iter().map(|mut l| {
             l.line += at;
@@ -64,6 +76,8 @@ impl Drawn {
 #[derive(Default)]
 pub(super) struct Has<'a> {
     pub decisions: Vec<&'a AItem>,
+    /// How many of them need nothing: the assistant would leave them.
+    pub leaves: usize,
     pub to_check: Vec<&'a AItem>,
     pub handled: Vec<&'a AItem>,
     pub sessions: Vec<&'a FleetSession>,
@@ -88,6 +102,11 @@ pub(super) struct Tally {
 }
 
 impl Has<'_> {
+    /// How many decisions there are to make.
+    pub fn needs(&self) -> usize {
+        self.decisions.len() - self.leaves
+    }
+
     pub fn tally(&self) -> Tally {
         let mut t = Tally::default();
         for s in &self.sessions {
@@ -236,6 +255,13 @@ impl App {
             .filter(|i| self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id))
     }
 
+    /// Whether nothing is needed for item `i`: the assistant would leave it. Not one with an
+    /// answer of the owner's that did not go.
+    pub(super) fn assistant_leaves(&self, i: &AItem) -> bool {
+        let leaves = || self.assistant_brief_of(i, None, self.wall_ms()).rec;
+        !self.assistant.returned.contains_key(&i.id) && matches!(leaves(), Rec::Leave(_))
+    }
+
     /// Everything the home screen has a line for, by profile and project.
     pub(super) fn assistant_has(&self) -> BTreeMap<Key, Has<'_>> {
         let mut out: BTreeMap<Key, Has<'_>> = BTreeMap::new();
@@ -246,7 +272,9 @@ impl App {
                 .row = Some(p);
         }
         for i in self.assistant_open_decisions() {
-            out.entry(key(i)).or_default().decisions.push(i);
+            let h = out.entry(key(i)).or_default();
+            h.decisions.push(i);
+            h.leaves += usize::from(self.assistant_leaves(i));
         }
         if let Some(ov) = &self.assistant.overview {
             for i in self.assistant_items(&ov.to_check) {
@@ -266,7 +294,7 @@ impl App {
         }) {
             let k = (
                 profile_of(self, s).to_owned(),
-                repo_project(&s.info.project),
+                super::listed_as(repo_project(&s.info.project)),
             );
             out.entry(k).or_default().sessions.push(s);
         }
@@ -290,13 +318,14 @@ impl App {
         let mut keys: Vec<&Key> = has.keys().collect();
         keys.sort_by(|a, b| {
             let (x, y) = (&has[*a], &has[*b]);
-            (y.decisions.len().cmp(&x.decisions.len()))
+            (y.needs().cmp(&x.needs()))
                 .then_with(|| {
                     x.oldest()
                         .unwrap_or(u64::MAX)
                         .cmp(&y.oldest().unwrap_or(u64::MAX))
                 })
-                .then_with(|| (&a.1, &a.0).cmp(&(&b.1, &b.0)))
+                // What has no project goes after what has one.
+                .then_with(|| (a.1.is_empty(), &a.1, &a.0).cmp(&(b.1.is_empty(), &b.1, &b.0)))
         });
         keys.into_iter().cloned().collect()
     }
@@ -318,7 +347,7 @@ impl App {
         }
         all.retain(|k| has.contains_key(k));
         // Each profile's together, needs-you first; a stable sort keeps the order within.
-        all.sort_by_key(|k| (k.0.clone(), has[k].decisions.is_empty()));
+        all.sort_by_key(|k| (k.0.clone(), has[k].needs() == 0));
         all
     }
 
@@ -336,7 +365,7 @@ impl App {
         let keys: Vec<Key> = self
             .home_keys(&has)
             .into_iter()
-            .filter(|k| k.0 == key.0 && (k == key || !has[k].decisions.is_empty()))
+            .filter(|k| k.0 == key.0 && (k == key || has[k].needs() > 0))
             .collect();
         let at = keys.iter().position(|k| k == key);
         let (before, after) = match at {
@@ -405,7 +434,7 @@ impl App {
         let used = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
         let failing = h.failing();
         let failing = failing.map(|t| Span::styled(t, Style::new().fg(RED)));
-        let mut out = vec![Span::styled(decisions(h.decisions.len()), amber)];
+        let mut out = vec![Span::styled(decisions(h.needs()), amber)];
         let (ready, guesses) = self.assistant_answers(h.decisions.iter().copied(), now_ms);
         let tag = match h.decisions.as_slice() {
             [one] => real_risk(one),
@@ -416,10 +445,20 @@ impl App {
             out.push(Span::styled(" · ", grey));
             out.push(Span::styled(t, Style::new().fg(RED)));
         } else {
-            let said = match (ready, h.decisions.len(), wide) {
+            // Of one decision that is ready, all of it.
+            let whole = h
+                .decisions
+                .iter()
+                .all(|i| self.assistant_brief_of(i, None, now_ms).all_ready());
+            let one = if whole { h.decisions.len() } else { 2 };
+            let said = match (ready, one, wide) {
                 (0, _, _) => None,
                 (_, 1, true) => Some("answer ready".to_owned()),
-                (_, 1, false) => Some("ready".to_owned()),
+                (_, 1, false) => {
+                    let long = " · answer ready";
+                    let fits = used(&out) + long.chars().count() <= room;
+                    Some(if fits { "answer ready" } else { "ready" }.to_owned())
+                }
                 (1, _, true) => Some("1 answer ready".to_owned()),
                 (n, _, true) => Some(format!("{n} answers ready")),
                 (n, _, false) => Some(format!("{n} ready")),
@@ -439,6 +478,12 @@ impl App {
             out.push(Span::styled(" · ", grey));
             out.push(f);
         }
+        if h.leaves > 0 {
+            let t = format!(" · {} to leave", h.leaves);
+            if used(&out) + t.chars().count() <= room {
+                out.push(Span::styled(t, grey));
+            }
+        }
         if !h.to_check.is_empty() {
             let t = format!(" · {} to check", h.to_check.len());
             if h.failing().is_none() || used(&out) + t.chars().count() <= room {
@@ -450,8 +495,11 @@ impl App {
 
     /// What a project that needs nothing says instead.
     fn home_quiet(&self, key: &Key, h: &Has) -> String {
-        if !h.to_check.is_empty() {
-            return format!("{} to check", h.to_check.len());
+        let listed = [(h.leaves, "leave"), (h.to_check.len(), "check")];
+        let listed = listed.iter().filter(|(n, _)| *n > 0);
+        let listed: Vec<String> = listed.map(|(n, to)| format!("{n} to {to}")).collect();
+        if !listed.is_empty() {
+            return listed.join(" · ");
         }
         if !h.handled.is_empty() {
             return format!(
@@ -474,7 +522,46 @@ impl App {
         }
     }
 
-    /// Under the cursor: the project's first decision, with what the assistant would say or its
+    /// Under the cursor: what the project's page opens on, a decision to a line where the screen
+    /// has the height for it.
+    fn home_previews(
+        &self,
+        h: &Has,
+        width: usize,
+        height: usize,
+        now_ms: u64,
+    ) -> Vec<Line<'static>> {
+        if height < TALL {
+            return self.home_preview(h, width, now_ms).into_iter().collect();
+        }
+        let grey = Style::new().fg(GREY);
+        let order = self.assistant_page_order(h, now_ms);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let shown = || order.iter().take(PREVIEWS);
+        // What is said to each has a column; the titles have the room left of it.
+        let room = width.saturating_sub(4 + PREVIEW_TITLE + 2);
+        let hints: Vec<_> = shown().map(|i| self.page_hint(i, room, now_ms)).collect();
+        let w = |s: &Vec<Span>| s.iter().map(Span::width).sum::<usize>();
+        let hint_w = hints.iter().map(w).max().unwrap_or(0);
+        let most = width.saturating_sub(4 + 2 + hint_w).max(PREVIEW_TITLE);
+        let titles = shown().map(|i| self.assistant_whole_title(i, now_ms));
+        let titles: Vec<String> = titles.map(|t| clip(&t, most)).collect();
+        let longest = titles.iter().map(|t| t.chars().count()).max();
+        let title_w = longest.unwrap_or(0).max(PREVIEW_TITLE);
+        for (hint, title) in hints.into_iter().zip(titles) {
+            let title = pad(&title, title_w + 2);
+            let mut spans = vec![Span::styled(format!("    {title}"), grey)];
+            spans.extend(hint);
+            lines.push(Line::from(spans));
+        }
+        if order.len() > PREVIEWS {
+            let more = format!("    {} more", order.len() - PREVIEWS);
+            lines.push(Line::styled(more, grey));
+        }
+        lines
+    }
+
+    /// The same on one line: the project's first decision, with what the assistant would say or its
     /// guess, then the topics of the next ones while they fit.
     fn home_preview(&self, h: &Has, width: usize, now_ms: u64) -> Option<Line<'static>> {
         let grey = Style::new().fg(GREY);
@@ -488,6 +575,16 @@ impl App {
         let room = width.saturating_sub(4);
         let first = room.saturating_sub(more(order.len().saturating_sub(1)).chars().count());
         let mut spans = self.home_said(order.first()?, first, now_ms);
+        // With no reply ready, what the first one is about to say.
+        if spans.len() == 1 {
+            let i = order.first()?;
+            let left = first.saturating_sub(w(&spans) + 2);
+            let hint = self.page_hint(i, 40, now_ms);
+            if w(&hint) <= left {
+                spans.push(Span::styled(": ", grey));
+                spans.extend(hint);
+            }
+        }
         let mut shown = 1;
         for i in &order[1..] {
             let b = self.assistant_brief_of(i, None, now_ms);
@@ -514,7 +611,8 @@ impl App {
         let grey = Style::new().fg(GREY);
         let title = self.assistant_title(i, now_ms);
         let b = self.assistant_brief_of(i, None, now_ms);
-        let Rec::Say(say) = &b.rec else {
+        let unsent = self.assistant.unsent(i.id);
+        let (Rec::Say(say), None) = (&b.rec, &unsent) else {
             return vec![Span::styled(clip(&title, room), grey)];
         };
         let (says, words_style) = if b.guess {
@@ -539,8 +637,15 @@ impl App {
         ]
     }
 
-    /// The home screen in `height` lines.
-    pub(super) fn assistant_home(&self, width: usize, height: usize, now_ms: u64) -> Drawn {
+    /// The home screen in `height` lines; `side`: beside the pane that lists the decisions of the
+    /// project under the cursor, so its row does not.
+    pub(super) fn assistant_home(
+        &self,
+        width: usize,
+        height: usize,
+        side: bool,
+        now_ms: u64,
+    ) -> Drawn {
         let width = width.min(super::CARD_WIDTH);
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let grey = Style::new().fg(GREY);
@@ -568,17 +673,27 @@ impl App {
                     .filter(|k| profile.is_none_or(|p| k.0 == **p))
                     .map(|k| &has[k])
             };
-            let n: usize = mine().map(|h| h.decisions.len()).sum();
-            let projects = mine().filter(|h| !h.decisions.is_empty()).count();
+            let n: usize = mine().map(Has::needs).sum();
+            let own = |k: &&Key| profile.is_none_or(|p| k.0 == *p) && has[*k].needs() > 0;
+            let projects = keys.iter().filter(own).filter(|k| !k.1.is_empty()).count();
+            let none: usize = (keys.iter().filter(own).filter(|k| k.1.is_empty()))
+                .map(|k| has[k].needs())
+                .sum();
             let mut left = vec![Span::styled(format!(" {name}"), bold)];
             if self.assistant.overview.is_some() {
                 left.push(Span::styled(" · ", grey));
                 if n > 0 {
                     let s = if projects == 1 { "" } else { "s" };
-                    left.push(Span::styled(
-                        format!("{} in {projects} project{s}", decisions(n)),
-                        amber,
-                    ));
+                    let text = match (projects, none) {
+                        (0, _) => decisions(n),
+                        (_, 0) => format!("{} in {projects} project{s}", decisions(n)),
+                        _ => format!(
+                            "{}: {} in {projects} project{s}, {none} with no project",
+                            decisions(n),
+                            n - none
+                        ),
+                    };
+                    left.push(Span::styled(text, amber));
                 } else {
                     left.push(Span::styled("nothing needs you", grey));
                 }
@@ -637,12 +752,16 @@ impl App {
             .max()
             .unwrap_or(0)
             .clamp(NAME_WIDTH, (width / 3).max(NAME_WIDTH));
-        let level_of = |h: &Has| h.row.map(|p| self.assistant_level_word(p));
+        // Each session of no project has a level of its own.
+        let level_of = |k: &Key, h: &Has| match h.row {
+            Some(p) => Some(self.assistant_level_word(p)),
+            None => k.1.is_empty().then(|| "per session".to_owned()),
+        };
         let suggest = |h: &Has| h.row.and_then(suggestion_text);
         let level_w = has
-            .values()
-            .map(|h| {
-                level_of(h).map_or(0, |l| l.chars().count())
+            .iter()
+            .map(|(k, h)| {
+                level_of(k, h).map_or(0, |l| l.chars().count())
                     + suggest(h).map_or(0, |s| s.chars().count() + 3)
                     + 2
             })
@@ -702,7 +821,7 @@ impl App {
                 units.push(plain(Line::raw("")));
             }
             let (need, quiet): (Vec<&Key>, Vec<&Key>) =
-                mine.iter().partition(|k| !has[**k].decisions.is_empty());
+                mine.iter().partition(|k| has[**k].needs() > 0);
             if wide && !need.is_empty() {
                 units.push(plain(columns(
                     vec![Span::styled(" Needs you", bold)],
@@ -713,7 +832,7 @@ impl App {
             }
             for (n, k) in need.iter().chain(&quiet).enumerate() {
                 let h = &has[*k];
-                let needs = !h.decisions.is_empty();
+                let needs = h.needs() > 0;
                 if n == need.len() && (wide || !need.is_empty()) {
                     if !need.is_empty() {
                         units.push(Unit {
@@ -789,7 +908,7 @@ impl App {
                     (n, 0) => format!("{n}, none working"),
                     (n, w) => format!("{n}, {w} working"),
                 };
-                let mut level: Vec<Span<'static>> = level_of(h)
+                let mut level: Vec<Span<'static>> = level_of(k, h)
                     .map(|l| Span::styled(l, grey))
                     .into_iter()
                     .collect();
@@ -798,16 +917,16 @@ impl App {
                     level.push(Span::raw(s));
                 }
                 let mut lines = vec![columns(left, sessions, level, wait)];
-                let preview = if selected {
-                    self.home_preview(h, edge, now_ms)
+                let preview = if selected && !side {
+                    self.home_previews(h, edge, height, now_ms)
                 } else {
-                    None
+                    Vec::new()
                 };
                 // One that needs nothing keeps to its line, unless the cursor is on it. Under the
                 // cursor an old sentence gives way to the topics, which are current.
                 let standing = if needs || selected {
                     self.standing_of(k, h, now_ms)
-                        .filter(|s| s.dated.is_none() || preview.is_none())
+                        .filter(|s| s.dated.is_none() || preview.is_empty())
                 } else {
                     None
                 };
@@ -829,14 +948,16 @@ impl App {
                 });
             }
             let handled: usize = mine.iter().map(|k| has[*k].handled.len()).sum();
-            units.push(plain(Line::raw("")));
-            units.push(plain(Line::styled(
-                format!(
-                    " Since {} I handled {handled} for you",
-                    clock(self.assistant.since)
-                ),
-                grey,
-            )));
+            if handled > 0 {
+                units.push(plain(Line::raw("")));
+                units.push(plain(Line::styled(
+                    format!(
+                        " Since {} I handled {handled} for you",
+                        clock(self.assistant.since)
+                    ),
+                    grey,
+                )));
+            }
         }
         if keys.is_empty() {
             units.push(plain(Line::styled("  No projects yet.", grey)));
@@ -959,7 +1080,7 @@ impl App {
 /// A project's name, or what stands for none.
 pub(super) fn project_name(project: &str) -> String {
     if project.is_empty() {
-        "no project".to_owned()
+        super::NO_PROJECT.to_owned()
     } else {
         one_line(project)
     }
