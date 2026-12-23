@@ -2,9 +2,11 @@
 //! Nothing here runs unless a fleet command is used.
 
 pub mod agent;
+pub mod ask;
 pub mod attach;
 pub mod claude;
 pub mod git;
+pub mod grounds;
 pub(crate) mod guess;
 pub mod join;
 pub mod onboard;

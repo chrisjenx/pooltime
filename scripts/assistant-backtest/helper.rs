@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use pooltime::config::{AssistantCfg, Care, Level};
+use pooltime::fleet::agent::grounds as quotes;
 use pooltime::fleet::agent::judge::{self, JudgeInput};
 use pooltime::fleet::claude::peek;
 use pooltime::fleet::proto::{
     FleetSession, JudgeVerdict, PrInfo, SessionInfo, SessionState, StallKind,
 };
 use pooltime::fleet::server::assistant::rules::Rules;
-use pooltime::fleet::server::assistant::{act, run, stall};
+use pooltime::fleet::server::assistant::{act, grounds, run, stall};
 use serde_json::{json, Map, Value};
 
 fn text(r: &Value, key: &str) -> String {
@@ -117,15 +118,30 @@ fn compare_args(r: &Value) -> Value {
     })
 }
 
-/// What the send rules do with a verdict at each level that sends, at normal care.
+/// What the send rules do with a verdict at each level that sends, at normal care. The quote under
+/// it is looked up as it is live: a rule in the rules file, for the case's `project`; the owner's
+/// words in its `transcript` (none given: not found). No record of what was delivered comes with a
+/// past transcript, so what it shows as typed is taken as typed. `proof` says what was found, and
+/// `missing` what the judge says the session still owes the owner.
 fn decide(r: &Value) -> Result<Value> {
     let mut v: JudgeVerdict = serde_json::from_value(r["verdict"].clone())?;
     v.stall = run::acting_stall(serde_json::from_value(r["stall"].clone())?, v.stall);
-    let standing = rules(&text(r, "rules_dir"))?.has_standing();
+    v.grounds = quotes::check(v.grounds.take(), r["transcript"].as_str().map(Path::new));
+    let typed = v.grounds.as_ref().is_some_and(|g| g.found_at.is_some());
+    let rules = rules(&text(r, "rules_dir"))?.list();
+    let proof = grounds::proof(&v, &rules, &text(r, "project"), typed);
+    let v = grounds::earned(&v, proof);
     let mut out = Map::new();
+    let found = match proof {
+        grounds::Proof::None => "none",
+        grounds::Proof::Rule => "rule",
+        grounds::Proof::Owner => "said",
+    };
+    out.insert("proof".to_owned(), json!(found));
+    out.insert("missing".to_owned(), json!(v.missing));
     for (name, level) in [("safe", Level::Safe), ("autopilot", Level::Autopilot)] {
         let asked = r["asked"].as_str();
-        let (action, _) = act::decide_with(&v, level, Care::Normal, asked, standing);
+        let (action, _) = act::decide(&v, level, Care::Normal, asked, proof);
         let answer = match action {
             act::Action::Send { .. } => json!({"sent": true}),
             act::Action::Hold { reason } => json!({"sent": false, "held": reason}),

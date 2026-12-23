@@ -595,9 +595,9 @@ pub(crate) fn plain(text: &str) -> String {
 }
 
 /// `reply` without a standing instruction ("and don't stop to ask this kind of thing again"):
-/// an answer to one decision that is always the owner's never settles the next one. Only the
+/// an answer to one decision never settles the next one, unless the owner says so. Only the
 /// instruction goes, in the forms "don't ask (me) again" and "don't stop to ask"; every other
-/// word stays, a condition after it too, and all of it when there is nothing else.
+/// word stays, a condition after it too. Empty when there is nothing else.
 pub(crate) fn one_time(reply: &str) -> String {
     let words = words_at(reply);
     let is = |n: usize, w: &str| words.get(n).is_some_and(|(_, t)| t == w);
@@ -644,10 +644,10 @@ pub(crate) fn one_time(reply: &str) -> String {
     }
     out.push_str(&reply[from..]);
     let out = out.trim();
-    if out.chars().any(char::is_alphanumeric) {
+    if from == 0 || out.chars().any(char::is_alphanumeric) {
         out.to_owned()
     } else {
-        reply.trim().to_owned()
+        String::new()
     }
 }
 
@@ -1044,11 +1044,12 @@ mod tests {
                 "Paint it unless the wall is wet.",
             ),
             ("Yes, no need to ask again.", "Yes."),
+            ("Don't ask again.", ""),
+            ("Please don't stop to ask this kind of thing again", ""),
         ] {
             assert_eq!(one_time(said), kept);
         }
         for same in [
-            "Don't ask again.",
             "Stop asking for a phone number.",
             "Don't ask visitors for their name again.",
             "Don't stop to ask the painter for a price.",

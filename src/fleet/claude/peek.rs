@@ -305,6 +305,15 @@ fn parse_question(input: &Value) -> Vec<Question> {
         .collect()
 }
 
+/// The first text of a message row, a plain string or its first block.
+fn first_text(row: &Value) -> &str {
+    let content = row.pointer("/message/content");
+    content
+        .and_then(Value::as_str)
+        .or_else(|| content?.pointer("/0/text")?.as_str())
+        .unwrap_or_default()
+}
+
 /// Parse transcript lines (main thread only) into a peek with the last `max_tools` tool calls.
 pub fn parse(text: &str, max_tools: usize) -> Peek {
     parse_live(text, max_tools, |_| true)
@@ -318,6 +327,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut said: Vec<String> = Vec::new();
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
+    let mut asked_at: Option<u64> = None;
     for line in text.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -334,12 +344,18 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         if kind == Some("user")
             && row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
         {
+            // The assistant asking for something is not the owner typing.
+            let last = if crate::fleet::ask::is_ask(first_text(&row)) {
+                &mut asked_at
+            } else {
+                &mut last_user_at
+            };
             if let Some(t) = row
                 .get("timestamp")
                 .and_then(Value::as_str)
                 .and_then(super::state::parse_iso_ms)
             {
-                last_user_at = Some(last_user_at.map_or(t, |l| l.max(t)));
+                *last = Some(last.map_or(t, |l| l.max(t)));
             }
             said.clear();
         }
@@ -412,6 +428,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         tools: tools.into_iter().skip(skip).map(|(_, t)| t).collect(),
         images,
         last_user_at,
+        asked_at,
         ..Peek::default()
     }
 }
@@ -605,6 +622,26 @@ mod tests {
             2,
             "a peer message does not reset what was said"
         );
+    }
+
+    #[test]
+    fn the_assistant_asking_is_not_the_owner_typing() {
+        let ask = crate::fleet::ask::message(&crate::fleet::ask::Missing::ALL).unwrap();
+        let mut plain: Value = serde_json::from_str(&human(&ask, "2026-12-01T11:00:00Z")).unwrap();
+        plain["message"]["content"] = json!(ask);
+        for asked in [human(&ask, "2026-12-01T11:00:00Z"), line(plain)] {
+            let text = [
+                human("do it", "2026-12-01T10:00:00Z"),
+                says("Blue or green?"),
+                asked,
+                says("Here is a picture. Blue or green?"),
+            ]
+            .join("\n");
+            let p = parse(&text, 12);
+            assert_eq!(p.last_user_at, Some(1_796_119_200_000));
+            assert_eq!(p.asked_at, Some(1_796_122_800_000));
+            assert_eq!(p.said, ["Here is a picture. Blue or green?"]);
+        }
     }
 
     #[test]

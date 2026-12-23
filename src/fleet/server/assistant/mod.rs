@@ -5,6 +5,7 @@
 pub mod act;
 pub mod budget;
 pub mod claims;
+pub mod grounds;
 pub mod levels;
 pub mod rules;
 pub mod run;
@@ -15,6 +16,7 @@ pub mod summary;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -22,14 +24,15 @@ use serde::Serialize;
 
 use self::budget::Budgets;
 use self::claims::{Claim, Claims, Fate};
-use self::rules::RulesSet;
+use self::grounds::Proof;
+use self::rules::{Rules, RulesSet};
 use self::stall::Gate;
-use self::store::{AssistantStore, Scope, Setting};
+use self::store::{ActivityEntry, AssistantStore, Scope, Setting};
 use super::Settings;
 use crate::config::{AssistantCfg, Care, Level, ProfilePolicy};
 use crate::fleet::proto::{
-    server_capability, AssistantBrief, FleetSession, MachineAssistant, ProjectSummary,
-    SessionSetting, Snapshot,
+    server_capability, AssistantBrief, FleetSession, JudgeVerdict, MachineAssistant,
+    ProjectSummary, SessionSetting, Snapshot,
 };
 use crate::util::now_ms;
 
@@ -102,6 +105,7 @@ const CLAIM_SLACK_MS: u64 = 60_000;
 /// The supervising assistant's handle: its store, per-profile rules and budgets, and the summary
 /// the loop keeps for snapshots and agents.
 pub struct Assistant {
+    dir: PathBuf,
     cfg: AssistantCfg,
     store: AssistantStore,
     rules: Mutex<RulesSet>,
@@ -110,9 +114,15 @@ pub struct Assistant {
     /// Only its `owner_quiet` is used (the loop keeps the grace clocks).
     quiet: Gate,
     shared: Mutex<Shared>,
+    /// A delivery could not be recorded ([`Assistant::recovered`]). [`LOST`] in the folder says so
+    /// across a restart.
+    deliveries_lost: AtomicBool,
     /// Wakes the loop ([`Assistant::bump`]).
     wake: tokio::sync::Notify,
 }
+
+/// The file that says a delivery was not recorded.
+const LOST: &str = "deliveries-lost";
 
 /// Why a project gets no summary now.
 pub(crate) enum NoSummary {
@@ -245,6 +255,7 @@ impl Assistant {
     /// The assistant with its tables in the `fleet.db` beside `dir` and its files under `dir`.
     pub fn open(cfg: &AssistantCfg, dir: &Path) -> anyhow::Result<Assistant> {
         let store = AssistantStore::open(&db_path(dir), dir)?;
+        store.deliveries_from(now_ms())?;
         // Today's judge and compare runs, so a restart does not reset the daily cap.
         let counts = store.notes_under(RUNS_NOTE)?.into_iter().collect();
         let summaries = store.notes_under(SUMMARIES_NOTE)?.into_iter().collect();
@@ -259,6 +270,7 @@ impl Assistant {
         });
         let standings = standings.collect();
         Ok(Assistant {
+            dir: dir.to_path_buf(),
             cfg: cfg.clone(),
             store,
             rules: Mutex::new(RulesSet::new(dir)),
@@ -269,6 +281,7 @@ impl Assistant {
                 standings,
                 ..Shared::default()
             }),
+            deliveries_lost: AtomicBool::new(dir.join(LOST).exists()),
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -786,13 +799,127 @@ impl Assistant {
         sh.push_claims.retain(present);
     }
 
-    /// The profile's rules for a judge run, re-read if the file changed, and whether they hold a
-    /// standing rule the judge could cite. Blocking file I/O.
-    pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<(String, bool)> {
+    /// Run `f` on the profile's rules, re-read if the file changed. The first time a profile's
+    /// are used, the starting rule that is followed no longer comes out of its file, once, and
+    /// that is logged ([`rules::RETIRED`]); it backs nothing wherever it stands. Blocking file
+    /// I/O.
+    pub(crate) fn with_rules<T>(
+        &self,
+        policy: &ProfilePolicy,
+        f: impl FnOnce(&mut Rules) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let mut set = self.rules.lock().unwrap_or_else(|e| e.into_inner());
         let rules = set.for_profile(policy)?;
         rules.refresh()?;
-        Ok((rules.for_judge(), rules.has_standing()))
+        let looked = format!("rules-retired/{}", policy.profile);
+        if self.store.note(&looked)?.is_none() {
+            let gone = rules.retire();
+            let kept = if gone.is_some() { "removed" } else { "none" };
+            let said = format!(
+                "Removed a starting rule I no longer follow: {}",
+                rules::RETIRED
+            );
+            // A file that can't be written is still read as if the rule were gone.
+            match gone.map_or(Ok(()), |c| self.change_rules(policy, rules, c, false, said)) {
+                Ok(()) => self.store.set_note(&looked, kept)?,
+                Err(e) => tracing::warn!(error = %format!("{e:#}"), "assistant: rules not updated"),
+            }
+        }
+        f(rules)
+    }
+
+    /// Make `change` in the profile's file and say so in the activity feed, or neither.
+    pub(crate) fn change_rules(
+        &self,
+        policy: &ProfilePolicy,
+        rules: &mut Rules,
+        change: rules::Change,
+        by_owner: bool,
+        text: String,
+    ) -> anyhow::Result<()> {
+        let entry = ActivityEntry {
+            at: now_ms(),
+            profile: policy.profile.clone(),
+            session_id: None,
+            project: change.rule.project.clone(),
+            kind: "rules".into(),
+            text,
+            item_id: None,
+            by_owner,
+            text_stored: policy.store_text,
+        };
+        let rules = std::cell::RefCell::new(rules);
+        self.store.log_with(
+            &entry,
+            || rules.borrow_mut().apply(&change).map(|()| change),
+            |change| rules.borrow_mut().apply(&change.back()),
+        )?;
+        tracing::info!(profile = %policy.profile, by_owner, "assistant: rules changed");
+        Ok(())
+    }
+
+    /// Whether the profile's rules file is there. Its path is only a name otherwise.
+    pub(crate) fn has_rules(&self, profile: &str) -> bool {
+        self.rules_path(profile).is_some_and(|p| p.exists())
+    }
+
+    /// The profile's rules as a judge run gets them.
+    pub(crate) fn rules_for_judge(&self, policy: &ProfilePolicy) -> anyhow::Result<String> {
+        self.with_rules(policy, |r| Ok(r.for_judge()))
+    }
+
+    /// `v` as far as it is earned, and what was found under it ([`grounds`]), by the rules file
+    /// and the deliveries as they are now. Where they can't be read, nothing was found. Blocking.
+    pub(crate) fn earned(
+        &self,
+        policy: &ProfilePolicy,
+        s: &FleetSession,
+        v: &JudgeVerdict,
+    ) -> (JudgeVerdict, Proof) {
+        let look = || -> anyhow::Result<Proof> {
+            let rules = self.with_rules(policy, |r| Ok(r.list()))?;
+            let typed = match v.grounds.as_ref().map(|g| (g.found_at, &g.lines)) {
+                Some((Some(at), lines)) if self.recovered() => {
+                    self.store.was_typed(&s.info.session_id, at, lines)?
+                }
+                _ => false,
+            };
+            let project = repo_project(&s.info.project);
+            Ok(grounds::proof(v, &rules, &project, typed))
+        };
+        let proof = look().unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "assistant: grounds not checked");
+            Proof::None
+        });
+        (grounds::earned(v, proof), proof)
+    }
+
+    /// Whether every delivery is on record from the time the store says. After one that was not,
+    /// that starts anew, as soon as the store can say so; until then nothing is known. Blocking.
+    fn recovered(&self) -> bool {
+        if !self.deliveries_lost.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        if let Err(e) = self.store.deliveries_missed(now_ms()) {
+            tracing::warn!(error = %e, "assistant: deliveries still not recorded");
+            self.deliveries_lost.store(true, Ordering::SeqCst);
+            return false;
+        }
+        let _ = std::fs::remove_file(self.dir.join(LOST));
+        true
+    }
+
+    /// `text` is about to go to the session, whoever wrote it: a message pooltime delivers looks
+    /// typed there, and is never the owner's word. One that can't be recorded makes nothing count
+    /// as theirs until [`Assistant::recovered`]. Blocking.
+    pub(crate) fn note_delivery(&self, session_id: &str, text: &str) {
+        if let Err(e) = self.store.note_delivery(session_id, text, now_ms()) {
+            tracing::warn!(error = %e, "assistant: delivery not recorded");
+            self.deliveries_lost.store(true, Ordering::SeqCst);
+            if let Err(e) = crate::fsutil::atomic_write(&self.dir.join(LOST), b"", 0o600) {
+                tracing::warn!(error = %e, "assistant: a restart will not know of it");
+            }
+        }
     }
 
     pub(crate) fn owner_quiet(
@@ -807,8 +934,14 @@ impl Assistant {
     /// Add the brief and the server capability to a snapshot.
     pub(crate) fn annotate(&self, snap: &mut Snapshot) {
         snap.assistant = Some(self.brief());
-        snap.server_capabilities
-            .push(server_capability::ASSISTANT.into());
+        snap.server_capabilities.extend(
+            [
+                server_capability::ASSISTANT,
+                server_capability::ASSISTANT_ASK,
+                server_capability::ASSISTANT_RULES,
+            ]
+            .map(String::from),
+        );
     }
 }
 

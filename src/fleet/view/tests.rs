@@ -2162,7 +2162,7 @@ mod assistant {
         let mut lines = lines_of(&a, 140, 30);
         assert_eq!(
             lines.pop().unwrap().trim(),
-            "normal: I may answer on a fair guess, if it stays private and can be undone. Now: normal."
+            "normal: I only answer from your rules or your own words, never a guess. Now: normal."
         );
         let foot = lines.pop().unwrap();
         assert!(
@@ -2181,6 +2181,27 @@ mod assistant {
                 care: Some(Care::Strict),
             }
         );
+    }
+
+    /// What a care does is read whole at every width; what is set now may be cut.
+    #[test]
+    fn the_care_line_fits_a_narrow_screen() {
+        let strict =
+            "strict: as normal, but only private steps you can undo, or ones a rule covers.";
+        for (width, all) in [(80, false), (120, true)] {
+            let mut a = mode_app();
+            ch(&mut a, 'c');
+            let mut line = String::new();
+            for _ in 0..3 {
+                press(&mut a, KeyCode::Right);
+                line = lines_of(&a, width, 30).pop().unwrap();
+                if line.contains("strict:") {
+                    break;
+                }
+            }
+            assert!(line.contains(strict), "{width}: {line}");
+            assert_eq!(line.contains("Now: "), all, "{width}: {line}");
+        }
     }
 
     #[test]

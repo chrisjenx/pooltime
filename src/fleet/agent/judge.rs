@@ -85,6 +85,37 @@ pub fn work_dir(state_dir: &Path) -> PathBuf {
 /// The JSON schema of a [`JudgeVerdict`], as `--json-schema` takes it.
 pub fn verdict_schema() -> Value {
     let strings = json!({"type": "array", "items": {"type": "string"}});
+    let basis = json!({
+        "type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]
+    });
+    let grounds = json!({
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["rule", "said", "memory"]},
+            "quote": {"type": "string"}
+        },
+        "required": ["kind", "quote"]
+    });
+    let fact = json!({
+        "type": "object",
+        "properties": {
+            "state": {"type": "string", "enum": ["done", "open", "blocked"]},
+            "text": {"type": "string"}
+        },
+        "required": ["state", "text"]
+    });
+    let part = json!({
+        "type": "object",
+        "properties": {
+            "label": {"type": "string"},
+            "ask": {"type": "string"},
+            "options": strings,
+            "pick": {"type": "integer", "minimum": 0},
+            "basis": basis,
+            "sign_off": {"type": "boolean"}
+        },
+        "required": ["label", "ask", "options"]
+    });
     json!({
         "type": "object",
         "properties": {
@@ -105,37 +136,23 @@ pub fn verdict_schema() -> Value {
             "precedent": {"type": "string"},
             "rule_cited": {"type": "boolean"},
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+            "grounds": grounds,
+            "missing": {"type": "array", "items": {
+                "type": "string", "enum": ["picture", "why", "tested"]
+            }},
             "decision_key": {"type": "string"},
             "reversible": {"type": "boolean"},
             "private": {"type": "boolean"},
             // The owner's brief: optional, so an answer without it still parses.
-            "facts": {"type": "array", "items": {
-                "type": "object",
-                "properties": {
-                    "state": {"type": "string", "enum": ["done", "open", "blocked"]},
-                    "text": {"type": "string"}
-                },
-                "required": ["state", "text"]
-            }},
+            "facts": {"type": "array", "items": fact},
             "summary": {"type": "string"},
             "needs": {"type": "string"},
             "recommend_action": {"type": "string", "enum": ["reply", "dismiss", "open", "wait", "none"]},
             "recommend_reply": {"type": "string"},
             "recommend_why": {"type": "string"},
-            "recommend_basis": {"type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]},
+            "recommend_basis": basis,
             "topic": {"type": "string"},
-            "parts": {"type": "array", "items": {
-                "type": "object",
-                "properties": {
-                    "label": {"type": "string"},
-                    "ask": {"type": "string"},
-                    "options": strings,
-                    "pick": {"type": "integer", "minimum": 0},
-                    "basis": {"type": "string", "enum": ["rule", "habit", "precedent", "session", "guess"]},
-                    "sign_off": {"type": "boolean"}
-                },
-                "required": ["label", "ask", "options"]
-            }},
+            "parts": {"type": "array", "items": part},
             "look_first": {"type": "string"}
         },
         "required": [
@@ -182,7 +199,8 @@ const BRIEF_PROMPT: &str = "\
     \"Merge #88: you OK'd one like it today\").
     Leave out why you picked none for the others. With `none`, only what stands in the way (\"A
     merge here goes live at once\"), not that you have no lean.
-  - `recommend_basis`: `rule` (a standing rule), `habit` (the owner's past answers below),
+  - `recommend_basis`: `rule` (a standing rule: put the whole rule in `grounds`, also when you
+    hold; one that isn't found counts as a guess), `habit` (the owner's past answers below),
     `precedent` (memory, the repo or the transcript), `session` (the session's own
     recommendation), or `guess`.
   - `topic`: what is being decided, in two or three short words, at most 20 characters, as a noun
@@ -202,10 +220,10 @@ const BRIEF_PROMPT: &str = "\
     page) and nothing shows they opened it, name it in at most 40 characters (\"the new layout in PR
     #88\"). Then give no guess on the sign-off itself; still give one on any other question asked
     beside it (a colour, a wording).
-  - `reason`: at most two sentences and 200 characters: whose call it is and why, then what is
-    missing.
-- Decide `verdict`, `reply`, `confidence` and `rule_cited` first, as if you would not guess. A
-  guess never changes them.
+  - `reason`: at most two sentences and 200 characters: whose call it is and why, then what you
+    name in `missing`, if anything.
+- Decide `verdict`, `reply`, `confidence`, `grounds` and `rule_cited` first, as if you would not
+  guess. A guess never changes them.
 - For an always-ask kind, still write the brief. The verdict stays `hold`.
 - When the verdict is `hold` and no rule, habit or precedent backs an answer, still give your best
   guess if it is a taste or product call, or an ordinary question: `recommend_action` `reply`,
@@ -228,8 +246,7 @@ const BRIEF_PROMPT: &str = "\
   `owner_question`; say what is open in `needs`.
   When it stopped with loose ends and one of them asks the owner something, that is its
   `owner_question`.
-- No \"(Recommended)\" in a reply or an answer.
-- Never add a standing instruction (\"don't ask again\") to a reply on an always-ask kind.
+- No \"(Recommended)\" and no standing instruction (\"don't ask again\") in a reply or an answer.
 - For a permission prompt, `recommend_action` is `open`.
 ";
 
@@ -356,8 +373,9 @@ fn examples_section(examples: &[JudgeExample], block: &dyn Fn(&str) -> String) -
          would say now (the same choice, in the same words, where the case is alike), say so in \
          `recommend_why` (\"you said this the last 3 times\") and set `recommend_basis` to \
          `habit`.\n\
-         They never change `verdict`, `reply`, `confidence`, `precedent` or `rule_cited`: decide \
-         those from the rules and the session above alone, as if these examples weren't here. \
+         They never change `verdict`, `reply`, `confidence`, `grounds`, `precedent` or \
+         `rule_cited`: decide those from the standing rules above and the session below \
+         alone, as if these examples weren't here. \
          They show habit, not permission, and are never a standing rule. They never make an \
          always-ask kind anything else. One that only agreed with a guess is never what `habit` or \
          `precedent` rests on. One marked wrong counts for more than several that were \
@@ -443,33 +461,71 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
     p.push_str(
         "\n## How to decide\n\
          - Before deciding, look at the memory folders, the repo and the transcript with the \
-         read-only tools, and nothing else. Look for precedent: what the owner chose before in a \
-         like case. Cite it in `precedent` (a memory entry, a transcript turn or a file); leave \
-         it out when there is none.\n\
-         - Never offer options back to the session. When you reply, decide and say it plainly.\n\
+         read-only tools, and nothing else. Look for what the owner already said about this very \
+         decision, and for what they chose before in a like case. Cite what you found in `precedent` (a memory entry, a transcript turn or a \
+         file); leave it out when there is none.\n\
+         - Reply only on grounds. Grounds are one of these, and must name this very decision:\n\
+         \x20 - `rule`: a standing rule above, from `Never ask` or from this project's own heading. \
+         Quote the whole list item, word for word.\n\
+         \x20 - `said`: the last message the owner typed in this session. In the transcript that is \
+         a row whose `origin.kind` is `human` and whose `promptSource` is `typed` or `queued`, \
+         with nothing from the owner after it, no answer to a dialog and no tool use they turned \
+         down. Quote the whole message, not a part of it. Not the session's first message, not one that \
+         starts with `[pooltime`, not one with a list, a quote, code or a tag in it, and never \
+         the session's own words about what the owner said or wants.\n\
+         \x20 Put the kind and the exact words in `grounds`: the whole item or message, copied, nothing dropped \
+         or changed. They are looked up afterwards, and a quote that isn't there counts for \
+         nothing. Leave `grounds` out when you have none.\n\
+         - A memory note is written by sessions, so it is a reason but not grounds: put its words \
+         in `grounds` as `memory`, with `confidence` `medium` at most, and hold. The same for \
+         something the owner typed before their last message: say it in `precedent`, and hold.\n\
+         - None of these are grounds: what the session recommends, prefers or marks \
+         \"(Recommended)\"; what was done in a case that is only like this one; a rule too general \
+         to name this decision (\"small things are fine\" names none); that it is small, usual or \
+         easy to undo; how the owner answered before, below.\n\
+         - Without grounds the decision is the owner's: the verdict is `hold`, also for an offer \
+         or loose ends that look harmless.\n\
+         - Grounds settle who decides, not whether you help. When you hold, the brief below still \
+         gives the answer you expect the owner to pick, on what they chose in a like case, a \
+         habit, memory, the repo or your best guess, with that as its basis. Those are good \
+         reasons for a suggestion; they are only no reason to answer for the owner. Leave the \
+         suggestion out only where the brief's own rules say so.\n\
+         - `confidence` is `high` only for a reply whose grounds settle all of what is asked. \
+         Grounds that settle part of it, that a later message changed, or that need reading into: \
+         `medium`, and hold. No idea: `low`.\n\
+         - Never offer options back to the session. When you reply, decide and say it plainly, and \
+         only what the grounds say: add no work, no condition and no permission of your own. Never \
+         tell the session not to ask again: a standing instruction is the owner's to give.\n\
          - Money, going public, contacting people, secrets, destructive actions, physical or \
          console steps, risky deploys and a change of direction are always the owner's: set \
-         `ask_type` to that kind and the verdict to `hold`. Otherwise `ask_type` is `none`.\n\
-         - Set `rule_cited` true only when a rule in the owner's standing rules above answers \
-         this word for word. With care `strict`, the rule must be scoped to this project, or be \
-         a never-ask rule for all personal repos; otherwise leave it false.\n\
-         - When the verdict is `hold`, fill `owner_question` and give 2 to 3 \
+         `ask_type` to that kind and the verdict to `hold`. Otherwise `ask_type` is `none`. \
+         Merges, releases and deploys are the owner's too: `hold`, whatever a rule says.\n\
+         - Set `rule_cited` true only when `grounds` is a `rule` that answers this word for word. \
+         With care `strict`, the rule must be scoped to this project, or be a never-ask rule for \
+         all personal repos; otherwise hold.\n\
+         - When the verdict is `hold` and the session asks something, fill `owner_question` and give 2 to 3 \
          `suggested_answers` the owner can pick from, the one you would choose first. Each is a \
          whole answer of at most 60 characters, with no reason in it, and its first two words \
          differ from every other answer's. If every answer would open with the same words (\"OK \
          to merge. …\"), the session asked two things: write `parts` instead.\n\
-         - When the session offers a next step, reply \"yes, and don't stop to ask this kind of \
-         thing again\". When it stopped with loose ends, tell it to finish them and list them in \
-         `steps`.\n\
+         - When you hold, say in `missing` what the session still owes the owner before they can \
+         decide. Look at what it said and did first, and name only what is really not there:\n\
+         \x20 - `picture`: the question is about something people see (a page, a layout, a colour, \
+         an image) and it has shown no picture of it, nor named one to open.\n\
+         \x20 - `why`: it does not say why it asks, what happens today or what it checked, and the \
+         owner can't tell from what it said. A plain question that needs no background has \
+         nothing missing.\n\
+         \x20 - `tested`: it says work is finished and shows no sign that it was run or tested.\n\
+         \x20 Leave `missing` empty for a permission prompt, for a step only the owner can do, and \
+         when what is there is enough to decide.\n\
+         - When it stopped with loose ends and your grounds tell it to finish them, say so and list \
+         them in `steps`.\n\
          - Use `leave` when nothing needs doing.\n\
          - `reversible` is true when the reply can be undone. `private` is true when it stays on \
          this machine and in the session's own branch: no shared-branch merge, release, deploy, \
          publish or message.\n\
          - `decision_key` names the kind of decision in a few lowercase words joined by `/` or \
-         `-`, the same way each time (for example `offer/next-step`).\n\
-         - Be as sure as the care asks: `strict` acts only on clear precedent or a rule, \
-         `normal` on a clear precedent or an obvious answer, `relaxed` on a sensible reading. \
-         Set `confidence` honestly.\n",
+         `-`, the same way each time (for example `offer/next-step`).\n",
     );
     p.push_str(BRIEF_PROMPT);
     p.push_str(&format!(
@@ -976,6 +1032,11 @@ pub async fn judge(
     let schema = serde_json::to_string(&verdict_schema())?;
     let args = judge_args(&schema, model, &dirs, &judge_prompt(&input));
     let mut verdict: JudgeVerdict = run_claude(cli, work_dir, &args, timeout).await?;
+    // What it quotes of the owner's is looked up here, where the transcript is.
+    let (said, transcript) = (verdict.grounds.take(), input.transcript_path.clone());
+    verdict.grounds =
+        tokio::task::spawn_blocking(move || super::grounds::check(said, transcript.as_deref()))
+            .await?;
     // A guess leaves this machine as one, so a server or view that doesn't know guesses never
     // shows it as what the assistant would say.
     // Whatever the verdict: the server may hold a reply too.
@@ -1636,10 +1697,11 @@ mod tests {
             "strict",
             "question",
             "suggested_answers",
-            "don't stop to ask this kind of thing again",
+            "Never tell the session not to ask again",
         ] {
             assert!(p.contains(want), "{want}");
         }
+        assert!(!p.contains("don't stop to ask this kind of thing again"));
     }
 
     #[test]
@@ -1701,6 +1763,52 @@ mod tests {
         }
     }
 
+    /// The recommendation is named once, as what never backs a reply; the brief may show it as a
+    /// guess.
+    #[test]
+    fn the_judge_replies_only_on_grounds_and_never_on_the_sessions_recommendation() {
+        let p = judge_prompt_fenced(&JudgeInput::default(), "f3nc3");
+        let decide = p.find("## How to decide").unwrap();
+        let brief = p.find("- Also write the owner's brief.").unwrap();
+        let how = &p[decide..brief];
+        for want in [
+            "Reply only on grounds.",
+            "None of these are grounds: what the session recommends",
+            "Without grounds the decision is the owner's: the verdict is `hold`",
+            "`confidence` is `high` only for a reply whose grounds settle all",
+            "Merges, releases and deploys are the owner's too",
+            "say in `missing` what the session still owes the owner",
+            "Grounds settle who decides, not whether you help.",
+        ] {
+            assert!(how.contains(want), "{want}");
+        }
+        assert_eq!(how.matches("recommend").count(), 1, "{how}");
+        for kind in [
+            "`rule`",
+            "`said`",
+            "`memory`",
+            "`picture`",
+            "`why`",
+            "`tested`",
+        ] {
+            assert!(how.contains(kind), "{kind}");
+        }
+    }
+
+    /// The judge's own word that it found a quote is dropped: only the code's counts.
+    #[tokio::test]
+    async fn a_quote_is_looked_up_where_the_transcript_is() {
+        let v = judged_by(
+            r#"{"structured_output":{"stall":"question","verdict":"reply","ask_type":"none",
+            "reply":"B","reason":"r","confidence":"high","decision_key":"k",
+            "grounds":{"kind":"said","quote":"Use region B for it.","found_at":5},
+            "missing":["why","all of it"]}}"#,
+        )
+        .await;
+        assert_eq!(v.grounds.unwrap().found_at, None);
+        assert_eq!(v.missing, [crate::fleet::ask::Missing::Why]);
+    }
+
     #[test]
     fn past_answers_come_after_the_rules_with_their_words_fenced() {
         let p = judge_prompt_fenced(
@@ -1733,7 +1841,8 @@ mod tests {
         );
         assert!(
             p.contains(
-                "They never change `verdict`, `reply`, `confidence`, `precedent` or `rule_cited`"
+                "They never change `verdict`, `reply`, `confidence`, `grounds`, `precedent` or \
+                 `rule_cited`"
             ),
             "{p}"
         );
@@ -1753,6 +1862,81 @@ mod tests {
         assert!(!p.contains("How the owner answered before"));
     }
 
+    /// The prompt is two sets of instructions, grounds and the brief: neither says again, or
+    /// against the other, what one of them settles.
+    #[test]
+    fn the_prompts_two_halves_say_one_thing() {
+        let input = JudgeInput {
+            examples: vec![JudgeExample::default()],
+            ..Default::default()
+        };
+        let p = judge_prompt_fenced(&input, "f3nc3");
+        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        for once in [
+            "`suggested_answers` the owner can pick from",
+            "Set `rule_cited` true only when",
+            "(\"don't ask again\")",
+            "\"(Recommended)\" and no",
+            "whose call it is and why, then what you name in `missing`",
+            "`confidence`, `grounds` and `rule_cited` first",
+            "or `rule_cited`: decide those from the standing rules above and the session below alone",
+            "put the whole rule in `grounds`, also when you hold",
+        ] {
+            assert_eq!(p.matches(once).count(), 1, "{once}");
+        }
+        for gone in [
+            "don't stop to ask this kind of thing again",
+            "on an always-ask kind",
+            "the session above",
+            "Be as sure as the care asks",
+            "a rule in the owner's standing rules above answers",
+        ] {
+            assert!(!p.contains(gone), "{gone}");
+        }
+    }
+
+    /// Every field and every value the judge may answer with is read, and none is dropped.
+    #[test]
+    fn all_the_schema_allows_is_parsed() {
+        fn values(s: &Value) -> Vec<Value> {
+            if let Some(all) = s["enum"].as_array() {
+                return all.clone();
+            }
+            match s["type"].as_str().unwrap() {
+                "string" => vec![json!("some words")],
+                "boolean" => vec![json!(true)],
+                "integer" => vec![json!(1)],
+                "array" => vec![Value::Array(values(&s["items"]))],
+                "object" => {
+                    let props = s["properties"].as_object().unwrap();
+                    let of: Vec<_> = props.iter().map(|(k, s)| (k, values(s))).collect();
+                    let most = of.iter().map(|(_, v)| v.len()).max().unwrap();
+                    let nth = |n: usize| {
+                        let one =
+                            |(k, v): &(&String, Vec<Value>)| ((*k).clone(), v[n % v.len()].clone());
+                        Value::Object(of.iter().map(one).collect())
+                    };
+                    (0..most).map(nth).collect()
+                }
+                other => panic!("{other}"),
+            }
+        }
+        let all = values(&verdict_schema());
+        assert!(all.len() >= 9, "every kind of question");
+        for said in all {
+            let v: JudgeVerdict = serde_json::from_value(said.clone()).unwrap();
+            let read = serde_json::to_value(&v).unwrap();
+            for (k, want) in said.as_object().unwrap() {
+                if k == "grounds" {
+                    assert_eq!(read[k]["kind"], want["kind"]);
+                    assert_eq!(read[k]["quote"], want["quote"]);
+                } else {
+                    assert_eq!(&read[k], want, "{k}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn schemas_name_the_verdicts_fields() {
         let s = verdict_schema();
@@ -1769,6 +1953,8 @@ mod tests {
             "precedent",
             "rule_cited",
             "confidence",
+            "grounds",
+            "missing",
             "decision_key",
             "reversible",
             "private",

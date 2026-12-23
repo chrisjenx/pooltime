@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::repo_project;
 use crate::config::{Care, Level};
+use crate::fleet::ask::{self, Missing};
+use crate::fleet::grounds;
 use crate::fleet::proto::{
     BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
 };
@@ -70,6 +72,48 @@ pub enum Outcome {
     Undone,
     /// A sent reply the owner called wrong.
     Wrong,
+}
+
+/// Where asking the session for what the owner needs stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskState {
+    /// Nothing was sent; the owner can have it sent.
+    Offered,
+    /// Nothing was sent and nothing may be: a dialog is open, or it was asked once already.
+    Barred,
+    /// It was asked, and is at work on it.
+    Waiting,
+    /// It was asked and stopped again without a question of its own.
+    Answered,
+    /// It was asked and has not answered for a while.
+    Unanswered,
+}
+
+/// What a session owes the owner before they decide, and whether it was asked for it. Fixed words
+/// only, so it is kept for every profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAsk {
+    pub missing: Vec<Missing>,
+    pub state: AskState,
+    /// When it was asked (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+}
+
+impl SessionAsk {
+    /// `missing` is owed and nothing was sent; `askable`: the session can be asked for it.
+    pub fn owed(missing: Vec<Missing>, askable: bool) -> SessionAsk {
+        SessionAsk {
+            missing,
+            state: if askable {
+                AskState::Offered
+            } else {
+                AskState::Barred
+            },
+            at: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -129,12 +173,20 @@ pub struct Item {
     /// `None`: when it was filed (older rows).
     #[serde(skip)]
     pub judged_at: Option<u64>,
+    /// What the session has not given the owner yet, on an item that waits on them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<SessionAsk>,
 }
 
 impl Item {
     /// When it was judged: when it was filed, where nothing says otherwise.
     pub fn judged(&self) -> u64 {
         self.judged_at.unwrap_or(self.created_at)
+    }
+
+    /// When its session was asked for something, if it was.
+    pub fn asked_at(&self) -> Option<u64> {
+        self.ask.as_ref()?.at
     }
 
     /// Whether this open item waits on the owner (Needs you), as opposed to being there to
@@ -328,7 +380,13 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at";
+    judged_at, ask";
+
+/// The note of when deliveries began to be recorded without a gap.
+const DELIVERIES: &str = "deliveries_from";
+
+/// A message that shows this close to a delivery may be it: queued, or by another clock.
+const DELIVERY_NEAR_MS: u64 = 10 * 60_000;
 
 /// When an item was judged ([`Item::judged_at`]): what its level's figures go by.
 const JUDGED: &str = "COALESCE(judged_at, created_at)";
@@ -419,6 +477,9 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .get::<_, Option<String>>(30)?
             .and_then(|s| serde_json::from_str(&s).ok()),
         judged_at: row.get::<_, Option<i64>>(31)?.map(|v| v as u64),
+        ask: row
+            .get::<_, Option<String>>(32)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -558,6 +619,14 @@ impl AssistantStore {
                  fingerprint TEXT PRIMARY KEY,
                  at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS assistant_delivered (
+                 session_id TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 line TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS assistant_delivered_line ON assistant_delivered (line);
+             CREATE INDEX IF NOT EXISTS assistant_delivered_at
+                 ON assistant_delivered (session_id, at);
              CREATE TABLE IF NOT EXISTS assistant_kv (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -588,6 +657,7 @@ impl AssistantStore {
             ("wrong_note", "TEXT"),
             ("brief", "TEXT"),
             ("judged_at", "INTEGER"),
+            ("ask", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -626,6 +696,52 @@ impl AssistantStore {
 
     /// Store `item` (its `id` is ignored) and return the new id.
     pub fn insert_item(&self, item: &Item) -> anyhow::Result<i64> {
+        let id = Self::insert_on(&self.conn(), item)?;
+        self.note_item(id, item)?;
+        Ok(id)
+    }
+
+    /// Store `item` as the one that takes the place of `closed`, items of its session that are
+    /// closed already, and return its id with where its ask stands. For the question it shares
+    /// with one of them it knows what they knew: an ask that was made, unless the owner has
+    /// written there since (`wrote`), and else what was missing, where it waits on the owner and
+    /// names nothing itself. `askable`: the session can be asked for that. Read and stored in one
+    /// step: once an item is closed no ask begins from it ([`Self::begin_ask`]).
+    pub fn insert_in_place_of(
+        &self,
+        item: &mut Item,
+        closed: &[i64],
+        wrote: Option<u64>,
+        askable: bool,
+    ) -> anyhow::Result<i64> {
+        let id = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            for id in closed {
+                let old = get_item(&tx, *id)?.filter(|o| o.fingerprint == item.fingerprint);
+                let Some(ask) = old.and_then(|o| o.ask) else {
+                    continue;
+                };
+                let made = ask.at.is_some_and(|at| wrote.is_none_or(|w| w <= at));
+                let held = matches!(item.kind, ItemKind::Held | ItemKind::WouldHold);
+                if made {
+                    item.ask = Some(ask);
+                    break;
+                }
+                if held && !item.to_check && item.ask.is_none() {
+                    item.ask = Some(SessionAsk::owed(ask.missing, askable));
+                }
+            }
+            let id = Self::insert_on(&tx, item)?;
+            tx.commit()?;
+            id
+        };
+        self.note_item(id, item)?;
+        Ok(id)
+    }
+
+    /// Insert `item`'s row.
+    fn insert_on(conn: &Connection, item: &Item) -> anyhow::Result<i64> {
         let keep = item.text_stored;
         let text = |v: &Option<String>| v.clone().filter(|_| keep);
         let json = |v: &Vec<String>| -> anyhow::Result<Option<String>> {
@@ -633,11 +749,10 @@ impl AssistantStore {
                 .transpose()
                 .map_err(Into::into)
         };
-        let conn = self.conn();
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -676,9 +791,14 @@ impl AssistantStore {
                     .map(serde_json::to_string)
                     .transpose()?,
                 item.judged_at.map(|v| v as i64),
+                item.ask.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
-        let id = conn.last_insert_rowid();
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// The line of `decisions.md` for the new item `id`.
+    fn note_item(&self, id: i64, item: &Item) -> anyhow::Result<()> {
         let mut line = format!(
             "item {id} profile={} session={} project={} kind={} stall={} level={} care={}",
             token(&item.profile),
@@ -689,11 +809,11 @@ impl AssistantStore {
             enc(&item.level)?,
             enc(&item.care)?,
         );
-        if keep && !item.reason.trim().is_empty() {
+        if item.text_stored && !item.reason.trim().is_empty() {
             line.push_str(&format!(" reason={}", one_line(&item.reason)));
         }
         self.append_decision(item.judged(), &line);
-        Ok(id)
+        Ok(())
     }
 
     /// Every unresolved item of any kind, newest first; callers split by kind (held and would-hold
@@ -1024,15 +1144,49 @@ impl AssistantStore {
         Ok(n == 1)
     }
 
-    /// Open item `id` has `brief` now (kept only for a profile that stores text). Returns whether it
-    /// was still open.
-    pub fn set_brief(&self, id: i64, brief: &ItemBrief) -> anyhow::Result<bool> {
-        let n = self.conn().execute(
-            "UPDATE assistant_items SET brief = ?2 \
-             WHERE id = ?1 AND resolution IS NULL AND text_stored = 1",
-            params![id, serde_json::to_string(brief)?],
+    /// Open item `id` has `brief` now (kept only for a profile that stores text), and its session
+    /// owes the owner `owes`: what was missing before stays when that names nothing, and an ask
+    /// that was made always. `held`: why a new look holds or leaves it, and how sure it was; one
+    /// that would have been replied to is then no longer that, unless it has an outcome: the owner's
+    /// mark on it counts. Returns whether it was still open.
+    pub fn set_brief(
+        &self,
+        id: i64,
+        brief: &ItemBrief,
+        owes: Option<&SessionAsk>,
+        held: (&str, Confidence),
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let open = get_item(&conn, id)?.filter(|i| i.resolution.is_none() && i.text_stored);
+        let Some(mut item) = open else {
+            return Ok(false);
+        };
+        if item.asked_at().is_none() {
+            item.ask = owes.cloned().or(item.ask);
+        }
+        if item.kind == ItemKind::WouldReply && item.outcome.is_none() {
+            item.kind = ItemKind::WouldHold;
+            item.safe_would_send = None;
+            item.reason = held.0.to_owned();
+            item.confidence = Some(held.1);
+            // Its words stay only as the suggestion they still are.
+            item.reply = item.reply.filter(|_| brief.suggests_grounded());
+        }
+        conn.execute(
+            "UPDATE assistant_items SET brief = ?2, ask = ?3, kind = ?4, safe_would_send = ?5, \
+             reason = ?6, confidence = ?7, reply = ?8 WHERE id = ?1",
+            params![
+                id,
+                serde_json::to_string(brief)?,
+                item.ask.as_ref().map(serde_json::to_string).transpose()?,
+                enc(&item.kind)?,
+                item.safe_would_send,
+                item.reason,
+                item.confidence.as_ref().map(enc).transpose()?,
+                item.reply,
+            ],
         )?;
-        Ok(n == 1)
+        Ok(true)
     }
 
     /// Open item `id`, filed as only to check, asks the owner `question` after all: it needs
@@ -1110,9 +1264,32 @@ impl AssistantStore {
     /// an item whose text is not stored ("held: question", "sent reply"), and by the entry's
     /// `kind` label when `text_stored` is false and there is no such item.
     pub fn log(&self, e: &ActivityEntry) -> anyhow::Result<()> {
-        let conn = self.conn();
+        Self::insert_entry(&self.conn(), e)
+    }
+
+    /// Do `f` and log it as `e`, or neither: nothing is logged when `f` fails, and it is not done
+    /// when it can't be logged (`undo` takes it back if that fails last). Neither may use the
+    /// store.
+    pub fn log_with<T>(
+        &self,
+        e: &ActivityEntry,
+        f: impl FnOnce() -> anyhow::Result<T>,
+        undo: impl FnOnce(T) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::insert_entry(&tx, e)?;
+        let done = f()?;
+        if let Err(e) = tx.commit() {
+            undo(done)?;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn insert_entry(conn: &Connection, e: &ActivityEntry) -> anyhow::Result<()> {
         let item = match e.item_id {
-            Some(id) => get_item(&conn, id)?,
+            Some(id) => get_item(conn, id)?,
             None => None,
         };
         let text = match item {
@@ -1394,24 +1571,185 @@ impl AssistantStore {
         Ok(out)
     }
 
-    /// When the assistant last sent session `sid` a reply, by its handled and guessed items
-    /// (made just after the send).
+    /// Where asking the session for item `id` stands now. Only of an open item.
+    pub fn set_ask(&self, id: i64, ask: &SessionAsk) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET ask = ?2 WHERE id = ?1 AND resolution IS NULL",
+            params![id, serde_json::to_string(ask)?],
+        )?;
+        Ok(())
+    }
+
+    /// Take open item `id` from offered to waiting at `at`, for one sender only: `None` when it
+    /// is not offered (any more), or its session was asked already, for whichever item, and the
+    /// owner hasn't written there since (`wrote`: when they last did).
+    pub fn begin_ask(
+        &self,
+        id: i64,
+        at: u64,
+        wrote: Option<u64>,
+    ) -> anyhow::Result<Option<SessionAsk>> {
+        let conn = self.conn();
+        let open = get_item(&conn, id)?.filter(|i| i.resolution.is_none());
+        let Some(open) = open else {
+            return Ok(None);
+        };
+        let asked = Self::asks(&conn, &open.session_id)?;
+        if asked.iter().any(|(at, _)| wrote.is_none_or(|w| w <= *at)) {
+            return Ok(None);
+        }
+        let Some(ask) = open.ask.filter(|a| a.state == AskState::Offered) else {
+            return Ok(None);
+        };
+        let ask = SessionAsk {
+            state: AskState::Waiting,
+            at: Some(at),
+            ..ask
+        };
+        conn.execute(
+            "UPDATE assistant_items SET ask = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&ask)?],
+        )?;
+        Ok(Some(ask))
+    }
+
+    /// The ask session `sid` was sent at `at` did not arrive: every item that has it can be asked
+    /// about again.
+    pub fn take_back_ask(&self, sid: &str, at: u64) -> anyhow::Result<()> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, ask FROM assistant_items WHERE session_id = ?1 AND ask IS NOT NULL",
+        )?;
+        let rows = st.query_map([sid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for (id, ask) in rows.collect::<Result<Vec<_>, _>>()? {
+            let ask = serde_json::from_str::<SessionAsk>(&ask).ok();
+            if let Some(ask) = ask.filter(|a| a.at == Some(at)) {
+                conn.execute(
+                    "UPDATE assistant_items SET ask = ?2 WHERE id = ?1",
+                    params![
+                        id,
+                        serde_json::to_string(&SessionAsk::owed(ask.missing, true))?
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// When session `sid` was last asked for something.
+    pub fn last_asked_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
+        Ok(Self::asks(&self.conn(), sid)?
+            .into_iter()
+            .map(|(at, _)| at)
+            .max())
+    }
+
+    /// Every time session `sid` was asked for something, and for what.
+    fn asks(conn: &Connection, sid: &str) -> anyhow::Result<Vec<(u64, Vec<Missing>)>> {
+        let mut st = conn
+            .prepare("SELECT ask FROM assistant_items WHERE session_id = ?1 AND ask IS NOT NULL")?;
+        let rows = st.query_map([sid], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let ask = serde_json::from_str::<SessionAsk>(&r?).ok();
+            out.extend(ask.and_then(|a| Some((a.at?, a.missing))));
+        }
+        Ok(out)
+    }
+
+    /// When the assistant last sent session `sid` anything: a reply, by its handled and guessed
+    /// items (made just after the send), or a message asking for something.
     pub fn last_sent_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT MAX(created_at) FROM assistant_items \
-                 WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
-                [sid],
-                |r| r.get::<_, Option<i64>>(0),
-            )?
-            .map(|v| v as u64))
+        let asked = self.last_asked_at(sid)?;
+        let replied: Option<i64> = self.conn().query_row(
+            "SELECT MAX(created_at) FROM assistant_items \
+             WHERE session_id = ?1 AND kind IN ('handled', 'guessed')",
+            [sid],
+            |r| r.get(0),
+        )?;
+        Ok(asked.max(replied.map(|v| v as u64)))
+    }
+
+    /// `text` is about to go to session `sid` from here, whoever wrote it. Known by its lines'
+    /// hashes, so its words are not kept.
+    pub fn note_delivery(&self, sid: &str, text: &str, at: u64) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut keys = grounds::line_keys(text);
+        if keys.is_empty() {
+            // That something went is worth knowing by itself.
+            keys.push(String::new());
+        }
+        for key in keys {
+            tx.execute(
+                "INSERT INTO assistant_delivered (session_id, at, line) VALUES (?1, ?2, ?3)",
+                params![sid, at as i64, key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deliveries are recorded without a gap from `at` on, unless they were already.
+    pub fn deliveries_from(&self, at: u64) -> anyhow::Result<()> {
+        if self.note(DELIVERIES)?.is_none() {
+            self.set_note(DELIVERIES, &at.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Deliveries went unrecorded until `at`: only what is typed well after it is known to be.
+    pub fn deliveries_missed(&self, at: u64) -> anyhow::Result<()> {
+        let from = at.saturating_add(DELIVERY_NEAR_MS);
+        self.set_note(DELIVERIES, &from.to_string())
+    }
+
+    /// The server runs without recording deliveries.
+    pub fn deliveries_off(&self) -> anyhow::Result<()> {
+        self.conn().execute(
+            "DELETE FROM assistant_kv WHERE key = ?1",
+            [format!("note/{DELIVERIES}")],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the message of these `lines` that shows in session `sid` at `at` was typed there:
+    /// nothing went to the session around then, none of its lines was in anything delivered (to
+    /// any session: one may go on under another id), and deliveries were recorded all along.
+    pub fn was_typed(&self, sid: &str, at: u64, lines: &[String]) -> anyhow::Result<bool> {
+        let from = self.note(DELIVERIES)?.and_then(|t| t.parse::<u64>().ok());
+        if lines.is_empty() || from.is_none_or(|from| at < from) {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let near: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM assistant_delivered \
+             WHERE session_id = ?1 AND at BETWEEN ?2 AND ?3)",
+            params![
+                sid,
+                at.saturating_sub(DELIVERY_NEAR_MS) as i64,
+                at.saturating_add(DELIVERY_NEAR_MS) as i64
+            ],
+            |r| r.get(0),
+        )?;
+        if near {
+            return Ok(false);
+        }
+        let mut same =
+            conn.prepare("SELECT EXISTS (SELECT 1 FROM assistant_delivered WHERE line = ?1)")?;
+        for l in lines {
+            if same.query_row([l], |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The replies the assistant sent session `sid` (its handled and guessed items, made just
     /// after each send), newest first, as (when the item was made, the reply). Items whose text
-    /// is not stored have none to give.
+    /// is not stored have none to give. The messages asking for something count too.
     pub fn sent_replies(&self, sid: &str) -> anyhow::Result<Vec<(u64, String)>> {
+        let asked = Self::asks(&self.conn(), sid)?;
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT created_at, reply FROM assistant_items \
@@ -1422,7 +1760,11 @@ impl AssistantStore {
         let rows = stmt.query_map([sid], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut sent = rows.collect::<Result<Vec<(u64, String)>, _>>()?;
+        let said = |(at, m): (u64, Vec<Missing>)| Some((at, ask::message(&m)?));
+        sent.extend(asked.into_iter().filter_map(said));
+        sent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        Ok(sent)
     }
 
     pub fn set_note(&self, key: &str, value: &str) -> anyhow::Result<()> {
@@ -1518,6 +1860,12 @@ impl AssistantStore {
         )?;
         let activity = conn.execute("DELETE FROM assistant_activity WHERE at < ?1", [before])?;
         conn.execute("DELETE FROM assistant_seen WHERE at < ?1", [before])?;
+        // A message older than the deliveries kept is no longer known to be typed.
+        conn.execute("DELETE FROM assistant_delivered WHERE at < ?1", [before])?;
+        conn.execute(
+            "UPDATE assistant_kv SET value = ?2 WHERE key = ?1 AND CAST(value AS INTEGER) < ?3",
+            params![format!("note/{DELIVERIES}"), before_ms.to_string(), before],
+        )?;
         conn.execute(
             "DELETE FROM assistant_project_summaries WHERE at < ?1",
             [before],
@@ -1632,6 +1980,7 @@ pub(crate) mod tests {
             wrong_note: None,
             brief: None,
             judged_at: None,
+            ask: None,
         }
     }
 
@@ -1725,6 +2074,256 @@ pub(crate) mod tests {
             vec![(30, "UTC".to_owned()), (10, "yes".to_owned())]
         );
         assert!(s.sent_replies("s2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ask_is_kept_for_every_profile_begun_once_and_known_as_sent() {
+        let (s, _d) = store();
+        let ask = |state, at| SessionAsk {
+            missing: vec![Missing::Picture],
+            state,
+            at,
+        };
+        let insert = |fp: &str, stored, a: Option<SessionAsk>| {
+            s.insert_item(&Item {
+                ask: a,
+                text_stored: stored,
+                ..held("s1", fp)
+            })
+            .unwrap()
+        };
+        assert_eq!(s.last_asked_at("s1").unwrap(), None);
+        // Fixed words: kept where the session's own text is not.
+        let id = insert("a", false, Some(ask(AskState::Offered, None)));
+        let read = |id| s.item(id).unwrap().unwrap().ask;
+        assert_eq!(read(id), Some(ask(AskState::Offered, None)));
+        assert_eq!(s.last_asked_at("s1").unwrap(), None, "nothing was sent");
+        assert_eq!(s.last_sent_at("s1").unwrap(), None);
+        // One sender only.
+        let begun = ask(AskState::Waiting, Some(70));
+        assert_eq!(s.begin_ask(id, 70, None).unwrap(), Some(begun.clone()));
+        assert_eq!(s.begin_ask(id, 80, Some(75)).unwrap(), None);
+        assert_eq!(read(id), Some(begun.clone()));
+        // The message is the assistant's, not the owner's.
+        assert_eq!(s.last_asked_at("s1").unwrap(), Some(70));
+        assert_eq!(s.last_sent_at("s1").unwrap(), Some(70));
+        let text = ask::message(&[Missing::Picture]).unwrap();
+        assert_eq!(s.sent_replies("s1").unwrap(), [(70, text)]);
+        assert_eq!(s.last_asked_at("s2").unwrap(), None);
+        // Neither one that may not be asked nor a closed one.
+        let barred = insert("b", true, Some(ask(AskState::Barred, None)));
+        let none = insert("c", true, None);
+        let closed = insert("d", true, Some(ask(AskState::Offered, None)));
+        s.resolve(closed, Resolution::Dismissed, 90).unwrap();
+        for id in [barred, none, closed, 999] {
+            assert_eq!(s.begin_ask(id, 99, Some(98)).unwrap(), None);
+        }
+        s.set_ask(closed, &begun).unwrap();
+        assert_eq!(read(closed), Some(ask(AskState::Offered, None)));
+        // Another item of the session: not before the owner has written there.
+        let next = insert("e", true, Some(ask(AskState::Offered, None)));
+        for wrote in [None, Some(69), Some(70)] {
+            assert_eq!(s.begin_ask(next, 99, wrote).unwrap(), None, "{wrote:?}");
+        }
+        assert!(s.begin_ask(next, 99, Some(71)).unwrap().is_some());
+        // One that did not arrive is taken back, and only that one.
+        s.take_back_ask("s1", 99).unwrap();
+        assert_eq!(read(next), Some(ask(AskState::Offered, None)));
+        assert_eq!(read(id), Some(begun));
+    }
+
+    #[test]
+    fn an_item_takes_over_what_its_question_was_asked() {
+        let (s, _d) = store();
+        let ask = |state, at| SessionAsk {
+            missing: vec![Missing::Picture],
+            state,
+            at,
+        };
+        let made = Some(ask(AskState::Waiting, Some(70)));
+        let offered = Some(ask(AskState::Offered, None));
+        let barred = Some(ask(AskState::Barred, None));
+        let hold = ItemKind::WouldHold;
+        let cases = [
+            // Whatever the new kind, unless the owner has written since.
+            (&made, "fp", hold, None, true, &made),
+            (&made, "fp", ItemKind::WouldReply, Some(70), true, &made),
+            (&made, "fp", ItemKind::Handled, None, false, &made),
+            (&made, "fp", hold, Some(71), true, &offered),
+            (&made, "other", hold, None, true, &None),
+            // Never asked: it is still missing, where the item waits on the owner.
+            (&offered, "fp", hold, None, true, &offered),
+            (&offered, "fp", hold, None, false, &barred),
+            (&offered, "fp", ItemKind::Handled, None, true, &None),
+            (&offered, "other", hold, None, true, &None),
+        ];
+        for (old, fp, kind, wrote, askable, want) in cases {
+            let id = |i: &Item| s.insert_item(i).unwrap();
+            let old = id(&Item {
+                ask: old.clone(),
+                ..held("s1", "fp")
+            });
+            s.resolve(old, Resolution::ResolvedWithoutYou, 80).unwrap();
+            let mut new = Item {
+                kind,
+                ..held("s1", fp)
+            };
+            let new = s.insert_in_place_of(&mut new, &[old], wrote, askable);
+            let is = s.item(new.unwrap()).unwrap().unwrap();
+            assert_eq!(&is.ask, want, "{fp} {kind:?} {wrote:?} {askable}");
+        }
+    }
+
+    #[test]
+    fn a_new_brief_keeps_an_ask_that_was_made_and_what_was_missing() {
+        let (s, _d) = store();
+        let ask = |missing, state, at| SessionAsk {
+            missing: vec![missing],
+            state,
+            at,
+        };
+        let made = ask(Missing::Picture, AskState::Waiting, Some(70));
+        let offered = ask(Missing::Picture, AskState::Offered, None);
+        let own = ask(Missing::Why, AskState::Offered, None);
+        let none: Option<SessionAsk> = None;
+        for (old, new, want) in [
+            (Some(&made), Some(&own), Some(&made)),
+            (Some(&made), None, Some(&made)),
+            (Some(&offered), Some(&own), Some(&own)),
+            (Some(&offered), None, Some(&offered)),
+            (None, Some(&own), Some(&own)),
+            (none.as_ref(), None, None),
+        ] {
+            let item = Item {
+                ask: old.cloned(),
+                ..held("s1", "fp")
+            };
+            let id = s.insert_item(&item).unwrap();
+            let held = ("why", Confidence::Low);
+            assert!(s.set_brief(id, &ItemBrief::default(), new, held).unwrap());
+            let is = s.item(id).unwrap().unwrap();
+            assert_eq!(is.ask.as_ref(), want, "{old:?} {new:?}");
+            assert_eq!(
+                (is.kind, is.reason),
+                (item.kind, item.reason),
+                "held before"
+            );
+            s.resolve(id, Resolution::Dismissed, 90).unwrap();
+            assert!(!s.set_brief(id, &ItemBrief::default(), new, held).unwrap());
+        }
+    }
+
+    #[test]
+    fn only_a_message_nothing_here_delivered_was_typed() {
+        const MIN: u64 = 60_000;
+        let (s, d) = store();
+        let key = grounds::line_keys;
+        let typed = |s: &AssistantStore, sid: &str, at, text: &str| {
+            s.was_typed(sid, at, &key(text)).unwrap()
+        };
+        let at = 100 * MIN;
+        assert!(!typed(&s, "s1", at, "Use region B."), "not known yet");
+        s.deliveries_from(50 * MIN).unwrap();
+        s.deliveries_from(99 * MIN).unwrap();
+        assert!(typed(&s, "s1", at, "Use region B."));
+        assert!(!typed(&s, "s1", 49 * MIN, "Use region B."), "before that");
+        assert!(!s.was_typed("s1", at, &[]).unwrap(), "no lines to look for");
+        s.note_delivery("s1", "Use region B.\n\nAnd rest", at)
+            .unwrap();
+        s.note_delivery("s3", "\u{1F44D}", at).unwrap();
+        for s in [
+            s,
+            AssistantStore::open(&d.path().join("fleet.db"), d.path()).unwrap(),
+        ] {
+            // Its words, whenever they show and wherever the session went on; or with more.
+            for (sid, text) in [
+                ("s1", "use region B"),
+                ("s2", "Use region B."),
+                ("s1", "And rest"),
+                ("s1", "Go on.\nUse region B.\n[Image: x.png]"),
+            ] {
+                assert!(!typed(&s, sid, 900 * MIN, text), "{sid} {text}");
+            }
+            // Other words, but close to it.
+            for near in [at - 9 * MIN, at, at + 9 * MIN] {
+                assert!(!typed(&s, "s1", near, "Use region C."));
+                assert!(!typed(&s, "s3", near, "Use region C."));
+                assert!(typed(&s, "s2", near, "Use region C."));
+            }
+            assert!(typed(&s, "s1", at + 11 * MIN, "Use region C."));
+        }
+        // What is pruned is no longer known, nor is a time it ran without recording.
+        let s = AssistantStore::open(&d.path().join("fleet.db"), d.path()).unwrap();
+        s.prune(200 * MIN).unwrap();
+        assert!(!typed(&s, "s1", 199 * MIN, "Use region B."));
+        assert!(typed(&s, "s1", 201 * MIN, "Use region B."));
+        s.deliveries_off().unwrap();
+        assert!(!typed(&s, "s1", 300 * MIN, "Use region B."));
+        s.deliveries_from(301 * MIN).unwrap();
+        assert!(!typed(&s, "s1", 300 * MIN, "Use region B."));
+        let kept = std::fs::read(d.path().join("fleet.db")).unwrap();
+        assert!(!String::from_utf8_lossy(&kept).contains("region"));
+    }
+
+    /// The last step of a change, keeping its entry, can fail after the file was written.
+    #[test]
+    fn a_change_whose_entry_is_not_kept_is_taken_back() {
+        use crate::fleet::server::assistant::rules::Rules;
+        let (s, d) = store();
+        let rules = Rules::load_or_seed(d.path(), "default", true).unwrap();
+        let path = rules.path().to_path_buf();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let change = rules.add("Paint it blue.", None, false).unwrap();
+        // Checked only when the transaction ends.
+        s.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE known (kind TEXT PRIMARY KEY);
+                 CREATE TABLE logs (kind TEXT REFERENCES known (kind)
+                     DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER t AFTER INSERT ON assistant_activity
+                     BEGIN INSERT INTO logs VALUES (new.kind); END;",
+            )
+            .unwrap();
+        let rules = std::cell::RefCell::new(rules);
+        let mut written = String::new();
+        let done = s.log_with(
+            &entry(1, None),
+            || {
+                rules.borrow_mut().apply(&change)?;
+                written = std::fs::read_to_string(&path)?;
+                Ok(change)
+            },
+            |c| rules.borrow_mut().apply(&c.back()),
+        );
+        assert!(done.is_err());
+        assert!(written.contains("Paint it blue."));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(s.activity(10, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_logged_is_done_and_what_is_done_is_logged() {
+        let (s, _d) = store();
+        let count = || s.activity(10, None, None).unwrap().len();
+        s.log_with(&entry(1, None), || Ok(()), |()| Ok(())).unwrap();
+        assert_eq!(count(), 1);
+        let failed = s.log_with(&entry(2, None), || anyhow::bail!("no"), |()| Ok(()));
+        assert!(failed.is_err());
+        assert_eq!(count(), 1);
+        s.conn()
+            .execute("DROP TABLE assistant_activity", [])
+            .unwrap();
+        let mut done = false;
+        let failed = s.log_with(
+            &entry(3, None),
+            || {
+                done = true;
+                Ok(())
+            },
+            |()| Ok(()),
+        );
+        assert!(failed.is_err() && !done);
     }
 
     #[test]

@@ -18,16 +18,20 @@ use time::OffsetDateTime;
 use tokio::task::{Id, JoinError, JoinSet};
 
 use super::act::{self, Action};
+use super::grounds::Unfound;
 use super::levels::{self, Suggestion};
 use super::stall::{self, Gate};
-use super::store::{ActivityEntry, AssistantStore, Item, ItemKind, Resolution, AGREED_GUESS};
+use super::store::{
+    ActivityEntry, AskState, AssistantStore, Item, ItemKind, Resolution, SessionAsk, AGREED_GUESS,
+};
 use super::summary::Summaries;
 use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
+use crate::fleet::ask;
 use crate::fleet::guess;
 use crate::fleet::proto::{
-    capability, ActivityKind, AskType, BriefOf, BriefPart, Command, FleetSession, ItemBrief,
-    JudgeVerdict, SessionState, StallKind, Verdict,
+    capability, ActivityKind, AskType, BriefOf, BriefPart, Command, Confidence, FleetSession,
+    ItemBrief, JudgeVerdict, SessionState, StallKind, Verdict,
 };
 use crate::fleet::server::push::{self, watch::display_name};
 use crate::fleet::server::registry::EnqueueError;
@@ -66,6 +70,11 @@ const SENT_SLACK_MS: u64 = 10_000;
 const FACTS_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The gate key of a working session (its buried-ask scans).
 const WORKING: &str = "working";
+
+/// How long a session that was asked for something may take before the owner is told anyway.
+const ASK_WAIT_MS: u64 = 15 * 60_000;
+/// How soon such a session is looked at again.
+const ASK_LOOK: Duration = Duration::from_secs(60);
 
 fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -136,7 +145,9 @@ pub fn prune_while_off(settings: &Settings) {
         loop {
             let d = dir.clone();
             let r = tokio::task::spawn_blocking(move || {
-                AssistantStore::open(&db_path(&d), &d)?.prune(now_ms().saturating_sub(retention))
+                let st = AssistantStore::open(&db_path(&d), &d)?;
+                st.deliveries_off()?;
+                st.prune(now_ms().saturating_sub(retention))
             })
             .await;
             match r {
@@ -208,6 +219,65 @@ fn about_a_stall(kind: ItemKind) -> bool {
         kind,
         ItemKind::Held | ItemKind::WouldHold | ItemKind::WouldReply
     )
+}
+
+/// Whether the open item `i` still stands although fleet state shows its session `s` moved on
+/// from the stall: it was asked for something and is at work on that, or answered it without
+/// asking again, and the owner hasn't written there since (`replied`, from a view). A session
+/// that failed or was stopped won't come back to it.
+fn asked_stands(i: &Item, s: &FleetSession, replied: Option<u64>) -> bool {
+    let (Some(ask), Some(at)) = (&i.ask, i.asked_at()) else {
+        return false;
+    };
+    if replied.is_some_and(|r| r > at) {
+        return false;
+    }
+    match ask.state {
+        AskState::Waiting | AskState::Unanswered => {
+            !matches!(s.info.state, SessionState::Failed | SessionState::Stopped)
+        }
+        AskState::Answered => matches!(s.info.state, SessionState::Done | SessionState::Blocked),
+        AskState::Offered | AskState::Barred => false,
+    }
+}
+
+/// Mark `item`'s ask as `to`. The owner was not told of the item while its session was at work on
+/// the ask: they are now, at a level that sends and in a session they don't drive.
+async fn settle_ask(
+    state: &Arc<FleetState>,
+    a: &Arc<Assistant>,
+    item: &Item,
+    to: AskState,
+    level: Level,
+    driving: bool,
+) {
+    let Some(ask) = item.ask.clone() else { return };
+    let quiet = ask.state != AskState::Waiting;
+    let (id, ask) = (item.id, SessionAsk { state: to, ..ask });
+    if let Err(e) = db(a, move |st| st.set_ask(id, &ask)).await {
+        tracing::warn!(error = %e, "assistant: item not updated");
+        return;
+    }
+    a.changed();
+    state.bump();
+    let session = state
+        .snapshot()
+        .sessions
+        .into_iter()
+        .find(|s| s.info.session_id == item.session_id);
+    if let Some(s) = session.filter(|_| !quiet && level.sends() && !driving) {
+        push_held(state, a, &s);
+    }
+}
+
+/// Tell the owner's phone that `s` needs them, once per stall: not when the generic push already
+/// went. Sent off the caller's path, so a slow FCM never holds the loop.
+fn push_held(state: &Arc<FleetState>, a: &Assistant, s: &FleetSession) {
+    let sid = s.info.session_id.clone();
+    if a.note_held(&sid) {
+        let (state, name) = (state.clone(), display_name(s));
+        tokio::spawn(async move { push::held(&state, &sid, &name).await });
+    }
 }
 
 /// How a session's job ended, for when to look at it again.
@@ -291,6 +361,7 @@ impl Supervisor {
         }
         self.sync_push_claims(&survey);
         self.look_again(&survey).await;
+        self.overdue(state, &survey).await;
         let now = Instant::now();
         let mut sweeps = Vec::new();
         for row in &survey.rows {
@@ -301,6 +372,7 @@ impl Supervisor {
                 continue;
             }
             self.tracked.insert(sid.clone());
+            let stands = |i: &Item| asked_stands(i, s, self.a.owner_replied_at(sid));
             match stall::suspect(s) {
                 Some(kind) => {
                     let key = stall_key(s, kind);
@@ -324,11 +396,17 @@ impl Supervisor {
                             .held_of(sid, |i| {
                                 i.stall != StallKind::BuriedAsk
                                     && !(idle && i.stall == StallKind::Offer)
+                                    && !stands(i)
                             })
                             .into_iter()
                             .map(|i| (i, row.policy.store_text)),
                     );
                     self.done.remove(sid);
+                    // At work on what it was asked for: what it says on the way is no question.
+                    if !survey.held_of(sid, stands).is_empty() {
+                        self.gate.forget(sid);
+                        continue;
+                    }
                     if !self.gate.ripe(sid, WORKING, now) {
                         continue;
                     }
@@ -351,7 +429,7 @@ impl Supervisor {
                     // over; those three wait for the look.
                     sweeps.extend(
                         survey
-                            .held_of(sid, |i| !DONE_STALLS.contains(&i.stall))
+                            .held_of(sid, |i| !DONE_STALLS.contains(&i.stall) && !stands(i))
                             .into_iter()
                             .map(|i| (i, row.policy.store_text)),
                     );
@@ -373,7 +451,7 @@ impl Supervisor {
                 None => {
                     sweeps.extend(
                         survey
-                            .held_of(sid, |_| true)
+                            .held_of(sid, |i| !stands(i))
                             .into_iter()
                             .map(|i| (i, row.policy.store_text)),
                     );
@@ -594,6 +672,40 @@ impl Supervisor {
         out
     }
 
+    /// Sessions asked for something that have not come back in [`ASK_WAIT_MS`]: the owner's item
+    /// says so, and they hear of it now, as they would have when it was held.
+    async fn overdue(&self, state: &Arc<FleetState>, survey: &Survey) {
+        let now = now_ms();
+        for item in &survey.open {
+            let late = item.ask.as_ref().is_some_and(|a| {
+                a.state == AskState::Waiting
+                    && a.at.is_none_or(|at| now.saturating_sub(at) >= ASK_WAIT_MS)
+            });
+            if !late {
+                continue;
+            }
+            let row = survey
+                .rows
+                .iter()
+                .find(|r| r.session.info.session_id == item.session_id);
+            // Offline: nothing to look at until it is back.
+            let Some(row) = row else { continue };
+            tracing::info!(
+                item = item.id,
+                "assistant: no answer from the session asked"
+            );
+            settle_ask(
+                state,
+                &self.a,
+                item,
+                AskState::Unanswered,
+                row.level,
+                row.driving,
+            )
+            .await;
+        }
+    }
+
     /// One open item of `row`'s session that was judged before this start, by a judge that wrote no
     /// facts, when its agent's writes them now and [`FACTS_EVERY`] has passed since the last one.
     /// Never at a level that sends, as with [`Supervisor::without_brief`].
@@ -612,9 +724,11 @@ impl Supervisor {
         old.map(|i| i.fingerprint.clone())
     }
 
-    /// Whether `i` was judged before this start, where nothing is sent, and has its text.
+    /// Whether `i` was judged before this start, where nothing is sent, and has its text. Not one
+    /// whose session was asked for something: a new look would forget that it was.
     fn older_than_start(&self, i: &Item) -> bool {
         about_a_stall(i.kind)
+            && i.asked_at().is_none()
             && i.text_stored
             && !i.level.sends()
             && i.level.judges()
@@ -1087,20 +1201,41 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         shown: None,
         answers: Vec::new(),
         parts: Vec::new(),
-        standing: false,
         examples: false,
         own_words: false,
+        askable: false,
+        wrote: None,
+        started,
     };
+    let replied = a.owner_replied_at(job.sid());
+    let typed = owner_typed_at(&a, job.sid(), peek.last_user_at).await;
+    let wrote_since = |at: u64| typed.max(replied).is_some_and(|t| t > at);
+    // The item its session was asked for something about, while the owner hasn't written since.
+    let asked = rec.asked().await.filter(|i| {
+        asked_stands(i, &job.session, replied) && i.asked_at().is_some_and(|at| !wrote_since(at))
+    });
+    let state_of = |i: &Item| i.ask.as_ref().map(|k| k.state);
+    let waits = |i: &Item| state_of(i) == Some(AskState::Waiting);
+    if asked.is_some() && (job.scan || peek.said.is_empty()) {
+        // It has the message and has said nothing since.
+        return End::Retry(ASK_LOOK);
+    }
     let Some(stall) = stall::confirm(&job.session, &peek) else {
-        rec.sweep().await;
+        match asked {
+            // It answered and asks nothing: what it asked before is still the owner's.
+            Some(item) if state_of(&item) != Some(AskState::Answered) => {
+                let to = AskState::Answered;
+                settle_ask(&state, &a, &item, to, job.level, false).await;
+            }
+            Some(_) => {}
+            None => rec.sweep().await,
+        }
         return End::Cleared;
     };
     let fp = stall::fingerprint_for(&job.session, &peek, stall);
     // What it would have said to an earlier stall no longer stands.
     rec.moved_on_from(&fp).await;
     let now = now_ms();
-    let replied = a.owner_replied_at(job.sid());
-    let typed = owner_typed_at(&a, job.sid(), peek.last_user_at).await;
     if !a.owner_quiet(typed, replied, now) {
         let latest = typed.max(replied).unwrap_or(now);
         let wait = latest
@@ -1116,13 +1251,31 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     let mark = fp.clone();
     match db(&a, move |st| st.seen(&mark)).await {
         Ok(false) => {}
+        Ok(true) if asked.as_ref().is_some_and(waits) => {
+            // It has the message and stopped again on the same words: that was its answer.
+            let Some(item) = asked.filter(|i| peek.asked_at >= i.asked_at().map(before_send))
+            else {
+                // It may not have started on it yet.
+                return End::Retry(ASK_LOOK);
+            };
+            settle_ask(&state, &a, &item, AskState::Answered, job.level, false).await;
+            return End::Settled;
+        }
         Ok(true) => return End::Settled,
         Err(e) => {
             tracing::warn!(error = %e, "assistant: fingerprint store failed");
             return End::Retry(RETRY);
         }
     }
+    // Once per question: not again until the owner has written there.
+    let sid = job.sid().to_string();
+    let before = match db(&a, move |st| st.last_asked_at(&sid)).await {
+        Ok(at) => at.is_some_and(|at| !wrote_since(at)),
+        Err(_) => true,
+    };
     let rec = Recorder {
+        wrote: typed.max(replied),
+        askable: !before && stall::takes_a_message(&job.session, &peek, stall),
         stall,
         fp: fp.clone(),
         own: own_question(&job.session, &peek, stall),
@@ -1144,7 +1297,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     }
     // `_judging` keeps the session marked (and its pushes deferred) until the job ends,
     // through the send.
-    let (mut verdict, standing, examples, _judging) = match judge(&state, &a, &job, stall).await {
+    let (mut verdict, examples, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
         Err(Fail::Offline) => return End::Retry(RETRY),
         Err(Fail::Paused(why)) => {
@@ -1174,16 +1327,13 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     );
     verdict.stall = acting_stall(stall, verdict.stall);
     let rec = Recorder {
-        standing,
         examples: examples.shown,
         own_words: examples.own_words,
         ..rec
     };
     // The owner may have changed the level (or taken the session) while the judge ran.
     match rec.decide_now(&verdict).await {
-        Decided::Send {
-            level, care, text, ..
-        } => rec.send(level, care, &verdict, text, started).await,
+        Decided::Send(to) => rec.send(*to, started).await,
         Decided::Done(end) => end,
     }
 }
@@ -1192,7 +1342,11 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
 /// unless it is the assistant's own reply (in the transcript at most [`SENT_SLACK_MS`] before
 /// the send was noted, never after). Its sends are known
 /// from memory, or after a restart from its sent items.
-async fn owner_typed_at(a: &Arc<Assistant>, sid: &str, last_user_at: Option<u64>) -> Option<u64> {
+pub(crate) async fn owner_typed_at(
+    a: &Arc<Assistant>,
+    sid: &str,
+    last_user_at: Option<u64>,
+) -> Option<u64> {
     let at = last_user_at?;
     let sent = match a.sent_at(sid) {
         Some(t) => Some(t),
@@ -1204,9 +1358,14 @@ async fn owner_typed_at(a: &Arc<Assistant>, sid: &str, last_user_at: Option<u64>
     match sent {
         // Its own reply is in the transcript at or a little before the send was noted (noted
         // once the machine confirmed it); anything after the send is the owner's.
-        Some(sent) if (sent.saturating_sub(SENT_SLACK_MS)..=sent).contains(&at) => None,
+        Some(sent) if (before_send(sent)..=sent).contains(&at) => None,
         _ => Some(at),
     }
+}
+
+/// The earliest a message sent at `sent` may show in a transcript, by the machine's own clock.
+fn before_send(sent: u64) -> u64 {
+    sent.saturating_sub(SENT_SLACK_MS)
 }
 
 /// The stall `decide` acts on. A permission prompt is never answered, whatever the judge took it
@@ -1229,15 +1388,20 @@ pub fn acting_stall(detected: StallKind, judged: StallKind) -> StallKind {
 
 /// What [`Recorder::decide_now`] came to.
 enum Decided {
-    /// Send `text` at this level and care, filed as `kind`.
-    Send {
-        level: Level,
-        care: Care,
-        kind: ItemKind,
-        text: String,
-    },
+    Send(Box<ToSend>),
     /// Filed (or dropped) already.
     Done(End),
+}
+
+/// Send `text` at this level and care, filed as `kind`.
+struct ToSend {
+    level: Level,
+    care: Care,
+    kind: ItemKind,
+    text: String,
+    /// The verdict it is of, as far as it is earned, and the rule of its that code did not find.
+    verdict: JudgeVerdict,
+    unfound: Unfound,
 }
 
 /// The session's level and care now, or `None` when it is the owner's (driving) or the store
@@ -1298,19 +1462,18 @@ async fn judge<'a>(
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
-) -> Result<(JudgeVerdict, bool, Examples, Judging<'a>), Fail> {
+) -> Result<(JudgeVerdict, Examples, Judging<'a>), Fail> {
     if !job.judges {
         return Err(Fail::Why("the agent cannot judge".into()));
     }
     let (a2, policy) = (a.clone(), job.policy.clone());
-    let (rules, standing) =
-        match tokio::task::spawn_blocking(move || a2.rules_for_judge(&policy)).await {
-            Ok(Ok(rules)) => rules,
-            _ => {
-                tracing::warn!(profile = %job.policy.profile, "assistant: rules file unreadable");
-                return Err(Fail::Why("the rules file is unreadable".into()));
-            }
-        };
+    let rules = match tokio::task::spawn_blocking(move || a2.rules_for_judge(&policy)).await {
+        Ok(Ok(rules)) => rules,
+        _ => {
+            tracing::warn!(profile = %job.policy.profile, "assistant: rules file unreadable");
+            return Err(Fail::Why("the rules file is unreadable".into()));
+        }
+    };
     // How the owner settled like stalls, from this profile's record only, and only below `safe`:
     // past answers shape the brief the owner reads, never what the assistant sends by itself.
     // A store that can't say gives none: the judge runs as before.
@@ -1379,7 +1542,7 @@ async fn judge<'a>(
             .judge
             .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
     }?;
-    Ok((verdict, standing, sent, judging))
+    Ok((verdict, sent, judging))
 }
 
 /// The session's own question: its `needs`, else its open question prompt, else the last
@@ -1467,25 +1630,21 @@ fn dialog_parts(peek: &Peek, stall: StallKind) -> Vec<BriefPart> {
 }
 
 /// A verdict's texts as they are filed, shown and picked: no "(Recommended)" of Claude Code's,
-/// no label of the assistant's, no home folder in the question, and on a decision that is always
-/// the owner's no standing instruction for the next one. Never what is decided on: `decide` and
-/// the keyword screen read the verdict as the judge wrote it.
+/// no label of the assistant's, no home folder in the question, and no standing instruction for
+/// the next decision: that is the owner's to give. Never what is decided on: `decide` and the
+/// keyword screen read the verdict as the judge wrote it.
 fn cleaned(v: &JudgeVerdict, detected: StallKind) -> JudgeVerdict {
     let mut v = v.clone();
     let always = v.ask_type.always_ask() || detected == StallKind::Permission;
-    let clean = |t: &str| {
-        let t = guess::plain(t);
+    let clean = |t: &str| guess::one_time(&guess::plain(t));
+    // What was, or would be, sent keeps every other character of it but the mark.
+    v.reply = v.reply.as_deref().map(|t| {
         if always {
-            guess::one_time(&t)
+            clean(t)
         } else {
-            t
+            guess::one_time(&guess::unmarked(t))
         }
-    };
-    // What was, or would be, sent keeps every character of it but the mark.
-    v.reply = v
-        .reply
-        .as_deref()
-        .map(|t| if always { clean(t) } else { guess::unmarked(t) });
+    });
     v.reply = v.reply.filter(|t| !t.is_empty());
     let recommended = v.brief.recommend_reply.as_deref().map(clean);
     v.brief.recommend_reply = recommended.filter(|t| !t.is_empty());
@@ -1526,15 +1685,19 @@ struct Recorder<'a> {
     /// What the session's open dialog offers: its answers, or its questions when several.
     answers: Vec<String>,
     parts: Vec<BriefPart>,
-    /// Whether the profile's rules file has a standing rule to cite: only then may a cited rule
-    /// let a reply past the keyword screen.
-    standing: bool,
     /// The judge was shown the owner's past answers: its verdict may lean on them, so it is
     /// never acted on at a level that sends.
     examples: bool,
     /// Some of those are answers in the owner's own words, not guesses they agreed with: only
     /// then does "habit" rest on anything.
     own_words: bool,
+    /// The session can be asked for what the owner needs: a message would answer nothing
+    /// ([`stall::takes_a_message`]) and it was not asked since the owner last wrote there.
+    askable: bool,
+    /// When the owner last wrote in the session, as the job began (Unix ms).
+    wrote: Option<u64>,
+    /// When the job began (Unix ms).
+    started: u64,
 }
 
 /// An item's parts that differ by outcome.
@@ -1548,13 +1711,65 @@ struct Draft {
     reply: Option<String>,
     reason: String,
     precedent: Option<String>,
-    confidence: Option<crate::fleet::proto::Confidence>,
+    confidence: Option<Confidence>,
     always_ask: bool,
     decision_key: Option<String>,
     /// A would-reply: whether `safe` would have sent it too.
     safe_would_send: Option<bool>,
     /// The judge's brief for the owner, tidied.
     brief: Option<ItemBrief>,
+    ask: Option<SessionAsk>,
+}
+
+/// How a verdict is filed.
+#[derive(Clone)]
+struct Filed {
+    kind: ItemKind,
+    level: Level,
+    care: Care,
+    reason: String,
+    /// The words that go with it: sent, would have been sent, or held.
+    reply: Option<String>,
+    /// Held although the reply was let through: it may have gone, or could not.
+    tried: bool,
+    /// A would-reply: whether `safe` would have sent it too.
+    safe_would_send: Option<bool>,
+    /// The session is being asked for what is missing, from this moment.
+    asked_at: Option<u64>,
+    /// The rule the verdict leans on that code did not find.
+    unfound: Unfound,
+}
+
+/// An item as it was stored.
+struct Stored {
+    id: i64,
+    /// An ask that was made for its question before, which it carries on.
+    asked_before: bool,
+}
+
+impl Filed {
+    fn new(kind: ItemKind, level: Level, care: Care, reason: String) -> Filed {
+        Filed {
+            kind,
+            level,
+            care,
+            reason,
+            reply: None,
+            tried: false,
+            safe_would_send: None,
+            asked_at: None,
+            unfound: Unfound::default(),
+        }
+    }
+
+    /// Held although `text` was let through.
+    fn tried(level: Level, care: Care, why: &str, text: String) -> Filed {
+        Filed {
+            reply: Some(text),
+            tried: true,
+            ..Filed::new(ItemKind::Held, level, care, why.to_owned())
+        }
+    }
 }
 
 impl Recorder<'_> {
@@ -1574,6 +1789,7 @@ impl Recorder<'_> {
             decision_key: None,
             safe_would_send: None,
             brief: self.brief_of(ItemBrief::default(), true, None, &[], None),
+            ask: None,
         }
     }
 
@@ -1640,9 +1856,19 @@ impl Recorder<'_> {
 
     /// The suggestion of the owner's own (a rule, a past answer) that this stall's open item has
     /// is not lost to a run that found none: the item stays, with what is going on from `new`.
-    /// Whether it did. Never where that run, of verdict `v`, is `stricter`.
-    async fn keeps_grounded(&self, level: Level, v: &JudgeVerdict, new: &ItemBrief) -> bool {
-        !self.stricter(v) && !new.suggests_grounded() && self.rebrief(level, new, true).await
+    /// Whether it did. Never where that run, of verdict `v`, is `stricter`. `owes`: what the
+    /// session still owes the owner, by `v`.
+    async fn keeps_grounded(
+        &self,
+        level: Level,
+        v: &JudgeVerdict,
+        new: &ItemBrief,
+        owes: Option<&SessionAsk>,
+        held: (&str, Confidence),
+    ) -> bool {
+        !self.stricter(v)
+            && !new.suggests_grounded()
+            && self.rebrief(level, new, owes, held, true).await
     }
 
     /// Whether `v` leaves no room for an answer given before it: it is always the owner's, can't
@@ -1657,19 +1883,30 @@ impl Recorder<'_> {
 
     /// Put `new` in this stall's item as judged before ([`judged_before`]: only where nothing is
     /// sent), for a look that is no `stricter`. One with a grounded suggestion keeps it and only
-    /// gets what is going on; `only`: no other is touched.
-    async fn rebrief(&self, level: Level, new: &ItemBrief, only: bool) -> bool {
+    /// gets what is going on; `only`: no other is touched. What the session owes is `owes`, where
+    /// that names something. `held`: why that look holds or leaves it, and how sure it was.
+    async fn rebrief(
+        &self,
+        level: Level,
+        new: &ItemBrief,
+        owes: Option<&SessionAsk>,
+        held: (&str, Confidence),
+        only: bool,
+    ) -> bool {
         let (sid, fp, now) = (self.job.sid().to_string(), self.fp.clone(), now_ms());
-        let new = new.clone();
+        let (new, owes) = (new.clone(), owes.cloned());
+        let (why, sure) = (held.0.to_owned(), held.1);
         let kept = db(self.a, move |st| {
             let open = st.open_items_for_session(&sid)?;
             let old = open
                 .into_iter()
                 .find(|i| judged_before(i, &fp, level) && i.text_stored);
-            let Some((id, old)) = old.map(|i| (i.id, i.brief)) else {
+            let Some(old) = old else {
                 return Ok(false);
             };
-            let brief = match old.filter(ItemBrief::suggests_grounded) {
+            let owes = owes.filter(|_| !old.to_check);
+            let id = old.id;
+            let brief = match old.brief.filter(ItemBrief::suggests_grounded) {
                 Some(mut b) => {
                     b.told_by(new);
                     b
@@ -1677,7 +1914,7 @@ impl Recorder<'_> {
                 None if only => return Ok(false),
                 None => new,
             };
-            let kept = st.set_brief(id, &brief)?;
+            let kept = st.set_brief(id, &brief, owes.as_ref(), (&why, sure))?;
             if kept {
                 st.mark_seen(&fp, now)?;
             }
@@ -1703,39 +1940,19 @@ impl Recorder<'_> {
         }
     }
 
-    /// File what the verdict `raw` came to. `reply`: the words that go with it (sent, would have
-    /// been sent, or held).
-    async fn judged(
-        &self,
-        kind: ItemKind,
-        level: Level,
-        care: Care,
-        raw: &JudgeVerdict,
-        reason: String,
-        reply: Option<String>,
-    ) {
-        self.file_judged(kind, level, care, raw, reason, reply, false)
-            .await;
-    }
-
-    /// Held although the reply `text` was let through: it may have gone, or could not.
-    async fn tried(&self, level: Level, care: Care, raw: &JudgeVerdict, why: &str, text: String) {
-        let kind = ItemKind::Held;
-        self.file_judged(kind, level, care, raw, why.to_owned(), Some(text), true)
-            .await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn file_judged(
-        &self,
-        kind: ItemKind,
-        level: Level,
-        care: Care,
-        raw: &JudgeVerdict,
-        reason: String,
-        reply: Option<String>,
-        tried: bool,
-    ) {
+    /// File what the verdict `raw` came to.
+    async fn judged(&self, raw: &JudgeVerdict, f: Filed) -> Option<Stored> {
+        let Filed {
+            kind,
+            level,
+            care,
+            reason,
+            reply,
+            tried,
+            safe_would_send,
+            asked_at,
+            unfound,
+        } = f;
         let v = &cleaned(raw, self.stall);
         let reply = reply.and(v.reply.clone());
         let held = matches!(kind, ItemKind::Held | ItemKind::WouldHold);
@@ -1752,7 +1969,7 @@ impl Recorder<'_> {
             if own.is_some() && matches!(none, None | Some("reply" | ItemBrief::GUESS)) {
                 judged.recommend_action = Some("reply".into());
                 judged.recommend_reply.clone_from(&own);
-                if v.rule_cited && self.standing {
+                if v.rule_cited {
                     judged.recommend_basis = Some("rule".into());
                 }
             }
@@ -1770,15 +1987,24 @@ impl Recorder<'_> {
             }
         }
         let mut brief = self.brief_of(judged, held, Some(v), &suggested, own.as_deref());
+        if let Some(b) = &mut brief {
+            // After the tidying, which reads all that was said.
+            let why = b.recommend_why.take().map(|w| unfound.told(&w));
+            b.recommend_why = why.filter(|w| !w.is_empty());
+        }
+        let owes = held.then(|| self.owes(v, asked_at)).flatten();
         if let Some(b) = brief.as_mut().filter(|_| kind == ItemKind::WouldReply) {
             // A would-reply recommends the reply it would have sent, word for word: the one
             // that passed the screen.
             b.recommend_reply.clone_from(&reply);
         }
         if let Some(b) = &brief {
-            // Nothing that was let through comes here: an item where replies go out never stands.
-            if self.keeps_grounded(level, v, b).await {
-                return;
+            // Nothing that was sent comes here: an item where replies go out never stands. One that
+            // would have been has its grounds, found by code: better than what the item had.
+            let proven = kind == ItemKind::WouldReply;
+            let held = (reason.as_str(), v.confidence);
+            if !proven && self.keeps_grounded(level, v, b, owes.as_ref(), held).await {
+                return None;
             }
         }
         // Filed as the assistant's reply only when it is one: sent, let through, or held with
@@ -1804,13 +2030,37 @@ impl Recorder<'_> {
             confidence: Some(v.confidence),
             always_ask: v.ask_type.always_ask() || self.stall == StallKind::Permission,
             decision_key: Some(v.decision_key.clone()),
-            safe_would_send: (kind == ItemKind::WouldReply)
-                .then(|| act::safe_would_send(raw, care, self.own.as_deref())),
+            safe_would_send,
             brief,
             reply,
+            ask: owes,
             ..self.plain(level, care, "")
         })
-        .await;
+        .await
+    }
+
+    /// What the session owes the owner before they decide, by `v`; `asked_at`: it is being asked
+    /// for it from then.
+    fn owes(&self, v: &JudgeVerdict, asked_at: Option<u64>) -> Option<SessionAsk> {
+        let owed = SessionAsk::owed(v.missing.clone(), self.askable);
+        let asked = |at| SessionAsk {
+            state: AskState::Waiting,
+            at: Some(at),
+            ..owed.clone()
+        };
+        (!v.missing.is_empty()).then(|| asked_at.map_or(owed.clone(), asked))
+    }
+
+    /// What this stall's open item says the session owes: that stands as long as the question
+    /// does, also for a look that sees nothing missing.
+    async fn still_missing(&self) -> anyhow::Result<Vec<ask::Missing>> {
+        let (sid, fp) = (self.job.sid().to_string(), self.fp.clone());
+        db(self.a, move |st| {
+            let open = st.open_items_for_session(&sid)?.into_iter();
+            let mut same = open.filter(|i| about_a_stall(i.kind) && i.fingerprint == fp);
+            Ok(same.find_map(|i| i.ask).map_or(Vec::new(), |a| a.missing))
+        })
+        .await
     }
 
     /// What loose ends still ask the owner, when the judge wrote it anywhere but in
@@ -1850,54 +2100,181 @@ impl Recorder<'_> {
             );
             return Decided::Done(End::Again);
         }
-        let (action, kind) = act::decide_with(v, level, care, self.own.as_deref(), self.standing);
+        // High only as far as code found what it rests on, as the rules and sends are now.
+        let (a, job) = (
+            self.a.clone(),
+            (self.job.policy.clone(), self.job.session.clone()),
+        );
+        let raw = v.clone();
+        let earned = tokio::task::spawn_blocking(move || a.earned(&job.0, &job.1, &raw)).await;
+        let Ok((mut earned, proof)) = earned else {
+            return Decided::Done(End::Retry(RETRY));
+        };
+        let unfound = Unfound::of(v, proof);
+        // What an earlier look found missing holds it, but only the owner asks for that.
+        let named = !earned.missing.is_empty();
+        if !named {
+            let Ok(missing) = self.still_missing().await else {
+                return Decided::Done(End::Retry(RETRY));
+            };
+            earned.missing = missing;
+        }
+        let v = &earned;
+        let why = unfound.told(&v.reason);
+        let own = self.own.as_deref();
+        let (action, kind) = act::decide(v, level, care, own, proof);
+        let filed = |reason: String| Filed {
+            unfound: unfound.clone(),
+            ..Filed::new(kind, level, care, reason)
+        };
         match action {
             Action::Send { text } => {
-                // Decided on as the judge wrote it; only Claude Code's mark is left out.
-                let text = guess::unmarked(&text);
-                if text.is_empty() {
-                    let kind = ItemKind::Held;
-                    self.judged(kind, level, care, v, "no reply to send".into(), None)
-                        .await;
-                    return Decided::Done(End::Settled);
-                }
-                return Decided::Send {
+                return Decided::Send(Box::new(ToSend {
                     level,
                     care,
                     kind,
                     text,
-                };
+                    unfound: unfound.clone(),
+                    verdict: earned,
+                }));
             }
             Action::Hold { reason } => {
-                let reason = format!("{reason}: {}", v.reason);
-                self.judged(kind, level, care, v, reason, v.reply.clone())
-                    .await;
+                let filed = filed(format!("{reason}: {why}"));
+                let reply = v.reply.clone();
+                let filed = Filed { reply, ..filed };
+                if named {
+                    if let Some(end) = self.ask_first(v, &filed).await {
+                        return Decided::Done(end);
+                    }
+                }
+                self.judged(v, filed).await;
             }
             Action::Nothing if kind == ItemKind::WouldReply => {
-                self.judged(kind, level, care, v, v.reason.clone(), v.reply.clone())
-                    .await;
+                let filed = Filed {
+                    reply: v.reply.clone(),
+                    safe_would_send: Some(act::safe_would_send(v, care, own, proof)),
+                    ..filed(why)
+                };
+                self.judged(v, filed).await;
             }
             Action::Nothing if self.stricter(v) && self.stands(level).await => {
                 // The item stays, but not as it was: the new look is stricter, and is filed whole.
-                let kind = ItemKind::WouldHold;
-                self.judged(kind, level, care, v, v.reason.clone(), v.reply.clone())
-                    .await;
+                let filed = Filed {
+                    kind: ItemKind::WouldHold,
+                    reply: v.reply.clone(),
+                    ..filed(why)
+                };
+                self.judged(v, filed).await;
             }
             Action::Nothing => {
                 // Looked at again after a raise: the item stays (what it is about is still
                 // there), at the new level and with why it is left, so the look shows.
-                self.relevel(level, &v.reason, self.loose_ask(v)).await;
+                self.relevel(level, &why, self.loose_ask(v)).await;
                 // And says what is going on now, not what the look before said.
                 let suggested = &v.suggested_answers;
                 let brief = self.brief_of(v.brief.clone(), true, Some(v), suggested, None);
-                if let Some(b) = brief.filter(|b| !b.unread()) {
-                    self.rebrief(level, &b, false).await;
+                if let Some(mut b) = brief.filter(|b| !b.unread()) {
+                    let told = b.recommend_why.take().map(|w| unfound.told(&w));
+                    b.recommend_why = told.filter(|w| !w.is_empty());
+                    let (owes, held) = (self.owes(v, None), (why.as_str(), v.confidence));
+                    self.rebrief(level, &b, owes.as_ref(), held, false).await;
                 }
-                self.note("left", format!("Nothing to do: {}", v.reason), true)
+                self.note("left", format!("Nothing to do: {why}"), true)
                     .await;
             }
         }
         Decided::Done(End::Settled)
+    }
+
+    /// The third move, for a stall held for the owner as `f`: ask the session for what they need
+    /// before they decide, with the fixed text of [`ask::message`]. Only at a level that sends,
+    /// and never where the message could count as an answer, a second time for the question, or
+    /// in a session the owner has open, drives or just wrote in. The item is filed first, as
+    /// waiting for that, so nothing sends it twice and the owner sees it meanwhile; their phone
+    /// hears of it when the session has answered. `None`: not asked, and nothing filed.
+    async fn ask_first(&self, v: &JudgeVerdict, f: &Filed) -> Option<End> {
+        let text = ask::message(&v.missing)?;
+        if !f.level.sends() || !self.askable || !self.asks_owner(v) {
+            return None;
+        }
+        let sid = self.job.sid();
+        let sessions = self.state.snapshot().sessions;
+        let fresh = sessions
+            .into_iter()
+            .find(|s| s.info.session_id == sid && s.info.automated.is_none());
+        let Some(s) = fresh else {
+            return Some(self.moved_on().await);
+        };
+        let p = peek(self.state, self.job).await?;
+        if stall::fingerprint_for(&s, &p, self.stall) != self.fp {
+            return Some(self.moved_on().await);
+        }
+        if p.attached || !stall::takes_a_message(&s, &p, self.stall) {
+            return None;
+        }
+        // Read again last, as before a reply: the owner may have taken it or lowered the level.
+        match current(self.state, self.a, self.job).await {
+            None => return Some(End::Settled),
+            Some((level, _)) if !level.sends() => return Some(End::Again),
+            Some(_) => {}
+        }
+        let wrote = self.a.owner_replied_at(sid);
+        if wrote.is_some_and(|at| at >= self.started) {
+            return Some(self.moved_on().await);
+        }
+        let at = now_ms();
+        let filed = Filed {
+            asked_at: Some(at),
+            ..f.clone()
+        };
+        let Some(Stored { id, asked_before }) = self.judged(v, filed).await else {
+            return Some(End::Retry(RETRY));
+        };
+        if asked_before {
+            // The owner had it asked meanwhile.
+            return Some(End::Retry(ASK_LOOK));
+        }
+        let command = Command::Reply {
+            session_id: sid.to_string(),
+            text,
+            images: Vec::new(),
+        };
+        let wait = self.state.settings.command_wait;
+        let sent = self.state.call(self.job.machine(), command, wait).await;
+        // One that timed out may have arrived: it is not sent again.
+        if matches!(&sent, Ok(r) if r.ok) || matches!(&sent, Err(CallError::Timeout)) {
+            self.a.note_sent(sid, now_ms());
+            tracing::info!(session = sid, item = id, missing = ?v.missing, "assistant: asked");
+            let said = format!("Asked the session for {}", ask::listed(&v.missing));
+            self.log("asked", said, Some(id)).await;
+            return Some(End::Retry(ASK_LOOK));
+        }
+        tracing::warn!(session = sid, item = id, "assistant: could not ask");
+        let of = sid.to_string();
+        if let Err(e) = db(self.a, move |st| st.take_back_ask(&of, at)).await {
+            tracing::warn!(error = %e, "assistant: item not updated");
+        }
+        self.a.changed();
+        self.state.bump();
+        push_held(self.state, self.a, &s);
+        Some(End::Settled)
+    }
+
+    /// Whether what stopped the session asks the owner something: loose ends may ask nothing.
+    fn asks_owner(&self, v: &JudgeVerdict) -> bool {
+        let said = |q: &Option<String>| q.as_deref().is_some_and(|q| !q.trim().is_empty());
+        self.stall != StallKind::LooseEnds
+            || said(&v.owner_question)
+            || said(&self.shown)
+            || self.loose_ask(v).is_some()
+    }
+
+    /// The session's open item that it was asked for something about.
+    async fn asked(&self) -> Option<Item> {
+        let sid = self.job.sid().to_string();
+        let open = db(self.a, move |st| st.open_items_for_session(&sid)).await;
+        let mut open = open.ok()?.into_iter();
+        open.find(|i| about_a_stall(i.kind) && i.asked_at().is_some())
     }
 
     /// Drop the reply: the session or the owner moved on. Looked at again on the next pass.
@@ -1919,14 +2296,20 @@ impl Recorder<'_> {
     /// The session is peeked again and its fingerprint must not have changed; the owner must not
     /// have replied from a view since the job began (`started`); and right before sending, the
     /// level, care and driving flag are read again and `decide` is run again at them.
-    async fn send(
-        &self,
-        level: Level,
-        care: Care,
-        v: &JudgeVerdict,
-        text: String,
-        started: u64,
-    ) -> End {
+    async fn send(&self, to: ToSend, started: u64) -> End {
+        let ToSend {
+            level,
+            care,
+            text,
+            verdict,
+            unfound,
+            ..
+        } = to;
+        let v = &verdict;
+        let tried = |level, care, why, text| Filed {
+            unfound: unfound.clone(),
+            ..Filed::tried(level, care, why, text)
+        };
         let sid = self.job.sid();
         let fresh = self
             .state
@@ -1945,17 +2328,12 @@ impl Recorder<'_> {
             Some(false) => return self.moved_on().await,
             None => {
                 let why = "couldn't check the session before sending";
-                self.tried(level, care, v, why, text).await;
+                self.judged(v, tried(level, care, why, text)).await;
                 return End::Settled;
             }
         }
         let (level, care, kind, text) = match self.decide_now(v).await {
-            Decided::Send {
-                level,
-                care,
-                kind,
-                text,
-            } => (level, care, kind, text),
+            Decided::Send(to) => (to.level, to.care, to.kind, to.text),
             Decided::Done(end) => return end,
         };
         // Last, right before sending: an owner reply from a view since the job began, even one
@@ -1989,13 +2367,17 @@ impl Recorder<'_> {
         };
         if let Some(reason) = failed {
             tracing::warn!(session = sid, "assistant: reply not confirmed; held");
-            self.tried(level, care, v, reason, text).await;
+            self.judged(v, tried(level, care, reason, text)).await;
             return End::Settled;
         }
         self.a.note_sent(sid, now_ms());
         tracing::info!(session = sid, kind = ?kind, level = level.as_str(), "assistant: replied");
-        self.judged(kind, level, care, v, v.reason.clone(), Some(text))
-            .await;
+        let filed = Filed {
+            reply: Some(text),
+            unfound: unfound.clone(),
+            ..Filed::new(kind, level, care, unfound.told(&v.reason))
+        };
+        self.judged(v, filed).await;
         End::Settled
     }
 
@@ -2095,6 +2477,17 @@ impl Recorder<'_> {
 
     /// An activity entry with no item; `settles` when it is the stall's outcome (marked seen).
     async fn note(&self, kind: &'static str, text: String, settles: bool) {
+        if settles {
+            let (fp, at) = (self.fp.clone(), now_ms());
+            if let Err(e) = db(self.a, move |st| st.mark_seen(&fp, at)).await {
+                tracing::warn!(error = %e, "assistant: fingerprint store failed");
+            }
+        }
+        self.log(kind, text, None).await;
+    }
+
+    /// An activity entry of the assistant's, about item `item_id` when it names one.
+    async fn log(&self, kind: &'static str, text: String, item_id: Option<i64>) {
         let s = &self.job.session.info;
         let entry = ActivityEntry {
             at: now_ms(),
@@ -2103,20 +2496,11 @@ impl Recorder<'_> {
             project: Some(super::repo_project(&s.project)),
             kind: kind.into(),
             text,
-            item_id: None,
+            item_id,
             by_owner: false,
             text_stored: self.job.policy.store_text,
         };
-        let fp = settles.then(|| self.fp.clone());
-        let at = entry.at;
-        if let Err(e) = db(self.a, move |st| {
-            if let Some(fp) = fp {
-                st.mark_seen(&fp, at)?;
-            }
-            st.log(&entry)
-        })
-        .await
-        {
+        if let Err(e) = db(self.a, move |st| st.log(&entry)).await {
             tracing::warn!(error = %e, "assistant: activity not stored");
         }
         self.a.changed();
@@ -2125,12 +2509,12 @@ impl Recorder<'_> {
 
     /// Store the item (its text in memory only when the profile keeps none), replacing the
     /// session's older open held items, and log it. The stall is marked seen: filed for good.
-    async fn record(&self, d: Draft) {
-        self.file(d, true).await;
+    async fn record(&self, d: Draft) -> Option<Stored> {
+        self.file(d, true).await
     }
 
-    /// [`Recorder::record`]; `settles` marks the stall seen.
-    async fn file(&self, d: Draft, settles: bool) {
+    /// [`Recorder::record`]; `settles` marks the stall seen. The item, once it is stored.
+    async fn file(&self, d: Draft, settles: bool) -> Option<Stored> {
         let s = &self.job.session;
         let store_text = self.job.policy.store_text;
         let now = now_ms();
@@ -2172,6 +2556,8 @@ impl Recorder<'_> {
             wrong_note: None,
             brief: d.brief,
             judged_at: Some(now),
+            // What waits on nobody owes nothing.
+            ask: d.ask.filter(|a| !to_check || a.at.is_some()),
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -2190,10 +2576,14 @@ impl Recorder<'_> {
         // A new held item at `safe` or above is the push that needs the owner (the generic one
         // was deferred); a watch or shadow item never is, nor one only to check.
         let pushes = kind == ItemKind::Held && level.sends() && !item.to_check;
+        let mine = item.asked_at();
+        let replied = self.a.owner_replied_at(self.job.sid());
+        let (wrote, askable) = (self.wrote.max(replied), self.askable);
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
             // an earlier one: one item per session stands for where it is now.
             let mut item = item;
+            let mut closed = Vec::new();
             for old in st.open_items_for_session(&item.session_id)? {
                 if about_a_stall(old.kind) {
                     // The same stall, read again: the owner has waited since it was first seen.
@@ -2201,9 +2591,11 @@ impl Recorder<'_> {
                         item.created_at = item.created_at.min(old.created_at);
                     }
                     resolve_without_you(st, &old, store_text, now)?;
+                    closed.push(old.id);
                 }
             }
-            let id = st.insert_item(&item)?;
+            // After they are closed: an ask of theirs can't begin any more.
+            let id = st.insert_in_place_of(&mut item, &closed, wrote, askable)?;
             // Filed: this stall is not looked at again (not after a restart either).
             if settles {
                 st.mark_seen(&item.fingerprint, now)?;
@@ -2219,11 +2611,11 @@ impl Recorder<'_> {
                 by_owner: false,
                 text_stored: store_text,
             })?;
-            Ok(id)
+            Ok((id, item.ask))
         })
         .await;
         match stored {
-            Ok(id) => {
+            Ok((id, ask)) => {
                 if let Some(text) = text {
                     self.a.keep_text(id, text);
                 }
@@ -2238,17 +2630,24 @@ impl Recorder<'_> {
                 self.a.changed();
                 self.state.bump();
                 // Once: tied to the item just created, and not when the generic push already
-                // went for this stall. The claim on the session's generic push ends here; the
-                // push is sent off the job's path, so a slow FCM never holds the loop.
+                // went for this stall. The claim on the session's generic push ends here.
                 // Held again after a raise, the claim says whether this stall had its needs-input
                 // push already (the push path notes every one it sends).
-                if pushes && self.a.note_held(self.job.sid()) {
-                    let state = self.state.clone();
-                    let (sid, name) = (self.job.sid().to_string(), display_name(&self.job.session));
-                    tokio::spawn(async move { push::held(&state, &sid, &name).await });
+                // One whose session was asked pushes when that has answered.
+                let waits = ask.as_ref().is_some_and(|a| a.state == AskState::Waiting);
+                if pushes && !waits {
+                    push_held(self.state, self.a, &self.job.session);
                 }
+                let asked = ask.and_then(|a| a.at);
+                Some(Stored {
+                    id,
+                    asked_before: asked.is_some() && asked != mine,
+                })
             }
-            Err(e) => tracing::warn!(error = %e, "assistant: item not stored"),
+            Err(e) => {
+                tracing::warn!(error = %e, "assistant: item not stored");
+                None
+            }
         }
     }
 }
@@ -2284,14 +2683,17 @@ mod tests {
     use pooltime_plugin::Peek;
 
     use crate::config::{AssistantCfg, Care, Level, ProfileCfg};
+    use crate::fleet::ask::Missing;
+    use crate::fleet::grounds::{self, Grounds};
     use crate::fleet::proto::{
         capability, Activity, ActivityKind, AskType, BriefFact, Command, CommandResult, Confidence,
         FactState, FleetSession, JudgeVerdict, MachineReport, ProfileInfo, SessionInfo,
         SessionSetting, SessionState, StallKind, Verdict,
     };
     use crate::fleet::server::assistant::claims::Claim;
+    use crate::fleet::server::assistant::grounds::Proof;
     use crate::fleet::server::assistant::store::{
-        Item, ItemKind, Outcome, Resolution, Scope, Setting,
+        Figures, Item, ItemKind, Outcome, Resolution, Scope, Setting,
     };
     use crate::fleet::server::assistant::{rules, stall, Assistant};
     use crate::fleet::server::auth::FleetAuth;
@@ -2339,7 +2741,12 @@ mod tests {
             ..Settings::default()
         };
         change(&mut settings);
-        FleetState::new(auth, settings)
+        let state = FleetState::new(auth, settings);
+        if let Some(a) = &state.assistant {
+            // As if it had been on for long.
+            a.store().set_note("deliveries_from", "0").unwrap();
+        }
+        state
     }
 
     fn a(state: &FleetState) -> &Arc<Assistant> {
@@ -2563,7 +2970,34 @@ mod tests {
             decision_key: "region".into(),
             reversible: true,
             private: true,
+            grounds: (confidence == Confidence::High).then(|| owner_said(earlier())),
+            missing: vec![],
             brief: Default::default(),
+        }
+    }
+
+    /// An hour ago: before anything a test sends.
+    fn earlier() -> u64 {
+        now_ms() - 60 * 60_000
+    }
+
+    /// The owner's own words, found by the agent as typed at `at`.
+    fn owner_said(at: u64) -> Grounds {
+        Grounds {
+            kind: grounds::Kind::Said,
+            quote: "Use region B for the shop.".into(),
+            found_at: Some(at),
+            lines: grounds::line_keys("Use region B for the shop."),
+        }
+    }
+
+    /// A rule of the starting file.
+    fn a_rule() -> Grounds {
+        Grounds {
+            kind: grounds::Kind::Rule,
+            quote: "Fix flaky or pre-existing failures.".into(),
+            found_at: None,
+            lines: vec![],
         }
     }
 
@@ -2968,6 +3402,10 @@ mod tests {
                     let base = JudgeVerdict {
                         stall: StallKind::Question,
                         rule_cited: lvl == Level::Safe,
+                        grounds: Some(match lvl {
+                            Level::Safe => a_rule(),
+                            _ => owner_said(earlier()),
+                        }),
                         ..verdict(Verdict::Reply, Confidence::High, Some("Yes"))
                     };
                     let asked = JudgeVerdict {
@@ -2979,9 +3417,12 @@ mod tests {
                         ..base
                     };
                     for v in [asked, said] {
-                        let standing = false;
+                        let proof = match lvl {
+                            Level::Safe => Proof::Rule,
+                            _ => Proof::Owner,
+                        };
                         let own = Some("Which region?");
-                        let (want, kind) = act::decide_with(&v, lvl, care, own, standing);
+                        let (want, kind) = act::decide(&v, lvl, care, own, proof);
                         let (sent, items) = judged_at(lvl, care, &v).await;
                         let sends = matches!(want, Action::Send { .. });
                         assert_eq!(sent.len(), usize::from(sends), "{lvl:?} {care:?} {v:?}");
@@ -2989,7 +3430,7 @@ mod tests {
                         if kind == ItemKind::WouldReply {
                             assert_eq!(
                                 items[0].safe_would_send,
-                                Some(act::safe_would_send(&v, care, own)),
+                                Some(act::safe_would_send(&v, care, own, proof)),
                                 "{care:?} {v:?}"
                             );
                         }
@@ -3044,6 +3485,7 @@ mod tests {
         // On a rule of the owner's it is what the assistant would say.
         v.brief.recommend_action = Some("reply".into());
         v.brief.recommend_basis = Some("rule".into());
+        v.grounds = Some(a_rule());
         let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
         assert_eq!(items[0].reply.as_deref(), Some("Region C"));
     }
@@ -3224,18 +3666,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replies_lose_the_recommended_mark_and_always_ask_ones_a_standing_instruction() {
+    async fn replies_lose_the_recommended_mark_and_any_standing_instruction() {
         let said = "The red one (Recommended). Start now, and don't stop to ask this kind of \
                     thing again.";
         let v = verdict(Verdict::Reply, Confidence::High, Some(said));
         let (sent, _) = judged_at(Level::Autopilot, Care::Normal, &v).await;
         assert_eq!(
-            sent[0].1,
-            "The red one. Start now, and don't stop to ask this kind of thing again."
+            sent[0].1, "The red one. Start now.",
+            "a standing instruction is the owner's to give"
         );
         let mut v = JudgeVerdict {
             ask_type: AskType::Direction,
             suggested_answers: vec!["Yes, and don't ask again".into(), "No".into()],
+            grounds: Some(a_rule()),
             ..v
         };
         v.brief.recommend_action = Some("reply".into());
@@ -3562,6 +4005,580 @@ mod tests {
             assert_eq!(says, kept.then_some("Region B"), "{basis}");
             assert_eq!(is[0].id == was.id, kept);
         }
+    }
+
+    /// What a new look finds missing is said of the item that stays. A reply that would have been
+    /// sent, with grounds code found, takes its place. And one whose session was asked for
+    /// something is not read again: that it was asked would be forgotten.
+    #[tokio::test]
+    async fn an_item_read_again_knows_what_is_missing_and_what_was_asked() {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        for case in ["missing", "proven", "asked"] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            let s = blocked("s1", "default", "o/shop", "Which region?");
+            let who = vec![profile("default", true)];
+            report(&state, "m1", FACTS, who, vec![s]);
+            let runs = AtomicUsize::new(0);
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } if runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+                    v.brief.summary = Some("The map is in.".into());
+                    v.brief.recommend_action = Some("reply".into());
+                    v.brief.recommend_reply = Some("Region B".into());
+                    v.brief.recommend_basis = Some("precedent".into());
+                    judged(v)
+                }
+                Command::Judge { .. } if case == "proven" => {
+                    let mut v = verdict(Verdict::Reply, Confidence::High, Some("Region A"));
+                    v.brief.topic = Some("Region".into());
+                    judged(v)
+                }
+                Command::Judge { .. } => {
+                    let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+                    v.brief.topic = Some("Region".into());
+                    v.brief.recommend_action = Some("none".into());
+                    v.missing = vec![Missing::Picture];
+                    judged(v)
+                }
+                _ => ok(),
+            });
+            run(&mut Supervisor::new(a(&state).clone()), &state).await;
+            let was = open(&state)[0].clone();
+            assert_eq!(was.ask, None);
+            let asked = SessionAsk {
+                missing: vec![Missing::Why],
+                state: AskState::Unanswered,
+                at: Some(now_ms()),
+            };
+            if case == "asked" {
+                a(&state).store().set_ask(was.id, &asked).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            run(&mut sup, &state).await;
+            let is = open(&state);
+            assert_eq!(is.len(), 1, "{case}");
+            let is = &is[0];
+            let says = is.brief.as_ref().unwrap().recommend_reply.as_deref();
+            match case {
+                "missing" => {
+                    assert_eq!((is.id, says), (was.id, Some("Region B")));
+                    let owes = is.ask.as_ref().map(|a| a.missing.clone());
+                    assert_eq!(owes, Some(vec![Missing::Picture]));
+                }
+                "proven" => {
+                    assert_eq!(is.kind, ItemKind::WouldReply);
+                    assert_eq!(says, Some("Region A"));
+                }
+                _ => {
+                    assert_eq!((f.judges().len(), is.id), (1, was.id));
+                    assert_eq!(is.ask.as_ref(), Some(&asked));
+                }
+            }
+            assert!(f.replies().is_empty(), "nothing is sent for it");
+        }
+    }
+
+    /// A first look by a judge that wrote no facts, then a second that answers `second`, with
+    /// `between` done to the open item while that second run is on. The item of each look.
+    async fn looked_at_twice(
+        first: JudgeVerdict,
+        second: JudgeVerdict,
+        between: impl Fn(&FleetState, i64) + Send + Sync + 'static,
+    ) -> (Item, Item) {
+        let (was, is, _) = marked_and_looked_at_twice(first, |_, _| {}, second, between).await;
+        (was, is)
+    }
+
+    /// [`looked_at_twice`], with `mark` done to the open item after the first look, and the
+    /// project's figures at the end.
+    async fn marked_and_looked_at_twice(
+        first: JudgeVerdict,
+        mark: impl Fn(&FleetState, i64),
+        second: JudgeVerdict,
+        between: impl Fn(&FleetState, i64) + Send + Sync + 'static,
+    ) -> (Item, Item, Figures) {
+        const FACTS: &[&str] = &[
+            capability::PEEK,
+            capability::REPLY,
+            capability::JUDGE,
+            capability::JUDGE_FACTS,
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let mut s = blocked("s1", "default", "o/shop", "Which region?");
+        if first.stall == StallKind::LooseEnds {
+            s = done("s1", "o/shop");
+            s.prs = vec![PrInfo {
+                state: "OPEN".into(),
+                ..PrInfo::default()
+            }];
+        }
+        report(&state, "m1", FACTS, vec![profile("default", true)], vec![s]);
+        let said: &'static [&'static str] = if first.stall == StallKind::LooseEnds {
+            &["The page is up."]
+        } else {
+            REGION
+        };
+        let runs = AtomicUsize::new(0);
+        let st = state.clone();
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(said),
+            Command::Judge { .. } if runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                judged(first.clone())
+            }
+            Command::Judge { .. } => {
+                between(&st, open(&st)[0].id);
+                judged(second.clone())
+            }
+            _ => ok(),
+        });
+        run(&mut Supervisor::new(a(&state).clone()), &state).await;
+        let was = open(&state)[0].clone();
+        mark(&state, was.id);
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 2);
+        assert!(f.replies().is_empty(), "nothing is sent at shadow");
+        let mut is = open(&state);
+        assert_eq!(is.len(), 1);
+        let figures = a(&state).store().figures("default", "o/shop", 0).unwrap();
+        (was, is.remove(0), figures)
+    }
+
+    /// Held before facts were written, for want of a picture; `suggests` "Region B" on `basis`.
+    fn owes_a_picture(basis: Option<&str>) -> JudgeVerdict {
+        let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+        v.missing = vec![Missing::Picture];
+        v.brief.summary = Some("The map is in.".into());
+        if let Some(basis) = basis {
+            v.brief.recommend_action = Some("reply".into());
+            v.brief.recommend_reply = Some("Region B".into());
+            v.brief.recommend_basis = Some(basis.into());
+        }
+        v
+    }
+
+    /// A second look that suggests nothing.
+    fn second_look(v: Verdict) -> JudgeVerdict {
+        let mut v = verdict(v, Confidence::Medium, None);
+        v.brief.topic = Some("Region".into());
+        v.brief.recommend_action = Some("none".into());
+        v
+    }
+
+    /// What the session still owes stands as long as its question does, unless a new look names
+    /// something else.
+    #[tokio::test]
+    async fn a_second_look_never_forgets_what_is_missing() {
+        type Look = fn(&mut JudgeVerdict);
+        let hold: (Verdict, Look) = (Verdict::Hold, |_| {});
+        type Case = (&'static str, Option<&'static str>, (Verdict, Look), Missing);
+        let looks: [Case; 7] = [
+            ("held", Some("precedent"), hold, Missing::Picture),
+            ("no suggestion", None, hold, Missing::Picture),
+            (
+                "left",
+                Some("precedent"),
+                (Verdict::Leave, |_| {}),
+                Missing::Picture,
+            ),
+            (
+                "left, names its own",
+                Some("precedent"),
+                (Verdict::Leave, |v| v.missing = vec![Missing::Why]),
+                Missing::Why,
+            ),
+            (
+                "stricter",
+                Some("precedent"),
+                (Verdict::Hold, |v| v.reversible = false),
+                Missing::Picture,
+            ),
+            (
+                "left, stricter",
+                Some("precedent"),
+                (Verdict::Leave, |v| v.reversible = false),
+                Missing::Picture,
+            ),
+            (
+                "names its own",
+                None,
+                (Verdict::Hold, |v| v.missing = vec![Missing::Why]),
+                Missing::Why,
+            ),
+        ];
+        for (name, basis, (says, change), want) in looks {
+            let mut second = second_look(says);
+            change(&mut second);
+            let (was, is) = looked_at_twice(owes_a_picture(basis), second, |_, _| {}).await;
+            assert_eq!(was.ask.unwrap().state, AskState::Offered, "{name}");
+            let want = SessionAsk {
+                missing: vec![want],
+                state: AskState::Offered,
+                at: None,
+            };
+            assert_eq!(is.ask, Some(want), "{name}");
+        }
+        // Not even a reply with grounds: nobody has given the picture.
+        let mut proven = verdict(Verdict::Reply, Confidence::High, Some("Region A"));
+        proven.brief.topic = Some("Region".into());
+        let (_, is) = looked_at_twice(owes_a_picture(None), proven, |_, _| {}).await;
+        assert_eq!(is.kind, ItemKind::WouldHold);
+        assert!(is.reason.starts_with("something is missing"), "{is:?}");
+        assert_eq!(is.ask.unwrap().missing, [Missing::Picture]);
+    }
+
+    /// A judge that fails on a raised level files the stall anew: what it owes stays.
+    #[tokio::test]
+    async fn a_raise_whose_look_fails_keeps_what_is_missing() {
+        let mut t = Asking::new(Level::Shadow);
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Offered));
+        let dk = t.desk.clone();
+        t.fake = fake(&t.state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } => CommandResult::default(),
+            _ => dk.lock().unwrap().takes.clone(),
+        });
+        level(&t.state, "default", "o/shop", Level::Safe, Care::Normal);
+        t.run().await;
+        let (item, _) = t.item();
+        assert_eq!(item.kind, ItemKind::Held);
+        let owed = item.ask.unwrap().missing;
+        assert_eq!(owed, [Missing::Picture, Missing::Tested]);
+    }
+
+    /// The owner has the session asked while a second look runs: whatever that look comes to, the
+    /// item it files knows, so the session is not asked twice.
+    #[tokio::test]
+    async fn an_ask_made_during_a_second_look_is_never_forgotten() {
+        let proven = JudgeVerdict {
+            missing: vec![Missing::Why],
+            ..verdict(Verdict::Reply, Confidence::High, Some("Region A"))
+        };
+        let stricter = JudgeVerdict {
+            reversible: false,
+            ..second_look(Verdict::Hold)
+        };
+        let left = JudgeVerdict {
+            reversible: false,
+            ..second_look(Verdict::Leave)
+        };
+        for second in [second_look(Verdict::Hold), stricter, proven, left] {
+            let what = format!("{second:?}");
+            let (_, is) = looked_at_twice(owes_a_picture(None), second, |state, id| {
+                let begun = a(state).store().begin_ask(id, now_ms(), None).unwrap();
+                assert!(begun.is_some());
+            })
+            .await;
+            let ask = is.ask.unwrap();
+            assert_eq!(ask.state, AskState::Waiting, "{what}");
+            assert!(ask.at.is_some(), "{what}");
+            assert_eq!(ask.missing, [Missing::Picture], "{what}");
+        }
+    }
+
+    /// The same at a level that sends: the look that runs asks by itself, but not a session that
+    /// was asked while it ran.
+    #[tokio::test]
+    async fn a_look_never_asks_a_session_that_was_asked_while_it_ran() {
+        let mut t = Asking::new(Level::Shadow);
+        t.run().await;
+        let (st, dk) = (t.state.clone(), t.desk.clone());
+        t.fake = fake(&t.state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } => {
+                let id = open(&st)[0].id;
+                let begun = a(&st).store().begin_ask(id, now_ms(), None).unwrap();
+                assert!(begun.is_some());
+                judged(dk.lock().unwrap().verdict.clone())
+            }
+            _ => ok(),
+        });
+        level(&t.state, "default", "o/shop", Level::Safe, Care::Normal);
+        t.run().await;
+        assert_eq!(t.fake.judges().len(), 1);
+        assert!(t.fake.replies().is_empty(), "the owner's ask is on its way");
+        assert_eq!(t.item().1, Some(AskState::Waiting));
+    }
+
+    /// What it would have replied stops being that once a second look holds or leaves it: it no
+    /// longer counts for a raise. Its suggestion stays, when the owner's own is under it.
+    #[tokio::test]
+    async fn a_would_reply_that_a_second_look_holds_counts_no_more() {
+        let first = |basis: &str| {
+            let mut v = verdict(Verdict::Reply, Confidence::High, Some("Region B"));
+            v.stall = StallKind::Offer;
+            v.brief.summary = Some("The map is in.".into());
+            v.brief.recommend_action = Some("reply".into());
+            v.brief.recommend_reply = Some("Region B".into());
+            v.brief.recommend_basis = Some(basis.into());
+            v
+        };
+        for (says, basis) in [
+            (Verdict::Hold, "precedent"),
+            (Verdict::Leave, "precedent"),
+            (Verdict::Leave, "guess"),
+        ] {
+            let mut second = second_look(says);
+            second.reason = "nobody chose".into();
+            let (was, is) = looked_at_twice(first(basis), second, |_, _| {}).await;
+            assert_eq!(was.kind, ItemKind::WouldReply);
+            assert!(was.safe_would_send.is_some());
+            assert_eq!(is.id, was.id, "{says:?} {basis}");
+            assert_eq!(is.kind, ItemKind::WouldHold, "{says:?} {basis}");
+            assert_eq!(is.safe_would_send, None);
+            assert!(is.reason.ends_with("nobody chose"), "{}", is.reason);
+            assert_eq!(is.confidence, Some(Confidence::Medium));
+            let kept = (basis == "precedent").then_some("Region B");
+            assert_eq!(is.brief.unwrap().recommend_reply.as_deref(), kept);
+            assert_eq!(is.reply.as_deref(), kept);
+        }
+    }
+
+    /// The owner's own mark on what it would have replied counts whatever a later look says, also
+    /// when they give it while that look runs, and when that look files the stall anew.
+    #[tokio::test]
+    async fn a_mark_of_the_owners_counts_after_a_second_look() {
+        // As `safe` would have sent it, and as only autopilot would.
+        let first = |safe: bool| {
+            let mut v = verdict(Verdict::Reply, Confidence::High, Some("Region B"));
+            if safe {
+                v = JudgeVerdict {
+                    reply: Some("Region B".into()),
+                    ..cited()
+                };
+            }
+            v.brief.summary = Some("The map is in.".into());
+            v.brief.recommend_action = Some("reply".into());
+            v.brief.recommend_reply = Some("Region B".into());
+            v.brief.recommend_basis = Some("precedent".into());
+            v
+        };
+        let stricter = |v: JudgeVerdict| JudgeVerdict {
+            reversible: false,
+            ..v
+        };
+        let looks = [
+            ("held", second_look(Verdict::Hold), true),
+            ("left", second_look(Verdict::Leave), true),
+            ("filed anew", stricter(second_look(Verdict::Hold)), false),
+        ];
+        let marks = [
+            (Outcome::Matched, Some(false)),
+            (Outcome::Differed, None),
+            (Outcome::Differed, Some(true)),
+        ];
+        for (name, second, same) in looks {
+            for (outcome, always) in marks {
+                for (safe, during) in [(false, false), (true, false), (true, true)] {
+                    let what = format!("{name}, {outcome:?}, safe {safe}, during {during}");
+                    let mark = move |state: &FleetState, id: i64| {
+                        let st = a(state).store();
+                        st.set_judged_by_owner(id, outcome, always).unwrap();
+                    };
+                    let (was, is, figures) = marked_and_looked_at_twice(
+                        first(safe),
+                        move |state, id| {
+                            if !during {
+                                mark(state, id);
+                            }
+                        },
+                        second.clone(),
+                        move |state, id| {
+                            if during {
+                                mark(state, id);
+                            }
+                        },
+                    )
+                    .await;
+                    assert_eq!(was.safe_would_send, Some(safe), "{what}");
+                    let n = |yes: bool| u32::from(yes);
+                    let matched = outcome == Outcome::Matched;
+                    let want = (
+                        n(matched),
+                        n(!matched),
+                        n(safe && matched),
+                        n(safe && !matched),
+                    );
+                    let have = (
+                        figures.shadow_matched,
+                        figures.shadow_differed,
+                        figures.safe_matched,
+                        figures.safe_differed,
+                    );
+                    assert_eq!(have, want, "{what}");
+                    assert_eq!(is.id == was.id, same, "{what}");
+                    if same {
+                        assert_eq!(is.kind, ItemKind::WouldReply, "{what}");
+                        assert_eq!(is.safe_would_send, Some(safe), "{what}");
+                        assert_eq!((is.reply, is.reason), (was.reply, was.reason), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A merge may rest on a rule or a past answer, never on a rule that code did not find.
+    #[tokio::test]
+    async fn a_merge_on_a_rule_nobody_found_is_not_suggested() {
+        for (basis, grounds, suggested) in [
+            ("rule", Some(a_rule()), true),
+            ("rule", None, false),
+            ("precedent", None, true),
+            ("guess", None, false),
+        ] {
+            let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+            v.owner_question = Some("Merge #12?".into());
+            v.suggested_answers = vec!["Merge it".into(), "Leave it open".into()];
+            v.grounds = grounds;
+            v.precedent = (basis == "precedent").then(|| "You merged one like it.".into());
+            v.brief.recommend_action = Some("reply".into());
+            v.brief.recommend_reply = Some("Merge it".into());
+            v.brief.recommend_basis = Some(basis.into());
+            let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+            let b = items[0].brief.as_ref().unwrap();
+            let says = b.recommend_action.as_deref() == Some("reply");
+            assert_eq!(says, suggested, "{basis}: {b:?}");
+        }
+    }
+
+    /// Raised to a level that asks by itself: what an earlier look found missing still holds the
+    /// item and is the owner's to ask for, but the assistant asks only for what its latest look
+    /// named.
+    #[tokio::test]
+    async fn the_assistant_asks_only_for_what_its_latest_look_named() {
+        for (named, sent) in [(vec![], 0), (vec![Missing::Why], 1)] {
+            for says in [Verdict::Hold, Verdict::Reply] {
+                let mut t = Asking::new(Level::Shadow);
+                t.run().await;
+                assert_eq!(t.item().1, Some(AskState::Offered));
+                t.desk.lock().unwrap().verdict = JudgeVerdict {
+                    missing: named.clone(),
+                    ..verdict(says, Confidence::High, Some("Region B"))
+                };
+                level(&t.state, "default", "o/shop", Level::Safe, Care::Normal);
+                t.run().await;
+                assert_eq!(t.fake.judges().len(), 2);
+                let texts: Vec<String> = t.fake.replies().into_iter().map(|(_, x)| x).collect();
+                let want: Vec<String> = ask::message(&named).into_iter().collect();
+                assert_eq!((texts.len(), &texts), (sent, &want), "{says:?}");
+                let (item, ask) = t.item();
+                assert_eq!(item.kind, ItemKind::Held);
+                if sent == 0 {
+                    assert_eq!(ask, Some(AskState::Offered), "the owner's to send");
+                    let owed = item.ask.unwrap().missing;
+                    assert_eq!(owed, [Missing::Picture, Missing::Tested]);
+                }
+            }
+        }
+    }
+
+    /// What waits on nobody owes nothing, on a second look too.
+    #[tokio::test]
+    async fn a_loose_end_only_to_check_owes_nothing_when_read_again() {
+        let loose = |v: JudgeVerdict| JudgeVerdict {
+            stall: StallKind::LooseEnds,
+            owner_question: None,
+            suggested_answers: vec!["Region B".into(), "Leave it".into()],
+            reason: "The page is up.".into(),
+            ..v
+        };
+        let mut second = second_look(Verdict::Hold);
+        second.missing = vec![Missing::Tested];
+        let first = loose(owes_a_picture(Some("precedent")));
+        let (was, is) = looked_at_twice(first, loose(second), |_, _| {}).await;
+        assert!(was.to_check && is.to_check);
+        assert_eq!(is.id, was.id, "its suggestion stays");
+        assert_eq!((was.ask, is.ask), (None, None));
+    }
+
+    /// A stricter look that leaves the item is filed with the reply it had none of its own for.
+    #[tokio::test]
+    async fn a_stricter_look_that_leaves_it_files_what_it_would_say() {
+        let left = JudgeVerdict {
+            reversible: false,
+            reply: Some("Region A".into()),
+            ..second_look(Verdict::Leave)
+        };
+        let mut left = left;
+        left.brief.recommend_action = Some("reply".into());
+        left.brief.recommend_reply = Some("Region A".into());
+        left.brief.recommend_basis = Some("precedent".into());
+        left.precedent = Some("You said region A today.".into());
+        let (was, is) = looked_at_twice(owes_a_picture(None), left, |_, _| {}).await;
+        assert_ne!(is.id, was.id);
+        assert_eq!(is.kind, ItemKind::WouldHold);
+        assert_eq!(is.reply.as_deref(), Some("Region A"));
+    }
+
+    /// A rule the judge names is the owner's only when code found it: else it is a guess, which
+    /// backs nothing that can't be undone, and no word of it is shown as theirs.
+    #[tokio::test]
+    async fn a_rule_nobody_found_is_a_guess_and_shown_nowhere() {
+        let rule = |quote: &str| Grounds {
+            quote: quote.into(),
+            ..a_rule()
+        };
+        let found = a_rule();
+        let made_up = rule("Always delete the old photos.");
+        for (grounds, real) in [(Some(found), true), (Some(made_up), false), (None, false)] {
+            for for_good in [false, true] {
+                let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+                v.grounds = grounds.clone();
+                v.rule_cited = true;
+                v.reversible = !for_good;
+                v.reason = "It is your call. Your rule: always delete the old photos.".into();
+                v.precedent = Some("Your rule: always delete the old photos.".into());
+                v.brief.recommend_action = Some("reply".into());
+                v.brief.recommend_reply = Some("Region B".into());
+                v.brief.recommend_basis = Some("rule".into());
+                v.brief.recommend_why = Some("Your rule: always delete the old photos.".into());
+                if for_good {
+                    v.owner_question = Some("Delete the old photos?".into());
+                }
+                let what = format!("found {real}, for good {for_good}");
+                let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+                let b = items[0].brief.clone().unwrap();
+                let says = b.recommend_reply.is_some() && b.recommend_action.is_some();
+                let suggests = says && b.recommend_action.as_deref() != Some("none");
+                assert_eq!(suggests, real || !for_good, "{what}: {b:?}");
+                if real {
+                    assert_eq!(b.recommend_basis.as_deref(), Some("rule"), "{what}");
+                    continue;
+                }
+                assert!(!for_good || !b.is_guess(), "{what}");
+                assert_ne!(b.recommend_basis.as_deref(), Some("rule"), "{what}");
+                let shown = serde_json::to_string(&items[0]).unwrap().to_lowercase();
+                assert!(!shown.contains("your rule"), "{what}: {shown}");
+                assert!(!shown.contains("always delete"), "{what}: {shown}");
+                assert!(items[0].reason.contains("It is your call."), "{what}");
+            }
+        }
+        // Of several questions too.
+        let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+        v.suggested_answers.clear();
+        v.brief.parts = guessed_parts();
+        for p in &mut v.brief.parts {
+            p.basis = Some("rule".into());
+        }
+        let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+        let parts = &items[0].brief.as_ref().unwrap().parts;
+        assert!(!parts.is_empty());
+        assert!(parts.iter().all(|p| p.basis.as_deref() != Some("rule")));
     }
 
     /// A new look that is stricter is filed as it is, though it suggests nothing: an old answer
@@ -4093,6 +5110,7 @@ mod tests {
     fn cited() -> JudgeVerdict {
         JudgeVerdict {
             rule_cited: true,
+            grounds: Some(a_rule()),
             ..verdict(Verdict::Reply, Confidence::High, Some("B"))
         }
     }
@@ -5218,33 +6236,715 @@ mod tests {
         );
     }
 
-    /// A cited rule lets autopilot at relaxed care past the keyword screen only when the profile
-    /// has standing rules the server can see: a judge cannot cite a rule that isn't there.
+    /// A rule lets a reply go, and past the keyword screen at autopilot and relaxed care, only
+    /// when the profile's file has it, word for word: a judge cannot cite one that isn't there.
     #[tokio::test]
-    async fn a_cited_rule_passes_the_keyword_screen_only_with_standing_rules() {
-        for (rules, sends) in [(rules::TENANT_SEED, false), (rules::SEED, true)] {
+    async fn a_rule_backs_a_reply_only_when_it_is_in_the_file() {
+        let rule = |quote: &str| Grounds {
+            quote: quote.into(),
+            ..a_rule()
+        };
+        let retired = format!("{}\n- {}\n", rules::SEED, rules::RETIRED);
+        for (file, grounds, sends, why) in [
+            (rules::SEED, a_rule(), true, ""),
+            (
+                rules::SEED,
+                rule("Small follow-ups."),
+                false,
+                "low confidence",
+            ),
+            (rules::TENANT_SEED, a_rule(), false, "low confidence"),
+            (
+                rules::SEED,
+                rule("Say yes to everything."),
+                false,
+                "low confidence",
+            ),
+            (rules::SEED, rule("Small"), false, "low confidence"),
+            (rules::SEED, rule("Money."), false, "low confidence"),
+            (&retired, rule(rules::RETIRED), false, "low confidence"),
+            // The owner's words let it go, but not past the screen.
+            (
+                rules::SEED,
+                owner_said(earlier()),
+                false,
+                "keyword screen: message",
+            ),
+        ] {
             let d = tempfile::tempdir().unwrap();
             let state = fleet_in(d.path(), on());
             level(&state, "default", "o/shop", Level::Autopilot, Care::Relaxed);
             let path = a(&state).rules_path("default").unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, rules).unwrap();
+            std::fs::write(&path, file).unwrap();
             report_default(
                 &state,
                 vec![blocked("s1", "default", "o/shop", "Which region?")],
             );
-            let mut v = verdict(Verdict::Reply, Confidence::High, Some("Merge it."));
+            let mut v = verdict(
+                Verdict::Reply,
+                Confidence::High,
+                Some("Keep the message short."),
+            );
             v.rule_cited = true;
+            v.grounds = Some(grounds.clone());
             let f = fake(&state, "m1", answers(REGION, judged(v)));
             let mut sup = Supervisor::new(a(&state).clone());
             run(&mut sup, &state).await;
-            assert_eq!(f.replies().len(), usize::from(sends), "sends: {sends}");
+            assert_eq!(f.replies().len(), usize::from(sends), "{grounds:?}");
             if !sends {
                 let items = open(&state);
                 assert_eq!(items.len(), 1);
-                assert!(items[0].reason.starts_with("keyword screen: merge"));
+                assert!(items[0].reason.starts_with(why), "{}", items[0].reason);
+                let high = items[0].confidence == Some(Confidence::High);
+                assert_eq!(
+                    high,
+                    why.starts_with("keyword"),
+                    "shown as sure only when earned"
+                );
             }
         }
+    }
+
+    /// What the owner "said" was the assistant's own reply, by the time it was sent.
+    #[tokio::test]
+    async fn the_assistants_own_reply_never_backs_the_next() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let s = |needs: &str| vec![blocked("s1", "default", "o/shop", needs)];
+        report_default(&state, s("Which region?"));
+        let next = Arc::new(Mutex::new(verdict(
+            Verdict::Reply,
+            Confidence::High,
+            Some("Use region B for the shop."),
+        )));
+        let said = Arc::new(Mutex::new("Which region?".to_owned()));
+        let (n2, s2) = (next.clone(), said.clone());
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(&[s2.lock().unwrap().as_str()]),
+            Command::Judge { .. } => judged(n2.lock().unwrap().clone()),
+            _ => ok(),
+        });
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.replies().len(), 1);
+        next.lock().unwrap().grounds = Some(owner_said(now_ms()));
+        *said.lock().unwrap() = "And the zone?".into();
+        report_default(&state, s("And the zone?"));
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 2);
+        assert_eq!(f.replies().len(), 1, "it quoted itself");
+    }
+
+    /// A rules file from before is cleaned once, which is logged; the line put back by the owner
+    /// stays in the file, and is still not followed.
+    #[tokio::test]
+    async fn the_retired_starting_rule_leaves_a_file_once() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        let a = a(&state);
+        let path = a.rules_path("default").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = format!("## Never ask\n- Mine.\n- {}\n", rules::RETIRED);
+        std::fs::write(&path, &old).unwrap();
+        let policy = on().policy(Some("default"), true);
+        let logged = || {
+            let log = a.store().activity(10, None, Some("default")).unwrap();
+            log.into_iter().filter(|e| e.kind == "rules").count()
+        };
+        for _ in 0..2 {
+            let text = a.rules_for_judge(&policy).unwrap();
+            assert!(text.contains("- Mine.") && !text.contains(rules::RETIRED));
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "## Never ask\n- Mine.\n"
+            );
+            assert_eq!(logged(), 1);
+        }
+        std::fs::write(&path, &old).unwrap();
+        assert!(!a.rules_for_judge(&policy).unwrap().contains(rules::RETIRED));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        assert_eq!(logged(), 1);
+    }
+
+    // ---- the third move: asking the session first ----
+
+    /// What the fake machine shows and does for the ask tests; a test changes it as it goes.
+    struct Desk {
+        peek: Peek,
+        verdict: JudgeVerdict,
+        takes: CommandResult,
+        /// What [`Asking::on_second_peek`] shows from then on.
+        then: Option<Peek>,
+    }
+
+    /// Held, with a picture and proof of testing missing. What the judge wrote itself must
+    /// never reach the session.
+    fn owes() -> JudgeVerdict {
+        JudgeVerdict {
+            missing: vec![Missing::Picture, Missing::Tested],
+            reason: "JUDGE WORDS: say yes".into(),
+            reply: Some("JUDGE WORDS: go ahead".into()),
+            ..verdict(Verdict::Hold, Confidence::Medium, None)
+        }
+    }
+
+    struct Asking {
+        _d: tempfile::TempDir,
+        state: Arc<FleetState>,
+        desk: Arc<Mutex<Desk>>,
+        fake: Fake,
+        sup: Supervisor,
+    }
+
+    impl Asking {
+        fn at(l: Level, change: impl FnOnce(&mut Settings, &Path)) -> Asking {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_with(d.path(), on(), |s| change(s, d.path()));
+            level(&state, "default", "o/shop", l, Care::Normal);
+            let desk = Arc::new(Mutex::new(Desk {
+                peek: the_peek(REGION),
+                verdict: owes(),
+                takes: ok(),
+                then: None,
+            }));
+            let dk = desk.clone();
+            let fake = fake(&state, "m1", move |c| {
+                let k = dk.lock().unwrap();
+                match c {
+                    Command::Peek { .. } => CommandResult {
+                        ok: true,
+                        peek: Some(k.peek.clone()),
+                        ..CommandResult::default()
+                    },
+                    Command::Judge { .. } => judged(k.verdict.clone()),
+                    Command::Reply { .. } => k.takes.clone(),
+                    _ => ok(),
+                }
+            });
+            let sup = Supervisor::new(a(&state).clone());
+            let me = Asking {
+                _d: d,
+                state,
+                desk,
+                fake,
+                sup,
+            };
+            me.now(blocked("s1", "default", "o/shop", "Which region?"));
+            me
+        }
+
+        fn new(l: Level) -> Asking {
+            Asking::at(l, |_, _| {})
+        }
+
+        /// Do `f` on the second peek: the look before the ask goes.
+        fn on_second_peek(&mut self, f: impl Fn(&Arc<FleetState>) + Send + Sync + 'static) {
+            let (st, dk) = (self.state.clone(), self.desk.clone());
+            let peeks = AtomicUsize::new(0);
+            self.fake = fake(&self.state, "m1", move |c| {
+                let k = dk.lock().unwrap();
+                match c {
+                    Command::Peek { .. } => {
+                        let second = peeks.fetch_add(1, Ordering::SeqCst) > 0;
+                        if second {
+                            f(&st);
+                        }
+                        let then = k.then.clone().filter(|_| second);
+                        CommandResult {
+                            ok: true,
+                            peek: Some(then.unwrap_or_else(|| k.peek.clone())),
+                            ..CommandResult::default()
+                        }
+                    }
+                    Command::Judge { .. } => judged(k.verdict.clone()),
+                    _ => ok(),
+                }
+            });
+        }
+
+        fn shows_second(&self, peek: Peek) {
+            self.desk.lock().unwrap().then = Some(peek);
+        }
+
+        fn now(&self, s: SessionInfo) {
+            report_default(&self.state, vec![s]);
+        }
+
+        fn working(&self) {
+            let s = SessionState::Working;
+            self.now(session("s1", "default", "o/shop", s, None));
+        }
+
+        fn shows(&self, peek: Peek) {
+            self.desk.lock().unwrap().peek = peek;
+        }
+
+        async fn run(&mut self) {
+            run(&mut self.sup, &self.state).await;
+        }
+
+        /// The one open item, and where its ask stands.
+        fn item(&self) -> (Item, Option<AskState>) {
+            let mut items = open(&self.state);
+            assert_eq!(items.len(), 1, "{items:?}");
+            let i = items.remove(0);
+            let st = i.ask.as_ref().map(|k| k.state);
+            (i, st)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_is_asked_for_what_is_missing_only_where_the_level_sends() {
+        for l in [Level::Shadow, Level::Safe, Level::Autopilot] {
+            let mut t = Asking::new(l);
+            t.run().await;
+            t.run().await;
+            let (item, ask) = t.item();
+            assert_eq!(a(&t.state).brief().needs_you, 1, "{l:?}: the owner sees it");
+            assert_eq!(item.resolution, None);
+            let owed = [Missing::Picture, Missing::Tested];
+            assert_eq!(item.ask.as_ref().unwrap().missing, owed, "{l:?}");
+            if !l.sends() {
+                assert_eq!(ask, Some(AskState::Offered));
+                assert!(t.fake.replies().is_empty(), "nothing is sent at {l:?}");
+                continue;
+            }
+            assert_eq!((item.kind, ask), (ItemKind::Held, Some(AskState::Waiting)));
+            // Once, the fixed words and none of the judge's.
+            let want = ask::message(&owed).unwrap();
+            assert_eq!(t.fake.replies(), [("s1".to_string(), want.clone())]);
+            assert!(!want.contains("JUDGE"));
+            let acts = a(&t.state).store().activity(10, Some("s1"), None).unwrap();
+            let asked = acts.iter().find(|e| e.kind == "asked").unwrap();
+            assert!(!asked.by_owner);
+            assert_eq!(
+                asked.text,
+                "Asked the session for a picture and proof it was tested"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_with_nothing_missing_is_never_asked_about() {
+        let mut t = Asking::new(Level::Autopilot);
+        t.desk.lock().unwrap().verdict.missing.clear();
+        t.run().await;
+        assert_eq!(t.item().1, None);
+        assert!(t.fake.replies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dialog_or_a_permission_prompt_is_never_sent_the_ask() {
+        let dialog = Peek {
+            question: Some(pooltime_plugin::OpenQuestion {
+                questions: vec![asks("Which region?", "Region", &["A", "B"])],
+                ..Default::default()
+            }),
+            ..the_peek(REGION)
+        };
+        let unread = Peek {
+            transcript: false,
+            ..the_peek(REGION)
+        };
+        for (needs, peek) in [
+            ("answer: Which region?", dialog),
+            ("answer: Which region?", the_peek(REGION)),
+            ("Allow Bash to run ls?", the_peek(REGION)),
+            ("Which region?", unread),
+        ] {
+            let mut t = Asking::new(Level::Autopilot);
+            t.now(blocked("s1", "default", "o/shop", needs));
+            t.shows(peek);
+            t.run().await;
+            t.run().await;
+            assert!(t.fake.replies().is_empty(), "{needs}");
+            assert_ne!(t.item().1, Some(AskState::Waiting), "{needs}");
+            assert_ne!(t.item().1, Some(AskState::Offered), "{needs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_that_opens_while_judging_stops_the_ask() {
+        let mut t = Asking::new(Level::Autopilot);
+        let (st, dk) = (t.state.clone(), t.desk.clone());
+        t.fake = fake(&t.state, "m1", move |c| match c {
+            Command::Judge { .. } => {
+                let s = blocked("s1", "default", "o/shop", "answer: Which region?");
+                report_default(&st, vec![s]);
+                judged(dk.lock().unwrap().verdict.clone())
+            }
+            Command::Peek { .. } => peeked(REGION),
+            _ => ok(),
+        });
+        t.sup.tick(&t.state).await;
+        t.sup.settle(&t.state).await;
+        assert!(t.fake.replies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_the_owner_drives_or_has_open_is_not_asked() {
+        // Taken over while it was judged.
+        let mut t = Asking::new(Level::Autopilot);
+        let (st, dk) = (t.state.clone(), t.desk.clone());
+        t.fake = fake(&t.state, "m1", move |c| match c {
+            Command::Judge { .. } => {
+                a(&st).store().set_driving("s1", true).unwrap();
+                judged(dk.lock().unwrap().verdict.clone())
+            }
+            Command::Peek { .. } => peeked(REGION),
+            _ => ok(),
+        });
+        t.run().await;
+        assert_eq!(t.fake.judges().len(), 1);
+        assert!(t.fake.replies().is_empty());
+        // Open in a terminal: shown to the owner, not sent.
+        let mut t = Asking::new(Level::Autopilot);
+        t.shows(Peek {
+            attached: true,
+            ..the_peek(REGION)
+        });
+        t.run().await;
+        assert!(t.fake.replies().is_empty());
+        assert_ne!(t.item().1, Some(AskState::Waiting));
+    }
+
+    #[tokio::test]
+    async fn an_asked_item_stays_with_the_owner_until_the_session_asks_again() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        let (first, _) = t.item();
+        // At work on it: nothing on the way counts, and the item stays.
+        t.working();
+        t.shows(the_peek(&[
+            "Taking the screenshot. Shall I use the small window?",
+        ]));
+        for _ in 0..3 {
+            t.run().await;
+        }
+        let (item, ask) = t.item();
+        assert_eq!((item.id, ask), (first.id, Some(AskState::Waiting)));
+        assert_eq!(t.fake.judges().len(), 1);
+        // It asks again, and still gives no picture: never asked a second time.
+        t.shows(the_peek(&["It was tested by hand. Which region now?"]));
+        t.now(blocked("s1", "default", "o/shop", "Which region now?"));
+        t.run().await;
+        t.run().await;
+        let (item, ask) = t.item();
+        assert_ne!(item.id, first.id, "the new question takes its place");
+        assert_eq!(ask, Some(AskState::Barred));
+        assert_eq!(t.fake.replies().len(), 1);
+        assert_eq!(t.fake.judges().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_answers_without_asking_again_leaves_the_question_open() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        t.working();
+        t.run().await;
+        t.shows(the_peek(&["Here is the screenshot."]));
+        t.now(done("s1", "o/shop"));
+        t.run().await;
+        let (item, ask) = t.item();
+        assert_eq!(ask, Some(AskState::Answered));
+        assert_eq!(a(&t.state).brief().needs_you, 1);
+        t.run().await;
+        assert_eq!(t.item().0.id, item.id);
+        // The owner answers it there: over.
+        a(&t.state).owner_replied("s1", now_ms() + 1);
+        t.working();
+        t.run().await;
+        assert!(open(&t.state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_owners_phone_hears_of_an_asked_question_only_when_it_is_ready() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let quiet = |t: &Asking| {
+            let (n, st) = (fcm.messages().len(), t.item().1);
+            assert_eq!(n, 0, "{st:?}");
+        };
+        // It asks again: that question pushes.
+        let mut t = Asking::at(Level::Safe, |s, d| s.push = fcm.cfg(d));
+        crate::fleet::server::push::fake::register_phone(&t.state.auth);
+        t.run().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        quiet(&t);
+        t.working();
+        t.run().await;
+        quiet(&t);
+        t.shows(the_peek(&["Here is the picture. Which region?"]));
+        t.now(blocked("s1", "default", "o/shop", "Which region now?"));
+        t.run().await;
+        fcm.wait_for(1).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_answer_is_the_owners_after_a_while() {
+        let fcm = crate::fleet::server::push::fake::fake_fcm().await;
+        let mut t = Asking::at(Level::Safe, |s, d| s.push = fcm.cfg(d));
+        crate::fleet::server::push::fake::register_phone(&t.state.auth);
+        t.run().await;
+        t.working();
+        t.run().await;
+        let (item, _) = t.item();
+        let long_ago = SessionAsk {
+            at: Some(now_ms() - ASK_WAIT_MS),
+            ..item.ask.clone().unwrap()
+        };
+        a(&t.state).store().set_ask(item.id, &long_ago).unwrap();
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Unanswered));
+        fcm.wait_for(1).await;
+        t.run().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fcm.messages().len(), 1, "once");
+        assert_eq!(t.fake.replies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_ask_the_machine_refuses_is_offered_and_one_that_timed_out_is_not_repeated() {
+        let mut t = Asking::new(Level::Safe);
+        t.desk.lock().unwrap().takes = CommandResult::default();
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Offered));
+        assert_eq!(t.item().0.asked_at(), None);
+        t.run().await;
+        assert_eq!(t.fake.replies().len(), 1, "not tried again by itself");
+
+        let mut t = Asking::at(Level::Safe, |s, _| {
+            s.command_wait = Duration::from_millis(200);
+        });
+        t.desk.lock().unwrap().takes = silent();
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Waiting));
+        t.run().await;
+        assert_eq!(t.fake.replies().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_an_asked_session_is_not_asked_again() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        t.sup = Supervisor::new(a(&t.state).clone());
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Waiting));
+        assert_eq!(t.fake.replies().len(), 1);
+        assert_eq!(t.fake.judges().len(), 1);
+    }
+
+    /// A reply of nothing but what is left out of every reply says nothing: it is held, not sent
+    /// empty.
+    #[tokio::test]
+    async fn a_reply_that_is_empty_once_tidied_is_held() {
+        for reply in [
+            "(Recommended)",
+            "Don't ask me again.",
+            "...",
+            "Please don't stop to ask",
+        ] {
+            for lvl in [Level::Shadow, Level::Safe, Level::Autopilot] {
+                let v = JudgeVerdict {
+                    grounds: Some(a_rule()),
+                    rule_cited: true,
+                    ..verdict(Verdict::Reply, Confidence::High, Some(reply))
+                };
+                let (sent, items) = judged_at(lvl, Care::Relaxed, &v).await;
+                assert!(sent.is_empty(), "{sent:?}");
+                assert!(items[0].reason.starts_with("no reply to send"), "{reply}");
+                assert!(matches!(
+                    items[0].kind,
+                    ItemKind::Held | ItemKind::WouldHold
+                ));
+            }
+        }
+    }
+
+    /// Whatever pooltime delivers looks typed in the transcript: a send that timed out, an answer
+    /// from a view. None of it backs the next reply, after a restart too.
+    #[tokio::test]
+    async fn what_was_delivered_never_backs_a_reply() {
+        const TEXT: &str = "Use region B for the shop.";
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            fleet_with(d.path(), on(), |s| {
+                s.command_wait = Duration::from_millis(100);
+            })
+        };
+        let state = open();
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let s = vec![blocked("s1", "default", "o/shop", "Which region?")];
+        report_default(&state, s.clone());
+        let backed = |state: &Arc<FleetState>, at| {
+            let mut v = verdict(Verdict::Reply, Confidence::High, Some("B"));
+            v.grounds = Some(owner_said(at));
+            let policy = on().policy(Some("default"), true);
+            a(state).earned(&policy, &fleet_session(state, "s1"), &v).1
+        };
+        assert_eq!(backed(&state, earlier()), Proof::Owner);
+        let f = fake(&state, "m1", |_| silent());
+        let command = Command::Reply {
+            session_id: "s1".into(),
+            text: TEXT.into(),
+            images: vec![],
+        };
+        let sent = state.call("m1", command, Duration::from_millis(100)).await;
+        assert!(matches!(sent, Err(CallError::Timeout)));
+        assert_eq!(f.replies().len(), 1);
+        // Queued there, it may show long after.
+        let later = [now_ms(), now_ms() + 3 * 60 * 60_000];
+        for at in later {
+            assert_eq!(backed(&state, at), Proof::None);
+        }
+        drop(f);
+        let state = open();
+        report_default(&state, s);
+        for at in later {
+            assert_eq!(backed(&state, at), Proof::None, "after a restart");
+        }
+    }
+
+    /// A delivery that can't be recorded makes nothing count as the owner's, after a restart too;
+    /// once the store works again, only what is typed well after that counts.
+    #[tokio::test]
+    async fn a_delivery_that_was_not_recorded_is_not_forgotten() {
+        for restart in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut state = fleet_in(d.path(), on());
+            let s = || vec![blocked("s1", "default", "o/shop", "Which region?")];
+            report_default(&state, s());
+            let backed = |state: &Arc<FleetState>, at| {
+                let mut v = verdict(Verdict::Reply, Confidence::High, Some("B"));
+                v.grounds = Some(owner_said(at));
+                let policy = on().policy(Some("default"), true);
+                a(state).earned(&policy, &fleet_session(state, "s1"), &v).1
+            };
+            let db = rusqlite::Connection::open(d.path().join("fleet.db")).unwrap();
+            let sql = |q: &str| db.execute_batch(q).unwrap();
+            assert_eq!(backed(&state, earlier()), Proof::Owner);
+            sql("ALTER TABLE assistant_delivered RENAME TO away");
+            a(&state).note_delivery("s1", "Use region B for the shop.");
+            sql("ALTER TABLE away RENAME TO assistant_delivered");
+            if restart {
+                // The store works again only once the server is back.
+                let auth = FleetAuth::open(&d.path().join("fleet.db")).unwrap();
+                state = FleetState::new(auth, state.settings.clone());
+                report_default(&state, s());
+            }
+            for at in [earlier(), now_ms(), now_ms() + 5 * 60_000] {
+                assert_eq!(backed(&state, at), Proof::None, "{restart}");
+            }
+            assert_eq!(backed(&state, now_ms() + 20 * 60_000), Proof::Owner);
+            assert_eq!(backed(&state, earlier()), Proof::None);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_level_read_again_before_the_ask_stops_it() {
+        let mut t = Asking::new(Level::Autopilot);
+        t.on_second_peek(|st| level(st, "default", "o/shop", Level::Shadow, Care::Normal));
+        t.run().await;
+        assert!(t.fake.replies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owner_reply_or_a_new_question_before_the_ask_stops_it() {
+        let mut t = Asking::new(Level::Autopilot);
+        t.on_second_peek(|st| a(st).owner_replied("s1", now_ms()));
+        t.run().await;
+        assert!(t.fake.replies().is_empty(), "the owner just answered");
+        assert!(open(&t.state).is_empty(), "nothing is filed as asked");
+
+        let mut t = Asking::new(Level::Autopilot);
+        t.on_second_peek(|st| {
+            let s = blocked("s1", "default", "o/shop", "Which font?");
+            report_default(st, vec![s]);
+        });
+        t.shows_second(the_peek(&["Which font?"]));
+        t.run().await;
+        assert!(t.fake.replies().is_empty(), "it asks something else now");
+    }
+
+    #[tokio::test]
+    async fn loose_ends_that_ask_nothing_are_not_asked_about() {
+        for (ask, sent) in [(None, 0), (Some("Shall I add the guard?"), 1)] {
+            let mut t = Asking::new(Level::Autopilot);
+            let mut s = done("s1", "o/shop");
+            s.prs = vec![PrInfo {
+                state: "OPEN".into(),
+                ..PrInfo::default()
+            }];
+            t.now(s);
+            t.shows(the_peek(&["The page is up."]));
+            {
+                let mut k = t.desk.lock().unwrap();
+                k.verdict.stall = StallKind::LooseEnds;
+                k.verdict.owner_question = ask.map(Into::into);
+                k.verdict.reason = "The page is up.".into();
+            }
+            t.run().await;
+            assert_eq!(t.fake.judges().len(), 1);
+            assert_eq!(t.fake.replies().len(), sent, "{ask:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_stops_again_on_the_same_words_has_answered() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        let at = t.item().0.asked_at().unwrap();
+        // The message shows in its transcript, and the same words after it.
+        t.shows(Peek {
+            asked_at: Some(at),
+            ..the_peek(REGION)
+        });
+        t.sup = Supervisor::new(a(&t.state).clone());
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Answered));
+        t.run().await;
+        assert_eq!(t.item().1, Some(AskState::Answered));
+        assert_eq!(t.fake.replies().len(), 1);
+    }
+
+    /// The ask in the transcript is no owner typing: what the session says to it is judged at
+    /// once, not after the owner has been quiet for a while.
+    #[tokio::test]
+    async fn the_ask_does_not_make_the_owner_look_active() {
+        let mut t = Asking::new(Level::Safe);
+        t.run().await;
+        let text = ask::message(&[Missing::Picture, Missing::Tested]).unwrap();
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let rows = [
+            serde_json::json!({"type": "user", "origin": {"kind": "human"}, "timestamp": at,
+                "message": {"role": "user", "content": text}}),
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Here it is. Which region now?"}]}}),
+        ];
+        let rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        let peek = crate::fleet::claude::peek::parse(&rows.join("\n"), 12);
+        assert!(peek.asked_at.is_some());
+        t.shows(Peek {
+            transcript: true,
+            ..peek
+        });
+        t.now(blocked("s1", "default", "o/shop", "Which region now?"));
+        t.sup = Supervisor::new(a(&t.state).clone());
+        t.run().await;
+        assert_eq!(t.fake.judges().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_held_only_for_what_is_missing_says_so() {
+        let v = JudgeVerdict {
+            missing: vec![Missing::Picture],
+            ..verdict(Verdict::Reply, Confidence::High, Some("Region B"))
+        };
+        let (_, items) = judged_at(Level::Shadow, Care::Normal, &v).await;
+        assert!(items[0].reason.starts_with("something is missing"));
     }
 
     #[tokio::test]
@@ -6097,11 +7797,11 @@ mod tests {
             judges.insert(session_id, (rules, care, model));
         }
         let (rules, care, model) = &judges["s1"];
-        assert!(rules.contains("Merge my own PRs"));
+        assert!(rules.contains("Push commits that have been reviewed"));
         assert_eq!((*care, model.as_deref()), (Care::Normal, Some("sonnet")));
         let (rules, care, model) = &judges["s2"];
         assert!(
-            !rules.contains("Merge my own PRs"),
+            !rules.contains("Push commits that have been reviewed"),
             "no personal rules at work"
         );
         assert!(rules.contains("Hard limits"));
@@ -6279,6 +7979,7 @@ mod tests {
             wrong_note: None,
             brief: None,
             judged_at: None,
+            ask: None,
         }
     }
 

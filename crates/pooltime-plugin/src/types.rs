@@ -306,6 +306,9 @@ pub struct Peek {
     pub images: Vec<String>,
     /// Unix milliseconds of the owner's last typed message.
     pub last_user_at: Option<u64>,
+    /// Unix milliseconds of the assistant's last message asking the session for something.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<u64>,
     /// A `claude attach` for this session runs on its machine (a terminal or view has it open).
     pub attached: bool,
     /// The reply Claude Code suggests, when it offers one.
@@ -744,6 +747,7 @@ mod tests {
             }],
             images: vec!["/tmp/a.png".into()],
             last_user_at: Some(1),
+            asked_at: None,
             attached: true,
             suggested_reply: Some("yes".into()),
             transcript: true,

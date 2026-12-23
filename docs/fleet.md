@@ -2307,10 +2307,42 @@ A level is how much the assistant may do. Order: `off < watch < shadow < safe < 
 | `safe` | yes | yes | only low-risk steps; the rest is held with its suggested answer ready | first real use |
 | `autopilot` | yes | yes | everything the acting rules allow | trusted projects |
 
-Low-risk steps (what `safe` may send): continue with the session's own recommended next step when it is
-reversible and private; finish loose ends on its own branch; "continue" after a silent end; answer a question
-only when a standing rule answers it word for word. Never at `safe`: merges to a shared branch, releases,
-deploys, anything that leaves the machine or the repo.
+**Only high confidence is ever sent, and it has to be earned.** The judge must quote what its reply rests on,
+whole, and code looks the quote up:
+
+- a **standing rule** from the profile's rules file, whole and word for word: one under `## Never ask`, or under
+  a project's `### owner/repo` heading for that project alone. The fleet server checks it against the file as it
+  is right before sending;
+- **your own last words** in this session, when you typed them in the session itself. The session's machine looks
+  them up, and the fleet server checks that it didn't deliver them.
+
+What counts as your words is narrow on purpose. Only the last message of the session counts, and only when the
+quote is **all of it**: the rest of a message may turn a sentence around ("Use region B. No wait, C."), and so may
+whatever came after it, an answer to a dialog and a tool use you turned down too. It must be plain sentences: one
+with a tag, a code block, a quoted line, quotation marks, a list, a lead-in (`:`) or a question backs nothing. The
+session's first message never counts (another session may have written it), nor a suggested reply you accepted.
+
+**Nothing pooltime delivered counts**: a new session's prompt, an answer from the Assistant or its card,
+`pooltime view reply`, a reply from any view or the phone. Claude Code shows those as typed, and the server can't
+tell who is behind a view. It keeps a hash of each line it delivers, and the time, for as long as `retention`;
+without that record (the assistant was off, a delivery could not be recorded, or the message is older) your words
+back nothing either. A server older than this feature records nothing and leaves no sign of it: after going back
+to one for a while, treat what was delivered meanwhile as able to count. What is typed into the session's own
+terminal counts as you typing, whoever does it: also through an attached terminal (a view that opened the session,
+`ssh`), which another session with your sign-in could do.
+
+Something in the project's **memory** is a reason, never enough to answer: sessions write those notes.
+
+A rule the judge names under a **suggestion** is looked up in the same way: one that isn't in the file makes it a
+guess, so nothing is suggested on it for an act that can't be taken back, and it isn't shown as your rule.
+
+Whether the quote names this very decision is the judge's reading. A quote that isn't found, or none, makes the
+reply `medium` at most: it is held for you. The session's own recommendation is never a reason to answer (it may
+be shown as a guess), and the assistant never tells a session not to ask again.
+
+Low-risk steps (what `safe` may send, with those grounds): a reversible, private answer to an offered next step,
+loose ends, a silent end or a wait; to a question only when a standing rule answers it. Never at `safe`: merges
+to a shared branch, releases, deploys, anything that leaves the machine or the repo.
 
 A guess shown beside a held item is not a reply the assistant may send at any level.
 
@@ -2321,28 +2353,48 @@ is held with the reason "keyword screen: WORD": merge, release, tag, deploy, pub
 force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
 paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
 credential, key. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
-unless the care is `relaxed` and the judge cited one of your standing rules for the reply, and
-your rules file for that profile has a standing rule to cite (a list item outside `## Always
-ask`; a new profile's starting file has none, so nothing gets past the screen there until you
-add one); `shadow` files what autopilot would have done. It over-holds on purpose (a
+unless the care is `relaxed` and the reply rests on one of your standing rules that is in the
+profile's file (a new profile's starting file has none, so nothing gets past the screen there until
+you add one). Merge, release, tag, deploy and publish hold even then: those are yours.
+`shadow` files what autopilot would have done. It over-holds on purpose (a
 "commit message" is held): a held item only means you are asked. Like the hard limits it is code,
 not rules.
+
+### Asking the session first
+
+A question should reach you with what you need to decide it: a picture of anything visible, why it asks, what
+happens today and what it checked, and proof that finished work was really tested. When the judge finds one of
+those missing from a stall it holds for you, the assistant can ask the session for it instead of answering.
+
+- The message is fixed text in code that names which of the three are missing. Nothing the judge or the session
+  wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
+  no approval.
+- **At `shadow` nothing is sent**: `pooltime view assistant` says what it would ask for, and
+  `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
+  question named; what only an earlier look found missing still holds the item, and is yours to ask for.
+- Once per question: not again until you have written in that session yourself, by the command neither.
+- Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
+  are driving or have open in a terminal, and never when the session has moved on. The command is refused there too.
+
+The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
+`safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
+answer, or when the session stops without asking anything more, or on the same words.
 
 A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
 `max_level`. The global Pause caps everything at `shadow`.
 
 ### Care
 
-Care is how sure the assistant must be, whatever the level.
+Care is how careful the assistant is with what it may send. Nothing below earned high confidence goes at any care.
 
-| Care | Sends at | Merges / releases |
-|---|---|---|
-| `strict` | high confidence only; guesses are always held | held unless a rule scoped to this project allows it |
-| `normal` | high; medium if reversible and private | per the rules |
-| `relaxed` | high; medium if reversible | per the rules |
+| Care | At `autopilot`, sends |
+|---|---|
+| `strict` | a reversible, private step, or what a rule scoped to this project (or to all personal repos) allows |
+| `normal` | any reply with grounds |
+| `relaxed` | the same, and a standing rule also gets a reply past the keyword screen, but never a merge, release or deploy |
 
 Learning rules from your answers and checking a session for drift from its plan come in a later
-phase; for now, care sets only how sure the assistant must be and which model judges.
+phase.
 
 Care also picks the judge model: `strict` uses the profile's default (strongest) model, `normal` and
 `relaxed` use `routine_model`. Hard limits (money, going public, contacting people, secrets, destructive
@@ -2359,7 +2411,7 @@ the session moves on: it goes back to work, finishes with nothing left of that s
 again on something else.
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
-session with a PR up for review), guesses the assistant sent that you have not kept yet, and any
+session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any
 other open item of a session that has more than one (the one in Needs you is a held item before
 a would-hold before a would-reply, the newest of its kind). Loose ends whose text does ask you something
 still need you. Nothing in To check pushes a notification.
@@ -2847,7 +2899,7 @@ suggestions, also at `watch`).
 
 The question on an item is the open dialog's own, without Claude Code's `answer:` and its list of
 options, which are the numbered answers instead. A path in a home folder is cut to the file's name.
-"(Recommended)" is no part of an answer, and an answer to something you always decide carries no
+"(Recommended)" is no part of an answer, and no answer carries a
 standing instruction ("don't ask again"): the server takes both off. A loose end that turns out to ask
 you something is under Needs you, not To check. An item that was judged before briefs existed is looked
 at again once after the fleet server starts, within the budget and only at `shadow`. So is an open one
@@ -2855,7 +2907,11 @@ whose brief has no facts, one every 5 minutes, when an agent that writes them se
 not while the assistant is paused. One that waits for it says `reading again` before its age, or the line over the decisions says `reading these again` when all do. Such a look takes nothing away: when it fails the item stays as it
 was, and when it finds no suggestion one that rests on a rule or a past answer of yours stays, beside
 the new facts; but not when the new look says that it is always yours, can't be undone or has something
-to look at first: then the item is filed anew, as that look has it, also when that look would leave it. When it finds nothing left to do, the item says that. Raising the level while such a
+to look at first: then the item is filed anew, as that look has it, also when that look would leave it, and
+so it is when that look has a reply with grounds. What the session still owes you (a picture, say) stays as long as
+its question does, unless the new look names something else, and an item whose session was asked for it is not read again. A reply
+the assistant would have sent, which the new look holds or leaves, no longer counts for a raise, unless you marked it
+right or wrong (`k`, `w`): your mark counts. When it finds nothing left to do, the item says that. Raising the level while such a
 look runs can send its reply, as any raise from `shadow` can.
 
 **Mixed versions.** A guess travels as its own action, which an older server or view doesn't know:
@@ -2966,7 +3022,15 @@ pooltime view assistant level homelab default    # back to the default level
 pooltime view assistant level SESSION-ID autopilot
 pooltime view assistant pause
 pooltime view assistant resume
+pooltime view assistant ask 12           # have item 12's session asked for what its question lacks
+pooltime view assistant rules            # the rules it may answer on, numbered (admin view)
+pooltime view assistant rules add "Fix flaky tests in this repo." --project o/shop-app
+pooltime view assistant rules add "A new colour or font." --always-ask
+pooltime view assistant rules remove 3   # by number, or by its exact words
 ```
+
+`rules` is of one profile: `--profile ID`, else the one `CLAUDE_CONFIG_DIR` names, else `default`. It needs an
+admin view (`pooltime server promote NAME`), and an older server says so instead.
 
 `level` takes a project or a session id: a name with a `/` (`owner/repo`), or one the assistant already
 lists, is a project; anything else is looked up as a session id. `default` clears a level (or, after
@@ -3052,7 +3116,7 @@ until the config raises it:
 ```toml
 [fleet.assistant.profiles.claude-work]
 max_level = "safe"          # the most any work project may reach
-default_care = "strict"     # optional: high confidence only, guesses held
+default_care = "strict"     # optional: only private, reversible steps or what a rule allows
 daily_judge_cap = 30        # optional: judge and compare runs a day for this profile
 # store_text = true         # optional: keep this profile's session text in fleet.db (off by default)
 ```
@@ -3073,7 +3137,7 @@ level ...`). What that means:
   figures. No decision in one profile reads another profile's data.
 - **No text on the server.** With `store_text` off (the default for every profile but the pooled
   one), `fleet.db` holds no session-derived text for the profile: its rows keep ids, levels, kinds
-  and outcomes, plus the project and machine names (as the fleet itself lists them). The question and suggested answers are held in the server's memory only (gone after a
+  and outcomes, short hashes of the lines delivered to sessions, plus the project and machine names (as the fleet itself lists them). The question and suggested answers are held in the server's memory only (gone after a
   restart; a view then fetches the live question from the machine with a peek), and the view shows
   "(text isn't kept for this profile)" where it has none.
 
@@ -3086,9 +3150,21 @@ The assistant's files are in the fleet server's `assistant` folder, beside `flee
 - `rules/<profile>.md`: your standing rules for one profile, in plain markdown (`## Never ask`,
   `## Always ask`, and `### owner/repo` headings for rules that apply to one project only). Each is
   made on first use: the pooled profile's with the personal starting rules, every other profile's
-  with the always-ask list alone. Edit them in any editor; the next judge run reads the change. The
+  with the always-ask list alone. See and change them with `pooltime view assistant rules` (an admin
+  view; each change is in the activity feed, without its words for a profile that keeps no text), or in any editor; the next judge run reads the change.
+  Any session on a machine with an admin view can run that command too, so look at the feed. A rule
+  backs an answer only in the file's own form: a list item under `## Never ask`, or under a project's
+  heading, with no other heading over it and no sentence of its own in that section (one could turn
+  the rules around). Rules in comments and code blocks, of a word or two ("Small follow-ups."), and
+  ones that speak of asking, approval or what the session recommends back nothing. `rules` marks those
+  "(backs no answer)". A change is refused when it would not read back as that rule, or when the same
+  words are both a rule and something to ask. A session in a folder that is no repo has no rules of
+  its own: a heading names a project only as `owner/repo`. The
   hard limits (money, going public, contacting people, secrets, destructive actions, physical or
-  console steps, risky deploys) are code, not rules, and no rule loosens them.
+  console steps, risky deploys) are code, not rules, and no rule loosens them. Files made before had the
+  starting rule "Apply the session's own recommendation when it isn't marked ask-first.": it is no
+  longer followed. That line, exactly, is taken out of a file once, which the activity feed says;
+  the rest of the file is left alone.
 - `decisions.md`: one line per item, resolution and level or care change, with ids, levels, kinds
   and outcomes (and the judge's reason, only for a profile that keeps text). It is pruned with the
   rest after `retention`.

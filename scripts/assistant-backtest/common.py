@@ -59,14 +59,15 @@ def claude_env(base):
 
 def alone(args):
     """`args` for a run that knows only its case. Git state is left out of the prompt: today's
-    commits may hold the answer. The profile's settings are not loaded: a blanket `Read` among its
-    permissions would open every file on the machine, the owner's answers too. Every event is
-    printed, so what was read can be checked."""
+    commits may hold the answer. The judge's own `--restricted` keeps it to the folders it is given,
+    whatever the profile allows. Every event is printed, so what was read can be checked."""
     args = list(args)
     at = args.index("--settings") + 1
+    if "--restricted" not in args[:at]:
+        raise SystemExit("the judge's flags no longer keep it to its case: not running")
     args[at] = json.dumps({**json.loads(args[at]), "includeGitInstructions": False})
     args[args.index("--output-format") + 1] = "stream-json"
-    return [args[0], "--verbose", "--setting-sources", "project", *args[1:]]
+    return [args[0], "--verbose", *args[1:]]
 
 
 def told(stdout):

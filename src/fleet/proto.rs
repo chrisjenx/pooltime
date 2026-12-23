@@ -1141,6 +1141,11 @@ pub mod server_capability {
     /// Runs the assistant: `judge`/`compare` commands, [`Snapshot::assistant`] and a
     /// [`ReportAnswer`] body on `POST report`.
     pub const ASSISTANT: &str = "assistant";
+    /// Asks a session for what the owner needs before they decide
+    /// (`POST /fleet/v1/assistant/items/{id}/ask`).
+    pub const ASSISTANT_ASK: &str = "assistant_ask";
+    /// Shows and changes the assistant's rules (`/fleet/v1/assistant/rules`, admin).
+    pub const ASSISTANT_RULES: &str = "assistant_rules";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
@@ -1681,6 +1686,22 @@ pub struct JudgeVerdict {
     /// deploy, publish or message.
     #[serde(default)]
     pub private: bool,
+    /// What the reply rests on (newer agents). Without it, or when the quote is not found, the
+    /// server takes no confidence for `high`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::fleet::grounds::or_none"
+    )]
+    pub grounds: Option<crate::fleet::grounds::Grounds>,
+    /// What the session has not given the owner yet (newer agents): the third move is to ask it
+    /// for that.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::fleet::ask::known"
+    )]
+    pub missing: Vec<crate::fleet::ask::Missing>,
     /// The owner's brief, written in the same run (newer agents; absent from older ones).
     #[serde(flatten)]
     pub brief: ItemBrief,

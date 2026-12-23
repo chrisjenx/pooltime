@@ -2,8 +2,10 @@
 //! through, so the hard limits and the level and care rules live here as code, not as rules.
 
 use crate::config::{Care, Level};
+use crate::fleet::guess;
 use crate::fleet::proto::{AskType, Confidence, JudgeVerdict, StallKind, Verdict};
-use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
+use crate::fleet::server::assistant::grounds::Proof;
+use crate::fleet::server::assistant::rules::{KEYWORD_SCREEN, OWNERS_ACTS};
 use crate::fleet::server::assistant::store::ItemKind;
 
 #[derive(Debug, PartialEq)]
@@ -16,43 +18,36 @@ pub enum Action {
     Nothing,
 }
 
-/// [`decide_for`] with no question of the session's own to screen (the judge's
-/// `owner_question` and reply still are).
-pub fn decide(v: &JudgeVerdict, level: Level, care: Care) -> (Action, ItemKind) {
-    decide_for(v, level, care, None)
+/// What goes out of a reply: without Claude Code's mark, and without a standing instruction, which
+/// is the owner's to give. `None` when that leaves nothing that says anything.
+fn final_text(reply: &str) -> Option<String> {
+    let text = guess::one_time(&guess::unmarked(reply)).trim().to_owned();
+    text.chars().any(char::is_alphanumeric).then_some(text)
 }
 
 /// Decides what to do with a verdict at this level and care, and how to file it. `asked` is the
-/// session's own question, for the keyword screen.
+/// session's own question, for the keyword screen; `proof` is what code found under the reply
+/// ([`super::grounds::proof`]).
 ///
 /// Order: hard limits (held), then `Leave` (nothing), then a level below `Shadow` (held), then a
-/// `Hold` verdict (held), then a missing or blank reply, then low confidence, then the keyword
-/// screen, then the level's rules. `Off` and `Watch` never send (the loop does not call `decide`
-/// there, so this fails closed). `Shadow` applies the autopilot rules at the same care and files
-/// what would have happened as `WouldReply` or `WouldHold`.
+/// `Hold` verdict (held), then a missing or blank reply, then anything but earned high confidence,
+/// then the keyword screen, then the level's rules. `Off` and `Watch` never send (the loop does
+/// not decide there, so this fails closed). `Shadow` applies the autopilot rules at the same care
+/// and files what would have happened as `WouldReply` or `WouldHold`.
+///
+/// Only high confidence is ever sent, at every level and care, and it is high only with a proof
+/// under it and nothing the session still owes the owner ([`JudgeVerdict::missing`]).
 ///
 /// The keyword screen ([`KEYWORD_SCREEN`] in the question, the judge's question or the reply)
-/// always holds at `safe`. Here it holds at every level: see [`decide_with`] for the one case it
-/// gives way.
-pub fn decide_for(
+/// holds at every level. It gives way in one case: at `autopilot` (and so at `shadow`), when the
+/// care is `relaxed` and the reply rests on a standing rule that is in the profile's file. For
+/// the words of [`OWNERS_ACTS`] it never does.
+pub fn decide(
     v: &JudgeVerdict,
     level: Level,
     care: Care,
     asked: Option<&str>,
-) -> (Action, ItemKind) {
-    decide_with(v, level, care, asked, false)
-}
-
-/// [`decide_for`], where `standing` says the profile's rules file has a standing rule the judge
-/// could cite. At `autopilot` (and so at `shadow`) the keyword screen then gives way when the
-/// care is `relaxed` and the judge cited a rule for the reply; a cited rule from a file with
-/// none is not believed.
-pub fn decide_with(
-    v: &JudgeVerdict,
-    level: Level,
-    care: Care,
-    asked: Option<&str>,
-    standing: bool,
+    proof: Proof,
 ) -> (Action, ItemKind) {
     if let Some(reason) = hard_limit(v) {
         return held(reason, level);
@@ -66,19 +61,27 @@ pub fn decide_with(
     if v.verdict == Verdict::Hold {
         return held("judge held it for the owner", level);
     }
-    let text = v.reply.as_deref().map(str::trim).unwrap_or_default();
-    if text.is_empty() {
+    let said = v.reply.as_deref().unwrap_or_default();
+    let Some(text) = final_text(said) else {
         return held("no reply to send", level);
-    }
-    if v.confidence == Confidence::Low {
+    };
+    if v.confidence != Confidence::High || proof == Proof::None {
         return held("low confidence", level);
     }
-    let yields = standing && level != Level::Safe && care == Care::Relaxed && v.rule_cited;
-    if !yields {
-        let said = [asked, v.owner_question.as_deref(), Some(text)];
-        if let Some(word) = said.into_iter().flatten().find_map(screened_word) {
-            return held(&format!("keyword screen: {word}"), level);
-        }
+    if !v.missing.is_empty() {
+        return held("something is missing", level);
+    }
+    let ruled = proof == Proof::Rule && v.rule_cited;
+    let yields = ruled && level != Level::Safe && care == Care::Relaxed;
+    let words = if yields { OWNERS_ACTS } else { KEYWORD_SCREEN };
+    // Decided on as the judge wrote it, whatever is left out of what goes.
+    let said = [asked, v.owner_question.as_deref(), Some(said)];
+    if let Some(word) = said
+        .into_iter()
+        .flatten()
+        .find_map(|t| first_word(t, words))
+    {
+        return held(&format!("keyword screen: {word}"), level);
     }
     // Shadow mirrors autopilot at that care.
     let rules = if level == Level::Safe {
@@ -86,31 +89,21 @@ pub fn decide_with(
     } else {
         Level::Autopilot
     };
-    if let Err(reason) = may_send(v, rules, care) {
+    if let Err(reason) = may_send(v, rules, care, ruled) {
         return held(reason, level);
     }
     if level == Level::Shadow {
         return (Action::Nothing, ItemKind::WouldReply);
     }
-    let kind = if v.confidence == Confidence::High {
-        ItemKind::Handled
-    } else {
-        ItemKind::Guessed
-    };
-    (
-        Action::Send {
-            text: text.to_string(),
-        },
-        kind,
-    )
+    (Action::Send { text }, ItemKind::Handled)
 }
 
 /// Whether `safe`, at `care`, would have sent this verdict's reply. A shadow would-reply records
 /// it, so the figure behind a raise to `safe` counts only what `safe` would really have sent
 /// (shadow itself files by the autopilot rules).
-pub fn safe_would_send(v: &JudgeVerdict, care: Care, asked: Option<&str>) -> bool {
+pub fn safe_would_send(v: &JudgeVerdict, care: Care, asked: Option<&str>, proof: Proof) -> bool {
     matches!(
-        decide_for(v, Level::Safe, care, asked).0,
+        decide(v, Level::Safe, care, asked, proof).0,
         Action::Send { .. }
     )
 }
@@ -202,9 +195,9 @@ fn hard_limit(v: &JudgeVerdict) -> Option<&'static str> {
     }
 }
 
-/// Whether a reply that is not a hard limit may go out. `rules` is `Safe` or `Autopilot`.
-fn may_send(v: &JudgeVerdict, rules: Level, care: Care) -> Result<(), &'static str> {
-    let high = v.confidence == Confidence::High;
+/// Whether an earned high-confidence reply that is not a hard limit may go out. `rules` is `Safe`
+/// or `Autopilot`; `ruled`: it rests on a standing rule.
+fn may_send(v: &JudgeVerdict, rules: Level, care: Care, ruled: bool) -> Result<(), &'static str> {
     let low_risk = v.reversible && v.private;
     match (rules, care) {
         (Level::Safe, _) => {
@@ -212,41 +205,23 @@ fn may_send(v: &JudgeVerdict, rules: Level, care: Care) -> Result<(), &'static s
                 v.stall,
                 StallKind::Offer | StallKind::LooseEnds | StallKind::SilentEnd | StallKind::Waiting
             );
-            if high && low_risk && (low_risk_stall || v.rule_cited) {
+            if low_risk && (low_risk_stall || ruled) {
                 Ok(())
             } else {
                 Err("not a low-risk step at safe")
             }
         }
-        (_, Care::Strict) => {
-            if !high {
-                Err("medium confidence at strict care")
-            } else if low_risk || v.rule_cited {
-                Ok(())
-            } else {
-                Err("not a private, reversible step or a rule at strict care")
-            }
+        (_, Care::Strict) if !low_risk && !ruled => {
+            Err("not a private, reversible step or a rule at strict care")
         }
-        (_, Care::Normal) => {
-            if high || low_risk {
-                Ok(())
-            } else {
-                Err("medium confidence on a risky step at normal care")
-            }
-        }
-        (_, Care::Relaxed) => {
-            if high || v.reversible {
-                Ok(())
-            } else {
-                Err("medium confidence on an irreversible step at relaxed care")
-            }
-        }
+        _ => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::ask::Missing;
     use crate::fleet::proto::AskType::{
         self, Contact, Destructive, Direction, Money, Physical, Public, RiskyDeploy, Secrets,
     };
@@ -291,7 +266,300 @@ mod tests {
             decision_key: "key".into(),
             reversible,
             private,
+            grounds: None,
+            missing: vec![],
             brief: Default::default(),
+        }
+    }
+
+    /// What such a verdict has when it is all it says: a rule for one that cites one, the owner's
+    /// words for another high one.
+    fn earned(v: &JudgeVerdict) -> Proof {
+        match (v.rule_cited, v.confidence) {
+            (true, _) => Proof::Rule,
+            (false, High) => Proof::Owner,
+            _ => Proof::None,
+        }
+    }
+
+    fn decide(v: &JudgeVerdict, level: Level, care: Care) -> (Action, ItemKind) {
+        decide_for(v, level, care, None)
+    }
+
+    fn decide_for(
+        v: &JudgeVerdict,
+        level: Level,
+        care: Care,
+        asked: Option<&str>,
+    ) -> (Action, ItemKind) {
+        super::decide(v, level, care, asked, earned(v))
+    }
+
+    fn safe_would_send(v: &JudgeVerdict, care: Care, asked: Option<&str>) -> bool {
+        super::safe_would_send(v, care, asked, earned(v))
+    }
+
+    /// The decision as it was before grounds were asked for (v1.48), kept word for word to show that
+    /// nothing it held is sent now.
+    mod before {
+        use super::super::{hard_limit, held, screened_word, Action};
+        use crate::config::{Care, Level};
+        use crate::fleet::proto::{Confidence, JudgeVerdict, StallKind, Verdict};
+        use crate::fleet::server::assistant::store::ItemKind;
+
+        pub fn decide(
+            v: &JudgeVerdict,
+            level: Level,
+            care: Care,
+            asked: Option<&str>,
+            standing: bool,
+        ) -> (Action, ItemKind) {
+            if let Some(reason) = hard_limit(v) {
+                return held(reason, level);
+            }
+            if v.verdict == Verdict::Leave {
+                return (Action::Nothing, ItemKind::Handled);
+            }
+            if level < Level::Shadow {
+                return held("level does not send replies", level);
+            }
+            if v.verdict == Verdict::Hold {
+                return held("judge held it for the owner", level);
+            }
+            let text = v.reply.as_deref().map(str::trim).unwrap_or_default();
+            if text.is_empty() {
+                return held("no reply to send", level);
+            }
+            if v.confidence == Confidence::Low {
+                return held("low confidence", level);
+            }
+            let yields = standing && level != Level::Safe && care == Care::Relaxed && v.rule_cited;
+            if !yields {
+                let said = [asked, v.owner_question.as_deref(), Some(text)];
+                if let Some(word) = said.into_iter().flatten().find_map(screened_word) {
+                    return held(&format!("keyword screen: {word}"), level);
+                }
+            }
+            // Shadow mirrors autopilot at that care.
+            let rules = if level == Level::Safe {
+                Level::Safe
+            } else {
+                Level::Autopilot
+            };
+            if let Err(reason) = may_send(v, rules, care) {
+                return held(reason, level);
+            }
+            if level == Level::Shadow {
+                return (Action::Nothing, ItemKind::WouldReply);
+            }
+            let kind = if v.confidence == Confidence::High {
+                ItemKind::Handled
+            } else {
+                ItemKind::Guessed
+            };
+            (
+                Action::Send {
+                    text: text.to_string(),
+                },
+                kind,
+            )
+        }
+
+        fn may_send(v: &JudgeVerdict, rules: Level, care: Care) -> Result<(), &'static str> {
+            let high = v.confidence == Confidence::High;
+            let low_risk = v.reversible && v.private;
+            match (rules, care) {
+                (Level::Safe, _) => {
+                    let low_risk_stall = matches!(
+                        v.stall,
+                        StallKind::Offer
+                            | StallKind::LooseEnds
+                            | StallKind::SilentEnd
+                            | StallKind::Waiting
+                    );
+                    if high && low_risk && (low_risk_stall || v.rule_cited) {
+                        Ok(())
+                    } else {
+                        Err("not a low-risk step at safe")
+                    }
+                }
+                (_, Care::Strict) => {
+                    if !high {
+                        Err("low confidence")
+                    } else if low_risk || v.rule_cited {
+                        Ok(())
+                    } else {
+                        Err("not a private, reversible step or a rule at strict care")
+                    }
+                }
+                (_, Care::Normal) => {
+                    if high || low_risk {
+                        Ok(())
+                    } else {
+                        Err("medium confidence on a risky step at normal care")
+                    }
+                }
+                (_, Care::Relaxed) => {
+                    if high || v.reversible {
+                        Ok(())
+                    } else {
+                        Err("medium confidence on an irreversible step at relaxed care")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Over every verdict, level, care, rules file and proof: a reply goes out, or would have,
+    /// only where it did before, and only at high with something found under it.
+    #[test]
+    fn nothing_held_before_is_sent_now() {
+        const ASKS: [AskType; 9] = [
+            AskType::None,
+            Money,
+            Public,
+            Contact,
+            Direction,
+            Secrets,
+            Destructive,
+            Physical,
+            RiskyDeploy,
+        ];
+        const STALLS: [StallKind; 7] = [
+            Question, Permission, Offer, LooseEnds, SilentEnd, Waiting, BuriedAsk,
+        ];
+        let texts = [
+            None,
+            Some("  "),
+            Some("Yes, go ahead."),
+            Some("Merge it."),
+            Some("Keep the message short"),
+            Some("Release it, and keep the message short"),
+            Some("Yes (Recommended)"),
+            Some("(Recommended)"),
+            Some("Yes, go on. Don't ask me again."),
+            Some("Don't stop to ask this kind of thing again."),
+            Some("..."),
+        ];
+        let levels = [
+            Level::Off,
+            Level::Watch,
+            Level::Shadow,
+            Level::Safe,
+            Level::Autopilot,
+        ];
+        let flags = [false, true];
+        let (mut cases, mut sent, mut stopped) = (0u32, 0u32, 0u32);
+        let mut check = |x: &JudgeVerdict, asked: Option<&str>| {
+            for level in levels {
+                for care in [Care::Strict, Care::Normal, Care::Relaxed] {
+                    for proof in [Proof::None, Proof::Rule, Proof::Owner] {
+                        let now = super::decide(x, level, care, asked, proof);
+                        let safe = super::safe_would_send(x, care, asked, proof);
+                        for standing in flags {
+                            // A rule that is in the file makes it one with a standing rule.
+                            if proof == Proof::Rule && !standing {
+                                continue;
+                            }
+                            cases += 1;
+                            let was = before::decide(x, level, care, asked, standing);
+                            let goes = |d: &(Action, ItemKind)| {
+                                matches!(d.0, Action::Send { .. }) || d.1 == ItemKind::WouldReply
+                            };
+                            if goes(&now) {
+                                // The text as well: what was sent then but for what is left out,
+                                // and never nothing.
+                                match (&now.0, &was.0) {
+                                    (Action::Send { text }, Action::Send { text: then }) => {
+                                        let left = guess::one_time(&guess::unmarked(then));
+                                        assert_eq!(text, &left, "{x:?}");
+                                        assert!(text.chars().any(char::is_alphanumeric), "{x:?}");
+                                        assert!(then.contains(text.as_str()), "{x:?}");
+                                    }
+                                    (now, was) => assert_eq!(now, was, "{level:?} {x:?}"),
+                                }
+                                assert!(goes(&was), "{level:?} {care:?} {proof:?} {x:?}");
+                                assert_eq!(x.confidence, High);
+                                assert_ne!(proof, Proof::None);
+                                assert!(x.missing.is_empty());
+                                sent += 1;
+                            } else if goes(&was) {
+                                stopped += 1;
+                            }
+                            let safe_was = before::decide(x, Level::Safe, care, asked, false);
+                            assert!(!safe || goes(&safe_was), "{care:?} {x:?}");
+                        }
+                    }
+                }
+            }
+        };
+        for stall in STALLS {
+            for ask in ASKS {
+                for verdict in [Reply, Hold, Leave] {
+                    for confidence in [High, Medium, Low] {
+                        for bits in 0..8 {
+                            let b = |n: u8| bits & (1 << n) != 0;
+                            for text in texts {
+                                let mut x = v(verdict, confidence, ask, stall, b(0), b(1), b(2));
+                                x.reply = text.map(Into::into);
+                                check(&x, None);
+                                check(&x, Some("Shall I deploy it?"));
+                                x.missing = vec![Missing::Picture];
+                                check(&x, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(sent > 500 && stopped > 1000, "{cases}: {sent}, {stopped}");
+    }
+
+    #[test]
+    fn high_without_grounds_or_with_something_missing_is_held() {
+        for level in [Level::Shadow, Level::Safe, Level::Autopilot] {
+            for care in [Care::Strict, Care::Normal, Care::Relaxed] {
+                let mut x = v(Reply, High, AskType::None, Offer, true, true, true);
+                assert!(!is_hold(&decide(&x, level, care).0));
+                let none = super::decide(&x, level, care, None, Proof::None);
+                assert_eq!(
+                    none.0,
+                    Action::Hold {
+                        reason: "low confidence".into()
+                    }
+                );
+                x.missing = vec![Missing::Why];
+                let reason = "something is missing".into();
+                assert_eq!(decide(&x, level, care).0, Action::Hold { reason });
+            }
+        }
+    }
+
+    #[test]
+    fn a_standing_instruction_alone_is_no_reply() {
+        let x = screened("Don't stop to ask this kind of thing again.");
+        assert!(is_hold(&decide(&x, Level::Autopilot, Care::Relaxed).0));
+    }
+
+    #[test]
+    fn no_rule_gets_a_merge_release_or_deploy_past_the_screen() {
+        for text in [
+            "Merge it.",
+            "Release it now",
+            "Tag it",
+            "Deploy to staging",
+            "Publish the page",
+            "Keep the message short and merge",
+        ] {
+            let mut x = screened(text);
+            x.rule_cited = true;
+            for level in [Level::Shadow, Level::Safe, Level::Autopilot] {
+                assert!(is_hold(&decide(&x, level, Care::Relaxed).0), "{text}");
+            }
+            let mut asked = screened("Yes");
+            asked.rule_cited = true;
+            let out = decide_for(&asked, Level::Autopilot, Care::Relaxed, Some(text));
+            assert!(is_hold(&out.0), "{text}");
         }
     }
 
@@ -531,66 +799,27 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_normal_sends_high_and_private_guesses() {
-        let n = AskType::None;
-        let lvl = Level::Autopilot;
-        assert_eq!(
-            decide(
-                &v(Reply, High, n, Question, false, false, false),
-                lvl,
-                Care::Normal
-            )
-            .1,
-            ItemKind::Handled
-        );
-        assert_eq!(
-            decide(
-                &v(Reply, Medium, n, Question, true, true, false),
-                lvl,
-                Care::Normal
-            )
-            .1,
-            ItemKind::Guessed
-        );
-        assert!(is_hold(
-            &decide(
-                &v(Reply, Medium, n, Question, true, false, false),
-                lvl,
-                Care::Normal
-            )
-            .0
-        ));
-        assert!(is_hold(
-            &decide(
-                &v(Reply, Medium, n, Question, false, true, false),
-                lvl,
-                Care::Normal
-            )
-            .0
-        ));
-    }
-
-    #[test]
-    fn autopilot_relaxed_sends_reversible_guesses() {
-        let n = AskType::None;
-        let lvl = Level::Autopilot;
-        assert_eq!(
-            decide(
-                &v(Reply, Medium, n, Question, true, false, false),
-                lvl,
-                Care::Relaxed
-            )
-            .1,
-            ItemKind::Guessed
-        );
-        assert!(is_hold(
-            &decide(
-                &v(Reply, Medium, n, Question, false, true, false),
-                lvl,
-                Care::Relaxed
-            )
-            .0
-        ));
+    fn autopilot_sends_high_and_never_medium_at_any_care() {
+        for care in [Care::Strict, Care::Normal, Care::Relaxed] {
+            for (reversible, private) in [(true, true), (true, false), (false, true)] {
+                for rule in [false, true] {
+                    let medium = v(
+                        Reply,
+                        Medium,
+                        AskType::None,
+                        Question,
+                        reversible,
+                        private,
+                        rule,
+                    );
+                    assert!(is_hold(&decide(&medium, Level::Autopilot, care).0));
+                }
+            }
+        }
+        let high = v(Reply, High, AskType::None, Question, false, false, false);
+        for care in [Care::Normal, Care::Relaxed] {
+            assert_eq!(decide(&high, Level::Autopilot, care).1, ItemKind::Handled);
+        }
     }
 
     #[test]
@@ -658,7 +887,7 @@ mod tests {
         assert_eq!(
             decide(&guess, Level::Autopilot, Care::Strict).0,
             Action::Hold {
-                reason: "medium confidence at strict care".into()
+                reason: "low confidence".into()
             }
         );
         let merge = v(Reply, High, AskType::None, Question, true, true, false);
@@ -694,13 +923,13 @@ mod tests {
     #[test]
     fn shadow_mirrors_autopilot_at_the_same_care() {
         let n = AskType::None;
-        // A guess that autopilot at relaxed would send is a WouldReply; at strict it is a WouldHold.
-        let guess = v(Reply, Medium, n, Question, true, false, false);
+        // A step others see goes at relaxed, not at strict.
+        let step = v(Reply, High, n, Question, true, false, false);
         assert_eq!(
-            decide(&guess, Level::Shadow, Care::Relaxed),
+            decide(&step, Level::Shadow, Care::Relaxed),
             (Action::Nothing, ItemKind::WouldReply)
         );
-        let out = decide(&guess, Level::Shadow, Care::Strict);
+        let out = decide(&step, Level::Shadow, Care::Strict);
         assert!(is_hold(&out.0));
         assert_eq!(out.1, ItemKind::WouldHold);
         // A blank reply and low confidence are shadow holds too.
@@ -853,15 +1082,14 @@ mod tests {
 
     #[test]
     fn the_keyword_screen_at_autopilot_yields_only_to_a_cited_rule_at_relaxed_care() {
-        let mut ruled = screened("Merge it.");
+        let mut ruled = screened("Keep the message short.");
         ruled.rule_cited = true;
-        let unruled = screened("Merge it.");
-        // The profile's rules file has a standing rule to cite.
-        let with_rules = |v: &JudgeVerdict, level, care| decide_with(v, level, care, None, true);
+        let unruled = screened("Keep the message short.");
+        let with_rules = |v: &JudgeVerdict, level, care| decide(v, level, care);
         assert_eq!(
             with_rules(&ruled, Level::Autopilot, Care::Relaxed).0,
             Action::Send {
-                text: "Merge it.".into()
+                text: "Keep the message short.".into()
             }
         );
         for care in [Care::Strict, Care::Normal] {
@@ -885,21 +1113,13 @@ mod tests {
             with_rules(&ruled, Level::Shadow, Care::Relaxed).1,
             ItemKind::WouldReply
         );
-        // With no standing rule in the file, a cited rule is not believed.
+        // Cited, but not found in the file: not believed, whatever else is found.
         for level in [Level::Autopilot, Level::Shadow] {
-            assert!(matches!(
-                decide_with(&ruled, level, Care::Relaxed, None, false).0,
-                Action::Hold { .. } | Action::Nothing
-            ));
-            assert_ne!(
-                decide_with(&ruled, level, Care::Relaxed, None, false).1,
-                ItemKind::WouldReply
-            );
+            for proof in [Proof::None, Proof::Owner] {
+                let out = super::decide(&ruled, level, Care::Relaxed, None, proof);
+                assert!(is_hold(&out.0));
+            }
         }
-        assert!(matches!(
-            decide(&ruled, Level::Autopilot, Care::Relaxed).0,
-            Action::Hold { .. }
-        ));
         // A hard limit still comes first.
         let mut money = ruled.clone();
         money.ask_type = Money;
