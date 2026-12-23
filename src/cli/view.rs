@@ -311,7 +311,7 @@ async fn run_assistant(
                 let projects: Vec<assistant::ProjectRow> = serde_json::from_value(projects)?;
                 print!(
                     "{}",
-                    assistant::report(&overview, &projects, crate::util::now_ms())
+                    assistant::report(overview, projects, crate::util::now_ms())
                 );
             }
         }

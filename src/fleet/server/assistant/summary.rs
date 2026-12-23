@@ -18,7 +18,7 @@ use tokio::task::{Id, JoinError, JoinSet};
 use super::budget::Daily;
 use super::run::{db, Row, Survey, JUDGE_SLACK};
 use super::store::{Item, StoredSummary, StoredTry};
-use super::{repo_project, Assistant, NoSummary, Standing};
+use super::{own_folder, repo_project, Assistant, NoSummary, Standing};
 use crate::config::ProfilePolicy;
 use crate::fleet::proto::{
     capability, summary_text, Command, FleetSession, PrInfo, ProjectSummary, Snapshot, StallKind,
@@ -510,7 +510,8 @@ fn seen(survey: &Survey) -> BTreeMap<Key, Seen<'_>> {
     let kept = |r: &Row| !r.driving && r.level.judges();
     let of = |r: &Row| {
         let project = repo_project(&r.session.info.project);
-        (!project.is_empty()).then(|| (r.policy.profile.clone(), project))
+        // One session in a folder of its own is no project: its decisions say where it stands.
+        (!project.is_empty() && !own_folder(&project)).then(|| (r.policy.profile.clone(), project))
     };
     let mut all: Vec<(Key, Seen)> = Vec::new();
     for r in &survey.rows {

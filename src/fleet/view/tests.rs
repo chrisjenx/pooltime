@@ -1282,6 +1282,14 @@ mod assistant {
         out.remove(0)
     }
 
+    /// `y`: nothing goes at once, and the one answer it sends after the hold.
+    fn send_yes(a: &mut App) -> Action {
+        assert_eq!(ch(a, 'y'), Action::None, "held first");
+        let mut out = held_out(a);
+        assert_eq!(out.len(), 1, "{out:?}");
+        out.remove(0)
+    }
+
     /// The answer `text` to item `id`, as it is sent.
     fn answer(id: i64, text: &str) -> Action {
         Action::AssistantAnswer {
@@ -1468,6 +1476,14 @@ mod assistant {
         screen(a, w, h).lines().map(str::to_owned).collect()
     }
 
+    /// What the footer says, or the y/n that stands under its answers while one is asked.
+    fn foot_of(lines: &[String]) -> String {
+        let asked = lines
+            .iter()
+            .rfind(|l| l.contains("n cancel") || l.contains("? y · n"));
+        asked.or(lines.last()).cloned().unwrap_or_default()
+    }
+
     fn row_with(lines: &[String], text: &str) -> usize {
         lines
             .iter()
@@ -1593,13 +1609,15 @@ mod assistant {
         assert_eq!(buf[(x, y)].fg, Color::Rgb(0xff, 0xc1, 0x07), "amber");
         with_brief(&mut a, |b| b.needs_you = 1);
         assert_eq!(third_line(&a), format!("{off} · 1 needs you · ctrl+n"));
-        with_brief(&mut a, |b| b.needs_you = 3);
         // With handled items: both parts, with the clock time of `since`.
         a.assistant.since = NOW - 3600 * 1000;
         let handled: Vec<Value> = (10..17)
             .map(|i| item(i, "laptop-api refactor", "shop-app", "x", "handled", "q"))
             .collect();
-        load(&mut a, overview(vec![], vec![], handled), vec![]);
+        let needs = (1..4)
+            .map(|i| item(i, "laptop-api refactor", "shop-app", "x", "held", "q"))
+            .collect();
+        load(&mut a, overview(needs, vec![], handled.clone()), vec![]);
         let offset = crate::analytics::local_offset(
             time::OffsetDateTime::from_unix_timestamp(((NOW - 3600 * 1000) / 1000) as i64).unwrap(),
         );
@@ -1612,7 +1630,7 @@ mod assistant {
             format!("{off} · 3 need you · 7 handled since {clock} · ctrl+n")
         );
         // Handled alone.
-        with_brief(&mut a, |b| b.needs_you = 0);
+        load(&mut a, overview(vec![], vec![], handled), vec![]);
         assert_eq!(third_line(&a), format!("{off} · 7 handled since {clock}"));
         // Paused says so, in amber.
         with_brief(&mut a, |b| b.paused = true);
@@ -1792,7 +1810,7 @@ mod assistant {
         );
         assert_eq!(
             lines[shop + 1].trim(),
-            "Deploy deletes 1,204 old orders: OK to run?"
+            "Deploy deletes 1,204 old orders: OK to run?  no suggestion"
         );
         let site = row_with(&lines, "shop-site");
         assert!(site > quiet && lines[site].contains("1 to check"));
@@ -1800,8 +1818,8 @@ mod assistant {
         let head = &lines[row_with(&lines, "Assistant ·")];
         assert!(head.contains("1 decision in 1 project"), "{head}");
         assert!(head.contains("budget 4% of 15% this week"), "{head}");
-        // One total of what was handled, last.
-        assert!(row_with(&lines, "I handled 0 for you") > site);
+        // One total of what was handled, last: here there is none.
+        assert!(!lines.iter().any(|l| l.contains("I handled")), "{lines:#?}");
     }
 
     #[test]
@@ -1868,14 +1886,14 @@ mod assistant {
             to_card(&mut a);
             assert_eq!(fg_at(&rendered(&a, 120, 30), word).0, red, "{reason}");
         }
-        // A permission prompt, or a kind the server doesn't name: bold, not red.
+        // A permission prompt, or a kind the server doesn't name: grey, not red.
         for reason in ["permission prompt", "hard limit: something new", ""] {
             let mut a = risky(reason);
             assert!(!screen(&a, 120, 30).contains("always asked"));
             to_card(&mut a);
             let buf = rendered(&a, 120, 30);
             let (fg, bold) = fg_at(&buf, "always asked");
-            assert!(bold && fg != red, "{reason}");
+            assert!(!bold && fg == GREY, "{reason}");
         }
         // Not always asked: no tag.
         let mut plain = mode_app();
@@ -2187,13 +2205,10 @@ mod assistant {
         let buf = rendered(&a, 140, 30);
         assert_eq!(fg_at(&buf, "move to autopilot?").0, Color::Reset);
         // On its row, the footer says what to do about it.
-        assert!(!lines.last().unwrap().contains("x dismiss"));
+        assert!(!foot_of(&lines).contains("x dismiss"));
         to_project(&mut a, "homelab");
         let lines = lines_of(&a, 140, 30);
-        assert!(lines
-            .last()
-            .unwrap()
-            .contains("l level · c care · x dismiss the suggestion"));
+        assert!(foot_of(&lines).contains("l level · c care · x dismiss the suggestion"));
         // Capped: `l` says so.
         to_project(&mut a, "work-app");
         assert_eq!(ch(&mut a, 'l'), Action::None);
@@ -2728,19 +2743,19 @@ mod assistant {
     fn r_sends_free_text_answer() {
         let mut a = paged(mode_app());
         assert_eq!(ch(&mut a, 'r'), Action::None);
-        assert!(screen(&a, 120, 30).contains("to checkout-v2 · enter send · esc don't send"));
+        assert!(screen(&a, 120, 30).contains("You say    to checkout-v2, as typed"));
         type_text(&mut a, "use region B");
-        assert_eq!(a.assistant.draft.text, "use region B");
+        assert_eq!(a.assistant.reply_text(), "use region B");
         assert!(
             a.input.is_empty(),
             "the list prompt is not the reply's buffer"
         );
-        // Esc keeps the words and stops the writing; another clears them.
+        // Esc keeps the words and stops the writing; ctrl+c clears them.
         press(&mut a, KeyCode::Esc);
-        assert_eq!(a.assistant.draft.text, "use region B");
+        assert_eq!(a.assistant.reply_text(), "use region B");
         assert!(!a.assistant.writing());
-        press(&mut a, KeyCode::Esc);
-        assert!(a.assistant.draft.is_empty() && a.assistant.on_page());
+        a.assistant_interrupt(Instant::now());
+        assert!(a.assistant.reply_text().is_empty() && a.assistant.on_page());
         ch(&mut a, 'r');
         type_text(&mut a, "use region B");
         assert_eq!(send_held(&mut a), answer(1, "use region B"));
@@ -2775,7 +2790,8 @@ mod assistant {
             "{lines:#?}"
         );
         // They wait for `tab`: no key meant for something else sends them.
-        row_with(&lines, "❯ tab to say again: go ahead");
+        row_with(&lines, "You said   go ahead");
+        row_with(&lines, "tab your answers again");
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert!(!a.assistant.confirming());
         later(&mut a, KeyCode::Tab);
@@ -2784,21 +2800,26 @@ mod assistant {
         assert!(a.assistant.confirming());
         let lines = lines_of(&a, 140, 30);
         assert_eq!(
-            lines.last().unwrap().trim(),
+            foot_of(&lines).trim(),
             "checkout-v2 has moved on. Send anyway? y send · n cancel"
         );
-        assert_eq!(lines[lines.len() - 3].trim(), "❯ go ahead");
+        let at = row_with(&lines, "You say    go ahead");
+        assert!(
+            lines[at + 1].contains("Send anyway?"),
+            "under the words: {lines:#?}"
+        );
+        assert!(screen(&a, 140, 30).ends_with("─\n"), "no other key acts");
         // Only `y` sends. Enter (meant for something else) and other keys do not.
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(ch(&mut a, 'P'), Action::None);
         assert!(a.assistant.confirming());
         assert!(held_out(&mut a).is_empty(), "nothing goes unasked");
-        // `n` and Esc decline: the reply stays on its line.
+        // `n` and Esc decline: the words stay as they are.
         for decline in [KeyCode::Char('n'), KeyCode::Esc] {
             assert_eq!(press(&mut a, decline), Action::None);
             assert!(!a.assistant.confirming());
             assert_eq!(a.mode, ViewMode::Assistant);
-            assert_eq!(a.assistant.draft.text, "go ahead");
+            assert_eq!(a.assistant.reply_text(), "go ahead");
             assert!(held_out(&mut a).is_empty());
             later(&mut a, KeyCode::Enter);
             assert!(a.assistant.confirming(), "and enter asks again");
@@ -2838,16 +2859,16 @@ mod assistant {
         type_text(&mut a, "answer B");
         a.assistant_conflict(1, "answer A".into(), "the session has moved on".into(), now);
         assert!(!a.assistant.confirming(), "no question over a draft");
-        assert_eq!(a.assistant.draft.text, "answer B", "B's draft is intact");
+        assert_eq!(a.assistant.reply_text(), "answer B", "B's draft is intact");
         let lines = lines_of(&a, 120, 40);
-        assert!(lines.last().unwrap().contains("to two · enter send"));
+        assert!(foot_of(&lines).contains("enter send · shift+enter new line"));
         row_with(&lines, "not sent: one has moved on");
         // Enter sends B, as typed, not A.
         assert_eq!(send_held(&mut a), answer(2, "answer B"));
         // Then the cursor is back on A, and only its own keys and `y` send it.
         assert_eq!(a.assistant.card_id(), Some(1));
         later(&mut a, KeyCode::Tab);
-        assert_eq!(a.assistant.draft.text, "answer A");
+        assert_eq!(a.assistant.reply_text(), "answer A");
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         // A pending question is never replaced by a second one: the first is kept.
         a.assistant_conflict(2, "answer B".into(), "couldn't check".into(), now);
@@ -2879,7 +2900,7 @@ mod assistant {
         // (Enter on a project opens its page, with the words back on their decision.)
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
         later(&mut a, KeyCode::Tab);
-        assert_eq!(a.assistant.draft.text, "answer A");
+        assert_eq!(a.assistant.reply_text(), "answer A");
         press(&mut a, KeyCode::Esc);
         assert_eq!(ch(&mut a, 'y'), Action::None);
         assert!(held_out(&mut a).is_empty());
@@ -2933,7 +2954,7 @@ mod assistant {
         }
         assert_eq!(a.input, before, "typing the reply left the draft alone");
         press(&mut a, KeyCode::Esc);
-        press(&mut a, KeyCode::Esc);
+        a.assistant_interrupt(now);
         // Sending and cancelling a note ("w") leave it alone too.
         ch(&mut a, 'r');
         ch(&mut a, 'x');
@@ -2978,23 +2999,18 @@ mod assistant {
         load(&mut a, ov, vec![]);
         ctrl_n(&mut a);
         assert_eq!(a.mode, ViewMode::Assistant);
-        // A reply being typed on the page: the first ctrl+c clears it, the second ends it.
+        // A reply being typed on the page: ctrl+c clears it and ends the writing.
         press(&mut a, KeyCode::Enter);
         ch(&mut a, 'r');
         for c in "my reply".chars() {
             ch(&mut a, c);
         }
         assert_eq!(ctrl_c(&mut a), Action::None);
-        assert!(a.assistant.draft.is_empty());
-        assert!(
-            a.assistant.writing(),
-            "still replying, with the line cleared"
-        );
-        assert_eq!(a.input, before, "the list's draft is untouched");
-        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(a.assistant.reply_text().is_empty());
         assert!(!a.assistant.writing());
+        assert_eq!(a.input, before, "the list's draft is untouched");
         assert_eq!(a.mode, ViewMode::Assistant);
-        // On a card: the typed reply goes first, then the writing ends, then nothing is left.
+        // The same on a card.
         press(&mut a, KeyCode::Right);
         assert!(a.assistant.card_open());
         ch(&mut a, 'r');
@@ -3002,8 +3018,7 @@ mod assistant {
             ch(&mut a, c);
         }
         assert_eq!(ctrl_c(&mut a), Action::None);
-        assert!(a.assistant.draft.is_empty() && a.assistant.card_open());
-        assert_eq!(ctrl_c(&mut a), Action::None);
+        assert!(a.assistant.reply_text().is_empty() && a.assistant.card_open());
         assert_eq!(a.input, before);
         // Nothing typed: ctrl+c asks for a second press, which quits.
         assert_eq!(ctrl_c(&mut a), Action::None);
@@ -3139,7 +3154,7 @@ mod assistant {
         type_text(&mut a, "west");
         a.handle_mouse(ScrollUp, nothing, now);
         assert_eq!(a.assistant.card_id(), Some(2));
-        assert_eq!(a.assistant.draft.text, "west");
+        assert_eq!(a.assistant.reply_text(), "west");
         assert_eq!(
             a.selected, sel_before,
             "the hidden list's cursor did not move"
@@ -3506,25 +3521,18 @@ mod assistant {
             head.contains("question · shadow · normal · waiting 12m"),
             "kind, level, care and how long it has waited on the header: {head}"
         );
-        let needs = row_with(&lines, "Needs you   Deploy runs migration 0042");
-        assert!(lines[needs].contains("OK to run it?"));
-        let answers = &lines[row_with(&lines, "1  Run it now")];
-        assert!(
-            answers.contains("2  Hold until Monday")
-                && answers.contains("3  Deploy without the purge"),
-            "the answers sit on one row when they fit: {answers}"
-        );
+        let needs = row_with(&lines, "OK to run it?");
+        let answers = row_with(&lines, "1  Run it now");
+        assert!(lines[answers + 1].contains("2  Hold until Monday"));
+        assert!(lines[answers + 2].contains("3  Deploy without the purge"));
         let more = row_with(&lines, " ── more ──");
         let here = row_with(
             &lines,
-            "Why it's here: the session stopped on a question for you.",
+            " Here        The session stopped on a question for you.",
         );
-        let why = row_with(&lines, "Why I left it to you: deletes data (always asked)");
+        let why = row_with(&lines, " Yours       Deletes data (always asked).");
         assert!(needs < more && more < here && here < why);
-        assert!(
-            lines.join("\n").contains("❯"),
-            "the reply line is on screen"
-        );
+
         // The list is not drawn behind the card.
         assert!(!lines.join("\n").contains("Projects"));
     }
@@ -3535,7 +3543,7 @@ mod assistant {
             (
                 "question",
                 "question",
-                "I'd do      No suggestion: this one is yours to pick.",
+                "No pick     This one is yours to pick.",
                 "the session stopped on a question for you.",
             ),
             (
@@ -3548,33 +3556,33 @@ mod assistant {
                 // Its question names a deploy: no lean, however safe the rule.
                 "offer",
                 "offer",
-                "I'd do      No suggestion: a deploy is yours to decide.",
+                "No pick     A deploy is yours to decide.",
                 "the session stopped on an offer.",
             ),
             (
                 // Asking: a question, whatever stopped it.
                 "loose_ends",
                 "question",
-                "I'd do      No suggestion: this one is yours to pick.",
+                "No pick     This one is yours to pick.",
                 "the session stopped on a question for you.",
             ),
             (
                 "waiting",
                 "waiting",
                 // Without the session's words, what it waits on isn't guessed.
-                "I'd do      No suggestion: tell it to carry on once that is done.",
+                "No pick     Tell it to carry on once that is done.",
                 "the session is waiting for something and has no way to hear about it.",
             ),
             (
                 "silent_end",
                 "stopped partway",
-                "I'd do      No suggestion: a deploy is yours to decide.",
+                "No pick     A deploy is yours to decide.",
                 "the session stopped after an error, with work left.",
             ),
             (
                 "buried_ask",
                 "asked earlier",
-                "I'd do      No suggestion: it kept working without your answer.",
+                "No pick     It kept working without your answer.",
                 "it asked you something and didn't wait for the answer.",
             ),
         ] {
@@ -3590,7 +3598,11 @@ mod assistant {
             );
             assert!(text.contains(lean), "{stall}: {text}");
             assert!(
-                text.contains(&format!("Why it's here: {why}")),
+                text.contains(&format!(
+                    " Here        {}{}",
+                    why[..1].to_uppercase(),
+                    &why[1..]
+                )),
                 "{stall}: {text}"
             );
             for gone in ["If you don't answer", "If you leave it", "What you can do"] {
@@ -3609,27 +3621,28 @@ mod assistant {
         };
         let text = open("would_reply", json!("Deploy without the purge"));
         assert!(
-            text.contains("I'd say     \"Deploy without the purge\""),
-            "{text}"
-        );
-        assert!(
-            text.contains("3  Deploy without the purge  ← I'd pick"),
+            text.contains("I'd say     3  Deploy without the purge"),
             "{text}"
         );
         // Held, with nothing of the owner's under it, on a deploy: no guess at all.
         let text = open("would_hold", json!("Hold until Monday"));
-        assert!(text.contains("No suggestion: "), "{text}");
-        assert!(!text.contains("← my") && !text.contains("← I'd"), "{text}");
+        assert!(text.contains("No pick   "), "{text}");
+        assert!(!text.contains("My guess"), "{text}");
         let text = open("would_reply", json!("Ask the DBA first"));
-        assert!(text.contains("I'd say     \"Ask the DBA first\""), "{text}");
         // Not one of the answers: first among them, the others after it.
-        assert!(
-            text.contains("1  Ask the DBA first  ← I'd pick      2  Run it now"),
-            "{text}"
-        );
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("I'd say     1  Ask the DBA first"))
+            .expect("first");
+        assert!(lines[at + 1].contains("2  Run it now"), "{text}");
         // A shadow item with no reply, and an item that only waits for you, say nothing of it.
-        assert!(!open("would_hold", Value::Null).contains("I'd say"));
-        assert!(!open("held", json!("never shown")).contains("I'd say"));
+        for text in [
+            open("would_hold", Value::Null),
+            open("held", json!("never shown")),
+        ] {
+            assert!(text.contains(" No pick     "), "{text}");
+        }
     }
 
     #[test]
@@ -3654,12 +3667,12 @@ mod assistant {
         };
         let held = card("held", "shadow", Value::Null);
         assert!(held[row_with(&held, "shop-app · checkout-v2")].contains("waiting 12m"));
-        row_with(&held, "Why I left it to you: deletes data (always asked).");
+        row_with(&held, " Yours       Deletes data (always asked).");
         let would = card("would_reply", "shadow", json!("Run it now"));
         assert!(would[row_with(&would, "shop-app · checkout-v2")].contains("waiting 12m"));
         // The judge's reason is the why-line, not said again in Notes.
-        row_with(&would, "Why: deletes data (always asked).");
-        assert!(!would.join("\n").contains("Why I'd say that"));
+        row_with(&would, " Why         Deletes data (always asked).");
+        assert_eq!(would.join("\n").matches("Deletes data").count(), 1);
         // An answered item: what it was asked, what it answered and why; no answers to pick.
         let sent = card("handled", "safe", json!("Run it now"));
         assert!(sent[row_with(&sent, "shop-app · checkout-v2")].contains("answered 12m ago"));
@@ -3668,7 +3681,7 @@ mod assistant {
             sent[row_with(&sent, "I answered")].trim(),
             "I answered  \"Run it now\""
         );
-        row_with(&sent, "Why I answered: deletes data (always asked).");
+        row_with(&sent, " Why         Deletes data (always asked).");
         let text = sent.join("\n");
         assert!(!text.contains("1  Run it now"), "{text}");
     }
@@ -3677,28 +3690,22 @@ mod assistant {
     fn number_key_fills_but_does_not_send() {
         let mut a = card_app();
         assert_eq!(ch(&mut a, '2'), Action::None);
-        assert_eq!(a.assistant.draft.text, "Hold until Monday");
-        assert!(a.input.is_empty(), "the list prompt is not the reply line");
-        assert!(screen(&a, 120, 34).contains("❯ Hold until Monday"));
-        // The number started the writing: the next key is text.
-        assert!(a.assistant.writing());
-        ch(&mut a, '!');
-        assert_eq!(a.assistant.draft.text, "Hold until Monday!");
-        // Back to reading, a number doesn't swap what was edited.
-        press(&mut a, KeyCode::Esc);
-        assert_eq!(ch(&mut a, '3'), Action::None);
-        assert_eq!(a.assistant.draft.text, "Hold until Monday!");
-        // Only enter sends (the first goes back to writing).
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.reply_text(), "Hold until Monday");
+        assert!(a.input.is_empty(), "the list prompt takes nothing");
+        assert!(screen(&a, 120, 34).contains("✓  Hold until Monday"));
+        // Only enter sends.
+        assert!(!a.assistant.writing());
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+        assert!(a.assistant.confirming(), "a deploy is asked first");
         assert_eq!(
-            press(&mut a, KeyCode::Enter),
+            send_yes(&mut a),
             Action::AssistantAnswer {
                 id: 1,
-                text: "Hold until Monday!".into(),
+                text: "Hold until Monday".into(),
                 force: false
             }
         );
-        assert!(a.assistant.draft.is_empty());
+        assert!(a.assistant.reply_text().is_empty());
     }
 
     #[test]
@@ -3706,7 +3713,10 @@ mod assistant {
         let mut a = card_app();
         // Reading: a letter that is no command, or a number with no answer, does nothing.
         type_text(&mut a, "7zq");
-        assert!(a.assistant.draft.is_empty(), "nothing typed goes anywhere");
+        assert!(
+            a.assistant.reply_text().is_empty(),
+            "nothing typed goes anywhere"
+        );
         let st = a.status_now(Instant::now()).expect("a hint");
         assert!(
             !st.error && st.text == "press space to write",
@@ -3717,9 +3727,9 @@ mod assistant {
         assert_eq!(ch(&mut a, ' '), Action::None);
         assert!(a.assistant.writing());
         type_text(&mut a, "ok, 2 it is");
-        assert_eq!(a.assistant.draft.text, "ok, 2 it is");
+        assert_eq!(a.assistant.reply_text(), "ok, 2 it is");
         assert_eq!(
-            press(&mut a, KeyCode::Enter),
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "ok, 2 it is".into(),
@@ -3732,22 +3742,23 @@ mod assistant {
     fn enter_sends_typed_text_over_suggestion() {
         let mut a = card_app();
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "Run it now");
-        // Typing after a suggestion edits it: what is on the line is what is sent.
-        type_text(&mut a, ", but not on Friday");
+        assert_eq!(a.assistant.reply_text(), "Run it now");
+        // The owner's own words go in place of a tick.
+        ch(&mut a, ' ');
+        type_text(&mut a, "Run it now, but not on Friday");
         assert_eq!(
-            press(&mut a, KeyCode::Enter),
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Run it now, but not on Friday".into(),
                 force: false
             }
         );
-        // An empty line sends nothing and says so.
+        // Nothing written sends nothing and says so.
         let mut a = card_app();
         ch(&mut a, ' ');
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.status_now(Instant::now()).is_some_and(|s| s.error));
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+        assert!(!a.assistant.writing() && held_out(&mut a).is_empty());
     }
 
     #[test]
@@ -3792,28 +3803,35 @@ mod assistant {
         type_text(&mut a, "hold it");
         assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
         assert_eq!(
-            a.assistant.draft.text, "hold it",
-            "the first esc stops writing and keeps the line"
+            a.assistant.reply_text(),
+            "hold it",
+            "the first esc stops writing and keeps the words"
         );
         assert!(!a.assistant.writing());
         assert!(
             screen(&a, 120, 34).contains("OK to run it?"),
             "and the card stays open"
         );
-        // Reading again: letters are commands, and the kept line is not touched.
+        // Reading again: letters are commands, and the kept words are not touched.
         ch(&mut a, 'z');
-        assert_eq!(a.assistant.draft.text, "hold it");
+        assert_eq!(a.assistant.reply_text(), "hold it");
+        // The next says they were not sent, and one more leaves; they stay with the decision.
+        press(&mut a, KeyCode::Esc);
+        assert!(a.assistant.card_open());
+        assert!(foot_of(&lines_of(&a, 120, 34))
+            .contains("your words here are not sent: enter sends them"));
         press(&mut a, KeyCode::Esc);
         let text = screen(&a, 120, 34);
         assert!(
             a.assistant.on_page() && text.contains(" Decisions"),
-            "the second esc leaves: {text}"
+            "the third esc leaves: {text}"
         );
+        assert!(text.contains("You say    hold it"), "{text}");
         assert_eq!(a.mode, ViewMode::Assistant);
     }
 
     #[test]
-    fn narrow_terminal_wraps_question_and_keeps_reply_line() {
+    fn narrow_terminal_wraps_question_and_answers() {
         let mut a = card_app();
         ch(&mut a, '2');
         let lines = lines_of(&a, 60, 30);
@@ -3831,13 +3849,9 @@ mod assistant {
             answers.len() >= 2,
             "three answers need more rows at 60: {answers:?}"
         );
-        // The reply line stays at the bottom: only its rule and the footer are under it.
-        let reply = row_with(&lines, "❯ Hold until Monday");
-        assert_eq!(reply, lines.len() - 3, "{lines:#?}");
-        assert!(lines
-            .iter()
-            .take(reply)
-            .any(|l| l.starts_with(" Needs you ")));
+        row_with(&lines, "✓  Hold until Monday");
+        // What it needs is on two lines at most: the message under it has all of it.
+        assert!(lines[first + 3].starts_with(" Going on "), "{lines:#?}");
     }
 
     #[test]
@@ -4104,7 +4118,7 @@ mod assistant {
         ch(&mut a, ' ');
         type_text(&mut a, "so");
         assert_eq!(ch(&mut a, 't'), Action::None);
-        assert_eq!(a.assistant.draft.text, "sot");
+        assert_eq!(a.assistant.reply_text(), "sot");
     }
 
     #[test]
@@ -4120,7 +4134,7 @@ mod assistant {
             assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(5), "{kind}");
             assert_eq!(ch(&mut a, 'w'), Action::None);
             assert!(
-                screen(&a, 140, 34).contains("what was wrong with shop-app · checkout-v2"),
+                screen(&a, 140, 34).contains("what was wrong? (optional)"),
                 "w asks what was wrong"
             );
             type_text(&mut a, "wrong region");
@@ -4149,7 +4163,7 @@ mod assistant {
             assert_eq!(ch(a, 'u'), Action::None);
             assert_eq!(ch(a, 'w'), Action::None);
             assert_eq!(ch(a, 'k'), Action::None);
-            assert!(a.assistant.draft.is_empty(), "neither run nor typed");
+            assert!(a.assistant.reply_text().is_empty(), "neither run nor typed");
             assert!(!a.assistant.writing());
         }
     }
@@ -4175,7 +4189,7 @@ mod assistant {
             "{text}"
         );
         assert_eq!(ch(&mut shadow, 'u'), Action::None);
-        shadow.assistant.draft.clear();
+        shadow.assistant.typing_mut().clear();
         assert_eq!(ch(&mut shadow, 'k'), Action::AssistantConfirm(1));
         assert_eq!(ch(&mut shadow, 'w'), Action::None);
         type_text(&mut shadow, "A is cheaper");
@@ -4231,32 +4245,32 @@ mod assistant {
         let now = Instant::now();
         ch(&mut a, '1');
         // "Run it now" says yes to a deploy: asked first.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        let Action::AssistantAnswer { id, text, force } = ch(&mut a, 'y') else {
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+        let Action::AssistantAnswer { id, text, force } = send_yes(&mut a) else {
             panic!("y sends");
         };
         assert!(!force);
-        // The card closed; the words are back on the decision, and asked about on its card.
+        // The words are back on the decision, and asked about when they go again.
         a.assistant_conflict(id, text.clone(), "the session has moved on".into(), now);
         assert!(!a.assistant.confirming() && !a.assistant.card_open());
-        assert!(screen(&a, 140, 34).contains(&format!("tab to say again: {text}")));
+        assert!(screen(&a, 140, 34).contains("tab your answers again"));
         press(&mut a, KeyCode::Right);
-        assert!(a.assistant.card_open());
-        a.assistant_conflict(id, text.clone(), "the session has moved on".into(), now);
+        later(&mut a, KeyCode::Tab);
+        later(&mut a, KeyCode::Enter);
         assert!(a.assistant.confirming());
         let screen_text = screen(&a, 140, 34);
         assert!(
             screen_text.contains("y send · n cancel")
-                && screen_text.contains("the session has moved on"),
+                && screen_text.contains("checkout-v2 has moved on"),
             "{screen_text}"
         );
-        assert!(screen_text.contains("OK to run it?"), "on the card");
+        assert!(screen_text.contains("OK to run it?"), "what it is about");
         // Enter never confirms; neither do other keys.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(ch(&mut a, '2'), Action::None);
         assert!(a.assistant.confirming());
         assert_eq!(
-            ch(&mut a, 'y'),
+            send_yes(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text,
@@ -4264,25 +4278,22 @@ mod assistant {
             }
         );
         assert!(!a.assistant.confirming());
-        // `n` and esc cancel, and the card stays open.
-        let mut a = card_app();
+        // `n` and esc cancel, and the answer stays.
         for key in [KeyCode::Char('n'), KeyCode::Esc] {
-            a.assistant_conflict(
-                1,
-                "Run it now".into(),
-                "the session has moved on".into(),
-                now,
-            );
+            let mut a = card_app();
+            let why = "the session has moved on".to_owned();
+            a.assistant_conflict(1, "Run it now".into(), why, now);
+            later(&mut a, KeyCode::Tab);
+            later(&mut a, KeyCode::Enter);
             assert!(a.assistant.confirming());
             assert_eq!(press(&mut a, key), Action::None);
             assert!(!a.assistant.confirming());
             assert!(screen(&a, 140, 34).contains("OK to run it?"), "{key:?}");
-            assert_eq!(a.assistant.draft.text, "Run it now");
-            a.assistant_interrupt(now);
+            assert_eq!(a.assistant.reply_text(), "Run it now");
         }
-        // A reply being typed on the card is never taken over by a late question (the card is
-        // still writing, from the reply given back).
-        assert!(a.assistant.writing());
+        let mut a = card_app();
+        // A reply being typed on the card is never taken over by a late question (it is on the card).
+        ch(&mut a, ' ');
         type_text(&mut a, "something else");
         a.assistant_conflict(
             1,
@@ -4291,7 +4302,7 @@ mod assistant {
             now,
         );
         assert!(!a.assistant.confirming());
-        assert_eq!(a.assistant.draft.text, "something else");
+        assert_eq!(a.assistant.reply_text(), "something else");
         assert!(a
             .status_now(now)
             .is_some_and(|s| s.error && s.text.contains("checkout-v2 has moved on")));
@@ -4301,30 +4312,32 @@ mod assistant {
     fn the_cards_footer_lists_its_keys() {
         let a = card_app();
         let lines = lines_of(&a, 140, 34);
-        let foot = lines.last().unwrap();
+        let foot = foot_of(&lines);
         assert_eq!(
             foot.trim(),
-            "1-3 pick · space write · → open · t take over · x off the list · ← back"
+            "1-3 pick · space write · → open · t take over · x off the list · ← back · ? keys"
         );
-        let hint = &lines[row_with(&lines, "❯")];
-        assert_eq!(hint.trim(), "❯ space to write · 1-3 to pick an answer");
     }
 
     #[test]
     fn up_and_down_move_within_a_multi_line_reply_in_the_mode() {
-        // `r` on the page, and the card's reply line: the arrows act on the reply, not on the
+        // `r` on the page, and `space` on the card: the arrows act on the reply, not on the
         // list prompt (which is empty and untouched).
         let mut list = paged(mode_app());
         ch(&mut list, 'r');
         let mut card = card_app();
         ch(&mut card, ' ');
         for a in [&mut list, &mut card] {
-            a.assistant.draft.set("one\ntwo");
-            assert_eq!(a.assistant.draft.cursor, 7);
+            a.assistant.typing_mut().set("one\ntwo");
+            assert_eq!(a.assistant.typing_mut().cursor, 7);
             press(a, KeyCode::Up);
-            assert_eq!(a.assistant.draft.cursor, 3, "up went to the first line");
+            assert_eq!(
+                a.assistant.typing_mut().cursor,
+                3,
+                "up went to the first line"
+            );
             press(a, KeyCode::Down);
-            assert_eq!(a.assistant.draft.cursor, 7, "and down to the second");
+            assert_eq!(a.assistant.typing_mut().cursor, 7, "and down to the second");
             assert!(a.input.is_empty() && a.input.cursor == 0);
         }
     }
@@ -4344,9 +4357,13 @@ mod assistant {
             },
         ] {
             type_text(&mut a, "see");
-            let (draft, input) = (a.assistant.draft.clone(), a.input.clone());
+            let (draft, input) = (a.assistant.typing_mut().clone(), a.input.clone());
             a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
-            assert_eq!(a.assistant.draft, draft, "no [Image #n] in the reply");
+            assert_eq!(
+                *a.assistant.typing_mut(),
+                draft,
+                "no [Image #n] in the reply"
+            );
             assert_eq!(a.input, input, "none in the list prompt either");
             let st = a.status_now(Instant::now()).expect("said why");
             assert!(st.error && st.text.contains("image"), "{}", st.text);
@@ -4357,7 +4374,7 @@ mod assistant {
     fn pasted_text_goes_into_the_cards_reply_line() {
         let mut a = card_app();
         a.paste("use region B", Instant::now());
-        assert_eq!(a.assistant.draft.text, "use region B");
+        assert_eq!(a.assistant.reply_text(), "use region B");
         assert!(a.input.is_empty());
     }
 
@@ -4368,7 +4385,7 @@ mod assistant {
         type_text(&mut a, "half a reply");
         ctrl_s(&mut a);
         assert_eq!(a.mode, ViewMode::State);
-        assert!(a.assistant.draft.is_empty());
+        assert!(a.assistant.reply_text().is_empty());
         ctrl_n(&mut a);
         let text = screen(&a, 120, 34);
         assert!(
@@ -4436,14 +4453,15 @@ mod assistant {
         assert!(screen(&a, 120, 34).contains("OK to run it?"), "on the card");
         ch(&mut a, ' ');
         type_text(&mut a, "hello there");
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(
-            a.assistant.draft.text, "hello there",
+            a.assistant.reply_text(),
+            "hello there",
             "the words are still there"
         );
         let st = a.status_now(Instant::now()).expect("said why");
         assert!(
-            st.error && st.text.contains("already resolved"),
+            st.error && st.text.contains("no longer open, nothing sent"),
             "{}",
             st.text
         );
@@ -4461,16 +4479,16 @@ mod assistant {
             v["resolution"] = json!("answered");
         });
         load(&mut a, overview(vec![], vec![], vec![done]), vec![]);
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert_eq!(a.assistant.draft.text, "use region B");
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.reply_text(), "use region B");
         assert!(a.status_now(now).is_some_and(|s| s.error));
         // Or gone from the lists altogether.
         let mut a = card_app();
         ch(&mut a, ' ');
         type_text(&mut a, "use region B");
         load(&mut a, overview(vec![], vec![], vec![]), vec![]);
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert_eq!(a.assistant.draft.text, "use region B");
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.reply_text(), "use region B");
         assert!(a.status_now(now).is_some_and(|s| s.error));
     }
 
@@ -4495,20 +4513,22 @@ mod assistant {
         let msg = answer_failed(1, "Run it now".into(), false, &refused(409, moved));
         assert!(matches!(msg, Msg::AssistantConflict { .. }));
 
-        // On the card the words return to the reply line...
+        // On the card the words are back, for `tab`...
         let mut a = card_app();
         // (It closed when it was sent; opened again by the time the refusal lands.)
         ch(&mut a, '1');
-        press(&mut a, KeyCode::Enter);
-        assert!(matches!(ch(&mut a, 'y'), Action::AssistantAnswer { .. }));
-        assert!(a.assistant.draft.is_empty() && a.assistant.on_page());
+        later(&mut a, KeyCode::Enter);
+        assert!(matches!(send_yes(&mut a), Action::AssistantAnswer { .. }));
+        assert!(a.assistant.reply_text().is_empty() && a.assistant.on_page());
         let mut a = card_app();
         a.assistant_restore(1, "Run it now".into(), "why".into(), false, Instant::now());
-        assert_eq!(a.assistant.draft.text, "Run it now");
-        assert!(screen(&a, 120, 34).contains("❯ Run it now"));
+        assert!(a.assistant.reply_text().is_empty());
+        assert!(screen(&a, 120, 34).contains("You said    Run it now"));
+        ch(&mut a, ' ');
+        assert_eq!(a.assistant.reply_text(), "Run it now");
         // ...unless something else is typed by then, or another card is open.
         a.assistant_restore(1, "late".into(), "why".into(), false, Instant::now());
-        assert_eq!(a.assistant.draft.text, "Run it now", "typed text wins");
+        assert_eq!(a.assistant.reply_text(), "Run it now", "typed text wins");
         let mut other = card_app();
         other.assistant_restore(
             2,
@@ -4517,14 +4537,14 @@ mod assistant {
             false,
             Instant::now(),
         );
-        assert!(other.assistant.draft.is_empty());
+        assert!(other.assistant.reply_text().is_empty());
 
         // On the page they are back on their decision, and go again from there.
         let mut a = paged(mode_app());
         ch(&mut a, 'r');
         type_text(&mut a, "use region B");
         assert_eq!(send_held(&mut a), answer(1, "use region B"));
-        assert!(!a.assistant.composing() && a.assistant.draft.is_empty());
+        assert!(!a.assistant.writing() && a.assistant.reply_text().is_empty());
         a.assistant_restore(
             1,
             "use region B".into(),
@@ -4533,9 +4553,9 @@ mod assistant {
             Instant::now(),
         );
         later(&mut a, KeyCode::Tab);
-        assert_eq!(a.assistant.draft.text, "use region B");
+        assert_eq!(a.assistant.reply_text(), "use region B");
         let text = screen(&a, 120, 30);
-        assert!(text.contains("❯ use region B"), "{text}");
+        assert!(text.contains("You say    use region B"), "{text}");
         assert!(
             text.contains("not sent: can't reach the fleet server"),
             "{text}"
@@ -4568,28 +4588,32 @@ mod assistant {
             "{}",
             st.text
         );
-        // For the card's own item it asks, and the question shows the words it would send.
+        // For the card's own item it waits there, and `enter` asks about the words it would send.
         a.assistant_conflict(
             1,
             "Run it now".into(),
             "the session has moved on".into(),
             now,
         );
+        assert!(!a.assistant.confirming());
+        later(&mut a, KeyCode::Tab);
+        later(&mut a, KeyCode::Enter);
         assert!(a.assistant.confirming());
         let lines = lines_of(&a, 160, 34);
-        let foot = lines.last().unwrap();
+        let foot = foot_of(&lines);
         assert!(foot.contains("y send · n cancel"), "{foot}");
-        assert!(lines[row_with(&lines, "❯")].contains("❯ Run it now"));
-        // A long answer is cut to fit the input line, the question still readable.
+        row_with(&lines, "You say    Run it now");
+        // A long answer is all there to read, over the question.
         ch(&mut a, 'n');
         a.assistant_interrupt(now);
         let long = "x".repeat(300);
         a.assistant_conflict(1, long, "the session has moved on".into(), now);
+        later(&mut a, KeyCode::Tab);
+        later(&mut a, KeyCode::Enter);
         let lines = lines_of(&a, 160, 34);
-        let input = &lines[row_with(&lines, "❯")];
-        assert!(input.contains('…'), "{input}");
-        assert!(input.chars().count() <= 160);
-        assert!(lines.last().unwrap().contains("y send · n cancel"));
+        let text = lines.join("").replace("exp", "");
+        assert_eq!(text.matches('x').count(), 300, "{text}");
+        assert!(foot_of(&lines).contains("y send · n cancel"));
     }
 
     /// The card opened on a short terminal, with a long history under it.
@@ -4619,7 +4643,7 @@ mod assistant {
     }
 
     #[test]
-    fn page_keys_scroll_the_card_and_the_reply_line_stays_put() {
+    fn page_keys_scroll_the_card() {
         let mut a = tall_card();
         let top = lines_of(&a, 60, 17);
         assert!(top.iter().any(|l| l.contains("shop-app · checkout-v2")));
@@ -4641,22 +4665,17 @@ mod assistant {
             .any(|l| l.contains("▸") && l.contains("history line 0")));
         press(&mut a, KeyCode::PageDown);
         assert_eq!(lines_of(&a, 60, 17), end);
-        // The reply line (and its rule and footer) are where they were.
-        assert_eq!(row_with(&end, "❯"), row_with(&top, "❯"));
-        assert_eq!(row_with(&end, "❯"), end.len() - 3);
+
         // PageUp comes back to the top.
         for _ in 0..7 {
             press(&mut a, KeyCode::PageUp);
         }
         assert_eq!(lines_of(&a, 60, 17), top);
-        // A single row at a time with the arrows; a typed reply is untouched by it.
-        ch(&mut a, ' ');
-        type_text(&mut a, "hold");
+        // A single row at a time with the arrows.
         press(&mut a, KeyCode::Down);
         assert_eq!(a.assistant.card_scroll(), 1);
         press(&mut a, KeyCode::Up);
         assert_eq!(a.assistant.card_scroll(), 0);
-        assert_eq!(a.assistant.draft.text, "hold");
     }
 
     #[test]
@@ -4686,10 +4705,10 @@ mod assistant {
         ch(&mut a, 'r');
         ch(&mut a, 'a');
         press(&mut a, KeyCode::Backspace);
-        assert!(a.assistant.draft.is_empty());
+        assert!(a.assistant.reply_text().is_empty());
         // `o` is text while writing.
         ch(&mut a, 'o');
-        assert_eq!(a.assistant.draft.text, "o");
+        assert_eq!(a.assistant.reply_text(), "o");
         press(&mut a, KeyCode::Backspace);
         // The first esc ends the writing; the card stays.
         assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
@@ -4726,50 +4745,50 @@ mod assistant {
             "the decision"
         );
         assert_eq!(
-            lines.last().unwrap().trim(),
-            "to checkout-v2 · enter send · esc don't send"
+            foot_of(&lines).trim(),
+            "enter/esc stop writing · shift+enter new line"
         );
-        // Letters are text now; the ❯ is lavender while writing.
+        // Letters are text now, under the decision.
         type_text(&mut a, "take the backup first");
-        assert_eq!(a.assistant.draft.text, "take the backup first");
-        let buf = rendered(&a, 120, 30);
-        assert_eq!(fg_at(&buf, "❯ take").0, Color::Rgb(0xb1, 0xb9, 0xf9));
+        assert_eq!(a.assistant.reply_text(), "take the backup first");
+        row_with(&lines_of(&a, 120, 30), "You say    take the backup first");
         assert_eq!(send_held(&mut a), answer(1, "take the backup first"));
     }
 
     #[test]
-    fn enter_opens_the_card_for_reading_with_a_grey_prompt() {
+    fn enter_opens_the_card_for_reading() {
         let mut a = card_app();
         assert!(a.assistant.card_open() && !a.assistant.writing());
-        let buf = rendered(&a, 120, 34);
-        assert_eq!(fg_at(&buf, "❯ space").0, Color::Rgb(0x99, 0x99, 0x99));
+
         // `t` takes over rather than typing.
         assert!(matches!(
             ch(&mut a, 't'),
             Action::AssistantDriving { on: true, .. }
         ));
-        assert!(a.assistant.draft.is_empty());
+        assert!(a.assistant.reply_text().is_empty());
     }
 
     #[test]
-    fn a_picked_answer_is_bold_lavender_and_the_others_grey() {
+    fn a_picked_answer_has_the_tick_and_the_others_words_are_grey() {
         let mut a = card_app();
         let buf = rendered(&a, 120, 34);
         assert_eq!(fg_at(&buf, "2  Hold").0, Color::Rgb(0xb1, 0xb9, 0xf9));
         ch(&mut a, '2');
         let buf = rendered(&a, 120, 34);
-        let (x, y) = find(&buf, "2  Hold until Monday");
+        let (x, y) = find(&buf, "✓  Hold until Monday");
+        // The tick and what goes out in the text's colour, and only those are bold.
         for dx in [0, 3] {
             let c = &buf[(x + dx, y)];
-            assert_eq!(c.fg, Color::Rgb(0xb1, 0xb9, 0xf9));
+            assert_eq!(c.fg, Color::Reset);
             assert!(c.modifier.contains(Modifier::BOLD));
         }
-        assert_eq!(fg_at(&buf, "1  Run").0, Color::Rgb(0x99, 0x99, 0x99));
+        // The others can still be picked: their numbers keep the keys' colour.
+        assert_eq!(fg_at(&buf, "1  Run").0, Color::Rgb(0xb1, 0xb9, 0xf9));
         assert_eq!(fg_at(&buf, "Run it now").0, Color::Rgb(0x99, 0x99, 0x99));
         let lines = lines_of(&a, 120, 34);
         assert_eq!(
-            lines.last().unwrap().trim(),
-            "writing to shop-app · checkout-v2 · enter send · esc stop writing"
+            foot_of(&lines).trim(),
+            "enter send · 1-3 pick another · space write · esc clear · → open · t take over · ← back · ? keys"
         );
     }
 
@@ -4777,17 +4796,14 @@ mod assistant {
     fn a_sent_reply_card_offers_review_keys_and_no_picks() {
         let mut a = sent_card("handled", "safe");
         let lines = lines_of(&a, 140, 34);
+
         assert_eq!(
-            lines[row_with(&lines, "❯")].trim(),
-            "❯ tab to keep it · u to undo · w that was wrong · space to write a follow-up"
-        );
-        assert_eq!(
-            lines.last().unwrap().trim(),
-            "tab keep · u undo · w wrong · space write · → open · t take over · ← back"
+            foot_of(&lines).trim(),
+            "tab keep · u undo · w wrong · space write · → open · t take over · ← back · ? keys"
         );
         // A number picks nothing on an answered item.
         ch(&mut a, '1');
-        assert!(a.assistant.draft.is_empty() && !a.assistant.writing());
+        assert!(a.assistant.reply_text().is_empty() && !a.assistant.writing());
     }
 
     #[test]
@@ -4799,10 +4815,7 @@ mod assistant {
         ch(&mut a, 'w');
         let lines = lines_of(&a, 120, 30);
         row_with(&lines, "❯ Fix the typos?");
-        assert_eq!(
-            lines.last().unwrap().trim(),
-            "shop-site · seo-fixes: enter to mark it wrong · esc to cancel"
-        );
+        assert_eq!(foot_of(&lines).trim(), "enter mark it wrong · esc drop it");
     }
 
     #[test]
@@ -4811,13 +4824,17 @@ mod assistant {
         ch(&mut a, ' ');
         type_text(&mut a, "also prune the logs");
         press(&mut a, KeyCode::Esc);
-        assert_eq!(a.assistant.draft.text, "also prune the logs");
-        // `w` starts the note on an empty line; esc puts the reply back.
+        assert_eq!(a.assistant.reply_text(), "also prune the logs");
+        // `w` starts the note on a line of its own; the words stay in sight.
         ch(&mut a, 'w');
-        assert!(a.assistant.draft.is_empty(), "the note starts empty");
+        row_with(
+            &lines_of(&a, 120, 40),
+            " Note        what was wrong? (optional)",
+        );
+        row_with(&lines_of(&a, 120, 40), " You say     also prune the logs");
         type_text(&mut a, "never prune");
         press(&mut a, KeyCode::Esc);
-        assert_eq!(a.assistant.draft.text, "also prune the logs");
+        assert_eq!(a.assistant.reply_text(), "also prune the logs");
         // Enter files only the note, and the reply is back after it.
         ch(&mut a, 'w');
         type_text(&mut a, "never prune");
@@ -4828,7 +4845,7 @@ mod assistant {
                 text: Some("never prune".into())
             }
         );
-        assert_eq!(a.assistant.draft.text, "also prune the logs");
+        assert_eq!(a.assistant.reply_text(), "also prune the logs");
     }
 
     #[test]
@@ -4838,42 +4855,42 @@ mod assistant {
         type_text(&mut a, "my own words");
         press(&mut a, KeyCode::Esc);
         ch(&mut a, '2');
-        assert_eq!(a.assistant.draft.text, "my own words");
+        assert_eq!(a.assistant.reply_text(), "my own words");
         assert!(!a.assistant.writing());
         let st = a.status_now(Instant::now()).expect("a hint");
-        assert_eq!(st.text, "esc again to clear first");
+        assert_eq!(
+            st.text,
+            "it has your own words: space edits them, ctrl+c clears them"
+        );
         // A picked answer left as it was is swapped by another number.
         let mut a = card_app();
         ch(&mut a, '1');
-        press(&mut a, KeyCode::Esc);
         ch(&mut a, '2');
-        assert_eq!(a.assistant.draft.text, "Hold until Monday");
-        // Once edited, it is the owner's own.
-        let mut a = card_app();
-        ch(&mut a, '1');
-        type_text(&mut a, " today");
-        press(&mut a, KeyCode::Esc);
-        ch(&mut a, '2');
-        assert_eq!(a.assistant.draft.text, "Run it now today");
+        assert_eq!(a.assistant.reply_text(), "Hold until Monday");
+        // The words go before it, and with them gone it is back.
+        ch(&mut a, ' ');
+        assert_eq!(a.assistant.reply_text(), "Hold until Monday");
+        type_text(&mut a, "x");
+        assert_eq!(a.assistant.reply_text(), "x");
+        press(&mut a, KeyCode::Backspace);
+        assert_eq!(a.assistant.reply_text(), "Hold until Monday");
     }
 
     #[test]
-    fn enter_while_reading_goes_back_to_writing_and_the_next_enter_sends() {
+    fn enter_while_reading_sends_the_kept_words() {
         let mut a = card_app();
         ch(&mut a, ' ');
         type_text(&mut a, "hold it");
         press(&mut a, KeyCode::Esc);
         let lines = lines_of(&a, 140, 34);
         assert!(
-            lines.last().unwrap().contains("enter to keep writing"),
+            foot_of(&lines).contains("enter send · space edit · ctrl+c clear"),
             "{}",
-            lines.last().unwrap()
+            foot_of(&lines)
         );
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.writing());
-        assert_eq!(a.assistant.draft.text, "hold it");
+
         assert_eq!(
-            press(&mut a, KeyCode::Enter),
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "hold it".into(),
@@ -4883,7 +4900,7 @@ mod assistant {
         // With nothing kept, the footer doesn't offer it.
         let a = card_app();
         let lines = lines_of(&a, 140, 34);
-        assert!(!lines.last().unwrap().contains("enter to keep writing"));
+        assert!(!foot_of(&lines).contains("enter"));
     }
 
     #[test]
@@ -4900,7 +4917,7 @@ mod assistant {
         assert!(a.assistant.confirming());
         assert_eq!(ch(&mut a, 'n'), Action::None);
         assert!(!a.assistant.confirming());
-        assert_eq!(a.assistant.draft.text, "fix it");
+        assert_eq!(a.assistant.reply_text(), "fix it");
         assert!(held_out(&mut a).is_empty());
     }
 
@@ -4929,7 +4946,7 @@ mod assistant {
         to_card(&mut a);
         ch(&mut a, ' ');
         type_text(&mut a, "go");
-        assert_eq!(press(&mut a, KeyCode::Enter), answer(1, "go"));
+        assert_eq!(send_held(&mut a), answer(1, "go"));
         assert!(a.assistant.on_page(), "the card closed");
         assert!(!a.assistant.writing());
         assert_eq!(on(&a), Some(2), "the next one that needs you");
@@ -4946,14 +4963,14 @@ mod assistant {
             press(&mut a, KeyCode::Right);
             ch(&mut a, ' ');
             type_text(&mut a, "yes");
-            assert_eq!(press(&mut a, KeyCode::Enter), answer(id, "yes"));
+            assert_eq!(send_held(&mut a), answer(id, "yes"));
             assert_eq!(on(&a), Some(next));
         }
         // With no other, the cursor stays where it was.
         let mut a = card_app();
         ch(&mut a, ' ');
         type_text(&mut a, "go");
-        press(&mut a, KeyCode::Enter);
+        later(&mut a, KeyCode::Enter);
         assert!(a.assistant.on_page());
         assert_eq!(on(&a), Some(1));
     }
@@ -5005,8 +5022,9 @@ mod assistant {
         assert_eq!(a.handle_key(ctrl_v, Instant::now()), Action::PasteImage);
         a.add_image(std::path::PathBuf::from("/tmp/shot.png"), Instant::now());
         assert_eq!(
-            a.assistant.draft.text, "see",
-            "no [Image #n] in the reply line"
+            a.assistant.reply_text(),
+            "see",
+            "no [Image #n] in what is typed"
         );
         assert!(a.input.is_empty());
         let st = a.status_now(Instant::now()).expect("said why");
@@ -5090,16 +5108,14 @@ mod assistant {
         // The question in full, without the server's prefix and options summary, as what it
         // needs of the owner.
         let q = &lines[row_with(&lines, PLAN_Q)];
-        assert!(q.starts_with(" Needs you   "), "{q}");
         assert!(!q.contains("answer:") && !q.contains("· Whole"), "{q}");
         // The session's own pick is the lean, at watch a rule of thumb.
-        row_with(&lines, "I'd say     1  \"All 4 PRs\"");
         row_with(
             &lines,
-            "Why: the session's own pick. A rule of thumb: at watch I haven't read it.",
+            " Why         The session's own pick. A rule of thumb: at watch I haven't read it.",
         );
         // Numbered options, each with its description beside it, above the message.
-        let one = &lines[row_with(&lines, "1  All 4 PRs  ← I'd pick")];
+        let one = &lines[row_with(&lines, "I'd say     1  All 4 PRs ")];
         assert!(
             one.contains("Reliability first, then the whole-worktree copy"),
             "{one}"
@@ -5139,12 +5155,14 @@ mod assistant {
         // Notes in plain words.
         assert!(!text.contains("listed for you"), "{text}");
         let tall = tall.join("\n");
-        assert!(tall.contains(
-            "At watch I only list things. Raise the project to shadow (l) and I read the session \
-             before I suggest."
-        ), "{tall}");
-        assert!(tall.contains("Why it's here: the session stopped on a question for you."));
-        assert!(!tall.contains("Why I left it to you"), "{tall}");
+        for t in [
+            " Level       At watch I only list things.",
+            "             Raise the project to shadow (l) and I read the session before I suggest.",
+            " Here        The session stopped on a question for you.",
+        ] {
+            assert!(tall.contains(t), "{t}: {tall}");
+        }
+        assert!(!tall.contains(" Yours "), "{tall}");
         let buf = rendered(&a, 120, 45);
         assert_eq!(
             fg_at(&buf, "1  All 4 PRs").0,
@@ -5154,8 +5172,8 @@ mod assistant {
         // A number fills that option's label; the footer offers the three.
         assert!(screen(&a, 120, 45).contains("1-3 pick"));
         ch(&mut a, '2');
-        assert_eq!(a.assistant.draft.text, "Reliability only (PRs 1-2)");
-        assert!(a.assistant.writing());
+        assert_eq!(a.assistant.reply_text(), "Reliability only (PRs 1-2)");
+        assert!(!a.assistant.writing());
     }
 
     #[test]
@@ -5165,7 +5183,7 @@ mod assistant {
         type_text(&mut a, "mine");
         press(&mut a, KeyCode::Esc);
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "mine");
+        assert_eq!(a.assistant.reply_text(), "mine");
     }
 
     #[test]
@@ -5179,22 +5197,21 @@ mod assistant {
         let lines = lines_of(&a, 120, 45);
         let text = lines.join("\n");
         let mine = &lines[row_with(&lines, "2  Reliability only (PRs 1-2)")];
-        assert!(mine.contains("← I'd pick"), "{mine}");
-        assert_eq!(text.matches("I'd pick").count(), 1, "{text}");
+        assert!(mine.starts_with(" I'd say     2  "), "{mine}");
+        assert_eq!(text.matches("I'd say").count(), 1, "{text}");
         // One numbered list: the session's options, not the server's answers as well.
         let numbered: Vec<&String> = lines
             .iter()
             .filter(|l| {
-                let t = l.trim_start();
+                let t = l.trim_start().trim_start_matches("I'd say").trim_start();
                 t.len() > 3 && t.as_bytes()[0].is_ascii_digit() && t[1..].starts_with("  ")
             })
             .collect();
         assert_eq!(numbered.len(), 3, "the three options only: {numbered:#?}");
-        // The brief names it with its number, and says why under it.
-        let say = row_with(&lines, "I'd say     2  \"Reliability only (PRs 1-2)\"");
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: the owner asked for reliability first yesterday."
+        // And why, under them.
+        row_with(
+            &lines,
+            " Why         The owner asked for reliability first yesterday.",
         );
     }
 
@@ -5208,11 +5225,10 @@ mod assistant {
         let lines = lines_of(&a, 120, 45);
         let text = lines.join("\n");
         row_with(&lines, "·  All 4 PRs (Recommended)");
-        row_with(&lines, "1  Do PR 1 now, the rest next week  ← I'd pick");
-        row_with(&lines, "I'd say     \"Do PR 1 now, the rest next week\"");
+        row_with(&lines, "I'd say     1  Do PR 1 now, the rest next week");
         assert!(!text.contains("1  All 4"), "{text}");
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "Do PR 1 now, the rest next week");
+        assert_eq!(a.assistant.reply_text(), "Do PR 1 now, the rest next week");
     }
 
     #[test]
@@ -5223,10 +5239,7 @@ mod assistant {
         let text = screen(&a, 120, 45);
         assert!(!text.contains("The session said"), "{text}");
         // The server's question, without its `answer: ` prefix.
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         assert!(!text.contains("answer: The"), "{text}");
         // A peek for a card since closed or replaced is dropped.
         a.assistant_card_peek(2, Some(plan_peek()));
@@ -5281,7 +5294,7 @@ mod assistant {
         let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
         let lines = lines_of(&a, 160, 45);
         assert!(
-            lines.last().unwrap().contains("· l level ·"),
+            foot_of(&lines).contains("· l level ·"),
             "at watch the footer offers it"
         );
         ch(&mut a, 'l');
@@ -5337,7 +5350,7 @@ mod assistant {
         let text = screen(&a, 140, 45);
         assert!(text.contains("shadow · normal · waiting"), "{text}");
         assert!(
-            text.contains("Why it's here: the session stopped on a question"),
+            text.contains(" Here        The session stopped on a question"),
             "{text}"
         );
         assert!(!text.contains("At watch"), "{text}");
@@ -5358,10 +5371,7 @@ mod assistant {
             !text.contains("Reliability first, then"),
             "no live options: {text}"
         );
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         assert!(!text.contains("1-3 pick"), "{text}");
     }
 
@@ -5374,10 +5384,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek.clone()));
         let text = screen(&a, 120, 45);
         assert!(!text.contains("The session said"), "{text}");
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
         // An offer stall has no question to wait for: its peek is used.
         let item = plan_item(1, "held", "watch", |v| v["stall"] = json!("offer"));
         let mut a = card_app_with(vec![item], vec![], vec![]);
@@ -5406,10 +5413,7 @@ mod assistant {
         let text = lines.join("\n");
         assert!(!text.contains("FAKE-0000"), "masked: {text}");
         // The question stays the server's: no live options without the peek.
-        assert!(
-            text.contains("Needs you   The review found 3 gaps"),
-            "{text}"
-        );
+        assert!(text.contains("\n The review found 3 gaps"), "{text}");
     }
 
     #[test]
@@ -5426,14 +5430,10 @@ mod assistant {
         row_with(&lines, " When");
         row_with(&lines, "·  All 4 PRs (Recommended)");
         assert!(!lines.join("\n").contains("1  All 4"));
-        assert!(lines.last().unwrap().contains("space write ·"));
-        assert!(
-            !lines.last().unwrap().contains("pick"),
-            "{}",
-            lines.last().unwrap()
-        );
+        assert!(foot_of(&lines).contains("space write ·"));
+        assert!(!foot_of(&lines).contains("pick"), "{}", foot_of(&lines));
         ch(&mut a, '1');
-        assert!(a.assistant.draft.is_empty(), "no number to pick");
+        assert!(a.assistant.reply_text().is_empty(), "no number to pick");
         // One question, many answers: unnumbered too.
         let mut multi = plan_peek();
         multi.question.as_mut().unwrap().questions[0].multi_select = true;
@@ -5451,17 +5451,17 @@ mod assistant {
         let mut a = card_app_with(vec![item], vec![], vec![]);
         to_card(&mut a);
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "All 4 PRs");
-        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.assistant.reply_text(), "All 4 PRs");
+
         a.assistant_card_peek(1, Some(plan_peek()));
         let buf = rendered(&a, 120, 45);
         assert_eq!(
-            fg_at(&buf, "1  All 4 PRs"),
-            (Color::Rgb(0xb1, 0xb9, 0xf9), true),
+            fg_at(&buf, "✓  All 4 PRs"),
+            (Color::Reset, true),
             "the picked option stands out"
         );
         ch(&mut a, '2');
-        assert_eq!(a.assistant.draft.text, "Reliability only (PRs 1-2)");
+        assert_eq!(a.assistant.reply_text(), "Reliability only (PRs 1-2)");
     }
 
     #[test]
@@ -5469,11 +5469,11 @@ mod assistant {
         let item = plan_item(1, "held", "watch", |v| v["project"] = json!(""));
         let mut a = card_app_with(vec![item], vec![], vec![]);
         to_card(&mut a);
-        let foot = lines_of(&a, 160, 45).last().unwrap().clone();
+        let foot = foot_of(&lines_of(&a, 160, 45)).clone();
         assert!(!foot.contains("l level"), "no project to raise: {foot}");
         // Not at shadow either.
         let a = plan_card(plan_item(1, "held", "shadow", |_| {}));
-        let foot = lines_of(&a, 160, 45).last().unwrap().clone();
+        let foot = foot_of(&lines_of(&a, 160, 45)).clone();
         assert!(!foot.contains("l level"), "{foot}");
     }
 
@@ -5488,7 +5488,7 @@ mod assistant {
 
     // ---- what is open, what you can do (the Fable pass) ----
 
-    use super::super::ui::{AMBER, GREEN, GREY};
+    use super::super::ui::{GREEN, GREY};
 
     fn open_pr(number: u64, state: &str, passed: u32, failed: u32, pending: u32) -> PrInfo {
         PrInfo {
@@ -5646,11 +5646,11 @@ mod assistant {
         row_with(&lines, "❯ A nudge: the checks passed and it doesn't know.");
         let at = row_with(&lines, "s-buried · 12m");
         assert!(lines[at].contains("Export archived routes too?"));
-        assert!(lines[at + 1].contains("It asked you something, then kept working."));
+        assert!(lines[at].contains("no suggestion"));
         assert!(lines[row_with(&lines, "s-ask · 12m")].contains("Which branch for the follow-up?"));
         // What it waits on isn't guessed: named once a look at the session finds it.
         let at = row_with(&lines, "s-queue · 12m");
-        assert!(!lines[at + 1].contains("merge queue"), "{}", lines[at + 1]);
+        assert!(!lines[at].contains("merge queue"), "{}", lines[at]);
         press(&mut a, KeyCode::End);
         assert_eq!(a.assistant.card_id(), Some(4));
         a.assistant_card_peek(
@@ -5687,18 +5687,18 @@ mod assistant {
         assert!(lines[head].contains("left open · watch · normal · open 12m"));
         assert_eq!(
             lines[head + 2].trim(),
-            "Going on    The session finished, but its pull request is not merged."
+            "Left open: #412 open · checks passed"
         );
-        let pr = &lines[head + 3];
-        assert!(pr.starts_with(" Open        #412  PR number 412"), "{pr}");
+        let pr = &lines[row_with(&lines, "#412  PR number 412")];
+        assert!(pr.starts_with(" PR          #412"), "{pr}");
         assert!(pr.ends_with("open · 14 checks passed"), "{pr}");
         // In the session list's PR colours: green for open and passing.
         let buf = rendered(&a, 140, 45);
         assert_eq!(fg_at(&buf, "open · 14 checks").0, GREEN);
         assert_eq!(fg_at(&buf, "#412  PR").0, GREY);
         assert_eq!(
-            lines[head + 4].trim(),
-            "Needs you   Nothing was asked. #412 is ready and not merged."
+            lines[head + 3].trim(),
+            "Nothing was asked. #412 is ready and not merged."
         );
         assert_eq!(
             fg_at(&buf, "Nothing was asked").0,
@@ -5706,26 +5706,22 @@ mod assistant {
             "nothing needed: grey"
         );
         // A merge is never a rule of thumb.
+        assert!(lines[head + 4].is_empty());
         let lean = &lines[head + 5];
         assert!(
-            lean.starts_with(" I'd do      No suggestion: merging is yours to decide."),
+            lean.starts_with(" No pick     Merging is yours to decide."),
             "{lean}"
         );
-        assert!(lean.ends_with("1-2 pick · b look"), "{lean}");
-        let or = row_with(&lines, " Or ");
+        assert!(lean.ends_with("b look at #412"), "{lean}");
         // Its checks passed: nothing to wait for.
-        assert!(
-            lines[or].contains("1  Merge it      2  Close it"),
-            "{}",
-            lines[or]
-        );
-        assert!(text.contains("b  look at #412"), "{text}");
-        assert!(text.contains("x  take it off the list"), "{text}");
+        assert_eq!(lines[head + 6].trim(), "1  Merge it");
+        assert_eq!(lines[head + 7].trim(), "2  Close it");
         row_with(&lines, " ── more ──");
-        row_with(
+        let here = row_with(
             &lines,
-            "Why it's here: the session stopped with a pull request still open. It asked you nothing.",
+            " Here        The session stopped with a pull request still open.",
         );
+        assert_eq!(lines[here + 1].trim(), "It asked you nothing.");
         row_with(&lines, "At watch I only list things.");
         for gone in [
             "What you can do",
@@ -5736,12 +5732,8 @@ mod assistant {
             assert!(!text.contains(gone), "{gone}: {text}");
         }
         assert_eq!(
-            lines.last().unwrap().trim(),
-            "1-2 pick · space write · b open PR · → open · t take over · l level · x off the list · ← back"
-        );
-        assert_eq!(
-            lines[row_with(&lines, "❯ ")].trim(),
-            "❯ space to tell the session what to do next · 1-2 for a ready-made reply"
+            foot_of(&lines).trim(),
+            "1-2 pick · space write · b open PR · → open · t take over · l level · x off the list · ← back · ? keys"
         );
     }
 
@@ -5759,17 +5751,14 @@ mod assistant {
         assert!(lines[head].contains("still running · watch"));
         assert_eq!(
             lines[head + 3].trim(),
-            "Open        1 monitor, still running"
+            "Nothing. It carries on when the work reports back."
         );
-        assert_eq!(
-            lines[head + 4].trim(),
-            "Needs you   Nothing. It carries on when the work reports back."
-        );
+        row_with(&lines, " Running     1 monitor");
         // Under an hour after its last word: leave it.
         assert!(lines[head + 5].starts_with(" I'd do      Leave it."));
         // No PR: no merge words, no `b`.
         assert!(!lines.join("\n").contains("Merge it"));
-        assert!(!lines.last().unwrap().contains("b open PR"));
+        assert!(!foot_of(&lines).contains("b open PR"));
         // A waiting item needs you: its words are amber.
         let mut a = open_app(
             vec![done_session("s-wait", vec![], None)],
@@ -5788,21 +5777,28 @@ mod assistant {
         let lines = lines_of(&a, 140, 45);
         let head = row_with(&lines, "shop-app · s-wait");
         assert!(lines[head].contains("waiting · watch"));
+        let needs = &lines[head + 2];
         assert_eq!(
-            lines[head + 2].trim(),
-            "Going on    It said \"Waiting on the merge queue, then I'll tag it\". It has no watch \
-             running, so nothing will tell it."
+            needs.trim(),
+            "A nudge, when what it waits on is done.",
+            "the title says all of it"
         );
-        let needs = &lines[head + 3];
-        assert!(needs.starts_with(" Needs you   "), "{needs}");
+        assert_eq!(
+            lines[head + 3].trim(),
+            "Going on    It said \"Waiting on the merge queue, then I'll tag it\""
+        );
+        assert_eq!(
+            lines[head + 4].trim(),
+            "It has no watch running, so nothing will tell it"
+        );
         // Not CI: only "carry on" as a ready-made reply.
         assert!(!lines.join("\n").contains("CI is done"));
-        assert!(lines[row_with(&lines, " Or ")].contains("1  Carry on"));
+        assert!(lines.iter().any(|l| l.trim() == "1  Carry on"));
         // Short, and all of it quoted: not said twice.
         assert!(!lines.iter().any(|l| l.trim() == "The session said"));
         let buf = rendered(&a, 140, 45);
-        let words = needs.trim().trim_start_matches("Needs you").trim();
-        assert_eq!(fg_at(&buf, &words[..12]).0, AMBER, "{words}");
+        // Its title says it: no line under it repeats it.
+        assert!(fg_at(&buf, "A nudge, when").1);
     }
 
     #[test]
@@ -5818,21 +5814,20 @@ mod assistant {
         );
         to_any_card(&mut a);
         assert_eq!(ch(&mut a, '1'), Action::None, "nothing is sent");
-        assert_eq!(a.assistant.draft.text, "Merge it");
-        assert!(a.assistant.writing());
-        // A pick left as it was may be swapped for another.
-        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.assistant.reply_text(), "Merge it");
+        assert!(!a.assistant.writing());
+        // Another number picks another.
         ch(&mut a, '2');
-        assert_eq!(a.assistant.draft.text, "Close it");
+        assert_eq!(a.assistant.reply_text(), "Close it");
         // Words of the owner's own never are.
+        ch(&mut a, ' ');
+        type_text(&mut a, "merge after lunch");
         press(&mut a, KeyCode::Esc);
-        a.assistant.draft.set("merge after lunch");
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "merge after lunch");
-        // Enter sends what is on the line.
-        press(&mut a, KeyCode::Enter);
+        assert_eq!(a.assistant.reply_text(), "merge after lunch");
+        // Enter sends them.
         assert_eq!(
-            press(&mut a, KeyCode::Enter),
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "merge after lunch".into(),
@@ -5867,15 +5862,13 @@ mod assistant {
             let mut a = open_app(vec![s], vec![stall_item(1, "s-x", stall)], vec![]);
             to_any_card(&mut a);
             for (n, words) in want.iter().enumerate() {
-                if a.assistant.writing() {
-                    press(&mut a, KeyCode::Esc);
-                }
                 ch(&mut a, char::from(b'1' + n as u8));
-                assert_eq!(a.assistant.draft.text, *words, "{stall}");
+                assert_eq!(a.assistant.reply_text(), *words, "{stall}");
             }
             let text = screen(&a, 140, 45);
             assert_eq!(
-                text.contains(" Or          1  "),
+                text.lines()
+                    .any(|l| l.contains("             ✓  ") || l.contains("I'd say     ✓  ")),
                 !want.is_empty(),
                 "{stall}: {text}"
             );
@@ -5905,7 +5898,9 @@ mod assistant {
         assert_eq!(ch(&mut a, 'u'), Action::AssistantBringBack(1));
         // Not with the owner's words on the line.
         press(&mut a, KeyCode::Right);
-        a.assistant.draft.set("keep this");
+        ch(&mut a, ' ');
+        type_text(&mut a, "keep this");
+        press(&mut a, KeyCode::Esc);
         assert_eq!(ch(&mut a, 'x'), Action::None);
         assert!(a.assistant.card_open());
         // A sent reply isn't dismissed from its card.
@@ -5934,34 +5929,13 @@ mod assistant {
         to_any_card(&mut a);
         let lines = lines_of(&a, 140, 45);
         assert!(!lines.join("\n").contains("Merge it"));
-        // Its keys stay.
-        let or = &lines[row_with(&lines, " Or ")];
-        assert!(
-            or.contains("b  look at #7") && or.contains("x  take it off the list"),
-            "{or}"
-        );
+        // Its keys are in the footer.
         assert_eq!(
-            lines.last().unwrap().trim(),
-            "tab agree · space write · b open PR · → open · t take over · l level · x off the list · ← back"
+            foot_of(&lines).trim(),
+            "space write · b open PR · → open · t take over · l level · x off the list · ← back · ? keys"
         );
         ch(&mut a, '1');
-        assert!(a.assistant.draft.is_empty());
-    }
-
-    #[test]
-    fn a_card_says_what_x_does_by_where_the_item_is_listed() {
-        let mut a = open_app(
-            vec![done_session("s-o", vec![], None)],
-            vec![stall_item(1, "s-o", "offer")],
-            vec![],
-        );
-        to_any_card(&mut a);
-        let lines = lines_of(&a, 140, 45);
-        assert!(lines[row_with(&lines, " Or ")].contains("x  take it off the list"));
-        // A sent reply is kept, not taken off.
-        let sent = sent_card("handled", "safe");
-        let lines = lines_of(&sent, 140, 45);
-        assert!(!lines.join("\n").contains("take it off the list"));
+        assert!(a.assistant.reply_text().is_empty());
     }
 
     #[test]
@@ -5987,10 +5961,7 @@ mod assistant {
             lines_of(&a, 140, 45).join("\n")
         };
         let text = card(Some("Claude wants to run: npm publish"));
-        assert!(
-            text.contains("Needs you   Allow or deny: npm publish"),
-            "{text}"
-        );
+        assert!(text.contains(" Allow or deny: npm publish"), "{text}");
         assert_eq!(text.matches("npm publish").count(), 1, "{text}");
         // Without the question, the running tool says what.
         assert!(card(None).contains("Allow or deny: npm run build"));
@@ -6020,8 +5991,7 @@ mod assistant {
             lines_of(&a, 160, 45).join("\n")
         };
         let at = |level: &str, reason: &str| on_stall("offer", level, reason);
-        let listed = "Listed at watch, before the level went up. I look again after a raise; a \
-                      reply shows here if I have one.";
+        let listed = " Level       Listed at watch, before the level went up.";
         let first = at("watch", "listed for you");
         assert!(first.contains(listed), "{first}");
         // Not on a prompt the assistant never answers.
@@ -6030,7 +6000,7 @@ mod assistant {
         let left = at("shadow", "the owner decides releases");
         assert!(!left.contains("Listed at"), "{left}");
         assert!(
-            left.contains("Why I left it to you: the owner decides releases."),
+            left.contains(" Yours       The owner decides releases."),
             "{left}"
         );
     }
@@ -6054,6 +6024,8 @@ mod assistant {
             "the session has moved on".into(),
             Instant::now(),
         );
+        later(&mut a, KeyCode::Tab);
+        later(&mut a, KeyCode::Enter);
         assert!(a.assistant.confirming());
         assert_eq!(press(&mut a, KeyCode::Left), Action::None);
         assert!(a.assistant.confirming());
@@ -6077,7 +6049,7 @@ mod assistant {
         assert!(row_with(&after, "The review found 3 gaps") >= q);
         // The numbers pick the session's options, never ready-made words.
         ch(&mut a, '1');
-        assert_eq!(a.assistant.draft.text, "All 4 PRs");
+        assert_eq!(a.assistant.reply_text(), "All 4 PRs");
     }
 
     #[test]
@@ -6111,27 +6083,26 @@ mod assistant {
         press(&mut a, KeyCode::Down);
         assert_eq!(ch(&mut a, 'b'), Action::None);
         assert!(a.status_now(Instant::now()).unwrap().error);
-        assert!(!lines_of(&a, 140, 30).last().unwrap().contains("b PR"));
+        assert!(!foot_of(&lines_of(&a, 140, 30)).contains("b PR"));
     }
 
     #[test]
-    fn left_on_a_card_goes_back_unless_something_is_typed() {
+    fn left_on_a_card_goes_back_and_the_words_stay() {
         let mut a = card_app();
         press(&mut a, KeyCode::Left);
         assert!(!a.assistant.card_open(), "back to the list");
         assert_eq!(a.mode, ViewMode::Assistant);
-        // While writing, ← moves in the reply line.
+        // While writing, ← moves in the text.
         let mut a = card_app();
         ch(&mut a, ' ');
         type_text(&mut a, "ab");
         press(&mut a, KeyCode::Left);
         assert!(a.assistant.card_open());
-        assert_eq!(a.assistant.draft.cursor, 1);
-        // Reading with words kept on the line: it stays.
+        assert_eq!(a.assistant.typing_mut().cursor, 1);
         press(&mut a, KeyCode::Esc);
         press(&mut a, KeyCode::Left);
-        assert!(a.assistant.card_open());
-        assert_eq!(a.assistant.draft.text, "ab");
+        assert!(!a.assistant.card_open());
+        assert_eq!(a.assistant.reply_text(), "ab");
     }
 
     #[test]
@@ -6149,18 +6120,14 @@ mod assistant {
         assert!(lean.ends_with("tab open"), "{lean}");
         row_with(
             &lines,
-            "Why: I never answer these for you, and a typed line may not reach the prompt.",
+            " Why         I never answer these for you, and a typed line may not reach the prompt.",
         );
         assert!(!lines.join("\n").contains("rule of thumb"));
-        assert!(lines[row_with(&lines, " Or ")].contains("space  write to it instead"));
         assert_eq!(
-            lines.last().unwrap().trim(),
-            "tab open · space write · t take over · x off the list · ← back"
+            foot_of(&lines).trim(),
+            "tab open · space write · t take over · x off the list · ← back · ? keys"
         );
-        assert_eq!(
-            lines[row_with(&lines, "❯ ")].trim(),
-            "❯ tab to open the session and allow or deny · space to write"
-        );
+
         // Tab opens it, as → and o do; never a one-key yes.
         let Action::Attach(s) = a.handle_key(
             KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
@@ -6219,7 +6186,7 @@ mod assistant {
         );
         a.assistant_setting_stored(&homelab(), Some(Level::Shadow), None);
         assert_eq!(
-            lines_of(&a, 140, 30).last().unwrap().trim(),
+            foot_of(&lines_of(&a, 140, 30)).trim(),
             "homelab is now at shadow (was watch). I'll look again at the 2 already listed, unless \
              one is busy or yours."
         );
@@ -6234,6 +6201,7 @@ mod assistant {
                 level: Level::Watch,
                 stored: Some(Level::Watch),
                 max_level: None,
+                care: None,
             },
         );
         ch(&mut a, 'l');
@@ -6299,6 +6267,11 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        mod footer;
+        mod line;
+        mod random;
+        mod replies;
+
         const SHOP: &str = "acme/shop-app";
 
         /// A held decision of session `name` in acme/shop-app.
@@ -6329,7 +6302,7 @@ mod assistant {
         }
 
         fn footer(a: &App) -> String {
-            lines_of(a, 120, 40).last().unwrap().trim().to_owned()
+            foot_of(&lines_of(a, 120, 40)).trim().to_owned()
         }
 
         /// Type `text` to the open decision and press enter: held.
@@ -6337,7 +6310,7 @@ mod assistant {
             ch(a, ' ');
             type_text(a, text);
             assert_eq!(later(a, KeyCode::Enter), Action::None);
-            assert!(a.assistant.draft.is_empty(), "off the line");
+            assert!(a.assistant.reply_text().is_empty(), "off the line");
         }
 
         #[test]
@@ -6446,10 +6419,11 @@ mod assistant {
             row_with(&lines, "❯ Which region?");
             row_with(&lines, "  Which size?");
             row_with(&lines, "  Which name?");
-            let briefs = lines.iter().filter(|l| l.contains("Going on")).count();
+            let briefs = lines.iter().filter(|l| l.contains("    I'd say  ")).count();
             assert_eq!(briefs, 1, "one is open: {lines:#?}");
             row_with(&lines, "I'd say \"Small\"");
-            row_with(&lines, "❯ tab to say: West");
+            let say = &lines[row_with(&lines, "I'd say    1  West")];
+            assert!(say.ends_with("tab agree"), "{say}");
         }
 
         #[test]
@@ -6458,18 +6432,27 @@ mod assistant {
                 .map(|n| ask(n, &format!("s{n}"), &format!("Question number {n}?")))
                 .collect();
             let a = paged(home(all));
-            // First without the room between them, what each needs still under it.
+            // What each needs is its name: a line is all there is to say.
             let lines = lines_of(&a, 120, 40);
             let at = row_with(&lines, "Question number 2?");
-            assert!(lines[at + 1].contains("It stopped on a question"));
-            assert!(lines[at + 2].contains("Question number 3?"), "{lines:#?}");
+            assert!(
+                lines[at].ends_with("no suggestion · s2 · 12m"),
+                "{}",
+                lines[at]
+            );
+            assert!(lines[at + 1].contains("Question number 3?") || lines[at + 1].is_empty());
             row_with(&lines, "Question number 12?");
-            let lines = lines_of(&a, 120, 32);
+            let lines = lines_of(&a, 120, 25);
             for n in 1..=12 {
                 row_with(&lines, &format!("Question number {n}?"));
             }
-            row_with(&lines, " Decisions · 1 of 12");
             assert!(!lines.join("\n").contains(" below"), "{lines:#?}");
+            // The heading says which one it is where each has given up its second line.
+            let eight = (1..=8).map(|n| taste(n, &format!("s{n}"), "The red kettle"));
+            row_with(
+                &lines_of(&paged(home(eight.collect())), 120, 28),
+                " Decisions · 1 of 8",
+            );
             // On a short screen it scrolls, and says how many are left.
             row_with(&lines_of(&a, 120, 20), " below");
         }
@@ -6523,7 +6506,7 @@ mod assistant {
             assert_eq!(a.assistant.card_id(), Some(2));
             assert_eq!(ch(&mut a, 'u'), Action::None);
             assert_eq!(a.assistant.card_id(), Some(1));
-            assert_eq!(a.assistant.draft.text, "East");
+            assert_eq!(a.assistant.reply_text(), "East");
             assert!(held_out(&mut a).is_empty(), "nothing is ever sent");
         }
 
@@ -6626,9 +6609,9 @@ mod assistant {
             let why = "the session has moved on";
             a.assistant_conflict(1, "West".into(), why.into(), Instant::now());
             assert!(!a.assistant.confirming());
-            assert_eq!(a.assistant.draft.text, "Medium");
+            assert_eq!(a.assistant.reply_text(), "Medium");
             assert!(
-                footer(&a).starts_with("to two · enter send"),
+                footer(&a).starts_with("enter send · shift+enter new line"),
                 "{}",
                 footer(&a)
             );
@@ -6638,7 +6621,7 @@ mod assistant {
             press(&mut a, KeyCode::Esc);
             press(&mut a, KeyCode::Up);
             assert_eq!(a.assistant.card_id(), Some(1));
-            assert_eq!(a.assistant.draft.text, "West");
+            assert_eq!(a.assistant.reply_text(), "West");
         }
 
         #[test]
@@ -6778,16 +6761,16 @@ mod assistant {
         fn an_agreed_reply_on_an_always_ask_item_asks_before_the_hold() {
             let mut a = paged(home(vec![always(1, "one"), ask(2, "two", "B?")]));
             assert_eq!(later(&mut a, KeyCode::Tab), Action::None);
-            assert_eq!(a.assistant.draft.text, "The newer one");
+            assert_eq!(a.assistant.reply_text(), "The newer one");
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert!(a.assistant.confirming());
             assert_eq!(
                 footer(&a),
-                "spends money: send \"The newer one\"? y send · n cancel"
+                "marked \"spends money\": send \"The newer one\"? y send · n cancel"
             );
             assert!(held_out(&mut a).is_empty(), "nothing is held yet");
             assert_eq!(ch(&mut a, 'n'), Action::None);
-            assert_eq!(a.assistant.draft.text, "The newer one");
+            assert_eq!(a.assistant.reply_text(), "The newer one");
             assert!(held_out(&mut a).is_empty());
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert_eq!(ch(&mut a, 'y'), Action::None);
@@ -6813,7 +6796,7 @@ mod assistant {
             let text = "The newer one".to_owned();
             a.assistant_restore(1, text, why.into(), false, Instant::now());
             press(&mut a, KeyCode::Up);
-            assert_eq!(a.assistant.draft.text, "The newer one");
+            assert_eq!(a.assistant.reply_text(), "The newer one");
             give(&mut a);
             assert_eq!(held_out(&mut a), [answer(1, "The newer one")]);
         }
@@ -6829,7 +6812,7 @@ mod assistant {
             load(&mut a, overview(vec![moved], vec![], vec![]), vec![]);
             assert_eq!(ch(&mut a, 'y'), Action::None);
             assert!(held_out(&mut a).is_empty());
-            assert_eq!(a.assistant.draft.text, "The newer one", "still there");
+            assert_eq!(a.assistant.reply_text(), "The newer one", "still there");
         }
 
         #[test]
@@ -6838,10 +6821,11 @@ mod assistant {
             v["suggested_answers"] = json!(["Wait", "Deploy it now"]);
             let mut a = paged(home(vec![v]));
             ch(&mut a, '2');
-            assert_eq!(a.assistant.draft.text, "Deploy it now");
+            assert_eq!(a.assistant.reply_text(), "Deploy it now");
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert!(a.assistant.confirming());
-            assert!(footer(&a).starts_with("deploys: send"), "{}", footer(&a));
+            let foot = footer(&a);
+            assert!(foot.starts_with("can't be undone, deploys: send"), "{foot}");
             assert!(held_out(&mut a).is_empty());
             assert_eq!(ch(&mut a, 'y'), Action::None);
             assert_eq!(held_out(&mut a), [answer(1, "Deploy it now")]);
@@ -6908,18 +6892,18 @@ mod assistant {
             // Right after the page opened.
             let t = Instant::now();
             key(&mut a, KeyCode::Tab, t);
-            assert!(a.assistant.draft.is_empty());
+            assert!(a.assistant.reply_text().is_empty());
             let t = t + Duration::from_secs(1);
             key(&mut a, KeyCode::Tab, t);
             key(&mut a, KeyCode::Enter, t);
             assert_eq!(a.assistant.card_id(), Some(2));
             // A second tab and enter meant for the first.
             key(&mut a, KeyCode::Tab, t + Duration::from_millis(100));
-            assert!(a.assistant.draft.is_empty());
+            assert!(a.assistant.reply_text().is_empty());
             type_text(&mut a, " ");
             type_text(&mut a, "x");
             key(&mut a, KeyCode::Enter, t + Duration::from_millis(200));
-            assert_eq!(a.assistant.draft.text, "x", "not sent");
+            assert_eq!(a.assistant.reply_text(), "x", "not sent");
             assert_eq!(held_out(&mut a), [answer(1, "West")]);
         }
 
@@ -6943,12 +6927,12 @@ mod assistant {
             assert_eq!(a.assistant.card_id(), Some(2));
             // Again on the same one, and with a reply on its line.
             click(&mut a, Sel::Item(2));
-            assert!(a.assistant.draft.is_empty(), "a click never agrees");
+            assert!(a.assistant.reply_text().is_empty(), "a click never agrees");
             ch(&mut a, ' ');
             type_text(&mut a, "Large");
             click(&mut a, Sel::Item(1));
             click(&mut a, Sel::Item(2));
-            assert_eq!(a.assistant.draft.text, "Large", "nor drops words");
+            assert_eq!(a.assistant.reply_text(), "Large", "nor drops words");
             assert!(held_out(&mut a).is_empty());
         }
 
@@ -7047,12 +7031,12 @@ mod assistant {
                 ch(&mut a, ' ');
                 type_text(&mut a, "half a thought");
                 gone(&mut a);
-                assert_eq!(a.assistant.draft.text, "half a thought", "card {card}");
+                assert_eq!(a.assistant.reply_text(), "half a thought", "card {card}");
                 assert_eq!(a.assistant.card_open(), card);
                 assert_eq!(a.assistant.card_id(), Some(7));
                 assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
                 assert!(held_out(&mut a).is_empty());
-                assert_eq!(a.assistant.draft.text, "half a thought", "nor by enter");
+                assert_eq!(a.assistant.reply_text(), "half a thought", "nor by enter");
             }
             // A card only being read, and a note.
             let mut a = on_to_check();
@@ -7063,8 +7047,8 @@ mod assistant {
             ch(&mut a, 'w');
             type_text(&mut a, "wrong page");
             gone(&mut a);
-            assert!(a.assistant.composing());
-            assert_eq!(a.assistant.draft.text, "wrong page");
+            assert!(a.assistant.writing());
+            assert_eq!(a.assistant.typing_mut().text, "wrong page");
             assert_eq!(a.assistant.card_id(), Some(7));
         }
 
@@ -7104,11 +7088,11 @@ mod assistant {
                 assert_eq!(held_out(&mut a), [answer(1, "West")], "{first}");
                 // The other's words wait for a key of their own.
                 assert_eq!(a.assistant.card_id(), Some(2));
-                assert!(a.assistant.draft.is_empty());
-                assert!(screen(&a, 120, 40).contains("❯ tab to say again: Small"));
+                assert!(a.assistant.reply_text().is_empty());
+                assert!(screen(&a, 120, 40).contains("tab your answers again"));
                 let t = t + Duration::from_secs(60);
                 key_at(&mut a, KeyCode::Tab, t);
-                assert_eq!(a.assistant.draft.text, "Small");
+                assert_eq!(a.assistant.reply_text(), "Small");
                 key_at(&mut a, KeyCode::Enter, t);
                 assert_eq!(held_out(&mut a), [answer(2, "Small")]);
             }
@@ -7126,7 +7110,7 @@ mod assistant {
             assert_eq!(a.assistant.card_id(), Some(1), "not on to the next project");
             assert!(a.assistant_tick(t + Duration::from_secs(4)).is_empty());
             ch(&mut a, 'u');
-            assert_eq!(a.assistant.draft.text, "yes", "still to take back");
+            assert_eq!(a.assistant.reply_text(), "yes", "still to take back");
         }
 
         #[test]
@@ -7204,7 +7188,7 @@ mod assistant {
             arm(&mut a);
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert_eq!(ch(&mut a, 'u'), Action::None);
-            assert_eq!(a.assistant.draft.text, "and the docs");
+            assert_eq!(a.assistant.reply_text(), "and the docs");
             assert!(matches!(
                 send_held(&mut a),
                 Action::AssistantSay { id: 1, .. }
@@ -7253,7 +7237,11 @@ mod assistant {
             }
             let lines = lines_of(&a, 80, 24);
             let at = row_with(&lines, "2  Bake it twice");
-            assert!(lines[at + 1].starts_with("         "), "{}", lines[at + 1]);
+            assert!(
+                lines[at + 1].starts_with(&" ".repeat(18)),
+                "{}",
+                lines[at + 1]
+            );
         }
 
         #[test]
@@ -7274,25 +7262,58 @@ mod assistant {
         #[test]
         fn a_title_that_says_what_is_needed_says_it_once() {
             let a = paged(home(vec![ask(1, "one", "Which region?")]));
-            assert!(!screen(&a, 120, 40).contains("Needs you"));
+            assert_eq!(screen(&a, 120, 40).matches("Which region").count(), 1);
             // Cut in the title: whole below it.
             let long = "Which of the regions should the second copy go to, given that the first \
                         one is in the west and most of the traffic is not?";
             let a = paged(home(vec![ask(1, "one", long)]));
-            assert!(screen(&a, 120, 40).contains("Needs you"));
+            let lines = lines_of(&a, 120, 40);
+            let at = row_with(&lines, "❯ Which of the regions");
+            assert!(lines[at].contains("… "), "{}", lines[at]);
+            let below = format!("{} {}", lines[at + 1].trim(), lines[at + 2].trim());
+            assert_eq!(below, long);
         }
 
         #[test]
-        fn a_returned_answers_closed_row_has_its_words() {
+        fn a_returned_answers_closed_row_says_it_was_not_sent() {
             let mut a = three();
             give(&mut a, "West");
             held_out(&mut a);
             let why = "the session has moved on";
             a.assistant_conflict(1, "West".into(), why.into(), Instant::now());
-            row_with(
-                &lines_of(&a, 120, 40),
-                "your words: \"West\" · enter sends again",
-            );
+            row_with(&lines_of(&a, 120, 40), "your words kept");
+        }
+
+        /// `enter` never sends what came back to a row the cursor is not on, and sending it again asks
+        /// again.
+        #[test]
+        fn what_came_back_is_sent_again_only_from_its_own_row_and_asks_again() {
+            let mut one = ask(1, "one", "Merge #12?");
+            one["suggested_answers"] = json!(["Yes, merge it", "No"]);
+            let mut a = paged(home(vec![one, ask(2, "two", "Which side?")]));
+            later(&mut a, KeyCode::Char('1'));
+            later(&mut a, KeyCode::Enter);
+            assert!(a.assistant.confirming());
+            later(&mut a, KeyCode::Char('y'));
+            held_out(&mut a);
+            let why = "no answer from the machine";
+            a.assistant_conflict(1, "Yes, merge it".into(), why.into(), Instant::now());
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("❯ Which side?"), "{text}");
+            assert!(text.contains("1 answer kept"), "{text}");
+            let act = later(&mut a, KeyCode::Enter);
+            assert!(matches!(act, Action::None), "{act:?}");
+            assert!(!a.assistant.confirming());
+            assert_eq!(a.assistant.returned_count(), 1);
+            later(&mut a, KeyCode::Up);
+            if a.assistant.reply_text().is_empty() {
+                later(&mut a, KeyCode::Tab);
+            }
+            assert_eq!(a.assistant.reply_text(), "Yes, merge it");
+            let act = later(&mut a, KeyCode::Enter);
+            assert!(matches!(act, Action::None), "{act:?}");
+            assert!(a.assistant.confirming());
+            assert!(screen(&a, 120, 40).contains("y merge"));
         }
 
         #[test]
@@ -7362,11 +7383,11 @@ mod assistant {
             };
             let text = why("your rule: tea comes before coffee");
             assert!(
-                text.contains("  Your rule: tea comes before coffee."),
+                text.contains("    Why        Your rule: tea comes before coffee."),
                 "{text}"
             );
             assert!(!text.contains("Why: "), "{text}");
-            assert!(why("the tests passed").contains("Why: the tests passed."));
+            assert!(why("the tests passed").contains("    Why        The tests passed."));
         }
 
         #[test]
@@ -7407,7 +7428,10 @@ mod assistant {
                         fence first this spring";
             let a = home(vec![ready(1, "one", long, "Green")]);
             let lines = lines_of(&a, 80, 24);
-            row_with(&lines, "… · I'd say \"Green\"");
+            row_with(
+                &lines,
+                "Pick a colour for the garden shed: I'd say \"Green\"",
+            );
             row_with(
                 &lines_of(&three_home(), 80, 24),
                 "Which region: I'd say \"West\"",
@@ -7443,7 +7467,7 @@ mod assistant {
                 });
                 let a = paged(home(vec![v]));
                 let lines = lines_of(&a, 120, 40);
-                let at = row_with(&lines, "No suggestion:");
+                let at = row_with(&lines, "    No pick  ");
                 let last = lines[at..]
                     .iter()
                     .take_while(|l| !l.trim().is_empty() && !l.contains("  1  "))
@@ -7456,7 +7480,13 @@ mod assistant {
         #[test]
         fn a_wide_first_screen_lists_the_projects_decisions_beside_it() {
             let a = three_home();
-            assert!(!screen(&a, 157, 45).contains("Which size?"));
+            // Under the project without the room beside it, and never twice.
+            row_with(
+                &lines_of(&a, 157, 45),
+                "    Which size?                   I'd say",
+            );
+            let wide = screen(&a, 160, 45);
+            assert_eq!(wide.matches("Which size?").count(), 1, "{wide}");
             let lines = lines_of(&a, 160, 45);
             let at = row_with(&lines, "Which size?");
             assert!(
@@ -7820,7 +7850,7 @@ mod assistant {
                 let mut presses = 0;
                 while !screen(&a, 120, 40).contains("nothing left") {
                     // What someone does who watches the line: agree while it is empty, else send.
-                    let code = if a.assistant.draft.is_empty() {
+                    let code = if a.assistant.reply_text().is_empty() {
                         KeyCode::Tab
                     } else {
                         KeyCode::Enter
@@ -7874,14 +7904,14 @@ mod assistant {
             key_at(&mut a, KeyCode::Tab, t);
             hold(&mut a, KeyCode::Enter, t);
             assert_eq!(a.assistant.card_id(), Some(2));
-            assert!(a.assistant.draft.is_empty());
+            assert!(a.assistant.reply_text().is_empty());
             assert_eq!(held_out(&mut a), [answer(1, "Yes")]);
             // The same with a `tab` in the middle that fills the next one's line.
             let mut a = five();
             key_at(&mut a, KeyCode::Tab, t);
             key_at(&mut a, KeyCode::Enter, t);
             key_at(&mut a, KeyCode::Tab, t + Duration::from_millis(300));
-            assert_eq!(a.assistant.draft.text, "Yes", "a pause is enough for tab");
+            assert_eq!(a.assistant.reply_text(), "Yes", "a pause is enough for tab");
             for ms in (500..4000).step_by(33) {
                 key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(ms));
             }
@@ -7897,7 +7927,7 @@ mod assistant {
             for ms in (50..4000).step_by(33) {
                 key_at(&mut a, KeyCode::Tab, t + Duration::from_millis(ms));
             }
-            assert!(a.assistant.draft.is_empty(), "held tab");
+            assert!(a.assistant.reply_text().is_empty(), "held tab");
             // `tab` that itself moves on.
             let pr = open_pr(412, "open", 3, 0, 2);
             let mut loose = stall_item(9, "s-l", "loose_ends");
@@ -7910,7 +7940,7 @@ mod assistant {
             to_section_row(&mut a, 9);
             hold(&mut a, KeyCode::Tab, t);
             assert_eq!(a.assistant.card_id(), Some(1), "left as it is, and on");
-            assert!(a.assistant.draft.is_empty(), "tab that moved on");
+            assert!(a.assistant.reply_text().is_empty(), "tab that moved on");
         }
 
         #[test]
@@ -8012,18 +8042,16 @@ mod assistant {
             let text = screen(&a, 120, 40);
             for t in [
                 "❯ Kettle photo",
-                "My guess   1  \"The red kettle\"",
-                "               No rule or past answer of yours covers this. It is the brighter one.",
-                "I'll ask y/n",
-                "1  The red kettle  ← my guess",
-                "❯ tab to say my guess: The red kettle",
+                "    My guess   1  The red kettle ",
+                "    Why        It is the brighter one.",
+                "one · y/n first · 12m",
                 "1 decision · 1 guess",
             ] {
                 assert!(text.contains(t), "{t}: {text}");
             }
             assert!(!text.contains("I'd say"), "{text}");
             assert!(!text.contains("answer ready"), "{text}");
-            assert!(!bold_at(&a, "\"The red kettle"));
+            assert!(!bold_at(&a, "The red kettle "));
         }
 
         #[test]
@@ -8033,11 +8061,10 @@ mod assistant {
             v["brief"]["recommend_basis"] = json!("habit");
             let a = paged(home(vec![v]));
             let text = screen(&a, 120, 40);
-            assert!(text.contains("I'd say    1  \"The red kettle\""), "{text}");
-            assert!(text.contains("← I'd say"));
-            assert!(text.contains("tab to say: The red kettle"));
+            assert!(text.contains("I'd say    1  The red kettle "), "{text}");
+
             assert!(!text.contains("guess"), "{text}");
-            assert!(bold_at(&a, "\"The red kettle"));
+            assert!(bold_at(&a, "The red kettle "));
         }
 
         #[test]
@@ -8050,8 +8077,9 @@ mod assistant {
             for (w, h) in [(80, 24), (120, 40), (170, 45)] {
                 let text = screen(&a, w, h);
                 assert!(text.contains("2 guesses"), "{text}");
+                let line = text.lines().find(|l| l.contains("The red kettle"));
                 assert!(
-                    text.contains("Kettle photo: guess \"The red kettle\""),
+                    line.is_some_and(|l| l.contains("guess \"The red kettle\"")),
                     "{text}"
                 );
                 assert!(
@@ -8066,26 +8094,18 @@ mod assistant {
                 assert!(text.contains("guess \"The blue kettle\""), "closed: {text}");
                 assert!(!text.contains("I'd say"), "{text}");
             }
-            // The line, once it is there.
+            // Ticked, it is still one.
             later(&mut a, KeyCode::Tab);
-            assert_eq!(
-                footer(&a),
-                "to one · my guess, not your rule · enter send · esc don't send"
-            );
+            row_with(&lines_of(&a, 120, 40), "My guess   ✓  The red kettle");
             press(&mut a, KeyCode::Esc);
             // Its card.
             press(&mut a, KeyCode::Right);
             let text = screen(&a, 120, 40);
             assert!(text.contains("My guess"), "{text}");
-            assert!(text.contains("← my guess"), "{text}");
-            assert!(text.contains("tab to say my guess"), "{text}");
+
             assert!(!text.contains("I'd"), "{text}");
             later(&mut a, KeyCode::Tab);
-            assert!(
-                footer(&a).contains("my guess, not your rule"),
-                "{}",
-                footer(&a)
-            );
+            row_with(&lines_of(&a, 120, 40), "My guess    ✓  The red kettle");
             // And what `pooltime view assistant` prints.
             let i: super::super::super::assistant::AItem =
                 serde_json::from_value(taste(1, "one", "The red kettle")).unwrap();
@@ -8117,7 +8137,7 @@ mod assistant {
             let mut v = taste(1, "one", "x");
             v.as_object_mut().unwrap().remove("brief");
             let text = screen(&paged(home(vec![v])), 120, 40);
-            assert!(text.contains("No suggestion"), "{text}");
+            assert!(text.contains("No pick   "), "{text}");
         }
 
         #[test]
@@ -8133,9 +8153,9 @@ mod assistant {
                     "{text}"
                 );
                 later(&mut a, KeyCode::Tab);
-                assert!(a.assistant.draft.is_empty(), "nothing for tab");
+                assert!(a.assistant.reply_text().is_empty(), "nothing for tab");
             };
-            let undone = "No suggestion: this merges, and that can't be undone.";
+            let undone = "Merging is yours to decide.";
             none(&|v| v["question"] = json!("Shall I merge it?"), undone);
             none(
                 &|v| {
@@ -8155,7 +8175,7 @@ mod assistant {
             ] {
                 none(
                     &|v| v["reason"] = json!(format!("hard limit: {limit}: so.")),
-                    "No suggestion: this one is always yours.",
+                    "This one is always yours.",
                 );
             }
             none(
@@ -8199,7 +8219,7 @@ mod assistant {
             assert!(screen(&a, 120, 40).contains("b look at #88"));
             assert!(matches!(ch(&mut a, 'b'), Action::OpenUrl(u) if u.ends_with("/88")));
             press(&mut a, KeyCode::Right);
-            assert!(screen(&a, 120, 40).contains("b  look at #88"));
+            assert!(screen(&a, 120, 40).contains("b look at #88"));
             assert!(matches!(ch(&mut a, 'b'), Action::OpenUrl(u) if u.ends_with("/88")));
         }
 
@@ -8257,8 +8277,8 @@ mod assistant {
             let mut a = paged(home(vec![several(1, "one"), ask(2, "two", "B?")]));
             let text = screen(&a, 120, 40);
             for t in [
-                "My guess   on 2 of the 3 questions; none on caption",
-                "               No rule or past answer of yours covers these.",
+                "    Photo · Size · Caption",
+                "    Why        It follows the other pages.",
                 "▸ 1 of 3   Which kettle leads?",
                 "1  The red kettle  ← my guess      2  The blue kettle",
                 "2  All of it  ← my guess",
@@ -8267,7 +8287,7 @@ mod assistant {
                 assert!(text.contains(t), "{t}: {text}");
             }
             later(&mut a, KeyCode::Tab);
-            assert_eq!(a.assistant.draft.text, "Photo: the red kettle.");
+            assert_eq!(a.assistant.reply_text(), "Photo: the red kettle.");
             assert!(!a.assistant.writing(), "picking never starts writing");
             assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
             // Not all answered: `enter` sends nothing.
@@ -8276,17 +8296,17 @@ mod assistant {
             assert!(held_out(&mut a).is_empty());
             later(&mut a, KeyCode::Tab);
             assert_eq!(
-                a.assistant.draft.text,
-                "Photo: the red kettle. Size: all of it."
+                a.assistant.reply_text(),
+                "Photo: the red kettle.\nSize: all of it."
             );
             // No suggestion for the third: `tab` does nothing.
             later(&mut a, KeyCode::Tab);
             assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
             later(&mut a, KeyCode::Char('2'));
-            let all = "Photo: the red kettle. Size: all of it. Caption: no.";
-            assert_eq!(a.assistant.draft.text, all);
+            let all = "Photo: the red kettle.\nSize: all of it.\nCaption: no.";
+            assert_eq!(a.assistant.reply_text(), all);
             assert!(
-                footer(&a).starts_with("includes 2 guesses · enter send"),
+                footer(&a).starts_with("enter send · backspace change an answer"),
                 "{}",
                 footer(&a)
             );
@@ -8299,7 +8319,7 @@ mod assistant {
                 footer(&a)
             );
             // Whole on a narrow screen too.
-            let narrow = lines_of(&a, 80, 24).pop().unwrap();
+            let narrow = foot_of(&lines_of(&a, 80, 24));
             assert!(
                 narrow.contains("send these 3 answers? y send · n cancel"),
                 "{narrow}"
@@ -8317,7 +8337,7 @@ mod assistant {
                 let mut a = paged(home(vec![several(1, "one")]));
                 let t = Instant::now() + Duration::from_secs(5);
                 hold_key(&mut a, code, t, 3000);
-                let draft = a.assistant.draft.text.clone();
+                let draft = a.assistant.reply_text();
                 assert!(draft.starts_with(text), "{code:?}: {draft}");
                 assert!(!draft.contains("Caption"), "{code:?}: {draft}");
                 assert!(!a.assistant.confirming());
@@ -8337,7 +8357,8 @@ mod assistant {
                 a.status = None;
                 key_at(&mut a, KeyCode::Char(c), ms(n));
                 assert_eq!(
-                    a.assistant.draft.text, "Photo: the red kettle.",
+                    a.assistant.reply_text(),
+                    "Photo: the red kettle.",
                     "{c} at {n}"
                 );
                 let said = a.status.as_ref().map(|s| s.text.clone());
@@ -8347,16 +8368,16 @@ mod assistant {
                 );
             }
             key_at(&mut a, KeyCode::Tab, ms(400));
-            assert_eq!(a.assistant.draft.text, "Photo: the red kettle.");
+            assert_eq!(a.assistant.reply_text(), "Photo: the red kettle.");
             key_at(&mut a, KeyCode::Char('1'), ms(660));
-            let two = "Photo: the red kettle. Size: half the width.";
-            assert_eq!(a.assistant.draft.text, two);
+            let two = "Photo: the red kettle.\nSize: half the width.";
+            assert_eq!(a.assistant.reply_text(), two);
             // The same key again after a quarter of a second, and another at once, are both meant.
             let mut a = paged(home(vec![several(1, "one")]));
             key_at(&mut a, KeyCode::Char('1'), t);
             key_at(&mut a, KeyCode::Char('1'), ms(260));
             key_at(&mut a, KeyCode::Char('2'), ms(300));
-            assert_eq!(a.assistant.draft.text, format!("{two} Caption: no."));
+            assert_eq!(a.assistant.reply_text(), format!("{two}\nCaption: no."));
         }
 
         #[test]
@@ -8372,10 +8393,10 @@ mod assistant {
                     let mut kept = 0;
                     for (n, [key, _]) in typed.iter().enumerate() {
                         a.status = None;
-                        let before = a.assistant.draft.text.clone();
+                        let before = a.assistant.reply_text();
                         let key = KeyCode::Char(key.chars().next().unwrap());
                         key_at(&mut a, key, t + Duration::from_millis(gap * n as u64));
-                        if a.assistant.draft.text == before {
+                        if a.assistant.reply_text() == before {
                             let said = a.status.as_ref().map(|s| s.text.clone());
                             let said = said.unwrap_or_default();
                             assert!(said.starts_with("too fast, ignored"), "{gap} ms: {said}");
@@ -8384,7 +8405,7 @@ mod assistant {
                             kept += 1;
                         }
                     }
-                    let draft = &a.assistant.draft.text;
+                    let draft = &a.assistant.reply_text();
                     for (n, [_, words]) in typed.iter().enumerate() {
                         assert_eq!(draft.contains(words), n < kept, "{gap} ms: {draft}");
                     }
@@ -8395,8 +8416,545 @@ mod assistant {
             }
         }
 
+        /// What can't be undone, and a sign-off: agreed with, picked by number, or one answer of
+        /// several, each asks y/n first. The owner's own words never do.
         #[test]
-        fn picking_yes_to_a_risky_question_asks_and_picking_no_does_not() {
+        fn what_cant_be_undone_always_asks_first() {
+            for (question, yes, vague) in [
+                ("Which file do I use?", "Overwrite the old one", false),
+                ("What do they get?", "Refund them in full", false),
+                ("What next with it?", "Cancel the plan", false),
+                ("Where does it go?", "Push it to main", false),
+                ("What about Monday?", "Go live on Monday", false),
+                ("What do you say to the mock?", "Signed off", false),
+                ("What do you say to the mock?", "Looks good", false),
+                ("What about the old page?", "Remove it", false),
+                ("Overwrite the old one?", "Yes", true),
+                ("Do I refund them?", "Yes, go ahead", true),
+                ("Do I cancel the plan?", "OK", true),
+                ("Is it OK to push to main?", "Do it", true),
+                ("Do we go live on Monday?", "Yes", true),
+                ("Can you sign off the mock?", "Yes", true),
+                ("Do I remove the old page?", "Go for it", true),
+            ] {
+                let single = |key: KeyCode, own: bool| {
+                    let mut v = ask(1, "one", question);
+                    v["suggested_answers"] = json!([yes, "No, thanks"]);
+                    v["brief"] = json!({
+                        "needs": "Settle it.", "recommend_action": "reply",
+                        "recommend_reply": yes, "recommend_basis": "rule"
+                    });
+                    let mut a = paged(home(vec![v]));
+                    if own {
+                        later(&mut a, KeyCode::Char(' '));
+                        type_text(&mut a, &format!("{yes}, today"));
+                    }
+                    later(&mut a, key);
+                    later(&mut a, KeyCode::Enter);
+                    a.assistant.confirming()
+                };
+                assert!(single(KeyCode::Tab, false), "{question} {yes}: tab");
+                assert!(single(KeyCode::Char('1'), false), "{question} {yes}: 1");
+                // "No" asks where the question names it.
+                assert_eq!(single(KeyCode::Char('2'), false), vague, "{question}: 2");
+                assert!(!single(KeyCode::Enter, true), "{question} {yes}: typed");
+                let several = |key: KeyCode| {
+                    let mut v = several(1, "one");
+                    v["question"] = json!("Two things.");
+                    let label = if vague { "Step" } else { "Old one" };
+                    v["brief"]["parts"] = json!([
+                        {"label": "Colour", "ask": "Which colour?",
+                         "options": ["Red", "Blue"], "pick": 0, "basis": "rule"},
+                        {"label": label, "ask": question,
+                         "options": [yes, "Not yet"], "pick": 0, "basis": "rule"}
+                    ]);
+                    let mut a = paged(home(vec![v]));
+                    let first = screen(&a, 120, 40).contains("y/n first");
+                    later(&mut a, key);
+                    later(&mut a, key);
+                    later(&mut a, KeyCode::Enter);
+                    (first, a.assistant.confirming())
+                };
+                assert_eq!(several(KeyCode::Tab), (true, true), "{question} {yes}");
+                assert!(several(KeyCode::Char('1')).1, "{question} {yes}");
+            }
+        }
+
+        /// Whether `reply` to `question` asks first, and the last line: by `tab`, by number, in a reply
+        /// built of several, and by number with nothing of the judge's (an older server).
+        fn asks(question: &str, reply: &str, f: &dyn Fn(&mut Value)) -> [(bool, String); 4] {
+            let mut one = ask(1, "one", question);
+            one["suggested_answers"] = json!([reply, "Blue"]);
+            one["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
+                    "recommend_reply": reply, "recommend_basis": "rule"});
+            let mut two = several(1, "one");
+            two["question"] = json!("Two things.");
+            two["always_ask"] = json!(false);
+            two["reason"] = json!("judge held it for the owner");
+            two["brief"]["parts"] = json!([
+                {"label": "Side", "ask": "Which side?",
+                 "options": ["Left", "Right"], "pick": 0, "basis": "rule"},
+                {"label": "Step", "ask": question,
+                 "options": [reply, "Blue"], "pick": 0, "basis": "rule"}
+            ]);
+            f(&mut one);
+            let mut old = one.clone();
+            old["brief"] = Value::Null;
+            f(&mut two);
+            [
+                (&one, KeyCode::Tab),
+                (&one, KeyCode::Char('1')),
+                (&two, KeyCode::Char('1')),
+                (&old, KeyCode::Char('1')),
+            ]
+            .map(|(v, key)| {
+                let mut a = paged(home(vec![v.clone()]));
+                later(&mut a, key);
+                if v["brief"]["parts"].is_array() {
+                    later(&mut a, key);
+                }
+                later(&mut a, KeyCode::Enter);
+                let lines = lines_of(&a, 160, 40);
+                (a.assistant.confirming(), foot_of(&lines).trim().to_owned())
+            })
+        }
+
+        fn asks_first(question: &str, reply: &str, f: &dyn Fn(&mut Value)) -> [bool; 4] {
+            asks(question, reply, f).map(|(asks, _)| asks)
+        }
+
+        /// An answer that opens as a decline may let it happen all the same: it asks like any
+        /// other, and is not said to do what it only comes near.
+        #[test]
+        fn an_answer_that_seems_to_decline_asks_first_too() {
+            let review = "Do you want to review before I merge #12?";
+            for (question, reply, says) in [
+                (
+                    "Merge #12?",
+                    "Wait for CI, then go ahead",
+                    "mentions a merge",
+                ),
+                ("Merge #12?", "No problem, do it", "mentions a merge"),
+                ("Merge #12?", "No", "mentions a merge"),
+                (review, "No, go ahead", "mentions a merge"),
+                (review, "No", "mentions a merge"),
+                (review, "Yes", "mentions a merge"),
+                ("Any objection to merging #12?", "No", "mentions a merge"),
+                (
+                    "Should I keep the old table or delete it?",
+                    "No, get rid of it",
+                    "mentions a delete",
+                ),
+                (
+                    "Shall I carry on deleting the old photos?",
+                    "Keep going",
+                    "mentions a delete",
+                ),
+            ] {
+                for (asks, foot) in asks(question, reply, &|_| {}) {
+                    assert!(asks, "{question} {reply}");
+                    assert!(foot.contains(says), "{question} {reply}: {foot}");
+                    assert!(
+                        foot.contains("? y send · n cancel"),
+                        "{question} {reply}: {foot}"
+                    );
+                }
+            }
+        }
+
+        /// One rule for every way of answering: each act, sign-off and word of the screen asks,
+        /// whether the answer has it or only the question, by `tab`, by number and in a reply built
+        /// of several. So does an item that is always the owner's, or that can't be undone.
+        #[test]
+        fn every_act_asks_first_whichever_way_it_is_answered() {
+            use crate::fleet::guess::CANT_UNDO;
+            use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
+            let more = [
+                "push it to main",
+                "ship it to customers",
+                "send it to the client",
+                "submit it to the store",
+                "roll it out",
+                "cancel the plan",
+                "reset the database",
+                "turn it off for good",
+                "land it",
+                "sign off",
+                "approve",
+                "looks good",
+            ];
+            let all = CANT_UNDO.iter().chain(KEYWORD_SCREEN).chain(&more);
+            for word in all {
+                let (ask, plain) = (format!("What about {word}?"), &|_: &mut Value| {});
+                assert_eq!(
+                    asks_first("What now?", &format!("I say {word}"), plain),
+                    [true; 4],
+                    "{word}"
+                );
+                assert_eq!(
+                    asks_first(&ask, "The small one", plain),
+                    [true; 4],
+                    "{word}"
+                );
+                for no in ["No", "Keep it", "Hold it", "Leave it", "Wait"] {
+                    assert_eq!(asks_first(&ask, no, plain), [true; 4], "{word}: {no}");
+                }
+            }
+            let plain = |_: &mut Value| {};
+            assert_eq!(
+                asks_first("Which one?", "The small one", &plain),
+                [false; 4]
+            );
+            let always = |v: &mut Value| v["always_ask"] = json!(true);
+            assert_eq!(
+                asks_first("Which one?", "The small one", &always),
+                [true; 4]
+            );
+            let for_good = |v: &mut Value| v["brief"]["irreversible"] = json!(true);
+            // (The last has no brief to say so.)
+            assert_eq!(
+                asks_first("Which one?", "The small one", &for_good),
+                [true, true, true, false]
+            );
+            assert_eq!(asks_first("Do I hold the merge?", "No", &plain), [true; 4]);
+            assert_eq!(asks_first("Merge it?", "No, delete it", &plain), [true; 4]);
+        }
+
+        /// An answer that declines names nothing: the act of the other one stays on the key, and
+        /// what the item is about is not said as what sending does.
+        #[test]
+        fn a_declined_question_is_not_named_before_sending() {
+            let line = |reason: &str, first: (&str, [&str; 2]), keys: [char; 2]| {
+                let mut v = several(1, "one");
+                v["question"] = json!(format!("{} and delete the old labels?", first.0));
+                v["always_ask"] = json!(true);
+                v["reason"] = json!(reason);
+                v["brief"]["parts"] = json!([
+                    {"label": first.0, "ask": format!("{} now?", first.0), "options": first.1},
+                    {"label": "Old labels", "ask": "Delete the old labels?",
+                     "options": ["Yes, delete them", "No, keep them"]}
+                ]);
+                let mut a = paged(home(vec![v]));
+                for k in keys {
+                    later(&mut a, KeyCode::Char(k));
+                }
+                later(&mut a, KeyCode::Enter);
+                assert!(a.assistant.confirming());
+                screen(&a, 120, 40)
+            };
+            let merge = ("Merge #12", ["Yes, merge it", "No, hold it"]);
+            let s = line("hard limit: direction", merge, ['1', '2']);
+            assert!(
+                s.contains("your call, merges #12: send these 2 answers? y merge and send"),
+                "{s}"
+            );
+            let size = ("Page size", ["Small", "Large"]);
+            let s = line("hard limit: destructive", size, ['1', '2']);
+            assert!(
+                s.contains("  mentions a delete: send these 2 answers? y send"),
+                "{s}"
+            );
+            assert!(!s.contains("deletes data, mentions"), "{s}");
+        }
+
+        /// What the owner said to a like question is no ground for what can't be undone, whatever
+        /// a server says: one reply is no more suggested than one of several.
+        #[test]
+        fn a_habit_suggests_no_reply_that_cant_be_undone() {
+            for (basis, cited, question, reply, kept) in [
+                ("habit", true, "Delete the old table?", "Yes", false),
+                ("habit", true, "What about the old table?", "Wipe it", false),
+                ("precedent", false, "Delete the old table?", "Yes", false),
+                ("precedent", true, "Delete the old table?", "Yes", true),
+                ("rule", false, "Delete the old table?", "Yes", true),
+                ("habit", false, "Merge #12?", "Yes, merge it", true),
+                ("habit", false, "Which side is it on?", "Left", true),
+            ] {
+                let mut v = ask(1, "one", question);
+                v["suggested_answers"] = json!([reply, "Another"]);
+                v["precedent"] = json!(cited.then_some("You said so on Monday."));
+                v["reply"] = json!(reply);
+                v["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
+                    "recommend_reply": reply, "recommend_basis": basis});
+                let mut a = paged(home(vec![v]));
+                assert_eq!(
+                    screen(&a, 120, 40).contains("I'd say"),
+                    kept,
+                    "{basis} {question}"
+                );
+                later(&mut a, KeyCode::Tab);
+                assert_eq!(a.assistant.reply_text(), if kept { reply } else { "" });
+            }
+        }
+
+        /// A brief from before several questions: the reply that merges keeps its suggestion and its
+        /// why, whatever the question it leaves open names. It asks first.
+        #[test]
+        fn an_old_brief_keeps_its_suggestion_to_merge() {
+            for (reply, kept) in [
+                (
+                    "OK to merge #12. I'll answer the note question later.",
+                    true,
+                ),
+                ("Merge #12. Yes to the rest.", false),
+                ("Merge #12 and remove the note.", false),
+                ("Yes", false),
+            ] {
+                let question =
+                    "OK to merge PR #12, and should closing the page remove its draft note?";
+                let mut v = ask(1, "one", question);
+                v["always_ask"] = json!(true);
+                v["reason"] = json!("hard limit: direction: the note is new behaviour.");
+                v["suggested_answers"] = json!([reply, "Not yet"]);
+                v["brief"] = json!({
+                    "summary": "PR #12 shows the kettle page. CI is green.",
+                    "needs": "OK the #12 merge, and decide if closing the page removes its note.",
+                    "recommend_action": "reply", "recommend_reply": reply,
+                    "recommend_why": "You OK'd a like merge today.", "recommend_basis": "habit"
+                });
+                let mut a = paged(home(vec![v]));
+                let text = screen(&a, 120, 40);
+                assert_eq!(text.contains("I'd say"), kept, "{reply}: {text}");
+                assert_eq!(text.contains("1 answer ready"), kept, "{reply}: {text}");
+                assert_eq!(
+                    text.contains("You OK'd a like merge"),
+                    kept,
+                    "{reply}: {text}"
+                );
+                if kept {
+                    assert!(!text.contains("can't be undone"), "{text}");
+                    later(&mut a, KeyCode::Tab);
+                    later(&mut a, KeyCode::Enter);
+                    assert!(a.assistant.confirming());
+                }
+            }
+        }
+
+        /// A merge nobody picked an answer for says nothing of it; a delete says why there is none.
+        #[test]
+        fn a_question_without_a_pick_says_why_only_where_it_cant_be_undone() {
+            for (ask, note) in [
+                ("Merge #12 now?", false),
+                ("Which side?", false),
+                ("Delete the old table?", true),
+                ("Merge #12 and delete the old table?", true),
+            ] {
+                let mut v = several(1, "one");
+                v["brief"]["parts"] = json!([
+                    {"label": "Step", "ask": ask, "options": ["Yes", "No"]},
+                    {"label": "Colour", "ask": "Which colour?", "options": ["Red", "Blue"]}
+                ]);
+                let text = screen(&paged(home(vec![v])), 120, 40);
+                assert_eq!(
+                    text.contains("no pick: can't be undone"),
+                    note,
+                    "{ask}: {text}"
+                );
+                assert_eq!(
+                    text.to_lowercase().contains("no pick"),
+                    note,
+                    "{ask}: {text}"
+                );
+                assert!(!text.to_lowercase().contains("no guess"), "{ask}: {text}");
+            }
+        }
+
+        /// What an item is marked as is not said as what an answer does.
+        #[test]
+        fn a_mark_is_said_as_one_where_no_act_is_named() {
+            let mut v = ask(1, "one", "How often should it run?");
+            v["always_ask"] = json!(true);
+            v["reason"] = json!("hard limit: destructive: old copies go");
+            v["suggested_answers"] = json!(["Nightly", "Weekly"]);
+            let mut a = paged(home(vec![v]));
+            later(&mut a, KeyCode::Char('1'));
+            later(&mut a, KeyCode::Enter);
+            let text = screen(&a, 120, 40);
+            let want = "  marked \"deletes data\": send \"Nightly\"? y send · n cancel";
+            assert!(text.contains(want), "{text}");
+        }
+
+        /// An answer ready comes first and what is to be left alone last, though it waited longest; the
+        /// cursor starts on a decision.
+        #[test]
+        fn what_is_to_leave_is_listed_after_the_decisions() {
+            let one = |id: i64, q: &str, leave: bool, at: u64| {
+                let mut v = ask(id, "s", q);
+                v["created_at"] = json!(at);
+                v["brief"] = if leave {
+                    json!({"needs": q, "recommend_action": "wait"})
+                } else {
+                    json!({"needs": q, "recommend_action": "none"})
+                };
+                v
+            };
+            let mut ready = one(3, "Third thing", false, 3_000);
+            ready["suggested_answers"] = json!(["Go"]);
+            ready["brief"] = json!({"needs": "Third thing", "recommend_action": "reply",
+                "recommend_reply": "Go", "recommend_basis": "rule"});
+            let list = vec![
+                one(1, "First thing", true, 1_000),
+                one(2, "Second thing", false, 2_000),
+                ready,
+                one(4, "Fourth thing", true, 4_000),
+            ];
+            let a = home(list.clone());
+            let in_order = |text: &str| {
+                let at = ["Third", "Second", "First", "Fourth"]
+                    .map(|t| text.find(&format!("{t} thing")));
+                let shown: Vec<_> = at.iter().flatten().collect();
+                assert!(shown.len() > 2 && shown.is_sorted(), "{at:?} {text}");
+            };
+            in_order(&screen(&a, 120, 40));
+            let a = paged(home(list));
+            let text = screen(&a, 120, 40);
+            in_order(&text);
+            assert!(
+                text.contains("❯ Third thing") && text.contains("Fourth thing"),
+                "{text}"
+            );
+        }
+
+        /// A question whose suggestion was dropped has no why, and says what bars one.
+        #[test]
+        fn a_dropped_suggestion_takes_its_why_with_it() {
+            let mut v = several(1, "one");
+            v["always_ask"] = json!(false);
+            v["brief"]["recommend_why"] =
+                json!("It is safe to do. Table: nobody uses it. Colour: it matches the logo.");
+            v["brief"]["parts"] = json!([
+                {"label": "Table", "ask": "Delete the old table?",
+                 "options": ["Yes", "No"], "pick": 0, "basis": "habit"},
+                {"label": "Colour", "ask": "Which colour?",
+                 "options": ["Red", "Blue"], "pick": 0, "basis": "habit"}
+            ]);
+            let a = paged(home(vec![v]));
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("no pick: can't be undone"), "{text}");
+            assert!(!text.contains("nobody") && !text.contains("safe"), "{text}");
+            assert_eq!(text.matches("Why  ").count(), 1, "{text}");
+            assert!(text.contains("It matches the logo."), "{text}");
+        }
+
+        /// The act is named whoever's call it is, for one answer and for one of several, and from
+        /// the question where the answer and its label say nothing. One that declines is never said
+        /// to do it.
+        #[test]
+        fn the_question_before_it_goes_names_the_act() {
+            let foot = |always: bool, parts: bool, label: &str, reply: &str, width: u16| {
+                let mut v = ask(1, "one", "Merge #12 now?");
+                v["suggested_answers"] = json!([reply, "Show me"]);
+                v["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
+                    "recommend_reply": reply, "recommend_basis": "rule"});
+                if parts {
+                    v = several(1, "one");
+                    v["brief"]["parts"] = json!([
+                        {"label": label, "ask": "Merge #12 now?",
+                         "options": [reply, "Show me"], "pick": 0, "basis": "rule"},
+                        {"label": "Colour", "ask": "Which colour?",
+                         "options": ["Red", "Blue"], "pick": 0, "basis": "rule"}
+                    ]);
+                }
+                v["always_ask"] = json!(always);
+                v["reason"] = json!(if always {
+                    "hard limit: direction: a visual choice"
+                } else {
+                    "judge held it for the owner"
+                });
+                let mut a = paged(home(vec![v]));
+                later(&mut a, KeyCode::Tab);
+                if parts {
+                    later(&mut a, KeyCode::Tab);
+                }
+                later(&mut a, KeyCode::Enter);
+                assert!(a.assistant.confirming(), "{always} {parts} {reply}");
+                foot_of(&lines_of(&a, width, 40)).trim().to_owned()
+            };
+            for (always, call) in [(true, "your call, "), (false, "")] {
+                for label in ["Merge #12", "Step"] {
+                    for yes in ["Yes", "Yes, merge it"] {
+                        assert_eq!(
+                            foot(always, true, label, yes, 120),
+                            format!(
+                                "{call}merges #12: send these 2 answers? y merge and send · n cancel"
+                            )
+                        );
+                        assert_eq!(
+                            foot(always, false, label, yes, 120),
+                            format!(
+                                "{call}merges #12: send \"{yes}\"? y merge and send · n cancel"
+                            )
+                        );
+                        for width in [80, 60, 44] {
+                            for parts in [true, false] {
+                                let line = foot(always, parts, label, yes, width);
+                                assert!(line.contains("merges #12"), "{width}: {line}");
+                                assert!(line.contains("? y"), "{width}: {line}");
+                            }
+                        }
+                    }
+                    for no in ["Not yet", "Another day", "Wait, I'll merge it"] {
+                        for parts in [true, false] {
+                            let line = foot(always, parts, label, no, 120);
+                            assert!(line.contains("mentions a merge: send"), "{line}");
+                            assert!(!line.contains("merges"), "{line}");
+                            assert!(line.ends_with("? y send · n cancel"), "{line}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A bare yes to what only the judge's own words name.
+        #[test]
+        fn a_bare_yes_asks_first_for_what_the_judge_says_it_does() {
+            for (field, asks) in [("Overwrite the old one", true), ("Pick the red one", false)] {
+                let mut v = ask(1, "one", "Shall I?");
+                v["suggested_answers"] = json!(["Yes", "Not yet"]);
+                v["brief"] = json!({"needs": field, "recommend_action": "reply",
+                    "recommend_reply": "Yes", "recommend_basis": "rule"});
+                for key in [KeyCode::Tab, KeyCode::Char('1')] {
+                    let mut a = paged(home(vec![v.clone()]));
+                    later(&mut a, key);
+                    later(&mut a, KeyCode::Enter);
+                    assert_eq!(a.assistant.confirming(), asks, "{field}");
+                }
+            }
+        }
+
+        /// A habit is no lean for what can't be undone, whatever a server says; a merge is one.
+        #[test]
+        fn a_habit_picks_no_answer_that_cant_be_undone() {
+            for (basis, ask, option, kept) in [
+                ("habit", "Merge #12 now?", "Yes, merge it", true),
+                ("habit", "Delete the old table?", "Yes", false),
+                ("habit", "What about the old table?", "Delete it", false),
+                ("habit", "Is the mock signed off?", "Yes", false),
+                ("rule", "Delete the old table?", "Yes", true),
+                ("precedent", "Delete the old table?", "Yes", false),
+                ("cited", "Delete the old table?", "Yes", true),
+            ] {
+                let mut v = several(1, "one");
+                let mut basis = basis;
+                if basis == "cited" {
+                    v["precedent"] = json!("You said to delete the old table on Monday.");
+                    basis = "precedent";
+                }
+                v["brief"]["summary"] = json!("");
+                v["brief"]["parts"] = json!([
+                    {"label": "Colour", "ask": "Which colour?", "options": ["Red", "Blue"]},
+                    {"label": "Step", "ask": ask, "options": [option, "Not yet"],
+                     "pick": 0, "basis": basis}
+                ]);
+                let mut a = paged(home(vec![v]));
+                let marked = screen(&a, 120, 40).contains("← I'd say");
+                assert_eq!(marked, kept, "{basis}: {ask} {option}");
+                later(&mut a, KeyCode::Char('1'));
+            }
+        }
+
+        #[test]
+        fn picking_any_answer_to_a_risky_question_asks() {
             let send = |question: &str, answers: &[&str], key: char, card: bool| {
                 let mut v = ask(1, "one", question);
                 v["suggested_answers"] = json!(answers);
@@ -8419,19 +8977,25 @@ mod assistant {
                     "Yes, as planned",
                     "Sounds good",
                 ] {
-                    let all = [yes, "Not yet", "Yes, but wait", "No, leave it"];
+                    let all = [yes, "Wait for now", "Keep it back", "No, leave it"];
                     let (asks, a) = send("Shall I deploy it now?", &all, '1', card);
                     assert!(asks, "{yes}, card: {card}");
-                    let text = lines_of(&a, 120, 40).pop().unwrap();
-                    let want = format!("deploys: send \"{yes}\"? y send");
+                    let text = foot_of(&lines_of(&a, 120, 40));
+                    let want =
+                        format!("can't be undone, deploys: send \"{yes}\"? y deploy and send");
                     assert!(text.contains(&want), "{text}");
                     for no in ['2', '3', '4'] {
-                        let (asks, _) = send("Shall I deploy it now?", &all, no, card);
-                        assert!(!asks, "{no}, card: {card}");
+                        let (asks, a) = send("Shall I deploy it now?", &all, no, card);
+                        assert!(asks, "{no}, card: {card}");
+                        let text = foot_of(&lines_of(&a, 120, 40));
+                        assert!(text.contains(" mentions a deploy: send"), "{text}");
                     }
                 }
                 assert!(!send("Is the blue one fine?", &["Yes", "No"], '1', card).0);
-                assert!(!send("Which side is the price on?", &["Right", "Left"], '1', card).0);
+                // A word of the keyword screen in the question is enough to ask.
+                let (asks, a) = send("Which side is the price on?", &["Right", "Left"], '1', card);
+                let text = foot_of(&lines_of(&a, 120, 40));
+                assert!(asks && text.contains("mentions money: send"), "{text}");
             }
         }
 
@@ -8448,7 +9012,7 @@ mod assistant {
                 for c in ['1', '2', '3'] {
                     later(&mut a, KeyCode::Char(c));
                 }
-                a.assistant.draft.text.clone()
+                a.assistant.reply_text()
             };
             let asks = ["Which kettle leads?", "How large is it?", "Any caption?"];
             for (labels, want) in [
@@ -8470,47 +9034,54 @@ mod assistant {
                 let [a, b, c] = want;
                 assert_eq!(
                     built(labels, asks),
-                    format!("{a}: the red kettle. {b}: all of it. {c}: only on phones."),
+                    format!("{a}: the red kettle.\n{b}: all of it.\n{c}: only on phones."),
                     "{labels:?}"
                 );
             }
             // Not even the questions tell them apart.
             assert_eq!(
                 built(["", "", ""], ["Which?", "Which?", "Which?"]),
-                "Question 1: the red kettle. Question 2: all of it. Question 3: only on phones."
+                "Question 1: the red kettle.\nQuestion 2: all of it.\nQuestion 3: only on phones."
             );
         }
 
         #[test]
-        fn all_answered_the_last_question_stays_marked() {
+        fn all_answered_no_question_is_marked() {
             let mut a = paged(home(vec![several(1, "one")]));
             for c in ['1', '2', '3'] {
                 later(&mut a, KeyCode::Char(c));
             }
             let text = screen(&a, 120, 40);
-            assert!(text.contains("▸ 3 of 3"), "{text}");
+            assert!(!text.contains("▸ "), "{text}");
+            assert!(
+                text.contains("✓ 3 of 3   Caption: only on phones."),
+                "{text}"
+            );
             assert!(!text.contains("tab agree"), "{text}");
-            assert!(footer(&a).contains("enter send · backspace previous question"));
+            assert!(footer(&a).starts_with("enter send · backspace change an answer · esc clear"));
             let narrow = lines_of(&a, 80, 24).pop().unwrap();
-            for t in ["2 guesses", "enter send", "backspace previous", "esc clear"] {
+            for t in ["enter send", "backspace change", "esc clear"] {
                 assert!(narrow.contains(t), "{t}: {narrow}");
             }
-            // The count is no key.
             let buf = rendered(&a, 80, 24);
-            assert_eq!(fg_at(&buf, "2 guesses · enter").0, GREY);
             assert_eq!(
                 fg_at(&buf, "enter send ·").0,
                 super::super::super::ui::LAVENDER
             );
-            let all = a.assistant.draft.text.clone();
+            let all = a.assistant.reply_text();
             later(&mut a, KeyCode::Tab);
-            assert_eq!(a.assistant.draft.text, all, "tab changes no answer");
+            assert_eq!(a.assistant.reply_text(), all, "tab changes no answer");
             later(&mut a, KeyCode::Char('1'));
-            assert!(a.assistant.draft.text.ends_with("Caption: yes."));
+            assert_eq!(a.assistant.reply_text(), all, "nor a number");
+            later(&mut a, KeyCode::Backspace);
+            assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
+            later(&mut a, KeyCode::Char('1'));
+            assert!(a.assistant.reply_text().ends_with("Caption: yes."));
+            later(&mut a, KeyCode::Backspace);
             later(&mut a, KeyCode::Backspace);
             assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
             assert!(
-                footer(&a).contains("1-2 answer question 2"),
+                footer(&a).starts_with("enter send · 1-2 pick another"),
                 "{}",
                 footer(&a)
             );
@@ -8543,25 +9114,15 @@ mod assistant {
             later(&mut a, KeyCode::Tab);
             later(&mut a, KeyCode::Tab);
             let wide = row(&a, 120, 40);
-            assert!(
-                wide.ends_with("no guess · 1-3 answer · b look at #88"),
-                "{wide}"
-            );
+            assert!(wide.ends_with("b look at #88"), "{wide}");
             let narrow = row(&a, 80, 24);
-            assert!(narrow.ends_with("no guess · b look at #88"), "{narrow}");
+            assert!(narrow.ends_with("b look at #88"), "{narrow}");
             let text = screen(&a, 80, 24);
-            assert!(
-                text.contains("on 2 of the 3; none on caption: look first"),
-                "{text}"
-            );
-            press(&mut a, KeyCode::Right);
-            a.page = 34;
-            let text = screen(&a, 80, 40);
-            assert!(text.contains("Always yours: y/n first."), "{text}");
-            press(&mut a, KeyCode::Left);
+            assert_eq!(text.matches("look at #88").count(), 1, "{text}");
+            assert!(text.contains("y/n first · 12m"), "{text}");
             // Still offered once all are answered.
             later(&mut a, KeyCode::Char('1'));
-            assert!(row(&a, 120, 40).ends_with("b look at #88"));
+            assert!(footer(&a).contains("b PR #88"), "{}", footer(&a));
         }
 
         #[test]
@@ -8573,20 +9134,17 @@ mod assistant {
             v["reason"] = json!("not sure which.");
             let mut a = paged(home(vec![v.clone()]));
             let text = screen(&a, 120, 40);
-            assert!(text.contains("My guess   1  \"The red kettle\""), "{text}");
+            assert!(text.contains("My guess   1  The red kettle "), "{text}");
             assert!(!text.contains("I'd say"), "{text}");
             later(&mut a, KeyCode::Tab);
-            assert!(footer(&a).contains("my guess"), "{}", footer(&a));
+            assert!(screen(&a, 120, 40).contains("My guess   ✓  The red kettle"));
             press(&mut a, KeyCode::Esc);
             press(&mut a, KeyCode::Left);
             assert!(screen(&a, 120, 40).contains("guess \"The red kettle\""));
             // None where no guess may be.
             v["question"] = json!("Shall I merge it?");
             let text = screen(&paged(home(vec![v])), 120, 40);
-            assert!(
-                text.contains("No suggestion: this merges, and that can't be undone."),
-                "{text}"
-            );
+            assert!(text.contains("Merging is yours to decide."), "{text}");
         }
 
         #[test]
@@ -8600,7 +9158,7 @@ mod assistant {
             v["reason"] = json!("not sure which.");
             let text = screen(&paged(home(vec![v])), 120, 40);
             assert!(
-                text.contains("My guess   1  \"The red kettle, small\""),
+                text.contains("My guess   1  The red kettle, small "),
                 "{text}"
             );
             assert!(!text.contains("1 of 3"), "{text}");
@@ -8654,7 +9212,7 @@ mod assistant {
             v["brief"]["recommend_why"] = json!("A guess: it is the brighter one.");
             let text = screen(&paged(home(vec![v])), 120, 40);
             assert!(
-                text.contains("covers this. It is the brighter one."),
+                text.contains("    Why        It is the brighter one."),
                 "{text}"
             );
         }
@@ -8665,23 +9223,28 @@ mod assistant {
             for c in ['1', '2', '3'] {
                 ch(&mut a, c);
             }
-            let all = "Photo: the red kettle. Size: all of it. Caption: only on phones.";
-            assert_eq!(a.assistant.draft.text, all);
+            let all = "Photo: the red kettle.\nSize: all of it.\nCaption: only on phones.";
+            assert_eq!(a.assistant.reply_text(), all);
             press(&mut a, KeyCode::Backspace);
-            assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
-            assert_eq!(a.assistant.draft.text, all);
+            assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
+            press(&mut a, KeyCode::Backspace);
+            let text = screen(&a, 120, 40);
+            assert!(
+                text.contains("▸ 2 of 3") && text.contains("✓  All of it"),
+                "{text}"
+            );
+            assert_eq!(a.assistant.reply_text(), all);
             ch(&mut a, '1');
-            let changed = "Photo: the red kettle. Size: half the width. Caption: only on phones.";
-            assert_eq!(a.assistant.draft.text, changed);
-            assert!(footer(&a).starts_with("includes 1 guess"), "{}", footer(&a));
-            // `space` writes on, `esc` stops and keeps it, `esc` again clears the picks.
+            let changed = "Photo: the red kettle.\nSize: half the width.\nCaption: only on phones.";
+            assert_eq!(a.assistant.reply_text(), changed);
+            assert_eq!(screen(&a, 120, 40).matches("← my guess").count(), 1);
+            // `space` writes, `esc` stops, `esc` again clears the picks.
             ch(&mut a, ' ');
             assert!(a.assistant.writing());
-            assert!(footer(&a).contains("includes 1 guess"));
             press(&mut a, KeyCode::Esc);
-            assert_eq!(a.assistant.draft.text, changed);
+            assert_eq!(a.assistant.reply_text(), changed);
             press(&mut a, KeyCode::Esc);
-            assert!(a.assistant.draft.is_empty());
+            assert!(a.assistant.reply_text().is_empty());
             assert!(screen(&a, 120, 40).contains("▸ 1 of 3"));
             // Taken back, the picks are there again and it asks again.
             for c in ['1', '2', '3'] {
@@ -8690,10 +9253,10 @@ mod assistant {
             later(&mut a, KeyCode::Enter);
             ch(&mut a, 'y');
             ch(&mut a, 'u');
-            assert_eq!(a.assistant.draft.text, all);
-            assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
+            assert_eq!(a.assistant.reply_text(), all);
+            assert!(screen(&a, 120, 40).contains("✓ 3 of 3"));
             press(&mut a, KeyCode::Backspace);
-            assert!(screen(&a, 120, 40).contains("▸ 2 of 3"));
+            assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
             later(&mut a, KeyCode::Enter);
             assert!(a.assistant.confirming());
         }
@@ -8718,7 +9281,7 @@ mod assistant {
             one["brief"]["parts"][2]["options"][1] = json!("Deploy it");
             let (asks, text) = sent(&one);
             assert!(
-                asks && text.starts_with("deploys, 1 guess of mine"),
+                asks && text.starts_with("can't be undone, deploys, 1 guess of mine"),
                 "{text}"
             );
             let mut one = v.clone();
@@ -8731,7 +9294,7 @@ mod assistant {
             let mut a = paged(home(vec![several(1, "one"), ask(2, "two", "B?")]));
             let text = screen(&a, 80, 24);
             for t in [
-                "My guess",
+                "← my guess",
                 "▸ 1 of 3   Which kettle leads?",
                 "2 of 3   How large is it?",
                 "3 of 3   Does it have a caption?",
@@ -8752,10 +9315,7 @@ mod assistant {
             let mut a = paged(home(vec![several(1, "one")]));
             press(&mut a, KeyCode::Right);
             let text = screen(&a, 120, 40);
-            assert!(
-                text.contains("My guess    on 2 of the 3 questions"),
-                "{text}"
-            );
+            assert!(text.contains(" Photo · Size · Caption"), "{text}");
             assert!(text.contains("▸ 1 of 3"), "{text}");
             // The question the keys answer stays in sight on a short screen.
             (a.width, a.page) = (80, 13);
@@ -8769,7 +9329,7 @@ mod assistant {
             later(&mut a, KeyCode::Enter);
             assert!(a.assistant.confirming());
             assert!(matches!(
-                ch(&mut a, 'y'),
+                send_yes(&mut a),
                 Action::AssistantAnswer { id: 1, .. }
             ));
         }
@@ -8788,15 +9348,19 @@ mod assistant {
             press(&mut a, KeyCode::Right);
             a.page = 34;
             let text = screen(&a, 120, 40);
-            assert!(text.contains(" Open "), "{text}");
+            assert!(text.contains(" PR  "), "{text}");
             // Its number is no warning: what state it is in has the colour.
             assert_eq!(fg_at(&rendered(&a, 120, 40), "#88  ").0, GREY);
             // What to look at has its key once, on the last line.
             assert_eq!(text.matches("look at #88").count(), 1, "{text}");
-            a.page = 13;
-            let text = screen(&a, 80, 24);
-            assert!(!text.contains(" Open "), "{text}");
-            assert!(!text.contains("No rule or past answer"), "{text}");
+            // What is open goes below it, then its why.
+            for (h, pr, why) in [(24, true, true), (21, false, true), (20, false, false)] {
+                let text = screen(&a, 80, h);
+                assert_eq!(text.contains(" PR  "), pr, "{h}: {text}");
+                assert_eq!(text.contains(" Why "), why, "{h}: {text}");
+                assert!(text.contains("3  Only on phones"), "{h}: {text}");
+            }
+            let text = screen(&a, 80, 20);
             assert!(
                 text.contains("▸ 1 of 3") && text.contains("2  The blue kettle"),
                 "{text}"
@@ -8811,14 +9375,23 @@ mod assistant {
                 ask(3, "three", "Which name?"),
             ]);
             let text = screen(&a, 120, 40);
+            for t in [
+                "    Kettle photo                  guess \"The red kettle\"",
+                "    Kettle page                   3 questions · 2 guesses",
+                "    Which name?                   no suggestion",
+            ] {
+                assert!(text.contains(t), "{t}: {text}");
+            }
+            // On one line where the screen is short.
+            let short = screen(&a, 120, 28);
             assert!(
-                text.contains("Kettle photo: guess \"The red kettle\" · Kettle page · 1 more"),
-                "{text}"
+                short.contains("Kettle photo: guess \"The red kettle\" · Kettle page · 1 more"),
+                "{short}"
             );
             press(&mut a, KeyCode::Enter);
             let lines = lines_of(&a, 120, 40);
             let at = row_with(&lines, "Kettle page");
-            assert!(lines[at + 1].contains("Settle the photo, its size and text."));
+            assert!(lines[at + 1].contains("Photo · Size · Caption"));
             assert!(lines[at + 1].contains("3 questions · 2 guesses"));
         }
 
@@ -8858,6 +9431,1367 @@ mod assistant {
             assert_eq!(asks(&mut a), 0);
             assert_eq!(a.assistant_unsent().len(), 1, "still not confirmed");
         }
+
+        /// How one decision reads: every thing it says in its own place, and once.
+        mod blocks {
+            use super::*;
+
+            /// The kettle photo, with facts.
+            fn told(id: i64, name: &str) -> Value {
+                let mut v = taste(id, name, "The red kettle");
+                v["brief"]["facts"] = json!([
+                    {"state": "open", "text": "The shop page has no picture yet"},
+                    {"state": "done", "text": "Both photos cropped"},
+                    {"state": "done", "text": "Alt text written"},
+                    {"state": "blocked", "text": "The print run, until a photo is picked"}
+                ]);
+                v
+            }
+
+            /// A brief from before topics and facts, with `answers`.
+            fn older(answers: &[&str]) -> Value {
+                let mut v = taste(1, "one", answers[0]);
+                v["suggested_answers"] = json!(answers);
+                v["brief"]["topic"] = Value::Null;
+                v
+            }
+
+            fn trimmed(lines: &[String]) -> Vec<&str> {
+                lines.iter().map(|l| l.trim_end()).collect()
+            }
+
+            #[test]
+            fn the_suggestion_is_printed_once() {
+                for (basis, says) in [("guess", "My guess"), ("habit", "I'd say ")] {
+                    let mut v = told(1, "one");
+                    v["brief"]["recommend_basis"] = json!(basis);
+                    if basis == "habit" {
+                        v["brief"]["recommend_action"] = json!("reply");
+                    }
+                    let a = paged(home(vec![v]));
+                    let lines = lines_of(&a, 120, 40);
+                    // On the page once; the input line below it is what tab would write.
+                    let printed: Vec<&String> = lines
+                        .iter()
+                        .filter(|l| l.contains("The red kettle") && !l.starts_with("❯ "))
+                        .collect();
+                    assert_eq!(printed.len(), 1, "{basis}: {lines:#?}");
+                    let head = format!("    {says}   1  The red kettle ");
+                    assert!(printed[0].starts_with(&head), "{}", printed[0]);
+                    assert!(printed[0].ends_with("tab agree"), "{}", printed[0]);
+                    assert_eq!(bold_at(&a, "The red kettle "), basis == "habit");
+                }
+            }
+
+            #[test]
+            fn a_fact_has_its_own_line_and_its_state_once() {
+                let mut a = paged(home(vec![told(1, "one")]));
+                let rows = |lines: &[String], indent: &str| {
+                    let at = row_with(lines, "The print run");
+                    assert_eq!(
+                        trimmed(&lines[at..at + 5]),
+                        [
+                            format!("{indent}Blocked    The print run, until a photo is picked"),
+                            format!("{indent}Now        The shop page has no picture yet"),
+                            format!("{indent}Done       Both photos cropped"),
+                            format!("{indent}           Alt text written"),
+                            String::new(),
+                        ],
+                        "{lines:#?}"
+                    );
+                    let text = lines.join("\n");
+                    // Neither the older label nor the older paragraph.
+                    assert!(!text.contains("Going on") && !text.contains("Both photos are in"));
+                };
+                rows(&lines_of(&a, 120, 40), "    ");
+                // The card is the same renderer, a little further left.
+                press(&mut a, KeyCode::Right);
+                assert!(a.assistant.card_open());
+                let card = lines_of(&a, 120, 40);
+                let at = row_with(&card, "The shop page has no picture yet");
+                assert_eq!(
+                    card[at].trim_end(),
+                    " Now         The shop page has no picture yet"
+                );
+                assert_eq!(card[at + 2].trim_end(), "             Alt text written");
+                assert!(card[at + 3].is_empty());
+            }
+
+            #[test]
+            fn a_card_says_what_the_page_says() {
+                let old = older(&["The red kettle", "The blue kettle"]);
+                for v in [told(1, "one"), several(1, "one"), old] {
+                    let mut a = paged(home(vec![v]));
+                    a.page = 34;
+                    // The words of the block, without where they stand.
+                    let words = |lines: Vec<String>, from: usize| -> Vec<String> {
+                        let end = lines
+                            .iter()
+                            .position(|l| l.contains(" Why "))
+                            .expect("a why line");
+                        lines[from..=end]
+                            .iter()
+                            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                            .collect()
+                    };
+                    let page = lines_of(&a, 120, 40);
+                    let at = page.iter().position(|l| l.starts_with("❯ ")).unwrap();
+                    let page = words(page, at + 1);
+                    press(&mut a, KeyCode::Right);
+                    let card = lines_of(&a, 120, 40);
+                    let at = row_with(&card, "────") + 1;
+                    assert_eq!(page, words(card, at + 1));
+                }
+            }
+
+            #[test]
+            fn an_older_summary_is_one_sentence_to_a_line() {
+                let mut v = older(&["Yes", "No"]);
+                v["brief"]["summary"] = json!(
+                    "The lids fit most kettles, e.g. the red one. Two are late (#12. and the \
+                     blue one). The shop opens on Monday."
+                );
+                let a = paged(home(vec![v.clone()]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "Going on");
+                assert_eq!(
+                    trimmed(&lines[at..at + 4]),
+                    [
+                        "    Going on   The lids fit most kettles, e.g. the red one",
+                        "               Two are late (#12. and the blue one)",
+                        "               The shop opens on Monday",
+                        "",
+                    ]
+                );
+                // Three lines at most, and the last says that there is more.
+                v["brief"]["summary"] = json!("One is in. Two is in. Three is in. Four is in.");
+                let a = paged(home(vec![v]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "Going on");
+                assert!(
+                    lines[at + 2].trim_end().ends_with("Three is in…"),
+                    "{lines:#?}"
+                );
+                assert!(lines[at + 3].is_empty());
+            }
+
+            #[test]
+            fn an_older_title_is_its_first_clause() {
+                for (needs, title) in [
+                    (
+                        "Approve the lids order, and say whether the blue kettle keeps its box.",
+                        "Approve the lids order",
+                    ),
+                    (
+                        "Wait for the potter, or answer yourself: which glaze goes on the tall one?",
+                        "Wait for the potter",
+                    ),
+                    // Too short a clause to name anything by.
+                    (
+                        "Yes, no: say which of the two kettles on the shelf goes to the window",
+                        "Yes, no: say which of the two kettles…",
+                    ),
+                    (
+                        "Choose which of the kettles standing on the second shelf goes to the window",
+                        "Choose which of the kettles standing on…",
+                    ),
+                ] {
+                    let mut v = older(&["Yes", "No"]);
+                    v["brief"]["needs"] = json!(needs);
+                    let a = paged(home(vec![v]));
+                    let lines = lines_of(&a, 120, 40);
+                    let at = lines.iter().position(|l| l.starts_with("❯ ")).unwrap();
+                    let row = lines[at].trim_start_matches("❯ ");
+                    assert!(row.starts_with(&format!("{title}  ")), "{row}");
+                    assert_eq!(lines[at + 1].trim(), needs, "all of it below");
+                }
+            }
+
+            #[test]
+            fn a_shared_opening_is_grey_after_the_first_answer() {
+                let answers = [
+                    "Order the lids. Keep the box.",
+                    "Order the lids. Drop the box.",
+                    "Order the lids. Ask me again on Monday.",
+                ];
+                let a = paged(home(vec![older(&answers)]));
+                let buf = rendered(&a, 120, 40);
+                let colours = |answer: &str| {
+                    let (x, y) = find(&buf, answer);
+                    let own = "Order the lids. ".len() as u16;
+                    (buf[(x, y)].fg, buf[(x + own, y)].fg)
+                };
+                assert_eq!(colours(answers[0]), (Color::Reset, Color::Reset));
+                assert_eq!(colours(answers[1]), (GREY, Color::Reset));
+                assert_eq!(colours(answers[2]), (GREY, Color::Reset));
+                // Not for one word, nor where one answer is the opening itself.
+                for answers in [
+                    ["Yes, the red one", "Yes, the blue one"],
+                    ["Order the lids", "Order the lids, and drop the box"],
+                ] {
+                    let a = paged(home(vec![older(&answers)]));
+                    let buf = rendered(&a, 120, 40);
+                    let (x, y) = find(&buf, answers[1]);
+                    assert_eq!(buf[(x, y)].fg, Color::Reset, "{answers:?}");
+                }
+            }
+
+            #[test]
+            fn why_is_one_line_of_its_own() {
+                let mut v = told(1, "one");
+                v["brief"]["recommend_why"] = json!("it is the brighter one.");
+                for v in [v, several(1, "one")] {
+                    let mut a = paged(home(vec![v]));
+                    a.page = 34;
+                    for _ in 0..2 {
+                        let text = screen(&a, 120, 40);
+                        let why: Vec<&str> = text.lines().filter(|l| l.contains(" Why ")).collect();
+                        assert_eq!(why.len(), 1, "{text}");
+                        assert!(why[0].trim_start().starts_with("Why    "), "{text}");
+                        assert!(why[0].contains(" It "), "{text}");
+                        for never in ["No rule or past", "Always yours", "I'll ask", "Why:"] {
+                            assert!(!text.contains(never), "{never}: {text}");
+                        }
+                        press(&mut a, KeyCode::Right);
+                    }
+                }
+            }
+
+            #[test]
+            fn agreeing_that_asks_says_so_on_the_title_row() {
+                let soft = {
+                    let mut v = ready(1, "one", "Which kettle?", "Post it on the wall");
+                    v["suggested_answers"] = json!(["Post it on the wall", "Neither"]);
+                    v
+                };
+                let sent = ready(1, "one", "Which kettle?", "The red kettle");
+                let own = |mut v: Value| {
+                    v["always_ask"] = json!(false);
+                    v["reason"] = json!("a choice for the shop");
+                    v
+                };
+                let open = own(told(1, "one"));
+                let parts = own(several(1, "one"));
+                let mut seen = Vec::new();
+                for v in [told(1, "one"), several(1, "one"), soft, sent, open, parts] {
+                    let questions = v["brief"]["parts"].as_array().map_or(1, Vec::len);
+                    let mut a = paged(home(vec![v]));
+                    let says = |a: &App| {
+                        let lines = lines_of(a, 120, 40);
+                        let at = lines.iter().position(|l| l.starts_with("❯ ")).unwrap();
+                        lines[at].contains(" · y/n first · ")
+                    };
+                    let before = says(&a);
+                    // Agree with all of it, and pick where there is nothing to agree with.
+                    for _ in 0..questions {
+                        let was = a.assistant.reply_text();
+                        later(&mut a, KeyCode::Tab);
+                        if a.assistant.reply_text() == was {
+                            later(&mut a, KeyCode::Char('2'));
+                        }
+                    }
+                    later(&mut a, KeyCode::Enter);
+                    assert_eq!(before, a.assistant.confirming(), "{}", screen(&a, 120, 40));
+                    seen.push(before);
+                }
+                assert!(seen.contains(&true) && seen.contains(&false), "{seen:?}");
+            }
+
+            #[test]
+            fn several_questions_list_no_question_twice() {
+                let mut a = paged(home(vec![several(1, "one")]));
+                let mut v = several(1, "one");
+                v["brief"]["needs"] = json!("Say which kettle leads, how large, and its caption.");
+                let b = paged(home(vec![v]));
+                assert_eq!(
+                    screen(&a, 120, 40),
+                    screen(&b, 120, 40),
+                    "its needs is not shown"
+                );
+                for _ in 0..2 {
+                    let text = screen(&a, 120, 40);
+                    for q in [
+                        "Which kettle leads",
+                        "How large is it",
+                        "Does it have a caption",
+                    ] {
+                        assert_eq!(text.matches(q).count(), 1, "{q}: {text}");
+                    }
+                    assert!(!text.contains("of the 3 questions"), "{text}");
+                    assert_eq!(text.matches("Photo · Size · Caption").count(), 1, "{text}");
+                    press(&mut a, KeyCode::Right);
+                }
+            }
+
+            /// Five decisions, as a busy project has them.
+            fn five() -> Vec<Value> {
+                let mut v: Vec<Value> = vec![told(1, "one"), told(2, "two"), several(3, "three")];
+                v.push(ready(4, "four", "Which region?", "West"));
+                v.push(told(5, "five"));
+                for (n, topic) in [(0, "Kettle photo"), (1, "Lid colour"), (4, "Box size")] {
+                    v[n]["brief"]["topic"] = json!(topic);
+                }
+                v[1]["suggested_answers"] =
+                    json!(["The red kettle", "The blue kettle", "Let me see them first"]);
+                v
+            }
+
+            fn all_five_fit(w: u16, h: u16) {
+                let mut a = paged(home(five()));
+                for _ in 0..5 {
+                    let lines = lines_of(&a, w, h);
+                    let text = lines.join("\n");
+                    for t in [
+                        "Kettle photo",
+                        "Lid colour",
+                        "Kettle page",
+                        "Which region",
+                        "Box size",
+                    ] {
+                        assert!(text.contains(t), "{t}: {text}");
+                    }
+                    let id = a.assistant.card_id();
+                    // What it needs and every answer stay, whatever else gave way.
+                    let answers: &[&str] = match id {
+                        Some(3) => &["1  The red kettle", "2  The blue kettle"],
+                        Some(4) => &["1  West"],
+                        _ => &["1  The red kettle", "2  The blue kettle"],
+                    };
+                    for t in answers {
+                        assert!(text.contains(t), "{id:?} {t}: {text}");
+                    }
+                    assert!(!text.contains("↓ "), "nothing below the screen: {text}");
+                    press(&mut a, KeyCode::Down);
+                }
+            }
+
+            #[test]
+            fn five_decisions_fit_120x40_with_each_open() {
+                all_five_fit(120, 40);
+                // With all that the open one has to say.
+                let mut a = paged(home(five()));
+                press(&mut a, KeyCode::Down);
+                let text = screen(&a, 120, 40);
+                assert!(
+                    text.contains("Alt text written") && text.contains("    Why "),
+                    "{text}"
+                );
+            }
+
+            #[test]
+            fn five_decisions_fit_80x24_with_each_open() {
+                all_five_fit(80, 24);
+            }
+
+            #[test]
+            fn what_gives_way_goes_in_order() {
+                let mut a = paged(home(five()));
+                press(&mut a, KeyCode::Down);
+                // From tall to short, what there is no more room for.
+                let mut gone: Vec<&str> = Vec::new();
+                for h in (18..=44).rev() {
+                    let lines = lines_of(&a, 120, h);
+                    let text = lines.join("\n");
+                    let row = |t: &str| lines.iter().position(|l| l.contains(t));
+                    let (Some(title), Some(next)) = (row("❯ Kettle photo"), row("  Lid colour"))
+                    else {
+                        continue;
+                    };
+                    let second = row("  Kettle page").unwrap_or(next);
+                    let checks = [
+                        ("room between", !lines[second - 1].is_empty()),
+                        ("room around", !lines[next - 1].is_empty()),
+                        (
+                            "room inside",
+                            row("My guess").is_some_and(|at| !lines[at - 1].is_empty()),
+                        ),
+                        ("facts after two", !text.contains("Both photos cropped")),
+                        ("why", !text.contains("    Why ")),
+                        ("facts", !text.contains("The print run")),
+                    ];
+                    for (what, is_gone) in checks {
+                        if is_gone && !gone.contains(&what) {
+                            gone.push(what);
+                        }
+                    }
+                    // Two facts left say how many are not there.
+                    let two = "The shop page has no picture yet";
+                    if text.contains(two) && !text.contains("Alt text written") {
+                        assert!(text.contains(&format!("{two}  +2 more")), "{text}");
+                    }
+                    assert!(
+                        lines[title + 1].contains("Pick the photo that leads."),
+                        "{text}"
+                    );
+                    assert!(text.contains("2  The blue kettle"), "{text}");
+                }
+                let order = [
+                    "room between",
+                    "room around",
+                    "room inside",
+                    "facts after two",
+                    "why",
+                    "facts",
+                ];
+                assert_eq!(gone, order);
+            }
+
+            #[test]
+            fn a_built_reply_has_one_answer_to_a_line() {
+                let mut a = paged(home(vec![several(1, "one")]));
+                later(&mut a, KeyCode::Tab);
+                later(&mut a, KeyCode::Tab);
+                later(&mut a, KeyCode::Char('2'));
+                assert_eq!(
+                    a.assistant.reply_text(),
+                    "Photo: the red kettle.\nSize: all of it.\nCaption: no."
+                );
+                let at_size = |a: &App, w: u16, h: u16| {
+                    let lines = lines_of(a, w, h);
+                    let at = lines
+                        .iter()
+                        .rposition(|l| l.contains("Photo: the red kettle."))
+                        .unwrap();
+                    assert_eq!(
+                        lines[at..at + 3]
+                            .iter()
+                            .map(|l| l.trim())
+                            .collect::<Vec<_>>(),
+                        [
+                            "✓ 1 of 3   Photo: the red kettle.  ← my guess",
+                            "✓ 2 of 3   Size: all of it.  ← my guess",
+                            "✓ 3 of 3   Caption: no.",
+                        ]
+                    );
+                };
+                let shows = |a: &App| {
+                    for (w, h) in [(120, 40), (120, 26), (80, 24)] {
+                        at_size(a, w, h);
+                    }
+                };
+                shows(&a);
+                later(&mut a, KeyCode::Enter);
+                assert!(a.assistant.confirming(), "always yours: y/n first");
+                shows(&a);
+            }
+
+            /// The decisions under the open one make the room for its answers, before its facts do.
+            #[test]
+            fn answers_push_out_the_other_decisions_first() {
+                let mut v = several(1, "one");
+                v["brief"]["facts"] = told(1, "one")["brief"]["facts"].clone();
+                let rest = [
+                    ask(2, "two", "B?"),
+                    ask(3, "three", "C?"),
+                    ask(4, "four", "D?"),
+                ];
+                let mut all = vec![v];
+                all.extend(rest);
+                let mut a = paged(home(all));
+                for _ in 0..2 {
+                    later(&mut a, KeyCode::Tab);
+                }
+                later(&mut a, KeyCode::Char('2'));
+                {
+                    let text = screen(&a, 80, 20);
+                    assert!(text.contains("The print run, until"), "{text}");
+                    assert!(text.contains("Alt text written"), "{text}");
+                    assert!(text.contains("2 below"), "{text}");
+                    assert!(text.contains("  Caption: no."), "{text}");
+                }
+                // While y/n is asked, all of what goes out shows with it, whatever else has to go.
+                later(&mut a, KeyCode::Enter);
+                let text = screen(&a, 80, 15);
+                assert!(
+                    text.contains("Photo: the red kettle.") && text.contains("Caption: no."),
+                    "{text}"
+                );
+                assert!(text.contains("n cancel"), "{text}");
+            }
+
+            #[test]
+            fn a_bare_yes_is_barred_by_an_act_in_any_fact() {
+                // As a server that screens less would hand it out.
+                let with = |fact: &str| {
+                    let mut v = taste(1, "one", "Yes");
+                    v["question"] = json!("Shall I go on?");
+                    v["suggested_answers"] = json!(["Yes", "No"]);
+                    v["brief"]["needs"] = json!("Say yes or no.");
+                    v["brief"]["topic"] = json!("The kettle");
+                    v["brief"]["facts"] = json!([
+                        {"state": "done", "text": "Both photos cropped"},
+                        {"state": "open", "text": "The shelf is half full"},
+                        {"state": "open", "text": fact}
+                    ]);
+                    screen(&paged(home(vec![v])), 120, 40)
+                };
+                let text = with("The lid is on the bench");
+                assert!(text.contains("My guess   1  Yes"), "{text}");
+                let text = with("Yes deletes the orders table");
+                assert!(!text.contains("My guess"), "{text}");
+            }
+
+            #[test]
+            fn all_of_a_long_reply_can_be_read_where_it_is_asked_about() {
+                let words = |n: usize| -> String {
+                    let all: Vec<String> = (0..n).map(|n| format!("kettle{n}")).collect();
+                    format!("{}.", all.join(" "))
+                };
+                // As much as a screen, and as long as a reply may be.
+                for (n, w, h, scrolls) in [
+                    (90, 80, 24, true),
+                    (200, 80, 24, true),
+                    (200, 80, 16, true),
+                    (200, 120, 40, false),
+                ] {
+                    let long = words(n);
+                    assert!(long.chars().count() <= crate::fleet::proto::ItemBrief::REPLY_MAX);
+                    let mut v = told(1, "one");
+                    v["brief"]["recommend_reply"] = json!(long);
+                    v["suggested_answers"] = json!([long, "Neither"]);
+                    let mut a = paged(home(vec![v]));
+                    a.width = w;
+                    // As the event loop sets it.
+                    let area = ratatui::layout::Rect::new(0, 0, w, h);
+                    let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
+                    a.page = hit.list_rows() - 1;
+                    later(&mut a, KeyCode::Tab);
+                    later(&mut a, KeyCode::Enter);
+                    assert!(a.assistant.confirming());
+                    // Its start and the question are in sight; the rest is below.
+                    let read = |a: &App| lines_of(a, w, h).join("\n");
+                    let first = read(&a);
+                    assert!(first.contains("kettle0 "), "{first}");
+                    assert!(first.contains("y send · n cancel"), "{first}");
+                    let end = format!("kettle{}.", n - 1);
+                    assert_eq!(!first.contains(&end), scrolls, "{n} {w}x{h}: {first}");
+                    assert_eq!(first.contains(" more line"), scrolls, "{first}");
+                    let mut all = first;
+                    loop {
+                        let was = read(&a);
+                        press(&mut a, KeyCode::PageDown);
+                        let now = read(&a);
+                        if now == was {
+                            break;
+                        }
+                        all.push_str(&now);
+                    }
+                    for k in 0..n {
+                        assert!(all.contains(&format!("kettle{k}")), "{k} {w}x{h}");
+                    }
+                    assert!(a.assistant.confirming(), "reading answers nothing");
+                    later(&mut a, KeyCode::Char('y'));
+                    let sent = held_out(&mut a);
+                    assert!(
+                        matches!(&sent[..], [Action::AssistantAnswer { text, .. }] if *text == long),
+                        "{sent:?}"
+                    );
+                }
+            }
+
+            /// The same for what the why, the other answers and a question's own options say, whatever
+            /// the server let through.
+            #[test]
+            fn a_bare_yes_is_barred_by_the_why_and_the_other_answers() {
+                let act = "keep the orders table, delete nothing";
+                let calm = "it is the brighter one";
+                let whole = |why: &str, other: &str| {
+                    let mut v = taste(1, "one", "Yes");
+                    v["question"] = json!("Shall I go on?");
+                    v["suggested_answers"] = json!(["Yes", other]);
+                    v["brief"]["needs"] = json!("Say yes or no.");
+                    v["brief"]["topic"] = json!("The kettle");
+                    v["brief"]["recommend_why"] = json!(why);
+                    screen(&paged(home(vec![v])), 120, 40).contains("My guess   1  Yes")
+                };
+                assert!(whole(calm, "No"));
+                assert!(!whole(&format!("it won't {act}"), "No"), "the why");
+                assert!(!whole(calm, &format!("No, {act}")), "the other answer");
+                let part = |why: &str, other: &str, listed: &str| {
+                    let mut v = several(1, "one");
+                    v["suggested_answers"] = json!([listed]);
+                    v["brief"]["recommend_why"] = json!(why);
+                    v["brief"]["parts"][0]["pick"] = Value::Null;
+                    v["brief"]["parts"][2]["pick"] = json!(0);
+                    v["brief"]["parts"][2]["basis"] = json!("guess");
+                    v["brief"]["parts"][2]["options"] = json!(["Yes", other]);
+                    screen(&paged(home(vec![v])), 120, 40).contains("1  Yes  ← my guess")
+                };
+                assert!(part(calm, "No", "Both"));
+                assert!(!part(calm, &format!("No, {act}"), "Both"), "its option");
+                assert!(!part(&format!("it won't {act}"), "No", "Both"), "the why");
+                assert!(!part(calm, "No", &format!("No, {act}")), "an answer");
+            }
+
+            #[test]
+            fn labels_and_options_are_one_line_each() {
+                let mut v = several(1, "one");
+                v["brief"]["parts"][0]["label"] = json!("Pho\nto");
+                v["brief"]["parts"][0]["options"] = json!(["The red\nkettle", "The\n\nblue one"]);
+                let mut a = paged(home(vec![v]));
+                let text = screen(&a, 120, 40);
+                assert!(text.contains("1  The red kettle"), "{text}");
+                assert!(text.contains("2  The blue one"), "{text}");
+                assert!(text.contains("Pho to · Size · Caption"), "{text}");
+                for c in ['2', '1', '1'] {
+                    later(&mut a, KeyCode::Char(c));
+                }
+                assert_eq!(
+                    a.assistant.reply_text(),
+                    "Pho to: the blue one.\nSize: half the width.\nCaption: yes."
+                );
+            }
+
+            #[test]
+            fn a_page_that_scrolls_keeps_the_facts_of_the_open_one() {
+                let all = (1..=30).map(|n| told(n, &format!("s{n}"))).collect();
+                let a = paged(home(all));
+                let text = screen(&a, 120, 40);
+                assert!(text.contains("↓ "), "it scrolls: {text}");
+                for t in [
+                    "The print run",
+                    "The shop page",
+                    "Both photos",
+                    "Alt text",
+                    "    Why ",
+                ] {
+                    assert!(text.contains(t), "{t}: {text}");
+                }
+            }
+
+            /// Sessions started with no project have a folder each: one name for all of them.
+            #[test]
+            fn sessions_in_folders_of_their_own_are_listed_as_no_project() {
+                let folder =
+                    |n: i64| format!("~/pooltime-sessions/2026-03-0{n}-sort-lids-1a2b3c4{n}");
+                let own = |n: i64, topic: &str| {
+                    let mut v = told(n, &format!("own-{n}"));
+                    v["project"] = json!(folder(n));
+                    v["brief"]["topic"] = json!(topic);
+                    v
+                };
+                let mut idle = done_session("s-idle", vec![], None);
+                idle.info.project = folder(3);
+                let mut a = on_app();
+                let mut snap = a.snap.clone();
+                snap.sessions.push(idle);
+                a.set_snapshot(snap);
+                let rows = (1..=3)
+                    .map(|n| {
+                        project(
+                            "default",
+                            &folder(n),
+                            "shadow",
+                            "normal",
+                            figures(json!({})),
+                        )
+                    })
+                    .collect();
+                let needs = vec![own(1, "Lid order"), own(2, "Shelf plan"), told(4, "shop")];
+                load(&mut a, overview(needs, vec![], vec![]), rows);
+                ctrl_n(&mut a);
+                let lines = lines_of(&a, 120, 40);
+                let text = lines.join("\n");
+                assert!(!text.contains("pooltime-sessions"), "{text}");
+                assert_eq!(text.matches("No project").count(), 1, "{text}");
+                let at = row_with(&lines, "No project");
+                assert!(lines[at].contains("2 decisions"), "{}", lines[at]);
+                assert!(
+                    text.contains(" Assistant · 3 decisions: 1 in 1 project, 2 with no project"),
+                    "{text}"
+                );
+                assert!(lines[at].contains("per session"), "{}", lines[at]);
+                // The longest word of its column pushes nothing out of line.
+                let end = |l: &str| l.trim_end().chars().count();
+                let head = &lines[row_with(&lines, "Needs you")];
+                assert!(head.trim_end().ends_with("wait"), "{head}");
+                assert_eq!(end(&lines[at]), end(head), "{text}");
+                // Both on one page, each with its own session's level.
+                while !lines_of(&a, 120, 40)[at].starts_with("❯ No project") {
+                    press(&mut a, KeyCode::Down);
+                }
+                let foot = foot_of(&lines_of(&a, 120, 40)).clone();
+                assert!(!foot.contains("l level"), "{foot}");
+                ch(&mut a, 'l');
+                assert!(
+                    a.assistant_picker_detail().is_none(),
+                    "there is none to set"
+                );
+                press(&mut a, KeyCode::Enter);
+                let text = screen(&a, 120, 40);
+                assert!(text.contains(" No project · 2 decisions"), "{text}");
+                assert!(
+                    text.contains("Lid order") && text.contains("Shelf plan"),
+                    "{text}"
+                );
+                match pick(&mut a, 'L') {
+                    Action::AssistantSetting { scope, .. } => {
+                        assert!(matches!(scope, Scope::Session(_)), "{scope:?}")
+                    }
+                    other => panic!("{other:?}"),
+                }
+                // Its care too, from what the server says it is.
+                let mut ov = a.assistant.overview.clone().unwrap();
+                let id = ov.needs_you[0].session_id.clone();
+                for (sid, care) in [(id.as_str(), "strict"), ("s-idle", "relaxed")] {
+                    let set = json!({"level": "watch", "max_level": "autopilot", "care": care});
+                    let set = serde_json::from_value(set).unwrap();
+                    ov.sessions.insert(sid.to_owned(), set);
+                }
+                a.assistant.overview = Some(ov);
+                let care = |a: &mut App, now: &str| {
+                    ch(a, 'c');
+                    let line = a.assistant_picker_detail().map(|l| l.to_string());
+                    assert!(line.unwrap().ends_with(&format!("Now: {now}.")));
+                    press(a, KeyCode::Right);
+                    match press(a, KeyCode::Enter) {
+                        Action::AssistantSetting {
+                            scope: Scope::Session(id),
+                            level: None,
+                            care: Some(_),
+                        } => id,
+                        other => panic!("{other:?}"),
+                    }
+                };
+                assert_eq!(care(&mut a, "strict"), id);
+                // A session that asks nothing has both keys as well.
+                for _ in 0..40 {
+                    let lines = lines_of(&a, 120, 40);
+                    if lines
+                        .iter()
+                        .any(|l| l.starts_with("❯") && l.contains("s-idle"))
+                    {
+                        break;
+                    }
+                    if lines.iter().any(|l| l.starts_with("❯") && l.ends_with('▸')) {
+                        let foot = a.assistant_footer(120);
+                        assert!(!foot.contains("l level"), "{foot}");
+                        press(&mut a, KeyCode::Right);
+                    }
+                    press(&mut a, KeyCode::Down);
+                }
+                let foot = a.assistant_footer(120);
+                assert!(
+                    foot.contains("L level · c care"),
+                    "{foot}\n{}",
+                    screen(&a, 120, 40)
+                );
+                assert_eq!(care(&mut a, "relaxed"), "s-idle");
+                match pick(&mut a, 'L') {
+                    Action::AssistantSetting {
+                        scope: Scope::Session(id),
+                        level: Some(_),
+                        ..
+                    } => assert_eq!(id, "s-idle"),
+                    other => panic!("{other:?}"),
+                }
+            }
+
+            #[test]
+            fn a_long_answer_is_whole_and_sent_as_shown() {
+                let long = format!(
+                    "The red kettle{}. Then the blue one.",
+                    ", with the lid on and the spout to the left".repeat(14)
+                );
+                assert!(long.chars().count() > 500);
+                let mut v = ready(1, "one", "Which kettle?", &long);
+                v["suggested_answers"] = json!([long, "Neither"]);
+                let mut a = paged(home(vec![v]));
+                let shown = lines_of(&a, 120, 40);
+                let at = row_with(&shown, "1  The red kettle");
+                let end = row_with(&shown, "2  Neither");
+                let words = |t: &str| t.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+                let text = shown[at..end].join(" ").replace("tab agree", "");
+                let text = text.split_once("1  ").unwrap().1.to_owned();
+                assert_eq!(words(&text), words(&long));
+                later(&mut a, KeyCode::Char('1'));
+                assert_eq!(a.assistant.reply_text(), long);
+            }
+
+            #[test]
+            fn the_first_screen_has_a_decision_to_a_line() {
+                let a = home(five());
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "❯ acme/shop-app");
+                assert_eq!(
+                    trimmed(&lines[at + 1..at + 6]),
+                    [
+                        "    Which region?                 I'd say \"West\"",
+                        "    Kettle photo                  guess \"The red kettle\"",
+                        "    Lid colour                    guess \"The red kettle\"",
+                        "    2 more",
+                        "",
+                    ],
+                    "{lines:#?}"
+                );
+            }
+
+            #[test]
+            fn facts_beside_a_summary_that_repeats_them_show_once() {
+                // As a new agent sends it for older servers and views.
+                let mut v = told(1, "one");
+                v["brief"]["summary"] = json!(
+                    "The shop page has no picture yet. Both photos cropped. Alt text written."
+                );
+                let text = screen(&paged(home(vec![v])), 120, 40);
+                assert_eq!(text.matches("Both photos cropped").count(), 1, "{text}");
+                assert!(!text.contains("Going on"), "{text}");
+            }
+
+            /// The row of the page's open decision.
+            fn open_row(lines: &[String]) -> usize {
+                lines.iter().position(|l| l.starts_with("❯ ")).unwrap()
+            }
+
+            #[test]
+            fn what_it_needs_is_dropped_only_where_the_whole_title_says_it() {
+                let needs = "Choose the lid that fits the tall red one";
+                let mut v = older(&["Yes", "No"]);
+                v["name"] = json!("a session with quite a long name of its own");
+                v["brief"]["needs"] = json!(format!("{needs}."));
+                let a = paged(home(vec![v.clone()]));
+                // All of it is the title: said once.
+                let lines = lines_of(&a, 120, 40);
+                assert!(lines[open_row(&lines)].contains(needs), "{lines:#?}");
+                assert_eq!(lines.join("\n").matches(needs).count(), 1);
+                for (w, topic) in [
+                    (100, "Choose which of the lids fits the tall red one there"),
+                    (80, "Choose which of the lids fits the tall red one there"),
+                    (60, needs),
+                ] {
+                    v["brief"]["topic"] = if topic == needs {
+                        Value::Null
+                    } else {
+                        json!(topic)
+                    };
+                    v["brief"]["needs"] = json!(format!("{topic}."));
+                    let mut a = paged(home(vec![v.clone()]));
+                    for _ in 0..2 {
+                        let lines = lines_of(&a, w, 40);
+                        let text = lines.join("\n");
+                        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        assert!(words.contains(topic), "whole somewhere at {w}: {text}");
+                        press(&mut a, KeyCode::Right);
+                        a.page = 34;
+                    }
+                }
+            }
+
+            /// `told` with the blocked one last, and an open one after a done one.
+            fn many_facts() -> Value {
+                let mut v = told(1, "one");
+                v["brief"]["facts"] = json!([
+                    {"state": "done", "text": "Both photos cropped"},
+                    {"state": "open", "text": "The shop page has no picture yet"},
+                    {"state": "done", "text": "Alt text written"},
+                    {"state": "blocked", "text": "The print run, until a photo is picked"}
+                ]);
+                v
+            }
+
+            #[test]
+            fn blocked_comes_first_and_goes_last() {
+                let a = paged(home(vec![many_facts()]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "The print run");
+                assert_eq!(
+                    trimmed(&lines[at..at + 4]),
+                    [
+                        "    Blocked    The print run, until a photo is picked",
+                        "    Now        The shop page has no picture yet",
+                        "    Done       Both photos cropped",
+                        "               Alt text written",
+                    ]
+                );
+                // Whatever is left out is counted, down to none at all.
+                let mut seen = Vec::new();
+                for h in 10..40 {
+                    let text = screen(&a, 120, h);
+                    if !text.contains("Pick the photo that leads.") {
+                        continue;
+                    }
+                    let shown = ["The print", "The shop", "Both ph", "Alt text"]
+                        .iter()
+                        .filter(|t| text.contains(**t))
+                        .count();
+                    let what = if shown == 0 { "facts" } else { "more" };
+                    let count = format!("+{} {what}", 4 - shown);
+                    assert_eq!(text.contains(&count), shown < 4, "{h}: {text}");
+                    if shown == 0 {
+                        assert!(text.contains("+4 facts, 1 blocked"), "{text}");
+                    }
+                    assert!(shown == 0 || text.contains("The print run"), "{text}");
+                    seen.push(shown);
+                }
+                seen.dedup();
+                assert!(
+                    seen.contains(&0) && seen.contains(&2) && seen.contains(&4),
+                    "{seen:?}"
+                );
+            }
+
+            /// Every line of the open card on a terminal of `w` by `h`, scrolled from its top.
+            fn scrolled(a: &mut App, w: u16, h: u16) -> Vec<String> {
+                let area = ratatui::layout::Rect::new(0, 0, w, h);
+                let rows = crate::fleet::view::ui::hit(a, area, Instant::now(), NOW).list_rows();
+                a.page = rows.saturating_sub(1).max(1);
+                a.width = w;
+                let mut out = lines_of(a, w, h);
+                for _ in 0..200 {
+                    let was = a.assistant.card_scroll();
+                    press(a, KeyCode::Down);
+                    out.extend(lines_of(a, w, h));
+                    if a.assistant.card_scroll() == was {
+                        break;
+                    }
+                }
+                out
+            }
+
+            #[test]
+            fn a_card_scrolls_to_every_fact_and_the_why() {
+                for (w, h) in [(120, 40), (80, 24), (80, 18), (60, 16)] {
+                    let mut v = many_facts();
+                    v["suggested_answers"] = json!([
+                        "The red kettle",
+                        "The blue kettle",
+                        "Both",
+                        "Neither of them"
+                    ]);
+                    let mut a = paged(home(vec![v]));
+                    press(&mut a, KeyCode::Right);
+                    let all = scrolled(&mut a, w, h).join("\n");
+                    for t in [
+                        "The print run, until a photo is picked",
+                        "The shop page has no picture yet",
+                        "Both photos cropped",
+                        "Alt text written",
+                        "It is the brighter one",
+                    ] {
+                        assert!(all.contains(t), "{t} at {w}x{h}: {all}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_card_gives_up_facts_before_it_hides_an_answer() {
+                let answers = [
+                    "Wrap the red kettle for the window and keep its box for the spring sale",
+                    "Hang the blue kettle there, with the lid on and the spout to the left",
+                    "Put neither of them there and ask the potter for a taller one instead",
+                ];
+                let mut v = many_facts();
+                v["suggested_answers"] = json!(answers);
+                v["brief"]["recommend_reply"] = json!(answers[0]);
+                let mut a = paged(home(vec![v]));
+                press(&mut a, KeyCode::Right);
+                a.width = 80;
+                a.page = 5;
+                let text = screen(&a, 80, 21);
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let words = words.replace("tab agree ", "");
+                for t in answers {
+                    assert!(words.contains(t), "{t}: {text}");
+                }
+                assert!(text.contains("The print run"), "{text}");
+                assert!(text.contains("+2 more"), "{text}");
+                // Where it scrolls all the same, no answer is broken off.
+                for h in 10..24 {
+                    let text = screen(&a, 80, h);
+                    let card = text.lines().filter(|l| !l.starts_with("❯ "));
+                    let words = card.flat_map(str::split_whitespace).collect::<Vec<_>>();
+                    let words = words.join(" ").replace("tab agree ", "");
+                    for t in answers {
+                        let begun = words.contains(&t[..20]);
+                        assert_eq!(begun, words.contains(t), "{t} at {h}: {text}");
+                    }
+                }
+            }
+
+            #[test]
+            fn the_cards_footer_fits_and_keeps_the_way_back() {
+                let mut a = paged(home(vec![told(1, "one")]));
+                press(&mut a, KeyCode::Right);
+                a.page = 34;
+                for w in [80, 90, 99, 100, 110, 119, 120, 160] {
+                    let last = foot_of(&lines_of(&a, w, 40)).clone();
+                    assert!(!last.contains('…'), "{w}: {last}");
+                    assert!(
+                        last.contains("1-2 pick · space write") && !last.contains("tab"),
+                        "{last}"
+                    );
+                    assert!(
+                        last.contains("→ open") && last.contains("← back · ?"),
+                        "{last}"
+                    );
+                    let buf = rendered(&a, w, 40);
+                    let (x, y) = find_below(&buf, "← back", 39);
+                    assert_eq!(buf[(x, y)].fg, super::super::super::super::ui::LAVENDER);
+                    assert_eq!(buf[(x + 2, y)].fg, GREY);
+                }
+                assert_eq!(
+                    foot_of(&lines_of(&a, 80, 24)).trim(),
+                    "1-2 pick · space write · → open · t take over · x off the list · ← back · ?"
+                );
+            }
+
+            #[test]
+            fn an_older_brief_waits_on_one_line() {
+                let mut old = older(&["Yes", "No"]);
+                old["id"] = json!(2);
+                old["brief"]["needs"] =
+                    json!("Approve the lids order, and say whether the blue one keeps its box.");
+                let a = paged(home(vec![told(1, "one"), old]));
+                let lines = lines_of(&a, 120, 40);
+                let at = row_with(&lines, "whether the blue one keeps its box.  ");
+                assert!(lines[at].contains("2 options · one · 12m"), "{}", lines[at]);
+                assert!(lines[at].starts_with("  Approve the lids order, and"));
+            }
+
+            #[test]
+            fn no_guess_is_one_short_line_on_the_page() {
+                let mut v = older(&["Yes", "No"]);
+                v["brief"]["recommend_action"] = json!("none");
+                v["brief"]["recommend_why"] = json!(
+                    "it is a choice about how the shop looks and only you have seen every one of \
+                     the four photos next to each other. No rule or past answer settles it."
+                );
+                let mut a = paged(home(vec![v]));
+                for w in [80, 120] {
+                    let lines = lines_of(&a, w, 40);
+                    let at = row_with(&lines, "    No pick  ");
+                    assert!(lines[at].contains("It is a choice about"), "{}", lines[at]);
+                    assert!(lines[at].trim_end().ends_with('…'), "{}", lines[at]);
+                    assert!(lines[at + 1].contains("1  Yes"), "{lines:#?}");
+                }
+                press(&mut a, KeyCode::Right);
+                a.page = 34;
+                for w in [80, 120] {
+                    let text = screen(&a, w, 40);
+                    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert!(words.contains("next to each other"), "all of it: {text}");
+                    assert!(!text.contains("No rule or past"), "{text}");
+                    assert!(!text.contains("No suggestion"), "{text}");
+                }
+            }
+
+            #[test]
+            fn leaving_it_asks_nothing_and_is_no_answer() {
+                let mut v = told(1, "one");
+                v["always_ask"] = json!(false);
+                v["reason"] = json!("a choice for the shop");
+                v["brief"]["topic"] = json!("Glaze order");
+                v["brief"]["needs"] = json!("Decide whether to wait for the potter or answer it.");
+                v["brief"]["recommend_action"] = json!("wait");
+                v["brief"]["recommend_reply"] = Value::Null;
+                v["suggested_answers"] =
+                    json!(["Wait for the potter", "Glaze order.", "The red one", "Both"]);
+                let mut a = paged(home(vec![v]));
+                for _ in 0..2 {
+                    let buf = rendered(&a, 120, 40);
+                    let (x, y) = find(&buf, "Decide whether to wait");
+                    assert_eq!(buf[(x, y)].fg, GREY);
+                    let text = screen(&a, 120, 40);
+                    assert!(!text.contains("Wait for the potter"), "{text}");
+                    assert!(!text.contains("Glaze order."), "{text}");
+                    assert!(text.contains("1  The red one"), "{text}");
+                    assert!(text.contains("2  Both"), "{text}");
+                    assert!(text.contains("1-2 pick"), "{text}");
+                    press(&mut a, KeyCode::Right);
+                    a.page = 34;
+                }
+                // Each number is the answer it stands before.
+                later(&mut a, KeyCode::Char('1'));
+                assert_eq!(a.assistant.reply_text(), "The red one");
+            }
+
+            /// Under the answers of the question it is about, which it need not name then.
+            #[test]
+            fn a_why_goes_under_its_own_question() {
+                for (why, at) in [
+                    (
+                        "Photo: it is the brighter one.",
+                        vec![(0, "It is the brighter one.")],
+                    ),
+                    (
+                        "Photo: it is no. 1. Size: it fills the page.",
+                        vec![(0, "It is no. 1."), (1, "It fills the page.")],
+                    ),
+                    (
+                        "They follow the other pages.",
+                        vec![(1, "They follow the other pages.")],
+                    ),
+                ] {
+                    let mut v = several(1, "one");
+                    v["brief"]["recommend_why"] = json!(why);
+                    let mut a = paged(home(vec![v]));
+                    for card in [false, true] {
+                        if card {
+                            press(&mut a, KeyCode::Right);
+                        }
+                        let lines = lines_of(&a, 120, 40);
+                        let whys: Vec<usize> = (0..lines.len())
+                            .filter(|n| lines[*n].trim_start().starts_with("Why  "))
+                            .collect();
+                        assert_eq!(whys.len(), at.len(), "{lines:#?}");
+                        for (n, (part, says)) in whys.iter().zip(&at) {
+                            assert!(lines[*n].trim_end().ends_with(says), "{}", lines[*n]);
+                            // Two rows for each question, one for each why before it.
+                            let first = row_with(&lines, "1 of 3");
+                            let before = whys.iter().filter(|w| *w < n).count();
+                            assert_eq!(*n, first + 2 * part + 2 + before, "{lines:#?}");
+                        }
+                    }
+                }
+            }
+
+            /// One that needs nothing is no decision to make: it is counted apart, and never in amber.
+            /// One with an answer to some of its questions has one ready.
+            #[test]
+            fn what_is_left_alone_is_not_counted_as_a_decision() {
+                let leave = |id: i64| {
+                    let mut v = told(id, &format!("leave-{id}"));
+                    v["always_ask"] = json!(false);
+                    v["reason"] = json!("a choice for the shop");
+                    v["brief"]["recommend_action"] = json!("wait");
+                    v["brief"]["recommend_reply"] = Value::Null;
+                    v
+                };
+                let mut part = several(2, "two");
+                part["brief"]["parts"][0]["basis"] = json!("rule");
+                part["brief"]["parts"][1]["pick"] = Value::Null;
+                for (w, h, ready) in [(120, 40, "1 answer ready"), (80, 24, "1 ready")] {
+                    let mut a = on_app();
+                    load(
+                        &mut a,
+                        overview(vec![leave(1), part.clone()], vec![], vec![]),
+                        vec![],
+                    );
+                    ctrl_n(&mut a);
+                    let text = screen(&a, w, h);
+                    assert!(
+                        text.contains(" Assistant · 1 decision in 1 project"),
+                        "{text}"
+                    );
+                    let row = format!("1 decision · {ready} · 1 to leave");
+                    assert!(text.contains(&row), "{text}");
+                    if h == 40 {
+                        // Only some of it is ready.
+                        assert!(text.contains("3 questions · 1 ready"), "{text}");
+                    }
+                    press(&mut a, KeyCode::Enter);
+                    let text = screen(&a, w, h);
+                    assert!(text.contains(&format!(" · {row}")), "{text}");
+                    // The project's name stays whole: what is on the right gives way.
+                    let why = "can't reach the fleet server";
+                    a.assistant_restore(2, "West".into(), why.into(), false, Instant::now());
+                    for w in w - 10..=w {
+                        let text = screen(&a, w, h);
+                        let head = text.lines().find(|l| l.contains("1 not sent")).unwrap();
+                        assert!(head.contains(&format!("acme/shop-app · {row}")), "{head}");
+                    }
+                    assert!(screen(&a, w, h).contains("oldest"));
+                    let mut a = on_app();
+                    load(&mut a, overview(vec![leave(1)], vec![], vec![]), vec![]);
+                    ctrl_n(&mut a);
+                    let text = screen(&a, w, h);
+                    assert!(text.contains(" Assistant · nothing needs you"), "{text}");
+                    // Nor in the session list.
+                    press(&mut a, KeyCode::Esc);
+                    let list = screen(&a, w, h);
+                    assert!(!list.contains("needs you"), "{list}");
+                    ctrl_n(&mut a);
+                    assert!(!text.contains("decision"), "{text}");
+                    assert!(text.contains("1 to leave"), "{text}");
+                    press(&mut a, KeyCode::Enter);
+                    let text = screen(&a, w, h);
+                    assert!(text.contains(" · nothing needs you · 1 to leave"), "{text}");
+                }
+            }
+
+            /// A title is cut only where the row has no more room: how many options there are goes
+            /// for it first, then the session's name. What is right of it keeps its column.
+            #[test]
+            fn a_closed_title_has_the_room_there_is() {
+                let long =
+                    "Pick how the large kettle reaches the shop window, by hand or by the old cart";
+                let old = |id: i64, needs: &str| {
+                    let mut v = ask(id, &format!("kettles-{id}"), "Which way?");
+                    v["suggested_answers"] = json!(["By hand", "By cart", "Neither"]);
+                    v["brief"] = json!({"needs": needs, "recommend_action": "none"});
+                    v
+                };
+                let short = "Pick the lid";
+                let mut a = on_app();
+                let needs = || vec![old(1, "Pick a cup"), old(2, long), old(3, short)];
+                load(&mut a, overview(needs(), vec![], vec![]), vec![]);
+                ctrl_n(&mut a);
+                let col = |l: &str| l.find("no suggestion").map(|at| l[..at].chars().count());
+                let lines = lines_of(&a, 120, 40);
+                let (one, two) = (
+                    &lines[row_with(&lines, long)],
+                    &lines[row_with(&lines, short)],
+                );
+                assert_eq!(col(one), col(two), "{lines:#?}");
+                let mut a = paged(home(needs()));
+                let row = |a: &App, w: u16, t: &str| {
+                    let lines = lines_of(a, w, 40);
+                    lines[row_with(&lines, t)].trim_end().to_owned()
+                };
+                let whole = row(&a, 120, long);
+                assert!(
+                    whole.ends_with("no suggestion · kettles-2 · 12m"),
+                    "{whole}"
+                );
+                let whole = row(&a, 120, short);
+                assert!(
+                    whole.ends_with("no suggestion · 3 options · kettles-3 · 12m"),
+                    "{whole}"
+                );
+                let whole = row(&a, 104, long);
+                assert!(whole.ends_with("  no suggestion · 12m"), "{whole}");
+                let cut = row(&a, 80, "Pick how the large");
+                assert!(cut.contains("…  "), "{cut}");
+                assert!(cut.ends_with("no suggestion · 12m"), "{cut}");
+                assert_eq!(cut.chars().count(), 79, "{cut}");
+                // The bold part is what it is called when it is open; the rest is grey, where all of
+                // it fits, and gone where it doesn't.
+                let buf = rendered(&a, 120, 40);
+                assert!(fg_at(&buf, "reaches the shop").1);
+                assert!(!fg_at(&buf, "shop window, by").1);
+                // Under the cursor it is short, and all of it is said under it.
+                press(&mut a, KeyCode::Down);
+                let text = screen(&a, 120, 40);
+                assert_eq!(text.matches(long).count(), 1, "{text}");
+            }
+
+            /// One with an older brief says that it will be read again, only where the server does.
+            #[test]
+            fn an_older_brief_says_when_it_is_read_again() {
+                for again in [true, false] {
+                    let mut one = older(&["Yes", "No"]);
+                    one["reread"] = json!(again);
+                    let mut two = one.clone();
+                    two["id"] = json!(2);
+                    let a = paged(home(vec![one, two]));
+                    for (w, h) in [(120, 40), (80, 24)] {
+                        let lines = lines_of(&a, w, h);
+                        let said = lines.iter().filter(|l| l.contains("reading again · 12m"));
+                        // Once over them all, where there is a line for it.
+                        let each = if again && w == 80 { 2 } else { 0 };
+                        assert_eq!(said.count(), each, "{w}: {lines:#?}");
+                        let text = lines.join("\n");
+                        let over = text.contains("Decisions · reading these again");
+                        assert_eq!(over, again && w == 120, "{text}");
+                    }
+                }
+                // Not of them all: each says it.
+                let mut one = older(&["Yes", "No"]);
+                one["reread"] = json!(true);
+                let text = screen(&paged(home(vec![one, ask(2, "two", "B?")])), 120, 40);
+                assert!(!text.contains("reading these again"), "{text}");
+                assert_eq!(text.matches("reading again").count(), 1, "{text}");
+            }
+
+            /// The rule over the rest of a card has something of it under it, or isn't there.
+            #[test]
+            fn a_card_ends_on_no_rule() {
+                let mut ruled = 0;
+                for height in 18..50 {
+                    let mut a = paged(home(vec![told(1, "one")]));
+                    press(&mut a, KeyCode::Right);
+                    let lines = lines_of(&a, 80, height);
+                    let Some(at) = lines.iter().position(|l| l.contains("── more ──"))
+                    else {
+                        continue;
+                    };
+                    ruled += 1;
+                    assert!(!lines[at + 1].contains("↓ more"), "{height}: {lines:#?}");
+                }
+                assert!(ruled > 5, "{ruled}");
+            }
+
+            #[test]
+            fn a_question_is_not_broken_for_its_key() {
+                let mut v = several(1, "one");
+                v["brief"]["parts"][0]["ask"] =
+                    json!("Which of the two kettles is the one that leads the page?");
+                let a = paged(home(vec![v]));
+                let lines = lines_of(&a, 80, 40);
+                let at = row_with(&lines, "▸ 1 of 3");
+                assert!(
+                    lines[at].contains("leads the page?"),
+                    "one line: {lines:#?}"
+                );
+                assert!(!lines[at].contains("tab agree"));
+                assert!(lines[at + 1].contains("1  The red kettle"));
+                assert!(
+                    lines[at + 1].trim_end().ends_with("tab agree"),
+                    "{lines:#?}"
+                );
+                let wide = lines_of(&a, 120, 40);
+                assert!(wide[row_with(&wide, "▸ 1 of 3")]
+                    .trim_end()
+                    .ends_with("tab agree"));
+            }
+
+            #[test]
+            fn an_answer_that_came_back_still_says_it_asks_first() {
+                let mut a = paged(home(vec![told(1, "one")]));
+                later(&mut a, KeyCode::Tab);
+                later(&mut a, KeyCode::Enter);
+                later(&mut a, KeyCode::Char('y'));
+                held_out(&mut a);
+                let words = "The red kettle".to_owned();
+                let why = "no answer from laptop".to_owned();
+                a.assistant_restore(1, words, why, true, Instant::now());
+                let lines = lines_of(&a, 120, 40);
+                let row = &lines[open_row(&lines)];
+                assert!(row.contains("y/n first"), "{row}");
+                assert!(row.contains("no answer from laptop"), "{row}");
+            }
+
+            #[test]
+            fn the_first_screen_shows_more_of_a_title_where_there_is_room() {
+                let mut v = five();
+                v[0]["brief"]["topic"] = Value::Null;
+                v[0]["brief"]["needs"] = json!("How the red kettle hangs in the window");
+                let a = home(v);
+                for (w, whole) in [(120, true), (99, true), (60, false)] {
+                    let text = screen(&a, w, 40);
+                    assert_eq!(
+                        text.contains("How the red kettle hangs in the window  "),
+                        whole,
+                        "{w}: {text}"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_short_first_screen_says_what_the_first_one_is_about() {
+                let none = |id: i64, name: &str, topic: &str| {
+                    let mut v = told(id, name);
+                    v["always_ask"] = json!(false);
+                    v["reason"] = json!("a choice for the shop");
+                    v["brief"]["topic"] = json!(topic);
+                    v["brief"]["recommend_action"] = json!("wait");
+                    v["brief"]["recommend_reply"] = Value::Null;
+                    v
+                };
+                let a = home(vec![
+                    none(1, "one", "Glaze order"),
+                    none(2, "two", "Lid colour"),
+                ]);
+                let text = screen(&a, 80, 24);
+                assert!(
+                    text.contains("Glaze order: I'd leave it · Lid colour"),
+                    "{text}"
+                );
+                let a = home(vec![none(1, "one", "Glaze order")]);
+                let text = screen(&a, 80, 24);
+                assert!(text.contains("Glaze order: I'd leave it"), "{text}");
+            }
+        }
     }
 
     // ---- the brief and the agree key ----
@@ -8879,26 +10813,33 @@ mod assistant {
         a
     }
 
+    /// The open card's decision: what it needs (its title, where that says it), what it would say or
+    /// do, and why.
     fn brief_rows(a: &App) -> (String, String, String) {
         let lines = lines_of(a, 140, 45);
+        let at = row_with(&lines, "────") + 1;
+        let labels = ["Going on", "Done ", "Now ", "Blocked "];
+        let needs = lines[at + 1].trim();
+        let titled = needs.is_empty() || labels.iter().any(|l| needs.starts_with(l));
+        let needs = if titled { lines[at].trim() } else { needs };
         let get = |label: &str| {
-            lines
-                .iter()
-                .find(|l| l.starts_with(&format!(" {label}")))
-                .map(|l| l.trim().trim_start_matches(label).trim().to_owned())
-                .unwrap_or_default()
+            let row = lines.iter().find(|l| l.starts_with(&format!(" {label} ")));
+            row.map(|l| l.trim().trim_start_matches(label).trim().to_owned())
         };
-        let lean = if lines.iter().any(|l| l.starts_with(" I'd say")) {
-            format!("say {}", get("I'd say"))
-        } else {
-            format!("do {}", get("I'd do"))
+        let said = get("I'd say").or_else(|| get("My guess"));
+        let lean = match said {
+            Some(t) => {
+                // Without its number and the key at the end of the line.
+                let t = t.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+                let words = t.split("   ").next().unwrap_or_default();
+                format!("say \"{words}\"")
+            }
+            None => match get("No pick") {
+                Some(t) => format!("no pick: {}", t.split("   ").next().unwrap_or_default()),
+                None => format!("do {}", get("I'd do").unwrap_or_default()),
+            },
         };
-        let why = lines
-            .iter()
-            .find(|l| l.trim_start().starts_with("Why: "))
-            .map(|l| l.trim().to_owned())
-            .unwrap_or_default();
-        (get("Needs you"), lean, why)
+        (needs.to_owned(), lean, get("Why").unwrap_or_default())
     }
 
     #[test]
@@ -8931,7 +10872,7 @@ mod assistant {
                 Some("2 background shells"),
                 120,
                 "Nothing was asked. #412 is ready and not merged.",
-                "do No suggestion: merging is yours to decide.",
+                "no pick: Merging is yours to decide.",
             ),
             (
                 vec![],
@@ -8966,12 +10907,13 @@ mod assistant {
         let (_, _, why) = brief_rows(&a);
         assert_eq!(
             why,
-            "Why: it reads as finished, so the shells look left over. A rule of thumb: at watch I \
+            "It reads as finished, so the shells look left over. A rule of thumb: at watch I \
              haven't read it."
         );
-        assert!(lines_of(&a, 140, 45)
-            [row_with(&lines_of(&a, 140, 45), "Open        2 background shells")]
-        .contains("still running 2h after its last word"));
+        row_with(
+            &lines_of(&a, 140, 45),
+            " Running     2 background shells, 2h after its last word",
+        );
     }
 
     #[test]
@@ -9001,7 +10943,7 @@ mod assistant {
         assert!(lean.starts_with("say \"CI is done, carry on\""), "{lean}");
         assert_eq!(
             why,
-            "Why: all 6 checks on #88 passed. A rule of thumb: at watch I haven't read it."
+            "All 6 checks on #88 passed. A rule of thumb: at watch I haven't read it."
         );
         let (needs, lean, _) = waiting(open_pr(88, "open", 4, 0, 2));
         assert_eq!(needs, "Nothing yet: 2 checks are still running.");
@@ -9022,13 +10964,10 @@ mod assistant {
             "Yes or no: also check the docs site for the same broken links?"
         );
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
-        assert!(
-            why.starts_with("Why: it offered the next step itself."),
-            "{why}"
-        );
+        assert!(why.starts_with("It offered the next step itself."), "{why}");
         // A question the session marked: its own pick; else no lean. Always yours: no lean.
         let a = plan_card(plan_item(1, "held", "watch", |_| {}));
-        assert!(brief_rows(&a).1.starts_with("say 1  \"All 4 PRs\""));
+        assert!(brief_rows(&a).1.starts_with("say \"All 4 PRs\""));
         let mut peek = plan_peek();
         for q in &mut peek.question.as_mut().unwrap().questions {
             for o in &mut q.options {
@@ -9040,52 +10979,37 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No suggestion: this one is yours to pick."),
+            lean.starts_with("no pick: This one is yours to pick."),
             "{lean}"
         );
-        assert!(lean.ends_with("1-3 pick"), "{lean}");
         let a = plan_card(plan_item(1, "held", "watch", |v| {
             v["always_ask"] = json!(true)
         }));
         assert!(brief_rows(&a)
             .1
-            .starts_with("do No suggestion: this one is always yours."));
+            .starts_with("no pick: This one is always yours."));
     }
 
     #[test]
-    fn tab_puts_the_reply_on_the_line_and_enter_sends_it() {
+    fn tab_ticks_the_reply_and_enter_sends_it() {
         let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
-        // The reply shows dim on the empty line first.
+
         let lines = lines_of(&a, 120, 45);
-        // With the key that puts it there.
-        assert_eq!(
-            lines[row_with(&lines, "❯ ")].trim(),
-            "❯ tab to say: All 4 PRs"
-        );
-        assert!(lines
-            .last()
-            .unwrap()
-            .trim()
-            .starts_with("tab agree · 1-3 pick · space write"));
-        let buf = rendered(&a, 120, 45);
-        let (x, y) = find(&buf, "❯ tab to say: All 4 PRs");
-        assert!(
-            buf[(x + 2, y)].modifier.contains(Modifier::DIM),
-            "ghost text is dim"
-        );
-        // Tab once: on the line, writing, nothing sent.
+
+        assert!(foot_of(&lines).trim().starts_with("1-3 pick · space write"));
+        // Tab once: ticked, nothing sent.
         assert_eq!(tab(&mut a), Action::None);
-        assert_eq!(a.assistant.draft.text, "All 4 PRs");
-        assert!(a.assistant.writing());
+        assert_eq!(a.assistant.reply_text(), "All 4 PRs");
+        assert!(!a.assistant.writing());
         let lines = lines_of(&a, 120, 45);
-        assert_eq!(
-            lines.last().unwrap().trim(),
-            "to shop-app · checkout-v2 · enter send · esc don't send · type to change it"
-        );
+        row_with(&lines, "I'd say     ✓  All 4 PRs");
+        assert!(foot_of(&lines)
+            .trim()
+            .starts_with("enter send · 1-3 pick another"));
         // Tab again doesn't send either.
         assert_eq!(tab(&mut a), Action::None);
         assert_eq!(
-            press(&mut a, KeyCode::Enter),
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "All 4 PRs".into(),
@@ -9095,36 +11019,40 @@ mod assistant {
     }
 
     #[test]
-    fn esc_takes_the_agreed_reply_back_off_the_line() {
+    fn esc_unticks_the_agreed_reply() {
         let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
         tab(&mut a);
-        assert_eq!(a.assistant.draft.text, "All 4 PRs");
+        assert_eq!(a.assistant.reply_text(), "All 4 PRs");
         press(&mut a, KeyCode::Esc);
-        assert!(a.assistant.draft.is_empty() && !a.assistant.writing());
+        assert!(a.assistant.reply_text().is_empty() && !a.assistant.writing());
         assert!(a.assistant.card_open());
-        // Changed, it is the owner's now: esc keeps it.
+        // The owner's own words it never does.
         tab(&mut a);
-        type_text(&mut a, " now");
+        ch(&mut a, ' ');
+        type_text(&mut a, "All 4 PRs now");
         press(&mut a, KeyCode::Esc);
-        assert_eq!(a.assistant.draft.text, "All 4 PRs now");
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(a.assistant.reply_text(), "All 4 PRs now");
     }
 
     #[test]
     fn tab_never_replaces_the_owners_words_and_waits_for_the_card() {
         let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
-        a.assistant.draft.set("my own plan");
+        ch(&mut a, ' ');
+        type_text(&mut a, "my own plan");
+        press(&mut a, KeyCode::Esc);
         assert_eq!(tab(&mut a), Action::None);
-        assert_eq!(a.assistant.draft.text, "my own plan");
+        assert_eq!(a.assistant.reply_text(), "my own plan");
         // A tab in the first moment after the card opens is dropped.
         let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
         press(&mut a, KeyCode::Esc);
         press(&mut a, KeyCode::Enter);
         assert_eq!(press(&mut a, KeyCode::Tab), Action::None);
-        assert!(a.assistant.draft.is_empty() && !a.assistant.writing());
-        // Enter with nothing typed starts writing, as before.
+        assert!(a.assistant.reply_text().is_empty() && !a.assistant.writing());
+        // Enter with nothing given does nothing.
         let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
         assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.writing() && a.assistant.draft.is_empty());
+        assert!(a.assistant.card_open() && !a.assistant.writing());
     }
 
     #[test]
@@ -9140,7 +11068,7 @@ mod assistant {
         // No suggestion: nothing happens, and it says so.
         let mut a = loose_card(vec![open_pr(412, "open", 14, 0, 0)], None, 12);
         assert_eq!(tab(&mut a), Action::None);
-        assert!(a.assistant.card_open() && a.assistant.draft.is_empty());
+        assert!(a.assistant.card_open() && a.assistant.reply_text().is_empty());
         assert!(a
             .status_now(Instant::now())
             .is_some_and(|s| s.text.contains("no suggestion")));
@@ -9158,11 +11086,6 @@ mod assistant {
         let Action::Attach(_) = ch(&mut a, 'o') else {
             panic!("o opens the session from its decision");
         };
-        // Words on the line: not left behind by →.
-        let mut a = card_app();
-        a.assistant.draft.set("half a thought");
-        assert_eq!(press(&mut a, KeyCode::Right), Action::None);
-        assert!(a.assistant.card_open());
     }
 
     #[test]
@@ -9255,7 +11178,7 @@ mod assistant {
                 },
             );
             let lines = lines_of(&a, 140, 45);
-            row_with(&lines, "My guess    \"The green one\"");
+            row_with(&lines, "My guess    1  The green one");
             // The confidence is in holding the item, not in the guess.
             let text = lines.join("\n");
             assert!(!text.contains("How sure"), "{basis}: {text}");
@@ -9271,31 +11194,34 @@ mod assistant {
                 "recommend_action": "reply",
                 "recommend_reply": "Hold until Monday",
                 "recommend_why": "You held data deletions to a Monday the last 3 times.",
-                "recommend_basis": "habit"
+                "recommend_basis": "rule"
             }),
             |_| {},
         );
         let lines = lines_of(&a, 140, 45);
         let text = lines.join("\n");
+        row_with(&lines, " Going on    The purge is staged");
+        row_with(&lines, "             Deploy waits on your go");
+        row_with(&lines, "I'd say     2  Hold until Monday");
         row_with(
             &lines,
-            "Going on    The purge is staged. Deploy waits on your go.",
+            " Why         You held data deletions to a Monday the last 3 times.",
         );
-        row_with(&lines, "Needs you   Run the purge or hold it.");
-        let say = row_with(&lines, "I'd say     \"Hold until Monday\"");
-        // The question names a deploy: sending it asks first, and says so.
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: you held data deletions to a Monday the last 3 times. This one deploys: I'll ask \
-             before sending."
-        );
+        // It only declines: it asks all the same.
+        assert!(lines[row_with(&lines, "Run the purge or hold it.")].contains("y/n"));
         assert!(!text.contains("rule of thumb"), "{text}");
-        row_with(&lines, "2  Hold until Monday  ← I'd pick");
         // Notes: the judge's reason, and what it rests on.
-        row_with(&lines, "Why I left it to you: the owner decides deploys.");
-        row_with(&lines, "How sure: high. It rests on your past answers.");
+        row_with(&lines, " Yours       The owner decides deploys.");
+        let sure = row_with(&lines, " How sure    High.");
+        assert_eq!(
+            lines[sure + 1].trim(),
+            "It rests on a standing rule of yours."
+        );
         let buf = rendered(&a, 140, 45);
-        assert_eq!(fg_at(&buf, "Run the purge").0, AMBER);
+        assert!(
+            fg_at(&buf, "Run the purge").1,
+            "its title says what it needs"
+        );
     }
 
     #[test]
@@ -9318,7 +11244,7 @@ mod assistant {
         );
         row_with(
             &lines_of(&a, 140, 45),
-            "I'd do      No suggestion: it depends on the budget.",
+            "No pick     It depends on the budget.",
         );
         // A permission prompt is opened, whatever the judge says.
         let a = judged_card(
@@ -9333,7 +11259,7 @@ mod assistant {
         let a = judged_card(json!({"recommend_action": "merge"}), |_| {});
         assert!(lines_of(&a, 140, 45)
             .join("\n")
-            .contains("No suggestion: this one is yours to pick."));
+            .contains("This one is yours to pick."));
     }
 
     #[test]
@@ -9347,21 +11273,21 @@ mod assistant {
             },
         );
         tab(&mut a);
-        assert_eq!(a.assistant.draft.text, "Run it now");
+        assert_eq!(a.assistant.reply_text(), "Run it now");
         // Enter doesn't send it: it asks, naming the risk.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
         let lines = lines_of(&a, 140, 45);
         assert!(
-            lines
-                .last()
-                .unwrap()
-                .contains("deletes data: send \"Run it now\"? y send · n cancel"),
+            foot_of(&lines).contains(
+                "can't be undone, deploys, mentions a delete, mentions a migration: \
+                 send \"Run it now\"? y send · n cancel"
+            ),
             "{}",
-            lines.last().unwrap()
+            foot_of(&lines)
         );
         assert_eq!(
-            ch(&mut a, 'y'),
+            send_yes(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Run it now".into(),
@@ -9376,15 +11302,19 @@ mod assistant {
         let a = card_app();
         assert!(lines_of(&a, 140, 45)
             .join("\n")
-            .contains("Going on    Running the backend tests."));
-        // Long or many-lined text from the judge is cut to one line.
+            .contains("Going on    Running the backend tests"));
+        // Long or many-lined text from the judge is one run, cut at 300 characters.
         let a = judged_card(
             json!({"summary": format!("{}\nmore", "long ".repeat(120))}),
             |_| {},
         );
         let lines = lines_of(&a, 140, 45);
         let going = row_with(&lines, "Going on ");
-        assert!(lines[going + 1].trim().ends_with('…') || lines[going].trim().ends_with('…'));
+        assert!(
+            lines[going + 2].trim().ends_with("long long…"),
+            "{lines:#?}"
+        );
+        assert!(lines[going + 3].is_empty());
     }
     // ---- the owner's habit ----
 
@@ -9412,13 +11342,12 @@ mod assistant {
                            "top_reply": "Close it", "top_count": 3});
         let a = with_habit(close.clone(), "loose_ends");
         let lines = lines_of(&a, 140, 45);
-        let say = row_with(&lines, "I'd say     \"Close it\"");
+        row_with(&lines, "I'd say     2  Close it");
         // True of every like item: they share the project and the kind of stall, no more.
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: you said this the last 3 times a shop-app session left something open."
+        row_with(
+            &lines,
+            " Why         You said this the last 3 times a shop-app session left something open.",
         );
-        row_with(&lines, "2  Close it  ← I'd pick");
         let text = lines_of(&a, 140, 80).join("\n");
         // No "How sure" to go with it: Notes doesn't repeat the why-line.
         assert!(!text.contains("It rests on"), "{text}");
@@ -9429,7 +11358,7 @@ mod assistant {
         let a = with_habit(merge.clone(), "loose_ends");
         let text = lines_of(&a, 140, 45).join("\n");
         assert!(
-            text.contains("I'd do      No suggestion: merging is yours to decide."),
+            text.contains("No pick     Merging is yours to decide."),
             "{text}"
         );
         assert!(!text.contains("you said this"), "{text}");
@@ -9441,17 +11370,17 @@ mod assistant {
         );
         assert!(lines_of(&a, 140, 45)
             .join("\n")
-            .contains("No suggestion: merging is yours to decide."));
+            .contains("Merging is yours to decide."));
         // Taken off the list each time: tab takes it off.
         let mut a = with_habit(
             json!({"of": 4, "dismissed": 4, "answered": 0, "top_count": 0}),
             "loose_ends",
         );
         let lines = lines_of(&a, 140, 45);
-        let lean = row_with(&lines, "I'd do      Take it off the list.");
-        assert_eq!(
-            lines[lean + 1].trim(),
-            "Why: you took the last 4 like this off the list."
+        row_with(&lines, "I'd do      Take it off the list.");
+        row_with(
+            &lines,
+            " Why         You took the last 4 like this off the list.",
         );
         assert_eq!(tab(&mut a), Action::AssistantDismiss(1));
         // Never for a permission prompt.
@@ -9474,8 +11403,8 @@ mod assistant {
             brief_rows_text(&a)
         };
         // The habit replaces the rule of thumb's lean, the session's own pick too.
-        assert!(card("Whole-worktree first").contains("I'd say     3  \"Whole-worktree first\""));
-        assert!(card("Ship it all").contains("I'd say     1  \"All 4 PRs\""));
+        assert!(card("Whole-worktree first").contains("I'd say     3  Whole-worktree first"));
+        assert!(card("Ship it all").contains("I'd say     1  All 4 PRs"));
         let mut peek = plan_peek();
         for q in &mut peek.question.as_mut().unwrap().questions {
             for o in &mut q.options {
@@ -9492,8 +11421,8 @@ mod assistant {
             a.assistant_card_peek(1, Some(peek.clone()));
             brief_rows_text(&a)
         };
-        assert!(open("whole-worktree first").contains("I'd say     3  \"Whole-worktree first\""));
-        assert!(open("Ship it all").contains("No suggestion: this one is yours to pick."));
+        assert!(open("whole-worktree first").contains("I'd say     3  Whole-worktree first"));
+        assert!(open("Ship it all").contains("This one is yours to pick."));
     }
 
     fn brief_rows_text(a: &App) -> String {
@@ -9510,13 +11439,12 @@ mod assistant {
         to_any_card(&mut a);
         let (_, lean, why) = brief_rows(&a);
         assert!(
-            lean.starts_with("do No suggestion: a merge is yours to decide."),
+            lean.starts_with("no pick: A merge is yours to decide."),
             "{lean}"
         );
         assert!(why.is_empty(), "{why}");
         assert_eq!(tab(&mut a), Action::None);
-        assert!(a.assistant.draft.is_empty());
-        assert_eq!(a.assistant_ghost(), None);
+        assert!(a.assistant.reply_text().is_empty());
         // The session's own pick, when it is a deploy.
         let mut peek = plan_peek();
         for q in &mut peek.question.as_mut().unwrap().questions {
@@ -9531,7 +11459,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No suggestion: a deploy is yours to decide."),
+            lean.starts_with("no pick: A deploy is yours to decide."),
             "{lean}"
         );
         // Claude Code's suggested reply that deletes: none either.
@@ -9547,7 +11475,7 @@ mod assistant {
         a.assistant_card_peek(1, Some(peek));
         let lean = brief_rows(&a).1;
         assert!(
-            lean.starts_with("do No suggestion: deleting is yours to decide."),
+            lean.starts_with("no pick: Deleting is yours to decide."),
             "{lean}"
         );
         // A habit to release, even sent the last 5 times: no lean.
@@ -9582,32 +11510,24 @@ mod assistant {
     }
 
     #[test]
-    fn a_recommended_reply_that_is_no_answer_comes_first_in_or() {
+    fn a_recommended_reply_that_is_no_answer_comes_first() {
         let mut a = still_running_judged();
         let lines = lines_of(&a, 140, 45);
         let text = lines.join("\n");
         // A would-reply recommends the reply it would have sent, word for word.
         row_with(
             &lines,
-            "I'd say     \"Stop the 2 background shells. Then you're done.\"",
+            "I'd say     1  Stop the 2 background shells. Then you're done.",
         );
         assert!(!text.contains("Something else entirely"), "{text}");
         // First, marked; the ready-made stop it stands in for left out.
-        row_with(
-            &lines,
-            "Or          1  Stop the 2 background shells. Then you're done.  ← I'd pick      \
-             2  What are you waiting for?",
-        );
+        row_with(&lines, "             2  What are you waiting for?");
         assert!(!text.contains("Stop what you left running"), "{text}");
-        assert!(lines
-            .last()
-            .unwrap()
-            .trim()
-            .starts_with("tab agree · 1-2 pick · space write"));
+        assert!(foot_of(&lines).trim().starts_with("1-2 pick · space write"));
         // Its number fills it, as tab does.
         ch(&mut a, '1');
         assert_eq!(
-            a.assistant.draft.text,
+            a.assistant.reply_text(),
             "Stop the 2 background shells. Then you're done."
         );
     }
@@ -9629,7 +11549,7 @@ mod assistant {
         let mut a = card(vec![], Some("1 monitor"), off.clone());
         let (_, lean, why) = brief_rows(&a);
         assert!(lean.starts_with("do Take it off the list."), "{lean}");
-        assert_eq!(why, "Why: you took the last 4 like this off the list.");
+        assert_eq!(why, "You took the last 4 like this off the list.");
         assert_eq!(tab(&mut a), Action::AssistantDismiss(1));
         // Failed checks stay.
         let a = card(vec![open_pr(412, "open", 9, 2, 0)], None, off);
@@ -9649,57 +11569,23 @@ mod assistant {
             },
         );
         let lines = lines_of(&a, 140, 45);
-        let say = row_with(&lines, "I'd say     \"Run it now\"");
-        assert_eq!(
-            lines[say + 1].trim(),
-            "Why: you ran the last ones. Always yours: I'll ask y/n before it goes."
-        );
+        row_with(&lines, "I'd say     1  Run it now");
+        row_with(&lines, " Why         You ran the last ones.");
+        row_with(&lines, "deletes data · y/n first");
         tab(&mut a);
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
         // n: nothing sent, the reply back on the line.
         assert_eq!(ch(&mut a, 'n'), Action::None);
         assert!(!a.assistant.confirming());
-        assert!(a.assistant.card_open());
-        assert_eq!(a.assistant.draft.text, "Run it now");
+        assert!(a.assistant.on_page());
+        assert_eq!(a.assistant.reply_text(), "Run it now");
         // esc: the same.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
         assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
         assert!(!a.assistant.confirming());
-        assert!(a.assistant.card_open());
-    }
-
-    #[test]
-    fn tab_while_writing_on_an_empty_line_agrees() {
-        let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
-        ch(&mut a, ' ');
-        assert!(a.assistant.writing() && a.assistant.draft.is_empty());
-        // The ghost is still there, alone.
-        let lines = lines_of(&a, 120, 45);
-        assert_eq!(
-            lines[row_with(&lines, "❯ ")].trim(),
-            "❯ tab to say: All 4 PRs"
-        );
-        assert_eq!(tab(&mut a), Action::None);
-        assert_eq!(a.assistant.draft.text, "All 4 PRs");
-    }
-
-    #[test]
-    fn no_ghost_or_tab_hint_while_the_level_picker_is_open() {
-        let mut a = plan_card(plan_item(1, "held", "watch", |_| {}));
-        assert!(a.assistant_ghost().is_some());
-        ch(&mut a, 'l');
-        assert!(
-            a.assistant_footer(120).contains("level"),
-            "{}",
-            a.assistant_footer(120)
-        );
-        assert_eq!(a.assistant_ghost(), None);
-        let lines = lines_of(&a, 120, 45);
-        let input = &lines[row_with(&lines, "❯ ")];
-        assert!(!input.contains("All 4 PRs"), "{input}");
-        assert!(!input.contains("tab to"), "{input}");
+        assert!(a.assistant.on_page());
     }
 
     // ---- round 3: two tiers of risk ----
@@ -9722,14 +11608,13 @@ mod assistant {
         let (_, lean, why) = brief_rows(&a);
         assert!(
             lean.starts_with(
-                "do No suggestion: merging is yours to decide. You merged the last 4 like this (1)."
+                "no pick: Merging is yours to decide. You merged the last 4 like this (1)."
             ),
             "{lean}"
         );
         assert!(why.is_empty(), "{why}");
-        assert_eq!(a.assistant_ghost(), None);
         assert_eq!(tab(&mut a), Action::None);
-        assert!(a.assistant.draft.is_empty());
+        assert!(a.assistant.reply_text().is_empty());
     }
 
     #[test]
@@ -9740,32 +11625,17 @@ mod assistant {
         to_any_card(&mut a);
         let (_, lean, _) = brief_rows(&a);
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
-        let text: Vec<String> = lines_of(&a, 140, 45)
-            .iter()
-            .map(|l| l.trim().to_owned())
-            .collect();
-        assert!(
-            text.join(" ")
-                .contains("This one sends a message: I'll ask before sending."),
-            "{text:#?}"
-        );
-        assert_eq!(
-            a.assistant_ghost().as_deref(),
-            Some("tab to say: Yes, go ahead")
-        );
+        row_with(&lines_of(&a, 140, 45), "y/n first");
         tab(&mut a);
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         let lines = lines_of(&a, 140, 45);
         assert!(
-            lines
-                .last()
-                .unwrap()
-                .contains("sends a message: send \"Yes, go ahead\"? y send · n cancel"),
+            foot_of(&lines).contains("sends a message: send \"Yes, go ahead\"? y send · n cancel"),
             "{}",
-            lines.last().unwrap()
+            foot_of(&lines)
         );
         assert_eq!(
-            ch(&mut a, 'y'),
+            send_yes(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Yes, go ahead".into(),
@@ -9789,21 +11659,21 @@ mod assistant {
         );
         to_card(&mut a);
         tab(&mut a);
-        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
-        assert!(lines_of(&a, 140, 45)
-            .last()
-            .unwrap()
-            .contains("deploys: send \"Deploy without the purge\"? y send · n cancel"));
+        assert!(foot_of(&lines_of(&a, 140, 45)).contains(
+            " mentions a deploy, mentions a purge: \
+                 send \"Deploy without the purge\"? y send · n cancel"
+        ));
         // n: nothing sent, the reply back on the line.
         assert_eq!(ch(&mut a, 'n'), Action::None);
         assert!(!a.assistant.confirming());
-        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
+        assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
         // y sends it.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(
-            ch(&mut a, 'y'),
+            send_yes(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Deploy without the purge".into(),
@@ -9827,7 +11697,7 @@ mod assistant {
         );
         to_any_card(&mut a);
         tab(&mut a);
-        assert_eq!(a.assistant.draft.text, "Yes, go ahead");
+        assert_eq!(a.assistant.reply_text(), "Yes, go ahead");
         // A habit lands: the card now takes it off the list, no reply recommended.
         load(
             &mut a,
@@ -9843,11 +11713,9 @@ mod assistant {
         assert!(a.assistant.card_open());
         assert!(brief_rows(&a).1.starts_with("do Take it off the list."));
         // Enter still asks first.
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
-        assert!(lines_of(&a, 140, 45)
-            .last()
-            .unwrap()
+        assert!(foot_of(&lines_of(&a, 140, 45))
             .contains("sends a message: send \"Yes, go ahead\"? y send · n cancel"));
     }
 
@@ -9867,17 +11735,14 @@ mod assistant {
         // "Deploy without the purge" is answer 3.
         let mut a = card();
         ch(&mut a, '3');
-        assert_eq!(a.assistant.draft.text, "Deploy without the purge");
-        assert_eq!(press(&mut a, KeyCode::Enter), Action::None);
+        assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
+        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert!(a.assistant.confirming());
         // The owner's own words go as they are.
         let mut a = card();
         ch(&mut a, ' ');
         type_text(&mut a, "deploy it tomorrow");
-        assert!(matches!(
-            press(&mut a, KeyCode::Enter),
-            Action::AssistantAnswer { .. }
-        ));
+        assert!(matches!(send_held(&mut a), Action::AssistantAnswer { .. }));
     }
 
     #[test]
@@ -9885,11 +11750,11 @@ mod assistant {
         for (q, lean) in [
             (
                 "Want me to drop table orders_old now?",
-                "No suggestion: dropping a table is yours to decide.",
+                "Dropping a table is yours to decide.",
             ),
             (
                 "Want me to rm -rf the build cache?",
-                "No suggestion: deleting files is yours to decide.",
+                "Deleting files is yours to decide.",
             ),
         ] {
             let mut v = stall_item(1, "s-o", "offer");
@@ -9897,7 +11762,7 @@ mod assistant {
             let mut a = open_app(vec![done_session("s-o", vec![], None)], vec![v], vec![]);
             to_any_card(&mut a);
             let got = brief_rows(&a).1;
-            assert!(got.starts_with(&format!("do {lean}")), "{q}: {got}");
+            assert!(got.starts_with(&format!("no pick: {lean}")), "{q}: {got}");
         }
         // A bare "drop" keeps the lean (and the send asks first).
         let mut v = stall_item(1, "s-o", "offer");
@@ -9935,7 +11800,7 @@ mod assistant {
         assert!(lean.starts_with("do Leave it."), "{lean}");
         assert_eq!(
             why,
-            "Why: it stopped 12m ago and its monitor is still working. A rule of thumb: at watch I \
+            "It stopped 12m ago and its monitor is still working. A rule of thumb: at watch I \
              haven't read it."
         );
     }
@@ -9949,7 +11814,7 @@ mod assistant {
     }
 
     #[test]
-    fn the_reason_after_why_i_left_it_to_you_is_lower_case() {
+    fn a_reason_has_its_own_label() {
         let item = card_item(1, "would_hold", |v| {
             v["reason"] = json!("Going public is always yours.");
         });
@@ -9957,7 +11822,7 @@ mod assistant {
         to_card(&mut a);
         row_with(
             &lines_of(&a, 140, 60),
-            "Why I left it to you: going public is always yours.",
+            " Yours       Going public is always yours.",
         );
     }
 
