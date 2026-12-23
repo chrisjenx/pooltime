@@ -3,6 +3,8 @@
 
 use super::*;
 
+use crate::fleet::view::app::Pointer;
+use crate::fleet::view::assistant::Sel;
 use crate::fleet::view::ui::AMBER;
 
 /// Two questions with a suggestion for each, the first a merge.
@@ -327,4 +329,117 @@ fn small_words_say_what_the_key_does() {
     press(&mut a, KeyCode::Down);
     later(&mut a, KeyCode::Tab);
     assert_eq!(foot(&a, 120), "no suggestion here: space write");
+}
+
+/// Nothing is left to decide here and another project waits, but words are given: `enter` sends
+/// those, and that alone is said of it.
+#[test]
+fn the_footer_says_send_and_not_next_project_while_words_are_given() {
+    let mut other = ask(2, "two", "B?");
+    other["project"] = json!("acme/trip-planner");
+    let mut a = paged(home(vec![ask(1, "docs", "A?"), other]));
+    ch(&mut a, ' ');
+    type_text(&mut a, "after lunch");
+    later(&mut a, KeyCode::Enter);
+    held_out(&mut a);
+    a.assistant_sent(1, Instant::now());
+    press(&mut a, KeyCode::Up);
+    let next = "enter next project: acme/trip-planner";
+    assert!(a.assistant_footer(80).starts_with(next));
+    ch(&mut a, ' ');
+    type_text(&mut a, "and the docs");
+    press(&mut a, KeyCode::Esc);
+    for w in [80, 120] {
+        let text = a.assistant_footer(w);
+        let enters: Vec<&str> = (text.split(" · "))
+            .filter(|k| k.starts_with("enter"))
+            .collect();
+        assert_eq!(enters, ["enter send to docs"], "{w}: {text}");
+    }
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.held_text().is_some());
+}
+
+#[test]
+fn a_quit_whose_notice_is_gone_takes_two_presses_again() {
+    let mut a = home(vec![ask(1, "one", "A?")]);
+    let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let t = Instant::now();
+    assert_eq!(a.handle_key(c, t), Action::None);
+    key_at(&mut a, KeyCode::Down, t);
+    assert_eq!(a.handle_key(c, t), Action::None);
+    assert_eq!(foot(&a, 120), "Press Ctrl-C again to exit");
+    assert_eq!(a.handle_key(c, t), Action::Quit);
+}
+
+#[test]
+fn a_click_drops_a_notice_and_no_error() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let click = |a: &mut App| {
+        let down = MouseEventKind::Down(MouseButton::Left);
+        a.handle_mouse(down, Pointer::Nothing, Instant::now());
+    };
+    let mut a = home(vec![ask(1, "one", "A?")]);
+    a.set_status("open a project to answer", false, Instant::now());
+    click(&mut a);
+    assert!(foot(&a, 120).starts_with("enter open"), "{}", foot(&a, 120));
+    a.set_status("can't reach the fleet server", true, Instant::now());
+    click(&mut a);
+    assert_eq!(foot(&a, 120), "can't reach the fleet server");
+}
+
+#[test]
+fn only_enter_esc_and_the_arrows_end_what_a_slash_began() {
+    let mut a = home(vec![ask(1, "one", "A?")]);
+    ch(&mut a, '/');
+    for k in [
+        KeyCode::BackTab,
+        KeyCode::Delete,
+        KeyCode::Insert,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::F(1),
+    ] {
+        press(&mut a, k);
+        assert!(foot(&a, 120).starts_with("/ starts"), "{k:?}");
+    }
+    // Out of the mode and back, and by a click into a project and back, it is over as well.
+    for _ in 0..2 {
+        let n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+        a.handle_key(n, Instant::now());
+    }
+    assert_eq!(a.mode, ViewMode::Assistant);
+    assert!(foot(&a, 120).starts_with("enter open"), "{}", foot(&a, 120));
+    ch(&mut a, '/');
+    let (profile, project) = ("default".to_owned(), "acme/shop-app".to_owned());
+    a.assistant_click(Sel::Project(profile, project), Instant::now());
+    assert!(a.assistant.on_page());
+    press(&mut a, KeyCode::Left);
+    assert!(foot(&a, 120).starts_with("enter open"), "{}", foot(&a, 120));
+}
+
+#[test]
+fn a_long_project_name_is_cut_and_nothing_else() {
+    let mut v = ask(1, "one", "A?");
+    v["project"] = json!("acme/a-very-long-name-for-a-small-shop-app");
+    let mut a = home(vec![v]);
+    ch(&mut a, '/');
+    let text = foot(&a, 80);
+    let lead = "/ starts new work on a project's page · enter opens acme/a-very";
+    assert!(text.starts_with(lead) && text.ends_with('…'), "{text}");
+    assert!(foot(&a, 120).ends_with("small-shop-app"));
+}
+
+#[test]
+fn the_help_says_how_to_close_it_on_a_low_screen() {
+    let mut a = paged(home(vec![ask(1, "one", "A?")]));
+    a.help = true;
+    for h in 10..24 {
+        for w in [80, 120] {
+            let text = screen(&a, w, h);
+            assert!(text.contains("? to close"), "{w}x{h}: {text}");
+        }
+    }
 }

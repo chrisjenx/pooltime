@@ -1335,7 +1335,9 @@ impl App {
         let mut keys: Vec<(String, u8)> = Vec::new();
         let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
         let holding = self.assistant_holding();
-        let next = self.page_next();
+        // With something given `enter` is about that.
+        let does = self.enter_does();
+        let next = self.page_next().filter(|_| does == Enter::Empty);
         if let Some(n) = &next {
             add(n, 0);
         }
@@ -1349,7 +1351,7 @@ impl App {
                         add(&k, d);
                     }
                 } else if given {
-                    if self.enter_does() == Enter::Send {
+                    if does == Enter::Send {
                         add(&format!("enter send to {}", self.say_name(*id)), 0);
                         add("space edit", 1);
                     }
@@ -2689,7 +2691,8 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
         }
         let soonest = keys.iter().map(|(_, d)| *d).max().unwrap_or(0);
         if soonest == 0 {
-            // None is cut in two: the first says what `enter` does, the last how to leave.
+            // None is cut in two: the first stays (what `enter` does, where it does something),
+            // and so do the last (how to leave).
             match keys.len() {
                 0 | 1 => return truncate(&text, room),
                 2 | 3 => keys.truncate(keys.len() - 1),

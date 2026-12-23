@@ -85,9 +85,9 @@ pub(super) const CARD_WIDTH: usize = 120;
 /// Where the brief's text starts, after its labels (`Going on`, `Needs you`, …).
 const LABEL_W: usize = 13;
 /// What stands in the card for text the profile does not keep.
+const NOT_KEPT: &str = "(text isn't kept for this profile)";
 /// After a y/n was called off. ("Not sent" is said of an answer that failed.)
 const NOTHING_SENT: &str = "nothing sent";
-const NOT_KEPT: &str = "(text isn't kept for this profile)";
 /// The rule on a card over what the decision itself doesn't need.
 pub(super) const MORE_RULE: &str = " ── more ";
 const LEVEL_WIDTH: usize = 9;
@@ -2304,8 +2304,13 @@ impl App {
         }
         if self.assistant.slash {
             match key.code {
-                KeyCode::Char(_) | KeyCode::Tab | KeyCode::Backspace => return Action::None,
-                _ => self.assistant.slash = false,
+                KeyCode::Enter
+                | KeyCode::Esc
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right => self.assistant.slash = false,
+                _ => return Action::None,
             }
             if key.code == KeyCode::Esc {
                 return Action::None;
@@ -3146,6 +3151,7 @@ impl App {
         if self.assistant.slash {
             let mut text = "/ starts new work on a project's page".to_owned();
             if let Some(Sel::Project(_, n)) = &self.assistant.sel {
+                // Last, so on a narrow screen the name alone is shortened.
                 text.push_str(&format!(" · enter opens {}", home::project_name(n)));
             }
             return text;

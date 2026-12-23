@@ -2002,7 +2002,13 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         }
     }
     if app.help {
-        frame.render_widget(Paragraph::new(help_lines(app, width)), a.foot);
+        let mut lines = help_lines(app, width);
+        let rows = a.foot.height as usize;
+        if app.mode == ViewMode::Assistant && (1..lines.len()).contains(&rows) {
+            // The last row says how to close it.
+            lines.drain(rows - 1..lines.len() - 1);
+        }
+        frame.render_widget(Paragraph::new(lines), a.foot);
     } else {
         let mut lines = vec![hint_row(app, now, width, selected_head.as_ref())];
         lines.extend(picker_detail(app));

@@ -91,6 +91,12 @@ fn no_answer_goes_astray_and_no_word_is_lost() {
                 }
             };
             log.push(format!("{key:?}"));
+            // Only one thing is said of `enter`.
+            for w in [80, 120] {
+                let foot = a.assistant_footer(w);
+                let enters = foot.split(" · ").filter(|k| k.starts_with("enter")).count();
+                assert!(enters <= 1, "{seed}: {foot} {log:?}");
+            }
             // Off the page and on it again.
             let before = (a.assistant.card_id(), a.assistant.reply_text());
             let held = a.assistant.held_text();
@@ -135,4 +141,56 @@ fn no_answer_goes_astray_and_no_word_is_lost() {
         }
     }
     assert!(went > 40, "{went}");
+}
+
+/// Over two projects, with every answer confirmed: the footer never says two things of `enter`,
+/// and sends what it says it sends.
+#[test]
+fn the_footer_says_one_thing_of_enter() {
+    let (mut sends, mut goes) = (0, 0);
+    for seed in 1..60u64 {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut all = vec![ask(1, "one", "A?"), several(2, "two")];
+        all[1]["project"] = json!("acme/trip-planner");
+        let mut a = paged(home(all));
+        let mut t = Instant::now() + Duration::from_secs(1000);
+        let mut log = Vec::new();
+        // The first project's only one is answered first: nothing is left there then.
+        let first = [' ', 'x'].map(KeyCode::Char).into_iter();
+        let mut first = first.chain([KeyCode::Enter, KeyCode::Up]);
+        for _ in 0..60 {
+            t += Duration::from_secs(2);
+            let any = match next(&mut s) % 12 {
+                0..=3 => KeyCode::Enter,
+                4 => KeyCode::Tab,
+                5 => KeyCode::Char('1'),
+                6 | 7 => KeyCode::Char(' '),
+                8 => KeyCode::Esc,
+                9 => KeyCode::Up,
+                10 => KeyCode::Down,
+                _ => KeyCode::Char('y'),
+            };
+            let key = first.next().unwrap_or(any);
+            log.push(key);
+            let foot = a.assistant_footer(80);
+            let held = a.assistant.held_text();
+            key_at(&mut a, key, t);
+            if key == KeyCode::Enter && a.assistant.held_text() != held {
+                sends += 1;
+                assert!(foot.starts_with("enter send"), "{seed}: {foot} {log:?}");
+            }
+            goes += usize::from(foot.starts_with("enter next project"));
+            for act in a.assistant_tick(t + Duration::from_secs(6)) {
+                if let Action::AssistantAnswer { id, .. } | Action::AssistantSay { id, .. } = act {
+                    a.assistant_sent(id, t);
+                }
+            }
+            for w in [80, 120] {
+                let foot = a.assistant_footer(w);
+                let enters = foot.split(" · ").filter(|k| k.starts_with("enter"));
+                assert!(enters.count() <= 1, "{seed}: {foot} {log:?}");
+            }
+        }
+    }
+    assert!(sends > 40 && goes > 40, "{sends} {goes}");
 }

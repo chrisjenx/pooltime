@@ -2647,8 +2647,8 @@ itself, a key meant for the decision before never acts on the next. After your o
 assistant sent) are ignored for 600 ms, and `tab`, which only ticks, for 150 ms: `tab` and
 `enter` in turn answer one decision after another without a wait. When the page changed under you instead (the row was answered
 elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
-ends the wait of the keys that act at once. What the footer says of a key goes at the next one, or after 6 seconds; an
-error stays for those. An ignored key says so in the footer and is ignored for
+ends the wait of the keys that act at once. What the footer says of a key goes at the next one or a click, or after 6 seconds;
+an error stays for those. An ignored key says so in the footer and is ignored for
 150 ms more, so a key held down does nothing until it is let go, and one pressed again soon works.
 
 An answer is never dropped quietly:

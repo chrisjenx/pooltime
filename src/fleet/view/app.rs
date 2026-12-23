@@ -984,9 +984,11 @@ impl App {
     }
 
     /// A notice that is no error is about the moment it was said in: it goes at the next key in
-    /// the Assistant mode, and with the mode.
+    /// the Assistant mode, or a click there, and with the mode. A quit that waits for its second
+    /// ctrl+c goes with it: nothing would say so any more.
     pub(super) fn drop_notice(&mut self) {
         self.status.take_if(|s| !s.error);
+        self.quit_armed = None;
     }
 
     pub fn status_now(&self, now: Instant) -> Option<&Status> {
@@ -1660,6 +1662,9 @@ impl App {
     }
 
     fn mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
+        if self.mode == ViewMode::Assistant && matches!(kind, MouseEventKind::Down(_)) {
+            self.drop_notice();
+        }
         match kind {
             MouseEventKind::Moved => {
                 self.assistant.hover = None;
@@ -1721,10 +1726,14 @@ impl App {
         if self.swallowing(&key, now) {
             return Action::None;
         }
-        if self.mode == ViewMode::Assistant {
-            self.drop_notice();
-        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.mode == ViewMode::Assistant {
+            let armed = self.quit_armed;
+            self.drop_notice();
+            if ctrl && key.code == KeyCode::Char('c') {
+                self.quit_armed = armed;
+            }
+        }
         match key.code {
             // An open picker closes first; what is typed stays.
             KeyCode::Char('c') if ctrl && self.place_pick.is_some() => {
