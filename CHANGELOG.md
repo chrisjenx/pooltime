@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.61.0](https://github.com/chrisjenx/pooltime/compare/v1.60.0...v1.61.0) (2026-12-23)
+
+
+### Features
+
+* **view:** each decision reads line by line, and the assistant says what an answer does before it goes ([#366](https://github.com/chrisjenx/pooltime/issues/366)) ([4fa2acc](https://github.com/chrisjenx/pooltime/commit/4fa2acc59fd47f499576b320ca6abd8c249494ff))
+
+
+### Bug Fixes
+
+* **statusline:** bars and other non-ASCII text are no longer cut into broken characters ([#373](https://github.com/chrisjenx/pooltime/issues/373)) ([a2a4cc2](https://github.com/chrisjenx/pooltime/commit/a2a4cc2890152eebbef5c0bdef1cef50eaee4b21))
+
 ## [1.60.0](https://github.com/chrisjenx/pooltime/compare/v1.59.0...v1.60.0) (2026-12-22)
 
 
