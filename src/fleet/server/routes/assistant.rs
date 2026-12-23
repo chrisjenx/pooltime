@@ -34,11 +34,13 @@ use crate::fleet::proto::{
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::rules::{Change, Rule, Rules};
-use crate::fleet::server::assistant::run::{figures_since, shown_question, JUDGE_SLACK};
+use crate::fleet::server::assistant::run::{
+    figures_since, owner_typed_at, shown_question, JUDGE_SLACK,
+};
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
     answer_key, ActivityEntry, AskState, AssistantStore, Figures, Habit, Item, ItemKind, Outcome,
-    Reopen, Resolution, Scope, SessionAsk, Setting,
+    Reopen, Resolution, Scope, Setting,
 };
 use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -797,6 +799,7 @@ async fn ask_session(
     let Some((s, peek)) = peek_session(&state, &item.session_id).await else {
         return Err(conflict("couldn't check the session before asking it"));
     };
+    let typed = owner_typed_at(&a, &item.session_id, peek.last_user_at).await;
     if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
         return Err(conflict("the session has moved on"));
     }
@@ -823,7 +826,8 @@ async fn ask_session(
         return Err(conflict("you are driving that session: ask it there"));
     }
     // Its own task, as an answer's: a view that disconnects can't leave a sent ask unrecorded.
-    let task = tokio::spawn(deliver_ask(state.clone(), a.clone(), item, machine, claim));
+    let (state, a) = (state.clone(), a.clone());
+    let task = tokio::spawn(deliver_ask(state, a, item, machine, typed, claim));
     match task.await {
         Ok(r) => r.map(Json),
         Err(_) => Err(ApiError::new(
@@ -834,28 +838,27 @@ async fn ask_session(
 }
 
 /// Mark the item as waiting, so no one else asks, and send. One that may have arrived stays so;
-/// one that did not can be asked again.
+/// one that did not can be asked again. `typed`: when the owner last typed in the session. Until
+/// they write there it is asked once, whichever item holds the question.
 async fn deliver_ask(
     state: Shared,
     a: Arc<Assistant>,
     item: Item,
     machine: String,
+    typed: Option<u64>,
     _claim: Claim,
 ) -> Result<Item, ApiError> {
-    let id = item.id;
-    let begun = db(&a, move |st| st.begin_ask(id, now_ms())).await?;
+    let (id, at) = (item.id, now_ms());
+    let wrote = typed.max(a.owner_replied_at(&item.session_id));
+    let begun = db(&a, move |st| st.begin_ask(id, at, wrote)).await?;
     let Some((begun, text)) = begun.and_then(|b| ask::message(&b.missing).map(|t| (b, t))) else {
         return Err(conflict("that session was asked already"));
     };
     let sent = send_reply(&state, &machine, &item.session_id, text).await;
     if let Err(e) = &sent {
         if e.0 != StatusCode::GATEWAY_TIMEOUT {
-            let back = SessionAsk {
-                state: AskState::Offered,
-                at: None,
-                ..begun
-            };
-            db(&a, move |st| st.set_ask(id, &back)).await?;
+            let sid = item.session_id.clone();
+            db(&a, move |st| st.take_back_ask(&sid, at)).await?;
             changed(&state, &a);
             return Err(sent.unwrap_err());
         }
@@ -1968,7 +1971,7 @@ mod tests {
         SessionInfo, SessionState, StallKind, PROTOCOL_VERSION, VERSION_HEADER,
     };
     use crate::fleet::server::assistant::store::{
-        Item, ItemKind, Outcome, Resolution, Scope, Setting,
+        Item, ItemKind, Outcome, Resolution, Scope, SessionAsk, Setting,
     };
     use crate::fleet::server::assistant::ItemText;
     use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
@@ -3320,6 +3323,181 @@ mod tests {
         st.resolve(id, Resolution::Dismissed, now_ms()).unwrap();
         assert_eq!(ask_it(&state, id).await.0, StatusCode::CONFLICT);
         assert!(f.replies().is_empty());
+    }
+
+    /// Until the first message shows in the transcript the question is still the same: an item
+    /// that doesn't know it was asked sends no second one. Once the owner wrote there it may.
+    #[tokio::test]
+    async fn a_question_is_asked_about_once_whichever_item_holds_it() {
+        const HOUR: u64 = 60 * 60_000;
+        // When the owner last typed there, or replied from a view, by when it was asked.
+        let asked = now_ms() - HOUR;
+        for (typed, replied, ok_) in [
+            (None, None, false),
+            (Some(asked - HOUR), None, false),
+            (Some(asked - HOUR), Some(asked - 1), false),
+            (Some(asked + HOUR / 2), None, true),
+            (None, Some(asked + 1), true),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+            report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+            let peek = Peek {
+                last_user_at: typed,
+                ..the_peek()
+            };
+            let mut old = owing(AskState::Waiting);
+            old.ask.as_mut().unwrap().at = Some(asked);
+            let old = insert_for(&state, &old, &peek);
+            let done = Resolution::ResolvedWithoutYou;
+            a(&state).store().resolve(old, done, now_ms()).unwrap();
+            let id = insert_for(&state, &owing(AskState::Offered), &peek);
+            if let Some(at) = replied {
+                a(&state).owner_replied("s1", at);
+            }
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(peek.clone()),
+                _ => ok(),
+            });
+            let (status, v) = ask_it(&state, id).await;
+            assert_eq!(status.is_success(), ok_, "{typed:?} {replied:?}: {v}");
+            assert_eq!(f.replies().len(), usize::from(ok_));
+        }
+    }
+
+    /// Two asks for one question, the second look between them: one message. A new question,
+    /// once the owner has written, may be asked about again.
+    #[tokio::test]
+    async fn an_ask_while_a_second_look_runs_goes_once() {
+        use crate::fleet::proto::{Confidence, JudgeVerdict};
+        use crate::fleet::server::assistant::run::Supervisor;
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = on();
+        cfg.grace = Duration::ZERO;
+        cfg.owner_quiet = Duration::ZERO;
+        let state = fleet(d.path(), cfg);
+        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        let report_s1 = |needs: &str| {
+            let s = SessionInfo {
+                needs: Some(needs.into()),
+                ..blocked("s1", "default", "o/homelab")
+            };
+            report_default(&state, vec![s]);
+        };
+        report_s1("Which region?");
+        let verdict: JudgeVerdict = serde_json::from_value(json!({
+            "stall": "question", "verdict": "hold", "ask_type": "none", "reason": "r",
+            "rule_cited": false, "confidence": "medium", "decision_key": "k",
+            "reversible": true, "private": true, "missing": ["picture"]
+        }))
+        .unwrap();
+        assert_eq!(verdict.confidence, Confidence::Medium);
+        let shows = Arc::new(Mutex::new(the_peek()));
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let judges = Arc::new(Mutex::new(0));
+        let (st, sh, lg, js) = (state.clone(), shows.clone(), log.clone(), judges.clone());
+        // An agent whose second judge run ends only after the owner had the session asked.
+        let agent = tokio::spawn(async move {
+            loop {
+                let cmds = st.registry().take_commands("m1");
+                for q in cmds {
+                    let (st, sh, lg) = (st.clone(), sh.clone(), lg.clone());
+                    let (v, js) = (verdict.clone(), js.clone());
+                    tokio::spawn(async move {
+                        let answer = match &q.command {
+                            Command::Peek { .. } => peeked(sh.lock().unwrap().clone()),
+                            Command::Reply { text, .. } => {
+                                lg.lock().unwrap().push(text.clone());
+                                ok()
+                            }
+                            Command::Judge { .. } => {
+                                let n = {
+                                    let mut n = js.lock().unwrap();
+                                    *n += 1;
+                                    *n
+                                };
+                                if n == 2 {
+                                    let open = a(&st).store().open_items().unwrap();
+                                    let (status, v) = ask_it(&st, open[0].id).await;
+                                    assert_eq!(status, StatusCode::OK, "{v}");
+                                }
+                                CommandResult {
+                                    judge: Some(v),
+                                    ..ok()
+                                }
+                            }
+                            _ => ok(),
+                        };
+                        st.registry().complete("m1", &q.id, answer, Instant::now());
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let look = async || {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let mut sup = Supervisor::new(a(&state).clone());
+            for _ in 0..2 {
+                sup.tick(&state).await;
+                sup.settle(&state).await;
+            }
+            let open = a(&state).store().open_items().unwrap();
+            assert_eq!(open.len(), 1);
+            open[0].clone()
+        };
+        // The first look wrote no brief, so the next start looks again.
+        let first = look().await;
+        assert_eq!(first.ask.as_ref().unwrap().state, AskState::Offered);
+        let second = look().await;
+        assert_eq!((*judges.lock().unwrap(), log.lock().unwrap().len()), (2, 1));
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.ask.as_ref().unwrap().state, AskState::Waiting);
+        let (status, _) = ask_it(&state, second.id).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(log.lock().unwrap().len(), 1, "one message");
+        // The owner writes there, and it stops on another question that lacks a picture.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        *shows.lock().unwrap() = Peek {
+            said: vec!["Which colour?".into()],
+            last_user_at: Some(now_ms()),
+            ..the_peek()
+        };
+        // As the assistant's own message would show no later than when it was noted.
+        report_s1("Which colour?");
+        let third = look().await;
+        assert_eq!(third.ask.as_ref().unwrap().state, AskState::Offered);
+        assert_eq!(ask_it(&state, third.id).await.0, StatusCode::OK);
+        assert_eq!(log.lock().unwrap().len(), 2);
+        agent.abort();
+    }
+
+    /// An ask that did not arrive after all is taken back from the item that took over too.
+    #[tokio::test]
+    async fn an_ask_that_failed_is_taken_back_wherever_it_went() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &owing(AskState::Offered));
+        let st = state.clone();
+        let new = Arc::new(Mutex::new(0));
+        let n = new.clone();
+        let _f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(the_peek()),
+            _ => {
+                // A second look files the stall anew while the message is on its way.
+                let old = stored(&st, id);
+                let done = Resolution::ResolvedWithoutYou;
+                a(&st).store().resolve(id, done, now_ms()).unwrap();
+                *n.lock().unwrap() = insert(&st, &old);
+                CommandResult::default()
+            }
+        });
+        assert!(!ask_it(&state, id).await.0.is_success());
+        let ask = stored(&state, *new.lock().unwrap()).ask.unwrap();
+        assert_eq!((ask.state, ask.at), (AskState::Offered, None));
+        assert_eq!(a(&state).store().last_asked_at("s1").unwrap(), None);
     }
 
     #[tokio::test]

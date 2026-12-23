@@ -2333,6 +2333,9 @@ terminal counts as you typing, whoever does it: also through an attached termina
 
 Something in the project's **memory** is a reason, never enough to answer: sessions write those notes.
 
+A rule the judge names under a **suggestion** is looked up in the same way: one that isn't in the file makes it a
+guess, so nothing is suggested on it for an act that can't be taken back, and it isn't shown as your rule.
+
 Whether the quote names this very decision is the judge's reading. A quote that isn't found, or none, makes the
 reply `medium` at most: it is held for you. The session's own recommendation is never a reason to answer (it may
 be shown as a guess), and the assistant never tells a session not to ask again.
@@ -2368,7 +2371,7 @@ those missing from a stall it holds for you, the assistant can ask the session f
   no approval.
 - **At `shadow` nothing is sent**: `pooltime view assistant` says what it would ask for, and
   `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself.
-- Once per question: not again until you have written in that session yourself.
+- Once per question: not again until you have written in that session yourself, by the command neither.
 - Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
   are driving or have open in a terminal, and never when the session has moved on. The command is refused there too.
 
@@ -2904,7 +2907,9 @@ not while the assistant is paused. One that waits for it says `reading again` be
 was, and when it finds no suggestion one that rests on a rule or a past answer of yours stays, beside
 the new facts; but not when the new look says that it is always yours, can't be undone or has something
 to look at first: then the item is filed anew, as that look has it, also when that look would leave it, and
-so it is when that look has a reply with grounds. An item whose session was asked for what is missing is not read again. When it finds nothing left to do, the item says that. Raising the level while such a
+so it is when that look has a reply with grounds. What the session still owes you (a picture, say) stays as long as
+its question does, unless the new look names something else, and an item whose session was asked for it is not read again. A reply
+the assistant would have sent, which the new look holds or leaves, no longer counts for a raise. When it finds nothing left to do, the item says that. Raising the level while such a
 look runs can send its reply, as any raise from `shadow` can.
 
 **Mixed versions.** A guess travels as its own action, which an older server or view doesn't know:

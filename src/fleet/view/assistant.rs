@@ -1330,7 +1330,9 @@ fn level_sentence(l: Level) -> &'static str {
 /// The care in one sentence, for the picker's second line.
 fn care_sentence(c: Care) -> &'static str {
     match c {
-        Care::Strict => "strict: I only answer when I'm sure.",
+        Care::Strict => {
+            "strict: as normal, but only private steps you can undo, or ones a rule covers."
+        }
         Care::Normal => "normal: I only answer from your rules or your own words, never a guess.",
         Care::Relaxed => {
             "relaxed: as normal, and your rules also cover risky-sounding steps, never a merge."

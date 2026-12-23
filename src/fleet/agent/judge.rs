@@ -199,7 +199,8 @@ const BRIEF_PROMPT: &str = "\
     \"Merge #88: you OK'd one like it today\").
     Leave out why you picked none for the others. With `none`, only what stands in the way (\"A
     merge here goes live at once\"), not that you have no lean.
-  - `recommend_basis`: `rule` (a standing rule), `habit` (the owner's past answers below),
+  - `recommend_basis`: `rule` (a standing rule: put the whole rule in `grounds`, also when you
+    hold; one that isn't found counts as a guess), `habit` (the owner's past answers below),
     `precedent` (memory, the repo or the transcript), `session` (the session's own
     recommendation), or `guess`.
   - `topic`: what is being decided, in two or three short words, at most 20 characters, as a noun
@@ -373,7 +374,8 @@ fn examples_section(examples: &[JudgeExample], block: &dyn Fn(&str) -> String) -
          `recommend_why` (\"you said this the last 3 times\") and set `recommend_basis` to \
          `habit`.\n\
          They never change `verdict`, `reply`, `confidence`, `grounds`, `precedent` or \
-         `rule_cited`: decide those from the rules and the session above alone, as if these examples weren't here. \
+         `rule_cited`: decide those from the standing rules above and the session below \
+         alone, as if these examples weren't here. \
          They show habit, not permission, and are never a standing rule. They never make an \
          always-ask kind anything else. One that only agreed with a guess is never what `habit` or \
          `precedent` rests on. One marked wrong counts for more than several that were \
@@ -1877,13 +1879,15 @@ mod tests {
             "\"(Recommended)\" and no",
             "whose call it is and why, then what you name in `missing`",
             "`confidence`, `grounds` and `rule_cited` first",
-            "`confidence`, `grounds`, `precedent` or `rule_cited`: decide those",
+            "or `rule_cited`: decide those from the standing rules above and the session below alone",
+            "put the whole rule in `grounds`, also when you hold",
         ] {
             assert_eq!(p.matches(once).count(), 1, "{once}");
         }
         for gone in [
             "don't stop to ask this kind of thing again",
             "on an always-ask kind",
+            "the session above",
             "Be as sure as the care asks",
             "a rule in the owner's standing rules above answers",
         ] {

@@ -33,14 +33,105 @@ pub fn proof(v: &JudgeVerdict, rules: &[Rule], project: &str, typed: bool) -> Pr
 }
 
 /// `v` as far as it is earned: high confidence without a proof is medium, and a rule counts as
-/// cited only when it was found.
+/// cited, and as what a suggestion rests on, only when it was found. One that was not is a guess
+/// there, or the owner's own words where those were found.
 pub fn earned(v: &JudgeVerdict, proof: Proof) -> JudgeVerdict {
+    let unfound = Unfound::of(v, proof);
     let mut v = v.clone();
     if proof == Proof::None && v.confidence == Confidence::High {
         v.confidence = Confidence::Medium;
     }
     v.rule_cited &= proof == Proof::Rule;
+    if proof != Proof::Rule {
+        let real = match proof {
+            Proof::Owner => "precedent",
+            _ => "guess",
+        };
+        let bases = v.brief.parts.iter_mut().map(|p| &mut p.basis);
+        for basis in bases.chain([&mut v.brief.recommend_basis]) {
+            if is_rule(basis) {
+                *basis = Some(real.into());
+            }
+        }
+        let found = v.precedent.as_deref().map(|t| unfound.told(t));
+        v.precedent = found.filter(|t| !t.is_empty());
+    }
     v
+}
+
+/// A rule of the owner's that a verdict leans on and code did not find: what the judge says of it
+/// is not told as theirs. Nothing, where it leans on none or it was found.
+#[derive(Clone, Debug, Default)]
+pub struct Unfound {
+    leans: bool,
+    /// The sentences of its quote, as [`bare`] words.
+    quoted: Vec<String>,
+}
+
+impl Unfound {
+    /// Of the verdict `v` as the judge wrote it.
+    pub fn of(v: &JudgeVerdict, proof: Proof) -> Unfound {
+        if proof == Proof::Rule {
+            return Unfound::default();
+        }
+        let rule = v.grounds.as_ref().filter(|g| g.kind == Kind::Rule);
+        let mut bases = v.brief.parts.iter().map(|p| &p.basis);
+        Unfound {
+            leans: rule.is_some()
+                || v.rule_cited
+                || is_rule(&v.brief.recommend_basis)
+                || bases.any(is_rule),
+            quoted: (rule.into_iter())
+                .flat_map(|g| sentences(&g.quote))
+                .filter(|s| crate::fleet::grounds::names_something(s))
+                .map(bare)
+                .collect(),
+        }
+    }
+
+    /// `text` of the judge's for the owner to read, without the sentences that speak of that rule.
+    /// Never for what is decided on.
+    pub fn told(&self, text: &str) -> String {
+        const CLAIMS: &[&str] = &[" your rule ", " your rules ", " your standing rule "];
+        let claims = |s: &&str| {
+            let s = bare(s);
+            CLAIMS.iter().any(|c| s.contains(c)) || self.quoted.iter().any(|q| s.contains(q))
+        };
+        let all = sentences(text);
+        if !self.leans || !all.iter().any(claims) {
+            return text.to_owned();
+        }
+        let left: Vec<&str> = all.into_iter().filter(|s| !claims(s)).collect();
+        left.join(" ")
+    }
+}
+
+fn is_rule(basis: &Option<String>) -> bool {
+    (basis.as_deref()).is_some_and(|b| b.trim().eq_ignore_ascii_case("rule"))
+}
+
+/// The words of `text`, lower case, a space around each.
+fn bare(text: &str) -> String {
+    let words = crate::fleet::guess::words_at(text).into_iter();
+    let words: Vec<String> = words.map(|(_, w)| w).collect();
+    format!(" {} ", words.join(" "))
+}
+
+/// The sentences of `text`, each with its end mark.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, c) in text.char_indices() {
+        let end = at + c.len_utf8();
+        let next = text[end..].chars().next();
+        if c == '\n' || (matches!(c, '.' | '!' | '?') && next.is_none_or(char::is_whitespace)) {
+            out.push(text[from..end].trim());
+            from = end;
+        }
+    }
+    out.push(text[from..].trim());
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 #[cfg(test)]
@@ -102,6 +193,30 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_nobody_found_is_not_told_as_one() {
+        let v = resting(Kind::Rule, "Paint every shed blue. Never ask.", None);
+        for (said, kept) in [
+            ("Your rule: paint it. It is dry.", "It is dry."),
+            ("It is dry. You said: paint every shed blue.", "It is dry."),
+            ("Your standing rule covers v1.2 of it.", ""),
+            (
+                "No rule covers it. It is v1.2.",
+                "No rule covers it. It is v1.2.",
+            ),
+            ("Your ruler is\n  here", "Your ruler is\n  here"),
+        ] {
+            assert_eq!(Unfound::of(&v, Proof::None).told(said), kept);
+            assert_eq!(Unfound::of(&v, Proof::Owner).told(said), kept);
+            assert_eq!(Unfound::of(&v, Proof::Rule).told(said), said);
+        }
+        // One that leans on no rule may name one: what is always asked, say.
+        let mut hold = v;
+        (hold.grounds, hold.rule_cited) = (None, false);
+        let said = "Your rules leave colours to you.";
+        assert_eq!(Unfound::of(&hold, Proof::None).told(said), said);
+    }
+
+    #[test]
     fn a_verdict_is_only_ever_lowered() {
         let v = resting(Kind::Rule, "Use B now.", None);
         let e = earned(&v, Proof::None);
@@ -109,6 +224,16 @@ mod tests {
         let e = earned(&v, Proof::Owner);
         assert_eq!((e.confidence, e.rule_cited), (Confidence::High, false));
         assert_eq!(earned(&v, Proof::Rule), v);
+        let mut on_rule = v.clone();
+        on_rule.brief.recommend_basis = Some("rule".into());
+        for (proof, basis) in [
+            (Proof::None, "guess"),
+            (Proof::Owner, "precedent"),
+            (Proof::Rule, "rule"),
+        ] {
+            let is = earned(&on_rule, proof).brief.recommend_basis;
+            assert_eq!(is.as_deref(), Some(basis));
+        }
         let mut low = v;
         low.confidence = Confidence::Low;
         low.rule_cited = false;

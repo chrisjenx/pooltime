@@ -101,6 +101,21 @@ pub struct SessionAsk {
     pub at: Option<u64>,
 }
 
+impl SessionAsk {
+    /// `missing` is owed and nothing was sent; `askable`: the session can be asked for it.
+    pub fn owed(missing: Vec<Missing>, askable: bool) -> SessionAsk {
+        SessionAsk {
+            missing,
+            state: if askable {
+                AskState::Offered
+            } else {
+                AskState::Barred
+            },
+            at: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Item {
     /// Assigned by [`AssistantStore::insert_item`]; ignored on insert.
@@ -681,6 +696,52 @@ impl AssistantStore {
 
     /// Store `item` (its `id` is ignored) and return the new id.
     pub fn insert_item(&self, item: &Item) -> anyhow::Result<i64> {
+        let id = Self::insert_on(&self.conn(), item)?;
+        self.note_item(id, item)?;
+        Ok(id)
+    }
+
+    /// Store `item` as the one that takes the place of `closed`, items of its session that are
+    /// closed already, and return its id with where its ask stands. For the question it shares
+    /// with one of them it knows what they knew: an ask that was made, unless the owner has
+    /// written there since (`wrote`), and else what was missing, where it waits on the owner and
+    /// names nothing itself. `askable`: the session can be asked for that. Read and stored in one
+    /// step: once an item is closed no ask begins from it ([`Self::begin_ask`]).
+    pub fn insert_in_place_of(
+        &self,
+        item: &mut Item,
+        closed: &[i64],
+        wrote: Option<u64>,
+        askable: bool,
+    ) -> anyhow::Result<i64> {
+        let id = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            for id in closed {
+                let old = get_item(&tx, *id)?.filter(|o| o.fingerprint == item.fingerprint);
+                let Some(ask) = old.and_then(|o| o.ask) else {
+                    continue;
+                };
+                let made = ask.at.is_some_and(|at| wrote.is_none_or(|w| w <= at));
+                let held = matches!(item.kind, ItemKind::Held | ItemKind::WouldHold);
+                if made {
+                    item.ask = Some(ask);
+                    break;
+                }
+                if held && !item.to_check && item.ask.is_none() {
+                    item.ask = Some(SessionAsk::owed(ask.missing, askable));
+                }
+            }
+            let id = Self::insert_on(&tx, item)?;
+            tx.commit()?;
+            id
+        };
+        self.note_item(id, item)?;
+        Ok(id)
+    }
+
+    /// Insert `item`'s row.
+    fn insert_on(conn: &Connection, item: &Item) -> anyhow::Result<i64> {
         let keep = item.text_stored;
         let text = |v: &Option<String>| v.clone().filter(|_| keep);
         let json = |v: &Vec<String>| -> anyhow::Result<Option<String>> {
@@ -688,7 +749,6 @@ impl AssistantStore {
                 .transpose()
                 .map_err(Into::into)
         };
-        let conn = self.conn();
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
@@ -734,7 +794,11 @@ impl AssistantStore {
                 item.ask.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
-        let id = conn.last_insert_rowid();
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// The line of `decisions.md` for the new item `id`.
+    fn note_item(&self, id: i64, item: &Item) -> anyhow::Result<()> {
         let mut line = format!(
             "item {id} profile={} session={} project={} kind={} stall={} level={} care={}",
             token(&item.profile),
@@ -745,11 +809,11 @@ impl AssistantStore {
             enc(&item.level)?,
             enc(&item.care)?,
         );
-        if keep && !item.reason.trim().is_empty() {
+        if item.text_stored && !item.reason.trim().is_empty() {
             line.push_str(&format!(" reason={}", one_line(&item.reason)));
         }
         self.append_decision(item.judged(), &line);
-        Ok(id)
+        Ok(())
     }
 
     /// Every unresolved item of any kind, newest first; callers split by kind (held and would-hold
@@ -1081,32 +1145,47 @@ impl AssistantStore {
     }
 
     /// Open item `id` has `brief` now (kept only for a profile that stores text), and its session
-    /// owes the owner `owes`, unless it was asked for something already. Returns whether it was
-    /// still open.
+    /// owes the owner `owes`: what was missing before stays when that names nothing, and an ask
+    /// that was made always. `held`: why a new look holds or leaves it, and how sure it was; one
+    /// that would have been replied to is then no longer that. Returns whether it was still open.
     pub fn set_brief(
         &self,
         id: i64,
         brief: &ItemBrief,
         owes: Option<&SessionAsk>,
+        held: (&str, Confidence),
     ) -> anyhow::Result<bool> {
         let conn = self.conn();
-        let Some(old) = get_item(&conn, id)? else {
+        let open = get_item(&conn, id)?.filter(|i| i.resolution.is_none() && i.text_stored);
+        let Some(mut item) = open else {
             return Ok(false);
         };
-        let ask = match &old.ask {
-            Some(asked) if asked.at.is_some() => Some(asked),
-            _ => owes,
-        };
-        let n = conn.execute(
-            "UPDATE assistant_items SET brief = ?2, ask = ?3 \
-             WHERE id = ?1 AND resolution IS NULL AND text_stored = 1",
+        if item.asked_at().is_none() {
+            item.ask = owes.cloned().or(item.ask);
+        }
+        if item.kind == ItemKind::WouldReply {
+            item.kind = ItemKind::WouldHold;
+            item.safe_would_send = None;
+            item.reason = held.0.to_owned();
+            item.confidence = Some(held.1);
+            // Its words stay only as the suggestion they still are.
+            item.reply = item.reply.filter(|_| brief.suggests_grounded());
+        }
+        conn.execute(
+            "UPDATE assistant_items SET brief = ?2, ask = ?3, kind = ?4, safe_would_send = ?5, \
+             reason = ?6, confidence = ?7, reply = ?8 WHERE id = ?1",
             params![
                 id,
                 serde_json::to_string(brief)?,
-                ask.map(serde_json::to_string).transpose()?
+                item.ask.as_ref().map(serde_json::to_string).transpose()?,
+                enc(&item.kind)?,
+                item.safe_would_send,
+                item.reason,
+                item.confidence.as_ref().map(enc).transpose()?,
+                item.reply,
             ],
         )?;
-        Ok(n == 1)
+        Ok(true)
     }
 
     /// Open item `id`, filed as only to check, asks the owner `question` after all: it needs
@@ -1501,14 +1580,24 @@ impl AssistantStore {
     }
 
     /// Take open item `id` from offered to waiting at `at`, for one sender only: `None` when it
-    /// is not offered (any more).
-    pub fn begin_ask(&self, id: i64, at: u64) -> anyhow::Result<Option<SessionAsk>> {
+    /// is not offered (any more), or its session was asked already, for whichever item, and the
+    /// owner hasn't written there since (`wrote`: when they last did).
+    pub fn begin_ask(
+        &self,
+        id: i64,
+        at: u64,
+        wrote: Option<u64>,
+    ) -> anyhow::Result<Option<SessionAsk>> {
         let conn = self.conn();
         let open = get_item(&conn, id)?.filter(|i| i.resolution.is_none());
-        let Some(ask) = open
-            .and_then(|i| i.ask)
-            .filter(|a| a.state == AskState::Offered)
-        else {
+        let Some(open) = open else {
+            return Ok(None);
+        };
+        let asked = Self::asks(&conn, &open.session_id)?;
+        if asked.iter().any(|(at, _)| wrote.is_none_or(|w| w <= *at)) {
+            return Ok(None);
+        }
+        let Some(ask) = open.ask.filter(|a| a.state == AskState::Offered) else {
             return Ok(None);
         };
         let ask = SessionAsk {
@@ -1523,14 +1612,39 @@ impl AssistantStore {
         Ok(Some(ask))
     }
 
+    /// The ask session `sid` was sent at `at` did not arrive: every item that has it can be asked
+    /// about again.
+    pub fn take_back_ask(&self, sid: &str, at: u64) -> anyhow::Result<()> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT id, ask FROM assistant_items WHERE session_id = ?1 AND ask IS NOT NULL",
+        )?;
+        let rows = st.query_map([sid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for (id, ask) in rows.collect::<Result<Vec<_>, _>>()? {
+            let ask = serde_json::from_str::<SessionAsk>(&ask).ok();
+            if let Some(ask) = ask.filter(|a| a.at == Some(at)) {
+                conn.execute(
+                    "UPDATE assistant_items SET ask = ?2 WHERE id = ?1",
+                    params![
+                        id,
+                        serde_json::to_string(&SessionAsk::owed(ask.missing, true))?
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// When session `sid` was last asked for something.
     pub fn last_asked_at(&self, sid: &str) -> anyhow::Result<Option<u64>> {
-        Ok(self.asks(sid)?.into_iter().map(|(at, _)| at).max())
+        Ok(Self::asks(&self.conn(), sid)?
+            .into_iter()
+            .map(|(at, _)| at)
+            .max())
     }
 
     /// Every time session `sid` was asked for something, and for what.
-    fn asks(&self, sid: &str) -> anyhow::Result<Vec<(u64, Vec<Missing>)>> {
-        let conn = self.conn();
+    fn asks(conn: &Connection, sid: &str) -> anyhow::Result<Vec<(u64, Vec<Missing>)>> {
         let mut st = conn
             .prepare("SELECT ask FROM assistant_items WHERE session_id = ?1 AND ask IS NOT NULL")?;
         let rows = st.query_map([sid], |r| r.get::<_, String>(0))?;
@@ -1634,7 +1748,7 @@ impl AssistantStore {
     /// after each send), newest first, as (when the item was made, the reply). Items whose text
     /// is not stored have none to give. The messages asking for something count too.
     pub fn sent_replies(&self, sid: &str) -> anyhow::Result<Vec<(u64, String)>> {
-        let asked = self.asks(sid)?;
+        let asked = Self::asks(&self.conn(), sid)?;
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT created_at, reply FROM assistant_items \
@@ -1986,8 +2100,8 @@ pub(crate) mod tests {
         assert_eq!(s.last_sent_at("s1").unwrap(), None);
         // One sender only.
         let begun = ask(AskState::Waiting, Some(70));
-        assert_eq!(s.begin_ask(id, 70).unwrap(), Some(begun.clone()));
-        assert_eq!(s.begin_ask(id, 80).unwrap(), None);
+        assert_eq!(s.begin_ask(id, 70, None).unwrap(), Some(begun.clone()));
+        assert_eq!(s.begin_ask(id, 80, Some(75)).unwrap(), None);
         assert_eq!(read(id), Some(begun.clone()));
         // The message is the assistant's, not the owner's.
         assert_eq!(s.last_asked_at("s1").unwrap(), Some(70));
@@ -2001,10 +2115,101 @@ pub(crate) mod tests {
         let closed = insert("d", true, Some(ask(AskState::Offered, None)));
         s.resolve(closed, Resolution::Dismissed, 90).unwrap();
         for id in [barred, none, closed, 999] {
-            assert_eq!(s.begin_ask(id, 99).unwrap(), None);
+            assert_eq!(s.begin_ask(id, 99, Some(98)).unwrap(), None);
         }
         s.set_ask(closed, &begun).unwrap();
         assert_eq!(read(closed), Some(ask(AskState::Offered, None)));
+        // Another item of the session: not before the owner has written there.
+        let next = insert("e", true, Some(ask(AskState::Offered, None)));
+        for wrote in [None, Some(69), Some(70)] {
+            assert_eq!(s.begin_ask(next, 99, wrote).unwrap(), None, "{wrote:?}");
+        }
+        assert!(s.begin_ask(next, 99, Some(71)).unwrap().is_some());
+        // One that did not arrive is taken back, and only that one.
+        s.take_back_ask("s1", 99).unwrap();
+        assert_eq!(read(next), Some(ask(AskState::Offered, None)));
+        assert_eq!(read(id), Some(begun));
+    }
+
+    #[test]
+    fn an_item_takes_over_what_its_question_was_asked() {
+        let (s, _d) = store();
+        let ask = |state, at| SessionAsk {
+            missing: vec![Missing::Picture],
+            state,
+            at,
+        };
+        let made = Some(ask(AskState::Waiting, Some(70)));
+        let offered = Some(ask(AskState::Offered, None));
+        let barred = Some(ask(AskState::Barred, None));
+        let hold = ItemKind::WouldHold;
+        let cases = [
+            // Whatever the new kind, unless the owner has written since.
+            (&made, "fp", hold, None, true, &made),
+            (&made, "fp", ItemKind::WouldReply, Some(70), true, &made),
+            (&made, "fp", ItemKind::Handled, None, false, &made),
+            (&made, "fp", hold, Some(71), true, &offered),
+            (&made, "other", hold, None, true, &None),
+            // Never asked: it is still missing, where the item waits on the owner.
+            (&offered, "fp", hold, None, true, &offered),
+            (&offered, "fp", hold, None, false, &barred),
+            (&offered, "fp", ItemKind::Handled, None, true, &None),
+            (&offered, "other", hold, None, true, &None),
+        ];
+        for (old, fp, kind, wrote, askable, want) in cases {
+            let id = |i: &Item| s.insert_item(i).unwrap();
+            let old = id(&Item {
+                ask: old.clone(),
+                ..held("s1", "fp")
+            });
+            s.resolve(old, Resolution::ResolvedWithoutYou, 80).unwrap();
+            let mut new = Item {
+                kind,
+                ..held("s1", fp)
+            };
+            let new = s.insert_in_place_of(&mut new, &[old], wrote, askable);
+            let is = s.item(new.unwrap()).unwrap().unwrap();
+            assert_eq!(&is.ask, want, "{fp} {kind:?} {wrote:?} {askable}");
+        }
+    }
+
+    #[test]
+    fn a_new_brief_keeps_an_ask_that_was_made_and_what_was_missing() {
+        let (s, _d) = store();
+        let ask = |missing, state, at| SessionAsk {
+            missing: vec![missing],
+            state,
+            at,
+        };
+        let made = ask(Missing::Picture, AskState::Waiting, Some(70));
+        let offered = ask(Missing::Picture, AskState::Offered, None);
+        let own = ask(Missing::Why, AskState::Offered, None);
+        let none: Option<SessionAsk> = None;
+        for (old, new, want) in [
+            (Some(&made), Some(&own), Some(&made)),
+            (Some(&made), None, Some(&made)),
+            (Some(&offered), Some(&own), Some(&own)),
+            (Some(&offered), None, Some(&offered)),
+            (None, Some(&own), Some(&own)),
+            (none.as_ref(), None, None),
+        ] {
+            let item = Item {
+                ask: old.cloned(),
+                ..held("s1", "fp")
+            };
+            let id = s.insert_item(&item).unwrap();
+            let held = ("why", Confidence::Low);
+            assert!(s.set_brief(id, &ItemBrief::default(), new, held).unwrap());
+            let is = s.item(id).unwrap().unwrap();
+            assert_eq!(is.ask.as_ref(), want, "{old:?} {new:?}");
+            assert_eq!(
+                (is.kind, is.reason),
+                (item.kind, item.reason),
+                "held before"
+            );
+            s.resolve(id, Resolution::Dismissed, 90).unwrap();
+            assert!(!s.set_brief(id, &ItemBrief::default(), new, held).unwrap());
+        }
     }
 
     #[test]
