@@ -1331,10 +1331,10 @@ fn level_sentence(l: Level) -> &'static str {
 fn care_sentence(c: Care) -> &'static str {
     match c {
         Care::Strict => "strict: I only answer when I'm sure.",
-        Care::Normal => {
-            "normal: I may answer on a fair guess, if it stays private and can be undone."
+        Care::Normal => "normal: I only answer from your rules or your own words, never a guess.",
+        Care::Relaxed => {
+            "relaxed: as normal, and your rules also cover risky-sounding steps, never a merge."
         }
-        Care::Relaxed => "relaxed: I may answer on a fair guess, if it can be undone.",
     }
 }
 

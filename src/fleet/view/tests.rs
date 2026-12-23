@@ -2162,7 +2162,7 @@ mod assistant {
         let mut lines = lines_of(&a, 140, 30);
         assert_eq!(
             lines.pop().unwrap().trim(),
-            "normal: I may answer on a fair guess, if it stays private and can be undone. Now: normal."
+            "normal: I only answer from your rules or your own words, never a guess. Now: normal."
         );
         let foot = lines.pop().unwrap();
         assert!(

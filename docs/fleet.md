@@ -2366,7 +2366,7 @@ those missing from a stall it holds for you, the assistant can ask the session f
 - The message is fixed text in code that names which of the three are missing. Nothing the judge or the session
   wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
   no approval.
-- **At `shadow` nothing is sent**: the item says what the assistant would ask for, and
+- **At `shadow` nothing is sent**: `pooltime view assistant` says what it would ask for, and
   `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself.
 - Once per question: not again until you have written in that session yourself.
 - Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
