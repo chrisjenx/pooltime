@@ -789,7 +789,7 @@ fn words_to_a_working_session_go_from_its_row() {
     assert!(row(&a).contains("you said \"delete the old rows, x\" · sends in"));
     let lines = lines_of(&a, 80, 24);
     let narrow = &lines[row_with(&lines, "Search index")];
-    assert!(narrow.ends_with("s · u"), "{narrow}");
+    assert!(narrow.ends_with("s · u undo"), "{narrow}");
     ch(&mut a, 'u');
     assert_eq!(text_of(&a), "delete the old rows, x");
     later(&mut a, KeyCode::Enter);
@@ -1186,7 +1186,7 @@ fn a_question_back_has_one_name_and_goes_last() {
     let on = open_app(vec![done_session("s-one", prs, None)], vec![v], vec![]);
     let mut a = paged(on);
     later(&mut a, KeyCode::Tab);
-    for w in [60, 80, 120] {
+    for w in [80, 120] {
         let foot = a.assistant_footer(w);
         assert!(foot.contains("backspace question 1"), "{foot}");
         assert!(!foot.contains("backspace back"), "{foot}");

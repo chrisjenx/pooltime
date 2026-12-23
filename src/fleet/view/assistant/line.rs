@@ -51,10 +51,6 @@ impl App {
         self.assistant.starts.entry(key).or_default();
         self.assistant.field = Some(Field::Start);
         self.fresh_completions();
-        // A hint about what was there before is done with.
-        if self.status.as_ref().is_some_and(|s| !s.error) {
-            self.status = None;
-        }
     }
 
     /// `ctrl+c` on the line: its words go (`ctrl+y` puts them back). Whether it was written.

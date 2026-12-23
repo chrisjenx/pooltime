@@ -85,6 +85,8 @@ pub(super) const CARD_WIDTH: usize = 120;
 /// Where the brief's text starts, after its labels (`Going on`, `Needs you`, …).
 const LABEL_W: usize = 13;
 /// What stands in the card for text the profile does not keep.
+/// After a y/n was called off. ("Not sent" is said of an answer that failed.)
+const NOTHING_SENT: &str = "nothing sent";
 const NOT_KEPT: &str = "(text isn't kept for this profile)";
 /// The rule on a card over what the decision itself doesn't need.
 pub(super) const MORE_RULE: &str = " ── more ";
@@ -576,6 +578,9 @@ pub struct State {
     spare: Input,
     /// `esc` was pressed on words that were not sent: the next one leaves them.
     leaving: bool,
+    /// `/` was pressed on the first screen, which has no line: what is typed on is no command
+    /// until `enter`, `esc` or an arrow, and the footer says where `/` works.
+    slash: bool,
     /// `enter` just went on to the next question, or started new work: another is dropped until
     /// then, and says this.
     enter_after: Option<(Instant, &'static str)>,
@@ -792,6 +797,7 @@ impl State {
         self.confirm = None;
         self.stop_writing();
         self.guard_until = None;
+        self.slash = false;
     }
 
     /// A confirmation to send anyway is waiting for `y` or `n`.
@@ -2234,7 +2240,7 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     // Not sent: the answers are as they were.
                     self.assistant.confirm = None;
-                    self.set_status("not sent", false, now);
+                    self.set_status(NOTHING_SENT, false, now);
                     Action::None
                 }
                 KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
@@ -2296,7 +2302,20 @@ impl App {
             }
             return Action::None;
         }
+        if self.assistant.slash {
+            match key.code {
+                KeyCode::Char(_) | KeyCode::Tab | KeyCode::Backspace => return Action::None,
+                _ => self.assistant.slash = false,
+            }
+            if key.code == KeyCode::Esc {
+                return Action::None;
+            }
+        }
         match key.code {
+            KeyCode::Char('/') => {
+                self.help = false;
+                self.assistant.slash = true;
+            }
             KeyCode::Esc if self.help => self.help = false,
             // Back to the list mode it was opened from, as ctrl+n does.
             KeyCode::Esc => self.switch_view(),
@@ -2352,7 +2371,7 @@ impl App {
         self.reply_fit(now);
         let st = &mut self.assistant;
         if st.confirm.take().is_some() {
-            self.set_status("not sent", false, now);
+            self.set_status(NOTHING_SENT, false, now);
             return true;
         }
         if let Some(c) = st.compose.as_mut() {
@@ -2487,7 +2506,10 @@ impl App {
                 Action::None
             }
             Rec::NoLean(_) | Rec::Parts => {
-                self.set_status("no suggestion here: space to write your own", false, now);
+                let picks = self.page_pick_keys().map(|p| format!("{p} pick · "));
+                let picks = picks.unwrap_or_default();
+                let text = format!("no suggestion here: {picks}space write");
+                self.set_status(text, false, now);
                 Action::None
             }
         }
@@ -3121,6 +3143,13 @@ impl App {
         if self.assistant.card_open() {
             return self.card_footer(width);
         }
+        if self.assistant.slash {
+            let mut text = "/ starts new work on a project's page".to_owned();
+            if let Some(Sel::Project(_, n)) = &self.assistant.sel {
+                text.push_str(&format!(" · enter opens {}", home::project_name(n)));
+            }
+            return text;
+        }
         let wide = width >= home::WIDE;
         let mut keys = vec!["enter open", "↑↓ move"];
         // What has no project has no level or care of its own.
@@ -3170,11 +3199,11 @@ impl App {
     }
 
     /// The shortcuts the help grid shows: the first screen's, or the page's and card's.
-    pub fn assistant_help_cells(&self) -> [&'static str; 20] {
+    pub fn assistant_help_cells(&self) -> &'static [&'static str] {
         if self.assistant.page.is_some() {
-            PAGE_HELP
+            &PAGE_HELP
         } else {
-            HOME_HELP
+            &HOME_HELP
         }
     }
 
@@ -3919,8 +3948,8 @@ fn item_label(i: &AItem) -> String {
     }
 }
 
-/// The first screen's shortcuts (5 rows of 4).
-const HOME_HELP: [&str; 20] = [
+/// The first screen's shortcuts.
+const HOME_HELP: [&str; 12] = [
     "enter or → to open a project",
     "l to change its level",
     "c to change its care",
@@ -3933,30 +3962,22 @@ const HOME_HELP: [&str; 20] = [
     "ctrl+s for the list modes",
     "",
     "? to close",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
 ];
 
-/// The shortcuts of a project's page and of a card (5 rows of 4).
+/// The shortcuts of a project's page and of a card.
 const PAGE_HELP: [&str; 20] = [
     "tab to agree, 1-9 to pick",
     "enter to send, held 5s",
-    "u to take back / bring back",
-    "space to answer in your words",
-    "→ for the card, then the session",
+    "u to take back",
+    "space to write your own",
+    "→ the card, then the session",
     "← or esc to go back",
     "o to open the session",
     "b to open the PR",
     "x off the list",
     "t to take over / hand back",
     "l to change the level",
-    "L to set the session's level",
+    "L for this session's level",
     "c to change the care",
     "k / w: right or wrong",
     "↑/↓ to move",

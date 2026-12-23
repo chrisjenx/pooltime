@@ -366,6 +366,27 @@ impl State {
         self.reply().map(Reply::text).unwrap_or_default()
     }
 
+    /// What waits unsent for `id`, short: what is given now, else what came back.
+    pub(super) fn unsent_count(&self, id: i64) -> Option<String> {
+        let kept = self.replies.get(&id).filter(|r| !r.is_empty());
+        (kept.filter(|r| r.answers() > 0))
+            .or(self.returned.get(&id).map(|r| &r.words.reply))
+            .or(kept)
+            .map(Reply::count)
+    }
+
+    /// The same as its row says it.
+    pub(super) fn unsent(&self, id: i64) -> Option<String> {
+        let c = self.unsent_count(id)?;
+        Some(match self.returned.get(&id) {
+            // It may have arrived: that is what is said.
+            Some(r) if r.unconfirmed => r.said(),
+            // One that never went is told from one that came back.
+            Some(_) => format!("{c} came back"),
+            None => format!("{c}, not sent"),
+        })
+    }
+
     /// Whether the owner's own words are kept for `id`.
     pub(super) fn has_words(&self, id: i64) -> bool {
         self.replies.get(&id).is_some_and(Reply::has_words)
@@ -615,10 +636,8 @@ impl App {
         r.at = r.at.or(Some(r.asked().len() - 1));
         self.assistant.field = Some(Field::Say(id));
         self.fresh_completions();
-        // A hint about what was there before is done with.
-        if self.status.as_ref().is_some_and(|s| !s.error) {
-            self.status = None;
-        }
+        // A hint about what was there before is done with (a paste is no key).
+        self.drop_notice();
         self.part_in_sight();
     }
 

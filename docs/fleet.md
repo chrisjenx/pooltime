@@ -2465,7 +2465,8 @@ the figures argue for it) and the longest wait. A project with one decision name
 in red instead ("deletes data", "spends money", "goes public", "contacts someone", "physical step",
 "secrets", "risky deploy"). Under "Nothing needs you" are the rest, with what they are doing. Under
 the cursor's project are its first three decisions, one to a line, each with what the assistant would
-say to it, and how many more there are. On a screen of under 30 rows it is one line: the first
+say to it (in amber `your words, not sent` where an answer of yours waits), and how many more there are. On a
+screen of under 30 rows it is one line: the first
 decision and what the assistant would do, then the topics of the next ones while they fit.
 Sessions started with no project (`@home`) are listed together as `No project`, last
 among their like. Each has a level of its own (`per session`): `l` does nothing there; on its page
@@ -2492,6 +2493,8 @@ those that ask nothing. From 158 columns the right side lists the decisions inst
  Since 13:46 I handled 3 for you
 ```
 
+The last line is there when I handled any.
+
 The order is most decisions first, then the longest wait. It is worked out when you come to the
 screen and holds while you are on it. When there are more projects than rows it scrolls (`↓ 3 more
 need you`). With several profiles shown, each has its own block with its own counts and budget: a
@@ -2505,6 +2508,7 @@ columns only the name, the count and the wait show.
 | `x` | dismiss the project's level suggestion |
 | `p` / `P` | switch the profile / pause or resume the assistant (nothing is sent while paused, and everything runs at `shadow`) |
 | `?` | the keys |
+| `/` | nothing to write on here: the footer says where it works, and what you type on is no command until `enter`, `esc` or an arrow |
 | `esc` | close the help, else leave the mode |
 
 **A project's page** has every decision of every session in it, so you can settle them all without
@@ -2573,7 +2577,7 @@ the project under the cursor).
 | `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
 | `l` / `L` / `c` | the project's level / this session's own level / the project's care |
 | `ctrl+c` | clear the answer to one question: the words being typed, else the marked question's, else the last one given (`ctrl+y` while writing puts the words back); with nothing given, press twice to quit |
-| `←`, `esc` | back to the projects (`esc` first stops writing, then takes the ticks off) |
+| `←`, `esc` | back to the projects (`esc` first stops writing, then takes the ticks off: `esc clear ticks` where words stay) |
 
 **Answering in place.** What you give shows at its question, and only there. A tick (`✓`) takes the place of the
 number of the answer you picked. `space` opens a line under the question, and what you type on it is the answer:
@@ -2615,7 +2619,8 @@ project has no line.
 
 **Sending.** `enter`, on the page or on the card, closes the decision to one line and moves on to the next, and the
 answer is held for 5 seconds: `you said "Keep the short one" · sends in 4s · u take it back`. `u` in that time
-sends nothing and puts every answer back at its question. Then the line reads `sending…`, and `sent 13:53`
+(`u undo` under 100 columns) sends nothing and puts every answer back at its question. Then the line reads `sending…`,
+and `sent 13:53`
 only once the server has confirmed it.
 
 Some replies ask first, as on the card (`can't be undone, "Old photos": send "…"? y delete and send · n cancel`),
@@ -2634,7 +2639,7 @@ asks. Answers longer than the screen show from their first line under the decisi
 y/n stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed are
 ever cut when it comes: what is ticked further on, and a question that goes without an answer, stay above the y/n.
 It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`
-goes back to the answers as they were.
+goes back to the answers as they were (`nothing sent`).
 
 **No key sends more than one answer**, and none agrees to more than one. After the cursor moved on by
 itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
@@ -2642,7 +2647,8 @@ itself, a key meant for the decision before never acts on the next. After your o
 assistant sent) are ignored for 600 ms, and `tab`, which only ticks, for 150 ms: `tab` and
 `enter` in turn answer one decision after another without a wait. When the page changed under you instead (the row was answered
 elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
-ends the wait of the keys that act at once. An ignored key says so in the footer and is ignored for
+ends the wait of the keys that act at once. What the footer says of a key goes at the next one, or after 6 seconds; an
+error stays for those. An ignored key says so in the footer and is ignored for
 150 ms more, so a key held down does nothing until it is let go, and one pressed again soon works.
 
 An answer is never dropped quietly:

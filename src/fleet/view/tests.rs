@@ -1818,8 +1818,8 @@ mod assistant {
         let head = &lines[row_with(&lines, "Assistant ·")];
         assert!(head.contains("1 decision in 1 project"), "{head}");
         assert!(head.contains("budget 4% of 15% this week"), "{head}");
-        // One total of what was handled, last.
-        assert!(row_with(&lines, "I handled 0 for you") > site);
+        // One total of what was handled, last: here there is none.
+        assert!(!lines.iter().any(|l| l.contains("I handled")), "{lines:#?}");
     }
 
     #[test]
@@ -6267,6 +6267,7 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        mod footer;
         mod line;
         mod random;
         mod replies;

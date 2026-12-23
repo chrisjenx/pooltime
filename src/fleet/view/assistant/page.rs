@@ -308,10 +308,9 @@ impl App {
             scroll: None,
         });
         self.help = false;
-        // A hint of the first screen is done with; the page's footer says what goes here.
-        if self.status.as_ref().is_some_and(|s| !s.error) {
-            self.status = None;
-        }
+        // A hint of the first screen is done with (a click opens it too).
+        self.drop_notice();
+        self.assistant.slash = false;
         self.page_sync(now);
         if let Some(p) = &mut self.assistant.page {
             p.came.clear();
@@ -1293,7 +1292,7 @@ impl App {
     }
 
     /// `1-3`, when numbers pick an answer here.
-    fn page_pick_keys(&self) -> Option<String> {
+    pub(super) fn page_pick_keys(&self) -> Option<String> {
         let id = self.assistant.card.as_ref()?.id;
         if !matches!(self.page_stand(id), Stand::Open | Stand::Returned) {
             return None;
@@ -1357,37 +1356,38 @@ impl App {
                     add("ctrl+c clear", 0);
                 }
                 if live {
-                    // Going back a question, clearing them and what to look at stay longest.
+                    // Once something is given, what answers and sends it stays longest.
+                    let (pr, card) = if given { (4, 5) } else { (3, 2) };
                     if let Some((i, b)) = self.card_brief() {
                         if let Some(p) = self.page_pr(&i, &b) {
                             if wide {
-                                add(&format!("b PR #{}", p.number), 2);
+                                add(&format!("b PR #{}", p.number), pr);
                             } else {
-                                add("b PR", 2);
+                                add("b PR", pr);
                             }
                         }
                         if reviewable(&i) {
                             if sent_and_open(&i) {
-                                add("u undo", 3);
+                                add("u undo", 4);
                             } else {
-                                add("k right", 3);
+                                add("k right", 4);
                             }
-                            add("w wrong", 3);
+                            add("w wrong", 4);
                         }
                     }
-                    add("→ card", if given { 4 } else { 1 });
+                    add("→ card", card);
                 } else if self.page_can_write() && !given {
                     add("↑↓ move", 1);
                     add("space say more", 0);
                 }
                 if wide || !live {
-                    add("o session", if given { 5 } else { 3 });
+                    add("o session", if given { 6 } else { 4 });
                 }
                 if holding {
                     add("u take back", 0);
                 }
                 if live && wide && !given && !matches!(stand, Stand::Theirs) {
-                    add("x off the list", 4);
+                    add("x off the list", 5);
                 }
             }
             Some(Sel::Section(_)) => {
@@ -1449,11 +1449,12 @@ impl App {
         let r = st.reply();
         match self.enter_does() {
             Enter::Next => add("enter next question".into(), 0),
-            Enter::Send => add(self.sends_as(wide), 0),
+            Enter::Send => add(self.sends_as(), 0),
             _ => {}
         }
         // `esc` never clears a word of the owner's.
         let clear = match r {
+            Some(r) if !back && r.has_picks() && r.has_words() => "esc clear ticks",
             Some(r) if !back && r.has_picks() => "esc clear",
             _ => "ctrl+c clear",
         };
@@ -1469,39 +1470,35 @@ impl App {
         let at = marked.and_then(|(at, _)| at).unwrap_or(0);
         if r.is_some_and(|r| r.typed(at).is_some()) {
             add("space edit".into(), 1);
-        } else if let Some(p) = picks {
-            let given = r.is_some_and(|r| r.given(at));
-            match (given, several && wide) {
-                (true, _) => add(format!("{p} pick another"), 0),
-                (_, true) => add(format!("{p} answer question {}", at + 1), 0),
-                _ => add(format!("{p} pick"), 0),
-            }
-            add(
-                "space write".into(),
-                if several && r.is_some() { 3 } else { 0 },
-            );
         } else {
-            add("space write".into(), 0);
+            let given = r.is_some_and(|r| r.given(at));
+            if let Some(p) = picks {
+                match (given, several && wide) {
+                    (true, _) => add(format!("{p} pick another"), 0),
+                    (_, true) => add(format!("{p} answer question {}", at + 1), 0),
+                    _ => add(format!("{p} pick"), 0),
+                }
+            }
+            add("space write".into(), 1);
         }
         if at > 0 {
-            add(format!("backspace question {at}"), 0);
+            add(format!("backspace question {at}"), 3);
         }
         if r.is_some() {
-            add(clear.into(), if several { 1 } else { 0 });
+            add(clear.into(), 2);
         }
         out
     }
 
     /// What `enter` says where it sends.
-    fn sends_as(&self, wide: bool) -> String {
+    fn sends_as(&self) -> String {
         let st = &self.assistant;
         let left = st.reply().map(Reply::left).unwrap_or_default();
         let back = st.here().is_some_and(|id| st.returned.contains_key(&id));
         match left[..] {
             [] if back => "enter send again".into(),
             [] => "enter send".into(),
-            [n] if wide => format!("enter send without question {}", n + 1),
-            [n] => format!("enter send without {}", n + 1),
+            [n] => format!("enter send without question {}", n + 1),
             _ => format!("enter send without {} questions", left.len()),
         }
     }
@@ -1522,7 +1519,7 @@ impl App {
             Enter::Send if to_session => {
                 keys.push((format!("enter send to {}", self.say_name(id)), 0));
             }
-            Enter::Send => keys.push((self.sends_as(true), 0)),
+            Enter::Send => keys.push((self.sends_as(), 0)),
             _ => {}
         }
         keys.push(("shift+enter new line".into(), 1));
@@ -1571,18 +1568,18 @@ impl App {
                 add("b open PR", 3);
             }
             if answers {
-                add("→ open", if given { 2 } else { 0 });
+                add("→ open", if given { 4 } else { 0 });
             }
             add(take, 5);
             let watched = self.assistant_level_of(&i) == Level::Watch && !i.project.is_empty();
             if watched && answers && !given && !sent_and_open(&i) {
                 // The level line points here: raising the project gets the judge's brief.
-                add("l level", 1);
+                add("l level", 3);
             }
             if !sent_and_open(&i) {
                 if reviewable(&i) {
-                    add("k right", 2);
-                    add("w wrong", 2);
+                    add("k right", 4);
+                    add("w wrong", 4);
                 }
                 if !SENT_KINDS.contains(&i.kind.as_str()) && !given {
                     add("x off the list", 4);
@@ -2013,7 +2010,7 @@ impl App {
                 Stand::Answered(a) => {
                     let (tail, back) = self.answer_tail(a, width < WIDE, now);
                     let key = if width < WIDE {
-                        " · u"
+                        " · u undo"
                     } else {
                         " · u take it back"
                     };
@@ -2266,7 +2263,7 @@ impl App {
                 let (tail, back) = self.answer_tail(a, true, now);
                 let key = match back {
                     // As on a decision's line: the words need the room.
-                    true if width < WIDE => " · u",
+                    true if width < WIDE => " · u undo",
                     true => " · u take it back",
                     false => "",
                 };
@@ -2330,6 +2327,9 @@ impl App {
     pub(super) fn page_hint(&self, i: &AItem, max: usize, now_ms: u64) -> Vec<Span<'static>> {
         let grey = Style::new().fg(GREY);
         let one = |t: String| vec![Span::styled(clip(&t, max), grey)];
+        if let Some(t) = self.assistant.unsent(i.id) {
+            return vec![Span::styled(clip(&t, max), Style::new().fg(AMBER))];
+        }
         if self
             .assistant
             .overview
@@ -2395,20 +2395,8 @@ impl App {
         let returned = self.assistant.returned.get(&i.id);
         let back = returned.map(|r| r.said());
         // Answers that were not sent, where the suggestion was.
-        let kept = self.assistant.replies.get(&i.id).filter(|r| !r.is_empty());
-        let count = (kept.filter(|r| r.answers() > 0))
-            .or(returned.map(|r| &r.words.reply))
-            .or(kept)
-            .map(Reply::count);
-        let unsent = match returned.filter(|r| r.unconfirmed) {
-            // It may have arrived: that is what is said.
-            Some(r) => Some(r.said()),
-            // One that never went is told from one that came back.
-            None => count.as_ref().map(|c| match returned {
-                Some(_) => format!("{c} came back"),
-                None => format!("{c}, not sent"),
-            }),
-        };
+        let count = self.assistant.unsent_count(i.id);
+        let unsent = self.assistant.unsent(i.id);
         let whole = self.assistant_whole_title(i, now_ms);
         let row = |title: &str, right: Vec<Span<'static>>| {
             let room = edge.saturating_sub(w(&right) + 4);
@@ -2701,7 +2689,13 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
         }
         let soonest = keys.iter().map(|(_, d)| *d).max().unwrap_or(0);
         if soonest == 0 {
-            return truncate(&text, room);
+            // None is cut in two: the first says what `enter` does, the last how to leave.
+            match keys.len() {
+                0 | 1 => return truncate(&text, room),
+                2 | 3 => keys.truncate(keys.len() - 1),
+                _ => drop(keys.remove(1)),
+            }
+            continue;
         }
         keys.retain(|(_, d)| *d != soonest);
     }

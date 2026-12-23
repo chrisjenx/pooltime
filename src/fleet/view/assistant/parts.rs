@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::block::{why_lines, wrap_even};
+use super::block::why_lines;
 use super::brief::{Brief, Rec};
 use super::page::{INDENT, LABEL};
 use super::reply::{Reply, Shown};
@@ -124,10 +124,6 @@ impl App {
         r.shut = None;
         r.go_on();
         self.note_asks();
-        // A hint about the question before is done with.
-        if self.status.as_ref().is_some_and(|s| !s.error) {
-            self.status = None;
-        }
         self.part_in_sight();
         Some(Action::None)
     }
@@ -423,7 +419,11 @@ pub(super) fn typed_lines(
     writing: Option<&str>,
     place: &Place,
 ) {
-    let bold = Style::new().add_modifier(Modifier::BOLD);
+    // Bold is what goes out.
+    let style = match label {
+        KEPT => Style::new(),
+        _ => Style::new().add_modifier(Modifier::BOLD),
+    };
     let grey = Style::new().fg(GREY);
     let mut lead = Some(format!(
         "{}{}",
@@ -457,7 +457,7 @@ pub(super) fn typed_lines(
         if writing.is_some() && from + k == on {
             out.cursor = Some((out.len(), place.text + cursor - a));
         }
-        row(out, chars[*a..*b].iter().collect(), bold);
+        row(out, chars[*a..*b].iter().collect(), style);
     }
     let below = rows.len() - to;
     if below > 0 {
@@ -469,6 +469,9 @@ pub(super) fn typed_lines(
 pub(super) fn note_lines(out: &mut CardLines, text: &Input, place: &Place) {
     typed_lines(out, "Note", text, Some("what was wrong? (optional)"), place);
 }
+
+/// The label of words that are kept and not sent.
+const KEPT: &str = "Kept";
 
 /// The words of `r` whose question is no longer asked. `writing`: the owner is at one of them.
 pub(super) fn gone_lines(out: &mut CardLines, r: &Reply, writing: bool, place: &Place) {
@@ -482,25 +485,24 @@ pub(super) fn gone_lines(out: &mut CardLines, r: &Reply, writing: bool, place: &
     for (n, g) in r.of.iter().enumerate().skip(asked) {
         let from = out.len();
         let here = writing && r.at == Some(n);
-        let (label, hint, color) = match (&g.q, here) {
+        let (label, what, color) = match (&g.q, here) {
             (_, true) => (
                 "You say",
                 "that question is gone, not sent".to_owned(),
                 AMBER,
             ),
-            (Some(q), _) => (
-                "Kept",
-                format!("for \"{}\", no longer asked · {keys}", q.label),
-                GREY,
-            ),
-            _ => (
-                "Kept",
-                format!("from before it asked several things · {keys}"),
-                GREY,
-            ),
+            (Some(q), _) => (KEPT, format!("for \"{}\", no longer asked", q.label), GREY),
+            _ => (KEPT, "from before it asked several things".to_owned(), GREY),
         };
         typed_lines(out, label, &g.words, here.then_some(""), place);
-        for l in wrap_even(&hint, room) {
+        // On two lines it breaks before the keys.
+        let whole = format!("{what} · {keys}");
+        let hint = match here {
+            true => wrap(&what, room),
+            false if whole.chars().count() <= room => vec![whole],
+            false => [wrap(&what, room), wrap(keys, room)].concat(),
+        };
+        for l in hint {
             let lead = Span::raw(" ".repeat(place.text));
             out.push(Line::from(vec![
                 lead,

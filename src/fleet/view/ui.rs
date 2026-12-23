@@ -787,9 +787,9 @@ fn help_cells(app: &App) -> Vec<&'static str> {
 }
 
 /// The rows the help table takes, when it shows.
-fn help_rows(app: &App) -> u16 {
+fn help_rows(app: &App, width: usize) -> u16 {
     if app.help {
-        (help_cells(app).len() / 4) as u16
+        help_lines(app, width).len() as u16
     } else {
         0
     }
@@ -803,8 +803,8 @@ fn picker_detail(app: &App) -> Option<Line<'static>> {
 
 /// The footer's rows: the help table, else the hint row and, under the Assistant's picker, its
 /// second line.
-fn foot_rows(app: &App) -> u16 {
-    match help_rows(app) {
+fn foot_rows(app: &App, width: usize) -> u16 {
+    match help_rows(app, width) {
         0 if picker_detail(app).is_some() => 2,
         n => n,
     }
@@ -812,21 +812,26 @@ fn foot_rows(app: &App) -> u16 {
 
 fn help_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let cells = help_cells(app);
-    let rows = cells.len() / 4;
-    let widths: Vec<usize> = (0..4)
-        .map(|c| {
-            (0..rows)
-                .map(|r| cells[r * 4 + c].chars().count())
-                .max()
-                .unwrap_or(0)
-                + 4
-        })
-        .collect();
-    (0..rows)
-        .map(|r| {
+    let widths = |cols: usize| -> Vec<usize> {
+        let mut out = vec![0; cols];
+        for (n, cell) in cells.iter().enumerate() {
+            out[n % cols] = out[n % cols].max(cell.chars().count() + 4);
+        }
+        out
+    };
+    // The Assistant's are cut nowhere: two to a row where four don't fit.
+    let four = widths(4);
+    let fits = four.iter().sum::<usize>() <= width + 2;
+    let widths = match app.mode == ViewMode::Assistant && !fits {
+        true => widths(2),
+        false => four,
+    };
+    cells
+        .chunks(widths.len())
+        .map(|row| {
             let mut line = String::from("  ");
-            for c in 0..4 {
-                line.push_str(&pad(cells[r * 4 + c], widths[c]));
+            for (cell, w) in row.iter().zip(&widths) {
+                line.push_str(&pad(cell, *w));
             }
             Line::styled(truncate(line.trim_end(), width), grey())
         })
@@ -1691,7 +1696,8 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     };
     // They take what the box has left after its borders, a line of text, the gap and the reply.
     let reply_room = peek_parts.as_ref().map_or(0, |(_, reply)| {
-        peek_room(area, foot_rows(app)).saturating_sub(reply.0.len() as u16 + 4)
+        peek_room(area, foot_rows(app, area.width as usize))
+            .saturating_sub(reply.0.len() as u16 + 4)
     });
     let (reply_window, reply_rows) = fit_suggestions(reply_suggestions.len(), reply_room);
     let wanted = peek_parts
@@ -1699,7 +1705,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
     let areas = layout(
         area,
-        foot_rows(app),
+        foot_rows(app, area.width as usize),
         wanted,
         input.0.len(),
         suggestions.len(),

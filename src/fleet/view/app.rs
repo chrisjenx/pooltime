@@ -819,6 +819,7 @@ impl App {
         if self.mode == ViewMode::Assistant && !self.assistant_on() {
             // The server turned the assistant off: the mode goes with it.
             self.mode = ViewMode::State;
+            self.drop_notice();
             let back = self.assistant.returned_count();
             self.assistant.reset();
             self.assistant.leave();
@@ -980,6 +981,12 @@ impl App {
             error,
             at: now,
         });
+    }
+
+    /// A notice that is no error is about the moment it was said in: it goes at the next key in
+    /// the Assistant mode, and with the mode.
+    pub(super) fn drop_notice(&mut self) {
+        self.status.take_if(|s| !s.error);
     }
 
     pub fn status_now(&self, now: Instant) -> Option<&Status> {
@@ -1713,6 +1720,9 @@ impl App {
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {
         if self.swallowing(&key, now) {
             return Action::None;
+        }
+        if self.mode == ViewMode::Assistant {
+            self.drop_notice();
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {

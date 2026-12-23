@@ -454,7 +454,11 @@ impl App {
             let said = match (ready, one, wide) {
                 (0, _, _) => None,
                 (_, 1, true) => Some("answer ready".to_owned()),
-                (_, 1, false) => Some("ready".to_owned()),
+                (_, 1, false) => {
+                    let long = " · answer ready";
+                    let fits = used(&out) + long.chars().count() <= room;
+                    Some(if fits { "answer ready" } else { "ready" }.to_owned())
+                }
                 (1, _, true) => Some("1 answer ready".to_owned()),
                 (n, _, true) => Some(format!("{n} answers ready")),
                 (n, _, false) => Some(format!("{n} ready")),
@@ -607,7 +611,8 @@ impl App {
         let grey = Style::new().fg(GREY);
         let title = self.assistant_title(i, now_ms);
         let b = self.assistant_brief_of(i, None, now_ms);
-        let Rec::Say(say) = &b.rec else {
+        let unsent = self.assistant.unsent(i.id);
+        let (Rec::Say(say), None) = (&b.rec, &unsent) else {
             return vec![Span::styled(clip(&title, room), grey)];
         };
         let (says, words_style) = if b.guess {
@@ -943,14 +948,16 @@ impl App {
                 });
             }
             let handled: usize = mine.iter().map(|k| has[*k].handled.len()).sum();
-            units.push(plain(Line::raw("")));
-            units.push(plain(Line::styled(
-                format!(
-                    " Since {} I handled {handled} for you",
-                    clock(self.assistant.since)
-                ),
-                grey,
-            )));
+            if handled > 0 {
+                units.push(plain(Line::raw("")));
+                units.push(plain(Line::styled(
+                    format!(
+                        " Since {} I handled {handled} for you",
+                        clock(self.assistant.since)
+                    ),
+                    grey,
+                )));
+            }
         }
         if keys.is_empty() {
             units.push(plain(Line::styled("  No projects yet.", grey)));
