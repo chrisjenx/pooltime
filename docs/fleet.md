@@ -729,7 +729,8 @@ browser. While the view has the mouse, select text with Shift-drag (Option-drag 
 A session's PRs are the ones its transcript links (Claude Code notes each PR it sees opened or
 pushed), plus any PR whose head is the session's own worktree branch, found with `gh pr list` on
 the agent's machine (so a PR opened by a tool or another session still shows). That lookup
-needs `gh` signed in there; without it, only linked PRs show.
+needs `gh` signed in there, or the sign-in the fleet delivers (below); without either, only linked
+PRs show.
 
 Titles and states come from Claude Code's PR status cache (`gh-pr-status-cache.json`) when it
 has them. That cache only holds PRs Claude Code looked up itself, and it can go days without
@@ -740,6 +741,12 @@ and every hour for a merged one. GitHub's answer wins over the cache. While a PR
 are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
+
+These lookups use the machine's own `gh` sign-in. Where it has none, or GitHub refuses it, they use
+the `GH_TOKEN` in the settings `env` of the session's own profile, which is where
+[fleet secrets](#command-line-sign-ins-from-the-laptop) put it, and never another profile's. It is read anew each time and
+handed to `gh` in its environment only: a changed or removed one counts at once, and a new one ends the
+pause after a failure.
 
 ### Sessions of a machine that is offline
 
@@ -2462,9 +2469,18 @@ actions, physical or console steps, risky deploys) are held at every level and c
 it was looked at. Each session has at most one open item about its stall, the newest; a new
 stall replaces what was held or would have been said for the earlier one. A shadow "I would
 have said ..." item needs you while the session still stands at that stall, whether fleet state
-shows it stalled or it finished on an offer; it closes by itself ("resolved without you") once
+shows it stalled or it finished on a question or an offer; it closes by itself ("resolved without you") once
 the session moves on: it goes back to work, finishes with nothing left of that stall, or stalls
 again on something else.
+
+**A finished session that asks you something** is a question like any other, whatever its form: a
+question in the last paragraph of its last message, also with a sentence after it ("Are these screens
+good, so I can merge #12? If not, tell me what to change."), or a request to reply, choose, confirm,
+approve, look or tell ("Reply "build it" for pictures 1 to 5."). At `shadow` and above the judge
+decides whether it needs you, once for each state the session stands in; at `watch` it is listed as it
+is. `safe` answers one only on a standing rule. Not taken for a question: one the session answers itself in the
+next sentence, one that is quoted or in a code block, and courtesies such as "let me know if you have
+any questions". An offer at the very end ("Want me to ...?") stays an offer.
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
 session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any
@@ -3022,7 +3038,9 @@ Below a thin `── more` line: **The session said**, the session's latest mess
 with bold marks dropped and lists and paragraphs kept), read from its machine when the card opens
 (or, when that can't be read, the line the item is about from its transcript; left out when it is
 short and the brief quoted all of it); **Recent**, the last lines of the session's conversation
-(`you`, `session`, and `assistant` for what the assistant sent), the line it is about marked with an
+(`you`, `session`, `assistant` for what the assistant sent, `pooltime` for its other notes, `message` for
+one from another session or agent, `task` for news of a background task; what else Claude Code puts
+in is left out), the line it is about marked with an
 amber `▸` (when the transcript can't be read, the assistant's activity for the session instead,
 titled "Assistant activity"); and **Notes** in grey, a sentence to a line under a label each: `Here`,
 why it is listed ("The session stopped with a pull request still open. It asked you nothing."); the
@@ -4181,7 +4199,8 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
 - **Built in:** `gh`. The agent runs `gh auth token` and publishes it as `GH_TOKEN` (read by `gh`,
   and by git through `gh auth setup-git`) and `GITHUB_PERSONAL_ACCESS_TOKEN` (read by the github
   MCP plugin). A machine's sessions then use your GitHub account; one with a `gh` login of its own
-  still prefers `GH_TOKEN` there.
+  still prefers `GH_TOKEN` there. The agent's own pull request lookups use it only where the machine
+  has no `gh` login that works.
 - **Any other tool** is a few lines of `~/.pooltime/fleet/agent.toml` on the laptop: a command that
   prints the credential (one word on stdout, exit 0 when signed in) and the variables it goes
   into. `unset` names more variables to take out of the command's environment (others the tool
