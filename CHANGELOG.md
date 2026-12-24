@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.67.0](https://github.com/chrisjenx/pooltime/compare/v1.66.0...v1.67.0) (2026-12-24)
+
+
+### Features
+
+* **fleet:** sleeping sessions show in ListAgents on every machine, and a message wakes them ([#394](https://github.com/chrisjenx/pooltime/issues/394)) ([79de384](https://github.com/chrisjenx/pooltime/commit/79de3843b3205fe42dea794a7ffd0478f8070afd))
+
 ## [1.66.0](https://github.com/chrisjenx/pooltime/compare/v1.65.0...v1.66.0) (2026-12-24)
 
 
