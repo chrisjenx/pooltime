@@ -532,6 +532,8 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          - Set `rule_cited` true only when `grounds` is a `rule` that answers this word for word. \
          With care `strict`, the rule must be scoped to this project, or be a never-ask rule for \
          all personal repos; otherwise hold.\n\
+         - Whatever the verdict, `owner_question` is what the session asks the owner; leave it out \
+         only when it asks them nothing.\n\
          - When the verdict is `hold` and the session asks something, fill `owner_question` and give 2 to 3 \
          `suggested_answers` the owner can pick from, the one you would choose first. Each is a \
          whole answer of at most 60 characters, with no reason in it, and its first two words \
@@ -1838,6 +1840,7 @@ mod tests {
         assert!(p.contains("N19 ") && !p.contains("N0 "));
         assert!(p.len() - at < MAX_SAID_BYTES + MIN_SAID_BYTES + 1500);
         assert!(p.contains("is not missing one"));
+        assert!(p.contains("Whatever the verdict, `owner_question` is what the session asks"));
         // A very long one keeps the question and what stands around it.
         let long = format!("{}{ask} And later: {}", "é".repeat(9000), "z".repeat(9000));
         let p = of(&long, newer);
