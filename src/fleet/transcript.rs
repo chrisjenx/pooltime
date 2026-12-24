@@ -56,6 +56,133 @@ pub struct TranscriptEntry {
     pub by_assistant: bool,
 }
 
+/// Who a user row is from ([`TranscriptEntry::author`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Author {
+    /// A message of the owner's: typed there, or sent from a view.
+    Person,
+    /// The assistant.
+    Assistant,
+    /// Another of pooltime's own messages: a note about a move, an undo.
+    Pooltime,
+    /// Claude Code's news of a background task.
+    Task,
+    /// Another session or agent.
+    Peer,
+    /// Anything else Claude Code put in.
+    Other,
+}
+
+impl TranscriptEntry {
+    /// Whether it is a message to the session itself that Claude Code does not mark as its own:
+    /// no subagent's, no meta row, no summary of a compaction, nothing with another origin.
+    pub fn is_prompt(&self) -> bool {
+        self.role == "user"
+            && self.agent_id.is_none()
+            && !self.meta
+            && !self.compact_summary
+            && self.origin.as_deref().is_none_or(|o| o == "human")
+            && self.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
+    }
+
+    /// Who the user row of this `text` is from. Rows of older versions name no origin, and a
+    /// delivered one may say `human`: their text says it then.
+    pub fn author(&self, text: &str) -> Author {
+        let text = text.trim_start();
+        let origin = self.origin.as_deref();
+        if self.by_assistant || crate::fleet::ask::is_ask(text) {
+            Author::Assistant
+        } else if origin == Some("task-notification") || text.starts_with("<task-notification>") {
+            Author::Task
+        } else if matches!(origin, Some("peer" | "coordinator"))
+            || PEER_TAGS.iter().any(|t| text.starts_with(t))
+        {
+            Author::Peer
+        } else if crate::fleet::ask::is_pooltimes(text) {
+            Author::Pooltime
+        } else if self.is_prompt()
+            && !crate::fleet::claude::chain::NOT_TYPED
+                .iter()
+                .any(|t| text.starts_with(t))
+        {
+            Author::Person
+        } else {
+            Author::Other
+        }
+    }
+}
+
+/// `text` without the `<system-reminder>`s it starts with.
+pub fn without_reminders(text: &str) -> &str {
+    let mut text = text.trim();
+    while let Some(rest) = text.strip_prefix("<system-reminder>") {
+        // One cut short takes all of it.
+        let end = "</system-reminder>";
+        text = rest
+            .find(end)
+            .map_or("", |i| rest[i + end.len()..].trim_start());
+    }
+    text
+}
+
+/// What `text` has in its first `<tag>`, if anything.
+fn in_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let rest = text.split_once(&format!("<{tag}>"))?.1;
+    let inner = rest.split_once(&format!("</{tag}>"))?.0.trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// A slash command as it was typed, from the tags Claude Code keeps it in; `None` for other text.
+pub fn slash_command(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    if !text.starts_with("<command-message>") && !text.starts_with("<command-name>") {
+        return None;
+    }
+    let name = in_tag(text, "command-name")?;
+    Some(match in_tag(text, "command-args") {
+        Some(args) => format!("{name} {args}"),
+        None => name.to_owned(),
+    })
+}
+
+/// What a task notification says, in Claude Code's words.
+pub fn task_news(text: &str) -> Option<String> {
+    in_tag(text, "summary").map(unescaped)
+}
+
+/// What another session or agent wrote, after its name where that is given.
+pub fn peer_words(text: &str) -> String {
+    let text = text.trim();
+    let tagged = PEER_TAGS.iter().any(|t| text.starts_with(t));
+    let Some((head, body)) = text.split_once('>').filter(|_| tagged) else {
+        return text.to_owned();
+    };
+    let body = body.rsplit_once("</").map_or(body, |(b, _)| b).trim();
+    let name = head
+        .split_once(" from-name=\"")
+        .and_then(|(_, r)| r.split_once('"'))
+        .map(|(n, _)| n.trim())
+        .filter(|n| !n.is_empty());
+    match name {
+        Some(n) => unescaped(&format!("{n}: {body}")),
+        None => unescaped(body),
+    }
+}
+
+fn unescaped(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+/// How the messages of other sessions and agents start.
+const PEER_TAGS: &[&str] = &[
+    "<cross-session-message",
+    "<teammate-message",
+    "<agent-message",
+];
+
 /// What Claude Code recorded about a compaction.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

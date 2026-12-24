@@ -374,7 +374,7 @@ impl<'de> Deserialize<'de> for ContentHead {
 }
 
 /// Text that marks a user row as Claude Code's own, not something the user typed.
-const NOT_TYPED: &[&str] = &[
+pub(crate) const NOT_TYPED: &[&str] = &[
     "<local-command-",
     "<bash-input",
     "<command-name>",

@@ -256,6 +256,26 @@ pub enum Who {
     Session,
     /// A reply the assistant sent (the server tags it: `by_assistant`).
     Assistant,
+    /// Another message of pooltime's (a note about a move, an undo).
+    Pooltime,
+    /// Another session or agent.
+    Peer,
+    /// Claude Code's news of a background task.
+    Task,
+}
+
+impl Who {
+    /// As Recent says it, in full and in a narrow pane.
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Who::You => ("you", "you"),
+            Who::Session => ("session", "ses"),
+            Who::Assistant => ("assistant", "ast"),
+            Who::Pooltime => ("pooltime", "pt "),
+            Who::Peer => ("message", "msg"),
+            Who::Task => ("task", "tsk"),
+        }
+    }
 }
 
 /// A line of the session's own conversation, for the card's Recent.
@@ -267,29 +287,31 @@ pub struct Said {
     pub text: String,
 }
 
-/// The lines of a transcript page the card shows, oldest first: the owner's messages and the
-/// session's text. Tool calls and results, thinking, subagents, compactions and rows the user
-/// did not type are left out.
+/// The lines of a transcript page the card shows, oldest first: the owner's messages, the
+/// session's text, and what others put in, each as whose it is and without its tags. Tool calls
+/// and results, thinking, subagents, compactions and rows of Claude Code's own that tell the
+/// owner nothing are left out.
 pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> {
-    use crate::fleet::transcript::Block;
+    use crate::fleet::transcript::{self, Author, Block};
     use time::format_description::well_known::Rfc3339;
     page.entries
         .iter()
         .filter(|e| e.agent_id.is_none() && !e.meta && !e.compact_summary && e.compact.is_none())
         .filter_map(|e| {
-            let who = match e.role.as_str() {
-                "user" if e.by_assistant => Who::Assistant,
-                "user" => Who::You,
-                "assistant" => Who::Session,
+            let user = match e.role.as_str() {
+                "user" => true,
+                "assistant" => false,
                 _ => return None,
             };
             let text = e
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
+                    Block::Text { text, .. } if user => Some(transcript::without_reminders(text)),
                     Block::Text { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
+                .filter(|t| !t.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n\n");
             // Kept as written (the card shows the line it is about in full); Recent puts each
@@ -298,6 +320,22 @@ pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> 
             if text.is_empty() {
                 return None;
             }
+            let (who, text) = if !user {
+                (Who::Session, text)
+            } else if let Some(typed) =
+                transcript::slash_command(&text).filter(|_| e.is_prompt() && !e.by_assistant)
+            {
+                (Who::You, typed)
+            } else {
+                match e.author(&text) {
+                    Author::Person => (Who::You, text),
+                    Author::Assistant => (Who::Assistant, text),
+                    Author::Pooltime => (Who::Pooltime, text),
+                    Author::Task => (Who::Task, transcript::task_news(&text)?),
+                    Author::Peer => (Who::Peer, transcript::peer_words(&text)),
+                    Author::Other => return None,
+                }
+            };
             let at =
                 e.at.as_deref()
                     .and_then(|t| time::OffsetDateTime::parse(t, &Rfc3339).ok())
@@ -305,6 +343,107 @@ pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> 
             Some(Said { at, who, text })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod said_tests {
+    use super::*;
+    use crate::fleet::transcript::{Block, TranscriptEntry, TranscriptPage};
+
+    /// Who and what Recent shows for a user row of `text` with this origin.
+    fn shown(origin: Option<&str>, text: &str) -> Option<(Who, String)> {
+        let entry = TranscriptEntry {
+            role: "user".into(),
+            origin: origin.map(str::to_owned),
+            blocks: vec![Block::Text {
+                text: text.into(),
+                truncated: false,
+            }],
+            ..TranscriptEntry::default()
+        };
+        let page = TranscriptPage {
+            entries: vec![entry],
+            ..TranscriptPage::default()
+        };
+        said_lines(&page).pop().map(|s| (s.who, s.text))
+    }
+
+    #[test]
+    fn only_the_owners_own_messages_are_theirs() {
+        let news = "<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n\
+                    <summary>Background command \"Build\" completed</summary>\n</task-notification>";
+        let peer = "<cross-session-message from=\"uds:/tmp/1.sock\" from-name=\"builder\">\n\
+                    The build is &lt;out&gt;.\n</cross-session-message>";
+        let command =
+            "<command-message>ship</command-message>\n<command-name>/ship</command-name>\n\
+                       <command-args>now</command-args>";
+        for (origin, text, want) in [
+            (None, "Use region B.", Some((Who::You, "Use region B."))),
+            (
+                Some("human"),
+                "<div> is wrong",
+                Some((Who::You, "<div> is wrong")),
+            ),
+            (
+                Some("human"),
+                "<system-reminder>\nx\n</system-reminder>\nUse region B.",
+                Some((Who::You, "Use region B.")),
+            ),
+            (Some("human"), command, Some((Who::You, "/ship now"))),
+            (
+                Some("task-notification"),
+                news,
+                Some((Who::Task, "Background command \"Build\" completed")),
+            ),
+            (
+                None,
+                news,
+                Some((Who::Task, "Background command \"Build\" completed")),
+            ),
+            (None, "<task-notification>x</task-notification>", None),
+            (None, "<system-reminder>\nx\n</system-reminder>", None),
+            (None, "<system-reminder>cut sho", None),
+            (None, "<local-command-stdout>x</local-command-stdout>", None),
+            (Some("scheduled"), "Go on.", None),
+            (
+                Some("peer"),
+                peer,
+                Some((Who::Peer, "builder: The build is <out>.")),
+            ),
+            (
+                None,
+                peer,
+                Some((Who::Peer, "builder: The build is <out>.")),
+            ),
+            (Some("coordinator"), "Go on.", Some((Who::Peer, "Go on."))),
+            (
+                Some("human"),
+                "[pooltime] This session moved from a to b.",
+                Some((Who::Pooltime, "[pooltime] This session moved from a to b.")),
+            ),
+        ] {
+            let got = shown(origin, text);
+            let got = got.as_ref().map(|(w, t)| (*w, t.as_str()));
+            assert_eq!(got, want, "{origin:?} {text}");
+        }
+        let ask = crate::fleet::ask::message(&[crate::fleet::ask::Missing::Why]).unwrap();
+        assert_eq!(shown(Some("human"), &ask).unwrap().0, Who::Assistant);
+    }
+
+    #[test]
+    fn every_label_fits_its_column() {
+        for who in [
+            Who::You,
+            Who::Session,
+            Who::Assistant,
+            Who::Pooltime,
+            Who::Peer,
+            Who::Task,
+        ] {
+            let (full, slim) = who.label();
+            assert!(full.len() <= 9 && slim.len() == 3, "{full} {slim}");
+        }
+    }
 }
 
 /// What the card's own fetch brought back: the item as `GET items/{id}` has it now (a live
@@ -3588,7 +3727,7 @@ impl App {
         gap: bool,
     ) {
         let grey = Style::new().fg(GREY);
-        let mut rows: Vec<(Option<u64>, &'static str, String, bool)> = Vec::new();
+        let mut rows: Vec<(Option<u64>, Who, String, bool)> = Vec::new();
         let title;
         match card.transcript.as_deref().filter(|t| !t.is_empty()) {
             Some(said) => {
@@ -3596,16 +3735,11 @@ impl App {
                 for l in said {
                     if let Some(m) = crate::fleet::ask::asked_for(&l.text) {
                         let text = format!("asked for {}", crate::fleet::ask::listed(&m));
-                        rows.push((l.at, "assistant", text, false));
+                        rows.push((l.at, Who::Assistant, text, false));
                         continue;
                     }
-                    let who = match l.who {
-                        Who::You => "you",
-                        Who::Session => "session",
-                        Who::Assistant => "assistant",
-                    };
                     let text = crate::fleet::claude::peek::redact(&l.text.replace("**", ""));
-                    rows.push((l.at, who, one_line(&text), false));
+                    rows.push((l.at, l.who, one_line(&text), false));
                 }
                 // The line shown in full above is only marked here.
                 if let Some(n) = ask_in(said, i) {
@@ -3623,7 +3757,7 @@ impl App {
                     .take(CARD_RECENT)
                     .collect();
                 for a in acts.into_iter().rev() {
-                    let who = if a.by_owner { "you" } else { "assistant" };
+                    let who = if a.by_owner { Who::You } else { Who::Assistant };
                     rows.push((Some(a.at), who, one_line(&a.text), false));
                 }
             }
@@ -3643,14 +3777,9 @@ impl App {
             // A narrow pane: who in three letters, and two lines each.
             let slim = width < SLIM;
             let lead = if slim {
-                let who = match who {
-                    "session" => "ses",
-                    "assistant" => "ast",
-                    who => who,
-                };
-                format!("{at} {who} ")
+                format!("{at} {} ", who.label().1)
             } else {
-                format!(" {at}  {}  ", pad(who, 9))
+                format!(" {at}  {}  ", pad(who.label().0, 9))
             };
             let used = 1 + lead.chars().count();
             let most = if slim { 2 } else { 1 };
