@@ -1557,32 +1557,32 @@ fn sleeping(
     live: &[LiveEntry],
     before: &[PeerEntry],
 ) -> Vec<PeerEntry> {
+    use crate::fleet::claude::lock;
     let config_dir = p.sessions_dir.parent().unwrap_or(&p.sessions_dir);
     let now = crate::util::now_ms();
     rows.iter()
-        .filter(|s| s.profile.as_deref() == Some(p.id.as_str()) && s.pid.is_none())
-        .filter(|s| {
-            s.started_at
-                .is_none_or(|at| now.saturating_sub(at) >= STARTING_MS)
-                || before
-                    .iter()
-                    .any(|b| b.profile == p.id && b.job_id == s.job_id)
-        })
+        .filter(|s| s.profile.as_deref() == Some(p.id.as_str()))
         // Without its job file Claude Code can't start it again.
         .filter(|s| !s.job_id.is_empty() && !s.degraded)
         .filter(|s| {
             let ids = || std::iter::once(&s.session_id).chain(&s.other_ids);
-            use crate::fleet::claude::lock;
-            let slept = || {
-                before
-                    .iter()
-                    .any(|b| b.profile == p.id && b.job_id == s.job_id)
-            };
-            !ids().any(|id| lock::moving_to(id).is_some())
-                && (!ids().any(|id| lock::is_restarting(id)) || slept())
-                && !live
-                    .iter()
-                    .any(|l| l.job_id == s.job_id || ids().any(|id| *id == l.session_id))
+            let up = live
+                .iter()
+                .any(|l| l.job_id == s.job_id || ids().any(|id| *id == l.session_id));
+            if up || ids().any(|id| lock::moving_to(id).is_some()) {
+                return false;
+            }
+            let slept = before
+                .iter()
+                .any(|b| b.profile == p.id && b.job_id == s.job_id);
+            let started = s
+                .started_at
+                .is_some_and(|at| now.saturating_sub(at) < STARTING_MS);
+            if ids().any(|id| lock::is_restarting(id)) {
+                // Its process shows before its entry does.
+                return slept;
+            }
+            s.pid.is_none() && (slept || !started)
         })
         .map(|s| {
             // The id it ran under, as its live entry had (and will have): its stand-ins keep
@@ -5060,8 +5060,18 @@ mod tests {
             job_id: "cccc0009".into(),
             ..PeerEntry::default()
         };
-        let waking = sleeping(&p, &rows, &[live], &[before]);
-        assert!(waking.iter().any(|e| e.job_id == "cccc0009"));
+        let waking = |rows: &[SessionInfo]| {
+            let got = sleeping(
+                &p,
+                rows,
+                std::slice::from_ref(&live),
+                std::slice::from_ref(&before),
+            );
+            got.iter().any(|e| e.job_id == "cccc0009")
+        };
+        assert!(waking(&rows));
+        rows.last_mut().unwrap().pid = Some(1);
+        assert!(waking(&rows), "its process is there, its entry not yet");
         crate::fleet::claude::lock::clear_moving("cccc0005-moving");
         drop(restarting);
         let ids: Vec<&str> = got.iter().map(|e| e.session_id.as_str()).collect();

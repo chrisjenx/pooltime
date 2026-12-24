@@ -285,6 +285,11 @@ fn replied_at_most(keys: &[&str], now: u64) -> bool {
 /// says while the session only waits.
 pub(super) fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[&str]) -> Busy {
     use crate::fleet::proto::ActivityKind;
+    // Before its process shows, and until one woken for a message has it: a start under way
+    // would miss a change made now.
+    if keys.iter().any(|k| super::lock::is_restarting(k)) {
+        return Busy::Turn;
+    }
     if !running {
         return Busy::No;
     }
@@ -292,8 +297,7 @@ pub(super) fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[
         return Busy::Turn;
     }
     let now = crate::util::now_ms();
-    // Restarting too: one woken for a message is up a moment before it has the message.
-    if replied_at_most(keys, now) || keys.iter().any(|k| super::lock::is_restarting(k)) {
+    if replied_at_most(keys, now) {
         return Busy::Turn;
     }
     match row.activity.as_ref() {
