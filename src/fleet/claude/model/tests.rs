@@ -580,3 +580,23 @@ async fn a_change_that_waited_too_long_fails_instead_of_lapsing() {
     assert!(p.error.unwrap().contains("stayed busy"));
     assert!(f.calls().is_empty());
 }
+
+/// `claude respawn` is under way (a message woke it), its process not listed yet: a change
+/// written now could miss that start, or be lost in it.
+#[tokio::test]
+async fn a_change_while_the_session_starts_waits_for_it() {
+    let f = Fake::new(
+        "b7b2c3d4",
+        "b7b2c3d4-0000-0000-0000-00000000000b",
+        "done",
+        false,
+    );
+    let before = f.flags();
+    let marked = super::super::lock::restarting(&f.sid);
+    let got = f.cli().set_model(&f.sid, Some("opus"), None).await;
+    assert_eq!(got.unwrap(), model_change::AFTER_TURN);
+    assert_eq!(f.flags(), before);
+    drop(marked);
+    let got = f.cli().set_model(&f.sid, Some("opus"), None).await;
+    assert_eq!(got.unwrap(), model_change::NEXT_START);
+}

@@ -75,6 +75,28 @@ pub struct StandIn {
     pub template: EntryTemplate,
     /// Whether its name carries ` (<machine>)` ([`display_name`]).
     pub suffix: bool,
+    /// It stands for a sleeping session of this very machine: it gets ids of its own
+    /// ([`alias_id`]).
+    pub alias: bool,
+}
+
+/// The session id a stand-in shows for the sleeping session `session_id` on that session's own
+/// machine (a UUID, always the same one). Under the session's own ids Claude Code takes the
+/// stand-in for the session: `claude respawn` then kills it, or refuses since the conversation
+/// "is already open".
+pub fn alias_id(session_id: &str) -> String {
+    let h = hex::encode(Sha256::digest(
+        format!("pooltime-asleep:{session_id}").as_bytes(),
+    ));
+    // A version 8 (custom) UUID.
+    format!(
+        "{}-{}-8{}-8{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    )
 }
 
 /// The name a stand-in for `remote` (a session on `machine`) shows: the remote session's name,
@@ -103,15 +125,20 @@ impl StandIn {
     /// The `<pid>.json` contents.
     pub fn entry_json(&self, now_ms: u64, name_since: u64, status_since: u64) -> Value {
         let r = &self.remote;
-        let job_id = if r.job_id.is_empty() {
-            r.session_id.chars().filter(|c| *c != '-').take(8).collect()
+        let session_id = if self.alias {
+            alias_id(&r.session_id)
+        } else {
+            r.session_id.clone()
+        };
+        let job_id = if self.alias || r.job_id.is_empty() {
+            session_id.chars().filter(|c| *c != '-').take(8).collect()
         } else {
             r.job_id.clone()
         };
         let kind = if r.kind.is_empty() { "bg" } else { &r.kind };
         json!({
             "pid": self.pid,
-            "sessionId": r.session_id,
+            "sessionId": session_id,
             "cwd": r.cwd,
             "startedAt": r.started_at.unwrap_or(now_ms),
             "procStart": self.proc_start,
@@ -408,7 +435,25 @@ mod tests {
             },
             template: EntryTemplate::default(),
             suffix: true,
+            alias: false,
         }
+    }
+
+    #[test]
+    fn a_sleeping_session_of_this_machine_gets_ids_of_its_own() {
+        let mut s = stand_in();
+        let own = s.entry_json(1, 1, 1);
+        s.alias = true;
+        let e = s.entry_json(1, 1, 1);
+        let (sid, job) = (
+            e["sessionId"].as_str().unwrap(),
+            e["jobId"].as_str().unwrap(),
+        );
+        assert_ne!(e["sessionId"], own["sessionId"]);
+        assert_ne!(e["jobId"], own["jobId"]);
+        assert_eq!(sid, alias_id(&s.remote.session_id), "always the same one");
+        assert_eq!((sid.len(), &sid[..8]), (36, job));
+        assert_eq!(e["name"], own["name"]);
     }
 
     #[test]

@@ -22,6 +22,52 @@ pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 /// that is still being delivered (and sends it twice when it tries again).
 pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
 
+/// How long a message to a sleeping session waits for a rewind or reply that has the session.
+const WAKE_LOCK_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(15)
+};
+
+/// A session a message is about to be written to ([`ClaudeCli::wake_session`]). While this is
+/// kept the session counts as restarting, so nothing stops, moves or removes it between its start
+/// and the message; when it is dropped it counts as just replied to, for the same reason, until
+/// its turn shows.
+pub struct Woken {
+    pub job_id: String,
+    /// Its start, when this began one: done once `claude respawn` answered, a moment before the
+    /// session is up.
+    pub restart: Option<tokio::task::JoinHandle<Result<()>>>,
+    key: String,
+    _marked: super::lock::Restarting,
+}
+
+impl Woken {
+    /// Whether it is still being started, by this wake or by something else (a reply's restart,
+    /// a respawn, a rewind).
+    pub fn starting(&self) -> bool {
+        self.restart.is_some() || super::lock::busy_with_another(&self.key)
+    }
+}
+
+impl Woken {
+    pub(crate) fn new(job_id: &str, key: &str) -> Woken {
+        super::model::note_reply(key);
+        Woken {
+            job_id: job_id.to_owned(),
+            restart: None,
+            key: key.to_owned(),
+            _marked: super::lock::restarting(key),
+        }
+    }
+}
+
+impl Drop for Woken {
+    fn drop(&mut self) {
+        super::model::note_reply(&self.key);
+    }
+}
+
 /// What a reply's log line says about it.
 #[derive(Default)]
 struct ReplyTiming {
@@ -321,8 +367,9 @@ impl ClaudeCli {
         let _turn = super::lock::wait(&canonical).await?;
         // A move may have begun while this waited.
         super::lock::refuse_if_moving(&[session_id, &canonical])?;
-        // A reply's restart outlives its hold on the lock.
-        if super::lock::is_restarting(&canonical) {
+        // A reply's restart outlives its hold on the lock, and the turn a message starts takes a
+        // moment to show.
+        if super::lock::is_restarting(&canonical) || super::model::replied_lately(&[&canonical]) {
             return Err(not_finished());
         }
         let rows = self.list_without_prs().await?;
@@ -561,6 +608,62 @@ impl ClaudeCli {
             // Still restarting; it delivers the reply when it is up.
             Err(_) => Ok(()),
         }
+    }
+
+    /// Make sure the background session `session_id` (any id it goes by) has a process, starting it
+    /// again with its conversation when it sleeps, for a message about to be written to it. Nothing
+    /// is queued: the caller delivers, and keeps the answer until it has ([`Woken`]). A session
+    /// that runs, or is being restarted already, is left alone. `None` when there is none to wake:
+    /// no job here is that session, or a move has it stopped (waking it would leave two copies).
+    pub async fn wake_session(&self, session_id: &str) -> Result<Option<Woken>> {
+        let key = self.canonical_id(session_id).await;
+        let moved = || super::lock::refuse_reply_if_stopped(&[session_id, &key]).is_err();
+        if moved() {
+            return Ok(None);
+        }
+        let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
+        let found = tokio::task::spawn_blocking(move || super::peek::job_for_session(&dir, &sid));
+        let Some(job_id) = found.await?.filter(|j| valid_job_id(j)) else {
+            return Ok(None);
+        };
+        // Held that long by a rewind or a respawn: it is on its way back ([`Woken::starting`]).
+        let turn = super::lock::wait_for(&key, WAKE_LOCK_WAIT).await;
+        // A move may have stopped it while this waited.
+        if moved() {
+            return Ok(None);
+        }
+        let busy = turn.is_err() || super::lock::is_restarting(&key);
+        // Marked before the lock goes.
+        let mut woken = Woken::new(&job_id, &key);
+        if busy {
+            return Ok(Some(woken));
+        }
+        let running = match self.job_present(&job_id).await {
+            Some(p) => p,
+            // The service is down (it stops with its last session) or can't say.
+            None => self.session_row(session_id).await?.1,
+        };
+        if running {
+            return Ok(Some(woken));
+        }
+        let (cli, job) = (self.clone(), job_id);
+        let started = std::time::Instant::now();
+        // It carries on if the caller gives up, marked by itself.
+        let marked = super::lock::restarting(&key);
+        woken.restart = Some(tokio::spawn(async move {
+            let _marked = marked;
+            let res = cli.respawn(&job).await;
+            match &res {
+                Ok(()) => {
+                    tracing::info!(job = %job, took = ?started.elapsed(), "woke a session for a message")
+                }
+                Err(e) => {
+                    tracing::warn!(job = %job, took = ?started.elapsed(), error = %format!("{e:#}"), "a sleeping session did not start for a message")
+                }
+            }
+            res
+        }));
+        Ok(Some(woken))
     }
 
     async fn job_command(&self, verb: &str, job_id: &str) -> Result<()> {
@@ -1000,6 +1103,18 @@ esac
     }
 
     #[tokio::test]
+    async fn remove_finished_leaves_one_woken_for_a_message() {
+        let sid = "e32fa35d-7793-2222-3333-444444444444";
+        let fake = fake_done(sid);
+        // Up, its message not written yet; then written, its turn not showing yet.
+        let woken = Woken::new("e32fa35d", sid);
+        not_finished(&fake, sid).await;
+        drop(woken);
+        assert!(!super::super::lock::is_restarting(sid));
+        not_finished(&fake, sid).await;
+    }
+
+    #[tokio::test]
     async fn remove_finished_leaves_one_whose_move_began_while_it_waited() {
         let sid = "e32fa35d-7779-2222-3333-444444444444";
         let fake = fake_done(sid);
@@ -1145,6 +1260,75 @@ esac
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(respawned.exists(), "the restart was cut short");
+    }
+
+    #[tokio::test]
+    async fn waking_a_session_starts_it_once_and_queues_nothing() {
+        let fake = Fake::new();
+        // Its own id: restarts are marked for the whole process.
+        let sid = "e32fa35d-7792-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = format!(r#"{{"sessionId":"{sid}","resumeSessionId":"later-id"}}"#);
+        std::fs::write(job.join("state.json"), &state).unwrap();
+        let respawns = |fake: &Fake| {
+            let calls = fake.calls();
+            calls.iter().filter(|c| c.contains("|respawn ")).count()
+        };
+        let mut slow = fake.cli();
+        slow.env.insert("SLOW_RESPAWN".into(), "1".into());
+        // By any id it goes by; a second message while it starts doesn't start it again.
+        let mut first = slow.wake_session("later-id").await.unwrap().unwrap();
+        assert_eq!(first.job_id, "e32fa35d");
+        let second = slow.wake_session(sid).await.unwrap().unwrap();
+        assert_eq!(second.job_id, "e32fa35d");
+        assert!(second.restart.is_none() && second.starting(), "the first's");
+        first.restart.take().unwrap().await.unwrap().unwrap();
+        let after = std::fs::read_to_string(job.join("state.json")).unwrap();
+        assert!(!after.contains("queuedPrompt"), "{after}");
+
+        // One that runs is left alone.
+        assert!(super::super::lock::is_restarting(sid), "until delivered");
+        drop((first, second));
+        assert!(!super::super::lock::is_restarting(sid));
+        assert_eq!(respawns(&fake), 1);
+        let listed = format!(
+            r#"[{{"id":"e32fa35d","sessionId":"{sid}","pid":{},"kind":"background"}}]"#,
+            std::process::id()
+        );
+        std::fs::write(fake.dir.path().join("agents.json"), listed).unwrap();
+        let up = fake.cli().wake_session(sid).await.unwrap().unwrap();
+        assert!(!up.starting());
+        drop(up);
+        // One a respawn or a rewind holds is on its way back: not an error.
+        let turn = super::super::lock::wait(sid).await.unwrap();
+        let held = fake.cli().wake_session(sid).await.unwrap().unwrap();
+        assert!(held.starting());
+        drop(turn);
+        assert!(!held.starting());
+        assert_eq!(respawns(&fake), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_a_move_stopped_or_that_is_not_here_is_not_woken() {
+        let fake = Fake::new();
+        let sid = "e32fa35d-7791-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = format!(r#"{{"sessionId":"{sid}"}}"#);
+        std::fs::write(job.join("state.json"), state).unwrap();
+        assert!(fake
+            .cli()
+            .wake_session("elsewhere")
+            .await
+            .unwrap()
+            .is_none());
+        super::super::lock::set_moving(sid, "mini-1");
+        super::super::lock::set_move_stopped(sid);
+        let got = fake.cli().wake_session(sid).await.unwrap();
+        super::super::lock::clear_moving(sid);
+        assert!(got.is_none());
+        assert!(!fake.calls().iter().any(|c| c.contains("|respawn ")));
     }
 
     #[tokio::test]

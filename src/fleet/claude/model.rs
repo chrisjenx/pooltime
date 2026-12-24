@@ -267,7 +267,12 @@ pub fn note_reply(key: &str) {
     m.insert(key.to_owned(), now);
 }
 
-fn replied_lately(keys: &[&str], now: u64) -> bool {
+/// Whether a reply went to one of these sessions so lately that its turn may not show yet.
+pub fn replied_lately(keys: &[&str]) -> bool {
+    replied_at_most(keys, crate::util::now_ms())
+}
+
+fn replied_at_most(keys: &[&str], now: u64) -> bool {
     let m = REPLIED.lock().unwrap_or_else(|p| p.into_inner());
     keys.iter().any(|k| {
         m.get(*k)
@@ -280,6 +285,11 @@ fn replied_lately(keys: &[&str], now: u64) -> bool {
 /// says while the session only waits.
 pub(super) fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[&str]) -> Busy {
     use crate::fleet::proto::ActivityKind;
+    // Before its process shows, and until one woken for a message has it: a start under way
+    // would miss a change made now.
+    if keys.iter().any(|k| super::lock::is_restarting(k)) {
+        return Busy::Turn;
+    }
     if !running {
         return Busy::No;
     }
@@ -287,7 +297,7 @@ pub(super) fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[
         return Busy::Turn;
     }
     let now = crate::util::now_ms();
-    if replied_lately(keys, now) {
+    if replied_at_most(keys, now) {
         return Busy::Turn;
     }
     match row.activity.as_ref() {

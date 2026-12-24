@@ -982,7 +982,7 @@ pub struct MachineReport {
     /// Where each move this machine takes part in has got to (agents with [`capability::MOVE`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<MoveProgress>,
-    /// Live sessions this machine exports as peers (agents with [`capability::PEERS`]).
+    /// Sessions this machine exports as peers, live or asleep (agents with [`capability::PEERS`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerEntry>,
     /// Revision of `peers`, so a server tells an unchanged list from a new one. `None` from
@@ -1003,7 +1003,12 @@ pub struct MachineReport {
     pub ssh_open: Option<u32>,
 }
 
-/// One live session a machine exports as a peer (its socket path never leaves the machine).
+/// [`PeerEntry::status`] of a background session that has no process now: a message wakes it.
+/// Claude Code lists it with no state.
+pub const PEER_ASLEEP: &str = "asleep";
+
+/// One session a machine exports as a peer: a live one (its socket path never leaves the
+/// machine) or a sleeping background one ([`PEER_ASLEEP`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeerEntry {
