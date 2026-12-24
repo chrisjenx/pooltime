@@ -199,6 +199,9 @@ impl Log {
         summary: PassSummary,
         now: u64,
     ) -> std::io::Result<()> {
+        // The process cleaner writes from a task of its own.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut log = Log::load(path);
         log.add(decisions, summary, now);
         log.save(path)

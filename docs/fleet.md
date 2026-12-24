@@ -3521,9 +3521,28 @@ with the last report's counts, and `pooltime agent cleanup --dry-run` lists ever
 
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
-`build-output`, `caches`, `session-folders`, `temp-folders`). Every removal and failure is written to
+`build-output`, `caches`, `session-folders`, `temp-folders`, `processes`). Every removal and failure is written to
 `~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
 that counts what each cleaner kept, by reason, and what one in report mode would have removed.
+
+**Processes** (`processes`, on by default): once a minute the agent stops what sessions left
+running, on every machine it runs on.
+
+- An Android emulator, a headless browser or a Gradle test run whose session finished over an hour
+  ago (unless it is pinned, or has something scheduled or running), or has not been on this machine
+  for 30 minutes (removed, or moved away).
+- `cat`, `grep`, `head` and the like, started by a session without a file to read, that have waited
+  30 minutes for input without using the processor. Claude Code never sends such input, so they
+  would wait for ever; the command they are part of then ends and its session hears of it.
+- The shell of a command whose Claude Code process died over a day ago.
+
+Which session a process came from is known from its environment ([above](#what-uses-a-machine)),
+never guessed from its name. Everything else stays, whoever started it: build daemons (they end by
+themselves when idle), `adb`, databases, `tmux`, servers, and anything with one of those, Claude Code
+or an `ssh` tunnel under it. An emulator two sessions share goes with the one that started it. When
+the sessions can't all be listed, nothing is stopped. Stopping is SIGTERM to the process and what
+runs under it, after a second look shows it is the same process; one that ignores it is left. Each
+is in the cleanup log (`reaped`), with why. To keep it from acting, `report_only = ["processes"]`.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`

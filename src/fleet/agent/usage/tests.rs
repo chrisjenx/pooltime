@@ -411,8 +411,78 @@ fn a_conversation_is_found_in_its_profile() {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("s1.jsonl"), "").unwrap();
     let dirs = [dir.path().to_owned(), dir.path().join("missing")];
-    assert!(has_conversation(&dirs, "s1"));
-    assert!(!has_conversation(&dirs, "s2"));
+    assert!(has_conversation(&dirs, "s1", &["/g/other"]));
+    assert!(!has_conversation(&dirs, "s2", &[]));
+}
+
+/// `/clear` in a terminal gives the session a new id: what it started before is still its.
+#[test]
+fn a_terminal_session_in_the_folder_keeps_what_an_earlier_id_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("projects/-g-app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("old.jsonl"), "").unwrap();
+    let dirs = [dir.path().to_owned()];
+    assert!(!has_conversation(&dirs, "old", &["/g/app"]));
+}
+
+#[test]
+fn only_a_filter_with_no_file_waits_for_input() {
+    let waits = |line: &str| {
+        let argv: Vec<&str> = line.split(' ').collect();
+        what(&argv).waits_for_input
+    };
+    for l in [
+        "/bin/cat",
+        "/usr/bin/head -14",
+        "/usr/bin/cut -c1-500",
+        "/usr/bin/grep -n x",
+        "/o/rg x",
+        "/o/jq .a",
+        "/usr/bin/wc -l",
+    ] {
+        assert!(waits(l), "{l}");
+    }
+    for l in [
+        "/bin/cat a",
+        "/usr/bin/tail -f",
+        "/usr/bin/tail -n1 -F log",
+        "/usr/bin/grep x a",
+        "/usr/bin/grep -rn x",
+        "/o/rg --files",
+        "/bin/sleep",
+        "/o/node",
+        "/usr/bin/head -n 5",
+    ] {
+        assert!(!waits(l), "{l}");
+    }
+    assert!(
+        what(&[
+            "/bin/zsh",
+            "-c",
+            "source /h/.claude/shell-snapshots/s.sh && x"
+        ])
+        .wrapper
+    );
+    assert!(!what(&["/bin/zsh", "-l"]).wrapper);
+}
+
+#[test]
+fn standard_input_that_is_a_socket_is_known() {
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut on_socket = Command::new("cat")
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .spawn()
+        .unwrap();
+    let mut on_pipe = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+    assert!(stdin_is_socket(on_socket.id()));
+    assert!(!stdin_is_socket(on_pipe.id()));
+    drop(ours);
+    drop(on_pipe.stdin.take());
+    on_socket.wait().unwrap();
+    on_pipe.wait().unwrap();
 }
 
 /// The real probes: this test's own processor time is seen, in the right unit.

@@ -15,6 +15,7 @@ pub mod folders;
 pub mod live;
 pub mod log;
 pub mod open_files;
+pub mod processes;
 pub mod prs;
 pub mod registry;
 pub mod temp;

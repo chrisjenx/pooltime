@@ -15,7 +15,7 @@ impl ClaudeCli {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
         let scanner = self.prs.clone();
-        *self.all_ids.lock().unwrap_or_else(|e| e.into_inner()) = every_id(&out);
+        *self.everyone.lock().unwrap_or_else(|e| e.into_inner()) = everyone(&out);
         // Job files are read per session and a transcript's first scan can read tens of MB:
         // keep both off the async workers.
         let rows = tokio::task::spawn_blocking(move || {
@@ -31,9 +31,9 @@ impl ClaudeCli {
         Ok(rows.into_iter().map(|(info, _)| info).collect())
     }
 
-    /// The ids of every session of the last [`ClaudeCli::list`], those tied to a terminal too.
-    pub fn listed_ids(&self) -> Vec<String> {
-        self.all_ids
+    /// Every session of the last [`ClaudeCli::list`], those tied to a terminal too.
+    pub fn listed(&self) -> Vec<Listed> {
+        self.everyone
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -150,13 +150,28 @@ impl Row {
     }
 }
 
-/// Every session id in `claude agents --json` output, whatever kind of session it is.
-fn every_id(json: &str) -> Vec<String> {
+/// A session as `claude agents` lists it, whatever kind it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub id: String,
+    pub cwd: String,
+    /// Tied to a terminal: `claude` in a shell, or a `claude -p` run.
+    pub terminal: bool,
+}
+
+fn everyone(json: &str) -> Vec<Listed> {
     let v: Value = serde_json::from_str(json).unwrap_or_default();
     v.as_array()
         .into_iter()
         .flatten()
-        .filter_map(|i| Some(i.get("sessionId")?.as_str()?.to_owned()))
+        .filter_map(|i| {
+            let text = |k: &str| i.get(k).and_then(Value::as_str);
+            Some(Listed {
+                id: text("sessionId")?.to_owned(),
+                cwd: text("cwd").unwrap_or_default().to_owned(),
+                terminal: text("kind") == Some("interactive"),
+            })
+        })
         .collect()
 }
 
@@ -382,11 +397,15 @@ mod tests {
 
     /// Terminal sessions aren't rows, but they are there: what they started isn't left behind.
     #[test]
-    fn every_id_holds_terminal_sessions_too() {
-        let json =
-            r#"[{"sessionId":"a","kind":"interactive"},{"sessionId":"b","id":"j"},{"id":"k"}]"#;
-        assert_eq!(every_id(json), ["a", "b"]);
-        assert!(every_id("nothing").is_empty());
+    fn everyone_holds_terminal_sessions_too() {
+        let json = r#"[{"sessionId":"a","kind":"interactive","cwd":"/w"},{"sessionId":"b","id":"j"},{"id":"k"}]"#;
+        let got = everyone(json);
+        assert_eq!(
+            got.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert!(got[0].terminal && got[0].cwd == "/w" && !got[1].terminal);
+        assert!(everyone("nothing").is_empty());
         let dir = tempfile::tempdir().unwrap();
         let rows = parse_agents(json, dir.path()).unwrap();
         assert_eq!(

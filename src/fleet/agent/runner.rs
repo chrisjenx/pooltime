@@ -12,6 +12,7 @@ use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+use super::cleanup::processes;
 use super::cleanup::{self, Tracker};
 use super::config::AgentConfig;
 use super::judge;
@@ -19,10 +20,11 @@ use super::ledger::{Claim, Ledger};
 use super::profiles::ProfileSet;
 use super::report::{self, Identity, Sent};
 use crate::fleet::attach::host::MAX_ATTACHES;
+use crate::fleet::claude::list::Listed;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, ACKS_HEADER, PROTOCOL_VERSION,
-    VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, QueuedCommand, SessionInfo, SessionState,
+    ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -780,6 +782,96 @@ fn move_ctx(
     ctx
 }
 
+/// Every session id on this machine and the folder it works in, terminal sessions too: those
+/// aren't reported, but they are there.
+fn working_folders<'a>(
+    reported: &'a [SessionInfo],
+    everyone: &'a [Listed],
+) -> HashMap<&'a str, &'a str> {
+    let mut out: HashMap<&str, &str> = everyone
+        .iter()
+        .map(|l| (l.id.as_str(), l.cwd.as_str()))
+        .collect();
+    for s in reported {
+        for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
+            out.insert(id, &s.cwd);
+        }
+    }
+    out
+}
+
+/// The same sessions, and when each finished. One in a terminal has not: someone sits there.
+fn finished(
+    reported: &[SessionInfo],
+    everyone: &[Listed],
+) -> HashMap<String, processes::SessionNow> {
+    let mut out: HashMap<String, processes::SessionNow> = everyone
+        .iter()
+        .map(|l| (l.id.clone(), Default::default()))
+        .collect();
+    for s in reported {
+        let ended = matches!(
+            s.state,
+            SessionState::Done | SessionState::Failed | SessionState::Stopped
+        );
+        let now = processes::SessionNow {
+            // Done with something still running or scheduled isn't over.
+            done_at_ms: s.finished_at.filter(|_| ended && s.activity.is_none()),
+            pinned: s.pinned,
+        };
+        for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
+            out.insert(id.clone(), now.clone());
+        }
+    }
+    out
+}
+
+/// One pass of the process cleaner.
+async fn reap(
+    reaper: Arc<Mutex<processes::Reaper>>,
+    sessions: processes::Sessions,
+    mode: super::config::CleanupMode,
+    log: PathBuf,
+) {
+    use super::config::CleanupMode;
+    if mode == CleanupMode::Off {
+        return;
+    }
+    let pass = tokio::task::spawn_blocking(move || {
+        let now = crate::util::now_ms();
+        let mut reaper = lock_any(&reaper);
+        let stops = reaper.plan(
+            &super::usage::look(),
+            &sessions,
+            super::usage::stdin_is_socket,
+            Instant::now(),
+            now,
+        );
+        let done = processes::carry_out(
+            &stops,
+            mode == CleanupMode::Report,
+            super::usage::look,
+            processes::terminate,
+            now,
+        );
+        for s in &stops {
+            reaper.done(s);
+        }
+        for d in &done {
+            tracing::info!(target = %d.target, action = ?d.action, why = %d.why.join(", "), "process cleanup");
+        }
+        if !done.is_empty() {
+            let summary = super::cleanup::log::PassSummary::of(now, false, None, &done);
+            if let Err(e) = super::cleanup::log::Log::append(&log, &done, summary, now) {
+                tracing::warn!("cleanup log {}: {e}", log.display());
+            }
+        }
+    });
+    if let Err(e) = pass.await {
+        tracing::warn!("process cleanup failed: {e}");
+    }
+}
+
 /// This machine's checkouts by name, as [`super::usage`] tells projects by.
 fn usage_repos(cfg: &AgentConfig) -> Vec<(String, PathBuf)> {
     cfg.all_repos()
@@ -812,6 +904,8 @@ async fn report_loop(
         custom_probe: cfg.custom_probe.clone(),
     };
     let mut owners = super::usage::Owners::default();
+    let reaper = Arc::new(Mutex::new(processes::Reaper::default()));
+    let mut last_reap = Instant::now();
     let usage = super::usage::Watch::start(usage_repos(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
@@ -926,30 +1020,37 @@ async fn report_loop(
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     let mut used = usage.latest();
-                    let ids: Vec<String> = profiles
-                        .all()
+                    let everyone: Vec<Listed> =
+                        profiles.all().iter().flat_map(|p| p.cli.listed()).collect();
+                    let listed = working_folders(&report.sessions, &everyone);
+                    let terminals: Vec<&str> = everyone
                         .iter()
-                        .flat_map(|p| p.cli.listed_ids())
+                        .filter(|l| l.terminal)
+                        .map(|l| l.cwd.as_str())
                         .collect();
-                    // Sessions in a terminal aren't reported, but they are there.
-                    let mut listed: HashMap<&str, &str> =
-                        ids.iter().map(|id| (id.as_str(), "")).collect();
-                    for s in &report.sessions {
-                        for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
-                            listed.insert(id, &s.cwd);
-                        }
-                    }
                     let repos = usage_repos(cfg);
                     usage.set_repos(repos.clone());
                     let dirs: Vec<PathBuf> = profiles.all().iter().map(|p| p.dir.clone()).collect();
-                    owners.mark(
-                        &mut used,
-                        &listed,
-                        &repos,
-                        complete && listing.missing.is_empty(),
-                        |id| super::usage::has_conversation(&dirs, id),
-                        Instant::now(),
-                    );
+                    let whole = complete && listing.missing.is_empty();
+                    let ours = |id: &str| super::usage::has_conversation(&dirs, id, &terminals);
+                    owners.mark(&mut used, &listed, &repos, whole, ours, Instant::now());
+                    if whole && last_reap.elapsed() >= processes::EVERY {
+                        last_reap = Instant::now();
+                        let seen = processes::Sessions {
+                            listed: finished(&report.sessions, &everyone),
+                            gone: owners
+                                .missing_for(processes::GONE_FOR, Instant::now())
+                                .filter(|id| ours(id))
+                                .map(str::to_owned)
+                                .collect(),
+                        };
+                        let mode = match cfg.cleanup.enabled {
+                            true => cfg.cleanup.mode_of(processes::ID),
+                            false => super::config::CleanupMode::Off,
+                        };
+                        let log = super::cleanup::log::Log::path(&state_dir(cfg));
+                        reap(reaper.clone(), seen, mode, log).await;
+                    }
                     report.load.usage = Some(used);
                     match post_report(link, &report).await {
                         Ok((assistant, update, relays)) => {
@@ -4285,6 +4386,43 @@ async fn hostname(fallback: &str) -> String {
 mod tests {
     use super::*;
     use super::{parse_version, start_dir};
+
+    /// What the process cleaner and the machines screen go by: a terminal session is there though
+    /// it isn't reported, every id a session had counts, and only a finished one is over.
+    #[test]
+    fn every_session_is_known_with_its_folder_and_end() {
+        let listed = |id: &str, terminal| Listed {
+            id: id.into(),
+            cwd: format!("/w/{id}"),
+            terminal,
+        };
+        let session = |id: &str, state, finished_at| SessionInfo {
+            session_id: id.into(),
+            other_ids: vec![format!("{id}-old")],
+            cwd: "/w/bg".into(),
+            state,
+            finished_at,
+            ..SessionInfo::default()
+        };
+        let mut waiting = session("later", SessionState::Done, Some(5));
+        waiting.activity = Some(Default::default());
+        let reported = [
+            session("done", SessionState::Done, Some(5)),
+            session("busy", SessionState::Working, Some(5)),
+            waiting,
+        ];
+        let everyone = [listed("shell", true), listed("done", false)];
+        let folders = working_folders(&reported, &everyone);
+        assert_eq!(folders["shell"], "/w/shell");
+        assert_eq!((folders["done"], folders["done-old"]), ("/w/bg", "/w/bg"));
+        let ends = finished(&reported, &everyone);
+        let end = |id: &str| ends[id].done_at_ms;
+        assert_eq!((end("done"), end("done-old")), (Some(5), Some(5)));
+        assert_eq!(
+            (end("shell"), end("busy"), end("later")),
+            (None, None, None)
+        );
+    }
 
     #[test]
     fn old_pins_go_from_every_profile_even_past_a_broken_one() {

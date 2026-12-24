@@ -28,7 +28,7 @@ const SESSION_VAR: &str = "CLAUDE_CODE_SESSION_ID=";
 
 /// One process as the kernel tells it, now.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Proc {
+pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
     pub started_ms: u64,
@@ -45,11 +45,38 @@ pub(super) struct Proc {
 
 /// What a process is, from its command line; read once per process.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct What {
+pub struct What {
     pub kind: String,
     pub detail: Option<String>,
     pub session: Option<String>,
     pub warning: Option<String>,
+    /// A filter (`cat`, `grep x`) that reads nothing but its input.
+    pub waits_for_input: bool,
+    /// The shell Claude Code runs a command in.
+    pub wrapper: bool,
+}
+
+/// Whether `argv` is a filter given no file: it reads its input to the end, so without one it
+/// waits for ever. Anything not surely that says no.
+fn waits_for_input(base: &str, argv: &[&str]) -> bool {
+    let operands = argv.iter().skip(1).filter(|a| !a.starts_with('-')).count();
+    let recursive = argv
+        .iter()
+        .skip(1)
+        .any(|a| *a == "--files" || a.starts_with("--recursive") || is_short_flag(a, 'r'));
+    match base {
+        "cat" | "head" | "tail" | "cut" | "sort" | "uniq" | "wc" | "tr" => {
+            // `tail -f` and a value apart from its flag (`head -n 5`) are left alone.
+            operands == 0 && !argv.iter().any(|a| is_short_flag(a, 'f') && base == "tail")
+        }
+        "grep" | "rg" | "jq" => operands == 1 && !recursive,
+        _ => false,
+    }
+}
+
+fn is_short_flag(arg: &str, flag: char) -> bool {
+    arg.strip_prefix('-')
+        .is_some_and(|f| !f.starts_with('-') && f.to_lowercase().contains(flag))
 }
 
 /// A program's name as it may be reported: short, and nothing that could be an argument.
@@ -143,6 +170,8 @@ pub(super) fn classify<'a>(
             .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
             .map(str::to_owned),
         warning,
+        waits_for_input: waits_for_input(base, argv),
+        wrapper: matches!(base, "zsh" | "bash" | "sh") && has("/shell-snapshots/"),
     }
 }
 
@@ -419,8 +448,15 @@ fn keys(procs: &[Proc], repos: &[(String, PathBuf)]) -> Vec<Key> {
                 .map(|c| place(c, repos))
                 .find(|(project, _)| project.is_some())
                 .unwrap_or_default();
+            // A browser's helpers don't say that it has no window.
+            let headless =
+                p.what.kind == "chrome" && line.iter().any(|q| q.what.kind == "headless chrome");
             Key {
-                kind: p.what.kind.clone(),
+                kind: if headless {
+                    "headless chrome".to_owned()
+                } else {
+                    p.what.kind.clone()
+                },
                 detail: p.what.detail.clone(),
                 project,
                 worktree,
@@ -442,8 +478,7 @@ const MISSING_FOR: Duration = Duration::from_secs(5 * 60);
 /// Tells which groups a session left behind.
 #[derive(Default)]
 pub struct Owners {
-    /// Session ids this machine's profiles have a conversation for.
-    ours: HashMap<String, bool>,
+    /// Since when each session something still runs for has been missing from the listing.
     missing: HashMap<String, Instant>,
 }
 
@@ -483,23 +518,50 @@ impl Owners {
             g.left_behind = now.duration_since(since) >= MISSING_FOR
                 && !g.attached
                 && DISPOSABLE.contains(&g.kind.as_str())
-                && *self.ours.entry(id.clone()).or_insert_with(|| ours(id));
+                && ours(id);
         }
         self.missing.retain(|id, _| seen.contains(id));
-        self.ours.retain(|id, _| seen.contains(id));
     }
 }
 
-/// Whether one of `profile_dirs` holds the conversation of session `id`.
-pub fn has_conversation(profile_dirs: &[PathBuf], id: &str) -> bool {
+impl Owners {
+    /// The sessions missing for at least `long`.
+    pub fn missing_for(&self, long: Duration, now: Instant) -> impl Iterator<Item = &str> {
+        self.missing
+            .iter()
+            .filter(move |(_, since)| now.duration_since(**since) >= long)
+            .map(|(id, _)| id.as_str())
+    }
+}
+
+/// Whether one of `profile_dirs` holds the conversation of session `id`, and no session in a
+/// terminal works in the same folder (`terminals`): `/clear` gives such a session a new id, and
+/// what it started before still belongs to whoever sits there.
+pub fn has_conversation(profile_dirs: &[PathBuf], id: &str, terminals: &[&str]) -> bool {
+    let busy: Vec<String> = terminals
+        .iter()
+        .map(|cwd| super::cleanup::live::project_dir_name(Path::new(cwd)))
+        .collect();
     let file = format!("{id}.jsonl");
-    profile_dirs.iter().any(|d| {
+    let mut folders = profile_dirs.iter().flat_map(|d| {
         std::fs::read_dir(d.join("projects"))
             .into_iter()
             .flatten()
             .flatten()
-            .any(|p| p.path().join(&file).is_file())
-    })
+            .filter(|p| p.path().join(&file).is_file())
+            .map(|p| p.file_name().to_string_lossy().into_owned())
+    });
+    let Some(first) = folders.next() else {
+        return false;
+    };
+    // Claude Code cuts long folder names, so compare what both are sure to have.
+    let same = |folder: &str| {
+        busy.iter().any(|b| {
+            let n = super::cleanup::live::MAX_PROJECT_DIR;
+            b.chars().take(n).eq(folder.chars().take(n))
+        })
+    };
+    !same(&first) && !folders.any(|f| same(&f))
 }
 
 /// The latest [`Usage`], kept by a thread of its own so that a slow look never holds up a report.
@@ -507,6 +569,16 @@ pub fn has_conversation(profile_dirs: &[PathBuf], id: &str) -> bool {
 pub struct Watch {
     latest: Arc<Mutex<Option<Usage>>>,
     repos: Arc<Mutex<Vec<(String, PathBuf)>>>,
+}
+
+/// This user's processes, now.
+pub(super) fn look() -> Vec<Proc> {
+    platform::Looker::default().look()
+}
+
+/// Whether a process' standard input is a socket: what Claude Code gives the commands it runs.
+pub(super) fn stdin_is_socket(pid: u32) -> bool {
+    platform::stdin_is_socket(pid)
 }
 
 impl Watch {
@@ -748,6 +820,27 @@ mod platform {
         (u128::from(ticks) * u128::from(numer) / u128::from(denom)) as u64
     }
 
+    pub fn stdin_is_socket(pid: u32) -> bool {
+        let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { zeroed() }; 256];
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: `fds` is writable for the bytes given.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (fds.len() * size_of::<libc::proc_fdinfo>()) as libc::c_int,
+            )
+        };
+        let n = usize::try_from(n).unwrap_or(0) / size_of::<libc::proc_fdinfo>();
+        fds[..n.min(fds.len())]
+            .iter()
+            .any(|f| f.proc_fd == 0 && f.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+    }
+
     /// The raw `KERN_PROCARGS2` block of a process of this user.
     fn args(pid: i32) -> Option<Vec<u8>> {
         static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -910,6 +1003,11 @@ mod platform {
             self.known = known;
             out
         }
+    }
+
+    pub fn stdin_is_socket(pid: u32) -> bool {
+        std::fs::read_link(format!("/proc/{pid}/fd/0"))
+            .is_ok_and(|p| p.to_string_lossy().starts_with("socket:"))
     }
 
     fn what(dir: &Path, name: &str) -> What {
