@@ -89,10 +89,14 @@ pub enum Refusal {
     Unreachable,
     /// Something else is on its way to it for the same item.
     Busy,
+    /// It works again, on something of its own.
+    Working,
+    /// It can't be, and nobody noted why.
+    Other,
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 8] = [
+    pub const ALL: [Refusal; 10] = [
         Refusal::Dialog,
         Refusal::Asked,
         Refusal::MovedOn,
@@ -101,6 +105,8 @@ impl Refusal {
         Refusal::Driving,
         Refusal::Unreachable,
         Refusal::Busy,
+        Refusal::Working,
+        Refusal::Other,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -113,6 +119,8 @@ impl Refusal {
             Refusal::Driving => "driving",
             Refusal::Unreachable => "unreachable",
             Refusal::Busy => "busy",
+            Refusal::Working => "working",
+            Refusal::Other => "other",
         }
     }
 
@@ -122,10 +130,7 @@ impl Refusal {
 
     /// Whether asking about the same question again would be refused the same way.
     pub fn lasts(self) -> bool {
-        matches!(
-            self,
-            Refusal::Dialog | Refusal::Asked | Refusal::MovedOn | Refusal::Off
-        )
+        matches!(self, Refusal::Dialog | Refusal::Asked)
     }
 }
 

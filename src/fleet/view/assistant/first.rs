@@ -58,6 +58,8 @@ pub enum AskEnd {
     /// Nobody can say whether it was.
     Unsure,
     Refused(Refusal),
+    /// The same, by a server without codes: its lists go on offering what it won't do.
+    Untold(Refusal),
     /// It never reached the fleet server.
     NoServer,
 }
@@ -80,6 +82,8 @@ enum How {
     Refused {
         /// None: it may be asked again.
         lasts: Option<Refusal>,
+        /// Later lists that offer it don't know better ([`AskEnd::Untold`]).
+        untold: bool,
         /// What its decision says at the right of its title, until the page is left.
         said: Option<String>,
     },
@@ -96,6 +100,8 @@ fn why_not(why: Refusal, name: &str) -> String {
         Refusal::Attached | Refusal::Driving => format!("you have {name} open"),
         Refusal::Unreachable => format!("can't reach {name}"),
         Refusal::Busy => format!("something else is on its way to {name}"),
+        Refusal::Working => format!("{name} is working again"),
+        Refusal::Other => format!("{name} can't be asked now"),
     }
 }
 
@@ -127,6 +133,7 @@ pub fn ask_failed(e: &anyhow::Error) -> AskEnd {
         return Refusal::from_code(code).map_or(AskEnd::Unsure, AskEnd::Refused);
     }
     match by_words(r) {
+        Some(why) if why.lasts() => AskEnd::Untold(why),
         Some(why) => AskEnd::Refused(why),
         None if r.status.is_server_error() => AskEnd::Unsure,
         None => AskEnd::Refused(Refusal::Unreachable),
@@ -137,7 +144,7 @@ pub fn ask_failed(e: &anyhow::Error) -> AskEnd {
 fn by_words(r: &Refused) -> Option<Refusal> {
     [
         ("a dialog or permission prompt is open", Refusal::Dialog),
-        ("can't be asked", Refusal::Asked),
+        ("can't be asked", Refusal::Other),
         ("was asked already", Refusal::Asked),
         ("has moved on", Refusal::MovedOn),
         ("already resolved", Refusal::MovedOn),
@@ -205,8 +212,23 @@ impl State {
                 // It did not get there, as far as anyone can say.
                 e.how = How::Refused {
                     lasts: None,
+                    untold: false,
                     said: Some(UNCONFIRMED.to_owned()),
                 };
+            }
+            if let How::Refused {
+                lasts,
+                untold: false,
+                said,
+            } = &mut e.how
+            {
+                if !old && offered {
+                    // It can be asked again.
+                    *lasts = None;
+                    if said.is_none() {
+                        return false;
+                    }
+                }
             }
             let refused = matches!(e.how, How::Refused { .. });
             let same = e.fingerprint == i.fingerprint && (offered || state == "barred");
@@ -229,7 +251,7 @@ impl State {
     /// The page is left: why a session was not asked has been read. That one can't be stays.
     pub(super) fn asks_read(&mut self) {
         self.ended.retain(|_, e| match &mut e.how {
-            How::Refused { lasts, said } => {
+            How::Refused { lasts, said, .. } => {
                 *said = None;
                 lasts.is_some()
             }
@@ -271,6 +293,11 @@ impl State {
             let Some(i) = self.listed(*id) else {
                 continue;
             };
+            let given = self.answered.iter().any(|a| a.item.id == *id);
+            if given || i.resolution.as_deref() == Some("answered") {
+                // The owner has answered since: nothing is left to ask for.
+                continue;
+            }
             let missing = i.ask.as_ref().map(|a| a.missing.clone());
             if matches!(self.ended[id].how, How::Asked { unsure: true, .. }) {
                 out.push(line(i, &missing.unwrap_or_default(), None));
@@ -415,7 +442,7 @@ impl App {
         let why = match same {
             Some((true, _)) => return true,
             Some((false, Some(o))) => match o.stage {
-                Stage::Barred => o.why.unwrap_or(Refusal::Asked),
+                Stage::Barred => o.why.unwrap_or(Refusal::Other),
                 Stage::Offered => Refusal::MovedOn,
                 // Asked meanwhile: its row says so.
                 _ => {
@@ -426,7 +453,7 @@ impl App {
             _ => Refusal::MovedOn,
         };
         // The lists know what is so: only said.
-        self.not_asked_for(id, None, why, now);
+        self.not_asked_for(id, None, false, why, now);
         false
     }
 
@@ -452,26 +479,42 @@ impl App {
                     self.set_status(text, false, now);
                 }
             }
-            AskEnd::Refused(why) => {
-                self.not_asked_for(id, Some(why).filter(|w| w.lasts()), why, now);
+            AskEnd::Refused(why) | AskEnd::Untold(why) => {
+                let lasts = Some(why).filter(|w| w.lasts());
+                self.not_asked_for(id, lasts, end == AskEnd::Untold(why), why, now);
             }
             AskEnd::NoServer => {
                 let said = "not asked: can't reach the fleet server".to_owned();
-                self.ask_refused(id, None, said, now);
+                self.ask_refused(id, None, false, said, now);
             }
         }
     }
 
-    fn not_asked_for(&mut self, id: i64, lasts: Option<Refusal>, why: Refusal, now: Instant) {
+    fn not_asked_for(
+        &mut self,
+        id: i64,
+        lasts: Option<Refusal>,
+        untold: bool,
+        why: Refusal,
+        now: Instant,
+    ) {
         let item = self.assistant.answer_of(id).map(|a| &*a.item);
         let name = item.or(self.assistant.listed(id)).map(|i| i.name.clone());
         let said = format!("not asked: {}", why_not(why, &name.unwrap_or_default()));
-        self.ask_refused(id, lasts, said, now);
+        self.ask_refused(id, lasts, untold, said, now);
     }
 
-    fn ask_refused(&mut self, id: i64, lasts: Option<Refusal>, said: String, now: Instant) {
+    fn ask_refused(
+        &mut self,
+        id: i64,
+        lasts: Option<Refusal>,
+        untold: bool,
+        said: String,
+        now: Instant,
+    ) {
         let how = How::Refused {
             lasts,
+            untold,
             said: Some(said.clone()),
         };
         let Some(i) = self.ask_ended(id, how) else {
@@ -569,7 +612,7 @@ impl App {
                 if !f.full {
                     right = key("o", "session");
                 }
-                let text = format!("for {list}: the session answered");
+                let text = format!("for {list}: the session answered, look first");
                 ("Asked", text, Style::new().fg(AMBER))
             }
             Stage::Unanswered => ("Asked", format!("for {list} {ago} ago: no answer"), grey),

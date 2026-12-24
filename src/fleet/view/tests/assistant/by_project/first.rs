@@ -228,11 +228,12 @@ fn a_tick_left_halfway_is_there_on_coming_back() {
     let mut a = offered();
     later(&mut a, KeyCode::Tab);
     press(&mut a, KeyCode::Down);
-    let row = line(&a, "ask for a picture, not sent");
+    let row = line(&a, "ask for a picture: enter not pressed yet");
     assert!(
-        fg_at(&rendered(&a, 120, 40), "ask for a picture, not sent").0 == AMBER,
+        fg_at(&rendered(&a, 120, 40), "ask for a picture: enter").0 == AMBER,
         "{row}"
     );
+    row_with(&lines_of(&a, 80, 24), "ask for a picture: no enter yet · ");
     press(&mut a, KeyCode::Up);
     assert!(ticked(&a));
     // Off the page and back too.
@@ -339,7 +340,7 @@ fn no_answer_is_marked_while_asking_is_the_suggestion() {
         ("waiting", "Asked      for a picture, 3m ago", false),
         (
             "answered",
-            "Asked      for a picture: the session answered",
+            "Asked      for a picture: the session answered, look first",
             true,
         ),
         (
@@ -435,6 +436,11 @@ fn several_questions_are_asked_about_once_or_answered_one_by_one() {
         "{}",
         footer(&a)
     );
+    let narrow = a.assistant_footer(80);
+    assert!(
+        narrow.starts_with("enter ask · 1-2 pick instead · "),
+        "{narrow}"
+    );
     // It stands for all of them: the options of each go grey, as after any tick.
     let buf = rendered(&a, 120, 40);
     for option in ["The red kettle", "Half the width", "Only on phones"] {
@@ -515,8 +521,10 @@ fn each_refusal_names_the_session_and_only_some_leave_it_offered() {
     for (why, said, lasts) in [
         (Refusal::Dialog, "header has a dialog open", true),
         (Refusal::Asked, "header was asked once already", true),
-        (Refusal::MovedOn, "header has moved on", true),
-        (Refusal::Off, "the assistant is off for header", true),
+        (Refusal::MovedOn, "header has moved on", false),
+        (Refusal::Off, "the assistant is off for header", false),
+        (Refusal::Working, "header is working again", false),
+        (Refusal::Other, "header can't be asked now", false),
         (Refusal::Attached, "you have header open", false),
         (Refusal::Driving, "you have header open", false),
         (Refusal::Unreachable, "can't reach header", false),
@@ -529,7 +537,13 @@ fn each_refusal_names_the_session_and_only_some_leave_it_offered() {
         let mut a = offered();
         give_ask(&mut a);
         held_out(&mut a);
-        a.assistant_asked(1, AskEnd::Refused(why), Instant::now());
+        // Of what lasts, a server without codes goes on offering it.
+        let end = if lasts {
+            AskEnd::Untold(why)
+        } else {
+            AskEnd::Refused(why)
+        };
+        a.assistant_asked(1, end, Instant::now());
         let said = format!("not asked: {said}");
         for round in 0..2 {
             for (w, h) in [(120, 40), (80, 24)] {
@@ -551,8 +565,7 @@ fn each_refusal_names_the_session_and_only_some_leave_it_offered() {
         }
         press(&mut a, KeyCode::Up);
         let row = line(&a, "❯ Header colour");
-        assert!(row.contains(&said), "{row}");
-        assert_eq!(row.ends_with(" · y/n first"), lasts, "{row}");
+        assert!(row.ends_with(&said), "no y/n beside it: {row}");
         // Not ticked any more. What lasts can't be asked again, the rest can.
         assert!(!ticked(&a));
         later(&mut a, KeyCode::Tab);
@@ -569,6 +582,110 @@ fn each_refusal_names_the_session_and_only_some_leave_it_offered() {
         new["fingerprint"] = json!("g");
         fetch(&mut a, vec![new, second()]);
         assert!(!screen(&a, 120, 40).contains("Missing"));
+    }
+}
+
+/// A server with codes knows what it refused: what it lists next is so.
+#[test]
+fn a_later_list_that_offers_it_again_is_believed() {
+    for why in Refusal::ALL {
+        let mut a = offered();
+        give_ask(&mut a);
+        held_out(&mut a);
+        a.assistant_asked(1, AskEnd::Refused(why), Instant::now());
+        // Asked for before the refusal: it knows less.
+        stale(&mut a, vec![header("offered"), second()]);
+        let text = screen(&a, 120, 40);
+        assert_eq!(text.contains("missing a picture"), why.lasts(), "{text}");
+        fetch(&mut a, vec![header("offered"), second()]);
+        press(&mut a, KeyCode::Up);
+        later(&mut a, KeyCode::Tab);
+        assert!(ticked(&a), "{why:?}: {}", screen(&a, 120, 40));
+        // And once the page was left, whichever came first.
+        let mut a = offered();
+        give_ask(&mut a);
+        held_out(&mut a);
+        a.assistant_asked(1, AskEnd::Refused(why), Instant::now());
+        press(&mut a, KeyCode::Left);
+        fetch(&mut a, vec![header("offered"), second()]);
+        press(&mut a, KeyCode::Enter);
+        let text = screen(&a, 120, 40);
+        assert!(!text.contains("issing"), "{why:?}: {text}");
+    }
+}
+
+/// An ask under words goes with them: it can't come back beside an answer that was refused, where
+/// `enter` asks "Send anyway?".
+#[test]
+fn an_ask_never_meets_the_y_n_of_words_that_came_back() {
+    for now in ["offered", "waiting"] {
+        let mut a = offered();
+        later(&mut a, KeyCode::Tab);
+        ch(&mut a, ' ');
+        type_text(&mut a, "teal");
+        assert_eq!(send_held(&mut a), answer(1, "teal"));
+        let why = "the session has moved on".to_owned();
+        a.assistant_conflict(1, "teal".into(), why, Instant::now());
+        fetch(&mut a, vec![header(now), second()]);
+        while a.assistant.card_id() != Some(1) {
+            press(&mut a, KeyCode::Up);
+        }
+        later(&mut a, KeyCode::Tab);
+        assert_eq!(a.assistant.reply_text(), "teal");
+        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        a.handle_key(key, Instant::now());
+        assert!(!ticked(&a), "{}", screen(&a, 120, 40));
+        assert!(!footer(&a).contains("enter ask"), "{}", footer(&a));
+        // Where it can be asked it is, with nothing of the refused answer left.
+        later(&mut a, KeyCode::Tab);
+        later(&mut a, KeyCode::Enter);
+        assert!(!a.assistant.confirming());
+        let want: &[Action] = match now {
+            "offered" => &[Action::AssistantAsk(1)],
+            _ => &[],
+        };
+        assert_eq!(held_out(&mut a), want, "{now}");
+    }
+}
+
+#[test]
+fn a_refused_ask_is_not_told_after_the_owner_answered() {
+    let refused = || {
+        let mut a = offered();
+        give_ask(&mut a);
+        held_out(&mut a);
+        a.assistant_asked(1, AskEnd::Refused(Refusal::Driving), Instant::now());
+        press(&mut a, KeyCode::Up);
+        a
+    };
+    let told = |a: &App| a.assistant_unsent().join("\n");
+    assert!(told(&refused()).contains("was not asked"));
+    let mut a = refused();
+    later(&mut a, KeyCode::Char('2'));
+    later(&mut a, KeyCode::Enter);
+    if a.assistant.confirming() {
+        ch(&mut a, 'y');
+    }
+    assert_eq!(held_out(&mut a), [answer(1, "Green")]);
+    a.assistant_sent(1, Instant::now());
+    assert_eq!(told(&a), "");
+    // From another view.
+    let mut a = refused();
+    let mut done = header("offered");
+    done["resolution"] = json!("answered");
+    fetch(&mut a, vec![done, second()]);
+    assert_eq!(told(&a), "");
+}
+
+#[test]
+fn a_guess_from_before_the_answer_says_so() {
+    for (state, before) in [("answered", true), ("unanswered", false), ("barred", false)] {
+        for v in [header(state), owing(several(1, "kettles"), state)] {
+            let a = paged(able(vec![v]));
+            let text = screen(&a, 120, 40);
+            let n = text.matches("Before it answered: ").count();
+            assert_eq!(n, usize::from(before), "{state}\n{text}");
+        }
     }
 }
 
@@ -603,7 +720,7 @@ fn a_held_ask_never_goes_once_its_question_changed_or_has_an_answer() {
         (
             "barred",
             vec![header("barred")],
-            "not asked: header was asked once already",
+            "not asked: header can't be asked now",
         ),
         (
             "asked elsewhere",
@@ -705,17 +822,17 @@ fn the_servers_no_is_read_by_its_code_and_an_older_ones_by_its_words() {
         (
             409,
             "a dialog or permission prompt is open there: a message would count as its answer",
-            AskEnd::Refused(Refusal::Dialog),
+            AskEnd::Untold(Refusal::Dialog),
         ),
         (
             409,
             "that session can't be asked: a dialog is open, or it was asked once already",
-            AskEnd::Refused(Refusal::Asked),
+            AskEnd::Refused(Refusal::Other),
         ),
         (
             409,
             "that session was asked already",
-            AskEnd::Refused(Refusal::Asked),
+            AskEnd::Untold(Refusal::Asked),
         ),
         (
             409,
@@ -944,17 +1061,35 @@ fn an_ask_goes_once_and_only_as_it_was_ticked() {
         *s ^= *s << 17;
         *s as usize
     };
-    let (mut went, mut said) = (0, 0);
-    for seed in 1..130u64 {
+    let (mut went, mut said, mut asked_first) = (0, 0, 0);
+    for seed in 1..120u64 {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut item = header("offered");
         let mut a = paged(able(vec![item.clone(), second()]));
         let mut t = Instant::now() + Duration::from_secs(1000);
         let mut stops = 0;
+        let mut soon: Vec<KeyCode> = Vec::new();
         let (mut given, mut asked, mut log) = (false, false, Vec::new());
         for _ in 0..60 {
             t += Duration::from_millis([60, 400, 1200, 3000][next(&mut s) % 4]);
-            let key = match next(&mut s) % 16 {
+            // Now and then what an owner does in one go: words over a tick, and clearing those that
+            // came back.
+            let ctrl_c = KeyCode::Null;
+            if soon.is_empty() && next(&mut s) % 12 == 0 {
+                soon = match next(&mut s) % 2 {
+                    0 => vec![
+                        KeyCode::Tab,
+                        KeyCode::Char(' '),
+                        KeyCode::Char('y'),
+                        KeyCode::Enter,
+                    ],
+                    _ => vec![KeyCode::Up, KeyCode::Tab, ctrl_c, KeyCode::Enter],
+                };
+                soon.reverse();
+            }
+            let picked = soon.pop();
+            let roll = picked.map_or_else(|| next(&mut s) % 18, |_| 99);
+            let key = match roll {
                 0..=2 => KeyCode::Tab,
                 3..=5 => KeyCode::Enter,
                 6 => KeyCode::Char('u'),
@@ -964,6 +1099,8 @@ fn an_ask_goes_once_and_only_as_it_was_ticked() {
                 10 => KeyCode::Esc,
                 11 => KeyCode::Char('y'),
                 12 => KeyCode::Char(' '),
+                13 => ctrl_c,
+                99 => picked.unwrap_or(ctrl_c),
                 _ => {
                     if next(&mut s) % 4 == 0 {
                         stops += 1;
@@ -980,12 +1117,27 @@ fn an_ask_goes_once_and_only_as_it_was_ticked() {
                 }
             };
             let on = a.assistant_footer(120).starts_with("enter ask");
-            key_at(&mut a, key, t);
+            if key == ctrl_c {
+                let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                a.handle_key(key, t);
+            } else {
+                key_at(&mut a, key, t);
+            }
             if !a.assistant.on_page() {
                 key_at(&mut a, KeyCode::Enter, t);
             }
             given |= key == KeyCode::Enter && on;
             log.push(format!("{key:?}"));
+            if on {
+                assert_eq!(item["ask"]["state"], "offered", "{seed}: {log:?}");
+            }
+            if on && key == KeyCode::Enter {
+                // It asks, with no y/n; or it came too soon, and says so.
+                assert!(!a.assistant.confirming(), "{seed}: {log:?}");
+                let out = a.assistant.held_text().is_some_and(|(_, t)| t.is_empty());
+                assert!(out || !status(&a).is_empty(), "{seed}: {log:?}");
+            }
+            asked_first += usize::from(a.assistant.confirming());
             for act in a.assistant_tick(t) {
                 match act {
                     Action::AssistantAsk(id) => {
@@ -1012,12 +1164,19 @@ fn an_ask_goes_once_and_only_as_it_was_ticked() {
                         said += 1;
                         assert!(!text.trim().is_empty(), "{seed}: {log:?}");
                         log.push(format!("said {id}"));
-                        a.assistant_restore(id, text, "no server".into(), false, t);
+                        let why = "the session has moved on".to_owned();
+                        match next(&mut s) % 2 {
+                            0 => a.assistant_restore(id, text, "no server".into(), false, t),
+                            _ => a.assistant_conflict(id, text, why, t),
+                        }
                     }
                     _ => {}
                 }
             }
         }
     }
-    assert!(went > 30 && said > 20, "{went} {said}");
+    assert!(
+        went > 15 && said > 20 && asked_first > 20,
+        "{went} {said} {asked_first}"
+    );
 }

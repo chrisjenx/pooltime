@@ -3464,7 +3464,7 @@ impl App {
         let more_at = out.len();
         // What had no room above.
         let facts = brief::told(&b).into_iter().skip(fit.facts);
-        let why = brief::why_line(&b, level_now).filter(|_| !fit.why);
+        let why = brief::why_shown(&b, level_now).filter(|_| !fit.why);
         let rest: Vec<(&str, String)> = facts.chain(why.map(|w| ("Why", w))).collect();
         if !rest.is_empty() {
             out.push(Line::styled(" More on this", bold));

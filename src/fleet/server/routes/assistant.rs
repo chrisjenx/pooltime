@@ -27,9 +27,9 @@ use time::OffsetDateTime;
 
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::ask::{self, Refusal};
+use crate::fleet::ask::{self, Askable, Refusal};
 use crate::fleet::proto::{
-    Command, FleetSession, ProjectSummary, ReportAnswer, Snapshot, StallKind,
+    Command, FleetSession, ProjectSummary, ReportAnswer, SessionState, Snapshot, StallKind,
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
@@ -800,8 +800,9 @@ async fn ask_session(
         Some(AskState::Barred) => {
             let why = item.ask.as_ref().and_then(|k| k.why);
             return Err(not_asked(
-                why.unwrap_or(Refusal::Asked),
-                "that session can't be asked: a dialog is open, or it was asked once already",
+                why.unwrap_or(Refusal::Other),
+                "that session can't be asked: it can't take a message now, or it was asked once \
+                 already",
             ));
         }
         Some(_) => return Err(not_asked(Refusal::Asked, "that session was asked already")),
@@ -824,10 +825,26 @@ async fn ask_session(
     if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
         return Err(not_asked(Refusal::MovedOn, "the session has moved on"));
     }
-    if !stall::takes_a_message(&s, &peek, item.stall) {
-        let said =
-            "a dialog or permission prompt is open there: a message would count as its answer";
-        return Err(barred(&state, &a, id, Refusal::Dialog, said).await);
+    // Woken by work of its own, with nothing said since. It is no dialog, and it will stop again.
+    if s.info.state == SessionState::Working && peek.question.is_none() {
+        return Err(not_asked(
+            Refusal::Working,
+            "that session is working again: ask it once it has stopped",
+        ));
+    }
+    match stall::askable(&s, &peek, item.stall) {
+        Askable::Yes => {}
+        Askable::No(Some(Refusal::Dialog)) => {
+            let said =
+                "a dialog or permission prompt is open there: a message would count as its answer";
+            return Err(barred(&state, &a, id, Refusal::Dialog, said).await);
+        }
+        Askable::No(why) => {
+            return Err(not_asked(
+                why.unwrap_or(Refusal::Other),
+                "that session can't take a message now",
+            ))
+        }
     }
     if peek.attached {
         return Err(not_asked(
@@ -3320,8 +3337,8 @@ mod tests {
             },
             Case {
                 item: owing(AskState::Barred),
-                code: "asked",
-                ..case("asked before")
+                code: "other",
+                ..case("barred, not known why")
             },
             Case {
                 item: owing(AskState::Unanswered),
@@ -3534,6 +3551,54 @@ mod tests {
         assert_eq!(ask_it(&state, third.id).await.0, StatusCode::OK);
         assert_eq!(log.lock().unwrap().len(), 2);
         agent.abort();
+    }
+
+    /// Background work wakes a session that said nothing since: it is not asked then, and can be
+    /// once it stopped again.
+    #[tokio::test]
+    async fn a_session_that_is_working_again_is_asked_once_it_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        let s1 = |s| session("s1", "default", "o/homelab", s, None);
+        report_default(&state, vec![s1(SessionState::Done)]);
+        let id = insert(&state, &owing(AskState::Offered));
+        let f = fake(&state, "m1", agent(true));
+        report_default(&state, vec![s1(SessionState::Working)]);
+        let (status, v) = ask_it(&state, id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["code"], "working", "{v}");
+        let said = v["error"].as_str().unwrap();
+        assert!(said.contains("working again"), "{said}");
+        assert!(f.replies().is_empty());
+        assert_eq!(stored(&state, id).ask, owing(AskState::Offered).ask);
+        report_default(&state, vec![s1(SessionState::Done)]);
+        let (status, v) = ask_it(&state, id).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(f.replies().len(), 1);
+        // One that failed or can't be read takes none either, and is not barred for it.
+        for (now, read) in [(SessionState::Failed, true), (SessionState::Done, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+            report_default(
+                &state,
+                vec![session("s1", "default", "o/homelab", now, None)],
+            );
+            let id = insert(&state, &owing(AskState::Offered));
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(Peek {
+                    transcript: read,
+                    ..the_peek()
+                }),
+                _ => ok(),
+            });
+            let (status, v) = ask_it(&state, id).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{v}");
+            assert_eq!(v["code"], "other", "{v}");
+            assert!(f.replies().is_empty());
+            assert_eq!(stored(&state, id).ask, owing(AskState::Offered).ask);
+        }
     }
 
     /// Two views at once: one message, and the other is told that the session was asked.

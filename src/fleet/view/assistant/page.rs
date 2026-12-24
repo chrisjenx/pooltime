@@ -1296,6 +1296,7 @@ impl App {
         // tick always is.
         let more = id < 0 || st.answer_of(id).is_some() || returned.is_some_and(|r| r.more);
         let typed = more && !st.reply().is_some_and(Reply::sends_pick);
+        let asking = st.reply().is_some_and(|r| r.asking().is_some());
         let item = match st.card_item().filter(|_| !more) {
             Some(i) => Some(i),
             None => self.say_item_of(id).cloned(),
@@ -1303,8 +1304,9 @@ impl App {
         let Some(item) = item else {
             return;
         };
-        let force = returned.is_some_and(|r| r.force);
-        let asks = self.send_asks().filter(|_| !typed);
+        // Asking the session decides nothing: no y/n.
+        let force = returned.is_some_and(|r| r.force) && !asking;
+        let asks = self.send_asks().filter(|_| !typed && !asking);
         if !force && asks.is_none() {
             self.page_hold(item, false, now);
             return;
@@ -1569,7 +1571,7 @@ impl App {
             if let Some(p) = picks {
                 match (given, several && wide) {
                     (true, _) => add(format!("{p} pick another"), 0),
-                    (_, false) if !several && r.is_some_and(|r| r.asking().is_some()) => {
+                    (_, false) if r.is_some_and(|r| r.asking().is_some()) => {
                         add(format!("{p} pick instead"), 0);
                     }
                     (_, true) => add(format!("{p} answer question {}", at + 1), 0),
@@ -2455,7 +2457,7 @@ impl App {
     pub(super) fn page_hint(&self, i: &AItem, max: usize, now_ms: u64) -> Vec<Span<'static>> {
         let grey = Style::new().fg(GREY);
         let one = |t: String| vec![Span::styled(clip(&t, max), grey)];
-        if let Some(t) = self.assistant.unsent(i.id) {
+        if let Some(t) = self.assistant.unsent(i.id, max) {
             return vec![Span::styled(clip(&t, max), Style::new().fg(AMBER))];
         }
         if self
@@ -2532,7 +2534,7 @@ impl App {
             .filter(|_| returned.is_none());
         // Answers that were not sent, where the suggestion was.
         let count = self.assistant.unsent_count(i.id);
-        let unsent = self.assistant.unsent(i.id);
+        let unsent = self.assistant.unsent(i.id, edge / 2);
         let whole = self.assistant_whole_title(i, now_ms);
         // Bold is what waits for the owner.
         let name = if self.ask_waits(i) { grey } else { bold };
@@ -2652,15 +2654,10 @@ impl App {
                 out
             }
             None => match self.assistant.not_asked(i.id) {
+                // No `y/n first`: it would read as part of why.
                 Some(said) => {
-                    let mut out = vec![Span::styled(
-                        clip(said, (edge * 2) / 3),
-                        Style::new().fg(AMBER),
-                    )];
-                    if asks {
-                        out.push(Span::styled(" · y/n first", Style::new().fg(GREY)));
-                    }
-                    out
+                    let said = clip(said, (edge * 2) / 3);
+                    vec![Span::styled(said, Style::new().fg(AMBER))]
                 }
                 None => self.page_meta(i, wide, asks, now_ms),
             },

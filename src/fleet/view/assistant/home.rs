@@ -634,7 +634,7 @@ impl App {
         let grey = Style::new().fg(GREY);
         let title = self.assistant_title(i, now_ms);
         let b = self.assistant_brief_of(i, None, now_ms);
-        let unsent = self.assistant.unsent(i.id);
+        let unsent = self.assistant.unsent(i.id, room);
         let (Rec::Say(say), None) = (&b.rec, &unsent) else {
             return vec![Span::styled(clip(&title, room), grey)];
         };

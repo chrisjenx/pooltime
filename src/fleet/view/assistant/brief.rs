@@ -915,6 +915,25 @@ pub(super) fn why_line(b: &Brief, level_now: Level) -> Option<String> {
     (!out.is_empty()).then(|| out.join(" "))
 }
 
+/// What the why of a guess starts with when its session has answered what it was asked since.
+const BEFORE: &str = "Before it answered: ";
+
+/// Whether its guess was made before its session answered.
+fn from_before(b: &Brief) -> bool {
+    let guess = b.guess || b.parts.iter().any(BriefPart::guessed);
+    guess && b.why.is_some() && b.owed.as_ref().is_some_and(|o| o.stage == Stage::Answered)
+}
+
+/// [`why_line`] as it is shown.
+pub(super) fn why_shown(b: &Brief, level_now: Level) -> Option<String> {
+    let why = why_line(b, level_now)?;
+    Some(if from_before(b) {
+        format!("{BEFORE}{why}")
+    } else {
+        why
+    })
+}
+
 /// [`why_line`] of several questions, where each says why: what it says of each, without its label,
 /// and what is about them all under the last with a suggestion. A why is why it was picked: none for
 /// a question without.
@@ -952,6 +971,9 @@ pub(super) fn why_of_parts(b: &Brief) -> Vec<String> {
         if p.pick.is_none() {
             why.clear();
         }
+    }
+    if let Some(first) = of.iter_mut().find(|w| !w.is_empty() && from_before(b)) {
+        first.insert_str(0, BEFORE);
     }
     of
 }

@@ -175,11 +175,13 @@ impl App {
         let st = &mut self.assistant;
         let id = item.id;
         let returned = st.returned.remove(&id).map(Box::new);
+        // What is asked for is no answer: there is nothing to send it past.
+        let asks = words.reply.asking().is_some();
+        let force = force && !asks;
+        let sent = |a: &Answered| matches!(a.way, Way::Sent { .. });
         let more = id < 0
             || returned.as_ref().is_some_and(|r| r.more)
-            || st
-                .answer_of(id)
-                .is_some_and(|a| matches!(a.way, Way::Sent { .. }));
+            || st.answer_of(id).is_some_and(sent);
         let before = st
             .answered
             .iter()

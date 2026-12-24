@@ -2374,8 +2374,9 @@ those missing from a stall it holds for you, the assistant can ask the session f
   question named; what only an earlier look found missing still holds the item, and is yours to ask for.
 - Once per question: not again until you have written in that session yourself, by the command neither.
 - Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
-  are driving or have open in a terminal, and never when the session has moved on. The command is refused there too,
-  and an item refused for a dialog, or because the session was asked before, is no longer offered.
+  are driving or have open in a terminal, and never when the session has moved on or is working again. The command is
+  refused there too. An item refused for a dialog, or because the session was asked before, is no longer offered; after
+  any other refusal it still is.
 
 The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
@@ -2406,13 +2407,21 @@ it stands, and you can answer at any time:
 |---|---|---|
 | `I'd do  Ask the session for a picture first` | `I'd ask for a picture` | it can be asked |
 | `Asked  for a picture, 3m ago` | `asked for a picture`, all in grey | it is at work on that: no decision for now, counted `· 1 asked` and listed last when the page is opened again |
-| `Asked  for a picture: the session answered` | `the session answered` | in amber; `o` opens it. The guess is back |
+| `Asked  for a picture: the session answered, look first` | `the session answered` | in amber; `o` opens it. The guess is back, but it was made before that: its `Why` starts with `Before it answered:` |
 | `Asked  for a picture 22m ago: no answer` | `asked, no answer` | 15 minutes went by. The guess is back |
-| `Missing  a picture` | `missing a picture` | it can't be asked; the card's Notes say why (`Not asked`). The guess is there |
+| `Missing  a picture` | `missing a picture` | it can't be asked: it can't take a message now (a dialog is open there), or it was asked once already; the card's Notes say which where that is known (`Not asked`). The guess is there |
 
-When the server refuses, the decision's title says why in amber until you leave the page: `not asked: header has a dialog
-open`, `… was asked once already`, `… has moved on`, `the assistant is off for header`, `you have header open`,
-`can't reach header`. After the last two it can be asked again. One nobody confirmed reads as asked until the server says
+A decision you ticked it for and left says `ask for a picture: enter not pressed yet` (`no enter yet` in a narrow window).
+When the server refuses, the decision's title says why in amber until you leave the page:
+
+| `not asked: …` | Can be asked again |
+|---|---|
+| `header has a dialog open`, `header was asked once already` | no: it reads `Missing` from then on |
+| `header is working again` | yes, once it has stopped |
+| `you have header open`, `the assistant is off for header`, `can't reach header`, `can't reach the fleet server`, `something else is on its way to header`, `header can't be asked now` | yes, once that is over |
+| `header has moved on` | yes, if its question still lacks something |
+
+One nobody confirmed reads as asked until the server says
 otherwise. What a decision tells you to look at first goes before all this. A fleet server too old to ask shows `Missing`.
 
 A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's

@@ -242,7 +242,7 @@ impl App {
             // All of what goes out can be read before it does.
             most: if shown.asked { usize::MAX } else { SAY_MOST },
         };
-        let mut why = brief::why_line(b, self.assistant_level_of(i))
+        let mut why = brief::why_shown(b, self.assistant_level_of(i))
             .filter(|_| f.fit.why && !several && !shown.asked);
         let owed_at = out.len();
         if let Some(o) = &b.owed {

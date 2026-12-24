@@ -275,7 +275,11 @@ impl Reply {
     }
 
     /// What of it is sent, and what is not: the words of questions that are gone.
+    /// An ask under words of the owner's is not sent, so it is done with.
     pub fn split(mut self) -> (Reply, Option<Reply>) {
+        if self.asking().is_none() {
+            self.ask = None;
+        }
         let kept = self.of.split_off(self.asked().len());
         let rest = (!kept.is_empty()).then(|| {
             let mut r = Reply::new((*self.item).clone(), &[]);
@@ -400,9 +404,20 @@ impl State {
             .map(Reply::count)
     }
 
-    /// The same as its row says it.
-    pub(super) fn unsent(&self, id: i64) -> Option<String> {
+    /// The same as its row says it, in `max` characters where it has a shorter way to.
+    pub(super) fn unsent(&self, id: i64, max: usize) -> Option<String> {
         let c = self.unsent_count(id)?;
+        let asks = self.replies.get(&id).is_some_and(|r| r.asking().is_some());
+        if asks {
+            // Nothing failed: it is only ticked.
+            let whole = format!("{c}: enter not pressed yet");
+            let fits = whole.chars().count() <= max;
+            return Some(if fits {
+                whole
+            } else {
+                format!("{c}: no enter yet")
+            });
+        }
         Some(match self.returned.get(&id) {
             // It may have arrived: that is what is said.
             Some(r) if r.unconfirmed => r.said(),
@@ -560,6 +575,7 @@ impl App {
             *r.item = i;
         }
         self.assistant.put_back(id, r);
+        self.asks_fit();
         self.reply_fit(now);
         true
     }
@@ -760,14 +776,15 @@ impl App {
         false
     }
 
-    /// An answer for `id` was cleared: with none left, those that came back are given up too.
+    /// An answer for `id` was cleared: with none left (an ask is none), those that came back are
+    /// given up too.
     fn reply_less(&mut self, id: i64) {
         self.note_asks();
         if self
             .assistant
             .replies
             .get(&id)
-            .is_some_and(|r| r.answers() == 0)
+            .is_some_and(|r| r.answers() == 0 || r.asking().is_some())
         {
             self.assistant.returned.remove(&id);
         }
