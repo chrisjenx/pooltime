@@ -34,6 +34,17 @@ pub struct SessionNow {
     pub pinned: bool,
 }
 
+impl SessionNow {
+    /// Finished long enough that its owner isn't likely back in a moment, and not pinned. The
+    /// one test of a session being over, for what it started under its id and under others.
+    pub fn over(&self, now_ms: u64) -> bool {
+        !self.pinned
+            && self
+                .done_at_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) >= DONE_FOR_MS)
+    }
+}
+
 /// The sessions as the last complete listing had them, terminal ones too.
 #[derive(Clone, Debug, Default)]
 pub struct Sessions {
@@ -87,6 +98,10 @@ impl Reaper {
         now: Instant,
         now_ms: u64,
     ) -> Plan {
+        // A look that failed: nothing to go by, and nothing to forget.
+        if procs.is_empty() {
+            return Plan::default();
+        }
         let ids: HashSet<Id> = procs.iter().map(id).collect();
         self.still.retain(|i, _| ids.contains(i));
         self.asked.retain(|i| ids.contains(i));
@@ -188,21 +203,16 @@ fn left(p: &Proc, attached: bool, sessions: &Sessions, now_ms: u64) -> Verdict {
     let Some(session) = &p.what.session else {
         return Verdict::Spare("no session known");
     };
-    let Some(s) = sessions.listed.get(session) else {
-        return match sessions.gone.contains(session) {
-            // Its session goes by another id now.
-            _ if attached => Verdict::Spare("a session still runs it"),
-            true => Verdict::Stop("its session is gone"),
-            false => Verdict::Spare("its session may still be here"),
-        };
-    };
-    match s.done_at_ms {
-        None => Verdict::Spare("its session isn't finished"),
-        Some(_) if s.pinned => Verdict::Spare("its session is pinned"),
-        Some(at) if now_ms.saturating_sub(at) < DONE_FOR_MS => {
-            Verdict::Spare("its session finished less than an hour ago")
-        }
-        Some(_) => Verdict::Stop("its session finished over an hour ago"),
+    if attached {
+        return Verdict::Spare("a session still runs it");
+    }
+    match sessions.listed.get(session) {
+        None if sessions.gone.contains(session) => Verdict::Stop("its session is gone"),
+        None => Verdict::Spare("its session may still be here"),
+        Some(s) if s.over(now_ms) => Verdict::Stop("its session finished over an hour ago"),
+        Some(s) if s.done_at_ms.is_none() => Verdict::Spare("its session isn't finished"),
+        Some(s) if s.pinned => Verdict::Spare("its session is pinned"),
+        Some(_) => Verdict::Spare("its session finished less than an hour ago"),
     }
 }
 

@@ -61,24 +61,29 @@ pub struct What {
 /// Whether `argv` is a filter given no file: it reads its input to the end, so without one it
 /// waits for ever. Anything not surely that says no.
 fn waits_for_input(base: &str, argv: &[&str]) -> bool {
-    let operands = argv.iter().skip(1).filter(|a| !a.starts_with('-')).count();
-    let recursive = argv
-        .iter()
-        .skip(1)
-        .any(|a| *a == "--files" || a.starts_with("--recursive") || is_short_flag(a, 'r'));
+    let args = argv.get(1..).unwrap_or_default();
+    let operands = args.iter().filter(|a| !a.starts_with('-')).count();
+    // `-n` and its like, joined ones (`-rn`) letter by letter.
+    let short = |flags: &str| {
+        args.iter().any(|a| {
+            a.strip_prefix('-')
+                .is_some_and(|f| !f.starts_with('-') && f.contains(|c| flags.contains(c)))
+        })
+    };
+    let long = |flags: &[&str]| args.iter().any(|a| flags.iter().any(|f| a.starts_with(f)));
     match base {
-        "cat" | "head" | "tail" | "cut" | "sort" | "uniq" | "wc" | "tr" => {
-            // `tail -f` and a value apart from its flag (`head -n 5`) are left alone.
-            operands == 0 && !argv.iter().any(|a| is_short_flag(a, 'f') && base == "tail")
+        // A value apart from its flag (`head -n 5`) counts as a file: left alone.
+        "cat" | "head" | "cut" | "sort" | "uniq" | "wc" | "tr" => operands == 0,
+        "tail" => operands == 0 && !short("fF") && !long(&["--follow", "--retry"]),
+        // One operand is the pattern, unless a flag holds that or where to look.
+        "grep" | "rg" => {
+            operands == 1
+                && !short("efrR")
+                && !long(&["--regexp", "--file", "--recursive", "--dereference"])
         }
-        "grep" | "rg" | "jq" => operands == 1 && !recursive,
+        "jq" => operands == 1 && !short("fn") && !long(&["--from-file", "--null-input"]),
         _ => false,
     }
-}
-
-fn is_short_flag(arg: &str, flag: char) -> bool {
-    arg.strip_prefix('-')
-        .is_some_and(|f| !f.starts_with('-') && f.to_lowercase().contains(flag))
 }
 
 /// A program's name as it may be reported: short, and nothing that could be an argument.

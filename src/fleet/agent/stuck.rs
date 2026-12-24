@@ -12,6 +12,10 @@ use super::usage::Proc;
 /// How long a command must have done next to nothing. A polling loop does a little each round,
 /// so it isn't asked to be quite still ([`BUSY`]).
 pub const QUIET_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long after a message that didn't get through the next try waits.
+const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+/// Programs named in a message.
+const MAX_NAMED: usize = 5;
 /// The share of one core from which a command counts as working.
 const BUSY: f64 = 0.01;
 /// Programs that wait for good reason: a tunnel or a shell on another machine.
@@ -24,8 +28,8 @@ type Id = (u32, u64);
 pub struct Running {
     pub session: String,
     pub profile: String,
-    /// The programs of the session that listen on a port: servers, meant to stay.
-    pub servers: Vec<String>,
+    /// It waits for its owner: a message now would start a turn over the open question.
+    pub asks: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,17 +37,26 @@ pub struct Stuck {
     pub id: Id,
     pub session: String,
     pub profile: String,
+    /// The session's Claude Code process, which is found by it whatever id it goes by now.
+    pub claude_pid: u32,
     pub age: Duration,
     /// What runs in it now, by program name.
     pub runs: Vec<String>,
+    /// Every process of the command.
+    pub pids: Vec<u32>,
 }
 
 impl Stuck {
     /// The words the session gets. Names and numbers only, so nothing needs escaping.
     pub fn text(&self) -> String {
-        let runs = match self.runs.is_empty() {
+        let more = match self.runs.len() > MAX_NAMED {
+            true => ", …",
+            false => "",
+        };
+        let named = self.runs[..self.runs.len().min(MAX_NAMED)].join(", ");
+        let runs = match named.is_empty() {
             true => String::new(),
-            false => format!(" It now runs: {}.", self.runs.join(", ")),
+            false => format!(" It now runs: {named}{more}."),
         };
         let pid = self.id.0;
         format!(
@@ -65,6 +78,8 @@ pub struct Watch {
     /// When each command was last seen working, and the processor time it had used by then.
     worked: HashMap<Id, (Instant, u64)>,
     told: HashSet<Id>,
+    /// When a message that didn't get through is tried again.
+    retry: HashMap<Id, Instant>,
     /// Keeps `told` over a restart: the agent updates itself more often than a command ends.
     file: Option<PathBuf>,
 }
@@ -91,7 +106,12 @@ impl Watch {
         now: Instant,
         now_ms: u64,
     ) -> Vec<Stuck> {
+        // A look that failed says nothing, and must not make this forget what it told.
+        if procs.is_empty() {
+            return Vec::new();
+        }
         let ids: HashSet<Id> = procs.iter().map(id).collect();
+        self.retry.retain(|i, _| ids.contains(i));
         self.worked.retain(|i, _| ids.contains(i));
         self.told.retain(|i| ids.contains(i));
         let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
@@ -107,8 +127,10 @@ impl Watch {
             }
             let owner = std::iter::successors(by_pid.get(&p.ppid), |q| by_pid.get(&q.ppid))
                 .take(32)
-                .find_map(|q| sessions.get(&q.pid));
-            let Some(owner) = owner else { continue };
+                .find_map(|q| Some((q.pid, sessions.get(&q.pid)?)));
+            let Some((claude_pid, owner)) = owner else {
+                continue;
+            };
             let under = under(p, &children);
             let cpu: u64 = under.iter().map(|q| q.cpu_ns + q.child_ns).sum();
             let (since, had) = self.worked.entry(id(p)).or_insert((now, cpu));
@@ -118,7 +140,8 @@ impl Watch {
                 (*since, *had) = (now, cpu);
                 continue;
             }
-            if quiet < QUIET_FOR || self.told.contains(&id(p)) {
+            let later = self.retry.get(&id(p)).is_some_and(|at| now < *at);
+            if quiet < QUIET_FOR || owner.asks || later || self.told.contains(&id(p)) {
                 continue;
             }
             let mut runs: Vec<String> = under[1..]
@@ -128,24 +151,47 @@ impl Watch {
                 .collect();
             runs.sort_unstable();
             runs.dedup();
-            let meant = |r: &String| MEANT.contains(&r.as_str()) || owner.servers.contains(r);
-            if runs.iter().any(meant) {
+            if runs.iter().any(|r| MEANT.contains(&r.as_str())) {
                 continue;
             }
             out.push(Stuck {
                 id: id(p),
                 session: owner.session.clone(),
                 profile: owner.profile.clone(),
+                claude_pid,
                 age: Duration::from_millis(now_ms.saturating_sub(p.started_ms)),
                 runs,
+                pids: under.iter().map(|q| q.pid).collect(),
             });
         }
         out
     }
 
-    /// Notes that a command's session was told, so it isn't again.
-    pub fn told(&mut self, id: Id) {
-        self.told.insert(id);
+    /// A command that turned out to serve a port: looked at anew in [`QUIET_FOR`].
+    pub fn serves(&mut self, id: Id, now: Instant) {
+        if let Some((since, _)) = self.worked.get_mut(&id) {
+            *since = now;
+        }
+    }
+
+    /// Notes a command as told, before the message goes: one that may have arrived is never
+    /// sent again. `false` when it was already.
+    pub fn claim(&mut self, id: Id) -> bool {
+        let new = self.told.insert(id);
+        if new {
+            self.save();
+        }
+        new
+    }
+
+    /// The message surely didn't arrive: tried again after [`RETRY_AFTER`].
+    pub fn not_sent(&mut self, id: Id, now: Instant) {
+        self.told.remove(&id);
+        self.retry.insert(id, now + RETRY_AFTER);
+        self.save();
+    }
+
+    fn save(&self) {
         let Some(file) = &self.file else { return };
         let saved = serde_json::to_vec(&self.told)
             .map_err(std::io::Error::other)

@@ -443,6 +443,7 @@ fn only_a_filter_with_no_file_waits_for_input() {
         what(&argv).waits_for_input
     };
     for l in [
+        "/usr/bin/grep -nE x",
         "/bin/cat",
         "/usr/bin/head -14",
         "/usr/bin/cut -c1-500",
@@ -460,6 +461,10 @@ fn only_a_filter_with_no_file_waits_for_input() {
         "/usr/bin/grep x a",
         "/usr/bin/grep -rn x",
         "/o/rg --files",
+        "/usr/bin/grep -m1 -eREADY ./fifo",
+        "/usr/bin/grep --regexp=READY ./fifo",
+        "/usr/bin/grep -fpatterns ./fifo",
+        "/usr/bin/tail --follow=name",
         "/bin/sleep",
         "/o/node",
         "/usr/bin/head -n 5",

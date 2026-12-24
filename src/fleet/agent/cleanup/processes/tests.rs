@@ -65,6 +65,15 @@ fn an_emulator_goes_once_its_session_is_gone_or_long_done() {
 }
 
 #[test]
+fn a_session_is_over_an_hour_after_it_finished_unless_pinned() {
+    let at = |done_at_ms, pinned| SessionNow { done_at_ms, pinned }.over(NOW);
+    assert!(at(Some(NOW - HOUR), false));
+    assert!(!at(Some(NOW - HOUR + 1), false));
+    assert!(!at(Some(NOW - 9 * HOUR), true));
+    assert!(!at(None, false));
+}
+
+#[test]
 fn what_may_serve_others_stays_whoever_started_it() {
     let kinds = [
         "gradle daemon",
@@ -104,6 +113,10 @@ fn an_emulator_with_a_window_or_under_a_live_session_stays() {
         proc(11, 10, "zsh", ""),
         proc(12, 11, "emulator", "gone"),
     ];
+    // Its own Claude Code still holds it (an MCP server's browser), finished or not.
+    let mut own = held.to_vec();
+    own[2].what.session = Some("done".into());
+    assert_eq!(plan(&own), []);
     assert_eq!(plan(&[window.clone()]), []);
     assert_eq!(plan(&held), []);
     assert_eq!(

@@ -19,11 +19,11 @@ fn proc(pid: u32, ppid: u32, kind: &str) -> Proc {
     }
 }
 
-fn sessions(servers: &[&str]) -> HashMap<u32, Running> {
+fn sessions(asks: bool) -> HashMap<u32, Running> {
     let running = Running {
         session: "s1".into(),
         profile: "mine".into(),
-        servers: servers.iter().map(|s| (*s).into()).collect(),
+        asks,
     };
     [(10, running)].into()
 }
@@ -40,7 +40,7 @@ fn follow(w: &mut Watch, t0: Instant, procs: &[Proc], minutes: u32, ms_per_min: 
     let mut procs = procs.to_vec();
     let mut last = Vec::new();
     for m in 0..=minutes {
-        last = w.look(&procs, &sessions(&["node"]), t0 + MIN * m, NOW);
+        last = w.look(&procs, &sessions(false), t0 + MIN * m, NOW);
         procs[1].child_ns += ms_per_min * 1_000_000;
     }
     last
@@ -65,7 +65,13 @@ fn a_command_that_does_nothing_for_two_hours_is_told_once() {
         "{text}"
     );
     assert!(text.contains("It now runs: gh, sleep."), "{text}");
-    w.told(got[0].id);
+    assert_eq!(
+        (got[0].claude_pid, got[0].pids.as_slice()),
+        (10, &[20, 21, 22][..])
+    );
+    assert!(w.claim(got[0].id));
+    // A second sender finds it taken.
+    assert!(!w.claim(got[0].id));
     assert_eq!(follow(&mut w, t0, &procs, 300, 0), []);
 }
 
@@ -80,11 +86,9 @@ fn a_slow_poll_is_stuck_and_a_build_is_not() {
 }
 
 #[test]
-fn tunnels_servers_and_commands_of_no_session_are_left_alone() {
+fn tunnels_and_commands_of_no_session_are_left_alone() {
     let quiet = |procs: &[Proc]| follow(&mut Watch::default(), Instant::now(), procs, 200, 0);
     assert_eq!(quiet(&command(&["ssh"])), []);
-    // It listens on a port.
-    assert_eq!(quiet(&command(&["node"])), []);
     let mut other = command(&["sleep"]);
     other[0].pid = 11;
     other[1].ppid = 11;
@@ -107,7 +111,7 @@ fn a_subshell_is_part_of_its_command() {
 #[test]
 fn what_was_told_outlasts_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    Watch::load(dir.path()).told((20, 1));
+    assert!(Watch::load(dir.path()).claim((20, 1)));
     let procs = command(&["sleep"]);
     let mut w = Watch::load(dir.path());
     assert_eq!(follow(&mut w, Instant::now(), &procs, 200, 0), []);
@@ -115,4 +119,62 @@ fn what_was_told_outlasts_a_restart() {
     let mut later = procs.clone();
     later[1].start_id = 2;
     assert_eq!(follow(&mut w, Instant::now(), &later, 200, 0).len(), 1);
+}
+
+#[test]
+fn a_message_that_did_not_arrive_waits_before_the_next_try() {
+    let mut w = Watch::default();
+    let t0 = Instant::now();
+    let procs = command(&["sleep"]);
+    let found = follow(&mut w, t0, &procs, 120, 0);
+    assert!(w.claim(found[0].id));
+    let look = |w: &mut Watch, min: u32| w.look(&procs, &sessions(false), t0 + MIN * min, NOW);
+    w.not_sent(found[0].id, t0 + MIN * 120);
+    assert_eq!(look(&mut w, 121), []);
+    assert_eq!(look(&mut w, 149), []);
+    assert_eq!(look(&mut w, 150).len(), 1);
+}
+
+#[test]
+fn a_session_with_a_question_open_is_not_disturbed() {
+    let mut w = Watch::default();
+    let t0 = Instant::now();
+    let procs = command(&["sleep"]);
+    w.look(&procs, &sessions(true), t0, NOW);
+    assert_eq!(w.look(&procs, &sessions(true), t0 + MIN * 130, NOW), []);
+    // Answered: told now, the wait having counted.
+    assert_eq!(
+        w.look(&procs, &sessions(false), t0 + MIN * 131, NOW).len(),
+        1
+    );
+}
+
+#[test]
+fn a_server_is_looked_at_anew_later() {
+    let mut w = Watch::default();
+    let t0 = Instant::now();
+    let procs = command(&["node"]);
+    let found = follow(&mut w, t0, &procs, 120, 0);
+    w.serves(found[0].id, t0 + MIN * 120);
+    assert_eq!(w.look(&procs, &sessions(false), t0 + MIN * 200, NOW), []);
+}
+
+#[test]
+fn a_look_that_found_nothing_forgets_nothing() {
+    let mut w = Watch::default();
+    assert!(w.claim((20, 1)));
+    w.look(&[], &sessions(false), Instant::now(), NOW);
+    assert!(!w.claim((20, 1)));
+}
+
+#[test]
+fn a_message_names_a_few_programs() {
+    let mut procs = command(&["a", "b", "c", "d", "e", "f", "g"]);
+    procs[1].what.wrapper = true;
+    let got = follow(&mut Watch::default(), Instant::now(), &procs, 120, 0);
+    assert!(
+        got[0].text().contains("runs: a, b, c, d, e, …."),
+        "{}",
+        got[0].text()
+    );
 }

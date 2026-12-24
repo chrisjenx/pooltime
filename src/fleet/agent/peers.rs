@@ -1556,6 +1556,18 @@ fn failure_reason(e: &RelayError) -> String {
     }
 }
 
+/// How [`PeerManager::deliver`]'s error begins when the line may have been written all the same.
+const UNCONFIRMED: &str = "delivery unconfirmed";
+
+/// Why [`PeerManager::tell`] can't say the message arrived.
+#[derive(Debug, PartialEq)]
+pub enum TellError {
+    /// It didn't, so it can be sent again.
+    NotSent(String),
+    /// It may have: never send it again.
+    MayHaveArrived(String),
+}
+
 /// Why a stand-in's `deliver` didn't succeed.
 #[derive(Debug)]
 enum DeliverError {
@@ -1976,26 +1988,47 @@ impl PeerManager {
         r
     }
 
-    /// Writes `text` to a local session as a message from pooltime itself: marked as one from
-    /// another session, so it neither speaks for the user nor notifies them.
+    /// Writes `text` to the local session whose Claude Code process is `pid`, as a message from
+    /// pooltime itself: marked as one from another session, so it neither speaks for the user nor
+    /// notifies them. By the process, as a session's id changes with `/clear`.
     pub async fn tell(
         &self,
         profile: &str,
-        session: &str,
+        pid: u32,
         machine: &str,
         text: &str,
-    ) -> anyhow::Result<()> {
-        self.deliver(&PeerDeliverArgs {
+    ) -> Result<(), TellError> {
+        let not_sent = |e: &str| TellError::NotSent(e.to_owned());
+        let Some(p) = self.profile(profile) else {
+            return Err(not_sent("that profile is not served with peers on here"));
+        };
+        let settings = p.sessions_dir.with_file_name("settings.json");
+        if !super::peer_settings::accepts(&settings) {
+            return Err(not_sent(
+                "that profile holds messages for its owner to accept",
+            ));
+        }
+        let live = read_live(&p.sessions_dir, &self.standin_pids(), &local_proc_start);
+        let Some(target) = live.into_iter().find(|l| l.pid == pid) else {
+            return Err(not_sent("session is not running"));
+        };
+        let args = PeerDeliverArgs {
             profile: profile.to_owned(),
-            to_session: session.to_owned(),
+            to_session: target.session_id,
             from_machine: machine.to_owned(),
             from_session: "pooltime-notices".to_owned(),
             from_name: "pooltime".to_owned(),
             hop: 1,
             // The stand-in it goes through fills in its own socket.
             line: line::notice(Path::new("/pooltime"), "pooltime", "bypass", text),
+        };
+        self.deliver(&args).await.map_err(|e| {
+            let e = format!("{e:#}");
+            match e.starts_with(UNCONFIRMED) {
+                true => TellError::MayHaveArrived(e),
+                false => TellError::NotSent(e),
+            }
         })
-        .await
     }
 
     async fn deliver_locked(
@@ -2033,7 +2066,7 @@ impl PeerManager {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(seen, Instant::now());
-                bail!("delivery unconfirmed: {e}; it may still arrive");
+                bail!("{UNCONFIRMED}: {e}; it may still arrive");
             }
         }
         self.seen
@@ -4277,6 +4310,30 @@ mod tests {
         );
         m.deliver(&b).await.unwrap();
         assert_eq!(fake.delivered.lock().unwrap().len(), 2);
+    }
+
+    /// A message from pooltime finds the session by its process, whatever id it goes by, and
+    /// says whether it may be sent again.
+    #[tokio::test(start_paused = true)]
+    async fn pooltime_tells_a_session_by_its_process() {
+        let tmp = Tmp::new();
+        let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let m = manager(&tmp, &["default"], fake.clone());
+        let me = std::process::id();
+        put_real_entry(&tmp.0.join("default/sessions"), &tmp, me, "id-after-clear");
+        let tell = |pid| m.tell("default", pid, "mini-1", "a command seems stuck");
+        // The profile would hold it for its owner to accept.
+        assert!(matches!(tell(me).await, Err(TellError::NotSent(_))));
+        let settings = tmp.0.join("default/settings.json");
+        std::fs::write(settings, r#"{"crossSessionInbound":"accept"}"#).unwrap();
+        assert_eq!(tell(me).await, Ok(()));
+        let sent = fake.delivered.lock().unwrap().last().unwrap().1.clone();
+        let content = content_of(&sent);
+        assert!(content.contains("a command seems stuck"), "{content}");
+        assert!(content.contains("pooltime"), "{content}");
+        assert!(matches!(tell(1).await, Err(TellError::NotSent(_))));
+        fake.mute.store(true, Ordering::SeqCst);
+        assert!(matches!(tell(me).await, Err(TellError::MayHaveArrived(_))));
     }
 
     #[tokio::test(start_paused = true)]
