@@ -2972,7 +2972,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let got = dir.path().join("got");
         let script = format!(
-            "stty raw -echo; echo READY; head -c {} > {got}; echo DONE; \
+            "stty raw -echo; echo READY; dd bs=1 count={} of={got} 2>/dev/null; echo DONE; \
              (sleep 0.3; kill $$) & cat >> {got}",
             want.len(),
             got = got.display()
