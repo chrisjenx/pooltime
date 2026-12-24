@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.66.0](https://github.com/chrisjenx/pooltime/compare/v1.65.0...v1.66.0) (2026-12-24)
+
+
+### Features
+
+* **fleet:** pinned sessions keep one order across machines, the same in every view ([#391](https://github.com/chrisjenx/pooltime/issues/391)) ([936784b](https://github.com/chrisjenx/pooltime/commit/936784bf2b6a76d9db41e8bea8f33d002e6ca1a3))
+* **view:** a plain click opens a link in a remote session, in your own browser ([#392](https://github.com/chrisjenx/pooltime/issues/392)) ([e3b8eb4](https://github.com/chrisjenx/pooltime/commit/e3b8eb4a3d3168540e2859593eab0788477b86c8))
+
+
+### Bug Fixes
+
+* **view:** an image pasted into a remote session arrives from any network, and a failed paste says why ([#390](https://github.com/chrisjenx/pooltime/issues/390)) ([aa9be06](https://github.com/chrisjenx/pooltime/commit/aa9be06e1314d872d6863493ebdd9f27c55c7d49))
+
 ## [1.65.0](https://github.com/chrisjenx/pooltime/compare/v1.64.0...v1.65.0) (2026-12-24)
 
 
