@@ -154,12 +154,14 @@ pub fn move_to(order: &[String], rows: &[FleetSession], id: &str, to: usize) -> 
     let me = now.remove(from);
     now.insert(to, me);
     let mut new: Vec<String> = now.iter().map(|s| s.info.session_id.clone()).collect();
-    // Those not listed now (their machine is offline) keep their place after the one before them.
-    for (i, gone) in order.iter().enumerate() {
+    // Those not listed now (their machine is offline) keep their place after the one before them,
+    // the one that moves aside.
+    let stay: Vec<&String> = order.iter().filter(|o| *o != id).collect();
+    for (i, &gone) in stay.iter().enumerate() {
         if new.contains(gone) {
             continue;
         }
-        let before = i.checked_sub(1).map(|b| &order[b]);
+        let before = i.checked_sub(1).map(|b| stay[b]);
         let at = before.and_then(|b| new.iter().position(|n| n == b));
         new.insert(at.map_or(0, |a| a + 1), gone.clone());
     }
@@ -300,6 +302,8 @@ mod tests {
         let order = ids(&["o0", "a1", "o1", "o2", "a2"]);
         let m = move_to(&order, &rows, "a2", 0).unwrap();
         assert_eq!(m.order, ["o0", "a2", "a1", "o1", "o2"]);
+        let m = move_to(&order, &rows, "a1", 1).unwrap();
+        assert_eq!(m.order, ["o0", "o1", "o2", "a2", "a1"]);
     }
 
     #[test]
