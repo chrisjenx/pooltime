@@ -102,6 +102,7 @@ impl App {
     }
 
     /// The decision `i` with its brief `b`. `right`: what goes at the right of its title.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn decision_block(
         &self,
         i: &AItem,
@@ -110,6 +111,7 @@ impl App {
         card: Option<&Card>,
         right: Vec<Span<'static>>,
         f: &Frame,
+        now_ms: u64,
     ) -> CardLines {
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let grey = Style::new().fg(GREY);
@@ -242,6 +244,11 @@ impl App {
         };
         let mut why = brief::why_line(b, self.assistant_level_of(i))
             .filter(|_| f.fit.why && !several && !shown.asked);
+        let owed_at = out.len();
+        if let Some(o) = &b.owed {
+            self.owed_line(&mut out, o, &shown, f, now_ms);
+        }
+        let owed_at = (owed_at, out.len());
         if several && shown.reply.several() {
             let whys = if f.fit.why && !shown.waiting {
                 brief::why_of_parts(b)
@@ -278,6 +285,9 @@ impl App {
             if shown.writing || shown.asked || shown.waiting {
                 out.keep = Some((from, out.len()));
             }
+        }
+        if shown.reply.asking().is_some() && !shown.writing {
+            out.keep = Some(owed_at);
         }
         parts::gone_lines(&mut out, &shown.reply, shown.writing, &place);
         if let Some(c) = self.assistant.compose.as_ref().filter(|c| c.id == i.id) {
@@ -377,7 +387,7 @@ impl App {
             None if b.guess => Style::new(),
             None => bold,
         };
-        if mine.is_none() {
+        if mine.is_none() && !matches!(b.rec, Rec::Ask(_)) {
             // It is none of the answers, or no reply at all: a line of its own above them.
             let (head, words, style) = match &b.rec {
                 Rec::Say(t) => (b.says(), format!("\"{}\"", option_label(t)), said),
@@ -449,7 +459,7 @@ impl App {
                 _ if own || shown.waiting => (grey, grey),
                 Some(p) if p == n => (bold, bold),
                 // Another can still be picked.
-                _ if one.is_some() && !shown.asked => (lavender, grey),
+                _ if (one.is_some() || r.asking().is_some()) && !shown.asked => (lavender, grey),
                 _ if one.is_some() => (grey, grey),
                 _ if on => (lavender, said),
                 _ => (lavender, Style::new()),
@@ -680,7 +690,7 @@ pub(super) fn without_options(text: &str) -> &str {
 }
 
 /// `text` wrapped at `width`, narrower when that would leave a single word on the last line.
-fn wrap_even(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap_even(text: &str, width: usize) -> Vec<String> {
     let alone = |l: &[String]| l.len() > 1 && l.last().is_some_and(|l| !l.trim().contains(' '));
     let whole = wrap(text, width);
     if !alone(&whole) {

@@ -96,6 +96,11 @@ enum Msg {
     AssistantSent {
         id: i64,
     },
+    /// What came of asking an item's session for what its question lacks.
+    AssistantAsked {
+        id: i64,
+        end: assistant::AskEnd,
+    },
     /// An answer did not go through, or (`unconfirmed`) nobody can say whether it did: the
     /// words go back to their decision, with why.
     AssistantRestore {
@@ -727,6 +732,7 @@ fn ui_turns(
                 });
             }
             a @ (Action::AssistantAnswer { .. }
+            | Action::AssistantAsk(_)
             | Action::AssistantSay { .. }
             | Action::AssistantSettle { .. }) => {
                 answers.extend(send_answer(rt, client, tx, a));
@@ -964,6 +970,13 @@ fn send_answer(
                 Err(e) => answer_failed(id, text, true, &e),
             };
             let _ = tx.send(msg);
+        }),
+        Action::AssistantAsk(id) => rt.spawn(async move {
+            let end = match c.assistant_ask(id).await {
+                Ok(_) => assistant::AskEnd::Asked,
+                Err(e) => assistant::ask_failed(&e),
+            };
+            let _ = tx.send(Msg::AssistantAsked { id, end });
         }),
         Action::AssistantSettle { id, text } => rt.spawn(async move {
             let item = c.assistant_item(id).await.ok();
@@ -1378,6 +1391,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 app.assistant_setting_failed(&scope, level, care);
             }
             Msg::AssistantSent { id } => app.assistant_sent(id, now),
+            Msg::AssistantAsked { id, end } => app.assistant_asked(id, end, now),
             Msg::AssistantRestore {
                 id,
                 text,

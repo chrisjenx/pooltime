@@ -6,6 +6,7 @@
 use pooltime_plugin::{Peek, ToolStatus};
 
 use super::asks::{mention, named, Asks, Unit};
+use super::first::{Owed, Stage};
 use super::{
     asked, has_question, is_draft, one_line, plain_reason, plural, sent_and_open, sentence,
     stall_label, strip_question, AItem, Habit, Open, NOT_KEPT, SENT_KINDS,
@@ -39,13 +40,16 @@ pub(super) enum Rec {
     NoLean(String),
     /// It asks several things: each has its own ([`Brief::parts`]).
     Parts,
+    /// Ask the session for what it lacks first, or it was asked and is at work on that
+    /// ([`Brief::owed`]): what is recommended without that.
+    Ask(Box<Rec>),
 }
 
 impl Rec {
     /// The words after "I'd do" (none for a reply).
     pub(super) fn words(&self) -> Option<String> {
         Some(match self {
-            Rec::Say(_) | Rec::Parts => return None,
+            Rec::Say(_) | Rec::Parts | Rec::Ask(_) => return None,
             Rec::TakeOff => "Take it off the list.".to_owned(),
             Rec::Open => "Open the session and answer there.".to_owned(),
             Rec::Leave(w) => (*w).to_owned(),
@@ -56,7 +60,15 @@ impl Rec {
 
     /// Whether `tab` acts on it (on one of several questions: [`Brief::acts`]).
     fn acts(&self) -> bool {
-        !matches!(self, Rec::NoLean(_) | Rec::Parts)
+        !matches!(self, Rec::NoLean(_) | Rec::Parts | Rec::Ask(_))
+    }
+
+    /// What is recommended where the session is not asked first.
+    pub(super) fn under(&self) -> &Rec {
+        match self {
+            Rec::Ask(r) => r,
+            r => r,
+        }
     }
 }
 
@@ -112,12 +124,20 @@ pub(super) struct Brief {
     pub parts: Vec<BriefPart>,
     /// What to look at before answering.
     pub look_first: Option<String>,
+    /// What the session owes the owner before they decide, and whether it was asked for it.
+    pub owed: Option<Owed>,
 }
 
 impl Brief {
+    /// Whether asking the session first is what is suggested.
+    pub(super) fn offers(&self) -> bool {
+        (self.owed.as_ref()).is_some_and(|o| o.stage == Stage::Offered)
+    }
+
     /// Whether `tab` acts here: on question `at`, where it asks several.
     pub(super) fn acts(&self, at: usize) -> bool {
         match self.rec {
+            _ if self.offers() => true,
             Rec::Parts => self.parts.get(at).is_some_and(|p| p.pick.is_some()),
             _ => self.rec.acts(),
         }
@@ -287,6 +307,7 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
         topic: None,
         parts: Vec::new(),
         look_first: None,
+        owed: None,
     };
     if let Rec::Say(s) = &b.rec {
         b.rule_say = Some(s.clone());

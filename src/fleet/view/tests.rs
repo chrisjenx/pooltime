@@ -6289,6 +6289,7 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        mod first;
         mod footer;
         mod line;
         mod random;

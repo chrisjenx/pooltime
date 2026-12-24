@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 use super::asks::Asks;
 use super::block::{first_clause, needs_line, without_options, Fit, Frame};
 use super::brief::{Brief, Rec};
+use super::first::{asking_words, Stage};
 use super::home::{
     clip, decisions, ends, first_sentence, project_name, real_risk, Drawn, Has, Key, WIDE,
 };
@@ -87,6 +88,12 @@ pub(super) struct Page {
     /// Lines of a decision taller than the screen that are scrolled off; `None` until the owner
     /// scrolls: what the keys act on is in sight then.
     scroll: Option<usize>,
+}
+
+impl Page {
+    pub(super) fn item_mut(&mut self, id: i64) -> Option<&mut AItem> {
+        self.items.get_mut(&id)
+    }
 }
 
 /// How a decision of the page stands.
@@ -205,12 +212,15 @@ impl App {
     }
 
     /// The decisions of `h` as a page opens with them: an answer ready first, then those with a
-    /// guess, then the rest, and last what is to be left alone; in each the longest waiting first.
+    /// guess, then the rest, then what is to be left alone, and last what its session was asked about
+    /// first; in each the longest waiting first.
     pub(super) fn assistant_page_order<'a>(&self, h: &Has<'a>, now_ms: u64) -> Vec<&'a AItem> {
         let mut all = h.decisions.clone();
         all.sort_by_cached_key(|i| {
-            let b = self.assistant_brief_of(i, None, now_ms);
+            // Asking first doesn't move it, before or after: only while its session is at that.
+            let b = self.assistant_brief_alone(i, None, now_ms);
             let at = match (self.assistant_leaves(i), b.ready(), b.guesses()) {
+                _ if self.ask_waits(i) => 4,
                 (true, ..) => 3,
                 (_, true, _) => 0,
                 (_, _, true) => 1,
@@ -328,6 +338,7 @@ impl App {
         let key = self.page_key_of();
         let st = &mut self.assistant;
         st.hurry();
+        st.asks_read();
         st.page = None;
         st.card = None;
         st.stop_writing();
@@ -353,6 +364,46 @@ impl App {
             return;
         };
         let before = p.order.len();
+        let p_cursor = p.cursor.clone();
+        // A session that was asked first and asks again: its new question has the old one's place.
+        let open = |id: &i64| {
+            let lists = ov
+                .iter()
+                .flat_map(|ov| ov.needs_you.iter().chain(&ov.to_check));
+            lists.clone().any(|i| i.id == *id && i.resolution.is_none())
+        };
+        // Nothing of the owner's is at the old one.
+        let kept = |id: &i64| {
+            let busy = st.field.is_some() || st.confirm.is_some() || st.compose.is_some();
+            let on = p_cursor == Some(Sel::Item(*id));
+            (on && (busy || st.card.as_ref().is_some_and(|c| c.full)))
+                || st.answered.iter().any(|a| a.item.id == *id)
+                || st.returned.contains_key(id)
+                || st.replies.get(id).is_some_and(Reply::has_words)
+                || st.off.contains_key(id)
+                || p.off.contains(id)
+        };
+        let mut again: Vec<(i64, i64)> = Vec::new();
+        for i in listed.iter().filter(|i| !p.order.contains(&i.id)) {
+            let old = p.order.iter().find(|id| {
+                let was = p.items.get(id);
+                let asked = |was: &AItem| was.ask.as_ref().is_some_and(|a| a.at.is_some());
+                was.is_some_and(|w| w.session_id == i.session_id && asked(w))
+                    && !again.iter().any(|(o, _)| o == *id)
+                    && !open(id)
+                    && !kept(id)
+            });
+            again.extend(old.map(|old| (*old, i.id)));
+        }
+        let mut follow = None;
+        for (old, new) in again {
+            for id in p.order.iter_mut().filter(|id| **id == old) {
+                *id = new;
+            }
+            if p.cursor == Some(Sel::Item(old)) {
+                follow = Some(Sel::Item(new));
+            }
+        }
         for i in listed {
             if !p.order.contains(&i.id) {
                 p.order.push(i.id);
@@ -369,6 +420,14 @@ impl App {
                 p.items.insert(i.id, i.clone());
             }
         }
+        if follow.is_some() {
+            // Where the cursor was, it is another question: keys wait, as after a move of its own.
+            self.page_land(follow, Some(now));
+            self.page_displaced(now);
+        }
+        let Some(p) = self.assistant.page.as_ref() else {
+            return;
+        };
         let came: Vec<i64> = p.order.iter().skip(before).copied().collect();
         let cursor = p.cursor.clone();
         let mut gone = cursor
@@ -421,11 +480,24 @@ impl App {
     fn page_open_ids(&self) -> Vec<i64> {
         let ids = self.assistant.page.iter().flat_map(|p| p.order.clone());
         ids.filter(|id| match self.page_stand(*id) {
-            Stand::Open => true,
-            Stand::Returned => self
+            // Not one whose session was asked first and is at work on that.
+            Stand::Open | Stand::Returned => self
                 .assistant
                 .listed(*id)
-                .is_some_and(|i| i.resolution.is_none()),
+                .is_some_and(|i| i.resolution.is_none() && !self.ask_waits(i)),
+            _ => false,
+        })
+        .collect()
+    }
+
+    /// The page's decisions whose session was asked first and has not come back, or is being asked.
+    fn page_asked_ids(&self) -> Vec<i64> {
+        let ids = self.assistant.page.iter().flat_map(|p| p.order.clone());
+        ids.filter(|id| match self.page_stand(*id) {
+            Stand::Answered(a) => a.words.reply.asking().is_some(),
+            Stand::Open | Stand::Returned => {
+                (self.assistant.listed(*id)).is_some_and(|i| self.ask_waits(i))
+            }
             _ => false,
         })
         .collect()
@@ -579,7 +651,10 @@ impl App {
             if now
                 .as_ref()
                 .is_some_and(|t| t.is_empty() || Some(t) == as_sent)
-                && st.replies.get(&id).is_some_and(|r| r.kept().is_empty())
+                && st
+                    .replies
+                    .get(&id)
+                    .is_some_and(|r| r.kept().is_empty() && r.ask.is_none())
             {
                 st.replies.remove(&id);
             }
@@ -688,7 +763,9 @@ impl App {
             .find(|x| !self.assistant.returned.contains_key(x))
             .or_else(|| round.next())
             .copied()
-            .or(id.filter(|_| at.is_some()));
+            .or(id.filter(|_| at.is_some()))
+            // On a page where every session was asked: one of those.
+            .or_else(|| self.page_asked_ids().first().copied());
         self.page_land(next.map(Sel::Item), Some(now));
         if id.is_some() {
             self.page_moved_on(now);
@@ -984,7 +1061,10 @@ impl App {
     fn page_no_write(&self) -> &'static str {
         match self.assistant.card.as_ref().map(|c| self.page_stand(c.id)) {
             Some(Stand::Answered(a)) if matches!(a.way, Way::Held { .. }) => {
-                "u takes the answer back first"
+                match a.words.reply.asking() {
+                    Some(_) => "u takes the ask back first",
+                    None => "u takes the answer back first",
+                }
             }
             Some(Stand::Answered(a)) if a.way == Way::Sending => "the answer is on its way",
             Some(Stand::Answered(_)) => "answered: space says more",
@@ -1010,6 +1090,7 @@ impl App {
                 self.page_land(Some(sel), None);
                 // Every answer at its question, as it was.
                 self.assistant.put_back(id, a.words.reply);
+                self.asks_fit();
                 self.reply_fit(now);
             }
             return Action::None;
@@ -1071,19 +1152,23 @@ impl App {
             return Action::None;
         }
         let waiting = self.assistant.waiting(id).is_some();
+        let offers = self.card_brief().is_some_and(|(_, b)| b.offers());
         match self.page_stand(id) {
             Stand::Open | Stand::Theirs => {}
             Stand::Returned if waiting => {
                 self.take_up(id, now);
                 return Action::None;
             }
-            Stand::Returned if self.page_can_agree() => {}
+            Stand::Returned if offers || self.page_can_agree() => {}
             _ => return Action::None,
         }
         // What isn't a reply is done at once.
-        let acts = self
-            .card_brief()
-            .is_some_and(|(_, b)| !matches!(b.rec, Rec::Say(_) | Rec::NoLean(_) | Rec::Parts));
+        let acts = self.card_brief().is_some_and(|(_, b)| {
+            !matches!(
+                b.rec,
+                Rec::Say(_) | Rec::NoLean(_) | Rec::Parts | Rec::Ask(_)
+            )
+        });
         if acts && self.page_guarded(now) {
             return Action::None;
         }
@@ -1285,6 +1370,8 @@ impl App {
             _ => false,
         };
         let at = match self.part_marked() {
+            // One tick for all of it.
+            Some(_) if b.offers() => st.answers().is_none().then_some(0),
             Some((at, _)) => at,
             None => st.answers().is_none().then_some(0),
         };
@@ -1383,7 +1470,12 @@ impl App {
                     add("space say more", 0);
                 }
                 if wide || !live {
-                    add("o session", if given { 6 } else { 4 });
+                    // On its line where the session answered.
+                    let answered =
+                        |b: &Brief| (b.owed.as_ref()).is_some_and(|o| o.stage == Stage::Answered);
+                    if !live || !self.card_brief().is_some_and(|(_, b)| answered(&b)) {
+                        add("o session", if given { 6 } else { 4 });
+                    }
                 }
                 if holding {
                     add("u take back", 0);
@@ -1477,6 +1569,9 @@ impl App {
             if let Some(p) = picks {
                 match (given, several && wide) {
                     (true, _) => add(format!("{p} pick another"), 0),
+                    (_, false) if !several && r.is_some_and(|r| r.asking().is_some()) => {
+                        add(format!("{p} pick instead"), 0);
+                    }
                     (_, true) => add(format!("{p} answer question {}", at + 1), 0),
                     _ => add(format!("{p} pick"), 0),
                 }
@@ -1498,6 +1593,7 @@ impl App {
         let left = st.reply().map(Reply::left).unwrap_or_default();
         let back = st.here().is_some_and(|id| st.returned.contains_key(&id));
         match left[..] {
+            _ if st.reply().is_some_and(|r| r.asking().is_some()) => "enter ask".into(),
             [] if back => "enter send again".into(),
             [] => "enter send".into(),
             [n] => format!("enter send without question {}", n + 1),
@@ -1790,10 +1886,16 @@ impl App {
         let wide = width >= WIDE;
         let edge = width.saturating_sub(1);
         let open = self.page_open_ids();
-        let answered = p
-            .order
-            .iter()
+        let asked = self.page_asked_ids().len();
+        let out = (p.order.iter())
             .filter(|id| matches!(self.page_stand(**id), Stand::Answered(_)))
+            .count();
+        // An ask that is held or on its way is off the list, but no answer.
+        let answered = (p.order.iter())
+            .filter(|id| match self.page_stand(**id) {
+                Stand::Answered(a) => a.words.reply.asking().is_none(),
+                _ => false,
+            })
             .count();
         let name = project_name(&p.project);
         let mut left = Vec::new();
@@ -1802,17 +1904,17 @@ impl App {
         let leaves = leaves.filter(|i| self.assistant_leaves(i)).count();
         let needs = open.len() - leaves;
         if needs > 0 {
-            let mut n = if !wide && answered > 0 {
+            let mut n = if !wide && out > 0 {
                 needs.to_string()
             } else {
                 decisions(needs)
             };
-            if answered > 0 {
+            if out > 0 {
                 n.push_str(" left");
             }
             left.extend([sep(), Span::styled(n, amber)]);
         } else {
-            let t = if answered > 0 {
+            let t = if out > 0 {
                 "nothing left"
             } else {
                 "nothing needs you"
@@ -1821,7 +1923,7 @@ impl App {
         }
         if answered > 0 {
             left.push(Span::styled(format!(" · {answered} answered"), grey));
-        } else {
+        } else if out == 0 {
             let (ready, guesses) = self.assistant_answers(
                 open.iter().filter_map(|id| self.assistant.listed(*id)),
                 now_ms,
@@ -1841,6 +1943,9 @@ impl App {
         }
         if leaves > 0 {
             left.push(Span::styled(format!(" · {leaves} to leave"), grey));
+        }
+        if asked > 0 {
+            left.push(Span::styled(format!(" · {asked} asked"), grey));
         }
         let new = open.iter().filter(|id| p.came.contains(id)).count();
         if new > 0 {
@@ -2009,6 +2114,27 @@ impl App {
             let stand = self.page_stand(*id);
             let is_open = matches!(stand, Stand::Open | Stand::Returned);
             let mut block = match stand {
+                Stand::Answered(a) if a.words.reply.asking().is_some() => {
+                    let (tail, back) = self.answer_tail(a, width < WIDE, now);
+                    let what = a.words.reply.asking().unwrap_or_default();
+                    let mut rest = vec![Span::styled(
+                        format!("{} · {tail}", asking_words(what)),
+                        grey,
+                    )];
+                    if back {
+                        let key = if width < WIDE {
+                            " undo"
+                        } else {
+                            " take it back"
+                        };
+                        rest.extend([
+                            Span::styled(" · ", grey),
+                            Span::styled("u", lavender),
+                            Span::styled(key, grey),
+                        ]);
+                    }
+                    line(rest)
+                }
                 Stand::Answered(a) => {
                     let (tail, back) = self.answer_tail(a, width < WIDE, now);
                     let key = if width < WIDE {
@@ -2342,6 +2468,10 @@ impl App {
         }
         let card = self.assistant.page.as_ref().and_then(|p| p.read.get(&i.id));
         let b = self.assistant_brief_of(i, card, now_ms);
+        if let Some(o) = &b.owed {
+            let h = self.owed_hint(o);
+            return vec![Span::styled(clip(&h.content, max), h.style)];
+        }
         match &b.rec {
             Rec::Say(t) if b.guess => {
                 let words = first_sentence(&option_label(t)).0;
@@ -2362,7 +2492,7 @@ impl App {
             Rec::TakeOff => one("I'd take it off the list".into()),
             Rec::Leave(_) => one("I'd leave it".into()),
             Rec::Keep => one("check what I said".into()),
-            Rec::NoLean(_) => {
+            Rec::NoLean(_) | Rec::Ask(_) => {
                 let open = self.assistant_open_of(i);
                 let peek = card.and_then(|c| c.peek.as_ref());
                 let none = if b.look_first.is_some() {
@@ -2396,10 +2526,16 @@ impl App {
         let amber = Style::new().fg(AMBER);
         let returned = self.assistant.returned.get(&i.id);
         let back = returned.map(|r| r.said());
+        let not_asked = self
+            .assistant
+            .not_asked(i.id)
+            .filter(|_| returned.is_none());
         // Answers that were not sent, where the suggestion was.
         let count = self.assistant.unsent_count(i.id);
         let unsent = self.assistant.unsent(i.id);
         let whole = self.assistant_whole_title(i, now_ms);
+        // Bold is what waits for the owner.
+        let name = if self.ask_waits(i) { grey } else { bold };
         let row = |title: &str, right: Vec<Span<'static>>| {
             let room = edge.saturating_sub(w(&right) + 4);
             // The rest of a sentence that stands for a topic follows, where all of it fits.
@@ -2408,18 +2544,18 @@ impl App {
             let left = match rest.filter(|_| whole.chars().count() <= room) {
                 Some(rest) => vec![
                     Span::raw("  "),
-                    Span::styled(short.to_owned(), bold),
+                    Span::styled(short.to_owned(), name),
                     Span::styled(rest.to_owned(), grey),
                 ],
-                None => vec![Span::raw("  "), Span::styled(clip(title, room), bold)],
+                None => vec![Span::raw("  "), Span::styled(clip(title, room), name)],
             };
             ends(left, right, edge)
         };
         let b = self.assistant_brief_of(i, None, now_ms);
         // A brief from before topics is named after what it needs: once is enough here.
-        if form > 0 || (b.topic.is_none() && back.is_none()) {
+        if form > 0 || (b.topic.is_none() && back.is_none() && not_asked.is_none()) {
             let when = waited(i, now_ms);
-            let right = match unsent {
+            let right = match unsent.or(not_asked.map(str::to_owned)) {
                 Some(t) => vec![
                     Span::styled(clip(&t, edge / 2), amber),
                     Span::styled(format!(" · {when}"), grey),
@@ -2460,7 +2596,7 @@ impl App {
             out.push(row(title, right));
             return out;
         }
-        let right = match back {
+        let right = match back.or(not_asked.map(str::to_owned)) {
             Some(t) => vec![Span::styled(clip(&t, edge / 2), amber)],
             None => self.page_meta(i, true, false, now_ms),
         };
@@ -2515,7 +2651,19 @@ impl App {
                 }
                 out
             }
-            None => self.page_meta(i, wide, asks, now_ms),
+            None => match self.assistant.not_asked(i.id) {
+                Some(said) => {
+                    let mut out = vec![Span::styled(
+                        clip(said, (edge * 2) / 3),
+                        Style::new().fg(AMBER),
+                    )];
+                    if asks {
+                        out.push(Span::styled(" · y/n first", Style::new().fg(GREY)));
+                    }
+                    out
+                }
+                None => self.page_meta(i, wide, asks, now_ms),
+            },
         };
         let frame = Frame {
             lead: Span::styled("❯ ", Style::new().fg(LAVENDER)),
@@ -2525,7 +2673,7 @@ impl App {
             fit,
             full: false,
         };
-        self.decision_block(i, title, &b, card, right, &frame)
+        self.decision_block(i, title, &b, card, right, &frame, now_ms)
     }
 
     /// Beside the page on a wide screen: what the open decision's session said, and the last
