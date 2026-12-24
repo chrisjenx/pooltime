@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.65.0](https://github.com/chrisjenx/pooltime/compare/v1.64.0...v1.65.0) (2026-12-24)
+
+
+### Features
+
+* **fleet:** simulators belong to sessions, and sessions are told to share them ([#387](https://github.com/chrisjenx/pooltime/issues/387)) ([87278c3](https://github.com/chrisjenx/pooltime/commit/87278c3e9f484b93e857aae02fc6a73b0e65d657))
+
 ## [1.64.0](https://github.com/chrisjenx/pooltime/compare/v1.63.0...v1.64.0) (2026-12-24)
 
 
