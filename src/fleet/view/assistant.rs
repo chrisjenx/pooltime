@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 mod asks;
 mod block;
 mod brief;
+mod first;
 mod home;
 mod line;
 mod page;
@@ -38,6 +39,8 @@ use crate::fleet::server::assistant::stall::waiting_sentence;
 use asks::Asks;
 use block::{Fit, Frame};
 use brief::{Brief, BriefIn, Rec};
+use first::Ended;
+pub use first::{ask_failed, AskEnd};
 pub use home::Drawn;
 use home::Key;
 use page::{Page, Section};
@@ -209,6 +212,9 @@ pub struct AAsk {
     pub state: String,
     #[serde(default)]
     pub at: Option<u64>,
+    /// Why it is `barred` (a newer server).
+    #[serde(default, deserialize_with = "crate::fleet::ask::known_why")]
+    pub why: Option<crate::fleet::ask::Refusal>,
 }
 
 /// What the owner did with the last like items: same profile, project, kind of stall and
@@ -573,6 +579,8 @@ pub struct State {
     /// The answers that did not go through, by item: kept until sent again or cleared, also
     /// after the page is left.
     returned: BTreeMap<i64, Returned>,
+    /// What came of asking a session first, by item, until the lists show it.
+    ended: BTreeMap<i64, Ended>,
     /// Answers to ask the server about: nobody confirmed them.
     settle: Vec<(i64, String)>,
     /// How many answers the owner gave in each project since the view opened, and when first.
@@ -805,6 +813,7 @@ impl State {
     /// not sent stay with their decisions.
     pub fn leave(&mut self) {
         self.hurry();
+        self.asks_read();
         self.page = None;
         self.hover = None;
         self.picker = None;
@@ -981,7 +990,7 @@ fn picks(i: &AItem, peek: Option<&Peek>, open: Option<&Open>) -> (Vec<String>, S
 /// that says no more than that (`Wait …`, or its title) is not one: `tab` is.
 fn with_rec(mut list: Vec<String>, source: Source, b: Option<&Brief>) -> Vec<String> {
     if let (Some(b), true) = (b, source != Source::Options) {
-        if matches!(b.rec, Rec::Leave(_)) {
+        if matches!(b.rec.under(), Rec::Leave(_)) {
             let bare = |t: &str| answer_key(t).trim_end_matches('.').to_owned();
             let title = b.topic.as_deref().map(bare);
             list.retain(|a| {
@@ -993,12 +1002,10 @@ fn with_rec(mut list: Vec<String>, source: Source, b: Option<&Brief>) -> Vec<Str
             });
         }
     }
-    let Some(Brief {
-        rec: Rec::Say(r),
-        rule_say,
-        ..
-    }) = b
-    else {
+    let Some(Brief { rec, rule_say, .. }) = b else {
+        return list;
+    };
+    let Rec::Say(r) = rec.under() else {
         return list;
     };
     let key = answer_key(r);
@@ -1825,6 +1832,13 @@ impl App {
     /// The brief of item `i`: on its card (`card`) with what the session's peek and transcript
     /// say, else (a row) from the item and the snapshot alone.
     fn assistant_brief_of(&self, i: &AItem, card: Option<&Card>, now_ms: u64) -> Brief {
+        let mut b = self.assistant_brief_alone(i, card, now_ms);
+        self.lay_owed(i, &mut b);
+        b
+    }
+
+    /// The same as if its session owed nothing.
+    fn assistant_brief_alone(&self, i: &AItem, card: Option<&Card>, now_ms: u64) -> Brief {
         let open = self.assistant_open_of(i);
         let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
         let said = card.and_then(|c| card_said(c, i, peek));
@@ -2051,6 +2065,7 @@ impl App {
         }
         st.fetched = Some((f.version, f.profile, f.projects.is_some()));
         st.overview = Some(f.overview);
+        st.show_asks(f.seq);
         if let Some(projects) = f.projects {
             st.fetched_projects = projects;
         }
@@ -2058,6 +2073,7 @@ impl App {
         st.show_sent();
         st.off.retain(|_, asked| f.seq <= *asked);
         self.assistant_answers_seen(f.seq);
+        self.asks_fit();
         self.assistant_fix();
         self.reply_fit(Instant::now());
     }
@@ -2164,7 +2180,7 @@ impl App {
             (None, ProfileFilter::All, Some(b)) => b.needs_you as usize,
             (ov, ..) => (ov.iter())
                 .flat_map(|ov| self.assistant_items(&ov.needs_you))
-                .filter(|i| !self.assistant_leaves(i))
+                .filter(|i| !self.assistant_leaves(i) && !self.ask_waits(i))
                 .count(),
         };
         (needs, handled)
@@ -2187,7 +2203,7 @@ impl App {
         let ov = self.assistant.overview.as_ref()?;
         if super::model::group_of(&s.info) != super::model::Group::NeedsInput {
             let mine = ov.needs_you.iter().find(|i| i.session_id == *id);
-            if let Some(i) = mine.filter(|i| !self.assistant_leaves(i)) {
+            if let Some(i) = mine.filter(|i| !self.assistant_leaves(i) && !self.ask_waits(i)) {
                 let open = Open::of(s);
                 return Some((
                     format!("needs you: {}", row_parts(i, Some(&open), None).0),
@@ -2502,6 +2518,9 @@ impl App {
             self.set_status("just opened: press again", false, now);
             return Action::None;
         }
+        if self.card_brief().is_some_and(|(_, b)| b.offers()) {
+            return self.tick_ask(now);
+        }
         if let Some(a) = self.part_agree(now) {
             return a;
         }
@@ -2514,7 +2533,7 @@ impl App {
         match b.rec {
             Rec::Say(text) => {
                 if let Some(r) = self.reply_mut() {
-                    r.of[0].pick = Some(text);
+                    r.pick(0, text);
                 }
                 self.note_asks();
                 self.part_in_sight();
@@ -2529,7 +2548,7 @@ impl App {
                 self.set_status("left as it is", false, now);
                 Action::None
             }
-            Rec::NoLean(_) | Rec::Parts => {
+            Rec::NoLean(_) | Rec::Parts | Rec::Ask(_) => {
                 let picks = self.page_pick_keys().map(|p| format!("{p} pick · "));
                 let picks = picks.unwrap_or_default();
                 let text = format!("no suggestion here: {picks}space write");
@@ -2558,7 +2577,7 @@ impl App {
                 self.set_status(text, false, now);
                 return Some(Action::None);
             }
-            r.of[0].pick = Some(answer);
+            r.pick(0, answer);
             self.note_asks();
             self.part_in_sight();
             return Some(Action::None);
@@ -3349,7 +3368,7 @@ impl App {
                 fit,
                 full: true,
             };
-            block = self.decision_block(&i, &title, &b, Some(card), right.clone(), &frame);
+            block = self.decision_block(&i, &title, &b, Some(card), right.clone(), &frame, now_ms);
             if at + block.len() <= rows {
                 break;
             }
@@ -3445,7 +3464,7 @@ impl App {
         let more_at = out.len();
         // What had no room above.
         let facts = brief::told(&b).into_iter().skip(fit.facts);
-        let why = brief::why_line(&b, level_now).filter(|_| !fit.why);
+        let why = brief::why_shown(&b, level_now).filter(|_| !fit.why);
         let rest: Vec<(&str, String)> = facts.chain(why.map(|w| ("Why", w))).collect();
         if !rest.is_empty() {
             out.push(Line::styled(" More on this", bold));
@@ -3511,6 +3530,10 @@ impl App {
                     notes.push(("Yours", sentence(&why)));
                 }
             }
+            let barred = b.owed.as_ref().filter(|o| o.stage == first::Stage::Barred);
+            if let Some(o) = barred {
+                notes.push(("Not asked", first::why_barred(o.why).to_owned()));
+            }
             if let Some(rests) = brief::rests_on(&b, i.confidence.as_deref()) {
                 notes.push(("How sure", rests));
             }
@@ -3571,6 +3594,11 @@ impl App {
             Some(said) => {
                 title = "Recent";
                 for l in said {
+                    if let Some(m) = crate::fleet::ask::asked_for(&l.text) {
+                        let text = format!("asked for {}", crate::fleet::ask::listed(&m));
+                        rows.push((l.at, "assistant", text, false));
+                        continue;
+                    }
                     let who = match l.who {
                         Who::You => "you",
                         Who::Session => "session",
@@ -4619,6 +4647,7 @@ mod tests {
                 missing: vec![Missing::Picture, Missing::Tested],
                 state,
                 at,
+                why: None,
             });
             let i: AItem = serde_json::from_value(serde_json::to_value(i).unwrap()).unwrap();
             let ov = Overview {
@@ -4631,18 +4660,18 @@ mod tests {
         };
         assert_eq!(
             line(AskState::Offered, None),
-            "I'd ask for a picture and proof it was tested first: \
+            "I'd ask for a picture and proof of testing first: \
              pooltime view assistant ask 7"
         );
         assert_eq!(
             line(AskState::Waiting, Some(60_000)),
-            "asked the session for a picture and proof it was tested 3m ago"
+            "asked the session for a picture and proof of testing 3m ago"
         );
         assert!(line(AskState::Unanswered, Some(60_000)).ends_with("3m ago: no answer yet"));
         assert!(line(AskState::Answered, Some(60_000)).starts_with("the session answered"));
         assert_eq!(
             line(AskState::Barred, None),
-            "it still lacks a picture and proof it was tested"
+            "it still lacks a picture and proof of testing"
         );
         // A state or a name of a newer server.
         let i: AItem = serde_json::from_value(json!({"id": 1, "level": "safe", "care": "normal",

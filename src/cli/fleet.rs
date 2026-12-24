@@ -878,6 +878,7 @@ mod tests {
                 status: reqwest::StatusCode::from_u16(status).unwrap(),
                 retry_after: None,
                 message: "no".into(),
+                code: None,
             }
             .into()
         };

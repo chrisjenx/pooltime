@@ -78,6 +78,10 @@ pub(super) struct Has<'a> {
     pub decisions: Vec<&'a AItem>,
     /// How many of them need nothing: the assistant would leave them.
     pub leaves: usize,
+    /// Those of them whose session was asked for something first and is at work on that.
+    pub asked: HashSet<i64>,
+    /// How many more are being asked now: held, or on their way.
+    pub asking: usize,
     pub to_check: Vec<&'a AItem>,
     pub handled: Vec<&'a AItem>,
     pub sessions: Vec<&'a FleetSession>,
@@ -104,7 +108,12 @@ pub(super) struct Tally {
 impl Has<'_> {
     /// How many decisions there are to make.
     pub fn needs(&self) -> usize {
-        self.decisions.len() - self.leaves
+        self.decisions.len() - self.leaves - self.asked.len()
+    }
+
+    /// How many wait for their session, not for the owner.
+    pub fn asks(&self) -> usize {
+        self.asked.len() + self.asking
     }
 
     pub fn tally(&self) -> Tally {
@@ -114,7 +123,7 @@ impl Has<'_> {
             let asks = self
                 .decisions
                 .iter()
-                .any(|i| i.session_id == s.info.session_id);
+                .any(|i| i.session_id == s.info.session_id && !self.asked.contains(&i.id));
             if !asks && needs_input(&s.info) && self.answered.contains(s.info.session_id.as_str()) {
                 t.unpicked += 1;
                 continue;
@@ -275,6 +284,10 @@ impl App {
             let h = out.entry(key(i)).or_default();
             h.decisions.push(i);
             h.leaves += usize::from(self.assistant_leaves(i));
+            if self.ask_waits(i) {
+                h.asked.insert(i.id);
+                h.answered.insert(i.session_id.as_str());
+            }
         }
         if let Some(ov) = &self.assistant.overview {
             for i in self.assistant_items(&ov.to_check) {
@@ -301,6 +314,7 @@ impl App {
         for a in &self.assistant.answered {
             if let Some(h) = out.get_mut(&key(&a.item)) {
                 h.answered.insert(a.item.session_id.as_str());
+                h.asking += usize::from(a.words.reply.asking().is_some());
             }
         }
         for r in self.assistant.returned.values() {
@@ -484,6 +498,12 @@ impl App {
                 out.push(Span::styled(t, grey));
             }
         }
+        if h.asks() > 0 {
+            let t = format!(" · {} asked", h.asks());
+            if used(&out) + t.chars().count() <= room {
+                out.push(Span::styled(t, grey));
+            }
+        }
         if !h.to_check.is_empty() {
             let t = format!(" · {} to check", h.to_check.len());
             if h.failing().is_none() || used(&out) + t.chars().count() <= room {
@@ -497,7 +517,10 @@ impl App {
     fn home_quiet(&self, key: &Key, h: &Has) -> String {
         let listed = [(h.leaves, "leave"), (h.to_check.len(), "check")];
         let listed = listed.iter().filter(|(n, _)| *n > 0);
-        let listed: Vec<String> = listed.map(|(n, to)| format!("{n} to {to}")).collect();
+        let asked = (h.asks() > 0).then(|| format!("{} asked", h.asks()));
+        let listed: Vec<String> = (asked.into_iter())
+            .chain(listed.map(|(n, to)| format!("{n} to {to}")))
+            .collect();
         if !listed.is_empty() {
             return listed.join(" · ");
         }
@@ -611,7 +634,7 @@ impl App {
         let grey = Style::new().fg(GREY);
         let title = self.assistant_title(i, now_ms);
         let b = self.assistant_brief_of(i, None, now_ms);
-        let unsent = self.assistant.unsent(i.id);
+        let unsent = self.assistant.unsent(i.id, room);
         let (Rec::Say(say), None) = (&b.rec, &unsent) else {
             return vec![Span::styled(clip(&title, room), grey)];
         };

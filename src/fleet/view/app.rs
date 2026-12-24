@@ -144,6 +144,8 @@ pub enum Action {
         text: String,
         force: bool,
     },
+    /// Have the session of an item asked for what its question lacks, before it is answered.
+    AssistantAsk(i64),
     /// Set (not clear) a level or a care of a project or session.
     AssistantSetting {
         scope: Scope,

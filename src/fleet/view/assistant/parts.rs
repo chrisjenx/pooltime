@@ -119,7 +119,7 @@ impl App {
             self.set_status(text, false, now);
             return Some(Action::None);
         }
-        r.of[at].pick = Some(option);
+        r.pick(at, option);
         r.key = Some((key, now + SAME_KEY));
         r.shut = None;
         r.go_on();
@@ -260,6 +260,7 @@ pub(super) fn part_lines(
         if on && !r.given(n) && !own && p.pick.is_some() {
             key.extend([Span::styled("tab", lavender), Span::styled(" agree", grey)]);
         } else if on
+            && !b.offers()
             && !r.given(n)
             && [&p.ask, &p.label]
                 .iter()
@@ -325,6 +326,9 @@ pub(super) fn part_lines(
                 Some(_) if ticked => (bold, bold),
                 Some(_) if on && !own => (lavender, grey),
                 _ if own || picked.is_some() => (grey, grey),
+                None if on && r.asking().is_some() => (lavender, grey),
+                // The ask is for all of them.
+                None if r.asking().is_some() => (grey, grey),
                 None if on => (lavender, Style::new()),
                 _ => (grey, Style::new()),
             };

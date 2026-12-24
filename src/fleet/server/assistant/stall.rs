@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use pooltime_plugin::{Peek, ToolStatus};
 use sha2::{Digest, Sha256};
 
+use crate::fleet::ask::{Askable, Refusal};
 use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, StallKind};
 use crate::fleet::server::push::watch::needs_input;
 
@@ -214,6 +215,25 @@ pub fn takes_a_message(s: &FleetSession, peek: &Peek, stall: StallKind) -> bool 
         && !is_permission(Some(needs))
         // How Claude Code puts an open dialog.
         && !needs.trim_start().starts_with("answer:")
+}
+
+/// [`takes_a_message`], with an open dialog named as why not.
+pub fn askable(s: &FleetSession, peek: &Peek, stall: StallKind) -> Askable {
+    if takes_a_message(s, peek, stall) {
+        return Askable::Yes;
+    }
+    let needs = s.info.needs.as_deref().unwrap_or_default();
+    let running = peek
+        .tools
+        .last()
+        .is_some_and(|t| t.status == ToolStatus::Running);
+    let waits = matches!(s.info.state, SessionState::Blocked | SessionState::Done);
+    let dialog = stall == StallKind::Permission
+        || (waits && running)
+        || peek.question.is_some()
+        || is_permission(Some(needs))
+        || needs.trim_start().starts_with("answer:");
+    Askable::No(dialog.then_some(Refusal::Dialog))
 }
 
 /// The question sentences in the session's own text that are addressed to the owner. A question
@@ -659,6 +679,13 @@ mod tests {
         ] {
             let got = takes_a_message(&s, &p, stall);
             assert_eq!(got, takes, "{:?} {p:?} {stall:?}", s.info);
+            // Only an open dialog is called one.
+            let other = s.info.state == Working || !p.transcript;
+            let want = match takes {
+                true => Askable::Yes,
+                false => Askable::No((!other).then_some(Refusal::Dialog)),
+            };
+            assert_eq!(askable(&s, &p, stall), want, "{:?} {p:?} {stall:?}", s.info);
         }
     }
 

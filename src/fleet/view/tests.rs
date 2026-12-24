@@ -3388,6 +3388,7 @@ mod assistant {
             status: reqwest::StatusCode::from_u16(status).unwrap(),
             retry_after: None,
             message: message.into(),
+            code: None,
         }
         .into()
     }
@@ -6288,6 +6289,7 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        mod first;
         mod footer;
         mod line;
         mod random;

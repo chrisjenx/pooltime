@@ -19,6 +19,8 @@ pub struct Refused {
     pub retry_after: Option<Duration>,
     /// What to say about it.
     pub message: String,
+    /// The server's word for why, when it gave one.
+    pub code: Option<String>,
 }
 
 impl Refused {
@@ -28,6 +30,7 @@ impl Refused {
             status: resp.status(),
             retry_after: retry_after(resp.headers()),
             message,
+            code: None,
         }
     }
 }
@@ -85,6 +88,7 @@ pub(crate) fn refusal(status: u16, retry_after: Option<u64>) -> anyhow::Error {
         status: StatusCode::from_u16(status).unwrap(),
         retry_after: retry_after.map(Duration::from_secs),
         message: format!("server answered {status}"),
+        code: None,
     }
     .into()
 }

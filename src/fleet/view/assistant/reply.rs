@@ -10,6 +10,7 @@ use super::sends::{Way, Words};
 use super::{
     answer_key, item_peek, AItem, App, Field, Sel, State, AGREE_AFTER, OWN_MOVE_FOR, REPEAT_GAP,
 };
+use crate::fleet::ask::{self, Missing};
 use crate::fleet::proto::BriefPart;
 use crate::fleet::view::input::Input;
 
@@ -82,6 +83,9 @@ pub(super) struct Reply {
     /// The questions as they are asked, one at least; then those no longer asked whose words are
     /// kept ([`Given::gone`]).
     pub of: Vec<Given>,
+    /// What the session is to be asked for first, ticked in the place of an answer. The owner's own
+    /// words go before it, as they do before a tick.
+    pub ask: Option<Vec<Missing>>,
     /// The question the keys are on: none when all of several have an answer. One that is gone
     /// only while the owner writes there.
     pub at: Option<usize>,
@@ -107,6 +111,7 @@ impl Reply {
         Reply {
             item: Box::new(item),
             of,
+            ask: None,
             at: Some(0),
             asks: None,
             changed: false,
@@ -120,6 +125,17 @@ impl Reply {
         let mut r = Reply::new(item, &[]);
         r.of[0].words.set(text);
         r
+    }
+
+    /// What the session is asked for, when that is what goes.
+    pub fn asking(&self) -> Option<&[Missing]> {
+        self.ask.as_deref().filter(|_| !self.has_typed())
+    }
+
+    /// Tick `option` at question `n`. An ask that was ticked is not any more.
+    pub fn pick(&mut self, n: usize, option: String) {
+        self.of[n].pick = Some(option);
+        self.ask = None;
     }
 
     /// The questions that are asked.
@@ -164,14 +180,17 @@ impl Reply {
         asked.filter(|(_, g)| !g.any()).map(|(n, _)| n).collect()
     }
 
-    /// How many questions have an answer.
+    /// How many questions have an answer; one for an ask.
     pub fn answers(&self) -> usize {
+        if self.asking().is_some() {
+            return 1;
+        }
         self.asked().len() - self.left().len()
     }
 
-    /// Whether every question has an answer.
+    /// Whether every question has an answer, or the session is asked first.
     pub fn full(&self) -> bool {
-        self.left().is_empty()
+        self.asking().is_some() || self.left().is_empty()
     }
 
     /// Whether some of it is the owner's own words, kept ones too; and whether some answer is.
@@ -188,8 +207,9 @@ impl Reply {
         self.asked().iter().any(|g| g.typed().is_some())
     }
 
+    /// Whether something is ticked.
     pub fn has_picks(&self) -> bool {
-        self.of.iter().any(|g| g.pick.is_some())
+        self.ask.is_some() || self.of.iter().any(|g| g.pick.is_some())
     }
 
     /// Whether some answer goes out as it was ticked.
@@ -247,6 +267,7 @@ impl Reply {
         for g in &mut self.of {
             g.pick = None;
         }
+        self.ask = None;
         self.asks = None;
         if self.at.is_none() {
             self.go_on();
@@ -254,7 +275,11 @@ impl Reply {
     }
 
     /// What of it is sent, and what is not: the words of questions that are gone.
+    /// An ask under words of the owner's is not sent, so it is done with.
     pub fn split(mut self) -> (Reply, Option<Reply>) {
+        if self.asking().is_none() {
+            self.ask = None;
+        }
         let kept = self.of.split_off(self.asked().len());
         let rest = (!kept.is_empty()).then(|| {
             let mut r = Reply::new((*self.item).clone(), &[]);
@@ -307,6 +332,7 @@ impl Reply {
             }
         }
         if !same {
+            self.ask = None;
             self.key = None;
             self.shut = None;
             if self.at.is_none() {
@@ -318,6 +344,9 @@ impl Reply {
 
     /// What it holds, short.
     pub fn count(&self) -> String {
+        if let Some(m) = self.asking() {
+            return format!("ask for {}", ask::short(m));
+        }
         match self.answers() {
             _ if !self.has_picks() => "your words".into(),
             1 => "1 answer".into(),
@@ -375,9 +404,20 @@ impl State {
             .map(Reply::count)
     }
 
-    /// The same as its row says it.
-    pub(super) fn unsent(&self, id: i64) -> Option<String> {
+    /// The same as its row says it, in `max` characters where it has a shorter way to.
+    pub(super) fn unsent(&self, id: i64, max: usize) -> Option<String> {
         let c = self.unsent_count(id)?;
+        let asks = self.replies.get(&id).is_some_and(|r| r.asking().is_some());
+        if asks {
+            // Nothing failed: it is only ticked.
+            let whole = format!("{c}: enter not pressed yet");
+            let fits = whole.chars().count() <= max;
+            return Some(if fits {
+                whole
+            } else {
+                format!("{c}: no enter yet")
+            });
+        }
         Some(match self.returned.get(&id) {
             // It may have arrived: that is what is said.
             Some(r) if r.unconfirmed => r.said(),
@@ -535,6 +575,7 @@ impl App {
             *r.item = i;
         }
         self.assistant.put_back(id, r);
+        self.asks_fit();
         self.reply_fit(now);
         true
     }
@@ -735,14 +776,15 @@ impl App {
         false
     }
 
-    /// An answer for `id` was cleared: with none left, those that came back are given up too.
+    /// An answer for `id` was cleared: with none left (an ask is none), those that came back are
+    /// given up too.
     fn reply_less(&mut self, id: i64) {
         self.note_asks();
         if self
             .assistant
             .replies
             .get(&id)
-            .is_some_and(|r| r.answers() == 0)
+            .is_some_and(|r| r.answers() == 0 || r.asking().is_some())
         {
             self.assistant.returned.remove(&id);
         }
@@ -760,6 +802,11 @@ impl App {
         let Some(r) = st.replies.get_mut(&id) else {
             return false;
         };
+        if !writing && r.asking().is_some() {
+            r.untick();
+            self.reply_less(id);
+            return true;
+        }
         let upto = r.at.map_or(r.asked().len(), |n| n + 1);
         let at = (r.at.filter(|_| writing))
             .or_else(|| r.of[..upto].iter().rposition(Given::any))

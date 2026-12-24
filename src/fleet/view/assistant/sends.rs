@@ -155,6 +155,13 @@ impl State {
             .map(|a| a.item.id)
             .collect();
         for id in &ids {
+            let asks = |a: &Answered| a.item.id == *id && a.words.reply.asking().is_some();
+            if let Some(n) = self.answered.iter().position(asks) {
+                // Nothing of the owner's is in it: it is ticked again.
+                let a = self.answered.remove(n);
+                self.put_back(*id, a.words.reply);
+                continue;
+            }
             let why = "the assistant is off on the fleet server".to_owned();
             self.give_back(*id, why, false, false);
         }
@@ -168,11 +175,13 @@ impl App {
         let st = &mut self.assistant;
         let id = item.id;
         let returned = st.returned.remove(&id).map(Box::new);
+        // What is asked for is no answer: there is nothing to send it past.
+        let asks = words.reply.asking().is_some();
+        let force = force && !asks;
+        let sent = |a: &Answered| matches!(a.way, Way::Sent { .. });
         let more = id < 0
             || returned.as_ref().is_some_and(|r| r.more)
-            || st
-                .answer_of(id)
-                .is_some_and(|a| matches!(a.way, Way::Sent { .. }));
+            || st.answer_of(id).is_some_and(sent);
         let before = st
             .answered
             .iter()
@@ -241,7 +250,14 @@ impl App {
             let Some(a) = self.assistant.answer_of(id) else {
                 continue;
             };
-            if !self.answer_fits(a) {
+            let asks = a.words.reply.asking().is_some();
+            if asks && !self.held_ask_stands(id, now) {
+                continue;
+            }
+            let Some(a) = self.assistant.answer_of(id) else {
+                continue;
+            };
+            if !asks && !self.answer_fits(a) {
                 self.assistant
                     .give_back(id, "the session has moved on".into(), false, false);
                 self.assistant_came_back(id, "", now);
@@ -276,7 +292,9 @@ impl App {
                 continue;
             }
             a.way = Way::Sending;
-            out.push(if more {
+            out.push(if asks {
+                Action::AssistantAsk(id)
+            } else if more {
                 Action::AssistantSay {
                     id,
                     session_id,
@@ -350,11 +368,13 @@ impl App {
                 st.answered
                     .iter()
                     .filter(|a| !matches!(a.way, Way::Sent { .. }))
+                    .filter(|a| a.words.reply.asking().is_none())
                     .map(|a| {
                         let held = matches!(a.way, Way::Held { .. });
                         line(&a.item, &a.words.text, held.then_some("it was still held"))
                     }),
             )
+            .chain(st.asks_unsent())
             .collect()
     }
 

@@ -2369,16 +2369,60 @@ those missing from a stall it holds for you, the assistant can ask the session f
 - The message is fixed text in code that names which of the three are missing. Nothing the judge or the session
   wrote goes into it. It starts with `[pooltime Assistant]`, says it isn't from you, and that it is no answer and
   no approval.
-- **At `shadow` nothing is sent**: `pooltime view assistant` says what it would ask for, and
-  `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
+- **At `shadow` nothing is sent**: the Assistant's screens suggest it (below), `pooltime view assistant` says what
+  it would ask for, and `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
   question named; what only an earlier look found missing still holds the item, and is yours to ask for.
 - Once per question: not again until you have written in that session yourself, by the command neither.
 - Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
-  are driving or have open in a terminal, and never when the session has moved on. The command is refused there too.
+  are driving or have open in a terminal, and never when the session has moved on or is working again. The command is
+  refused there too. An item refused for a dialog, or because the session was asked before, is no longer offered; after
+  any other refusal it still is.
 
 The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
 answer, or when the session stops without asking anything more, or on the same words.
+
+**In the Assistant mode** it is the one suggestion of its decision, on the page and on the card:
+
+```
+❯ Header colour                                                                       header · 40m
+    Pick blue or green for the header
+    Now        The buttons don't stand out on the white header
+
+    I'd do     Ask the session for a picture first                                       tab agree
+               1  Blue
+               2  Green
+```
+
+It goes as an answer does: `tab` ticks it and sends nothing, `enter` holds it for 5 seconds (`asking for a picture ·
+sends in 4s · u take it back`), and `u` puts the tick back. It never asks y/n, since it decides nothing. A number ticks
+that answer in its place, `esc` or `ctrl+c` unticks it, and words you write go before it. Where you have an answer
+already `tab` changes nothing and says how to clear it. A decision with several questions has one ask for all of them. A held
+ask does not go once the question changed, was answered or was asked about elsewhere.
+
+The assistant's guess is not shown while asking is offered, held or waited for. After that the first line of the answers says how
+it stands, and you can answer at any time:
+
+| Line | Closed row | Means |
+|---|---|---|
+| `I'd do  Ask the session for a picture first` | `I'd ask for a picture` | it can be asked |
+| `Asked  for a picture, 3m ago` | `asked for a picture`, all in grey | it is at work on that: no decision for now, counted `· 1 asked` and listed last when the page is opened again |
+| `Asked  for a picture: the session answered, look first` | `the session answered` | in amber; `o` opens it. The guess is back, but it was made before that: its `Why` starts with `Before it answered:` |
+| `Asked  for a picture 22m ago: no answer` | `asked, no answer` | 15 minutes went by. The guess is back |
+| `Missing  a picture` | `missing a picture` | it can't be asked: it can't take a message now (a dialog is open there), or it was asked once already; the card's Notes say which where that is known (`Not asked`). The guess is there |
+
+A decision you ticked it for and left says `ask for a picture: enter not pressed yet` (`no enter yet` in a narrow window).
+When the server refuses, the decision's title says why in amber until you leave the page:
+
+| `not asked: …` | Can be asked again |
+|---|---|
+| `header has a dialog open`, `header was asked once already` | no: it reads `Missing` from then on |
+| `header is working again` | yes, once it has stopped |
+| `you have header open`, `the assistant is off for header`, `can't reach header`, `can't reach the fleet server`, `something else is on its way to header`, `header can't be asked now` | yes, once that is over |
+| `header has moved on` | yes, if its question still lacks something |
+
+One nobody confirmed reads as asked until the server says
+otherwise. What a decision tells you to look at first goes before all this. A fleet server too old to ask shows `Missing`.
 
 A session's level is its own setting, else its project's, else `default_level`; then capped by its profile's
 `max_level`. The global Pause caps everything at `shadow`.
@@ -2512,7 +2556,7 @@ list modes. It goes one step in at a time: the projects, a project's page, an it
 **The first screen lists projects**, one line each. Under "Needs you" are the ones with something for
 you to decide: how many decisions (in amber), how many have an answer ready to agree with, how many
 only a guess (`· 2 guesses`, never counted as ready; several questions of which one has an answer ready count
-as one, and their own line says `2 questions · 1 ready`), how many need nothing (`· 1 to leave`, not counted as decisions), how many open pull requests fail their checks (`1 PR failing`, in red; drafts don't count), what is to check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
+as one, and their own line says `2 questions · 1 ready`), how many need nothing (`· 1 to leave`, not counted as decisions), how many wait for a session that was [asked first](#asking-the-session-first) (`· 1 asked`, neither), how many open pull requests fail their checks (`1 PR failing`, in red; drafts don't count), what is to check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
 the figures argue for it) and the longest wait. A project with one decision names its always-ask risk
 in red instead ("deletes data", "spends money", "goes public", "contacts someone", "physical step",
 "secrets", "risky deploy"). Under "Nothing needs you" are the rest, with what they are doing. Under
@@ -2614,7 +2658,7 @@ the project under the cursor).
 | Key | Does |
 |---|---|
 | `↑` `↓`, the wheel, a click | move between the decisions and the sections; a click never agrees, picks or sends |
-| `tab` | agree: the suggested answer gets a tick; a suggested action is done at once. It never sends |
+| `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), gets a tick; any other suggested action is done at once. It never sends |
 | `1`-`9` | tick that answer; of several questions, answer the marked one |
 | `backspace` | of several questions, back to the one before |
 | `space`, `r` | write your own words under what the cursor is on: a question, an answered decision (more for its session) or a session |
@@ -2993,7 +3037,7 @@ the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. Answers are given on it as on the page, in the same
 places: **`tab` agrees** (a tick; `enter` then sends it, `esc` takes it off), `1`-`9` tick an answer, `space` writes your
-own words under the question, and what is given on one shows on the other. Where the recommendation is an action, `tab` does it at once: opens the session for a
+own words under the question, and what is given on one shows on the other. Where the recommendation is an action (but [asking the session first](#asking-the-session-first), which is ticked), `tab` does it at once: opens the session for a
 permission prompt, keeps a sent reply, or leaves the item on the page and goes back to it; with no
 suggestion it does nothing and says so. `tab` never replaces words you typed, is ignored for the
 first 400 ms after the card opens (so a key meant for the list doesn't agree), and never sends by
