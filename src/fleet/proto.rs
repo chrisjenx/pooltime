@@ -45,6 +45,9 @@ pub mod capability {
     pub const MODEL: &str = "model";
     /// Answers [`super::Command::Transcript`] and [`super::Command::TranscriptWatch`].
     pub const TRANSCRIPT: &str = "transcript";
+    /// Pages a transcript from a given time ([`super::Command::Transcript`]'s `at`); an agent
+    /// without it would send the newest page, so it is not asked.
+    pub const TRANSCRIPT_AT: &str = "transcript_at";
     /// Answers [`super::Command::ListFiles`].
     pub const LIST_FILES: &str = "list_files";
     /// Answers [`super::Command::Rewind`] and [`super::Command::RewindPoints`].
@@ -1213,6 +1216,14 @@ pub mod server_capability {
     pub const ASSISTANT_ASK: &str = "assistant_ask";
     /// Shows and changes the assistant's rules (`/fleet/v1/assistant/rules`, admin).
     pub const ASSISTANT_RULES: &str = "assistant_rules";
+    /// Says on an item what its question links to (`looks`), when it was asked (`asked_at`) and
+    /// why no judge has read it (`unread`).
+    pub const ASSISTANT_LOOKS: &str = "assistant_looks";
+    /// Takes `images` with an answer (`POST /fleet/v1/assistant/items/{id}/answer`).
+    pub const ASSISTANT_IMAGES: &str = "assistant_images";
+    /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
+    /// [`super::capability::TRANSCRIPT_AT`].
+    pub const TRANSCRIPT_AT: &str = "transcript_at";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
@@ -3422,6 +3433,9 @@ pub enum Command {
         before: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<u64>,
+        /// From the first entry written at this time (Unix ms) or later, instead of a position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3716,6 +3730,7 @@ impl Command {
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
             Command::Peek { .. } => Some(capability::PEEK),
+            Command::Transcript { at: Some(_), .. } => Some(capability::TRANSCRIPT_AT),
             Command::Transcript { .. } | Command::TranscriptWatch { .. } => {
                 Some(capability::TRANSCRIPT)
             }

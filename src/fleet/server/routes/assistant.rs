@@ -29,7 +29,8 @@ use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::ask::{self, Askable, Refusal};
 use crate::fleet::proto::{
-    Command, FleetSession, ProjectSummary, ReportAnswer, SessionState, Snapshot, StallKind,
+    Command, FleetSession, PastedImage, ProjectSummary, ReportAnswer, SessionState, Snapshot,
+    StallKind,
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
@@ -60,7 +61,10 @@ pub(super) fn routes() -> Router<Shared> {
     Router::new()
         .route("/fleet/v1/assistant", get(overview))
         .route("/fleet/v1/assistant/items/{id}", get(item_get))
-        .route("/fleet/v1/assistant/items/{id}/answer", post(answer))
+        .route(
+            "/fleet/v1/assistant/items/{id}/answer",
+            post(answer).layer(axum::extract::DefaultBodyLimit::max(super::PASTE_LIMIT)),
+        )
         .route("/fleet/v1/assistant/items/{id}/ask", post(ask_session))
         .route("/fleet/v1/assistant/items/{id}/undo", post(undo))
         .route("/fleet/v1/assistant/items/{id}/wrong", post(wrong))
@@ -212,11 +216,13 @@ async fn send_reply(
     machine: &str,
     session_id: &str,
     text: String,
+    images: Vec<PastedImage>,
 ) -> Result<(), ApiError> {
+    let with_images = !images.is_empty();
     let command = Command::Reply {
         session_id: session_id.to_string(),
         text,
-        images: Vec::new(),
+        images,
     };
     match state
         .call(machine, command, state.settings.command_wait)
@@ -237,7 +243,11 @@ async fn send_reply(
         )),
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => Err(ApiError::new(
             StatusCode::CONFLICT,
-            "the session's machine cannot take replies",
+            if with_images {
+                "the session's machine cannot take images: its pooltime is too old"
+            } else {
+                "the session's machine cannot take replies"
+            },
         )),
     }
 }
@@ -607,6 +617,9 @@ async fn live_peek(
 #[derive(Deserialize)]
 struct AnswerRequest {
     text: String,
+    /// Images that go with the words, as with a plain reply.
+    #[serde(default)]
+    images: Vec<PastedImage>,
     /// Send even though the session has moved on from the item's stall.
     #[serde(default)]
     force: bool,
@@ -665,7 +678,7 @@ async fn answer(
         item,
         machine,
         policy,
-        req.text,
+        (req.text, req.images),
         claim,
     ));
     match task.await {
@@ -684,17 +697,19 @@ async fn deliver_answer(
     item: Item,
     machine: String,
     policy: ProfilePolicy,
-    text: String,
+    (text, images): (String, Vec<PastedImage>),
     _claim: Claim,
 ) -> Result<Item, ApiError> {
     let id = item.id;
+    let with_images = !images.is_empty();
     // Marked before sending, so the loop's check before its own send sees the owner's reply
     // while it is in flight. A failed send only holds the assistant back for a while.
     a.owner_replied(&item.session_id, now_ms());
-    send_reply(&state, &machine, &item.session_id, text.clone()).await?;
+    send_reply(&state, &machine, &item.session_id, text.clone(), images).await?;
     let resolved = record_answer(&a, &item, &text).await?;
     tracing::info!(item = id, resolved, "assistant: owner answered");
-    let agreed = resolved && agreed_with(&a, &item, &text).await;
+    // With an image it is more than the assistant's own words, whatever those are.
+    let agreed = resolved && !with_images && agreed_with(&a, &item, &text).await;
     changed(&state, &a);
     let compares = matches!(
         item.kind,
@@ -909,7 +924,7 @@ async fn deliver_ask(
         let said = "that session was asked already";
         return Err(barred(&state, &a, id, Refusal::Asked, said).await);
     };
-    let sent = send_reply(&state, &machine, &item.session_id, text).await;
+    let sent = send_reply(&state, &machine, &item.session_id, text, Vec::new()).await;
     if let Err(e) = &sent {
         if e.0 != StatusCode::GATEWAY_TIMEOUT {
             let sid = item.session_id.clone();
@@ -1151,6 +1166,7 @@ async fn undo(
         &machine,
         &item.session_id,
         undo_text(item.reply.as_deref()),
+        Vec::new(),
     )
     .await?;
     let now = now_ms();
@@ -2036,6 +2052,7 @@ mod tests {
     const ALL: &[&str] = &[
         capability::PEEK,
         capability::REPLY,
+        capability::IMAGES,
         capability::JUDGE,
         capability::STOP,
     ];
@@ -2260,6 +2277,7 @@ mod tests {
             looks: vec![],
             question_at: None,
             in_text: false,
+            unread: None,
         }
     }
 
@@ -5110,6 +5128,47 @@ mod tests {
         assert_eq!(v["question"], Value::Null);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(f.peeks(), 0, "an off session is never read");
+    }
+
+    /// The images of an answer go with its words, as a reply's do, however large the reply route
+    /// takes them, and once.
+    #[tokio::test]
+    async fn an_answers_images_go_with_it_once() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let it = item("default", "s1", ItemKind::WouldReply, Some("use A"), true);
+        let id = insert(&state, &it);
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let data = "A".repeat(3 << 20);
+        let body = json!({"text": "use A", "images": [{"id": 1, "ext": "png", "data": data}]});
+        let (status, v) = send(&state, "POST", &path, &view, Some(body.clone())).await;
+        assert_eq!(
+            (status, &v["resolution"]),
+            (StatusCode::OK, &json!("answered"))
+        );
+        let (again, _) = send(&state, "POST", &path, &view, Some(body)).await;
+        assert_eq!(again, StatusCode::CONFLICT);
+        let sent = f.commands().into_iter().filter_map(|c| match c {
+            Command::Reply { text, images, .. } => Some((text, images)),
+            _ => None,
+        });
+        let [(text, images)] = &sent.collect::<Vec<_>>()[..] else {
+            panic!("one reply");
+        };
+        assert_eq!((text.as_str(), images.len()), ("use A", 1));
+        assert_eq!(
+            (images[0].ext.as_str(), images[0].data.len()),
+            ("png", 3 << 20)
+        );
+        // With an image it is not the assistant's own reply agreed to as it was.
+        until("the compare's outcome", || {
+            stored(&state, id).outcome.is_some()
+        })
+        .await;
+        assert_eq!(f.compares().len(), 1);
     }
 
     #[tokio::test]

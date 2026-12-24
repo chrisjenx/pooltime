@@ -40,6 +40,8 @@ struct After {
 pub struct TranscriptQuery {
     before: Option<u64>,
     after: Option<u64>,
+    /// `transcript_page`: from the first entry of this time (Unix ms) or later.
+    at: Option<u64>,
     limit: Option<u32>,
     agent: Option<String>,
     /// The machine the caller saw the session on: its row is preferred when the session shows
@@ -135,6 +137,7 @@ pub async fn session_get(
                     session_id: session_id.clone(),
                     before: q.before,
                     after: q.after,
+                    at: q.at,
                     limit: q.limit,
                     agent_id: q.agent.filter(|a| !a.is_empty()),
                 },
@@ -201,6 +204,7 @@ async fn stream(
             session_id: session_id.clone(),
             before: None,
             after: q.after,
+            at: None,
             limit: q.limit,
             agent_id: None,
         },
@@ -228,6 +232,7 @@ async fn stream(
                 session_id: session_id.clone(),
                 before: None,
                 after: Some(after),
+                at: None,
                 limit: None,
                 agent_id: None,
             };

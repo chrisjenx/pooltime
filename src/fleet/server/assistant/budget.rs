@@ -16,6 +16,7 @@ use serde_json::Value;
 use time::{Date, OffsetDateTime, UtcOffset};
 use tower::ServiceExt;
 
+use super::store::{Unread, UnreadWhy};
 use crate::analytics::projects::is_named;
 use crate::config::{AssistantCfg, ProfilePolicy};
 use crate::fleet::agent::judge::WORK_DIR_NAME;
@@ -34,6 +35,29 @@ pub enum Allowance {
     Paused {
         why: String,
     },
+}
+
+/// Why a stall is not read while the budget is paused for `why`, and when it is tried next: once
+/// the day turns, or at the next look for what the pool gives back at no known time.
+pub fn unread(why: &str, now: OffsetDateTime, retry: Duration) -> Unread {
+    let at = |t: OffsetDateTime| u64::try_from(t.unix_timestamp_nanos() / 1_000_000).ok();
+    let why = [UnreadWhy::Limit, UnreadWhy::Allowance]
+        .into_iter()
+        .find(|w| w.words() == why)
+        .unwrap_or(UnreadWhy::Capacity);
+    let next_at = match why {
+        UnreadWhy::Limit => {
+            let tomorrow = now.to_offset(UtcOffset::UTC).date().next_day();
+            tomorrow.and_then(|d| at(d.midnight().assume_utc()))
+        }
+        _ => at(now + retry),
+    };
+    Unread {
+        why,
+        next_at,
+        last: false,
+        failures: 0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -273,11 +297,11 @@ impl Budget {
 
     fn check_of(&self, runs: u32, cap: u32) -> Allowance {
         let why = if self.used_share.is_some_and(|s| s > self.allowance) {
-            "over the pool allowance"
+            UnreadWhy::Allowance.words()
         } else if self.tight {
-            "pool capacity is low"
+            UnreadWhy::Capacity.words()
         } else if runs >= cap {
-            "daily run cap reached"
+            UnreadWhy::Limit.words()
         } else {
             return Allowance::Ok;
         };

@@ -18,12 +18,13 @@ use time::OffsetDateTime;
 use tokio::task::{Id, JoinError, JoinSet};
 
 use super::act::{self, Action};
-use super::budget::Allowance;
+use super::budget::{self, Allowance};
 use super::grounds::Unfound;
 use super::levels::{self, Suggestion};
 use super::stall::{self, Gate};
 use super::store::{
-    ActivityEntry, AskState, AssistantStore, Item, ItemKind, Resolution, SessionAsk, AGREED_GUESS,
+    ActivityEntry, AskState, AssistantStore, Item, ItemKind, Resolution, SessionAsk, Unread,
+    UnreadWhy, AGREED_GUESS,
 };
 use super::summary::Summaries;
 use super::{db_path, Assistant, ItemText, Lookup};
@@ -64,6 +65,13 @@ const BUDGET_RETRY: Duration = Duration::from_secs(10 * 60);
 /// At once in tests, so the next pass looks again.
 #[cfg(test)]
 const BUDGET_RETRY: Duration = Duration::ZERO;
+/// How long after a failed read the one more try comes.
+#[cfg(not(test))]
+const REREAD: Duration = Duration::from_secs(5 * 60);
+#[cfg(test)]
+const REREAD: Duration = Duration::ZERO;
+/// Reads of one question that may fail before it is left to the owner.
+const MAX_FAILURES: u32 = 2;
 /// An owner message in the transcript up to this long before the assistant's own send was noted
 /// is that reply (the send is noted once the machine confirms it). Never after the send: that is
 /// the owner typing.
@@ -300,6 +308,8 @@ enum End {
     /// The budget is paused: held meanwhile, and looked at again once it returns
     /// ([`Supervisor::budget_back`]).
     Unpaid,
+    /// The read failed: one more try after the wait, also in a session at work.
+    Reread(Duration),
     /// The stall moved on under the judge: look again on the next pass.
     Again,
     /// No stall after all (its items were closed).
@@ -923,6 +933,16 @@ impl Supervisor {
                 let retry_at = Some(Instant::now() + BUDGET_RETRY);
                 self.done.insert(sid, Done { key, retry_at });
             }
+            End::Reread(wait) => {
+                let retry_at = Instant::now() + wait;
+                // A session at work is only looked at by a scan: that one is due then.
+                match retry_at.checked_sub(self.a.cfg.buried_scan_every) {
+                    Some(scanned) => self.scanned.insert(sid.clone(), scanned),
+                    None => self.scanned.remove(&sid),
+                };
+                let retry_at = Some(retry_at);
+                self.done.insert(sid, Done { key, retry_at });
+            }
             End::Again => {
                 self.done.remove(&sid);
             }
@@ -1020,6 +1040,9 @@ impl Supervisor {
     /// Close `sweeps` (stalls that cleared), then publish needs-you counts and levels.
     async fn publish(&self, state: &FleetState, survey: &Survey, sweeps: Vec<(Item, bool)>) {
         let now = now_ms();
+        let online = survey.online.clone();
+        let offline = format!("couldn't judge: {}", UnreadWhy::NoMachine.words());
+        let said = offline.clone();
         let closed = db(&self.a, move |st| {
             let mut closed = 0;
             for (item, store_text) in &sweeps {
@@ -1027,18 +1050,37 @@ impl Supervisor {
                     closed += 1;
                 }
             }
-            Ok((closed, st.open_items()?))
+            let mut open = st.open_items()?;
+            let mut away = Vec::new();
+            for i in open.iter_mut().filter(|i| !online.contains(&i.machine)) {
+                // Read when its machine is back, whatever it waited for before.
+                let Some(u) = i.unread.as_mut().filter(|u| !u.last) else {
+                    continue;
+                };
+                (u.why, u.next_at) = (UnreadWhy::NoMachine, None);
+                if st.set_unread(i.id, u, &offline)? {
+                    i.reason.clone_from(&offline);
+                    away.push(i.id);
+                }
+            }
+            Ok((closed, open, away))
         })
         .await;
-        let (closed, open) = match closed {
+        let (closed, open, away) = match closed {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, "assistant: store unwritable; summary not updated");
                 return;
             }
         };
+        for id in &away {
+            self.a.set_reason(*id, &said);
+        }
         if closed > 0 {
             tracing::info!(count = closed, "assistant: stalls resolved without you");
+        }
+        let news = closed > 0 || !away.is_empty();
+        if news {
             self.a.changed();
         }
         // One per session: its open items are all about the one stall it stands at.
@@ -1064,7 +1106,7 @@ impl Supervisor {
             .collect();
         let rereads = self.to_reread(survey, &open).await;
         let paused = survey.lookup.paused();
-        if self.a.publish(needs_you, levels, paused, rereads) || closed > 0 {
+        if self.a.publish(needs_you, levels, paused, rereads) || news {
             state.bump();
         }
     }
@@ -1395,27 +1437,62 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         rec.listed(job.level, job.care).await;
         return End::Settled;
     }
+    // A read that failed is tried once more, and not before its time, also after a restart.
+    let before = rec.unread_before().await;
+    let failures = before.as_ref().map_or(0, |u| u.failures);
+    if let Some(at) = before.filter(|u| u.failures > 0).and_then(|u| u.next_at) {
+        let wait = at.saturating_sub(now_ms());
+        if wait > 0 {
+            return End::Reread(Duration::from_millis(wait).min(REREAD));
+        }
+    }
     // `_judging` keeps the session marked (and its pushes deferred) until the job ends,
     // through the send.
     let (mut verdict, examples, _judging) = match judge(&state, &a, &job, stall).await {
         Ok(v) => v,
-        Err(Fail::Offline) => return End::Retry(RETRY),
+        // Listed for the owner meanwhile, but not settled: read when its machine is back, or
+        // when the budget is.
+        Err(Fail::Offline) => {
+            let unread = Unread {
+                why: UnreadWhy::NoMachine,
+                next_at: None,
+                last: false,
+                failures: 0,
+            };
+            rec.unread(unread, &job).await;
+            return End::Retry(RETRY);
+        }
         Err(Fail::Paused(why)) => {
-            // Held for the owner meanwhile, but not settled: judged when the budget returns.
             tracing::info!(session = job.sid(), why = %why, "assistant: budget paused");
-            rec.held_for_now(&format!("couldn't judge: {why}"), job.level, job.care)
-                .await;
+            let unread = budget::unread(&why, OffsetDateTime::now_utc(), BUDGET_RETRY);
+            rec.unread(unread, &job).await;
             return End::Unpaid;
         }
         Err(Fail::Why(why)) => {
-            tracing::info!(session = job.sid(), why = %why, "assistant: couldn't judge");
+            tracing::info!(
+                session = job.sid(),
+                ?why,
+                failures,
+                "assistant: couldn't judge"
+            );
             // Read again for what an older judge didn't write: that it failed takes nothing away.
             if rec.stands(job.level).await {
                 return End::Settled;
             }
-            rec.couldnt(&format!("couldn't judge: {why}"), job.level, job.care)
-                .await;
-            return End::Settled;
+            // An agent that can't is not asked again: its next version reads what comes then.
+            let failures = failures + 1;
+            let last = why == UnreadWhy::Agent || failures >= MAX_FAILURES;
+            let unread = Unread {
+                why,
+                next_at: (!last).then(|| now_ms().saturating_add(ms(REREAD))),
+                last,
+                failures,
+            };
+            rec.unread(unread, &job).await;
+            return match last {
+                true => End::Settled,
+                false => End::Reread(REREAD),
+            };
         }
     };
     tracing::info!(
@@ -1532,8 +1609,8 @@ enum Fail {
     Offline,
     /// The profile's budget is paused (fixed text): judged once it returns.
     Paused(String),
-    /// Fixed text, never the agent's error.
-    Why(String),
+    /// It could not be read; never the agent's own error.
+    Why(UnreadWhy),
 }
 
 /// Marks a session as being judged for as long as it lives.
@@ -1570,14 +1647,14 @@ async fn judge<'a>(
     stall: StallKind,
 ) -> Result<(JudgeVerdict, Examples, Judging<'a>), Fail> {
     if !job.judges {
-        return Err(Fail::Why("the agent cannot judge".into()));
+        return Err(Fail::Why(UnreadWhy::Agent));
     }
     let (a2, policy) = (a.clone(), job.policy.clone());
     let rules = match tokio::task::spawn_blocking(move || a2.rules_for_judge(&policy)).await {
         Ok(Ok(rules)) => rules,
         _ => {
             tracing::warn!(profile = %job.policy.profile, "assistant: rules file unreadable");
-            return Err(Fail::Why("the rules file is unreadable".into()));
+            return Err(Fail::Why(UnreadWhy::Rules));
         }
     };
     // How the owner settled like stalls, from this profile's record only, and only below `safe`:
@@ -1639,14 +1716,10 @@ async fn judge<'a>(
     }
     let verdict = match result {
         Err(CallError::Enqueue(EnqueueError::Offline(_))) => Err(Fail::Offline),
-        Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => {
-            Err(Fail::Why("the agent cannot judge".into()))
-        }
-        Err(CallError::Timeout) => Err(Fail::Why("the judge timed out".into())),
-        Ok(r) if !r.ok => Err(Fail::Why("the judge failed".into())),
-        Ok(r) => r
-            .judge
-            .ok_or_else(|| Fail::Why("the judge gave no verdict".into())),
+        Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => Err(Fail::Why(UnreadWhy::Agent)),
+        Err(CallError::Timeout) => Err(Fail::Why(UnreadWhy::TimedOut)),
+        Ok(r) if !r.ok => Err(Fail::Why(UnreadWhy::Failed)),
+        Ok(r) => r.judge.ok_or(Fail::Why(UnreadWhy::Failed)),
     }?;
     Ok((verdict, sent, judging))
 }
@@ -1861,6 +1934,7 @@ struct Draft {
     /// The judge's brief for the owner, tidied.
     brief: Option<ItemBrief>,
     ask: Option<SessionAsk>,
+    unread: Option<Unread>,
 }
 
 /// How a verdict is filed.
@@ -1932,6 +2006,7 @@ impl Recorder<'_> {
             safe_would_send: None,
             brief: self.brief_of(ItemBrief::default(), true, None, &[], None),
             ask: None,
+            unread: None,
         }
     }
 
@@ -1973,11 +2048,6 @@ impl Recorder<'_> {
     /// `watch` (or lowered to it): listed with the session's own question, nothing judged.
     async fn listed(&self, level: Level, care: Care) {
         self.record(self.plain(level, care, "listed for you")).await;
-    }
-
-    /// Held without a verdict (`reason` is fixed text).
-    async fn couldnt(&self, reason: &str, level: Level, care: Care) {
-        self.record(self.plain(level, care, reason)).await;
     }
 
     /// Whether this stall was judged before at `level`, where nothing is sent, and is still open.
@@ -2071,14 +2141,57 @@ impl Recorder<'_> {
         kept
     }
 
-    /// Held without a verdict for now (`reason` is fixed text), once per stall, and not marked
-    /// seen: the stall is judged when it can be. Once means once: a placeholder the owner
-    /// dismissed is not filed (nor pushed) again on the next retry.
-    async fn held_for_now(&self, reason: &str, level: Level, care: Care) {
+    /// What the stall's newest item says of why it is not read.
+    async fn unread_before(&self) -> Option<Unread> {
         let (sid, fp) = (self.job.sid().to_string(), self.fp.clone());
-        let filed = db(self.a, move |st| st.has_item_for(&sid, &fp)).await;
-        if !matches!(filed, Ok(true)) {
-            self.file(self.plain(level, care, reason), false).await;
+        let item = db(self.a, move |st| st.item_for(&sid, &fp)).await;
+        item.ok().flatten()?.unread
+    }
+
+    /// Listed for the owner without a verdict, once per stall, with why; marked seen only when it
+    /// is `unread` for good. Once means once: one the owner dismissed is not filed (nor pushed)
+    /// again when it is tried again, and one that was read before stays as it was while the budget
+    /// or its machine is away.
+    async fn unread(&self, unread: Unread, job: &Job) {
+        let (sid, fp, now) = (job.sid().to_string(), self.fp.clone(), now_ms());
+        let reason = format!("couldn't judge: {}", unread.why.words());
+        let (mut said, why) = (unread.clone(), reason.clone());
+        let filed = db(self.a, move |st| {
+            let old = st.item_for(&sid, &fp)?;
+            // One judged at a lower level that this read was to raise is filed anew, as unread.
+            let raised =
+                |i: &Item| said.failures > 0 && i.resolution.is_none() && i.confidence.is_some();
+            let Some(old) = old.filter(|i| !raised(i)) else {
+                return Ok(None);
+            };
+            if said.last {
+                st.mark_seen(&fp, now)?;
+            }
+            // A failure stays one while the budget or the machine is away.
+            let before = old.unread.as_ref().map_or(0, |u| u.failures);
+            said.failures = said.failures.max(before);
+            let open = old.resolution.is_none() && old.confidence.is_none();
+            let news = open && st.set_unread(old.id, &said, &why)?;
+            Ok(Some((old.id, news)))
+        })
+        .await;
+        match filed {
+            Ok(Some((id, news))) => {
+                if news {
+                    self.a.set_reason(id, &reason);
+                    self.a.changed();
+                    self.state.bump();
+                }
+            }
+            Ok(None) => {
+                let settles = unread.last;
+                let draft = Draft {
+                    unread: Some(unread),
+                    ..self.plain(job.level, job.care, &reason)
+                };
+                self.file(draft, settles).await;
+            }
+            Err(e) => tracing::warn!(error = %e, "assistant: item not updated"),
         }
     }
 
@@ -2316,6 +2429,10 @@ impl Recorder<'_> {
                 // Looked at again after a raise: the item stays (what it is about is still
                 // there), at the new level and with why it is left, so the look shows.
                 self.relevel(level, &why, self.loose_ask(v)).await;
+                // One listed only until it was read needs nobody, now that it was.
+                let fp = self.fp.clone();
+                self.close_where(move |i| i.fingerprint == fp && i.unread.is_some())
+                    .await;
                 // And says what is going on now, not what the look before said.
                 let suggested = &v.suggested_answers;
                 let brief = self.brief_of(v.brief.clone(), true, Some(v), suggested, None);
@@ -2763,6 +2880,7 @@ impl Recorder<'_> {
             judged_at: Some(now),
             // What waits on nobody owes nothing.
             ask: d.ask.filter(|a| !to_check || a.at.is_some()),
+            unread: d.unread,
             looks: self.looks.clone(),
             question_at: self.question_at,
             in_text: self.stall == StallKind::BuriedAsk || self.fp != self.exact,
@@ -6510,6 +6628,173 @@ mod tests {
         );
     }
 
+    fn with_activity_of(k: ActivityKind) -> SessionInfo {
+        with_activity(
+            session("s1", "default", "o/shop", SessionState::Working, None),
+            k,
+        )
+    }
+
+    /// A read that fails is tried once more, and the item says how that stands: also for a session
+    /// at work, whose next scan would be an hour away.
+    #[tokio::test]
+    async fn a_failed_read_is_tried_once_more_and_the_item_says_so() {
+        let failed = CommandResult {
+            ok: false,
+            error: Some("x".into()),
+            ..CommandResult::default()
+        };
+        let late = CommandResult {
+            ok: true,
+            ..CommandResult::default()
+        };
+        let read = judged(hold_it());
+        let waits = blocked("s1", "default", "o/shop", "Which region?");
+        let works = with_activity_of(ActivityKind::Active);
+        for (s, said) in [(waits, REGION), (works, &[ASK, "Fixed the UI."] as &[&str])] {
+            for second in [&read, &failed, &late] {
+                let d = tempfile::tempdir().unwrap();
+                let cfg = AssistantCfg {
+                    buried_scan_every: Duration::from_secs(3600),
+                    ..on()
+                };
+                let state = fleet_in(d.path(), cfg);
+                level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+                report_default(&state, vec![s.clone()]);
+                let now = Arc::new(Mutex::new(failed.clone()));
+                let (answer, peek) = (now.clone(), the_peek(said));
+                let f = fake(&state, "m1", move |c| match c {
+                    Command::Peek { .. } => CommandResult {
+                        ok: true,
+                        peek: Some(peek.clone()),
+                        ..CommandResult::default()
+                    },
+                    Command::Judge { .. } => answer.lock().unwrap().clone(),
+                    _ => ok(),
+                });
+                let mut sup = Supervisor::new(a(&state).clone());
+                run(&mut sup, &state).await;
+                let first = open(&state);
+                assert_eq!((first.len(), f.judges().len()), (1, 1));
+                let u = first[0].unread.clone().unwrap();
+                assert_eq!((u.why, u.last, u.failures), (UnreadWhy::Failed, false, 1));
+                assert!(u.next_at.is_some());
+                assert_eq!(first[0].reason, "couldn't judge: the judge failed");
+                *now.lock().unwrap() = second.clone();
+                for _ in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    run(&mut sup, &state).await;
+                }
+                assert_eq!(f.judges().len(), 2, "once more, and no more");
+                let is = open(&state);
+                assert_eq!(is.len(), 1);
+                if second.judge.is_some() {
+                    assert_eq!(is[0].unread, None);
+                    continue;
+                }
+                assert_eq!(is[0].id, first[0].id, "the same item: no second push");
+                let u = is[0].unread.clone().unwrap();
+                assert_eq!((u.last, u.failures, u.next_at), (true, 2, None));
+                // Nor after a restart.
+                let mut sup = Supervisor::new(a(&state).clone());
+                run(&mut sup, &state).await;
+                assert_eq!(f.judges().len(), 2);
+            }
+        }
+    }
+
+    /// What was listed only until it was read goes when the judge leaves it; one the owner
+    /// dismissed meanwhile does not come back.
+    #[tokio::test]
+    async fn a_read_that_finds_nothing_takes_the_unread_item_away() {
+        for dismissed in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_in(d.path(), on());
+            level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+            report_default(
+                &state,
+                vec![blocked("s1", "default", "o/shop", "Which region?")],
+            );
+            let runs = AtomicUsize::new(0);
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(REGION),
+                Command::Judge { .. } if runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    CommandResult::default()
+                }
+                Command::Judge { .. } if dismissed => CommandResult::default(),
+                Command::Judge { .. } => judged(verdict(Verdict::Leave, Confidence::High, None)),
+                _ => ok(),
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let id = open(&state)[0].id;
+            if dismissed {
+                let st = a(&state).store();
+                st.resolve_open(id, Resolution::Dismissed, now_ms())
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                run(&mut sup, &state).await;
+            }
+            assert_eq!(f.judges().len(), 2);
+            assert!(open(&state).is_empty(), "{dismissed} {:?}", open(&state));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unread_item_says_why_and_when_it_is_tried_next() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = AssistantCfg {
+            daily_judge_cap: 0,
+            ..on()
+        };
+        let state = fleet_with(d.path(), cfg, |s| s.stale_after = Duration::from_secs(1));
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        let s = blocked("s1", "default", "o/shop", "Which region?");
+        report_default(&state, vec![s]);
+        let f = fake(&state, "m1", answers(REGION, ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let is = open(&state).remove(0);
+        let u = is.unread.clone().unwrap();
+        assert_eq!((u.why, u.last), (UnreadWhy::Limit, false));
+        let day = 24 * 60 * 60_000;
+        let next = u.next_at.unwrap();
+        assert!(next.is_multiple_of(day) && next > now_ms() && next <= now_ms() + day);
+        let json = serde_json::to_value(&is).unwrap();
+        assert_eq!(
+            json["unread"],
+            serde_json::json!({"why": "limit", "next_at": next, "final": false})
+        );
+        // Its machine goes away: that is what it waits for now.
+        drop(f);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        run(&mut sup, &state).await;
+        let is = open(&state).remove(0);
+        let u = is.unread.unwrap();
+        assert_eq!((u.why, u.next_at), (UnreadWhy::NoMachine, None));
+        assert_eq!(is.reason, "couldn't judge: its machine is offline");
+    }
+
+    /// An agent that cannot judge is not asked twice, and a profile that keeps no text has the
+    /// codes all the same.
+    #[tokio::test]
+    async fn an_agent_too_old_to_judge_leaves_the_item_unread_for_good() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Safe, Care::Normal);
+        let s = blocked("s1", "default", "o/shop", "Which region?");
+        let who = vec![profile("default", true)];
+        let caps = &[capability::PEEK, capability::REPLY];
+        report(&state, "m1", caps, who, vec![s]);
+        let _f = fake(&state, "m1", answers(REGION, ok()));
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        let u = open(&state)[0].unread.clone().unwrap();
+        assert_eq!((u.why, u.last, u.next_at), (UnreadWhy::Agent, true, None));
+    }
+
     /// A rule lets a reply go, and past the keyword screen at autopilot and relaxed care, only
     /// when the profile's file has it, word for word: a judge cannot cite one that isn't there.
     #[tokio::test]
@@ -8660,6 +8945,7 @@ mod tests {
             looks: vec![],
             question_at: None,
             in_text: false,
+            unread: None,
         }
     }
 
@@ -8808,6 +9094,7 @@ mod tests {
                 "automated",
                 "pin_order",
                 "profiles",
+                "transcript_at",
                 "tunnel",
                 "weights",
                 "attach",

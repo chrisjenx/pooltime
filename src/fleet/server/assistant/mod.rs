@@ -694,6 +694,13 @@ impl Assistant {
         self.shared().texts.get(&id).cloned()
     }
 
+    /// Item `id` is held for `reason` now, where only the server's memory has its text.
+    pub(crate) fn set_reason(&self, id: i64, reason: &str) {
+        if let Some(t) = self.shared().texts.get_mut(&id) {
+            t.reason = reason.to_owned();
+        }
+    }
+
     /// The item with its in-memory text when its profile keeps none in the db.
     pub(crate) fn with_text(&self, mut item: store::Item) -> store::Item {
         if item.text_stored {
@@ -942,6 +949,8 @@ impl Assistant {
                 server_capability::ASSISTANT,
                 server_capability::ASSISTANT_ASK,
                 server_capability::ASSISTANT_RULES,
+                server_capability::ASSISTANT_LOOKS,
+                server_capability::ASSISTANT_IMAGES,
             ]
             .map(String::from),
         );

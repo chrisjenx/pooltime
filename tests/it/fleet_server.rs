@@ -2760,6 +2760,7 @@ async fn a_transcript_streams_history_then_the_agents_posts() {
             session_id: "new-s0".into(),
             before: None,
             after: None,
+            at: None,
             limit: None,
             agent_id: None,
         }

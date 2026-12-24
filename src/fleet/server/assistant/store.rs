@@ -125,6 +125,62 @@ impl SessionAsk {
     }
 }
 
+/// Why no judge has read an item's question: a code for a view to go by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadWhy {
+    /// The day's runs are used up.
+    Limit,
+    /// The assistant's share of the pool is used up.
+    Allowance,
+    /// The pool itself is nearly full.
+    Capacity,
+    /// Its machine is offline.
+    NoMachine,
+    TimedOut,
+    /// The run failed, or gave no verdict.
+    Failed,
+    /// The rules file can't be read.
+    Rules,
+    /// The machine's pooltime is too old to judge.
+    Agent,
+}
+
+impl UnreadWhy {
+    /// The same in words, after "couldn't judge: ".
+    pub fn words(self) -> &'static str {
+        match self {
+            UnreadWhy::Limit => "daily run cap reached",
+            UnreadWhy::Allowance => "over the pool allowance",
+            UnreadWhy::Capacity => "pool capacity is low",
+            UnreadWhy::NoMachine => "its machine is offline",
+            UnreadWhy::TimedOut => "the judge timed out",
+            UnreadWhy::Failed => "the judge failed",
+            UnreadWhy::Rules => "the rules file is unreadable",
+            UnreadWhy::Agent => "the agent cannot judge",
+        }
+    }
+}
+
+/// An item no judge has read yet, or none will.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub why: UnreadWhy,
+    /// When it is tried next (Unix ms), where that is known: not while its machine is offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_at: Option<u64>,
+    /// It is not tried again.
+    #[serde(default, rename = "final")]
+    pub last: bool,
+    /// How many reads of it failed.
+    #[serde(default, skip_serializing_if = "is_none_yet")]
+    pub failures: u32,
+}
+
+fn is_none_yet(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Item {
     /// Assigned by [`AssistantStore::insert_item`]; ignored on insert.
@@ -190,8 +246,11 @@ pub struct Item {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub looks: Vec<Look>,
     /// When the session wrote that message (Unix ms), where its machine says.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "asked_at", skip_serializing_if = "Option::is_none")]
     pub question_at: Option<u64>,
+    /// Why no judge has read it. `None`: one has, or its level has none read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<Unread>,
     /// It is about a question in the session's own text, which stands however the session goes on
     /// until the owner writes or it asks another.
     #[serde(skip)]
@@ -204,7 +263,8 @@ impl Item {
         self.judged_at.unwrap_or(self.created_at)
     }
 
-    /// When its session was asked for something, if it was.
+    /// When its session was asked for something, if it was. (Not [`Item::question_at`], which
+    /// views get as `asked_at`: when the session asked the owner.)
     pub fn asked_at(&self) -> Option<u64> {
         self.ask.as_ref()?.at
     }
@@ -400,7 +460,7 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask, looks, question_at, in_text";
+    judged_at, ask, looks, question_at, in_text, unread";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
@@ -506,6 +566,9 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .unwrap_or_default(),
         question_at: row.get::<_, Option<i64>>(34)?.map(|v| v as u64),
         in_text: row.get(35)?,
+        unread: row
+            .get::<_, Option<String>>(36)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -687,6 +750,7 @@ impl AssistantStore {
             ("looks", "TEXT"),
             ("question_at", "INTEGER"),
             ("in_text", "INTEGER NOT NULL DEFAULT 0"),
+            ("unread", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -781,7 +845,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -826,6 +890,10 @@ impl AssistantStore {
                     .transpose()?,
                 item.question_at.map(|v| v as i64),
                 item.in_text,
+                item.unread
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1047,13 +1115,31 @@ impl AssistantStore {
             .collect())
     }
 
-    /// Whether session `sid` has any item, open or resolved, for the stall `fp`.
-    pub fn has_item_for(&self, sid: &str, fp: &str) -> anyhow::Result<bool> {
-        Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM assistant_items WHERE session_id = ?1 AND fingerprint = ?2)",
-            [sid, fp],
-            |r| r.get::<_, bool>(0),
-        )?)
+    /// Session `sid`'s newest item, open or resolved, for the stall `fp`.
+    pub fn item_for(&self, sid: &str, fp: &str) -> anyhow::Result<Option<Item>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {ITEM_COLS} FROM assistant_items \
+                     WHERE session_id = ?1 AND fingerprint = ?2 ORDER BY id DESC LIMIT 1"
+                ),
+                [sid, fp],
+                item_from_row,
+            )
+            .optional()?)
+    }
+
+    /// The open item `id` is not read, now for this reason. Returns whether that is news.
+    pub fn set_unread(&self, id: i64, unread: &Unread, reason: &str) -> anyhow::Result<bool> {
+        let said = serde_json::to_string(unread)?;
+        let n = self.conn().execute(
+            "UPDATE assistant_items SET unread = ?2, \
+             reason = CASE WHEN text_stored = 1 THEN ?3 ELSE reason END \
+             WHERE id = ?1 AND resolution IS NULL AND unread IS NOT ?2",
+            params![id, said, reason],
+        )?;
+        Ok(n == 1)
     }
 
     /// Replies the assistant sent (handled or guessed) created at or after `since_ms`, newest
@@ -1170,7 +1256,7 @@ impl AssistantStore {
     /// Returns whether it was still open.
     pub fn relevel(&self, id: i64, level: Level, reason: &str) -> anyhow::Result<bool> {
         let n = self.conn().execute(
-            "UPDATE assistant_items SET level = ?2, \
+            "UPDATE assistant_items SET level = ?2, unread = NULL, \
              reason = CASE WHEN text_stored = 1 THEN ?3 ELSE reason END \
              WHERE id = ?1 AND resolution IS NULL",
             params![id, enc(&level)?, reason],
@@ -2033,6 +2119,7 @@ pub(crate) mod tests {
             looks: vec![],
             question_at: None,
             in_text: false,
+            unread: None,
         }
     }
 

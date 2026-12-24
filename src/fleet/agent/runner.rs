@@ -4153,6 +4153,7 @@ async fn handle(
             session_id,
             before,
             after,
+            at,
             limit,
             agent_id,
         } => {
@@ -4161,7 +4162,12 @@ async fn handle(
             // another file, the newest page of the new one, as a reset.
             let moved = agent_id.is_none() && super::tail::note_file(session_id, &path);
             let (before, after, limit, agent) = (*before, *after, *limit, agent_id.clone());
+            let at = *at;
             let page = tokio::task::spawn_blocking(move || match (after, before, moved) {
+                // A time is one in whatever file the session has.
+                _ if at.is_some() => {
+                    transcript::page_at(&path, at.unwrap_or_default(), limit, agent.as_deref())
+                }
                 (Some(_), _, true) => {
                     transcript::page_before(&path, None, limit, None).map(|mut p| {
                         p.reset = true;
@@ -5719,6 +5725,7 @@ esac
                     session_id: sid(),
                     before: None,
                     after: None,
+                    at: None,
                     limit: None,
                     agent_id: None,
                 },
@@ -5865,6 +5872,7 @@ esac
                 session_id: sid.into(),
                 before: None,
                 after: None,
+                at: None,
                 limit: None,
                 agent_id: None,
             };

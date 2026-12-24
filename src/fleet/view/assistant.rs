@@ -4570,6 +4570,7 @@ mod tests {
             looks: vec![],
             question_at: None,
             in_text: false,
+            unread: None,
         }
     }
 
