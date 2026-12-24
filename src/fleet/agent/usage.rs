@@ -52,8 +52,10 @@ pub struct What {
     pub warning: Option<String>,
     /// A filter (`cat`, `grep x`) that reads nothing but its input.
     pub waits_for_input: bool,
-    /// The shell Claude Code runs a command in.
+    /// The shell Claude Code runs a command in, or a subshell of it.
     pub wrapper: bool,
+    /// An emulator nobody can be looking at.
+    pub windowless: bool,
 }
 
 /// Whether `argv` is a filter given no file: it reads its input to the end, so without one it
@@ -137,7 +139,7 @@ pub(super) fn classify<'a>(
         "gradle daemon"
     } else if base == "java" && has("KotlinCompileDaemon") {
         "kotlin daemon"
-    } else if base == "java" && has("worker.org.gradle.process.internal.worker.GradleWorkerMain") {
+    } else if base == "java" && has("Gradle Test Executor") {
         "gradle tests"
     } else if base == "claude" || exe.contains("/share/claude/") {
         "claude"
@@ -171,6 +173,7 @@ pub(super) fn classify<'a>(
             .map(str::to_owned),
         warning,
         waits_for_input: waits_for_input(base, argv),
+        windowless: argv.contains(&"-no-window") || base.ends_with("-headless"),
         wrapper: matches!(base, "zsh" | "bash" | "sh") && has("/shell-snapshots/"),
     }
 }
@@ -397,7 +400,7 @@ impl Meter {
 }
 
 /// Whether each process still runs under a live Claude Code process.
-fn attached(procs: &[Proc]) -> Vec<bool> {
+pub(super) fn attached(procs: &[Proc]) -> Vec<bool> {
     let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     procs
         .iter()
@@ -534,34 +537,34 @@ impl Owners {
     }
 }
 
-/// Whether one of `profile_dirs` holds the conversation of session `id`, and no session in a
-/// terminal works in the same folder (`terminals`): `/clear` gives such a session a new id, and
-/// what it started before still belongs to whoever sits there.
-pub fn has_conversation(profile_dirs: &[PathBuf], id: &str, terminals: &[&str]) -> bool {
-    let busy: Vec<String> = terminals
-        .iter()
-        .map(|cwd| super::cleanup::live::project_dir_name(Path::new(cwd)))
-        .collect();
+/// Whether session `id`, which isn't listed, is one of `profile_dirs`' and really over. A session
+/// gets a new id from `/clear`, a resume or a compaction, and what it started before carries the
+/// old one: with an unfinished session of the same folder (`here`: id and working folder), it
+/// may be that one's.
+pub fn abandoned(profile_dirs: &[PathBuf], id: &str, here: &[(&str, &str)]) -> bool {
+    use super::cleanup::live::{project_dir_name, MAX_PROJECT_DIR};
     let file = format!("{id}.jsonl");
-    let mut folders = profile_dirs.iter().flat_map(|d| {
-        std::fs::read_dir(d.join("projects"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|p| p.path().join(&file).is_file())
-            .map(|p| p.file_name().to_string_lossy().into_owned())
-    });
-    let Some(first) = folders.next() else {
-        return false;
-    };
-    // Claude Code cuts long folder names, so compare what both are sure to have.
-    let same = |folder: &str| {
-        busy.iter().any(|b| {
-            let n = super::cleanup::live::MAX_PROJECT_DIR;
-            b.chars().take(n).eq(folder.chars().take(n))
+    let mut folders = profile_dirs
+        .iter()
+        .flat_map(|d| {
+            std::fs::read_dir(d.join("projects"))
+                .into_iter()
+                .flatten()
+                .flatten()
         })
-    };
-    !same(&first) && !folders.any(|f| same(&f))
+        .map(|p| p.path())
+        .filter(|p| p.join(&file).is_file())
+        .peekable();
+    // Claude Code cuts long folder names, so compare what both are sure to have.
+    let cut = |s: &str| s.chars().take(MAX_PROJECT_DIR).collect::<String>();
+    folders.peek().is_some()
+        && folders.all(|folder| {
+            let name = folder.file_name().map(|n| cut(&n.to_string_lossy()));
+            !here.iter().any(|(other, cwd)| {
+                folder.join(format!("{other}.jsonl")).is_file()
+                    || name.as_deref() == Some(&cut(&project_dir_name(Path::new(cwd))))
+            })
+        })
 }
 
 /// The latest [`Usage`], kept by a thread of its own so that a slow look never holds up a report.
@@ -571,14 +574,20 @@ pub struct Watch {
     repos: Arc<Mutex<Vec<(String, PathBuf)>>>,
 }
 
-/// This user's processes, now.
-pub(super) fn look() -> Vec<Proc> {
-    platform::Looker::default().look()
+/// Looks at this user's processes; one that is kept reads each command line once.
+#[derive(Default)]
+pub(super) struct Eyes(platform::Looker);
+
+impl Eyes {
+    pub fn look(&mut self) -> Vec<Proc> {
+        self.0.look()
+    }
 }
 
-/// Whether a process' standard input is a socket: what Claude Code gives the commands it runs.
-pub(super) fn stdin_is_socket(pid: u32) -> bool {
-    platform::stdin_is_socket(pid)
+/// Names the socket a process reads as its input, the same for every process that was handed
+/// it; `None` when it isn't a socket. Claude Code gives the commands it runs one.
+pub(super) fn stdin_id(pid: u32) -> Option<String> {
+    platform::stdin_id(pid)
 }
 
 impl Watch {
@@ -820,25 +829,28 @@ mod platform {
         (u128::from(ticks) * u128::from(numer) / u128::from(denom)) as u64
     }
 
-    pub fn stdin_is_socket(pid: u32) -> bool {
-        let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { zeroed() }; 256];
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: `fds` is writable for the bytes given.
-        let n = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                fds.as_mut_ptr().cast(),
-                (fds.len() * size_of::<libc::proc_fdinfo>()) as libc::c_int,
-            )
-        };
-        let n = usize::try_from(n).unwrap_or(0) / size_of::<libc::proc_fdinfo>();
-        fds[..n.min(fds.len())]
-            .iter()
-            .any(|f| f.proc_fd == 0 && f.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+    /// Asked rarely (a filter that has waited long), so `lsof` may answer it.
+    pub fn stdin_id(pid: u32) -> Option<String> {
+        let out = std::process::Command::new("/usr/sbin/lsof")
+            .args([
+                "-w",
+                "-n",
+                "-P",
+                "-a",
+                "-d",
+                "0",
+                "-Ftd",
+                "-p",
+                &pid.to_string(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        let field = |f: char| out.lines().find_map(|l| l.strip_prefix(f));
+        (field('t') == Some("unix"))
+            .then(|| field('d').map(str::to_owned))
+            .flatten()
     }
 
     /// The raw `KERN_PROCARGS2` block of a process of this user.
@@ -1005,9 +1017,10 @@ mod platform {
         }
     }
 
-    pub fn stdin_is_socket(pid: u32) -> bool {
-        std::fs::read_link(format!("/proc/{pid}/fd/0"))
-            .is_ok_and(|p| p.to_string_lossy().starts_with("socket:"))
+    pub fn stdin_id(pid: u32) -> Option<String> {
+        let link = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
+        let link = link.to_string_lossy();
+        link.starts_with("socket:").then(|| link.into_owned())
     }
 
     fn what(dir: &Path, name: &str) -> What {

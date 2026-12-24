@@ -153,6 +153,7 @@ impl Row {
 /// A session as `claude agents` lists it, whatever kind it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listed {
+    /// Empty when the listing gave none.
     pub id: String,
     pub cwd: String,
     /// Tied to a terminal: `claude` in a shell, or a `claude -p` run.
@@ -164,13 +165,13 @@ fn everyone(json: &str) -> Vec<Listed> {
     v.as_array()
         .into_iter()
         .flatten()
-        .filter_map(|i| {
+        .map(|i| {
             let text = |k: &str| i.get(k).and_then(Value::as_str);
-            Some(Listed {
-                id: text("sessionId")?.to_owned(),
+            Listed {
+                id: text("sessionId").unwrap_or_default().to_owned(),
                 cwd: text("cwd").unwrap_or_default().to_owned(),
                 terminal: text("kind") == Some("interactive"),
-            })
+            }
         })
         .collect()
 }
@@ -402,7 +403,7 @@ mod tests {
         let got = everyone(json);
         assert_eq!(
             got.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
-            ["a", "b"]
+            ["a", "b", ""]
         );
         assert!(got[0].terminal && got[0].cwd == "/w" && !got[1].terminal);
         assert!(everyone("nothing").is_empty());

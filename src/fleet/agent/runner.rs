@@ -23,8 +23,8 @@ use crate::fleet::attach::host::MAX_ATTACHES;
 use crate::fleet::claude::list::Listed;
 use crate::fleet::claude::{transcript, ClaudeCli, LoadSampler};
 use crate::fleet::proto::{
-    Command, CommandResult, Load, MachineReport, QueuedCommand, SessionInfo, SessionState,
-    ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
+    Command, CommandResult, Load, MachineReport, QueuedCommand, SessionInfo, ACKS_HEADER,
+    PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::fleet::tunnel::agent::TunnelLimit;
 use crate::fleet::tunnel::client::Dialer;
@@ -810,13 +810,8 @@ fn finished(
         .map(|l| (l.id.clone(), Default::default()))
         .collect();
     for s in reported {
-        let ended = matches!(
-            s.state,
-            SessionState::Done | SessionState::Failed | SessionState::Stopped
-        );
         let now = processes::SessionNow {
-            // Done with something still running or scheduled isn't over.
-            done_at_ms: s.finished_at.filter(|_| ended && s.activity.is_none()),
+            done_at_ms: s.finished_at.filter(|_| s.finished()),
             pinned: s.pinned,
         };
         for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
@@ -842,84 +837,105 @@ fn running(reported: &[SessionInfo], default: &str) -> HashMap<u32, super::stuck
         .collect()
 }
 
-/// Tells sessions of commands that seem stuck, without holding up the caller: a message can
-/// wait 20 seconds for its session. One that doesn't get through is tried again next time.
-fn tell_stuck(
-    watch: &Arc<Mutex<super::stuck::Watch>>,
-    sessions: HashMap<u32, super::stuck::Running>,
-    peers: &Arc<super::peers::PeerManager>,
-    machine: &str,
-) {
-    let (watch, peers, machine) = (watch.clone(), peers.clone(), machine.to_owned());
-    tokio::spawn(async move {
-        let w = watch.clone();
-        let look = move || {
-            let (now, now_ms) = (Instant::now(), crate::util::now_ms());
-            lock_any(&w).look(&super::usage::look(), &sessions, now, now_ms)
-        };
-        let Ok(found) = tokio::task::spawn_blocking(look).await else {
-            return;
-        };
-        for s in found {
-            match peers
-                .tell(&s.profile, &s.session, &machine, &s.text())
-                .await
-            {
-                Ok(()) => {
-                    tracing::info!(session = %s.session, pid = s.id.0, "told of a stuck command");
-                    lock_any(&watch).told(s.id);
-                }
-                Err(e) => {
-                    tracing::debug!(session = %s.session, "not told of a stuck command: {e:#}")
-                }
-            }
-        }
-    });
+/// The sessions that go on, terminal ones among them: id and working folder.
+fn unfinished<'a>(reported: &'a [SessionInfo], everyone: &'a [Listed]) -> Vec<(&'a str, &'a str)> {
+    let terminal = everyone.iter().filter(|l| l.terminal);
+    let going = reported.iter().filter(|s| !s.finished());
+    terminal
+        .map(|l| (l.id.as_str(), l.cwd.as_str()))
+        .chain(going.map(|s| (s.session_id.as_str(), s.cwd.as_str())))
+        .collect()
 }
 
-/// One pass of the process cleaner.
-async fn reap(
-    reaper: Arc<Mutex<processes::Reaper>>,
-    sessions: processes::Sessions,
-    mode: super::config::CleanupMode,
-    log: PathBuf,
-) {
-    use super::config::CleanupMode;
-    if mode == CleanupMode::Off {
-        return;
-    }
-    let pass = tokio::task::spawn_blocking(move || {
-        let now = crate::util::now_ms();
-        let mut reaper = lock_any(&reaper);
-        let stops = reaper.plan(
-            &super::usage::look(),
-            &sessions,
-            super::usage::stdin_is_socket,
-            Instant::now(),
-            now,
-        );
-        let done = processes::carry_out(
-            &stops,
-            mode == CleanupMode::Report,
-            super::usage::look,
-            processes::terminate,
-            now,
-        );
-        for s in &stops {
-            reaper.done(s);
+/// What watches over sessions' processes, kept between looks.
+struct Overseer {
+    eyes: super::usage::Eyes,
+    reaper: processes::Reaper,
+    stuck: super::stuck::Watch,
+}
+
+impl Overseer {
+    /// Stops what sessions left running, or in report mode only logs it.
+    fn clean(
+        &mut self,
+        procs: &[super::usage::Proc],
+        sessions: &processes::Sessions,
+        report_only: bool,
+        log: &std::path::Path,
+        now: Instant,
+        now_ms: u64,
+    ) {
+        use super::cleanup::log::{Log, PassSummary};
+        let stdin = super::usage::stdin_id;
+        let plan = self.reaper.plan(procs, sessions, stdin, now, now_ms);
+        let again = || self.eyes.look();
+        let kill = processes::terminate;
+        let mut done = processes::carry_out(&plan.stops, report_only, again, kill, now_ms);
+        for s in &plan.stops {
+            self.reaper.done(s);
         }
         for d in &done {
             tracing::info!(target = %d.target, action = ?d.action, why = %d.why.join(", "), "process cleanup");
         }
-        if !done.is_empty() {
-            let summary = super::cleanup::log::PassSummary::of(now, false, None, &done);
-            if let Err(e) = super::cleanup::log::Log::append(&log, &done, summary, now) {
-                tracing::warn!("cleanup log {}: {e}", log.display());
-            }
+        // A pass a minute would push the others out of the log: only one that did something.
+        if done.is_empty() {
+            return;
         }
-    });
-    if let Err(e) = pass.await {
-        tracing::warn!("process cleanup failed: {e}");
+        done.extend(processes::spared(&plan, now_ms));
+        let summary = PassSummary::of(now_ms, false, Some(processes::ID), &done);
+        if let Err(e) = Log::append(log, &done, summary, now_ms) {
+            tracing::warn!("cleanup log {}: {e}", log.display());
+        }
+    }
+}
+
+/// Looks over this user's processes once: stops what sessions left ([`processes`]) and tells
+/// sessions of commands that seem stuck ([`super::stuck`]). A look still under way isn't joined
+/// by another.
+async fn look_over(
+    overseer: Arc<Mutex<Overseer>>,
+    sessions: processes::Sessions,
+    running: HashMap<u32, super::stuck::Running>,
+    mode: super::config::CleanupMode,
+    log: PathBuf,
+    peers: Option<Arc<super::peers::PeerManager>>,
+    machine: String,
+) {
+    use super::config::CleanupMode;
+    let o = overseer.clone();
+    let look = move || {
+        let mut o = match o.try_lock() {
+            Ok(o) => o,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+        };
+        let (now, now_ms) = (Instant::now(), crate::util::now_ms());
+        let procs = o.eyes.look();
+        if mode != CleanupMode::Off {
+            let report_only = mode == CleanupMode::Report;
+            o.clean(&procs, &sessions, report_only, &log, now, now_ms);
+        }
+        o.stuck.look(&procs, &running, now, now_ms)
+    };
+    let stuck = match tokio::task::spawn_blocking(look).await {
+        Ok(stuck) => stuck,
+        Err(e) => {
+            tracing::warn!("looking over processes failed: {e}");
+            return;
+        }
+    };
+    let Some(peers) = peers else { return };
+    for s in stuck {
+        // Can wait 20 seconds for the session. One that doesn't get it is tried again.
+        let text = s.text();
+        let told = peers.tell(&s.profile, &s.session, &machine, &text);
+        match told.await {
+            Ok(()) => {
+                tracing::info!(session = %s.session, pid = s.id.0, "told of a stuck command");
+                lock_any(&overseer).stuck.told(s.id);
+            }
+            Err(e) => tracing::debug!(session = %s.session, "not told of a stuck command: {e:#}"),
+        }
     }
 }
 
@@ -955,9 +971,12 @@ async fn report_loop(
         custom_probe: cfg.custom_probe.clone(),
     };
     let mut owners = super::usage::Owners::default();
-    let reaper = Arc::new(Mutex::new(processes::Reaper::default()));
-    let mut last_reap = Instant::now();
-    let stuck = Arc::new(Mutex::new(super::stuck::Watch::load(&state_dir(cfg))));
+    let overseer = Arc::new(Mutex::new(Overseer {
+        eyes: super::usage::Eyes::default(),
+        reaper: processes::Reaper::default(),
+        stuck: super::stuck::Watch::load(&state_dir(cfg)),
+    }));
+    let mut last_look = Instant::now();
     let usage = super::usage::Watch::start(usage_repos(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
@@ -1075,37 +1094,41 @@ async fn report_loop(
                     let everyone: Vec<Listed> =
                         profiles.all().iter().flat_map(|p| p.cli.listed()).collect();
                     let listed = working_folders(&report.sessions, &everyone);
-                    let terminals: Vec<&str> = everyone
-                        .iter()
-                        .filter(|l| l.terminal)
-                        .map(|l| l.cwd.as_str())
-                        .collect();
+                    let here = unfinished(&report.sessions, &everyone);
                     let repos = usage_repos(cfg);
                     usage.set_repos(repos.clone());
                     let dirs: Vec<PathBuf> = profiles.all().iter().map(|p| p.dir.clone()).collect();
-                    let whole = complete && listing.missing.is_empty();
-                    let ours = |id: &str| super::usage::has_conversation(&dirs, id, &terminals);
-                    owners.mark(&mut used, &listed, &repos, whole, ours, Instant::now());
-                    if whole && last_reap.elapsed() >= processes::EVERY {
-                        last_reap = Instant::now();
-                        let seen = processes::Sessions {
-                            listed: finished(&report.sessions, &everyone),
-                            gone: owners
-                                .missing_for(processes::GONE_FOR, Instant::now())
-                                .filter(|id| ours(id))
-                                .map(str::to_owned)
-                                .collect(),
-                        };
+                    // An empty listing, or one with a row that can't be told, proves no
+                    // session gone.
+                    let whole = complete
+                        && listing.missing.is_empty()
+                        && !everyone.is_empty()
+                        && everyone.iter().all(|l| !l.id.is_empty());
+                    let over = |id: &str| super::usage::abandoned(&dirs, id, &here);
+                    owners.mark(&mut used, &listed, &repos, whole, over, Instant::now());
+                    if whole && last_look.elapsed() >= processes::EVERY {
+                        last_look = Instant::now();
+                        let gone = owners
+                            .missing_for(processes::GONE_FOR, Instant::now())
+                            .filter(|id| over(id))
+                            .map(str::to_owned)
+                            .collect();
                         let mode = match cfg.cleanup.enabled {
                             true => cfg.cleanup.mode_of(processes::ID),
                             false => super::config::CleanupMode::Off,
                         };
-                        let log = super::cleanup::log::Log::path(&state_dir(cfg));
-                        reap(reaper.clone(), seen, mode, log).await;
-                        if let Some(m) = peers {
-                            let running = running(&report.sessions, &profiles.default().id);
-                            tell_stuck(&stuck, running, m, &cfg.machine);
-                        }
+                        tokio::spawn(look_over(
+                            overseer.clone(),
+                            processes::Sessions {
+                                listed: finished(&report.sessions, &everyone),
+                                gone,
+                            },
+                            running(&report.sessions, &profiles.default().id),
+                            mode,
+                            super::cleanup::log::Log::path(&state_dir(cfg)),
+                            peers.cloned(),
+                            cfg.machine.clone(),
+                        ));
                     }
                     report.load.usage = Some(used);
                     match post_report(link, &report).await {
@@ -4460,12 +4483,22 @@ mod tests {
             finished_at,
             ..SessionInfo::default()
         };
-        let mut waiting = session("later", SessionState::Done, Some(5));
-        waiting.activity = Some(Default::default());
+        let mut waiting = session("later", crate::fleet::proto::SessionState::Done, Some(5));
+        waiting.activity = Some(crate::fleet::proto::Activity {
+            kind: crate::fleet::proto::ActivityKind::Scheduled,
+            ..Default::default()
+        });
+        // Done, and a new turn under way or a question open.
+        let mut turn = session("turn", crate::fleet::proto::SessionState::Done, Some(5));
+        turn.status = Some(crate::fleet::proto::SessionStatus::Busy);
+        let mut asks = session("asks", crate::fleet::proto::SessionState::Done, Some(5));
+        asks.status = Some(crate::fleet::proto::SessionStatus::Waiting);
         let reported = [
-            session("done", SessionState::Done, Some(5)),
-            session("busy", SessionState::Working, Some(5)),
+            session("done", crate::fleet::proto::SessionState::Done, Some(5)),
+            session("busy", crate::fleet::proto::SessionState::Working, Some(5)),
             waiting,
+            turn,
+            asks,
         ];
         let everyone = [listed("shell", true), listed("done", false)];
         let folders = working_folders(&reported, &everyone);
@@ -4474,10 +4507,12 @@ mod tests {
         let ends = finished(&reported, &everyone);
         let end = |id: &str| ends[id].done_at_ms;
         assert_eq!((end("done"), end("done-old")), (Some(5), Some(5)));
-        assert_eq!(
-            (end("shell"), end("busy"), end("later")),
-            (None, None, None)
-        );
+        for id in ["shell", "busy", "later", "turn", "asks"] {
+            assert_eq!(end(id), None, "{id}");
+        }
+        let here = unfinished(&reported, &everyone);
+        let here: Vec<&str> = here.iter().map(|h| h.0).collect();
+        assert_eq!(here, ["shell", "busy", "later", "turn", "asks"]);
     }
 
     #[test]

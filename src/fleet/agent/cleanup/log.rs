@@ -61,9 +61,15 @@ pub struct Decision {
 }
 
 impl Decision {
-    /// Whether the log keeps it one by one (removals, failures and the like; never "kept").
+    /// Whether the log keeps it one by one (removals, failures and the like; never "kept"). What
+    /// the process cleaner would stop is kept too: it is gone from the machine by the time
+    /// anyone asks, and only the log can show whether stopping it would have been right.
     pub fn logged(&self) -> bool {
-        !matches!(self.action, Action::Kept | Action::WouldRemove)
+        match self.action {
+            Action::Kept | Action::Spared => false,
+            Action::WouldRemove => self.cleaner == super::processes::ID,
+            _ => true,
+        }
     }
 }
 

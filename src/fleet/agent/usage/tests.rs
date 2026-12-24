@@ -152,6 +152,17 @@ fn only_the_session_id_is_read_from_the_environment() {
 }
 
 #[test]
+fn what_may_be_stopped_is_told_from_what_looks_like_it() {
+    let emu = |argv: &[&str]| what(&[&["/e/qemu-system-aarch64", "-avd", "p"], argv].concat());
+    assert!(emu(&["-no-window"]).windowless && !emu(&[]).windowless);
+    let worker = "worker.org.gradle.process.internal.worker.GradleWorkerMain";
+    let gradle = |name: &str| what(&["/j/bin/java", "-cp", "x", worker, name]).kind;
+    assert_eq!(gradle("Gradle Test Executor 12"), "gradle tests");
+    // Compilers that a shared Gradle daemon lends to other builds.
+    assert_eq!(gradle("Gradle Worker Daemon 3"), "java");
+}
+
+#[test]
 fn a_folder_names_its_project_and_worktree() {
     let repos = [("app".to_owned(), PathBuf::from("/g/application"))];
     let at = |p: &str| place(Path::new(p), &repos);
@@ -404,26 +415,25 @@ fn a_group_is_left_behind_once_its_session_is_gone_for_a_while() {
     assert_eq!(mark(&["live"], true, MISSING_FOR * 2), none);
 }
 
+/// A session's ids change under it (`/clear`, a resume); an earlier one isn't over while any
+/// session of its folder goes on.
 #[test]
-fn a_conversation_is_found_in_its_profile() {
+fn an_id_is_abandoned_only_when_nobody_in_its_folder_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("projects/-g-app");
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("s1.jsonl"), "").unwrap();
+    for id in ["old", "now"] {
+        std::fs::write(project.join(format!("{id}.jsonl")), "").unwrap();
+    }
     let dirs = [dir.path().to_owned(), dir.path().join("missing")];
-    assert!(has_conversation(&dirs, "s1", &["/g/other"]));
-    assert!(!has_conversation(&dirs, "s2", &[]));
-}
-
-/// `/clear` in a terminal gives the session a new id: what it started before is still its.
-#[test]
-fn a_terminal_session_in_the_folder_keeps_what_an_earlier_id_started() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("projects/-g-app");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("old.jsonl"), "").unwrap();
-    let dirs = [dir.path().to_owned()];
-    assert!(!has_conversation(&dirs, "old", &["/g/app"]));
+    let over = |here: &[(&str, &str)]| abandoned(&dirs, "old", here);
+    assert!(over(&[]));
+    assert!(over(&[("elsewhere", "/g/other")]));
+    // The same folder, by where a session works or by where its conversation is.
+    assert!(!over(&[("unknown", "/g/app")]));
+    assert!(!over(&[("now", "/g/app/.claude/worktrees/w")]));
+    // Of no profile here: nothing is known about it.
+    assert!(!abandoned(&dirs, "foreign", &[]));
 }
 
 #[test]
@@ -468,21 +478,26 @@ fn only_a_filter_with_no_file_waits_for_input() {
 }
 
 #[test]
-fn standard_input_that_is_a_socket_is_known() {
+fn a_handed_down_socket_has_the_same_name_and_another_has_not() {
     use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let mut on_socket = Command::new("cat")
-        .stdin(Stdio::from(OwnedFd::from(theirs)))
-        .spawn()
-        .unwrap();
-    let mut on_pipe = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
-    assert!(stdin_is_socket(on_socket.id()));
-    assert!(!stdin_is_socket(on_pipe.id()));
-    drop(ours);
-    drop(on_pipe.stdin.take());
-    on_socket.wait().unwrap();
-    on_pipe.wait().unwrap();
+    let cat = |stdin: Stdio| Command::new("cat").stdin(stdin).spawn().unwrap();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (other_ours, other) = UnixStream::pair().unwrap();
+    let mut first = cat(OwnedFd::from(theirs.try_clone().unwrap()).into());
+    let mut second = cat(OwnedFd::from(theirs).into());
+    let mut third = cat(OwnedFd::from(other).into());
+    let mut piped = cat(Stdio::piped());
+    let name = stdin_id(first.id());
+    assert!(name.is_some());
+    assert_eq!(stdin_id(second.id()), name);
+    assert_ne!(stdin_id(third.id()), name);
+    assert_eq!(stdin_id(piped.id()), None);
+    drop((ours, other_ours, piped.stdin.take()));
+    for c in [&mut first, &mut second, &mut third, &mut piped] {
+        c.wait().unwrap();
+    }
 }
 
 /// The real probes: this test's own processor time is seen, in the right unit.

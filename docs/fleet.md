@@ -3528,21 +3528,22 @@ that counts what each cleaner kept, by reason, and what one in report mode would
 **Processes** (`processes`, on by default): once a minute the agent stops what sessions left
 running, on every machine it runs on.
 
-- An Android emulator, a headless browser or a Gradle test run whose session finished over an hour
-  ago (unless it is pinned, or has something scheduled or running), or has not been on this machine
-  for 30 minutes (removed, or moved away).
-- `cat`, `grep`, `head` and the like, started by a session without a file to read, that have waited
-  30 minutes for input without using the processor. Claude Code never sends such input, so they
-  would wait for ever; the command they are part of then ends and its session hears of it.
-- The shell of a command whose Claude Code process died over a day ago.
+- An Android emulator without a window, a headless browser or a Gradle test run whose session
+  finished over an hour ago (and isn't pinned, and has nothing running, scheduled or asked), or has
+  been gone from this machine for 30 minutes (removed, moved away, or its terminal closed). A
+  session counts as gone only when no unfinished session works in the same folder, as a session's id
+  changes with `/clear`.
+- `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
+  waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
+  are part of then goes on or ends, and its session hears of it.
 
-Which session a process came from is known from its environment ([above](#what-uses-a-machine)),
-never guessed from its name. Everything else stays, whoever started it: build daemons (they end by
-themselves when idle), `adb`, databases, `tmux`, servers, and anything with one of those, Claude Code
-or an `ssh` tunnel under it. An emulator two sessions share goes with the one that started it. When
-the sessions can't all be listed, nothing is stopped. Stopping is SIGTERM to the process and what
-runs under it, after a second look shows it is the same process; one that ignores it is left. Each
-is in the cleanup log (`reaped`), with why. To keep it from acting, `report_only = ["processes"]`.
+Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
+databases, `tmux`, servers, simulators, emulators with a window, and anything still running under
+Claude Code. An emulator goes with the session that started it, even if another uses it. When the
+sessions can't all be listed, nothing is stopped. Stopping is SIGTERM to the process and what runs
+under it, after a second look shows it is the same process; one that ignores it is left. Each is in
+the cleanup log (`reaped`), with why, beside a count of what was spared, by reason. With
+`report_only = ["processes"]` nothing is stopped, and the log names what would have been.
 
 **Commands that never end.** A command of a session that has used less than 1% of a core for two
 hours is probably stuck: a poll whose condition never comes true, a program waiting for something

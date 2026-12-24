@@ -13,6 +13,8 @@ fn proc(pid: u32, ppid: u32, kind: &str, session: &str) -> Proc {
         what: What {
             kind: kind.into(),
             session: (!session.is_empty()).then(|| session.into()),
+            windowless: true,
+            wrapper: kind == "zsh",
             ..What::default()
         },
         ..Proc::default()
@@ -36,12 +38,13 @@ fn sessions() -> Sessions {
     }
 }
 
+fn whole(procs: &[Proc]) -> Plan {
+    Reaper::default().plan(procs, &sessions(), |_| None, Instant::now(), NOW)
+}
+
 fn plan(procs: &[Proc]) -> Vec<(u32, String)> {
-    Reaper::default()
-        .plan(procs, &sessions(), |_| true, Instant::now(), NOW)
-        .into_iter()
-        .map(|s| (s.id.0, s.why))
-        .collect()
+    let stops = whole(procs).stops;
+    stops.into_iter().map(|s| (s.id.0, s.why)).collect()
 }
 
 #[test]
@@ -92,6 +95,35 @@ fn what_may_serve_others_stays_whoever_started_it() {
 }
 
 #[test]
+fn an_emulator_with_a_window_or_under_a_live_session_stays() {
+    let mut window = proc(5, 1, "emulator", "gone");
+    window.what.windowless = false;
+    // `/clear` twice: the session goes on, under an id the listing doesn't tie to this one.
+    let held = [
+        proc(10, 1, "claude", ""),
+        proc(11, 10, "zsh", ""),
+        proc(12, 11, "emulator", "gone"),
+    ];
+    assert_eq!(plan(&[window.clone()]), []);
+    assert_eq!(plan(&held), []);
+    assert_eq!(
+        whole(&[window]).spared[0].2,
+        "it has a window someone may be looking at"
+    );
+    assert_eq!(whole(&held).spared[0].2, "a session still runs it");
+}
+
+/// A subshell shows its parent's command line, so one a live session left in the background
+/// (`(npm run dev) &`) looks like a command whose Claude Code died.
+#[test]
+fn a_background_subshell_and_its_server_stay_however_old() {
+    let mut shell = proc(5, 1, "zsh", "");
+    shell.started_ms = NOW - 50 * HOUR;
+    let node = proc(6, 5, "node", "gone");
+    assert_eq!(plan(&[shell, node]), []);
+}
+
+#[test]
 fn a_tree_stops_deepest_first_and_once() {
     let procs = [
         proc(5, 1, "emulator", "gone"),
@@ -100,61 +132,84 @@ fn a_tree_stops_deepest_first_and_once() {
         proc(8, 1, "node", ""),
     ];
     let mut r = Reaper::default();
-    let stops = r.plan(&procs, &sessions(), |_| true, Instant::now(), NOW);
+    let mut look = || {
+        r.plan(&procs, &sessions(), |_| None, Instant::now(), NOW)
+            .stops
+    };
+    let stops = look();
     assert_eq!(stops.len(), 1);
     assert_eq!(stops[0].tree, [(7, 70), (6, 60), (5, 50)]);
     r.done(&stops[0]);
     // One that ignores the signal isn't asked again every minute.
-    assert_eq!(
-        r.plan(&procs, &sessions(), |_| true, Instant::now(), NOW),
-        []
-    );
+    let again = r.plan(&procs, &sessions(), |_| None, Instant::now(), NOW);
+    assert_eq!(again.stops, []);
 }
 
-#[test]
-fn a_filter_waiting_for_input_goes_after_half_an_hour_without_progress() {
-    let mut cat = proc(5, 4, "cat", "live");
+/// `cat` (12) in the shell (11) of a command of the session whose Claude Code is 10.
+fn waiting() -> Vec<Proc> {
+    let mut cat = proc(12, 11, "cat", "");
     cat.what.waits_for_input = true;
+    vec![proc(10, 1, "claude", ""), proc(11, 10, "zsh", ""), cat]
+}
+
+/// What a look finds after `cat` has waited for `after`.
+fn after(procs: &[Proc], after: Duration, stdin: impl Fn(u32) -> Option<String>) -> usize {
     let mut r = Reaper::default();
     let t0 = Instant::now();
-    let at = |r: &mut Reaper, cat: &Proc, after: Duration, socket: bool| {
-        r.plan(
-            std::slice::from_ref(cat),
-            &sessions(),
-            |_| socket,
-            t0 + after,
-            NOW,
-        )
+    r.plan(procs, &sessions(), &stdin, t0, NOW);
+    r.plan(procs, &sessions(), &stdin, t0 + after, NOW)
+        .stops
         .len()
-    };
-    assert_eq!(at(&mut r, &cat, Duration::ZERO, true), 0);
-    assert_eq!(
-        at(&mut r, &cat, BLOCKED_FOR - Duration::from_secs(1), true),
-        0
-    );
-    // In a pipeline it waits for the command before it.
-    assert_eq!(at(&mut r, &cat, BLOCKED_FOR, false), 0);
-    assert_eq!(at(&mut r, &cat, BLOCKED_FOR, true), 1);
-    // It read something: the wait starts over.
-    cat.cpu_ns += 1;
-    assert_eq!(at(&mut r, &cat, BLOCKED_FOR, true), 0);
-    assert_eq!(at(&mut r, &cat, BLOCKED_FOR * 2, true), 1);
 }
 
 #[test]
-fn a_command_whose_claude_code_died_goes_after_a_day() {
-    let wrapper = |ppid: u32, age: u64| {
-        let mut p = proc(5, ppid, "zsh", "");
-        p.what.wrapper = true;
-        p.started_ms = NOW - age;
-        p
-    };
-    assert_eq!(plan(&[wrapper(1, 25 * HOUR)]).len(), 1);
-    assert_eq!(plan(&[wrapper(1, 23 * HOUR)]), []);
-    // Its Claude Code still runs: that session's to stop.
-    assert_eq!(plan(&[wrapper(4, 25 * HOUR)]), []);
-    // A tunnel it keeps is somebody's still.
-    assert_eq!(plan(&[wrapper(1, 25 * HOUR), proc(6, 5, "ssh", "")]), []);
+fn a_filter_on_its_commands_own_input_goes_after_half_an_hour() {
+    let same = |_| Some("0x1".to_owned());
+    let procs = waiting();
+    assert_eq!(after(&procs, BLOCKED_FOR, same), 1);
+    assert_eq!(after(&procs, BLOCKED_FOR - Duration::from_secs(1), same), 0);
+    // Through a subshell too.
+    let mut deeper = waiting();
+    deeper[2].ppid = 13;
+    deeper.push(proc(13, 11, "zsh", ""));
+    assert_eq!(after(&deeper, BLOCKED_FOR, same), 1);
+}
+
+#[test]
+fn a_filter_something_else_feeds_stays() {
+    // A pipeline, or a program that gave it a socket of its own.
+    assert_eq!(after(&waiting(), BLOCKED_FOR, |_| None), 0);
+    assert_eq!(
+        after(&waiting(), BLOCKED_FOR, |pid| Some(pid.to_string())),
+        0
+    );
+    let same = |_| Some("0x1".to_owned());
+    // Node's child, sshd's, a person's own shell's.
+    for parent in ["node", "sshd", "java"] {
+        let mut procs = waiting();
+        procs[1].what.kind = parent.into();
+        assert_eq!(after(&procs, BLOCKED_FOR, same), 0, "{parent}");
+    }
+    let mut own = waiting();
+    own[1].what.wrapper = false;
+    assert_eq!(after(&own, BLOCKED_FOR, same), 0);
+}
+
+#[test]
+fn a_filter_that_reads_starts_its_wait_over() {
+    let same = |_| Some("0x1".to_owned());
+    let mut procs = waiting();
+    let mut r = Reaper::default();
+    let t0 = Instant::now();
+    r.plan(&procs, &sessions(), same, t0, NOW);
+    procs[2].cpu_ns += 1;
+    assert_eq!(
+        r.plan(&procs, &sessions(), same, t0 + BLOCKED_FOR, NOW)
+            .stops,
+        []
+    );
+    let later = t0 + BLOCKED_FOR * 2;
+    assert_eq!(r.plan(&procs, &sessions(), same, later, NOW).stops.len(), 1);
 }
 
 #[test]
@@ -183,9 +238,10 @@ fn only_the_same_process_is_stopped_and_failures_are_said() {
         (d[0].action, d[0].target.as_str()),
         (Action::Reaped, "pid 5 emulator x")
     );
-    // Report mode stops nothing.
+    // Report mode stops nothing, and the log says what it would have.
     let d = carry_out(&[stop(5)], true, there, |_| panic!("stopped"), NOW);
     assert_eq!(d[0].action, Action::WouldRemove);
+    assert!(d[0].logged());
     let refuse = |_| Err(std::io::Error::from_raw_os_error(libc::EPERM));
     assert_eq!(
         carry_out(&[stop(5)], false, there, refuse, NOW)[0].action,

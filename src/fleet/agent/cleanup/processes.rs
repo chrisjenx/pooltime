@@ -1,17 +1,18 @@
-//! Stops what sessions left running: an emulator whose session is done or gone, a command of a
-//! session that died, a filter waiting for input that never comes
-//! (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`, "Process reaping").
+//! Stops what sessions left running: an emulator whose session is done or gone, a filter waiting
+//! for input that never comes (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`,
+//! "Process reaping").
 //!
-//! Only what is known to come from a Claude Code session is ever considered, and of that only
-//! kinds that serve nobody else ([`DISPOSABLE`]); a build daemon, a database or `tmux` stays,
-//! whoever started it. A stop is SIGTERM to the process and what runs under it, the deepest
-//! first, after a fresh look shows the same process; one that ignores it is logged and left.
+//! Only what is known to come from a Claude Code session is considered: by its session id, or by
+//! running in the shell of a session's command. Of that, only kinds that serve nobody else
+//! ([`DISPOSABLE`]); a build daemon, a server, a database or `tmux` stays, whoever started it.
+//! Any doubt spares. A stop is SIGTERM to the process and what runs under it, the deepest first,
+//! after a fresh look shows the same process; one that ignores it is left.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::log::{Action, Decision};
-use crate::fleet::agent::usage::{Proc, DISPOSABLE};
+use crate::fleet::agent::usage::{attached, Proc, DISPOSABLE};
 
 pub const ID: &str = "processes";
 
@@ -23,9 +24,6 @@ pub const GONE_FOR: Duration = Duration::from_secs(30 * 60);
 const DONE_FOR_MS: u64 = 60 * 60 * 1000;
 /// How long a filter must have waited without using the processor at all.
 const BLOCKED_FOR: Duration = Duration::from_secs(30 * 60);
-/// How old a command must be whose Claude Code process died without stopping it.
-const ORPHAN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
-
 type Id = (u32, u64);
 
 /// What the reaper needs to know of a listed session.
@@ -54,6 +52,21 @@ pub struct Stop {
     pub tree: Vec<Id>,
 }
 
+/// What a look over the processes came to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub stops: Vec<Stop>,
+    /// What could have gone and stays, and why.
+    pub spared: Vec<(Id, String, &'static str)>,
+}
+
+enum Verdict {
+    Stop(&'static str),
+    Spare(&'static str),
+    /// Nothing this cleaner looks at.
+    Other,
+}
+
 /// Finds what to stop. Kept between passes: whether a process made progress takes two looks.
 #[derive(Default)]
 pub struct Reaper {
@@ -64,81 +77,132 @@ pub struct Reaper {
 }
 
 impl Reaper {
-    /// `stdin_is_socket` asks whether a process reads Claude Code's own end of a command's
-    /// input, which stays open and empty for as long as the command runs.
+    /// `stdin_id` names the socket a process reads as its input, so that two can be compared;
+    /// `None` when it isn't a socket.
     pub fn plan(
         &mut self,
         procs: &[Proc],
         sessions: &Sessions,
-        stdin_is_socket: impl Fn(u32) -> bool,
+        stdin_id: impl Fn(u32) -> Option<String>,
         now: Instant,
         now_ms: u64,
-    ) -> Vec<Stop> {
+    ) -> Plan {
         let ids: HashSet<Id> = procs.iter().map(id).collect();
         self.still.retain(|i, _| ids.contains(i));
         self.asked.retain(|i| ids.contains(i));
-        let mut out: Vec<Stop> = Vec::new();
-        for p in procs {
-            if self.asked.contains(&id(p)) || out.iter().any(|s| s.tree.contains(&id(p))) {
+        let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+        let mut out = Plan::default();
+        for (p, attached) in procs.iter().zip(attached(procs)) {
+            if self.asked.contains(&id(p)) || out.stops.iter().any(|s| s.tree.contains(&id(p))) {
                 continue;
             }
-            let Some(why) = self.why(p, sessions, &stdin_is_socket, now, now_ms) else {
-                continue;
+            let verdict = match self.blocked(p, &by_pid, &stdin_id, now) {
+                true => Verdict::Stop("waited 30 minutes for input that never comes"),
+                false => left(p, attached, sessions, now_ms),
             };
-            let Some(tree) = tree(p, procs) else { continue };
             let name = match &p.what.detail {
                 Some(d) => format!("{} {d}", p.what.kind),
                 None => p.what.kind.clone(),
             };
+            let why = match verdict {
+                Verdict::Other => continue,
+                Verdict::Spare(why) => {
+                    out.spared.push((id(p), name, why));
+                    continue;
+                }
+                Verdict::Stop(why) => why,
+            };
+            let Some(tree) = tree(p, procs) else {
+                out.spared
+                    .push((id(p), name, "something others use runs under it"));
+                continue;
+            };
             // One found first inside this one's tree goes with it.
-            out.retain(|s| !tree.contains(&s.id));
-            out.push(Stop {
+            out.stops.retain(|s| !tree.contains(&s.id));
+            out.stops.push(Stop {
                 id: id(p),
                 name,
-                why,
+                why: why.to_owned(),
                 tree,
             });
         }
         out
     }
 
-    fn why(
+    /// A filter of a session's command that reads the very input Claude Code gave the command's
+    /// shell, which stays open and empty for as long as the command runs. One in a pipeline, or
+    /// started by a program that feeds it, reads something else.
+    fn blocked(
         &mut self,
         p: &Proc,
-        sessions: &Sessions,
-        stdin_is_socket: &impl Fn(u32) -> bool,
+        by_pid: &HashMap<u32, &Proc>,
+        stdin_id: &impl Fn(u32) -> Option<String>,
         now: Instant,
-        now_ms: u64,
-    ) -> Option<String> {
-        if p.what.waits_for_input {
-            let (cpu, since) = self.still.entry(id(p)).or_insert((p.cpu_ns, now));
-            if *cpu != p.cpu_ns {
-                (*cpu, *since) = (p.cpu_ns, now);
-            }
-            if now.duration_since(*since) >= BLOCKED_FOR && stdin_is_socket(p.pid) {
-                return Some("waited 30 minutes for input that never comes".to_owned());
-            }
+    ) -> bool {
+        if !p.what.waits_for_input {
+            return false;
         }
-        // A shell Claude Code started for a command, and Claude Code itself gone.
-        if p.what.wrapper && p.ppid == 1 && now_ms.saturating_sub(p.started_ms) >= ORPHAN_AGE_MS {
-            return Some("its session's process ended over a day ago".to_owned());
+        let (cpu, since) = self.still.entry(id(p)).or_insert((p.cpu_ns, now));
+        if *cpu != p.cpu_ns {
+            (*cpu, *since) = (p.cpu_ns, now);
         }
-        if !DISPOSABLE.contains(&p.what.kind.as_str()) {
-            return None;
+        if now.duration_since(*since) < BLOCKED_FOR {
+            return false;
         }
-        let session = p.what.session.as_ref()?;
-        if sessions.gone.contains(session) {
-            return Some("its session is gone".to_owned());
-        }
-        let s = sessions.listed.get(session)?;
-        let done = s.done_at_ms?;
-        (!s.pinned && now_ms.saturating_sub(done) >= DONE_FOR_MS)
-            .then(|| "its session finished over an hour ago".to_owned())
+        let Some(shell) = command_shell(p, by_pid) else {
+            return false;
+        };
+        stdin_id(p.pid).is_some_and(|i| stdin_id(shell.pid) == Some(i))
     }
 
     /// Notes that `stop` was carried out (or, in report mode, logged).
     pub fn done(&mut self, stop: &Stop) {
         self.asked.extend(stop.tree.iter().copied());
+    }
+}
+
+/// The shell Claude Code runs the command in that `p` is part of, with only shells in between.
+fn command_shell<'a>(p: &Proc, by_pid: &HashMap<u32, &'a Proc>) -> Option<&'a Proc> {
+    let mut at = *by_pid.get(&p.ppid)?;
+    for _ in 0..32 {
+        if !matches!(at.what.kind.as_str(), "zsh" | "bash" | "sh") {
+            return None;
+        }
+        let parent = *by_pid.get(&at.ppid)?;
+        if at.what.wrapper && parent.what.kind == "claude" {
+            return Some(at);
+        }
+        at = parent;
+    }
+    None
+}
+
+/// Whether `p` was left by a session that has no more use for it.
+fn left(p: &Proc, attached: bool, sessions: &Sessions, now_ms: u64) -> Verdict {
+    if !DISPOSABLE.contains(&p.what.kind.as_str()) {
+        return Verdict::Other;
+    }
+    if p.what.kind == "emulator" && !p.what.windowless {
+        return Verdict::Spare("it has a window someone may be looking at");
+    }
+    let Some(session) = &p.what.session else {
+        return Verdict::Spare("no session known");
+    };
+    let Some(s) = sessions.listed.get(session) else {
+        return match sessions.gone.contains(session) {
+            // Its session goes by another id now.
+            _ if attached => Verdict::Spare("a session still runs it"),
+            true => Verdict::Stop("its session is gone"),
+            false => Verdict::Spare("its session may still be here"),
+        };
+    };
+    match s.done_at_ms {
+        None => Verdict::Spare("its session isn't finished"),
+        Some(_) if s.pinned => Verdict::Spare("its session is pinned"),
+        Some(at) if now_ms.saturating_sub(at) < DONE_FOR_MS => {
+            Verdict::Spare("its session finished less than an hour ago")
+        }
+        Some(_) => Verdict::Stop("its session finished over an hour ago"),
     }
 }
 
@@ -229,6 +293,22 @@ pub fn carry_out(
                 action,
                 why,
             }
+        })
+        .collect()
+}
+
+/// What was spared, for the log beside what was stopped.
+pub fn spared(plan: &Plan, now_ms: u64) -> Vec<Decision> {
+    plan.spared
+        .iter()
+        .map(|((pid, _), name, why)| Decision {
+            at: now_ms,
+            cleaner: ID.to_owned(),
+            target: format!("pid {pid} {name}"),
+            bytes: None,
+            count: None,
+            action: Action::Spared,
+            why: vec![(*why).to_owned()],
         })
         .collect()
 }
