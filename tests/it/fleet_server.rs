@@ -1205,6 +1205,54 @@ async fn pin_routes_to_the_holder_and_needs_the_capability_and_a_body() {
 }
 
 #[tokio::test]
+async fn pins_on_two_machines_keep_one_order_every_view_sees() {
+    let f = start(Settings::default()).await;
+    let a = f.join(Role::Machine, "a").await;
+    let b = f.join(Role::Machine, "b").await;
+    let mover = f.join(Role::View, "laptop").await;
+    let other = f.join(Role::View, "phone").await;
+    for (token, name) in [(&a, "a"), (&b, "b")] {
+        let mut r = machine(name, &["app"], 1);
+        r.sessions[0].pinned = true;
+        r.sessions[0].pin_order = Some(0);
+        f.report(token, &r).await;
+    }
+    let places = || async {
+        let snap: Value = f
+            .req("GET", "/fleet/v1/sessions", Some(&other), None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let mut pins: Vec<(u64, String)> = snap["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let id = s["session_id"].as_str().unwrap().to_owned();
+                (s["pin_order"].as_u64().unwrap(), id)
+            })
+            .collect();
+        pins.sort();
+        pins.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(places().await, ["a-s0", "b-s0"]);
+    // Neither machine is asked: no pin of its own was passed.
+    let r = f
+        .req(
+            "POST",
+            "/fleet/v1/sessions/b-s0/pin_order",
+            Some(&mover),
+            Some(json!({"to": 0})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let out: Value = r.json().await.unwrap();
+    assert_eq!(out["result"]["ok"], true);
+    assert_eq!(places().await, ["b-s0", "a-s0"]);
+}
+
+#[tokio::test]
 async fn rename_order_and_reply_route_to_the_holder_and_check_capability_and_body() {
     let f = start(Settings::default()).await;
     let a = f.join(Role::Machine, "a").await;

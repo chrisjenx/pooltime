@@ -983,9 +983,14 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
   The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
   there shows the pin too. Pinned sessions list first.
-- **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour. Order is stored in Claude Code's own
-  files on each machine. Two pinned sessions on different machines can't swap: each machine keeps its
-  own pin order.
+- **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour, on any machine. No view keeps an
+  order of its own, so every view and the phone app show the same one. The order inside a group is
+  stored in Claude Code's own files on each machine. The order of pinned sessions is the fleet
+  server's (in `fleet.db`), as each machine's pin list knows only its own; a session keeps its place
+  when it moves or its machine is offline, and one pinned anew goes last (one unpinned
+  and pinned again in `claude agents` gets its old place back). The server keeps each
+  machine's own list in step, but a reorder made in `claude agents` there doesn't change the
+  fleet's order. With an older fleet server, pins on different machines can't swap.
 - **Remove:** `Ctrl+X` stops a running session; a second `Ctrl+X` within 1.5 s removes it
   (`claude stop`, then `claude rm`).
 

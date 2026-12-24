@@ -118,7 +118,7 @@ pub enum Action {
     Automated(FleetSession, bool),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
-    /// Move a pinned session to this place in its machine's pin list.
+    /// Move a pinned session to this place among the pins.
     MovePin(FleetSession, u32),
     /// The text and the pasted images it refers to.
     Reply(FleetSession, String, Vec<(u32, PathBuf)>),
@@ -2539,9 +2539,9 @@ impl App {
     }
 
     fn swap_pins(&mut self, s: FleetSession, n: FleetSession, now: Instant) -> Action {
-        if s.machine != n.machine {
+        if s.machine != n.machine && !self.one_pin_order() {
             self.set_status(
-                "pinned sessions on different machines keep each machine's pin order",
+                "update the fleet server to reorder pins across machines",
                 true,
                 now,
             );
@@ -3332,6 +3332,14 @@ impl App {
             .server_capabilities
             .iter()
             .any(|c| c == server_capability::AUTOMATED)
+    }
+
+    /// The fleet server keeps one order for pins; an older one leaves it to each machine.
+    fn one_pin_order(&self) -> bool {
+        self.snap
+            .server_capabilities
+            .iter()
+            .any(|c| c == server_capability::PIN_ORDER)
     }
 
     /// The fleet server respawns sessions: with an older one ctrl+l is hidden.
@@ -5147,6 +5155,30 @@ mod tests {
             .collect();
         assert_eq!(pinned, ["3", "2"]);
         assert_eq!(a.selected, sid("2"));
+    }
+
+    #[test]
+    fn pins_on_different_machines_swap_when_the_server_keeps_their_order() {
+        let (mut a, now) = (app(), Instant::now());
+        let mut snap = a.snap.clone();
+        let mut pins = Vec::new();
+        for (order, s) in snap.sessions.iter_mut().take(2).enumerate() {
+            s.machine = format!("mini-{order}");
+            s.info.pinned = true;
+            s.info.pin_order = Some(order as u32);
+            pins.push(s.info.session_id.clone());
+        }
+        a.set_snapshot(snap.clone());
+        a.selected = sid(&pins[0]);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(a.handle_key(down, now), Action::None, "an older server");
+        snap.server_capabilities = vec![server_capability::PIN_ORDER.into()];
+        a.set_snapshot(snap);
+        let act = a.handle_key(down, now);
+        assert!(
+            matches!(act, Action::MovePin(ref s, 1) if s.info.session_id == pins[0]),
+            "{act:?}"
+        );
     }
 
     #[test]
