@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.64.0](https://github.com/chrisjenx/pooltime/compare/v1.63.0...v1.64.0) (2026-12-24)
+
+
+### Features
+
+* **view:** the assistant suggests asking a session for a missing picture, reason or proof of testing first ([#385](https://github.com/chrisjenx/pooltime/issues/385)) ([7484749](https://github.com/chrisjenx/pooltime/commit/74847499cbb9b364058a94d09fd7b937f1dce51c)), refs [#375](https://github.com/chrisjenx/pooltime/issues/375)
+
 ## [1.63.0](https://github.com/chrisjenx/pooltime/compare/v1.62.0...v1.63.0) (2026-12-24)
 
 
