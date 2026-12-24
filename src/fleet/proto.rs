@@ -335,6 +335,9 @@ pub struct UsageGroup {
     /// Its session isn't on this machine any more.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub left_behind: bool,
+    /// It still runs under a Claude Code process; the agent's own note, never sent.
+    #[serde(skip)]
+    pub attached: bool,
     /// Something wasteful about how it runs, and what to do, in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -5478,6 +5481,7 @@ mod tests {
                         pid: 42,
                         age_secs: 600,
                         left_behind: true,
+                        attached: false,
                         warning: Some("draws on the CPU".into()),
                     }],
                 }),

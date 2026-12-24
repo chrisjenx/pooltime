@@ -12488,14 +12488,14 @@ fn machines_with_usage() -> super::app::App {
         if m.name == "mini-1" {
             m.load.load1 = Some(105.4);
             m.load.usage = Some(Usage {
-                cores: 16.7,
+                cores: 21.7,
                 secs: 60,
                 other_cores: 1.6,
                 groups: vec![
                     UsageGroup {
                         session: Some(session.clone()),
                         warning: Some("draws on the CPU: started without -gpu host".into()),
-                        ..group("emulator", "driver", 7.5, 2)
+                        ..group("emulator", "driver", 12.5, 2)
                     },
                     UsageGroup {
                         worktree: Some("b".into()),
@@ -12530,14 +12530,20 @@ fn the_machines_screen_says_what_uses_a_busy_machine() {
                 .unwrap_or_else(|| panic!("no {what:?} at {width}:\n{s}"))
         };
         assert!(
-            s.contains("cpu 16.7/18 cores · load 105 · mem 32/64 GB"),
+            s.contains("cpu 21.7/18 cores · load 105 · mem 32/64 GB"),
             "{s}"
         );
-        assert!(at("by project  app 12.4 cores 13.0 GB") < at("emulator driver"));
+        assert!(at("by project  app 17.4 cores 13.0 GB") < at("emulator driver"));
         // The two daemons are one row, under the emulator that takes more.
         assert!(at("emulator driver") < at("gradle daemon ×2"));
         assert!(at("app · 2 worktrees") == at("gradle daemon ×2"));
         assert_eq!(at("draws on the CPU"), at("emulator driver") + 1);
+        // Ten cores and more keep the columns and the age.
+        let row = s.lines().nth(at("emulator driver")).unwrap();
+        assert!(
+            row.contains("    12.5 cores") && row.trim_end().ends_with(" 35m"),
+            "{s}"
+        );
         // Small, but left behind: shown, with what stops it.
         assert_eq!(at("no live session"), at("emulator old"));
         at("left behind in app · stop it: pooltime ssh mini-1 -- kill 48211");
@@ -12546,6 +12552,40 @@ fn the_machines_screen_says_what_uses_a_busy_machine() {
         // The others can't say.
         at("what uses it is not reported by pooltime 1.58.0: update this machine");
         assert!(s.lines().all(|l| l.chars().count() <= width as usize));
+    }
+}
+
+/// The commonest waste: a finished session's emulator. Its long name never hides that it is done.
+#[test]
+fn a_done_sessions_emulator_says_so_and_how_to_stop_it() {
+    let mut a = machines_with_usage();
+    let mut snap = a.snap.clone();
+    let m = snap
+        .machines
+        .iter()
+        .position(|m| m.name == "mini-1")
+        .unwrap();
+    let groups = &mut snap.machines[m].load.usage.as_mut().unwrap().groups;
+    let id = groups[0].session.clone();
+    // The same session started a daemon, which others use too, and a small shell.
+    for g in groups.iter_mut().filter(|g| g.kind != "emulator") {
+        g.session = id.clone();
+    }
+    for s in snap
+        .sessions
+        .iter_mut()
+        .filter(|s| Some(&s.info.session_id) == id.as_ref())
+    {
+        s.info.name = "a session with quite a long name to cut".into();
+        s.info.state = SessionState::Done;
+        s.info.activity = None;
+    }
+    a.set_snapshot(snap);
+    for width in [80, 120] {
+        let s = screen(&a, width, 60);
+        assert!(s.contains("… (done)"), "{s}");
+        let stop = "its session is done · stop it: pooltime ssh mini-1 -- kill 48211";
+        assert_eq!(s.matches(stop).count(), 1, "{s}");
     }
 }
 

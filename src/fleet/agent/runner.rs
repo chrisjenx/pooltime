@@ -780,6 +780,14 @@ fn move_ctx(
     ctx
 }
 
+/// This machine's checkouts by name, as [`super::usage`] tells projects by.
+fn usage_repos(cfg: &AgentConfig) -> Vec<(String, PathBuf)> {
+    cfg.all_repos()
+        .into_iter()
+        .map(|(name, path)| (name, path.into()))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn report_loop(
     cfg: &AgentConfig,
@@ -804,12 +812,7 @@ async fn report_loop(
         custom_probe: cfg.custom_probe.clone(),
     };
     let mut owners = super::usage::Owners::default();
-    let repos: Vec<(String, PathBuf)> = cfg
-        .all_repos()
-        .into_iter()
-        .map(|(name, path)| (name, path.into()))
-        .collect();
-    let usage = super::usage::Watch::start(repos.clone());
+    let usage = super::usage::Watch::start(usage_repos(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
     let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
@@ -923,15 +926,21 @@ async fn report_loop(
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
                     let mut used = usage.latest();
-                    let listed = report
-                        .sessions
+                    let ids: Vec<String> = profiles
+                        .all()
                         .iter()
-                        .flat_map(|s| {
-                            std::iter::once(&s.session_id)
-                                .chain(&s.other_ids)
-                                .map(|id| (id.as_str(), s.cwd.as_str()))
-                        })
+                        .flat_map(|p| p.cli.listed_ids())
                         .collect();
+                    // Sessions in a terminal aren't reported, but they are there.
+                    let mut listed: HashMap<&str, &str> =
+                        ids.iter().map(|id| (id.as_str(), "")).collect();
+                    for s in &report.sessions {
+                        for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
+                            listed.insert(id, &s.cwd);
+                        }
+                    }
+                    let repos = usage_repos(cfg);
+                    usage.set_repos(repos.clone());
                     let dirs: Vec<PathBuf> = profiles.all().iter().map(|p| p.dir.clone()).collect();
                     owners.mark(
                         &mut used,

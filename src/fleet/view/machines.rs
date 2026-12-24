@@ -9,12 +9,14 @@ use ratatui::text::{Line, Span};
 use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
+use crate::fleet::agent::usage::DISPOSABLE;
 use crate::fleet::proto::{MachineInfo, UsageGroup};
 use crate::util::human_bytes;
 
 const INDENT: &str = "    ";
-/// From this many columns up a row has a project and a session cell; under it, one of them.
-const WIDE: usize = 100;
+/// From this many columns up a row has a project and a session cell; under it, one of them, as
+/// a session's name needs some 20.
+const WIDE: usize = 110;
 /// A row of its own from this much on; the rest are added up in one line.
 const SHOWN_CORES: f64 = 0.5;
 const SHOWN_MEM: u64 = 2 << 30;
@@ -26,14 +28,36 @@ struct UsageRow {
     what: String,
     /// The project, and its worktree when there is just one.
     place: String,
-    /// The session's name, or that there is none any more.
-    session: Option<(String, bool)>,
+    session: Option<Owner>,
     cores: f64,
     mem: u64,
     age_secs: u64,
     warning: Option<String>,
-    /// Left behind: the project and the process to stop.
-    left: Option<(Option<String>, u32)>,
+    /// Nobody needs it any more: why, and the process to stop.
+    stop: Option<(String, u32)>,
+}
+
+/// Whose a row is.
+enum Owner {
+    Session(String),
+    /// A session that is done, which has no use for an emulator any more.
+    Done(String),
+    /// Its session isn't there any more.
+    Gone,
+}
+
+impl Owner {
+    /// In `width` columns; what is wrong is never cut, the name is.
+    fn text(&self, width: usize) -> String {
+        match self {
+            Owner::Session(name) => truncate(name, width),
+            Owner::Done(name) => {
+                let mark = " (done)";
+                format!("{}{mark}", truncate(name, width.saturating_sub(mark.len())))
+            }
+            Owner::Gone => truncate("no live session", width),
+        }
+    }
 }
 
 /// Rounded as shown, so rows don't trade places over what nobody can see.
@@ -105,11 +129,20 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
                     place.push_str(&format!(" · {w}"));
                 }
             }
-            let left = gs.iter().find(|g| g.left_behind);
-            let session = if left.is_some() {
-                Some(("no live session".to_owned(), true))
+            let session = if gs.iter().any(|g| g.left_behind) {
+                Some(Owner::Gone)
             } else {
-                session.and_then(|id| session_cell(app, m, id))
+                session.and_then(|id| owner(app, m, id))
+            };
+            let why = match &session {
+                Some(Owner::Gone) => Some(match &gs[0].project {
+                    Some(p) => format!("left behind in {p}"),
+                    None => "left behind".to_owned(),
+                }),
+                Some(Owner::Done(_)) if DISPOSABLE.contains(&kind) => {
+                    Some("its session is done".to_owned())
+                }
+                _ => None,
             };
             UsageRow {
                 what,
@@ -119,7 +152,7 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
                 mem: gs.iter().map(|g| g.mem_bytes).sum(),
                 age_secs: gs.iter().map(|g| g.age_secs).max().unwrap_or(0),
                 warning: gs.iter().find_map(|g| g.warning.clone()),
-                left: left.map(|g| (g.project.clone(), g.pid)),
+                stop: why.map(|w| (w, gs[0].pid)),
             }
         })
         .collect();
@@ -135,17 +168,16 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
     rows
 }
 
-/// The name of the session that started something, and whether to look at it: one that is done
-/// has no use for an emulator any more.
-fn session_cell(app: &App, m: &MachineInfo, id: &str) -> Option<(String, bool)> {
+/// The session that started something, when it is listed.
+fn owner(app: &App, m: &MachineInfo, id: &str) -> Option<Owner> {
     let s = app.snap.sessions.iter().find(|s| {
         s.machine == m.name && (s.info.session_id == id || s.info.other_ids.iter().any(|o| o == id))
     })?;
-    let done = state_group(&s.info) == Group::Completed;
-    Some(if done {
-        (format!("{} (done)", s.info.name), true)
+    let name = s.info.name.clone();
+    Some(if state_group(&s.info) == Group::Completed {
+        Owner::Done(name)
     } else {
-        (s.info.name.clone(), false)
+        Owner::Session(name)
     })
 }
 
@@ -279,10 +311,12 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
     let mut rows = usage_rows(app, m, s.mem && !s.cpu);
     let mut calm_room = CALM_ROWS;
     let (shown, small): (Vec<_>, Vec<_>) = rows.drain(..).partition(|r| {
-        if r.warning.is_some() || r.left.is_some() {
+        let big = r.cores >= SHOWN_CORES || r.mem >= SHOWN_MEM;
+        // A done session's shell or two is no news; what a session that is gone left is.
+        let stop = r.stop.is_some() && (big || matches!(r.session, Some(Owner::Gone)));
+        if r.warning.is_some() || stop {
             return true;
         }
-        let big = r.cores >= SHOWN_CORES || r.mem >= SHOWN_MEM;
         if !busy && big {
             let room = calm_room > 0;
             calm_room = calm_room.saturating_sub(1);
@@ -298,15 +332,9 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
                 Style::new().fg(AMBER),
             ));
         }
-        if let Some((project, pid)) = &r.left {
-            let from = project
-                .as_ref()
-                .map_or(String::new(), |p| format!(" in {p}"));
+        if let Some((why, pid)) = &r.stop {
             out.push(Line::from(vec![
-                Span::styled(
-                    format!("{INDENT}  left behind{from}"),
-                    Style::new().fg(AMBER),
-                ),
+                Span::styled(format!("{INDENT}  {why}"), Style::new().fg(AMBER)),
                 Span::styled(
                     format!(" · stop it: pooltime ssh {} -- kill {pid}", m.name),
                     dark(),
@@ -328,7 +356,7 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
     if tenths(u.other_cores) > 0 {
         out.push(Line::styled(
             format!(
-                "{INDENT}{:>9}           system and everything else",
+                "{INDENT}{:>10}           system and everything else",
                 cores_text(u.other_cores)
             ),
             dark(),
@@ -343,17 +371,18 @@ fn usage_row(r: &UsageRow, width: usize) -> Line<'static> {
     let age = crate::util::human_duration(std::time::Duration::from_secs(r.age_secs));
     let mut spans = vec![
         Span::raw(format!(
-            "{INDENT}{:>9}  {:>7}  {}",
+            "{INDENT}{:>10}  {:>7}  {}",
             cores_text(r.cores),
             human_bytes(r.mem, true),
             pad(&truncate(&r.what, what_w), what_w)
         )),
         Span::raw("  "),
     ];
-    let used = INDENT.len() + 9 + 2 + 7 + 2 + what_w + 2;
+    let used = INDENT.len() + 10 + 2 + 7 + 2 + what_w + 2;
     // The age and a space before it.
     let room = width.saturating_sub(used + 5);
-    let (name, look) = r.session.clone().unwrap_or_default();
+    let look = matches!(r.session, Some(Owner::Done(_) | Owner::Gone));
+    let name = |w: usize| r.session.as_ref().map(|o| o.text(w)).unwrap_or_default();
     if wide {
         let place_w = 30;
         let name_w = room.saturating_sub(place_w + 2);
@@ -361,16 +390,13 @@ fn usage_row(r: &UsageRow, width: usize) -> Line<'static> {
             pad(&truncate(&r.place, place_w), place_w + 2),
             grey(),
         ));
-        spans.push(Span::styled(
-            pad(&truncate(&name, name_w), name_w),
-            amber_if(look),
-        ));
+        spans.push(Span::styled(pad(&name(name_w), name_w), amber_if(look)));
     } else {
-        let text = if name.is_empty() { &r.place } else { &name };
-        spans.push(Span::styled(
-            pad(&truncate(text, room), room),
-            amber_if(look),
-        ));
+        let text = match &r.session {
+            Some(_) => name(room),
+            None => truncate(&r.place, room),
+        };
+        spans.push(Span::styled(pad(&text, room), amber_if(look)));
     }
     spans.push(Span::styled(format!(" {age:>4}"), dark()));
     Line::from(spans)

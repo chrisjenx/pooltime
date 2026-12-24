@@ -8,6 +8,7 @@ fn proc(pid: u32, ppid: u32, kind: &str, cpu_secs: f64) -> Proc {
         pid,
         ppid,
         started_ms: NOW - 3_600_000,
+        start_id: 1,
         cpu_ns: (cpu_secs * 1e9) as u64,
         mem_bytes: 1 << 30,
         what: What {
@@ -18,8 +19,9 @@ fn proc(pid: u32, ppid: u32, kind: &str, cpu_secs: f64) -> Proc {
     }
 }
 
+/// A program run by its full path, as `argv[0]` usually has it.
 fn what(argv: &[&str]) -> What {
-    classify(argv, std::iter::empty())
+    classify(argv.first().unwrap_or(&""), argv, std::iter::empty())
 }
 
 fn cores(u: &Usage, kind: &str) -> f64 {
@@ -58,26 +60,67 @@ fn known_programs_are_named() {
             vec![java, "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"],
             "kotlin daemon",
         ),
-        (vec!["claude bg-spare --bg-spare /tmp/x.sock"], "claude"),
+        (vec!["/u/.local/share/claude/versions/2.1.357"], "claude"),
         (
             vec!["/x/iOS 27.simruntime/Contents/SpringBoard"],
             "ios simulator",
         ),
         (vec![java, "-jar", "x.jar", "--password", "hunter2"], "java"),
-        (vec![], ""),
+        (vec![], "unnamed"),
     ] {
         let w = what(&argv);
         assert_eq!(w.kind, kind, "{argv:?}");
         assert!(!format!("{w:?}").contains("hunter2"));
     }
     let sim = what(&[
-        "launchd_sim",
+        "/L/CoreSimulator/Profiles/x.simruntime/sbin/launchd_sim",
         "/U/x/Library/Developer/CoreSimulator/Devices/AB-1/data/var/x.plist",
     ]);
     assert_eq!(
         (sim.kind.as_str(), sim.detail.as_deref()),
         ("ios simulator", Some("AB-1"))
     );
+}
+
+/// Programs that rewrite their title put their whole command line in `argv[0]`.
+#[test]
+fn a_rewritten_title_never_leaks_arguments() {
+    for (exe, title, kind) in [
+        (
+            "/opt/chrome/chrome",
+            "/opt/chrome/chrome --type=renderer --user-data-dir=/h/x --token=hunter2",
+            "chrome",
+        ),
+        ("/usr/bin/tool", "/usr/bin/tool --password hunter2", "tool"),
+        (
+            "/x/2.1.3/claude",
+            "claude bg-spare --bg-spare /tmp/hunter2",
+            "claude",
+        ),
+        // Even when the kernel's own path is no use.
+        ("tool --password hunter2", "", "tool"),
+        ("tool=hunter2", "", "tool"),
+    ] {
+        let w = classify(exe, &[title], std::iter::empty());
+        assert_eq!(w.kind, kind);
+        assert!(!format!("{w:?}").contains("hunter2"), "{w:?}");
+    }
+}
+
+#[test]
+fn a_process_that_became_another_program_is_read_again() {
+    let mut looker = platform::Looker::default();
+    let me = std::process::id();
+    let find = |l: &mut platform::Looker| l.look().into_iter().find(|p| p.pid == me).unwrap();
+    let real = find(&mut looker);
+    let stale = What {
+        kind: "stale".into(),
+        ..What::default()
+    };
+    looker
+        .known
+        .insert((me, real.start_id), ("sh".into(), stale));
+    assert_eq!(find(&mut looker).what, real.what);
 }
 
 #[test]
@@ -97,10 +140,14 @@ fn an_emulator_that_draws_on_the_cpu_is_warned_about() {
 #[test]
 fn only_the_session_id_is_read_from_the_environment() {
     let env = ["API_TOKEN=hunter2", "CLAUDE_CODE_SESSION_ID=ab12-cd", "X=1"];
-    let w = classify(&["node"], env.into_iter());
+    let w = classify("/bin/node", &["node"], env.into_iter());
     assert_eq!(w.session.as_deref(), Some("ab12-cd"));
     assert!(!format!("{w:?}").contains("hunter2"));
-    let odd = classify(&["node"], ["CLAUDE_CODE_SESSION_ID=not an id"].into_iter());
+    let odd = classify(
+        "/bin/node",
+        &["node"],
+        ["CLAUDE_CODE_SESSION_ID=not an id"].into_iter(),
+    );
     assert_eq!(odd.session, None);
 }
 
@@ -162,6 +209,40 @@ fn short_lived_children_count_once_toward_their_parent() {
     step(&mut m, vec![shell(10)]);
     let u = step(&mut m, vec![shell(511)]).unwrap();
     assert!((cores(&u, "zsh") - 11.0 / 30.0).abs() < 1e-6, "{u:?}");
+}
+
+/// A parent that ignores its children's end never gets their time: what waits for it runs out,
+/// so later children count again.
+#[test]
+fn a_parent_that_never_reaps_hides_nothing_for_long() {
+    let mut m = Meter::default();
+    let shell = |child_secs: u64| Proc {
+        child_ns: child_secs * 1_000_000_000,
+        ..proc(5, 1, "zsh", 0.0)
+    };
+    let step = |m: &mut Meter, ps| m.add(ps, STEP, None, &[], NOW);
+    step(&mut m, vec![shell(0), proc(6, 5, "java", 500.0)]);
+    for _ in 0..=WINDOW + 1 {
+        step(&mut m, vec![shell(0)]);
+    }
+    let u = step(&mut m, vec![shell(40)]).unwrap();
+    assert_eq!(cores(&u, "zsh"), 1.0);
+}
+
+#[test]
+fn what_runs_under_claude_code_is_attached() {
+    let ps = [
+        proc(5, 1, "claude", 0.0),
+        proc(6, 5, "zsh", 0.0),
+        proc(7, 6, "emulator", 0.0),
+        proc(8, 1, "emulator", 0.0),
+    ];
+    assert_eq!(attached(&ps), [false, true, true, false]);
+    // Parents that name each other end the search.
+    assert_eq!(
+        attached(&[proc(2, 3, "b", 0.0), proc(3, 2, "c", 0.0)]),
+        [false, false]
+    );
 }
 
 #[test]
@@ -238,11 +319,12 @@ fn a_long_list_keeps_the_busiest_and_the_biggest() {
 fn kernel_argument_blocks_split() {
     let mut buf = 2i32.to_ne_bytes().to_vec();
     buf.extend(b"/bin/x\0\0\0\0x\0-v\0A=1\0B=2\0");
-    let (argv, env) = split_args(&buf);
+    let (exe, argv, env) = split_args(&buf);
+    assert_eq!(exe, "/bin/x");
     assert_eq!(argv, ["x", "-v"]);
     assert_eq!(env.take(2).collect::<Vec<_>>(), ["A=1", "B=2"]);
-    assert!(split_args(b"").0.is_empty());
-    assert!(split_args(&(-1i32).to_ne_bytes()).0.is_empty());
+    assert!(split_args(b"").1.is_empty());
+    assert!(split_args(&(-1i32).to_ne_bytes()).1.is_empty());
 }
 
 #[test]
@@ -251,6 +333,7 @@ fn proc_files_parse() {
     assert_eq!(
         parse_stat(line),
         Some(Stat {
+            name: "a (b) c".into(),
             ppid: 7,
             own_ticks: 120,
             child_ticks: 34,
@@ -282,6 +365,11 @@ fn a_group_is_left_behind_once_its_session_is_gone_for_a_while() {
                 group("emulator", "live"),
                 group("emulator", "other-profile"),
                 group("gradle daemon", "gone"),
+                group("postgres", "gone"),
+                UsageGroup {
+                    attached: true,
+                    ..group("emulator", "gone")
+                },
             ],
             ..Usage::default()
         };
@@ -303,11 +391,11 @@ fn a_group_is_left_behind_once_its_session_is_gone_for_a_while() {
         }
         u.groups.iter().map(|g| g.left_behind).collect::<Vec<_>>()
     };
-    let none = [false; 4];
+    let none = [false; 6];
     assert_eq!(mark(&["live"], true, Duration::ZERO), none);
     assert_eq!(
         mark(&["live"], true, MISSING_FOR),
-        [true, false, false, false]
+        [true, false, false, false, false, false]
     );
     // A listing that failed for some profile proves nothing.
     assert_eq!(mark(&[], false, MISSING_FOR), none);

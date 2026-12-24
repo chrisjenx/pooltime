@@ -15,6 +15,7 @@ impl ClaudeCli {
         let out = self.run(&["agents", "--json", "--all"], None).await?;
         let config_dir = self.resolved_config_dir();
         let scanner = self.prs.clone();
+        *self.all_ids.lock().unwrap_or_else(|e| e.into_inner()) = every_id(&out);
         // Job files are read per session and a transcript's first scan can read tens of MB:
         // keep both off the async workers.
         let rows = tokio::task::spawn_blocking(move || {
@@ -28,6 +29,14 @@ impl ClaudeCli {
         .await
         .context("scanning transcripts")??;
         Ok(rows.into_iter().map(|(info, _)| info).collect())
+    }
+
+    /// The ids of every session of the last [`ClaudeCli::list`], those tied to a terminal too.
+    pub fn listed_ids(&self) -> Vec<String> {
+        self.all_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Every session `claude agents` lists on this machine, as [`ClaudeCli::list`] but without
@@ -139,6 +148,16 @@ impl Row {
     fn is(&self, id: &str) -> bool {
         self.info.session_id == id || self.aliases.iter().any(|a| a == id)
     }
+}
+
+/// Every session id in `claude agents --json` output, whatever kind of session it is.
+fn every_id(json: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(json).unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| Some(i.get("sessionId")?.as_str()?.to_owned()))
+        .collect()
 }
 
 /// Each session of `claude agents --json` output.
@@ -359,6 +378,23 @@ mod tests {
         std::fs::create_dir_all(&job).unwrap();
         std::fs::write(job.join("state.json"), body).unwrap();
         dir
+    }
+
+    /// Terminal sessions aren't rows, but they are there: what they started isn't left behind.
+    #[test]
+    fn every_id_holds_terminal_sessions_too() {
+        let json =
+            r#"[{"sessionId":"a","kind":"interactive"},{"sessionId":"b","id":"j"},{"id":"k"}]"#;
+        assert_eq!(every_id(json), ["a", "b"]);
+        assert!(every_id("nothing").is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let rows = parse_agents(json, dir.path()).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
     }
 
     #[test]

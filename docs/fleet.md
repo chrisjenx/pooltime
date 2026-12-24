@@ -3381,18 +3381,22 @@ simulators by name, build daemons, browsers and other programs, with their proje
 the session that started them. `↑`/`↓`, `PgUp`/`PgDn`, `Home` and `End` scroll.
 
 - A project's Gradle or Kotlin daemons are one row (`gradle daemon ×4`), and so is all of Claude
-  Code. Rows under half a core and 2 GB are added up in one line (`+ 6 smaller`).
+  Code. Rows under half a core and 2 GB are added up in one line (`+ 6 smaller`), and on a machine that isn't busy so is all but the
+  top three.
 - Memory is what each process takes for itself (macOS' footprint, Linux' resident size).
 - `system and everything else` is what other users' processes, and those too small to list, use.
-- Amber needs a look: a machine short of processor or memory; a session that is done but whose
-  emulator still runs (`(done)`); an Android emulator without a window that was started without
-  `-gpu host`, which then draws on the CPU and can take several cores; and something whose session
-  has not been on the machine for five minutes (`left behind`), with the command that stops it.
+- Amber needs a look: a machine short of processor or memory; an Android emulator without a window
+  that was started without `-gpu host`, which then draws on the CPU and can take several cores; and
+  an emulator, headless browser or Gradle test run whose session is done, or has not been on the
+  machine for five minutes (`left behind`), with the command that stops it. Other programs are
+  never called left behind: a database, `tmux` or a virtual machine may serve more than the session
+  that started it.
 
 The agent looks every 15 seconds, reading the kernel's counters rather than running `ps`; a look
 takes a few milliseconds. It sees the processes of its own user. It tells which session started a
 process by `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands it runs, and reads
-nothing else from a process's environment.
+nothing else from a process's environment. macOS hides the environment of its own programs (`zsh`,
+`sleep`), which count as their parent's session, or as none once the parent is gone.
 
 ### Safe worktree auto-clean
 

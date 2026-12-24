@@ -31,8 +31,10 @@ const SESSION_VAR: &str = "CLAUDE_CODE_SESSION_ID=";
 pub(super) struct Proc {
     pub pid: u32,
     pub ppid: u32,
-    /// With the pid, tells a process from a later one with the same pid.
     pub started_ms: u64,
+    /// With the pid, tells a process from a later one with the same pid. Not `started_ms`: on
+    /// Linux that moves when the clock is set.
+    pub start_id: u64,
     /// Processor time used by itself, and by its children that ended (theirs included).
     pub cpu_ns: u64,
     pub child_ns: u64,
@@ -50,16 +52,29 @@ pub(super) struct What {
     pub warning: Option<String>,
 }
 
-/// `argv` (and the environment, for one variable) → what the process is.
-pub(super) fn classify<'a>(argv: &[&str], mut env: impl Iterator<Item = &'a str>) -> What {
-    let exe = argv.first().copied().unwrap_or_default();
-    // A program that sets its own title (Claude Code, postgres) puts its arguments in the name.
-    let exe = if exe.starts_with('/') {
-        exe
-    } else {
-        exe.split_whitespace().next().unwrap_or_default()
-    };
-    let base = exe.rsplit('/').next().unwrap_or(exe).trim_end_matches(':');
+/// A program's name as it may be reported: short, and nothing that could be an argument.
+fn plain_name(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let name: String = base
+        .trim_start_matches('-')
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || "._-+ ".contains(*c))
+        .take(32)
+        .collect();
+    match name.split(" -").next().unwrap_or_default().trim() {
+        "" => "unnamed".to_owned(),
+        n => n.to_owned(),
+    }
+}
+
+/// `exe` is the file the kernel runs. A program may write anything over its `argv`, its whole
+/// command line as the name included, so only `exe` names it; `argv` (and the environment, for one variable) → what the process is.
+pub(super) fn classify<'a>(
+    exe: &str,
+    argv: &[&str],
+    mut env: impl Iterator<Item = &'a str>,
+) -> What {
+    let base = exe.rsplit('/').next().unwrap_or(exe);
     let has = |s: &str| argv.iter().any(|a| a.contains(s));
     let after = |flag: &str| {
         argv.iter()
@@ -69,31 +84,39 @@ pub(super) fn classify<'a>(argv: &[&str], mut env: impl Iterator<Item = &'a str>
     };
     let mut detail = None;
     let mut warning = None;
-    let kind = if base.starts_with("qemu-system") {
-        detail = after("-avd").or_else(|| {
-            argv.iter()
-                .skip(1)
-                .find_map(|a| a.strip_prefix('@'))
-                .map(str::to_owned)
-        });
+    let avd = after("-avd").or_else(|| {
+        argv.iter()
+            .skip(1)
+            .find_map(|a| a.strip_prefix('@'))
+            .map(str::to_owned)
+    });
+    // Other virtual machines (colima, lima) run on qemu too.
+    let kind = if base.starts_with("qemu-system") && avd.is_some() {
+        detail = avd.map(|a| plain_name(&a));
         if software_gpu(argv) {
             warning = Some("draws on the CPU: started without -gpu host".to_owned());
         }
         "emulator"
-    } else if exe.contains(".simruntime/") || exe.contains("/CoreSimulator/") {
+    } else if base == "launchd_sim"
+        || exe.contains(".simruntime/")
+        || exe.contains("/CoreSimulator/")
+    {
+        // The simulator's first process names its device; the others are under it.
+        if base == "launchd_sim" {
+            detail = argv.iter().find_map(|a| simulator_id(a));
+        }
         "ios simulator"
-    } else if base == "launchd_sim" {
-        detail = argv.iter().find_map(|a| simulator_id(a));
-        "ios simulator"
-    } else if has("org.gradle.launcher.daemon.bootstrap.GradleDaemon") {
+    } else if base == "java" && has("org.gradle.launcher.daemon.bootstrap.GradleDaemon") {
         "gradle daemon"
-    } else if has("KotlinCompileDaemon") {
+    } else if base == "java" && has("KotlinCompileDaemon") {
         "kotlin daemon"
-    } else if has("worker.org.gradle.process.internal.worker.GradleWorkerMain") {
+    } else if base == "java" && has("worker.org.gradle.process.internal.worker.GradleWorkerMain") {
         "gradle tests"
     } else if base == "claude" || exe.contains("/share/claude/") {
         "claude"
-    } else if base.contains("chrome-headless") || exe.contains("Chrom") {
+    } else if base.contains("chrome-headless") || base.contains("hrom") && has("--headless") {
+        "headless chrome"
+    } else if base.contains("hrome") || base.contains("hromium") {
         "chrome"
     } else if matches!(
         base,
@@ -106,10 +129,14 @@ pub(super) fn classify<'a>(argv: &[&str], mut env: impl Iterator<Item = &'a str>
     ) {
         "xcode build"
     } else {
-        base
+        ""
     };
     What {
-        kind: kind.to_owned(),
+        kind: if kind.is_empty() {
+            plain_name(exe)
+        } else {
+            kind.to_owned()
+        },
         detail,
         session: env
             .find_map(|v| v.strip_prefix(SESSION_VAR))
@@ -135,7 +162,9 @@ fn software_gpu(argv: &[&str]) -> bool {
 /// The device's id in a `…/CoreSimulator/Devices/<id>/…` path.
 fn simulator_id(arg: &str) -> Option<String> {
     let id = arg.split("/CoreSimulator/Devices/").nth(1)?;
-    Some(id.split('/').next()?.to_owned())
+    let id = id.split('/').next()?;
+    (id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        .then(|| id.to_owned())
 }
 
 /// The project and worktree a folder belongs to. `repos` are the machine's checkouts by name.
@@ -181,6 +210,7 @@ struct Held {
     oldest_ms: u64,
     pid: u32,
     warning: Option<String>,
+    attached: bool,
 }
 
 /// Turns samples into [`Usage`].
@@ -188,8 +218,10 @@ struct Held {
 pub(super) struct Meter {
     last: HashMap<Id, Proc>,
     /// By parent: time of children that ended, already counted while they ran, that its
-    /// `child_ns` still has to show (it may reap them a sample later).
-    ended: HashMap<u32, u64>,
+    /// `child_ns` still has to show (it may reap them a sample later), and the
+    /// samples left to wait for it: a parent that never reaps them would otherwise hide its
+    /// later children.
+    ended: HashMap<u32, (u64, usize)>,
     /// Seconds each step took, the cores' time all users took in it, and each group's.
     steps: VecDeque<(f64, Option<f64>, HashMap<Key, f64>)>,
 }
@@ -206,22 +238,27 @@ impl Meter {
         now_ms: u64,
     ) -> Option<Usage> {
         let keys = keys(&procs, repos);
+        let attached = attached(&procs);
         let first = self.last.is_empty();
-        let ids: HashSet<Id> = procs.iter().map(|p| (p.pid, p.started_ms)).collect();
+        let ids: HashSet<Id> = procs.iter().map(|p| (p.pid, p.start_id)).collect();
         for (id, p) in &self.last {
             if !ids.contains(id) {
-                *self.ended.entry(p.ppid).or_default() += p.cpu_ns + p.child_ns;
+                let e = self.ended.entry(p.ppid).or_default();
+                *e = (e.0 + p.cpu_ns + p.child_ns, WINDOW + 1);
             }
         }
         let alive: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-        self.ended.retain(|pid, _| alive.contains(pid));
+        self.ended.retain(|pid, (_, left)| {
+            *left -= 1;
+            *left > 0 && alive.contains(pid)
+        });
         // One that ran before the last sample but wasn't seen then: when it used its time is
         // not known.
         let new_since = now_ms.saturating_sub(elapsed.as_millis() as u64 + 1_000);
         let mut used: HashMap<Key, f64> = HashMap::new();
         let mut held: HashMap<Key, Held> = HashMap::new();
-        for (p, key) in procs.iter().zip(&keys) {
-            let before = self.last.get(&(p.pid, p.started_ms));
+        for ((p, key), attached) in procs.iter().zip(&keys).zip(attached) {
+            let before = self.last.get(&(p.pid, p.start_id));
             let (own_before, children_before) = match before {
                 Some(b) => (b.cpu_ns, b.child_ns),
                 None if p.started_ms >= new_since => (0, 0),
@@ -229,7 +266,7 @@ impl Meter {
             };
             let own = p.cpu_ns.saturating_sub(own_before);
             let mut children = p.child_ns.saturating_sub(children_before);
-            if let Some(counted) = self.ended.get_mut(&p.pid) {
+            if let Some((counted, _)) = self.ended.get_mut(&p.pid) {
                 let known = children.min(*counted);
                 children -= known;
                 *counted -= known;
@@ -238,6 +275,7 @@ impl Meter {
             let h = held.entry(key.clone()).or_default();
             h.mem += p.mem_bytes;
             h.procs += 1;
+            h.attached |= attached;
             if h.oldest_ms == 0 || p.started_ms < h.oldest_ms {
                 h.oldest_ms = p.started_ms;
                 h.pid = p.pid;
@@ -248,7 +286,7 @@ impl Meter {
         }
         self.last = procs
             .into_iter()
-            .map(|p| ((p.pid, p.started_ms), p))
+            .map(|p| ((p.pid, p.start_id), p))
             .collect();
         if first || elapsed.is_zero() {
             return None;
@@ -287,6 +325,7 @@ impl Meter {
                 procs: h.procs,
                 pid: h.pid,
                 left_behind: false,
+                attached: h.attached,
                 age_secs: now_ms.saturating_sub(h.oldest_ms) / 1000,
                 warning: h.warning,
                 kind: k.kind,
@@ -326,6 +365,19 @@ impl Meter {
             groups,
         }
     }
+}
+
+/// Whether each process still runs under a live Claude Code process.
+fn attached(procs: &[Proc]) -> Vec<bool> {
+    let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    procs
+        .iter()
+        .map(|p| {
+            std::iter::successors(by_pid.get(&p.ppid), |q| by_pid.get(&q.ppid))
+                .take(32)
+                .any(|q| q.what.kind == "claude")
+        })
+        .collect()
 }
 
 /// The group each process counts toward. A process that says nothing about its session or
@@ -378,6 +430,11 @@ fn keys(procs: &[Proc], repos: &[(String, PathBuf)]) -> Vec<Key> {
         .collect()
 }
 
+/// Kinds a session starts for itself alone, which are safe to stop once it has gone. Anything
+/// else may serve others whichever session started it: a build daemon, a database, `tmux`, the
+/// virtual machine behind the containers.
+pub const DISPOSABLE: [&str; 3] = ["emulator", "headless chrome", "gradle tests"];
+
 /// How long a process's session must have been missing from the listing before the process
 /// counts as left behind: a new session takes a moment to be listed.
 const MISSING_FOR: Duration = Duration::from_secs(5 * 60);
@@ -395,8 +452,8 @@ impl Owners {
     /// and gives a group that works in no project its session's: a build daemon moves to a
     /// folder of its own. A session of a profile this agent
     /// doesn't serve (`ours` says no) is never listed, so it says nothing; `complete` is
-    /// whether every profile's sessions could be listed. Daemons and `adb` serve every session,
-    /// whichever started them, so they are nobody's to leave behind.
+    /// whether every profile's sessions could be listed. Only [`DISPOSABLE`] kinds are
+    /// marked, and nothing that still runs under a Claude Code process.
     pub fn mark(
         &mut self,
         usage: &mut Usage,
@@ -424,10 +481,8 @@ impl Owners {
             }
             let since = *self.missing.entry(id.clone()).or_insert(now);
             g.left_behind = now.duration_since(since) >= MISSING_FOR
-                && !matches!(
-                    g.kind.as_str(),
-                    "gradle daemon" | "kotlin daemon" | "adb" | "netsimd" | "claude"
-                )
+                && !g.attached
+                && DISPOSABLE.contains(&g.kind.as_str())
                 && *self.ours.entry(id.clone()).or_insert_with(|| ours(id));
         }
         self.missing.retain(|id, _| seen.contains(id));
@@ -451,13 +506,16 @@ pub fn has_conversation(profile_dirs: &[PathBuf], id: &str) -> bool {
 #[derive(Clone, Default)]
 pub struct Watch {
     latest: Arc<Mutex<Option<Usage>>>,
+    repos: Arc<Mutex<Vec<(String, PathBuf)>>>,
 }
 
 impl Watch {
     /// Starts sampling; it ends once every clone of the watch is gone.
     pub fn start(repos: Vec<(String, PathBuf)>) -> Watch {
         let watch = Watch::default();
+        watch.set_repos(repos);
         let latest = Arc::downgrade(&watch.latest);
+        let repos = watch.repos.clone();
         let started = std::thread::Builder::new()
             .name("usage".into())
             .spawn(move || {
@@ -468,6 +526,7 @@ impl Watch {
                     let at = Instant::now();
                     let procs = looker.look();
                     let total = platform::total_ns();
+                    let repos = repos.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let usage = meter.add(
                         procs,
                         last.map_or(Duration::ZERO, |(t, _)| at.duration_since(t)),
@@ -490,6 +549,11 @@ impl Watch {
         watch
     }
 
+    /// The machine's checkouts now; one may be cloned at any time.
+    pub fn set_repos(&self, repos: Vec<(String, PathBuf)>) {
+        *self.repos.lock().unwrap_or_else(|e| e.into_inner()) = repos;
+    }
+
     /// With `secs` 0 until there is something to say.
     pub fn latest(&self) -> Usage {
         self.latest
@@ -500,9 +564,12 @@ impl Watch {
     }
 }
 
-/// How young a process may be when its command line is kept for good: one just forked still
-/// shows its parent's until it runs its own program.
+/// How young a process may be when its command line is kept: one just forked still shows its
+/// parent's. One that becomes another program later is noticed by its short name.
 const SETTLED_MS: u64 = 2_000;
+
+/// What each process is, with the kernel's short name it had when that was read.
+type Known = HashMap<Id, (String, What)>;
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -511,7 +578,7 @@ mod platform {
 
     #[derive(Default)]
     pub struct Looker {
-        known: HashMap<Id, What>,
+        pub(super) known: Known,
         /// Simulators' names by device id.
         devices: HashMap<String, String>,
     }
@@ -523,7 +590,7 @@ mod platform {
             let mut known = HashMap::new();
             let mut out = Vec::new();
             for pid in pids() {
-                let Some((ppid, started_ms)) = parent_and_start(pid) else {
+                let Some((ppid, started_ms, name)) = parent_and_start(pid) else {
                     continue;
                 };
                 let Some((cpu_ns, child_ns, mem_bytes)) = times(pid) else {
@@ -531,16 +598,17 @@ mod platform {
                 };
                 let id = (pid as u32, started_ms);
                 let what = match self.known.remove(&id) {
-                    Some(w) => w,
-                    None => self.what(pid),
+                    Some((n, w)) if n == name => w,
+                    _ => self.what(pid),
                 };
                 if now.saturating_sub(started_ms) > SETTLED_MS {
-                    known.insert(id, what.clone());
+                    known.insert(id, (name, what.clone()));
                 }
                 out.push(Proc {
                     pid: id.0,
                     ppid,
                     started_ms,
+                    start_id: id.1,
                     cpu_ns,
                     child_ns,
                     mem_bytes,
@@ -559,8 +627,8 @@ mod platform {
                     ..What::default()
                 };
             };
-            let (argv, env) = split_args(&buf);
-            let mut what = classify(&argv, env);
+            let (exe, argv, env) = split_args(&buf);
+            let mut what = classify(exe, &argv, env);
             if what.kind == "ios simulator" {
                 if let Some(id) = &what.detail {
                     let name = self
@@ -586,7 +654,7 @@ mod platform {
             .output()
             .ok()?;
         let name = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-        (out.status.success() && !name.is_empty()).then_some(name)
+        (out.status.success() && !name.is_empty()).then(|| plain_name(&name))
     }
 
     fn pids() -> Vec<i32> {
@@ -615,11 +683,16 @@ mod platform {
         (n == size).then_some(out)
     }
 
-    fn parent_and_start(pid: i32) -> Option<(u32, u64)> {
+    fn parent_and_start(pid: i32) -> Option<(u32, u64, String)> {
         let b: libc::proc_bsdinfo = info(pid, libc::PROC_PIDTBSDINFO)?;
         Some((
             b.pbi_ppid,
             b.pbi_start_tvsec * 1000 + b.pbi_start_tvusec / 1000,
+            b.pbi_comm
+                .iter()
+                .take_while(|c| **c != 0)
+                .map(|c| *c as u8 as char)
+                .collect(),
         ))
     }
 
@@ -744,14 +817,14 @@ mod platform {
 /// `KERN_PROCARGS2`: argc, the program's path, padding, then argc arguments and the environment,
 /// each ended by a zero byte.
 #[cfg(any(target_os = "macos", test))]
-fn split_args(buf: &[u8]) -> (Vec<&str>, impl Iterator<Item = &str>) {
+fn split_args(buf: &[u8]) -> (&str, Vec<&str>, impl Iterator<Item = &str>) {
     let argc = buf
         .get(..4)
         .and_then(|b| b.try_into().ok())
         .map_or(0, i32::from_ne_bytes);
     let rest = buf.get(4..).unwrap_or_default();
     let path = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
-    let rest = &rest[path..];
+    let (exe, rest) = rest.split_at(path);
     let pad = rest.iter().position(|b| *b != 0).unwrap_or(rest.len());
     let mut words = rest[pad..]
         .split(|b| *b == 0)
@@ -760,7 +833,7 @@ fn split_args(buf: &[u8]) -> (Vec<&str>, impl Iterator<Item = &str>) {
         .by_ref()
         .take(usize::try_from(argc).unwrap_or(0))
         .collect();
-    (argv, words)
+    (std::str::from_utf8(exe).unwrap_or_default(), argv, words)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -769,7 +842,7 @@ mod platform {
 
     #[derive(Default)]
     pub struct Looker {
-        known: HashMap<Id, What>,
+        pub(super) known: Known,
     }
 
     impl Looker {
@@ -812,16 +885,21 @@ mod platform {
                     continue;
                 };
                 let started_ms = boot_ms + st.start_ticks * 1000 / hz;
-                let id = (pid, started_ms);
-                let what = self.known.remove(&id).unwrap_or_else(|| what(&dir));
+                let id = (pid, st.start_ticks);
+                let name = st.name;
+                let what = match self.known.remove(&id) {
+                    Some((n, w)) if n == name => w,
+                    _ => what(&dir, &name),
+                };
                 if now.saturating_sub(started_ms) > SETTLED_MS {
-                    known.insert(id, what.clone());
+                    known.insert(id, (name, what.clone()));
                 }
                 let ns = |ticks: u64| ticks * (1_000_000_000 / hz);
                 out.push(Proc {
                     pid,
                     ppid: st.ppid,
                     started_ms,
+                    start_id: id.1,
                     cpu_ns: ns(st.own_ticks),
                     child_ns: ns(st.child_ticks),
                     mem_bytes: st.rss_pages * page,
@@ -834,7 +912,15 @@ mod platform {
         }
     }
 
-    fn what(dir: &Path) -> What {
+    fn what(dir: &Path, name: &str) -> What {
+        // Gone from disk since (an upgrade): the kernel adds that to the path.
+        let exe = std::fs::read_link(dir.join("exe"))
+            .map(|p| {
+                p.to_string_lossy()
+                    .trim_end_matches(" (deleted)")
+                    .to_owned()
+            })
+            .unwrap_or_else(|_| name.to_owned());
         let read = |f: &str| std::fs::read(dir.join(f)).unwrap_or_default();
         let (args, env) = (read("cmdline"), read("environ"));
         let words = |b: &[u8]| -> Vec<String> {
@@ -846,7 +932,7 @@ mod platform {
         let args = words(&args);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         let env = words(&env);
-        classify(&argv, env.iter().map(String::as_str))
+        classify(&exe, &argv, env.iter().map(String::as_str))
     }
 
     pub fn total_ns() -> Option<u64> {
@@ -860,6 +946,7 @@ mod platform {
 #[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug, PartialEq)]
 struct Stat {
+    name: String,
     ppid: u32,
     own_ticks: u64,
     child_ticks: u64,
@@ -870,10 +957,12 @@ struct Stat {
 /// `/proc/<pid>/stat`; the program's name (second field) may hold spaces and brackets.
 #[cfg(any(not(target_os = "macos"), test))]
 fn parse_stat(s: &str) -> Option<Stat> {
-    let f: Vec<&str> = s.rsplit_once(") ")?.1.split_whitespace().collect();
+    let (head, rest) = s.rsplit_once(") ")?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
     // `f[0]` is the third field, the state.
     let n = |field: usize| f.get(field - 3)?.parse::<u64>().ok();
     Some(Stat {
+        name: head.split_once('(')?.1.to_owned(),
         ppid: u32::try_from(n(4)?).ok()?,
         own_ticks: n(14)? + n(15)?,
         child_ticks: n(16)? + n(17)?,
