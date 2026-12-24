@@ -171,6 +171,16 @@ pub fn is_restarting(key: &str) -> bool {
     restarts().contains_key(key)
 }
 
+/// Whether a restart of session `key` other than the caller's own marked one is in flight, or
+/// something (a rewind, a respawn) holds its lock.
+pub(super) fn busy_with_another(key: &str) -> bool {
+    let held = {
+        let m = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+        m.get(key).is_some_and(|l| l.try_lock().is_err())
+    };
+    held || restarts().get(key).is_some_and(|n| *n > 1)
+}
+
 /// Wait (up to `max`) until no restart of session `key` is in flight.
 pub async fn wait_restarts(key: &str, max: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + max;

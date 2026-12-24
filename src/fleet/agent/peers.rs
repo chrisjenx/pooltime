@@ -107,6 +107,10 @@ const TARGET_POLL: Duration = Duration::from_millis(500);
 const WAKE_WAIT: Duration = Duration::from_secs(45);
 /// One from this machine: nobody waits for an answer, so a slow start gets its time.
 const WAKE_WAIT_HERE: Duration = Duration::from_secs(150);
+/// How a delivery error says that trying again may work: the server answers 404 to it, which the
+/// sender's machine retries.
+const NOT_RUNNING: &str = "session is not running";
+const STILL_STARTING: &str = "session is not running yet (it is still starting)";
 /// The sender [`PeerManager::tell`]'s messages go out as; no session has this id.
 const NOTICES: &str = "pooltime-notices";
 /// Delivered msg_ids remembered, at most this many for at most this long.
@@ -883,12 +887,17 @@ impl PeerManager {
         let mut any = false;
         let mut out = Vec::new();
         let mut asleep = Vec::new();
+        let before = self
+            .asleep
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         for (p, r, live) in self.gate(versions) {
             if r.is_ok() {
                 any = true;
                 // Without a waker a message to one would go nowhere.
                 if self.waker.is_some() {
-                    asleep.extend(sleeping(p, rows, &live));
+                    asleep.extend(sleeping(p, rows, &live, &before));
                 }
                 // Passing means every socket is in a cc-socks dir: `live` is what `read_live`
                 // would give.
@@ -1539,8 +1548,15 @@ const STARTING_MS: u64 = 15_000;
 
 /// The sleeping sessions of profile `p` among `rows` (this machine's listing), as peers: the
 /// background ones with no process, which a message can wake. Not one that runs after all
-/// (`live`), nor one being moved away.
-fn sleeping(p: &PeerProfile, rows: &[SessionInfo], live: &[LiveEntry]) -> Vec<PeerEntry> {
+/// (`live`), nor one being moved away. One that is being started stays listed until it is up if it
+/// slept at the last report (`before`): its senders still need its stand-ins. Otherwise it ran a
+/// moment ago, and is about to again.
+fn sleeping(
+    p: &PeerProfile,
+    rows: &[SessionInfo],
+    live: &[LiveEntry],
+    before: &[PeerEntry],
+) -> Vec<PeerEntry> {
     let config_dir = p.sessions_dir.parent().unwrap_or(&p.sessions_dir);
     let now = crate::util::now_ms();
     rows.iter()
@@ -1548,13 +1564,22 @@ fn sleeping(p: &PeerProfile, rows: &[SessionInfo], live: &[LiveEntry]) -> Vec<Pe
         .filter(|s| {
             s.started_at
                 .is_none_or(|at| now.saturating_sub(at) >= STARTING_MS)
+                || before
+                    .iter()
+                    .any(|b| b.profile == p.id && b.job_id == s.job_id)
         })
         // Without its job file Claude Code can't start it again.
         .filter(|s| !s.job_id.is_empty() && !s.degraded)
         .filter(|s| {
             let ids = || std::iter::once(&s.session_id).chain(&s.other_ids);
             use crate::fleet::claude::lock;
-            !ids().any(|id| lock::moving_to(id).is_some() || lock::is_restarting(id))
+            let slept = || {
+                before
+                    .iter()
+                    .any(|b| b.profile == p.id && b.job_id == s.job_id)
+            };
+            !ids().any(|id| lock::moving_to(id).is_some())
+                && (!ids().any(|id| lock::is_restarting(id)) || slept())
                 && !live
                     .iter()
                     .any(|l| l.job_id == s.job_id || ids().any(|id| *id == l.session_id))
@@ -2008,14 +2033,19 @@ impl PeerManager {
     ) -> InboundOutcome {
         let target = self.target_of(key).await;
         let r = self
-            .one_at_a_time(&key.0, &key.2, async {
+            .one_at_a_time(&key.0, &key.2, None, async {
                 let seen: SeenKey = (key.0.clone(), key.2.clone(), parsed.msg_id.clone());
                 if self.was_seen(&seen) {
                     return Ok(());
                 }
-                let (socket, _woken) = self
-                    .target_socket(profile, &key.2, Some(WAKE_WAIT_HERE))
-                    .await?;
+                let find =
+                    || self.target_socket(profile, &key.2, Some(Instant::now() + WAKE_WAIT_HERE));
+                let (socket, _woken) = match find().await {
+                    // As the sender's machine does for one elsewhere: what had the session (a
+                    // rewind, say) may have left it asleep.
+                    Err(e) if format!("{e:#}") == NOT_RUNNING => find().await?,
+                    r => r?,
+                };
                 crate::fleet::peers::standin::deliver(&socket, line)
                     .await
                     .context("the message could not be written to it")?;
@@ -2062,13 +2092,15 @@ impl PeerManager {
             .insert(k, Instant::now());
     }
 
-    /// Runs `work`, a delivery to `session` in `profile`, once the earlier ones to it are done.
-    async fn one_at_a_time<T>(
+    /// Runs `work`, a delivery to `session` in `profile`, once the earlier ones to it are done;
+    /// an error, and no `work`, when they aren't by `until`.
+    async fn one_at_a_time(
         &self,
         profile: &str,
         session: &str,
-        work: impl std::future::Future<Output = T>,
-    ) -> T {
+        until: Option<Instant>,
+        work: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
         let target = (profile.to_owned(), session.to_owned());
         let lock = self
             .targets
@@ -2077,7 +2109,15 @@ impl PeerManager {
             .entry(target.clone())
             .or_default()
             .clone();
-        let guard = lock.clone().lock_owned().await;
+        let turn = lock.clone().lock_owned();
+        let guard = match until {
+            None => turn.await,
+            Some(u) => match tokio::time::timeout_at(u, turn).await {
+                Ok(g) => g,
+                // The one whose turn it is forgets the lock.
+                Err(_) => bail!("{STILL_STARTING}"),
+            },
+        };
         let r = work.await;
         drop(guard);
         drop(lock);
@@ -2252,10 +2292,14 @@ impl PeerManager {
                 bail!("refused: unknown format");
             }
         };
+        // From here, so that waiting for an earlier message's turn counts: the server waits for
+        // the answer.
+        let until = Instant::now() + WAKE_WAIT;
         self.one_at_a_time(
             &cmd.profile,
             &cmd.to_session,
-            self.deliver_locked(profile, cmd, &parsed, wake),
+            Some(until),
+            self.deliver_locked(profile, cmd, &parsed, wake.then_some(until)),
         )
         .await
     }
@@ -2309,7 +2353,7 @@ impl PeerManager {
         profile: &PeerProfile,
         cmd: &PeerDeliverArgs,
         parsed: &line::PeerLine,
-        wake: bool,
+        wake_until: Option<Instant>,
     ) -> anyhow::Result<()> {
         let seen: SeenKey = (
             cmd.profile.clone(),
@@ -2322,7 +2366,7 @@ impl PeerManager {
         }
         // Kept until the line is written: nothing stops or removes it before.
         let (target, _woken) = self
-            .target_socket(profile, &cmd.to_session, wake.then_some(WAKE_WAIT))
+            .target_socket(profile, &cmd.to_session, wake_until)
             .await?;
         let standin = self.sender_standin(profile, cmd).await?;
         let rewritten = line::rewrite(parsed, &standin.socket, &standin.name).map_err(|e| {
@@ -2343,31 +2387,31 @@ impl PeerManager {
     }
 
     /// The socket of the local session `session_id`, waiting up to 20 s for it to have one (it may
-    /// be restarting). One that sleeps is woken when `wake` is given, which is how long that may
-    /// take in all; the [`Woken`] is to be kept until the message is written.
+    /// be restarting). With `wake_until`, one that sleeps is woken, and one that is starting gets
+    /// until then; the [`Woken`] is to be kept until the message is written.
     async fn target_socket(
         &self,
         profile: &PeerProfile,
         session_id: &str,
-        wake: Option<Duration>,
+        wake_until: Option<Instant>,
     ) -> anyhow::Result<(PathBuf, Option<Woken>)> {
         if let Some(s) = self.live_socket(profile, session_id, None).await {
             return Ok((s, None));
         }
         let not_started =
             |why: &str| anyhow::anyhow!("that session is asleep and did not start: {why}");
-        let (start, asked_ms) = (Instant::now(), crate::util::now_ms());
-        let mut woken = match (&self.waker, wake) {
-            (Some(w), Some(wait)) => {
-                match tokio::time::timeout(wait, w.wake(&profile.id, session_id)).await {
+        let asked_ms = crate::util::now_ms();
+        let mut woken = match (&self.waker, wake_until) {
+            (Some(w), Some(until)) => {
+                match tokio::time::timeout_at(until, w.wake(&profile.id, session_id)).await {
                     Ok(r) => r.map_err(|e| not_started(&format!("{e:#}")))?,
-                    Err(_) => bail!("session is not running (it took too long to wake)"),
+                    Err(_) => bail!("{STILL_STARTING}"),
                 }
             }
             _ => None,
         };
-        // When the wait for its entry began: once `claude respawn` answered, if this ran it.
-        let mut up_since = Instant::now();
+        // Since when nothing is starting it (any more).
+        let mut settled = Instant::now();
         loop {
             let job = woken.as_ref().map(|w| w.job_id.clone());
             if let Some(s) = self.live_socket(profile, session_id, job.as_deref()).await {
@@ -2377,26 +2421,24 @@ impl PeerManager {
                     return Ok((s, woken));
                 }
             }
-            let mut starting = false;
             if let Some(w) = woken.as_mut() {
-                match w.restart.take_if(|r| r.is_finished()) {
-                    Some(r) => {
-                        r.await?.map_err(|e| not_started(&format!("{e:#}")))?;
-                        up_since = Instant::now();
-                    }
-                    None => starting = w.restart.is_some(),
+                if let Some(r) = w.restart.take_if(|r| r.is_finished()) {
+                    r.await?.map_err(|e| not_started(&format!("{e:#}")))?;
+                    settled = Instant::now();
                 }
                 // `claude respawn` answers before the session is up: it may fail after that.
                 if let Some(why) = start_failure(profile, &w.job_id, asked_ms) {
                     return Err(not_started(&why));
                 }
+                if w.starting() {
+                    settled = Instant::now();
+                }
             }
-            if !starting && up_since.elapsed() >= TARGET_WAIT {
-                bail!("session is not running");
+            if settled.elapsed() >= TARGET_WAIT {
+                bail!("{NOT_RUNNING}");
             }
-            if wake.is_some_and(|w| woken.is_some() && start.elapsed() >= w) {
-                // Said so that the sender's machine tries again (the server's 404).
-                bail!("session is not running (it is still starting)");
+            if woken.is_some() && wake_until.is_some_and(|u| Instant::now() >= u) {
+                bail!("{STILL_STARTING}");
             }
             tokio::time::sleep(TARGET_POLL).await;
         }
@@ -2459,6 +2501,12 @@ impl PeerManager {
             if reg.backing_off(&key, now) {
                 bail!("{NONE} (its last start failed)");
             }
+            let live = read_live(&profile.sessions_dir, &reg.pids(), &local_proc_start);
+            if live.iter().any(|l| l.session_id == cmd.from_session) {
+                bail!("{NONE} (that session id is a local session)");
+            }
+            let sock_dir = sock_dir_or(&live, &self.fallback_sock_dir)
+                .map_err(|e| anyhow::anyhow!("{NONE}: {e:#}"))?;
             if reg.count(&profile.id) >= MAX_PER_PROFILE {
                 // The oldest sleeping session gives way.
                 let oldest = reg
@@ -2472,12 +2520,6 @@ impl PeerManager {
                 };
                 stop_child(&self.shared, &mut reg, child);
             }
-            let live = read_live(&profile.sessions_dir, &reg.pids(), &local_proc_start);
-            if live.iter().any(|l| l.session_id == cmd.from_session) {
-                bail!("{NONE} (that session id is a local session)");
-            }
-            let sock_dir = sock_dir_or(&live, &self.fallback_sock_dir)
-                .map_err(|e| anyhow::anyhow!("{NONE}: {e:#}"))?;
             let local_names: HashSet<String> =
                 live.iter().filter_map(|l| name_key(&l.name)).collect();
             // The server sends a nameless session's first 8 id chars as its name: nameless here,
@@ -4553,6 +4595,11 @@ mod tests {
         pid: u32,
         runs_as: String,
         fails: bool,
+        sid: String,
+        /// `claude respawn` takes this long (and then starts the session, unless it `fails`).
+        slow: Option<Duration>,
+        /// Something else starts the session: this only waits for it.
+        another: bool,
         /// Its own per test: restarts are marked for the whole process.
         lock_key: String,
         wakes: AtomicU32,
@@ -4567,6 +4614,9 @@ mod tests {
                 pid,
                 runs_as: runs_as.into(),
                 fails,
+                sid: ASLEEP_SID.into(),
+                slow: None,
+                another: false,
                 lock_key: tmp.0.display().to_string(),
                 wakes: AtomicU32::new(0),
                 got: Arc::default(),
@@ -4578,7 +4628,7 @@ mod tests {
     impl Waker for FakeWaker {
         async fn wake(&self, profile: &str, sid: &str) -> anyhow::Result<Option<Woken>> {
             assert_eq!(profile, "default");
-            if sid != ASLEEP_SID {
+            if sid != self.sid {
                 return Ok(None);
             }
             // As the real one: a session that runs already is left alone.
@@ -4586,30 +4636,50 @@ mod tests {
                 return Ok(Some(Woken::new(ASLEEP_JOB, &self.lock_key)));
             }
             self.wakes.fetch_add(1, Ordering::SeqCst);
-            if self.fails {
-                bail!("claude respawn failed: its folder is gone");
+            let mut woken = Woken::new(ASLEEP_JOB, &self.lock_key);
+            if self.another {
+                return Ok(Some(woken));
             }
-            let sock = self.socks.join(format!("{}.sock", self.pid));
-            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-            let got = self.got.clone();
-            tokio::spawn(async move {
-                while let Ok((c, _)) = listener.accept().await {
-                    let mut line = String::new();
-                    let _ = BufReader::new(c).read_line(&mut line).await;
-                    if !line.is_empty() {
-                        got.lock().unwrap().push(line.trim_end().to_owned());
-                    }
+            let up = self.start();
+            let (slow, fails) = (self.slow.unwrap_or_default(), self.fails);
+            woken.restart = Some(tokio::spawn(async move {
+                tokio::time::sleep(slow).await;
+                if fails {
+                    bail!("claude respawn failed: its folder is gone");
                 }
-            });
-            let v = json!({
-                "pid": self.pid, "sessionId": self.runs_as, "cwd": "/w", "startedAt": 9,
-                "procStart": entry::proc_start(self.pid).unwrap(), "version": "2.1.400",
-                "peerProtocol": 1, "kind": "bg", "entrypoint": "cli", "pidDomain": "darwin",
-                "messagingSocketPath": sock.to_string_lossy(),
-                "name": "watcher item", "jobId": ASLEEP_JOB, "status": "idle",
-            });
-            std::fs::write(self.dir.join(format!("{}.json", self.pid)), v.to_string()).unwrap();
-            Ok(Some(Woken::new(ASLEEP_JOB, &self.lock_key)))
+                up();
+                Ok(())
+            }));
+            Ok(Some(woken))
+        }
+    }
+
+    impl FakeWaker {
+        /// Puts the session up, once run (in the runtime).
+        fn start(&self) -> impl FnOnce() + Send + 'static {
+            let (dir, pid, runs_as) = (self.dir.clone(), self.pid, self.runs_as.clone());
+            let sock = self.socks.join(format!("{pid}.sock"));
+            let got = self.got.clone();
+            move || {
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                tokio::spawn(async move {
+                    while let Ok((c, _)) = listener.accept().await {
+                        let mut line = String::new();
+                        let _ = BufReader::new(c).read_line(&mut line).await;
+                        if !line.is_empty() {
+                            got.lock().unwrap().push(line.trim_end().to_owned());
+                        }
+                    }
+                });
+                let v = json!({
+                    "pid": pid, "sessionId": runs_as, "cwd": "/w", "startedAt": 9,
+                    "procStart": entry::proc_start(pid).unwrap(), "version": "2.1.400",
+                    "peerProtocol": 1, "kind": "bg", "entrypoint": "cli", "pidDomain": "darwin",
+                    "messagingSocketPath": sock.to_string_lossy(),
+                    "name": "watcher item", "jobId": ASLEEP_JOB, "status": "idle",
+                });
+                std::fs::write(dir.join(format!("{pid}.json")), v.to_string()).unwrap();
+            }
         }
     }
 
@@ -4635,6 +4705,7 @@ mod tests {
     /// live session (`local-1`) that can write to it, after a report and a tick.
     async fn with_a_sleeper(tmp: &Tmp, waker: Arc<FakeWaker>) -> (Arc<PeerManager>, Arc<Fake>) {
         let fake = Fake::new(Mode::Emulated, tmp.sub("s"));
+        let waker_sid = waker.sid.clone();
         let m = gated_manager(tmp, &["default"], fake.clone()).with_waker("mini-1", waker);
         put_real_entry(
             &tmp.sub("default/sessions"),
@@ -4642,12 +4713,13 @@ mod tests {
             std::process::id(),
             "local-1",
         );
-        let row = asleep_row(ASLEEP_SID, ASLEEP_JOB, "watcher item");
+        let sid = waker_sid;
+        let row = asleep_row(&sid, ASLEEP_JOB, "watcher item");
         let out = m.gate_and_export(&on_versions(), &[row]).unwrap();
         assert_eq!(out.len(), 2, "{out:?}");
         assert_eq!(
             (out[1].status.as_str(), out[1].session_id.as_str()),
-            (PEER_ASLEEP, ASLEEP_SID)
+            (PEER_ASLEEP, sid.as_str())
         );
         // No snapshot from the server yet: its own sleeping sessions show all the same.
         m.tick(Instant::now()).await;
@@ -4756,6 +4828,100 @@ mod tests {
         assert_eq!(why(5000), None);
     }
 
+    /// A slow waker, its session under an id of its own (its restart mark is the whole
+    /// process's), and the reports and ticks of a running agent beside `work`.
+    async fn beside_reports<T>(
+        m: &Arc<PeerManager>,
+        sid: &str,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let agent = async {
+            loop {
+                let (m2, row) = (m.clone(), asleep_row(sid, ASLEEP_JOB, "watcher item"));
+                tokio::task::spawn_blocking(move || m2.gate_and_export(&on_versions(), &[row]))
+                    .await
+                    .unwrap();
+                m.tick(Instant::now()).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        };
+        tokio::select! {
+            r = work => r,
+            () = agent => unreachable!(),
+        }
+    }
+
+    fn slow_waker(tmp: &Tmp, pid: u32, sid: &str, secs: u64, fails: bool) -> Arc<FakeWaker> {
+        let mut w = FakeWaker::new(tmp, pid, sid, fails);
+        let f = Arc::get_mut(&mut w).unwrap();
+        (f.sid, f.lock_key) = (sid.into(), sid.into());
+        f.slow = Some(Duration::from_secs(secs));
+        w
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_fails_after_a_long_while_still_reaches_the_sender() {
+        let tmp = Tmp::new();
+        let sid = "slow-fails-1";
+        let (m, fake) = with_a_sleeper(&tmp, slow_waker(&tmp, 1, sid, 40, true)).await;
+        let line = peer_line(&real_sock(&tmp, std::process::id()), "m1", "hi", None);
+        let (k, relay) = (key("default", "mini-1", sid), FakeRelay::default());
+        let out = beside_reports(&m, sid, m.on_inbound(&k, &line, &relay)).await;
+        assert_eq!(out, InboundOutcome::Failed { notice_sent: true });
+        let got = fake.delivered.lock().unwrap().clone();
+        assert!(content_of(&got[0].1).contains("did not start: claude respawn failed"));
+        assert_eq!(m.standins().await, [k], "listed all along");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_start_gets_its_message_and_one_from_elsewhere_is_to_be_retried() {
+        let tmp = Tmp::new();
+        let sid = "slow-starts-1";
+        let p = some_process();
+        let waker = slow_waker(&tmp, p.0.id(), sid, 60, false);
+        let (m, _) = with_a_sleeper(&tmp, waker.clone()).await;
+        let line = peer_line(&real_sock(&tmp, std::process::id()), "m1", "hi", None);
+        let far = peer_line(Path::new(REMOTE_SOCK), "m2", "hi", None);
+        let (k, relay) = (key("default", "mini-1", sid), FakeRelay::default());
+        let far_args = args(sid, "laptop", "sender-1", &far);
+        let (here, elsewhere) = beside_reports(&m, sid, async {
+            tokio::join!(m.on_inbound(&k, &line, &relay), async {
+                let t = Instant::now();
+                let e = m.deliver(&far_args).await.unwrap_err().to_string();
+                (e, t.elapsed())
+            })
+        })
+        .await;
+        assert_eq!(here, InboundOutcome::Sent);
+        // Inside the server's wait, though it never got its turn; its words are what is retried.
+        let (e, took) = elsewhere;
+        assert!(e.contains("session is not running"), "{e}");
+        assert!(took >= WAKE_WAIT && took < WAKE_WAIT + Duration::from_secs(2));
+        assert_eq!(waker.wakes.load(Ordering::SeqCst), 1);
+        eventually("the line", || waker.got.lock().unwrap().len() == 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_something_else_is_starting_gets_its_message_when_it_is_up() {
+        let tmp = Tmp::new();
+        let sid = "another-starts-1";
+        let p = some_process();
+        let mut waker = slow_waker(&tmp, p.0.id(), sid, 0, false);
+        Arc::get_mut(&mut waker).unwrap().another = true;
+        let (m, _) = with_a_sleeper(&tmp, waker.clone()).await;
+        let line = peer_line(&real_sock(&tmp, std::process::id()), "m1", "hi", None);
+        let (k, relay) = (key("default", "mini-1", sid), FakeRelay::default());
+        // A reply from the view, say, whose restart takes a minute.
+        let reply = async {
+            let _marked = crate::fleet::claude::lock::restarting(sid);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            waker.start()();
+        };
+        let work = async { tokio::join!(reply, m.on_inbound(&k, &line, &relay)).1 };
+        let out = beside_reports(&m, sid, work).await;
+        assert_eq!(out, InboundOutcome::Sent);
+    }
+
     #[tokio::test]
     async fn a_message_from_another_machine_wakes_a_sleeping_session() {
         let tmp = Tmp::new();
@@ -4798,9 +4964,13 @@ mod tests {
         let tmp = Tmp::new();
         let waker = FakeWaker::new(&tmp, 1, ASLEEP_SID, false);
         let (m, fake) = with_a_sleeper(&tmp, waker).await;
-        let live: Vec<RemotePeer> = (1..MAX_PER_PROFILE)
+        let mut live: Vec<RemotePeer> = (2..MAX_PER_PROFILE)
             .map(|i| peer("default", "laptop", &format!("live-{i:03}"), 1))
             .collect();
+        // Another sleeping one, started later: it stays.
+        let mut later = peer("default", "laptop", "later-asleep", 8);
+        later.entry.status = PEER_ASLEEP.into();
+        live.push(later);
         m.apply("r1", &live, Instant::now()).await.unwrap();
         let k = key("default", "mini-1", ASLEEP_SID);
         assert_eq!(m.standins().await.len(), MAX_PER_PROFILE);
@@ -4811,6 +4981,7 @@ mod tests {
         assert_eq!(fake.delivered.lock().unwrap().len(), 1);
         let got = m.standins().await;
         assert!(got.len() == MAX_PER_PROFILE && !got.contains(&k));
+        assert!(got.contains(&key("default", "laptop", "later-asleep")));
     }
 
     #[tokio::test]
@@ -4882,7 +5053,15 @@ mod tests {
         crate::fleet::claude::lock::set_moving("cccc0005-moving", "laptop");
         let mut live = gate_entry("/tmp/cc-socks/1.sock", Some(1));
         live.job_id = "cccc0006".into();
-        let got = sleeping(&p, &rows, &[live]);
+        let got = sleeping(&p, &rows, std::slice::from_ref(&live), &[]);
+        // One that slept at the last report is listed until it is up.
+        let before = PeerEntry {
+            profile: "default".into(),
+            job_id: "cccc0009".into(),
+            ..PeerEntry::default()
+        };
+        let waking = sleeping(&p, &rows, &[live], &[before]);
+        assert!(waking.iter().any(|e| e.job_id == "cccc0009"));
         crate::fleet::claude::lock::clear_moving("cccc0005-moving");
         drop(restarting);
         let ids: Vec<&str> = got.iter().map(|e| e.session_id.as_str()).collect();

@@ -23,7 +23,11 @@ pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
 pub const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(50);
 
 /// How long a message to a sleeping session waits for a rewind or reply that has the session.
-const WAKE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const WAKE_LOCK_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(15)
+};
 
 /// A session a message is about to be written to ([`ClaudeCli::wake_session`]). While this is
 /// kept the session counts as restarting, so nothing stops, moves or removes it between its start
@@ -36,6 +40,14 @@ pub struct Woken {
     pub restart: Option<tokio::task::JoinHandle<Result<()>>>,
     key: String,
     _marked: super::lock::Restarting,
+}
+
+impl Woken {
+    /// Whether it is still being started, by this wake or by something else (a reply's restart,
+    /// a respawn, a rewind).
+    pub fn starting(&self) -> bool {
+        self.restart.is_some() || super::lock::busy_with_another(&self.key)
+    }
 }
 
 impl Woken {
@@ -609,17 +621,18 @@ impl ClaudeCli {
         if moved() {
             return Ok(None);
         }
-        let _turn = super::lock::wait_for(&key, WAKE_LOCK_WAIT).await?;
-        // A move may have stopped it while this waited.
-        if moved() {
-            return Ok(None);
-        }
         let (dir, sid) = (self.resolved_config_dir(), session_id.to_owned());
         let found = tokio::task::spawn_blocking(move || super::peek::job_for_session(&dir, &sid));
         let Some(job_id) = found.await?.filter(|j| valid_job_id(j)) else {
             return Ok(None);
         };
-        let busy = super::lock::is_restarting(&key);
+        // Held that long by a rewind or a respawn: it is on its way back ([`Woken::starting`]).
+        let turn = super::lock::wait_for(&key, WAKE_LOCK_WAIT).await;
+        // A move may have stopped it while this waited.
+        if moved() {
+            return Ok(None);
+        }
+        let busy = turn.is_err() || super::lock::is_restarting(&key);
         // Marked before the lock goes.
         let mut woken = Woken::new(&job_id, &key);
         if busy {
@@ -1269,7 +1282,7 @@ esac
         assert_eq!(first.job_id, "e32fa35d");
         let second = slow.wake_session(sid).await.unwrap().unwrap();
         assert_eq!(second.job_id, "e32fa35d");
-        assert!(second.restart.is_none());
+        assert!(second.restart.is_none() && second.starting(), "the first's");
         first.restart.take().unwrap().await.unwrap().unwrap();
         let after = std::fs::read_to_string(job.join("state.json")).unwrap();
         assert!(!after.contains("queuedPrompt"), "{after}");
@@ -1285,7 +1298,14 @@ esac
         );
         std::fs::write(fake.dir.path().join("agents.json"), listed).unwrap();
         let up = fake.cli().wake_session(sid).await.unwrap().unwrap();
-        assert!(up.restart.is_none());
+        assert!(!up.starting());
+        drop(up);
+        // One a respawn or a rewind holds is on its way back: not an error.
+        let turn = super::super::lock::wait(sid).await.unwrap();
+        let held = fake.cli().wake_session(sid).await.unwrap().unwrap();
+        assert!(held.starting());
+        drop(turn);
+        assert!(!held.starting());
         assert_eq!(respawns(&fake), 1);
     }
 

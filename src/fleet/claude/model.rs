@@ -292,7 +292,8 @@ pub(super) fn busy(config_dir: &Path, row: &SessionInfo, running: bool, keys: &[
         return Busy::Turn;
     }
     let now = crate::util::now_ms();
-    if replied_at_most(keys, now) {
+    // Restarting too: one woken for a message is up a moment before it has the message.
+    if replied_at_most(keys, now) || keys.iter().any(|k| super::lock::is_restarting(k)) {
         return Busy::Turn;
     }
     match row.activity.as_ref() {

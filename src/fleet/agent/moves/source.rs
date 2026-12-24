@@ -270,6 +270,12 @@ async fn steps(ctx: &Arc<MoveCtx>, prof: &MoveProfile, rec: &mut AgentMove) -> R
                         Err(_) => rec.was_running,
                     };
                     if running {
+                        // A message may have woken it since the move began: a move that fails
+                        // starts it again.
+                        if !rec.was_running {
+                            rec.was_running = true;
+                            ctx.save(rec)?;
+                        }
                         if let (Some(snap), Some(j)) =
                             (rec.snapshot.as_mut(), rec.job_id.as_deref())
                         {

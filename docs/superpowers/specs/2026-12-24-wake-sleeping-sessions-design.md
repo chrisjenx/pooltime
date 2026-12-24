@@ -63,8 +63,12 @@ machine, and wake a sleeping one just by messaging it. No new tool, no SSH.
   from this machine keeps its sender's address; one from another machine is rewritten to the
   sender's stand-in as today. Two messages at once restart it once.
 - **Until it has the message.** From before its start until the line is written, the session counts
-  as restarting, and then as just replied to: no automatic removal, move or respawn gets in
-  between.
+  as restarting, and then as just replied to: no automatic removal, respawn or model change gets
+  in between, and a move waits until the message is in. It stays listed meanwhile.
+- **Slow starts.** A message from another machine gives the start 45 seconds, its turn behind other
+  messages included (the server waits 75 for the answer), and then counts as "not running", which
+  the sender's machine retries. One from the same machine waits up to 150 seconds. A session that
+  something else is starting (a reply, a respawn, a rewind) is waited for the same way.
 - **Names.** A sleeping session never changes a live one's name: when they share one, only the
   sleeping one shows its machine. Two sleeping ones that still look the same are told apart by the
   `[ref]` Claude Code adds.
