@@ -1,0 +1,680 @@
+//! The machines screen: how busy each machine is, what its processor and memory go to, and its
+//! sessions, worktrees and recent cleanups.
+
+use std::collections::BTreeMap;
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+use super::app::App;
+use super::model::{age, pad, state_group, truncate, Group};
+use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
+use crate::fleet::agent::usage::DISPOSABLE;
+use crate::fleet::proto::{MachineInfo, UsageGroup};
+use crate::util::human_bytes;
+
+const INDENT: &str = "    ";
+/// From this many columns up a row has a project and a session cell; under it, one of them, as
+/// a session's name needs some 20.
+const WIDE: usize = 110;
+/// A row of its own from this much on; the rest are added up in one line.
+const SHOWN_CORES: f64 = 0.5;
+const SHOWN_MEM: u64 = 2 << 30;
+/// Rows on a machine that isn't busy.
+const CALM_ROWS: usize = 3;
+
+/// One row: a group, or several that are one thing to a person (a project's build daemons).
+struct UsageRow {
+    what: String,
+    /// The project, and its worktree when there is just one.
+    place: String,
+    session: Option<Owner>,
+    cores: f64,
+    mem: u64,
+    age_secs: u64,
+    warning: Option<String>,
+    /// Nobody needs it any more: why, and the process to stop.
+    stop: Option<(String, u32)>,
+}
+
+/// Whose a row is.
+enum Owner {
+    Session(String),
+    /// A session that is done, which has no use for an emulator any more.
+    Done(String),
+    /// Its session isn't there any more.
+    Gone,
+}
+
+impl Owner {
+    /// In `width` columns; what is wrong is never cut, the name is.
+    fn text(&self, width: usize) -> String {
+        match self {
+            Owner::Session(name) => truncate(name, width),
+            Owner::Done(name) => {
+                let mark = " (done)";
+                format!("{}{mark}", truncate(name, width.saturating_sub(mark.len())))
+            }
+            Owner::Gone => truncate("no live session", width),
+        }
+    }
+}
+
+/// Rounded as shown, so rows don't trade places over what nobody can see.
+fn tenths(cores: f64) -> i64 {
+    (cores * 10.0).round() as i64
+}
+
+fn cores_text(cores: f64) -> String {
+    format!("{cores:.1} cores")
+}
+
+/// The distinct values among `of`, as one name or a count (`4 worktrees`).
+fn one_or_count<'a>(of: impl Iterator<Item = Option<&'a str>>, plural: &str) -> Option<String> {
+    let mut all: Vec<&str> = of.flatten().collect();
+    all.sort_unstable();
+    all.dedup();
+    match all[..] {
+        [] => None,
+        [one] => Some(one.to_owned()),
+        _ => Some(format!("{} {plural}", all.len())),
+    }
+}
+
+/// The groups as rows, the costliest first.
+fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
+    // Build daemons and Claude Code itself come one per worktree or session; apart they hide
+    // how much they take together.
+    let mut merged: BTreeMap<(&str, [Option<&str>; 4]), Vec<&UsageGroup>> = BTreeMap::new();
+    for g in m.load.usage.iter().flat_map(|u| &u.groups) {
+        let project = g.project.as_deref();
+        let rest = match g.kind.as_str() {
+            _ if g.left_behind || g.warning.is_some() => [
+                g.detail.as_deref(),
+                project,
+                g.worktree.as_deref(),
+                g.session.as_deref(),
+            ],
+            "claude" => [None; 4],
+            "gradle daemon" | "kotlin daemon" => [None, project, None, None],
+            _ => [
+                g.detail.as_deref(),
+                project,
+                g.worktree.as_deref(),
+                g.session.as_deref(),
+            ],
+        };
+        merged.entry((g.kind.as_str(), rest)).or_default().push(g);
+    }
+    let mut rows: Vec<UsageRow> = merged
+        .into_iter()
+        .map(|((kind, [detail, _, _, session]), gs)| {
+            let mut what = kind.to_owned();
+            if let Some(d) = detail {
+                what.push_str(&format!(" {d}"));
+            }
+            let count = match kind {
+                "claude" => gs.len() as u32,
+                "gradle daemon" | "kotlin daemon" => gs.iter().map(|g| g.procs).sum(),
+                _ => 1,
+            };
+            if count > 1 {
+                what.push_str(&format!(" ×{count}"));
+            }
+            let mut place = one_or_count(gs.iter().map(|g| g.project.as_deref()), "projects")
+                .unwrap_or_default();
+            if gs.iter().all(|g| g.project == gs[0].project) {
+                if let Some(w) = one_or_count(gs.iter().map(|g| g.worktree.as_deref()), "worktrees")
+                {
+                    place.push_str(&format!(" · {w}"));
+                }
+            }
+            let session = if gs.iter().any(|g| g.left_behind) {
+                Some(Owner::Gone)
+            } else {
+                session.and_then(|id| owner(app, m, id))
+            };
+            let why = match &session {
+                Some(Owner::Gone) => Some(match &gs[0].project {
+                    Some(p) => format!("left behind in {p}"),
+                    None => "left behind".to_owned(),
+                }),
+                Some(Owner::Done(_)) if DISPOSABLE.contains(&kind) => {
+                    Some("its session is done".to_owned())
+                }
+                _ => None,
+            };
+            UsageRow {
+                what,
+                place,
+                session,
+                cores: gs.iter().map(|g| g.cores).sum(),
+                mem: gs.iter().map(|g| g.mem_bytes).sum(),
+                age_secs: gs.iter().map(|g| g.age_secs).max().unwrap_or(0),
+                warning: gs.iter().find_map(|g| g.warning.clone()),
+                stop: why.map(|w| (w, gs[0].pid)),
+            }
+        })
+        .collect();
+    // The names' order is kept among equals.
+    rows.sort_by_key(|r| {
+        let (cores, mem) = (-tenths(r.cores), -((r.mem >> 27) as i64));
+        if by_mem {
+            (mem, cores)
+        } else {
+            (cores, mem)
+        }
+    });
+    rows
+}
+
+/// The session that started something, when it is listed.
+fn owner(app: &App, m: &MachineInfo, id: &str) -> Option<Owner> {
+    let s = app.snap.sessions.iter().find(|s| {
+        s.machine == m.name && (s.info.session_id == id || s.info.other_ids.iter().any(|o| o == id))
+    })?;
+    let name = s.info.name.clone();
+    Some(if state_group(&s.info) == Group::Completed {
+        Owner::Done(name)
+    } else {
+        Owner::Session(name)
+    })
+}
+
+/// Cores in use at or over this share of them is busy.
+const BUSY: f64 = 0.85;
+const MEM_FULL: f64 = 0.9;
+
+/// How strained a machine is, once for its health line and its rows.
+struct Strain {
+    cpu: bool,
+    load: bool,
+    mem: bool,
+}
+
+fn strain(m: &MachineInfo) -> Strain {
+    let cores = f64::from(m.load.cores);
+    Strain {
+        cpu: cores > 0.0
+            && m.load
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.cores >= cores * BUSY),
+        load: cores > 0.0 && m.load.load1.is_some_and(|l| l > cores),
+        mem: m.load.mem_pressure == Some(true)
+            || m.load.mem_free.is_some_and(|f| 1.0 - f >= MEM_FULL),
+    }
+}
+
+/// The health line's parts, each with whether it needs a look.
+fn health(m: &MachineInfo, s: &Strain) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let cores = m.load.cores;
+    let used = m.load.usage.as_ref().filter(|u| u.secs > 0);
+    if cores > 0 {
+        match (used, m.load.load1) {
+            (Some(u), load) => {
+                out.push((format!("cpu {:.1}/{cores} cores", u.cores), s.cpu));
+                if let Some(l) = load.filter(|_| s.load) {
+                    out.push((format!("load {l:.0}"), true));
+                }
+            }
+            (None, Some(l)) => out.push((format!("load {l:.1}/{cores}"), s.load)),
+            (None, None) => out.push((format!("{cores} cores"), false)),
+        }
+    }
+    match (m.load.mem_free, m.resources.mem_total_bytes) {
+        (Some(f), Some(total)) if used.is_some() => {
+            let gb = |b: f64| (b / f64::from(1 << 30)).round();
+            let total = total as f64;
+            out.push((
+                format!("mem {}/{} GB", gb(total * (1.0 - f)), gb(total)),
+                s.mem,
+            ));
+        }
+        (Some(f), _) => out.push((format!("mem {:.0}% free", f * 100.0), s.mem)),
+        _ => {}
+    }
+    // The kernel says the machine is short of memory, whatever the free share reads.
+    if m.load.mem_pressure == Some(true) {
+        out.push(("memory pressure".to_owned(), true));
+    }
+    let r = &m.resources;
+    if let (Some(free), Some(total)) = (r.disk_free_bytes, r.disk_total_bytes) {
+        let pct = free as f64 * 100.0 / total.max(1) as f64;
+        let low = pct < 10.0;
+        let mut text = format!("disk {} free", human_bytes(free, true));
+        if low {
+            text.push_str(&format!(" ({pct:.0}%)"));
+        }
+        out.push((text, low));
+    }
+    out
+}
+
+fn amber_if(on: bool) -> Style {
+    if on {
+        Style::new().fg(AMBER)
+    } else {
+        grey()
+    }
+}
+
+fn dark() -> Style {
+    Style::new().fg(DARK_GREY)
+}
+
+/// What the machine's processor and memory go to.
+fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line<'static>> {
+    let Some(u) = &m.load.usage else {
+        // Nothing reported a load at all: a machine this screen knows little about anyway.
+        if m.load.cores == 0 {
+            return Vec::new();
+        }
+        let by = m
+            .pooltime_version
+            .as_ref()
+            .map_or("this pooltime".to_owned(), |v| format!("pooltime {v}"));
+        return vec![Line::styled(
+            format!("{INDENT}what uses it is not reported by {by}: update this machine"),
+            grey(),
+        )];
+    };
+    if u.secs == 0 {
+        return vec![Line::styled(
+            format!("{INDENT}measuring what uses it…"),
+            grey(),
+        )];
+    }
+    let mut out = Vec::new();
+    let busy = s.cpu || s.load || s.mem;
+    let mut projects: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
+    for g in &u.groups {
+        if let Some(p) = &g.project {
+            let at = projects.entry(p).or_default();
+            at.0 += g.cores;
+            at.1 += g.mem_bytes;
+        }
+    }
+    if busy && !projects.is_empty() {
+        let mut projects: Vec<_> = projects.into_iter().collect();
+        projects.sort_by_key(|(_, (c, m))| (-tenths(*c), std::cmp::Reverse(m >> 27)));
+        let text: Vec<String> = projects
+            .iter()
+            .map(|(p, (c, m))| format!("{p} {} {}", cores_text(*c), human_bytes(*m, true)))
+            .collect();
+        out.push(Line::from(vec![
+            Span::styled(format!("{INDENT}by project  "), dark()),
+            Span::styled(text.join(" · "), grey()),
+        ]));
+    }
+    let mut rows = usage_rows(app, m, s.mem && !s.cpu);
+    let mut calm_room = CALM_ROWS;
+    let (shown, small): (Vec<_>, Vec<_>) = rows.drain(..).partition(|r| {
+        let big = r.cores >= SHOWN_CORES || r.mem >= SHOWN_MEM;
+        // A done session's shell or two is no news; what a session that is gone left is.
+        let stop = r.stop.is_some() && (big || matches!(r.session, Some(Owner::Gone)));
+        if r.warning.is_some() || stop {
+            return true;
+        }
+        if !busy && big {
+            let room = calm_room > 0;
+            calm_room = calm_room.saturating_sub(1);
+            return room;
+        }
+        big
+    });
+    for r in shown {
+        out.push(usage_row(&r, width));
+        if let Some(w) = &r.warning {
+            out.push(Line::styled(
+                format!("{INDENT}  {w}"),
+                Style::new().fg(AMBER),
+            ));
+        }
+        if let Some((why, pid)) = &r.stop {
+            out.push(Line::from(vec![
+                Span::styled(format!("{INDENT}  {why}"), Style::new().fg(AMBER)),
+                Span::styled(
+                    format!(" · stop it: pooltime ssh {} -- kill {pid}", m.name),
+                    dark(),
+                ),
+            ]));
+        }
+    }
+    if !small.is_empty() {
+        out.push(Line::styled(
+            format!(
+                "{INDENT}+ {} smaller · {} · {}",
+                small.len(),
+                cores_text(small.iter().map(|r| r.cores).sum()),
+                human_bytes(small.iter().map(|r| r.mem).sum(), true)
+            ),
+            dark(),
+        ));
+    }
+    if tenths(u.other_cores) > 0 {
+        out.push(Line::styled(
+            format!(
+                "{INDENT}{:>10}           system and everything else",
+                cores_text(u.other_cores)
+            ),
+            dark(),
+        ));
+    }
+    out
+}
+
+fn usage_row(r: &UsageRow, width: usize) -> Line<'static> {
+    let wide = width >= WIDE;
+    let what_w = if wide { 28 } else { 24 };
+    let age = crate::util::human_duration(std::time::Duration::from_secs(r.age_secs));
+    let mut spans = vec![
+        Span::raw(format!(
+            "{INDENT}{:>10}  {:>7}  {}",
+            cores_text(r.cores),
+            human_bytes(r.mem, true),
+            pad(&truncate(&r.what, what_w), what_w)
+        )),
+        Span::raw("  "),
+    ];
+    let used = INDENT.len() + 10 + 2 + 7 + 2 + what_w + 2;
+    // The age and a space before it.
+    let room = width.saturating_sub(used + 5);
+    let look = matches!(r.session, Some(Owner::Done(_) | Owner::Gone));
+    let name = |w: usize| r.session.as_ref().map(|o| o.text(w)).unwrap_or_default();
+    if wide {
+        let place_w = 30;
+        let name_w = room.saturating_sub(place_w + 2);
+        spans.push(Span::styled(
+            pad(&truncate(&r.place, place_w), place_w + 2),
+            grey(),
+        ));
+        spans.push(Span::styled(pad(&name(name_w), name_w), amber_if(look)));
+    } else {
+        let text = match &r.session {
+            Some(_) => name(room),
+            None => truncate(&r.place, room),
+        };
+        spans.push(Span::styled(pad(&text, room), amber_if(look)));
+    }
+    spans.push(Span::styled(format!(" {age:>4}"), dark()));
+    Line::from(spans)
+}
+
+/// `line` cut to `width`, each part keeping its style.
+fn fit(line: Line<'static>, width: usize) -> Line<'static> {
+    let len = |s: &Span| s.content.chars().count();
+    if line.spans.iter().map(len).sum::<usize>() <= width {
+        return line;
+    }
+    let mut left = width;
+    let mut spans = Vec::new();
+    for s in line.spans {
+        let n = len(&s);
+        if n < left {
+            left -= n;
+            spans.push(s);
+            continue;
+        }
+        // At least the `…`, as more was cut.
+        let cut: String = s.content.chars().take(left.saturating_sub(1)).collect();
+        spans.push(Span::styled(format!("{cut}…"), s.style));
+        break;
+    }
+    Line {
+        spans,
+        style: line.style,
+        alignment: line.alignment,
+    }
+}
+
+/// How far the screen can scroll with `height` rows.
+pub(super) fn overflow(app: &App, width: usize, height: usize, now_ms: u64) -> usize {
+    machine_lines(app, width, now_ms)
+        .len()
+        .saturating_sub(height)
+}
+
+/// The rows on screen: scrolled, the last one saying how many are below.
+pub(super) fn visible(app: &App, width: usize, height: usize, now_ms: u64) -> Vec<Line<'static>> {
+    let all = machine_lines(app, width, now_ms);
+    let offset = app.machines_scroll.min(all.len().saturating_sub(height));
+    let below = all.len().saturating_sub(offset + height);
+    let mut out: Vec<_> = all.into_iter().skip(offset).take(height).collect();
+    if below > 0 {
+        out.pop();
+        out.push(Line::styled(
+            format!("{INDENT}↓ {} more", below + 1),
+            grey(),
+        ));
+    }
+    out
+}
+
+pub(super) fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let name_w = app
+        .snap
+        .machines
+        .iter()
+        .map(|m| m.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    for m in &app.snap.machines {
+        one_machine(app, m, name_w, width, now_ms, &mut out);
+        out.push(Line::raw(""));
+    }
+    out.pop();
+    if out.is_empty() {
+        out.push(Line::styled("  no machines have joined yet", grey()));
+    }
+    out.into_iter().map(|l| fit(l, width)).collect()
+}
+
+fn one_machine(
+    app: &App,
+    m: &MachineInfo,
+    name_w: usize,
+    width: usize,
+    now_ms: u64,
+    out: &mut Vec<Line<'static>>,
+) {
+    let (glyph, color) = if m.online {
+        ("●", GREEN)
+    } else {
+        ("○", GREY)
+    };
+    let mut spans = vec![
+        Span::styled(format!("  {glyph} "), Style::new().fg(color)),
+        Span::styled(
+            pad(&m.name, name_w + 2),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !m.online {
+        spans.push(Span::styled("offline", grey()));
+        out.push(Line::from(spans));
+        return;
+    }
+    let s = strain(m);
+    for (i, (text, look)) in health(m, &s).into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", grey()));
+        }
+        spans.push(Span::styled(text, amber_if(look)));
+    }
+    // Only an update that needs a look: behind, waiting, failed or blocked.
+    if let Some(u) = m.update.as_ref().filter(|u| {
+        use crate::fleet::proto::UpdateState as S;
+        u.auto_update && matches!(u.state, S::Behind | S::Deferred | S::Failed | S::Blocked)
+    }) {
+        spans.push(Span::styled(
+            format!(" · {}", crate::fleet::server::update::update_words(u)),
+            Style::new().fg(AMBER),
+        ));
+    }
+    let versions: Vec<String> = [
+        m.cc_version.as_ref().map(|v| format!("Claude Code {v}")),
+        m.pooltime_version.as_ref().map(|v| format!("pooltime {v}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let text = format!("   {}", versions.join(" · "));
+    // The first thing to go when there is no room.
+    if !versions.is_empty() && used + text.chars().count() <= width {
+        spans.push(Span::styled(text, dark()));
+    }
+    out.push(Line::from(spans));
+    out.extend(usage_lines(app, m, &s, width));
+    let count = |g: Group| {
+        app.snap
+            .sessions
+            .iter()
+            .filter(|s| s.machine == m.name && state_group(&s.info) == g)
+            .count()
+    };
+    let mut line = format!(
+        "{INDENT}{} working · {} waiting",
+        count(Group::Working),
+        count(Group::NeedsInput),
+    );
+    let idle = count(Group::Idle);
+    if idle > 0 {
+        line.push_str(&format!(" · {idle} idle"));
+    }
+    line.push_str(&format!(" · {} done", count(Group::Completed)));
+    let scheduled = count(Group::Scheduled);
+    if scheduled > 0 {
+        line.push_str(&format!(" · {scheduled} scheduled"));
+    }
+    out.push(Line::styled(line, grey()));
+    housekeeping(app, m, now_ms, out);
+}
+
+/// Worktrees, open shells, shared files, deploy keys and the last cleanup.
+fn housekeeping(app: &App, m: &MachineInfo, now_ms: u64, out: &mut Vec<Line<'static>>) {
+    let r = &m.resources;
+    if !r.worktrees.is_empty() {
+        let total: u64 = r.worktrees.iter().filter_map(|w| w.bytes).sum();
+        let removable: Vec<_> = r.worktrees.iter().filter(|w| w.removable).collect();
+        let mut text = format!(
+            "{INDENT}{} worktrees ({})",
+            r.worktrees.len(),
+            human_bytes(total, true)
+        );
+        if !removable.is_empty() {
+            let reclaim = r
+                .reclaimable_bytes
+                .unwrap_or_else(|| removable.iter().filter_map(|w| w.bytes).sum());
+            text.push_str(&format!(
+                " · {} safe to remove ({})",
+                removable.len(),
+                human_bytes(reclaim, true)
+            ));
+        }
+        let dirty = r.worktrees.iter().filter(|w| w.dirty || w.unpushed).count();
+        if dirty > 0 {
+            text.push_str(&format!(" · {dirty} with unsaved work"));
+        }
+        out.push(Line::styled(text, grey()));
+    }
+    // Shells open on this machine through the fleet server, from whom and for how long.
+    for sh in app.snap.ssh_sessions.iter().filter(|s| s.machine == m.name) {
+        out.push(Line::styled(
+            format!(
+                "{INDENT}ssh from {} · {}",
+                sh.from,
+                age(now_ms, Some(sh.since_ms))
+            ),
+            Style::new().fg(AMBER),
+        ));
+    }
+    if let Some(sh) = &r.share {
+        let (text, warn) = share_text(sh);
+        out.push(Line::styled(
+            format!("{INDENT}{text}"),
+            if warn { Style::new().fg(AMBER) } else { grey() },
+        ));
+    }
+    if let Some(l) = &r.secrets_login {
+        let (text, warn) = secrets_login_text(l);
+        out.push(Line::styled(
+            format!("{INDENT}{text}"),
+            if warn { Style::new().fg(AMBER) } else { grey() },
+        ));
+    }
+    if let Some(c) = r.cleaned.first() {
+        let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_owned();
+        out.push(Line::styled(
+            format!(
+                "{INDENT}cleaned {name} {} ago ({}, {})",
+                age(now_ms, Some(c.at)),
+                human_bytes(c.bytes, true),
+                c.reason
+            ),
+            Style::new().fg(DARK_GREY),
+        ));
+    }
+}
+
+/// A machine's Bitwarden login for `pooltime secrets`, in words, and whether it needs a look.
+pub(super) fn secrets_login_text(l: &crate::fleet::proto::SecretsLoginStatus) -> (String, bool) {
+    let has = match l.state.as_str() {
+        "fleet" => "the fleet's Bitwarden login",
+        "own" if l.pending => "a Bitwarden login typed here (the fleet's replaces it)",
+        "own" if l.takes => "a Bitwarden login typed here",
+        "own" => "its own Bitwarden login",
+        _ => "no Bitwarden login",
+    };
+    match (&l.problem, &l.note) {
+        (Some(p), _) => (format!("deploy keys: {has} · {p}"), true),
+        (None, Some(n)) => (format!("deploy keys: {has} · {n}"), false),
+        (None, None) => (format!("deploy keys: {has}"), false),
+    }
+}
+
+/// A machine's shared Claude files in a line, and whether it needs a look.
+fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
+    let role = if sh.seed { "seed" } else { "shared" };
+    if sh.server {
+        if !sh.online {
+            let why = sh.error.as_deref().unwrap_or("fleet server unreachable");
+            return (format!("claude files: {why}"), true);
+        }
+        let mut text = format!(
+            "claude files {role} via the fleet server · {} files",
+            sh.files
+        );
+        if !sh.conflicts.is_empty() {
+            text.push_str(&format!(
+                " · {} conflicts kept on the server",
+                sh.conflicts.len()
+            ));
+        }
+        if let Some(p) = sh.problems.first() {
+            text.push_str(&format!(" · {p}"));
+        }
+        return (text, !sh.conflicts.is_empty() || !sh.problems.is_empty());
+    }
+    if !sh.online {
+        let why = sh.error.as_deref().unwrap_or("share not mounted");
+        return (format!("claude files: {why} ({})", sh.dir), true);
+    }
+    let mut text = format!(
+        "claude files {role} via {} · {} folders linked",
+        sh.dir, sh.linked
+    );
+    if !sh.conflicts.is_empty() {
+        text.push_str(&format!(
+            " · {} conflicts kept in the share",
+            sh.conflicts.len()
+        ));
+    }
+    if let Some(p) = sh.problems.first() {
+        text.push_str(&format!(" · {p}"));
+    }
+    (text, !sh.conflicts.is_empty() || !sh.problems.is_empty())
+}

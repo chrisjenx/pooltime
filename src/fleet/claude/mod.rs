@@ -48,6 +48,9 @@ pub struct ClaudeCli {
     pub env: HashMap<String, String>,
     /// Transcript scans, shared by every clone so each tick only reads what was appended.
     pub(crate) prs: Arc<prs::PrScanner>,
+    /// Every session id the last listing held, those tied to a terminal too, which
+    /// [`ClaudeCli::list`] leaves out. Shared by every clone.
+    pub(crate) all_ids: Arc<std::sync::Mutex<Vec<String>>>,
     /// The background service's control socket, when not Claude Code's own. Test-only: it
     /// skips the check that the socket's folder is private to this user.
     #[cfg(test)]
@@ -61,6 +64,7 @@ impl ClaudeCli {
             config_dir: None,
             env: HashMap::new(),
             prs: Arc::default(),
+            all_ids: Arc::default(),
             #[cfg(test)]
             control_socket: None,
         }

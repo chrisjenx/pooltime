@@ -128,6 +128,7 @@ fn snapshot() -> Snapshot {
             swap_used_mb: Some(0.0),
             custom: None,
             mem_pressure: Some(false),
+            usage: None,
         },
         capabilities: [
             capability::DISPATCH,
