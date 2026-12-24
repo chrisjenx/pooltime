@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.62.0](https://github.com/chrisjenx/pooltime/compare/v1.61.0...v1.62.0) (2026-12-23)
+
+
+### Features
+
+* **assistant:** it answers only on your rules or your own words, and can ask a session for what is missing ([#361](https://github.com/chrisjenx/pooltime/issues/361)) ([9aa09cf](https://github.com/chrisjenx/pooltime/commit/9aa09cfbccba2938342684948231fa2e69e6df06))
+
 ## [1.61.0](https://github.com/chrisjenx/pooltime/compare/v1.60.0...v1.61.0) (2026-12-23)
 
 
