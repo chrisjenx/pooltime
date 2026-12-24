@@ -303,17 +303,15 @@ pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> 
                 "assistant" => false,
                 _ => return None,
             };
-            let text = e
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::Text { text, .. } if user => Some(transcript::without_reminders(text)),
-                    Block::Text { text, .. } => Some(text.as_str()),
+            let text = if user {
+                e.sent_text()
+            } else {
+                let texts = e.blocks.iter().filter_map(|b| match b {
+                    Block::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
                     _ => None,
-                })
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+                });
+                texts.collect::<Vec<_>>().join("\n\n")
+            };
             // Kept as written (the card shows the line it is about in full); Recent puts each
             // on one line.
             let text = text.trim().to_owned();
@@ -322,8 +320,8 @@ pub fn said_lines(page: &crate::fleet::transcript::TranscriptPage) -> Vec<Said> 
             }
             let (who, text) = if !user {
                 (Who::Session, text)
-            } else if let Some(typed) =
-                transcript::slash_command(&text).filter(|_| e.is_prompt() && !e.by_assistant)
+            } else if let Some(typed) = transcript::slash_command(&text)
+                .filter(|_| e.is_prompt() && !e.is_typed() && !e.by_assistant)
             {
                 (Who::You, typed)
             } else {
@@ -428,6 +426,70 @@ mod said_tests {
         }
         let ask = crate::fleet::ask::message(&[crate::fleet::ask::Missing::Why]).unwrap();
         assert_eq!(shown(Some("human"), &ask).unwrap().0, Who::Assistant);
+    }
+
+    #[test]
+    fn what_the_owner_typed_stays_theirs_whatever_it_quotes() {
+        let from = |source: Option<&str>, text: &str| {
+            let entry = TranscriptEntry {
+                role: "user".into(),
+                origin: source.map(|_| "human".into()),
+                prompt_source: source.map(str::to_owned),
+                blocks: vec![Block::Text {
+                    text: text.into(),
+                    truncated: false,
+                }],
+                ..TranscriptEntry::default()
+            };
+            let page = TranscriptPage {
+                entries: vec![entry],
+                ..TranscriptPage::default()
+            };
+            said_lines(&page).pop().map(|s| (s.who, s.text))
+        };
+        let news = "<task-notification>\n<summary>Build failed</summary>\n</task-notification>";
+        let asks = format!("{news}\nWhy did this fail?");
+        for text in [
+            "<task-notification> shows up in Recent",
+            "<system-reminder> is in the text, why?",
+            "<system-reminder>x</system-reminder> is what I see",
+            "<command-name> tags are shown raw",
+            "<agent-message from=\"a\"> is what it prints",
+            "What does <task-notification> mean?",
+            "[pooltime] is broken",
+            asks.as_str(),
+            news,
+        ] {
+            for source in ["typed", "queued"] {
+                let want = Some((Who::You, text.to_owned()));
+                assert_eq!(from(Some(source), text), want, "{source}");
+            }
+        }
+        // With no record of who wrote it, by its shape.
+        for text in [
+            asks.as_str(),
+            "[pooltime] is broken",
+            "What does <task-notification> mean?",
+            "<agent-message from=\"a\">x</agent-message> Is this right?",
+        ] {
+            assert_eq!(from(None, text), Some((Who::You, text.to_owned())));
+        }
+        let more = format!("{news}\nRead the output file to retrieve the result: /x/y.output");
+        for text in [news, &more] {
+            assert_eq!(
+                from(None, text),
+                Some((Who::Task, "Build failed".to_owned()))
+            );
+        }
+        let shell = "<bash-input>git status</bash-input>";
+        assert_eq!(
+            from(None, shell),
+            Some((Who::You, "! git status".to_owned()))
+        );
+        assert_eq!(from(None, "<bash-stdout>clean</bash-stdout>"), None);
+        // What pooltime types into a session reads as typed there.
+        let note = "[pooltime] This session moved from a to b.";
+        assert_eq!(from(Some("typed"), note).unwrap().0, Who::Pooltime);
     }
 
     #[test]

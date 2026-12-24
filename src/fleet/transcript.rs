@@ -85,31 +85,96 @@ impl TranscriptEntry {
             && self.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
     }
 
-    /// Who the user row of this `text` is from. Rows of older versions name no origin, and a
-    /// delivered one may say `human`: their text says it then.
+    /// Whether Claude Code recorded that the owner entered it: typed, or put in the queue.
+    pub fn is_typed(&self) -> bool {
+        let by_hand = self.queued
+            || matches!(
+                self.prompt_source.as_deref(),
+                Some("typed" | "queued" | "suggestion_accepted")
+            );
+        by_hand && self.is_prompt()
+    }
+
+    /// Who the user row of this `text` is from. Claude Code's own record of that comes first, but
+    /// for what pooltime types into a session, which reads as typed there. Only a row without a
+    /// record (older versions name none) goes by the shape of its text.
     pub fn author(&self, text: &str) -> Author {
-        let text = text.trim_start();
+        let text = text.trim();
         let origin = self.origin.as_deref();
         if self.by_assistant || crate::fleet::ask::is_ask(text) {
             Author::Assistant
-        } else if origin == Some("task-notification") || text.starts_with("<task-notification>") {
-            Author::Task
-        } else if matches!(origin, Some("peer" | "coordinator"))
-            || PEER_TAGS.iter().any(|t| text.starts_with(t))
-        {
-            Author::Peer
-        } else if crate::fleet::ask::is_pooltimes(text) {
+        } else if crate::fleet::ask::is_note(text) {
             Author::Pooltime
+        } else if self.is_typed() {
+            Author::Person
+        } else if origin == Some("task-notification") || is_task_news(text) {
+            Author::Task
+        } else if matches!(origin, Some("peer" | "coordinator")) || is_peers(text) {
+            Author::Peer
         } else if self.is_prompt()
-            && !crate::fleet::claude::chain::NOT_TYPED
-                .iter()
-                .any(|t| text.starts_with(t))
+            && (is_task_paste(text)
+                || !crate::fleet::claude::chain::NOT_TYPED
+                    .iter()
+                    .any(|t| text.starts_with(t)))
         {
             Author::Person
         } else {
             Author::Other
         }
     }
+
+    /// The text of a user row as whoever sent it wrote it: without the reminders Claude Code adds,
+    /// but with what a typed message itself has of them.
+    pub fn sent_text(&self) -> String {
+        let texts = self.blocks.iter().filter_map(|b| match b {
+            Block::Text { text, .. } => Some(text.trim()),
+            _ => None,
+        });
+        let texts: Vec<&str> = texts.collect();
+        let bare = texts.iter().map(|t| without_reminders(t));
+        let bare: Vec<&str> = bare.filter(|t| !t.is_empty()).collect();
+        if !self.is_typed() {
+            return bare.join("\n\n");
+        }
+        // One that is nothing but reminders was added, unless there is nothing else.
+        let own = texts.iter().filter(|t| !without_reminders(t).is_empty());
+        let own: Vec<&str> = own.copied().collect();
+        if own.is_empty() { texts } else { own }.join("\n\n")
+    }
+}
+
+const TASK_TAG: &str = "<task-notification>";
+
+/// What stands after the task notification that `text` starts with; `None` when it starts with
+/// none, or that is cut short.
+fn after_task_news(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(TASK_TAG)?;
+    let end = "</task-notification>";
+    rest.rfind(end).map(|i| rest[i + end.len()..].trim())
+}
+
+/// Whether `text` is a task notification, and nothing more than Claude Code writes with one.
+fn is_task_news(text: &str) -> bool {
+    text.starts_with(TASK_TAG)
+        && after_task_news(text)
+            .is_none_or(|after| after.is_empty() || after.starts_with("Read the output file"))
+}
+
+/// Whether `text` is a task notification someone pasted, with words of their own after it.
+fn is_task_paste(text: &str) -> bool {
+    text.starts_with(TASK_TAG) && !is_task_news(text)
+}
+
+/// Whether `text` is another session's or agent's message as Claude Code hands it over, and
+/// nothing more.
+fn is_peers(text: &str) -> bool {
+    PEER_TAGS.iter().any(|t| {
+        let end = format!("</{}>", &t[1..]);
+        text.starts_with(t)
+            && text
+                .rfind(&end)
+                .is_none_or(|i| text[i + end.len()..].trim().is_empty())
+    })
 }
 
 /// `text` without the `<system-reminder>`s it starts with.
@@ -132,14 +197,34 @@ fn in_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     (!inner.is_empty()).then_some(inner)
 }
 
-/// A slash command as it was typed, from the tags Claude Code keeps it in; `None` for other text.
+/// A slash command (or, after `!`, a shell command) as it was typed, from the tags Claude Code
+/// keeps it in; `None` for other text, and for one with those tags among other words.
 pub fn slash_command(text: &str) -> Option<String> {
-    let text = text.trim_start();
-    if !text.starts_with("<command-message>") && !text.starts_with("<command-name>") {
-        return None;
+    let mut rest = text.trim();
+    let shell = rest
+        .strip_prefix("<bash-input>")
+        .and_then(|r| r.strip_suffix("</bash-input>"));
+    if let Some(command) = shell.map(str::trim) {
+        return (!command.is_empty()).then(|| format!("! {command}"));
     }
-    let name = in_tag(text, "command-name")?;
-    Some(match in_tag(text, "command-args") {
+    let (mut name, mut args) = (None, None);
+    while !rest.is_empty() {
+        let (tag, inner, after) = ["command-message", "command-name", "command-args"]
+            .into_iter()
+            .find_map(|tag| {
+                let r = rest.strip_prefix(&format!("<{tag}>"))?;
+                let (inner, after) = r.split_once(&format!("</{tag}>"))?;
+                Some((tag, inner.trim(), after.trim_start()))
+            })?;
+        match tag {
+            "command-name" => name = Some(inner),
+            "command-args" => args = Some(inner),
+            _ => {}
+        }
+        rest = after;
+    }
+    let name = name.filter(|n| !n.is_empty())?;
+    Some(match args.filter(|a| !a.is_empty()) {
         Some(args) => format!("{name} {args}"),
         None => name.to_owned(),
     })
