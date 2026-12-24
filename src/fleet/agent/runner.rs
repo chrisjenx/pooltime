@@ -877,7 +877,9 @@ impl Overseer {
         let plan = self.reaper.plan(procs, sessions, stdin, now, now_ms);
         let again = || self.eyes.look();
         let kill = processes::terminate;
-        let mut done = processes::carry_out(&plan.stops, report_only, again, kill, now_ms);
+        let shut_down = super::usage::simulators::shut_down;
+        let mut done =
+            processes::carry_out(&plan.stops, report_only, again, kill, shut_down, now_ms);
         for s in &plan.stops {
             self.reaper.done(s);
         }
@@ -1024,7 +1026,7 @@ async fn report_loop(
     }));
     let sending = Arc::new(tokio::sync::Mutex::new(()));
     let mut last_look = Instant::now();
-    let usage = super::usage::Watch::start(usage_repos(cfg));
+    let usage = super::usage::Watch::start(usage_repos(cfg), &state_dir(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
     let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
@@ -1145,6 +1147,9 @@ async fn report_loop(
                     let here = going_on(&listed, &ends, crate::util::now_ms());
                     let repos = usage_repos(cfg);
                     usage.set_repos(repos.clone());
+                    let running = running(&report.sessions, &profiles.default().id);
+                    let claudes = running.iter().map(|(pid, r)| (*pid, r.session.clone()));
+                    usage.set_claudes(claudes.collect());
                     // A profile that lists nothing at all proves none of its sessions gone, nor
                     // does a listing with a row that can't be told.
                     let dirs: Vec<PathBuf> = profiles
@@ -1170,8 +1175,12 @@ async fn report_loop(
                             false => super::config::CleanupMode::Off,
                         };
                         let look = Look {
-                            running: running(&report.sessions, &profiles.default().id),
-                            sessions: processes::Sessions { listed: ends, gone },
+                            running,
+                            sessions: processes::Sessions {
+                                listed: ends,
+                                gone,
+                                simulators: usage.simulator_users(),
+                            },
                             mode,
                             log: super::cleanup::log::Log::path(&state_dir(cfg)),
                             peers: peers.filter(|_| cfg.peers.stuck_notices).cloned(),
@@ -1816,6 +1825,7 @@ async fn share_loop(
                     synced,
                 };
                 install_missing_plugins(cli, &place, folders, &mut tried, &mut plugin_notes).await;
+                keep_own_plugin(cli, &mut tried).await;
                 st.problems.extend(plugin_notes.values().cloned());
             }
             lock(tracker).set_share(st);
@@ -2629,6 +2639,35 @@ async fn install_missing_plugins(
         }
     }
     notes.retain(|k, _| still.contains(k));
+}
+
+/// pooltime's own plugin, whose hooks and skills go with this agent. Claude Code updates only
+/// its own marketplaces' plugins by itself.
+const OWN_PLUGIN: &str = "pooltime@pooltime";
+const OWN_PLUGIN_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Bring [`OWN_PLUGIN`] up to date where it is installed for the user: when the agent starts (so
+/// after each update of pooltime too) and daily. Sessions started afterwards have it.
+async fn keep_own_plugin(cli: &ClaudeCli, tried: &mut std::collections::HashMap<String, Instant>) {
+    let key = format!("update {OWN_PLUGIN}");
+    if tried
+        .get(&key)
+        .is_some_and(|t| t.elapsed() < OWN_PLUGIN_EVERY)
+        || !super::share::plugin_installed(&cli.resolved_config_dir(), OWN_PLUGIN)
+    {
+        return;
+    }
+    tried.insert(key, Instant::now());
+    for args in [
+        &["plugin", "marketplace", "update", "pooltime"][..],
+        &["plugin", "update", OWN_PLUGIN, "--scope", "user"],
+    ] {
+        if let Err(e) = cli.run(args, None).await {
+            tracing::warn!("share: updating plugin {OWN_PLUGIN}: {e:#}");
+            return;
+        }
+    }
+    tracing::info!("share: plugin {OWN_PLUGIN} is up to date");
 }
 
 fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {

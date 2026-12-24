@@ -6,7 +6,8 @@
 //! Reads the kernel's counters directly (libproc, `/proc`) rather than running `ps`: a machine
 //! that is already short of processor pays a few milliseconds a sample. Command lines and
 //! environments can hold secrets, so only a known name leaves this file: the kind, an emulator's
-//! or simulator's name, the program's name, and the value of `CLAUDE_CODE_SESSION_ID`.
+//! or simulator's name, a simulator's device id, the program's name, and the value of
+//! `CLAUDE_CODE_SESSION_ID`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::fleet::proto::{Usage, UsageGroup};
+
+pub mod simulators;
+use simulators::{Simulators, Users};
 
 pub const EVERY: Duration = Duration::from_secs(15);
 /// Samples averaged: a minute.
@@ -56,6 +60,12 @@ pub struct What {
     pub wrapper: bool,
     /// An emulator nobody can be looking at.
     pub windowless: bool,
+    /// The device id, for the first process of a simulator.
+    pub device: Option<String>,
+    /// Simulator device ids its command line names; never leaves this machine.
+    pub names: Vec<String>,
+    /// An app somebody installed in a simulator, not one of the system's.
+    pub installed_app: bool,
 }
 
 /// Whether `argv` is a filter given no file: it reads its input to the end, so without one it
@@ -166,6 +176,9 @@ pub(super) fn classify<'a>(
         ""
     };
     What {
+        device: detail.clone().filter(|_| kind == "ios simulator"),
+        names: simulators::named(argv),
+        installed_app: exe.contains("/data/Containers/Bundle/Application/"),
         kind: if kind.is_empty() {
             plain_name(exe)
         } else {
@@ -235,6 +248,7 @@ type Id = (u32, u64);
 struct Key {
     kind: String,
     detail: Option<String>,
+    device: Option<String>,
     project: Option<String>,
     worktree: Option<String>,
     session: Option<String>,
@@ -367,6 +381,8 @@ impl Meter {
                 warning: h.warning,
                 kind: k.kind,
                 detail: k.detail,
+                device: k.device,
+                shared_with: Vec::new(),
                 project: k.project,
                 worktree: k.worktree,
                 session: k.session,
@@ -447,6 +463,7 @@ fn keys(procs: &[Proc], repos: &[(String, PathBuf)]) -> Vec<Key> {
                 return Key {
                     kind: sim.what.kind.clone(),
                     detail: sim.what.detail.clone(),
+                    device: sim.what.device.clone(),
                     ..Key::default()
                 };
             }
@@ -466,6 +483,7 @@ fn keys(procs: &[Proc], repos: &[(String, PathBuf)]) -> Vec<Key> {
                     p.what.kind.clone()
                 },
                 detail: p.what.detail.clone(),
+                device: None,
                 project,
                 worktree,
                 session: near().find_map(|q| q.what.session.clone()),
@@ -477,7 +495,18 @@ fn keys(procs: &[Proc], repos: &[(String, PathBuf)]) -> Vec<Key> {
 /// Kinds a session starts for itself alone, which are safe to stop once it has gone. Anything
 /// else may serve others whichever session started it: a build daemon, a database, `tmux`, the
 /// virtual machine behind the containers.
-pub const DISPOSABLE: [&str; 3] = ["emulator", "headless chrome", "gradle tests"];
+pub const DISPOSABLE: [&str; 4] = ["emulator", SIMULATOR, "headless chrome", "gradle tests"];
+pub const SIMULATOR: &str = "ios simulator";
+
+/// Says whose the simulators among the groups are.
+fn name_users(usage: &mut Usage, users: &HashMap<String, Users>) {
+    for g in &mut usage.groups {
+        if let Some(u) = g.device.as_ref().and_then(|d| users.get(d)) {
+            g.session.clone_from(&u.booted);
+            g.shared_with = u.others.iter().cloned().collect();
+        }
+    }
+}
 
 /// How long a process's session must have been missing from the listing before the process
 /// counts as left behind: a new session takes a moment to be listed.
@@ -507,7 +536,8 @@ impl Owners {
         now: Instant,
     ) {
         for g in usage.groups.iter_mut().filter(|g| g.project.is_none()) {
-            if let Some(cwd) = g.session.as_deref().and_then(|id| listed.get(id)) {
+            let mut ids = g.session.iter().chain(&g.shared_with);
+            if let Some(cwd) = ids.find_map(|id| listed.get(id.as_str())) {
                 (g.project, g.worktree) = place(Path::new(cwd), repos);
             }
         }
@@ -516,21 +546,25 @@ impl Owners {
         }
         let mut seen = HashSet::new();
         for g in &mut usage.groups {
-            let Some(id) = &g.session else { continue };
-            seen.insert(id.clone());
-            if listed.contains_key(id.as_str()) {
-                self.missing.remove(id);
-                continue;
+            let mut users = 0;
+            let mut left = 0;
+            for id in g.session.iter().chain(&g.shared_with) {
+                users += 1;
+                seen.insert(id.clone());
+                if listed.contains_key(id.as_str()) {
+                    self.missing.remove(id);
+                    continue;
+                }
+                // Without a break: one that may be somebody's after all starts over.
+                if !ours(id) {
+                    self.missing.insert(id.clone(), now);
+                    continue;
+                }
+                let since = *self.missing.entry(id.clone()).or_insert(now);
+                left += usize::from(now.duration_since(since) >= MISSING_FOR);
             }
-            // Without a break: one that may be somebody's after all starts over.
-            if !ours(id) {
-                self.missing.insert(id.clone(), now);
-                continue;
-            }
-            let since = *self.missing.entry(id.clone()).or_insert(now);
-            g.left_behind = now.duration_since(since) >= MISSING_FOR
-                && !g.attached
-                && DISPOSABLE.contains(&g.kind.as_str());
+            g.left_behind =
+                users > 0 && left == users && !g.attached && DISPOSABLE.contains(&g.kind.as_str());
         }
         self.missing.retain(|id, _| seen.contains(id));
     }
@@ -581,6 +615,9 @@ pub fn abandoned(profile_dirs: &[PathBuf], id: &str, here: &[(&str, &str)]) -> b
 pub struct Watch {
     latest: Arc<Mutex<Option<Usage>>>,
     repos: Arc<Mutex<Vec<(String, PathBuf)>>>,
+    /// Sessions by the pid of their Claude Code process; `None` until the first listing.
+    claudes: Arc<Mutex<Option<HashMap<u32, String>>>>,
+    simulators: Arc<Mutex<Simulators>>,
 }
 
 /// Looks at this user's processes; one that is kept reads each command line once.
@@ -601,11 +638,16 @@ pub(super) fn stdin_id(pid: u32) -> Option<String> {
 
 impl Watch {
     /// Starts sampling; it ends once every clone of the watch is gone.
-    pub fn start(repos: Vec<(String, PathBuf)>) -> Watch {
-        let watch = Watch::default();
+    /// Who uses which simulator is kept in `state_dir`.
+    pub fn start(repos: Vec<(String, PathBuf)>, state_dir: &Path) -> Watch {
+        let watch = Watch {
+            simulators: Arc::new(Mutex::new(Simulators::load(state_dir))),
+            ..Watch::default()
+        };
         watch.set_repos(repos);
         let latest = Arc::downgrade(&watch.latest);
         let repos = watch.repos.clone();
+        let (claudes, simulators) = (watch.claudes.clone(), watch.simulators.clone());
         let started = std::thread::Builder::new()
             .name("usage".into())
             .spawn(move || {
@@ -617,7 +659,15 @@ impl Watch {
                     let procs = looker.look();
                     let total = platform::total_ns();
                     let repos = repos.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let usage = meter.add(
+                    let users = {
+                        let claudes = claudes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let mut s = simulators.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(claudes) = claudes {
+                            s.note(&procs, &claudes);
+                        }
+                        s.users().clone()
+                    };
+                    let mut usage = meter.add(
                         procs,
                         last.map_or(Duration::ZERO, |(t, _)| at.duration_since(t)),
                         total
@@ -626,6 +676,9 @@ impl Watch {
                         &repos,
                         crate::util::now_ms(),
                     );
+                    if let Some(u) = &mut usage {
+                        name_users(u, &users);
+                    }
                     last = Some((at, total));
                     let Some(slot) = latest.upgrade() else { return };
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = usage;
@@ -642,6 +695,17 @@ impl Watch {
     /// The machine's checkouts now; one may be cloned at any time.
     pub fn set_repos(&self, repos: Vec<(String, PathBuf)>) {
         *self.repos.lock().unwrap_or_else(|e| e.into_inner()) = repos;
+    }
+
+    /// The sessions running now, by the pid of their Claude Code process.
+    pub fn set_claudes(&self, claudes: HashMap<u32, String>) {
+        *self.claudes.lock().unwrap_or_else(|e| e.into_inner()) = Some(claudes);
+    }
+
+    /// Who used each booted simulator, by device id.
+    pub fn simulator_users(&self) -> HashMap<String, Users> {
+        let s = self.simulators.lock().unwrap_or_else(|e| e.into_inner());
+        s.users().clone()
     }
 
     /// With `secs` 0 until there is something to say.

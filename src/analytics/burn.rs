@@ -229,7 +229,7 @@ pub fn compute(rows: &[HistRow], now: i64, offset: UtcOffset, weeks: u32) -> Bur
         week: labels(current, offset).0,
         subs_used_so_far: so_far,
         elapsed_fraction,
-        projected: (elapsed >= MIN_ELAPSED_SECS).then(|| so_far / elapsed_fraction),
+        projected: (elapsed >= MIN_ELAPSED_SECS).then_some(so_far / elapsed_fraction),
         accounts: this_week.len(),
     };
     let idle_accounts = this_week

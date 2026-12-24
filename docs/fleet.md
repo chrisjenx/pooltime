@@ -3392,6 +3392,21 @@ the session that started them. `↑`/`↓`, `PgUp`/`PgDn`, `Home` and `End` scro
   never called left behind: a database, `tmux` or a virtual machine may serve more than the session
   that started it.
 
+- A simulator names the session that booted it, or one still at work that uses it, and how many
+  more do (`web +2`); `no session known` when nothing says. It comes with `xcrun simctl shutdown`
+  rather than `kill`: its processes come back when only stopped.
+
+**Whose a simulator is.** It runs apart from the command that booted it, so two things tell:
+
+- The pooltime plugin (its `SessionStart` hook) sets `SIMCTL_CHILD_CLAUDE_CODE_SESSION_ID` for a
+  session's commands on macOS, which `simctl boot` hands to the simulator. Without the plugin set it
+  yourself: `SIMCTL_CHILD_CLAUDE_CODE_SESSION_ID=$CLAUDE_CODE_SESSION_ID xcrun simctl boot <udid>`.
+  One that Xcode or `xcodebuild` boots has no such mark.
+- A session's command that names the device's id while the agent looks (`xcodebuild -destination
+  id=…`, `simctl … <udid>`) makes that session a user of it too, until the simulator shuts down. A
+  command that is over within seconds may be missed. Kept in
+  `~/.pooltime/fleet/simulator-users.json`.
+
 The agent looks every 15 seconds, reading the kernel's counters rather than running `ps`; a look
 takes a few milliseconds. It sees the processes of its own user. It tells which session started a
 process by `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands it runs, and reads
@@ -3533,12 +3548,16 @@ running, on every machine it runs on.
   been gone from this machine for 30 minutes (removed, moved away, or its terminal closed). As a
   session's id changes with `/clear`, one counts as gone only when every session of the same folder
   finished over an hour ago, and none of those is pinned.
+- An iOS simulator that a session booted, once every session known to have used it is over in the
+  same way ([whose a simulator is](#what-uses-a-machine)), with `simctl shutdown`. It stays while
+  Simulator.app is open, when an installed app was started in it within the last hour, and when no
+  session is known to have booted it.
 - `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
   waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
   are part of then goes on or ends, and its session hears of it.
 
 Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
-databases, `tmux`, servers, simulators, emulators with a window, and anything still running under
+databases, `tmux`, servers, emulators with a window, and anything still running under
 Claude Code. An emulator goes with the session that started it, even if another uses it. When the
 sessions can't all be listed, nothing is stopped. Stopping is SIGTERM to the process and what runs
 under it, after a second look shows it is the same process; one that ignores it is left. Each is in
@@ -3974,7 +3993,10 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   installed with `claude plugin install <id> --scope project` (or `--scope local`), run in the repo.
   A marketplace only the repo's own settings name is never added: a cloned repo can't bring one in.
   Each is tried at most hourly. A plugin whose marketplace no machine knows is still tried (Claude
-  Code may know it), and named on the machines screen until it installs.
+  Code may know it), and named on the machines screen until it installs. pooltime's own plugin,
+  where it is installed for the user, is also brought up to date (`claude plugin update`) when the
+  agent starts and once a day: Claude Code doesn't do that by itself for a plugin from here, and
+  its skills and hook go with the agent.
 - **Changes** are copied file by file. A change made on one machine reaches the others; deleting a
   file deletes it everywhere. When two machines changed the same file before syncing, JSON files
   are merged key by key where they can be; otherwise the newer edit wins (an edit time ahead of
@@ -5145,7 +5167,8 @@ tag of a session no machine has listed for 90 days is forgotten.
   The tools stay on the `pooltime-fleet` MCP server: a plugin can't add tools of its own.
 - `/pooltime:audit [report]` brings an older project in line with the fleet rule: it reads the
   project's instruction files, `.claude/` files and memory, reports what assumes one machine,
-  relies on secrets on disk, keeps files outside the worktree (`/tmp`, `~/Downloads`, a folder of
+  relies on secrets on disk, wastes the machine (an emulator per session, waits without a limit),
+  keeps files outside the worktree (`/tmp`, `~/Downloads`, a folder of
   the project's own in the home folder), keeps status in memory or is duplicated, and then
   (without `report`) fixes it. It moves or deletes no file without your yes, offers to add the
   keys it found in env files on your laptop to `pooltime secrets` for you (secrets elsewhere it

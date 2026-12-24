@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
-use crate::fleet::agent::usage::DISPOSABLE;
+use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
 use crate::fleet::proto::{MachineInfo, UsageGroup};
 use crate::util::human_bytes;
 
@@ -33,28 +33,36 @@ struct UsageRow {
     mem: u64,
     age_secs: u64,
     warning: Option<String>,
-    /// Nobody needs it any more: why, and the process to stop.
-    stop: Option<(String, u32)>,
+    /// Nobody needs it any more: why, and the command that stops it.
+    stop: Option<(String, String)>,
 }
 
 /// Whose a row is.
 enum Owner {
-    Session(String),
-    /// A session that is done, which has no use for an emulator any more.
-    Done(String),
+    /// A session, and how many others use it.
+    Session(String, usize),
+    /// The same when all are done, which have no use for an emulator any more.
+    Done(String, usize),
     /// Its session isn't there any more.
     Gone,
+    /// Nothing says whose it is.
+    Unknown,
 }
 
 impl Owner {
     /// In `width` columns; what is wrong is never cut, the name is.
     fn text(&self, width: usize) -> String {
+        let marked = |name: &str, more: usize, mark: &str| {
+            let mark = match more {
+                0 => mark.to_owned(),
+                n => format!(" +{n}{mark}"),
+            };
+            format!("{}{mark}", truncate(name, width.saturating_sub(mark.len())))
+        };
         match self {
-            Owner::Session(name) => truncate(name, width),
-            Owner::Done(name) => {
-                let mark = " (done)";
-                format!("{}{mark}", truncate(name, width.saturating_sub(mark.len())))
-            }
+            Owner::Session(name, more) => marked(name, *more, ""),
+            Owner::Done(name, more) => marked(name, *more, " (done)"),
+            Owner::Unknown => truncate("no session known", width),
             Owner::Gone => truncate("no live session", width),
         }
     }
@@ -89,6 +97,8 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
     for g in m.load.usage.iter().flat_map(|u| &u.groups) {
         let project = g.project.as_deref();
         let rest = match g.kind.as_str() {
+            // Two may have the same name.
+            SIMULATOR => [g.detail.as_deref(), project, g.device.as_deref(), None],
             _ if g.left_behind || g.warning.is_some() => [
                 g.detail.as_deref(),
                 project,
@@ -131,6 +141,8 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
             }
             let session = if gs.iter().any(|g| g.left_behind) {
                 Some(Owner::Gone)
+            } else if kind == SIMULATOR {
+                simulator_owner(app, m, gs[0])
             } else {
                 session.and_then(|id| owner(app, m, id))
             };
@@ -139,10 +151,15 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
                     Some(p) => format!("left behind in {p}"),
                     None => "left behind".to_owned(),
                 }),
-                Some(Owner::Done(_)) if DISPOSABLE.contains(&kind) => {
-                    Some("its session is done".to_owned())
-                }
+                Some(Owner::Done(_, more)) if DISPOSABLE.contains(&kind) => Some(match more {
+                    0 => "its session is done".to_owned(),
+                    n => format!("its {} sessions are done", n + 1),
+                }),
                 _ => None,
+            };
+            let stop = match &gs[0].device {
+                Some(d) => format!("xcrun simctl shutdown {d}"),
+                None => format!("kill {}", gs[0].pid),
             };
             UsageRow {
                 what,
@@ -152,7 +169,7 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
                 mem: gs.iter().map(|g| g.mem_bytes).sum(),
                 age_secs: gs.iter().map(|g| g.age_secs).max().unwrap_or(0),
                 warning: gs.iter().find_map(|g| g.warning.clone()),
-                stop: why.map(|w| (w, gs[0].pid)),
+                stop: why.map(|w| (w, stop)),
             }
         })
         .collect();
@@ -175,9 +192,28 @@ fn owner(app: &App, m: &MachineInfo, id: &str) -> Option<Owner> {
     })?;
     let name = s.info.name.clone();
     Some(if state_group(&s.info) == Group::Completed {
-        Owner::Done(name)
+        Owner::Done(name, 0)
     } else {
-        Owner::Session(name)
+        Owner::Session(name, 0)
+    })
+}
+
+/// Whose a simulator is, which several sessions may use: one still at work names it.
+fn simulator_owner(app: &App, m: &MachineInfo, g: &UsageGroup) -> Option<Owner> {
+    let ids: Vec<&String> = g.session.iter().chain(&g.shared_with).collect();
+    if ids.is_empty() {
+        return Some(Owner::Unknown);
+    }
+    let mut listed: Vec<Owner> = ids.iter().filter_map(|id| owner(app, m, id)).collect();
+    let more = listed.len().saturating_sub(1);
+    let live = listed.iter().position(|o| matches!(o, Owner::Session(..)));
+    if listed.is_empty() {
+        return None;
+    }
+    Some(match listed.swap_remove(live.unwrap_or(0)) {
+        Owner::Session(name, _) => Owner::Session(name, more),
+        Owner::Done(name, _) => Owner::Done(name, more),
+        other => other,
     })
 }
 
@@ -332,14 +368,23 @@ fn usage_lines(app: &App, m: &MachineInfo, s: &Strain, width: usize) -> Vec<Line
                 Style::new().fg(AMBER),
             ));
         }
-        if let Some((why, pid)) = &r.stop {
-            out.push(Line::from(vec![
-                Span::styled(format!("{INDENT}  {why}"), Style::new().fg(AMBER)),
-                Span::styled(
-                    format!(" · stop it: pooltime ssh {} -- kill {pid}", m.name),
-                    dark(),
-                ),
-            ]));
+        if let Some((why, stop)) = &r.stop {
+            let why = Span::styled(format!("{INDENT}  {why}"), Style::new().fg(AMBER));
+            let ssh = format!("pooltime ssh {} --", m.name);
+            let one = format!(" · stop it: {ssh} {stop}");
+            if why.content.chars().count() + one.chars().count() <= width {
+                out.push(Line::from(vec![why, Span::styled(one, dark())]));
+                continue;
+            }
+            // A command that is cut is no use.
+            out.push(Line::from(why));
+            let own = format!("{INDENT}  stop it: {ssh} {stop}");
+            if own.chars().count() <= width {
+                out.push(Line::styled(own, dark()));
+            } else {
+                out.push(Line::styled(format!("{INDENT}  stop it: {ssh} \\"), dark()));
+                out.push(Line::styled(format!("{INDENT}    {stop}"), dark()));
+            }
         }
     }
     if !small.is_empty() {
@@ -381,7 +426,7 @@ fn usage_row(r: &UsageRow, width: usize) -> Line<'static> {
     let used = INDENT.len() + 10 + 2 + 7 + 2 + what_w + 2;
     // The age and a space before it.
     let room = width.saturating_sub(used + 5);
-    let look = matches!(r.session, Some(Owner::Done(_) | Owner::Gone));
+    let look = matches!(r.session, Some(Owner::Done(..) | Owner::Gone));
     let name = |w: usize| r.session.as_ref().map(|o| o.text(w)).unwrap_or_default();
     if wide {
         let place_w = 30;

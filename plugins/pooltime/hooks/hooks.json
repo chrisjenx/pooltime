@@ -1,0 +1,16 @@
+{
+  "description": "Marks the iOS simulators a session boots as its own, so that pooltime can show whose they are and shut down forgotten ones.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"$(uname)\" = Darwin ] && [ -n \"$CLAUDE_ENV_FILE\" ] && echo 'export SIMCTL_CHILD_CLAUDE_CODE_SESSION_ID=\"$CLAUDE_CODE_SESSION_ID\"' >> \"$CLAUDE_ENV_FILE\"; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
