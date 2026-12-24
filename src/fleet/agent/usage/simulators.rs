@@ -20,6 +20,8 @@ pub struct Users {
     pub booted: Option<String>,
     /// Other sessions whose commands named it.
     pub others: BTreeSet<String>,
+    /// The checkouts those sessions worked in, kept once they are gone.
+    pub folders: BTreeSet<String>,
     /// Claude Code processes that used it and belong to no session known yet.
     pub unnamed: BTreeSet<u32>,
 }
@@ -50,8 +52,13 @@ impl Simulators {
     }
 
     /// Notes who uses which simulator now. `claudes` are the sessions by the pid of their
-    /// Claude Code process.
-    pub fn note(&mut self, procs: &[Proc], claudes: &HashMap<u32, String>) {
+    /// Claude Code process, `folders` where every session works, by id.
+    pub fn note(
+        &mut self,
+        procs: &[Proc],
+        claudes: &HashMap<u32, String>,
+        folders: &HashMap<String, String>,
+    ) {
         // A look that failed: nothing to forget.
         if procs.is_empty() {
             return;
@@ -73,19 +80,20 @@ impl Simulators {
         }
         let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
         for p in procs.iter().filter(|p| p.what.device.is_none()) {
-            for device in &p.what.names {
-                let Some(u) = now.get_mut(device) else {
+            if p.what.names.is_empty() && !p.what.any_simulator {
+                continue;
+            }
+            let Some(user) = user(p, &by_pid, claudes) else {
+                continue;
+            };
+            for (device, u) in &mut now {
+                if !p.what.any_simulator && !p.what.names.contains(device) {
                     continue;
-                };
-                match user(p, &by_pid, claudes) {
-                    Some(User::Session(id)) => {
-                        u.others.insert(id);
-                    }
-                    Some(User::Unnamed(pid)) => {
-                        u.unnamed.insert(pid);
-                    }
-                    None => {}
                 }
+                match &user {
+                    User::Session(id) => u.others.insert(id.clone()),
+                    User::Unnamed(pid) => u.unnamed.insert(*pid),
+                };
             }
         }
         for u in now.values_mut() {
@@ -99,6 +107,9 @@ impl Simulators {
             if let Some(b) = &u.booted {
                 u.others.remove(b);
             }
+            let ids = u.booted.iter().chain(&u.others);
+            let at = ids.filter_map(|id| folders.get(id)).map(|f| checkout(f));
+            u.folders.extend(at.map(str::to_owned));
         }
         if now != self.known {
             self.known = now;
@@ -139,6 +150,23 @@ fn user(p: &Proc, by_pid: &HashMap<u32, &Proc>, claudes: &HashMap<u32, String>) 
         at = by_pid.get(&at.ppid)?;
     }
     None
+}
+
+/// The checkout a session's folder belongs to, whichever of its worktrees that is.
+pub fn checkout(folder: &str) -> &str {
+    folder
+        .split_once("/.claude/worktrees/")
+        .map_or(folder, |(root, _)| root)
+}
+
+/// Whether a command line works on simulators without saying which by id: `simctl … booted`,
+/// `xcodebuild` with a device's name. It may be any that is booted.
+pub(super) fn names_none(argv: &[&str]) -> bool {
+    let tool = |a: &&str| {
+        a.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|w| w == "simctl" || w == "xcodebuild")
+    };
+    named(argv).is_empty() && argv.iter().any(tool)
 }
 
 /// The device ids (upper case UUIDs, as `simctl` prints them) a command line names.

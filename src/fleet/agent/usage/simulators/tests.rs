@@ -18,6 +18,16 @@ fn proc(pid: u32, ppid: u32, kind: &str, session: Option<&str>, names: &[&str]) 
     }
 }
 
+fn at() -> HashMap<String, String> {
+    [
+        ("a", "/g/app/.claude/worktrees/w"),
+        ("c", "/g/lib"),
+        ("z", "/g/z"),
+    ]
+    .map(|(id, f)| (id.to_owned(), f.to_owned()))
+    .into()
+}
+
 fn sim(session: Option<&str>) -> Proc {
     let mut p = proc(100, 1, "ios simulator", session, &[SIM]);
     p.what.device = Some(SIM.into());
@@ -53,20 +63,22 @@ fn a_simulator_belongs_to_who_booted_it_and_whose_commands_name_it() {
         proc(15, 1, "tail", None, &[SIM]),
         proc(16, 11, "simctl", None, &["0"]),
     ];
-    s.note(&look, &claudes);
+    s.note(&look, &claudes, &at());
     assert_eq!(s.users()[SIM].booted.as_deref(), Some("a"));
     assert_eq!(others(&s), ["b", "c"]);
+    let folders: Vec<&String> = s.users()[SIM].folders.iter().collect();
+    assert_eq!(folders, ["/g/app", "/g/lib"]);
     // Kept once the commands have ended, and through a look that failed.
-    s.note(&[sim(Some("a"))], &claudes);
-    s.note(&[], &claudes);
+    s.note(&[sim(Some("a"))], &claudes, &at());
+    s.note(&[], &claudes, &at());
     assert_eq!(others(&s), ["b", "c"]);
     // Booted again: whoever used it before is no matter.
     let mut again = sim(Some("d"));
     again.start_id = 2;
-    s.note(&[again], &claudes);
+    s.note(&[again], &claudes, &at());
     assert_eq!(s.users()[SIM].booted.as_deref(), Some("d"));
     assert!(others(&s).is_empty());
-    s.note(&[proc(10, 1, "claude", None, &[])], &claudes);
+    s.note(&[proc(10, 1, "claude", None, &[])], &claudes, &at());
     assert!(s.users().is_empty());
 }
 
@@ -75,17 +87,21 @@ fn a_session_not_known_yet_is_named_once_it_is() {
     let mut s = Simulators::default();
     let claude = proc(10, 1, "claude", None, &[]);
     let command = proc(12, 10, "simctl", None, &[SIM]);
-    s.note(&[sim(None), claude.clone(), command], &HashMap::new());
+    s.note(
+        &[sim(None), claude.clone(), command],
+        &HashMap::new(),
+        &at(),
+    );
     assert_eq!(s.users()[SIM].unnamed, BTreeSet::from([10]));
     let named = HashMap::from([(10, "b".to_owned())]);
-    s.note(&[sim(None), claude.clone()], &named);
+    s.note(&[sim(None), claude.clone()], &named, &at());
     assert_eq!(others(&s), ["b"]);
     assert!(s.users()[SIM].unnamed.is_empty());
     // One that ended without ever being named uses it no more.
     let command = proc(12, 11, "simctl", None, &[SIM]);
     let other = proc(11, 1, "claude", None, &[]);
-    s.note(&[sim(None), other, command], &named);
-    s.note(&[sim(None)], &named);
+    s.note(&[sim(None), other, command], &named, &at());
+    s.note(&[sim(None)], &named, &at());
     assert!(s.users()[SIM].unnamed.is_empty());
 }
 
@@ -94,8 +110,26 @@ fn who_uses_a_simulator_outlives_a_restart() {
     let d = tempfile::tempdir().unwrap();
     let mut s = Simulators::load(d.path());
     let command = proc(13, 1, "xcode build", Some("c"), &[SIM]);
-    s.note(&[sim(Some("a")), command], &HashMap::new());
+    s.note(&[sim(Some("a")), command], &HashMap::new(), &at());
     let mut s = Simulators::load(d.path());
-    s.note(&[sim(Some("a"))], &HashMap::new());
+    s.note(&[sim(Some("a"))], &HashMap::new(), &at());
     assert_eq!(others(&s), ["c"]);
+}
+
+#[test]
+fn a_command_that_names_no_id_may_use_any_simulator() {
+    for (argv, any) in [
+        (&["simctl", "io", "booted", "screenshot", "x.png"][..], true),
+        (&["zsh", "-c", "xcrun simctl openurl booted http://x"], true),
+        (&["xcodebuild", "-destination", "name=iPhone 17"], true),
+        (&["simctl", "launch", SIM, "app"], false),
+        (&["cargo", "test"], false),
+    ] {
+        assert_eq!(names_none(argv), any, "{argv:?}");
+    }
+    let mut command = proc(12, 1, "simctl", Some("b"), &[]);
+    command.what.any_simulator = true;
+    let mut s = Simulators::default();
+    s.note(&[sim(Some("a")), command], &HashMap::new(), &at());
+    assert_eq!(others(&s), ["b"]);
 }

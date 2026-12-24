@@ -157,6 +157,12 @@ fn usage_rows(app: &App, m: &MachineInfo, by_mem: bool) -> Vec<UsageRow> {
                 }),
                 _ => None,
             };
+            // Whoever isn't listed, or booted a simulator without saying so, may still want it.
+            let unsure = |g: &UsageGroup| {
+                let ids = || g.session.iter().chain(&g.shared_with);
+                g.session.is_none() || ids().any(|id| owner(app, m, id).is_none())
+            };
+            let why = why.filter(|_| kind != SIMULATOR || gs[0].left_behind || !unsure(gs[0]));
             let stop = match &gs[0].device {
                 Some(d) => format!("xcrun simctl shutdown {d}"),
                 None => format!("kill {}", gs[0].pid),

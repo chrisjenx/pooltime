@@ -64,6 +64,8 @@ pub struct What {
     pub device: Option<String>,
     /// Simulator device ids its command line names; never leaves this machine.
     pub names: Vec<String>,
+    /// It works on a simulator and doesn't name it by id.
+    pub any_simulator: bool,
     /// An app somebody installed in a simulator, not one of the system's.
     pub installed_app: bool,
 }
@@ -178,6 +180,7 @@ pub(super) fn classify<'a>(
     What {
         device: detail.clone().filter(|_| kind == "ios simulator"),
         names: simulators::named(argv),
+        any_simulator: simulators::names_none(argv),
         installed_app: exe.contains("/data/Containers/Bundle/Application/"),
         kind: if kind.is_empty() {
             plain_name(exe)
@@ -502,7 +505,8 @@ pub const SIMULATOR: &str = "ios simulator";
 fn name_users(usage: &mut Usage, users: &HashMap<String, Users>) {
     for g in &mut usage.groups {
         if let Some(u) = g.device.as_ref().and_then(|d| users.get(d)) {
-            g.session.clone_from(&u.booted);
+            // With a user nobody can name yet, nothing says that all are over.
+            g.session = u.booted.clone().filter(|_| u.unnamed.is_empty());
             g.shared_with = u.others.iter().cloned().collect();
         }
     }
@@ -563,8 +567,13 @@ impl Owners {
                 let since = *self.missing.entry(id.clone()).or_insert(now);
                 left += usize::from(now.duration_since(since) >= MISSING_FOR);
             }
-            g.left_behind =
-                users > 0 && left == users && !g.attached && DISPOSABLE.contains(&g.kind.as_str());
+            // Whoever booted a simulator without saying so may still want it.
+            let known = g.device.is_none() || g.session.is_some();
+            g.left_behind = known
+                && users > 0
+                && left == users
+                && !g.attached
+                && DISPOSABLE.contains(&g.kind.as_str());
         }
         self.missing.retain(|id, _| seen.contains(id));
     }
@@ -610,13 +619,22 @@ pub fn abandoned(profile_dirs: &[PathBuf], id: &str, here: &[(&str, &str)]) -> b
         })
 }
 
+/// The sessions on this machine.
+#[derive(Clone, Default)]
+pub struct Here {
+    /// Those running, by the pid of their Claude Code process.
+    pub claudes: HashMap<u32, String>,
+    /// Where each works, by id.
+    pub folders: HashMap<String, String>,
+}
+
 /// The latest [`Usage`], kept by a thread of its own so that a slow look never holds up a report.
 #[derive(Clone, Default)]
 pub struct Watch {
     latest: Arc<Mutex<Option<Usage>>>,
     repos: Arc<Mutex<Vec<(String, PathBuf)>>>,
-    /// Sessions by the pid of their Claude Code process; `None` until the first listing.
-    claudes: Arc<Mutex<Option<HashMap<u32, String>>>>,
+    /// `None` until the first listing.
+    sessions: Arc<Mutex<Option<Here>>>,
     simulators: Arc<Mutex<Simulators>>,
 }
 
@@ -647,7 +665,7 @@ impl Watch {
         watch.set_repos(repos);
         let latest = Arc::downgrade(&watch.latest);
         let repos = watch.repos.clone();
-        let (claudes, simulators) = (watch.claudes.clone(), watch.simulators.clone());
+        let (sessions, simulators) = (watch.sessions.clone(), watch.simulators.clone());
         let started = std::thread::Builder::new()
             .name("usage".into())
             .spawn(move || {
@@ -660,10 +678,10 @@ impl Watch {
                     let total = platform::total_ns();
                     let repos = repos.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let users = {
-                        let claudes = claudes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let here = sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         let mut s = simulators.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(claudes) = claudes {
-                            s.note(&procs, &claudes);
+                        if let Some(h) = here {
+                            s.note(&procs, &h.claudes, &h.folders);
                         }
                         s.users().clone()
                     };
@@ -697,15 +715,13 @@ impl Watch {
         *self.repos.lock().unwrap_or_else(|e| e.into_inner()) = repos;
     }
 
-    /// The sessions running now, by the pid of their Claude Code process.
-    pub fn set_claudes(&self, claudes: HashMap<u32, String>) {
-        *self.claudes.lock().unwrap_or_else(|e| e.into_inner()) = Some(claudes);
+    pub fn set_sessions(&self, here: Here) {
+        *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = Some(here);
     }
 
-    /// Who used each booted simulator, by device id.
-    pub fn simulator_users(&self) -> HashMap<String, Users> {
-        let s = self.simulators.lock().unwrap_or_else(|e| e.into_inner());
-        s.users().clone()
+    /// Who used each booted simulator.
+    pub fn simulators(&self) -> Arc<Mutex<Simulators>> {
+        self.simulators.clone()
     }
 
     /// With `secs` 0 until there is something to say.

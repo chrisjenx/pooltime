@@ -3403,8 +3403,9 @@ the session that started them. `↑`/`↓`, `PgUp`/`PgDn`, `Home` and `End` scro
   yourself: `SIMCTL_CHILD_CLAUDE_CODE_SESSION_ID=$CLAUDE_CODE_SESSION_ID xcrun simctl boot <udid>`.
   One that Xcode or `xcodebuild` boots has no such mark.
 - A session's command that names the device's id while the agent looks (`xcodebuild -destination
-  id=…`, `simctl … <udid>`) makes that session a user of it too, until the simulator shuts down. A
-  command that is over within seconds may be missed. Kept in
+  id=…`, `simctl … <udid>`) makes that session a user of it too, until the simulator shuts down;
+  a `simctl` or `xcodebuild` that names no id (`booted`, a device's name) counts for every booted
+  one. A command that is over within seconds may be missed. Kept in
   `~/.pooltime/fleet/simulator-users.json`.
 
 The agent looks every 15 seconds, reading the kernel's counters rather than running `ps`; a look
@@ -3550,8 +3551,9 @@ running, on every machine it runs on.
   finished over an hour ago, and none of those is pinned.
 - An iOS simulator that a session booted, once every session known to have used it is over in the
   same way ([whose a simulator is](#what-uses-a-machine)), with `simctl shutdown`. It stays while
-  Simulator.app is open, when an installed app was started in it within the last hour, and when no
-  session is known to have booted it.
+  Simulator.app is open, when an installed app was started in it within the last hour, while a
+  session of the same project isn't over (it may use it unseen), and when no session is known to
+  have booted it. One a minute; one that doesn't shut down is tried again an hour later.
 - `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
   waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
   are part of then goes on or ends, and its session hears of it.
@@ -3994,8 +3996,8 @@ syncs every 15 seconds. The fleet server keeps each profile's files in `sync.db`
   A marketplace only the repo's own settings name is never added: a cloned repo can't bring one in.
   Each is tried at most hourly. A plugin whose marketplace no machine knows is still tried (Claude
   Code may know it), and named on the machines screen until it installs. pooltime's own plugin,
-  where it is installed for the user, is also brought up to date (`claude plugin update`) when the
-  agent starts and once a day: Claude Code doesn't do that by itself for a plugin from here, and
+  where it is installed for the user in the synced profile, is also brought up to date
+  (`claude plugin update`) when the agent starts and once a day: Claude Code doesn't do that by itself for a plugin from here, and
   its skills and hook go with the agent.
 - **Changes** are copied file by file. A change made on one machine reaches the others; deleting a
   file deletes it everywhere. When two machines changed the same file before syncing, JSON files

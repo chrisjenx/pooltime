@@ -296,6 +296,7 @@ fn simulator(users: &[&str], app_age_ms: u64) -> (Vec<Proc>, Sessions) {
     let mut u = Users::default();
     u.booted = users.first().map(|b| (*b).to_owned());
     u.others = users.iter().skip(1).map(|o| (*o).to_owned()).collect();
+    u.folders = ["/g/app".to_owned()].into();
     let sessions = Sessions {
         simulators: [("D".to_owned(), u)].into(),
         ..sessions()
@@ -350,6 +351,16 @@ fn a_simulator_someone_may_be_using_stays() {
     let users = sessions.simulators.get_mut("D").unwrap();
     users.unnamed.insert(7);
     assert_eq!(spared(&procs, &sessions), "a session not known yet uses it");
+    let users = sessions.simulators.get_mut("D").unwrap();
+    users.unnamed.clear();
+    sessions.busy.insert("/g/app".into());
+    assert_eq!(
+        spared(&procs, &sessions),
+        "a session of its project may use it"
+    );
+    let users = sessions.simulators.get_mut("D").unwrap();
+    users.folders.clear();
+    assert_eq!(spared(&procs, &sessions), "its project isn't known");
     // Its session known by its own word alone, not yet noted.
     sessions.simulators.clear();
     assert_eq!(spared(&procs, &sessions), "no session known");
@@ -378,4 +389,30 @@ fn a_simulator_is_shut_down_not_killed() {
     let fails = |_: &str| Err(std::io::Error::other("no"));
     let d = carry_out(&stops, false, || procs.clone(), none, fails, NOW);
     assert_eq!(d[0].action, Action::Failed);
+}
+
+#[test]
+fn a_simulator_that_did_not_shut_down_is_tried_again_later() {
+    let (procs, sessions) = simulator(&["gone"], 2 * HOUR);
+    let mut r = Reaper::default();
+    let t0 = Instant::now();
+    let stops = |r: &mut Reaper, at| r.plan(&procs, &sessions, |_| None, t0 + at, NOW).stops;
+    let first = stops(&mut r, Duration::ZERO);
+    r.failed(&first[0], t0);
+    assert_eq!(stops(&mut r, EVERY), []);
+    assert_eq!(stops(&mut r, RETRY_AFTER).len(), 1);
+}
+
+#[test]
+fn one_simulator_is_shut_down_a_pass() {
+    let (mut procs, mut sessions) = simulator(&["gone"], 2 * HOUR);
+    let mut other = procs[0].clone();
+    other.pid = 70;
+    other.what.device = Some("E".into());
+    procs.push(other);
+    procs.push(proc(80, 1, "emulator", "gone"));
+    let users = sessions.simulators["D"].clone();
+    sessions.simulators.insert("E".into(), users);
+    let stops = judge(&procs, &sessions).stops;
+    assert_eq!(stops.iter().map(|s| s.id.0).collect::<Vec<_>>(), [50, 80]);
 }

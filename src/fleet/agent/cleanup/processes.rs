@@ -25,6 +25,8 @@ pub const GONE_FOR: Duration = Duration::from_secs(30 * 60);
 const DONE_FOR_MS: u64 = 60 * 60 * 1000;
 /// How long a filter must have waited without using the processor at all.
 const BLOCKED_FOR: Duration = Duration::from_secs(30 * 60);
+/// When a simulator that didn't shut down is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 type Id = (u32, u64);
 
 /// What the reaper needs to know of a listed session.
@@ -54,6 +56,8 @@ pub struct Sessions {
     pub gone: HashSet<String>,
     /// Who used each booted simulator, by device id.
     pub simulators: HashMap<String, Users>,
+    /// The checkouts sessions that aren't over work in.
+    pub busy: HashSet<String>,
 }
 
 /// One process to stop, with everything under it.
@@ -66,6 +70,13 @@ pub struct Stop {
     pub tree: Vec<Id>,
     /// A simulator's device id: shut down as a whole, as its processes come back when stopped.
     pub device: Option<String>,
+}
+
+impl Stop {
+    /// As the log names it.
+    pub fn target(&self) -> String {
+        format!("pid {} {}", self.id.0, self.name)
+    }
 }
 
 /// What a look over the processes came to.
@@ -90,6 +101,8 @@ pub struct Reaper {
     still: HashMap<Id, (u64, Instant)>,
     /// Told to stop before: not again, and not logged again.
     asked: HashSet<Id>,
+    /// Simulators that didn't shut down, and when.
+    failed: HashMap<Id, Instant>,
 }
 
 impl Reaper {
@@ -110,11 +123,16 @@ impl Reaper {
         let ids: HashSet<Id> = procs.iter().map(id).collect();
         self.still.retain(|i, _| ids.contains(i));
         self.asked.retain(|i| ids.contains(i));
+        self.failed
+            .retain(|i, at| ids.contains(i) && now.duration_since(*at) < RETRY_AFTER);
         let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
         let mut out = Plan::default();
         let simulators = Simulated::of(procs);
         for (p, attached) in procs.iter().zip(attached(procs)) {
-            if self.asked.contains(&id(p)) || out.stops.iter().any(|s| s.tree.contains(&id(p))) {
+            if self.asked.contains(&id(p))
+                || self.failed.contains_key(&id(p))
+                || out.stops.iter().any(|s| s.tree.contains(&id(p)))
+            {
                 continue;
             }
             let verdict = match self.blocked(p, &by_pid, &stdin_id, now) {
@@ -149,6 +167,10 @@ impl Reaper {
                 device: p.what.device.clone(),
             });
         }
+        // One simulator a pass: it takes seconds, in which another may find a user.
+        let mut first = true;
+        out.stops
+            .retain(|s| s.device.is_none() || std::mem::take(&mut first));
         out
     }
 
@@ -181,6 +203,11 @@ impl Reaper {
     /// Notes that `stop` was carried out (or, in report mode, logged).
     pub fn done(&mut self, stop: &Stop) {
         self.asked.extend(stop.tree.iter().copied());
+    }
+
+    /// Notes that simulator `stop` didn't shut down: tried again after [`RETRY_AFTER`].
+    pub fn failed(&mut self, stop: &Stop, now: Instant) {
+        self.failed.insert(stop.id, now);
     }
 }
 
@@ -270,6 +297,13 @@ impl Simulated {
             Verdict::Stop(_) => None,
             other => Some(other),
         });
+        // One of the same project may share it with commands too short to be seen.
+        if live.is_none() && users.folders.is_empty() {
+            return Verdict::Spare("its project isn't known");
+        }
+        if live.is_none() && users.folders.iter().any(|f| sessions.busy.contains(f)) {
+            return Verdict::Spare("a session of its project may use it");
+        }
         match live {
             Some(spare) => spare,
             None if users.others.is_empty() => session_left(booted, sessions, now_ms),
@@ -373,7 +407,7 @@ pub fn carry_out(
             Decision {
                 at: now_ms,
                 cleaner: ID.to_owned(),
-                target: format!("pid {} {}", s.id.0, s.name),
+                target: s.target(),
                 bytes: None,
                 count: None,
                 action,

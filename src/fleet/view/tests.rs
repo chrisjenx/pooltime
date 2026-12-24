@@ -12638,6 +12638,9 @@ fn a_simulator_says_who_uses_it_and_how_to_shut_it_down() {
         assert!(s.contains("web done-1 +1 (done)"), "{s}");
         assert!(s.contains("its 2 sessions are done"), "{s}");
         assert!(s.contains(&stop), "{s}");
+        // One nobody lists may be another profile's.
+        let s = shown(&["done-1", "x"], false, width);
+        assert!(s.contains("web done-1") && !s.contains(&stop), "{s}");
         let s = shown(&["x", "y"], true, width);
         assert!(s.contains("no live session") && s.contains(&stop), "{s}");
         let s = shown(&[], false, width);
