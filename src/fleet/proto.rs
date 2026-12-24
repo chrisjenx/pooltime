@@ -290,6 +290,54 @@ pub struct Load {
     /// Unlike used swap, which macOS keeps long after the pressure ends, this clears at once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_pressure: Option<bool>,
+    /// What the processor and memory go to; `None` from older agents, `secs` 0 until the first
+    /// samples are in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// What uses a machine, averaged over the last `secs` seconds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    /// Cores in use, every user's processes counted.
+    pub cores: f64,
+    pub secs: u32,
+    /// The part of `cores` no group holds: the system, and small groups.
+    pub other_cores: f64,
+    /// The most cores first.
+    pub groups: Vec<UsageGroup>,
+}
+
+/// Processes that belong together: one emulator, a worktree's build daemon, a session's shells.
+/// Names only, never a command line.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageGroup {
+    /// `emulator`, `gradle daemon`, …, or the program's name.
+    pub kind: String,
+    /// The emulator's or simulator's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// The id of the session that started it, listed or not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub cores: f64,
+    pub mem_bytes: u64,
+    pub procs: u32,
+    /// The oldest process, and how long it has run.
+    pub pid: u32,
+    pub age_secs: u64,
+    /// Its session isn't on this machine any more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub left_behind: bool,
+    /// Something wasteful about how it runs, and what to do, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// What a machine is for: placement keeps heavy projects off `light` machines (a laptop) while
@@ -5414,6 +5462,25 @@ mod tests {
                 swap_used_mb: Some(0.0),
                 custom: Some(3.0),
                 mem_pressure: Some(false),
+                usage: Some(Usage {
+                    cores: 5.5,
+                    secs: 60,
+                    other_cores: 1.5,
+                    groups: vec![UsageGroup {
+                        kind: "emulator".into(),
+                        detail: Some("pixel".into()),
+                        project: Some("app".into()),
+                        worktree: Some("a".into()),
+                        session: Some("s1".into()),
+                        cores: 4.0,
+                        mem_bytes: 3 << 30,
+                        procs: 1,
+                        pid: 42,
+                        age_secs: 600,
+                        left_behind: true,
+                        warning: Some("draws on the CPU".into()),
+                    }],
+                }),
             },
             sessions: vec![sample_session()],
             resources: Resources {

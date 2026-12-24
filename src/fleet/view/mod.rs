@@ -10,6 +10,7 @@ mod ending;
 pub mod escapes;
 pub mod input;
 pub mod links;
+mod machines;
 pub mod marks;
 mod mirror;
 pub mod model;
@@ -475,6 +476,7 @@ fn ui_turns(
         let size = term.draw(|f| hit = ui::render(f, app, now, now_ms()))?.area;
         paint_links(&hit.links)?;
         app.page = hit.list_rows().saturating_sub(1).max(1);
+        app.set_machines_overflow(hit.machines_overflow);
         app.width = size.width;
         let mut action = Action::None;
         let mut wait = FRAME;

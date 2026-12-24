@@ -12452,6 +12452,154 @@ fn the_machines_screen_shows_open_shells() {
     assert_eq!(s.matches("ssh from").count(), 1, "{s}");
 }
 
+/// Two minis and a laptop: one busy, one on an agent too old to say, one offline.
+fn machines_with_usage() -> super::app::App {
+    use crate::fleet::proto::{Usage, UsageGroup};
+    let mut a = app();
+    let mut snap = a.snap.clone();
+    let session = snap
+        .sessions
+        .iter()
+        .find(|s| s.machine == "mini-1")
+        .expect("a session on mini-1")
+        .info
+        .session_id
+        .clone();
+    let group = |kind: &str, detail: &str, cores: f64, gb: u64| UsageGroup {
+        kind: kind.into(),
+        detail: (!detail.is_empty()).then(|| detail.into()),
+        project: Some("app".into()),
+        worktree: Some("nav".into()),
+        cores,
+        mem_bytes: gb << 30,
+        procs: 1,
+        pid: 48211,
+        age_secs: 2100,
+        ..UsageGroup::default()
+    };
+    for m in &mut snap.machines {
+        m.online = true;
+        m.load.cores = 18;
+        m.load.load1 = Some(4.0);
+        m.load.mem_free = Some(0.5);
+        m.resources.mem_total_bytes = Some(64 << 30);
+        m.pooltime_version = Some("1.58.0".into());
+        m.load.usage = None;
+        if m.name == "mini-1" {
+            m.load.load1 = Some(105.4);
+            m.load.usage = Some(Usage {
+                cores: 16.7,
+                secs: 60,
+                other_cores: 1.6,
+                groups: vec![
+                    UsageGroup {
+                        session: Some(session.clone()),
+                        warning: Some("draws on the CPU: started without -gpu host".into()),
+                        ..group("emulator", "driver", 7.5, 2)
+                    },
+                    UsageGroup {
+                        worktree: Some("b".into()),
+                        ..group("gradle daemon", "", 3.0, 5)
+                    },
+                    group("gradle daemon", "", 1.5, 4),
+                    UsageGroup {
+                        session: Some("gone".into()),
+                        left_behind: true,
+                        ..group("emulator", "old", 0.1, 1)
+                    },
+                    group("zsh", "", 0.2, 0),
+                    group("node", "", 0.1, 1),
+                ],
+            });
+        }
+    }
+    a.set_snapshot(snap);
+    a.mode = super::model::ViewMode::Machines;
+    a
+}
+
+#[test]
+fn the_machines_screen_says_what_uses_a_busy_machine() {
+    let a = machines_with_usage();
+    for width in [80, 120] {
+        let s = screen(&a, width, 60);
+        eprintln!("{s}");
+        let at = |what: &str| {
+            s.lines()
+                .position(|l| l.contains(what))
+                .unwrap_or_else(|| panic!("no {what:?} at {width}:\n{s}"))
+        };
+        assert!(
+            s.contains("cpu 16.7/18 cores · load 105 · mem 32/64 GB"),
+            "{s}"
+        );
+        assert!(at("by project  app 12.4 cores 13.0 GB") < at("emulator driver"));
+        // The two daemons are one row, under the emulator that takes more.
+        assert!(at("emulator driver") < at("gradle daemon ×2"));
+        assert!(at("app · 2 worktrees") == at("gradle daemon ×2"));
+        assert_eq!(at("draws on the CPU"), at("emulator driver") + 1);
+        // Small, but left behind: shown, with what stops it.
+        assert_eq!(at("no live session"), at("emulator old"));
+        at("left behind in app · stop it: pooltime ssh mini-1 -- kill 48211");
+        at("+ 2 smaller · 0.3 cores · 1.0 GB");
+        at("1.6 cores           system and everything else");
+        // The others can't say.
+        at("what uses it is not reported by pooltime 1.58.0: update this machine");
+        assert!(s.lines().all(|l| l.chars().count() <= width as usize));
+    }
+}
+
+#[test]
+fn the_machines_screen_scrolls_to_its_end() {
+    use crossterm::event::KeyCode;
+    let mut a = machines_with_usage();
+    let area = ratatui::layout::Rect::new(0, 0, 100, 20);
+    let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
+    assert!(hit.machines_overflow > 0);
+    a.set_machines_overflow(hit.machines_overflow);
+    let top = screen(&a, 100, 20);
+    assert!(top.contains(" more"), "{top}");
+    assert!(top.contains("↑/↓ to scroll"), "{top}");
+    let key = |a: &mut super::app::App, code| {
+        press(a, code);
+    };
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.machines_scroll, 1);
+    key(&mut a, KeyCode::End);
+    assert_eq!(a.machines_scroll, hit.machines_overflow);
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.machines_scroll, hit.machines_overflow);
+    let end = screen(&a, 100, 20);
+    assert!(!end.contains(" more"), "{end}");
+    key(&mut a, KeyCode::Home);
+    assert_eq!(a.machines_scroll, 0);
+    // A taller terminal leaves nothing below.
+    key(&mut a, KeyCode::End);
+    a.set_machines_overflow(0);
+    assert_eq!(a.machines_scroll, 0);
+}
+
+#[test]
+fn an_offline_machine_is_one_line_and_a_new_one_is_measuring() {
+    let mut a = machines_with_usage();
+    let mut snap = a.snap.clone();
+    let last = snap.machines.len() - 1;
+    snap.machines[last].online = false;
+    let name = snap.machines[last].name.clone();
+    for m in &mut snap.machines[..last] {
+        m.load.usage = Some(Default::default());
+    }
+    a.set_snapshot(snap);
+    let s = screen(&a, 100, 60);
+    assert!(s.contains("measuring what uses it…"), "{s}");
+    let lines: Vec<&str> = s.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(&name) && l.contains("offline"))
+        .unwrap();
+    assert!(lines[at + 1].trim().is_empty(), "{s}");
+}
+
 // ---- the assistant's settings, end to end: the view's keys, a real server, the fetch back ----
 
 mod assistant_settings {

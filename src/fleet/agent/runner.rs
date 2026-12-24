@@ -803,6 +803,13 @@ async fn report_loop(
     let sampler = LoadSampler {
         custom_probe: cfg.custom_probe.clone(),
     };
+    let mut owners = super::usage::Owners::default();
+    let repos: Vec<(String, PathBuf)> = cfg
+        .all_repos()
+        .into_iter()
+        .map(|(name, path)| (name, path.into()))
+        .collect();
+    let usage = super::usage::Watch::start(repos.clone());
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
     let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
@@ -915,6 +922,26 @@ async fn report_loop(
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
+                    let mut used = usage.latest();
+                    let listed = report
+                        .sessions
+                        .iter()
+                        .flat_map(|s| {
+                            std::iter::once(&s.session_id)
+                                .chain(&s.other_ids)
+                                .map(|id| (id.as_str(), s.cwd.as_str()))
+                        })
+                        .collect();
+                    let dirs: Vec<PathBuf> = profiles.all().iter().map(|p| p.dir.clone()).collect();
+                    owners.mark(
+                        &mut used,
+                        &listed,
+                        &repos,
+                        complete && listing.missing.is_empty(),
+                        |id| super::usage::has_conversation(&dirs, id),
+                        Instant::now(),
+                    );
+                    report.load.usage = Some(used);
                     match post_report(link, &report).await {
                         Ok((assistant, update, relays)) => {
                             updates.answer(update);

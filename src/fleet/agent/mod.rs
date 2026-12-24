@@ -36,6 +36,7 @@ pub mod tail;
 pub mod trust;
 pub mod update;
 pub mod uploads;
+pub mod usage;
 pub mod watch;
 pub mod worktrees;
 

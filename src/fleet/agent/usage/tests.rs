@@ -1,0 +1,396 @@
+use super::*;
+
+const NOW: u64 = 1_000_000_000;
+const STEP: Duration = Duration::from_secs(10);
+
+fn proc(pid: u32, ppid: u32, kind: &str, cpu_secs: f64) -> Proc {
+    Proc {
+        pid,
+        ppid,
+        started_ms: NOW - 3_600_000,
+        cpu_ns: (cpu_secs * 1e9) as u64,
+        mem_bytes: 1 << 30,
+        what: What {
+            kind: kind.into(),
+            ..What::default()
+        },
+        ..Proc::default()
+    }
+}
+
+fn what(argv: &[&str]) -> What {
+    classify(argv, std::iter::empty())
+}
+
+fn cores(u: &Usage, kind: &str) -> f64 {
+    u.groups
+        .iter()
+        .find(|g| g.kind == kind)
+        .map_or(0.0, |g| g.cores)
+}
+
+#[test]
+fn known_programs_are_named() {
+    let emu = "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless";
+    let w = what(&[emu, "-avd", "pixel", "-no-window", "-gpu", "host"]);
+    assert_eq!(
+        (w.kind.as_str(), w.detail.as_deref()),
+        ("emulator", Some("pixel"))
+    );
+    assert_eq!(w.warning, None);
+    assert_eq!(
+        what(&[emu, "@fold", "-port", "5580"]).detail.as_deref(),
+        Some("fold")
+    );
+    let java = "/jdk/bin/java";
+    for (argv, kind) in [
+        (
+            vec![
+                java,
+                "-cp",
+                "x",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+                "9.9",
+            ],
+            "gradle daemon",
+        ),
+        (
+            vec![java, "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"],
+            "kotlin daemon",
+        ),
+        (vec!["claude bg-spare --bg-spare /tmp/x.sock"], "claude"),
+        (
+            vec!["/x/iOS 27.simruntime/Contents/SpringBoard"],
+            "ios simulator",
+        ),
+        (vec![java, "-jar", "x.jar", "--password", "hunter2"], "java"),
+        (vec![], ""),
+    ] {
+        let w = what(&argv);
+        assert_eq!(w.kind, kind, "{argv:?}");
+        assert!(!format!("{w:?}").contains("hunter2"));
+    }
+    let sim = what(&[
+        "launchd_sim",
+        "/U/x/Library/Developer/CoreSimulator/Devices/AB-1/data/var/x.plist",
+    ]);
+    assert_eq!(
+        (sim.kind.as_str(), sim.detail.as_deref()),
+        ("ios simulator", Some("AB-1"))
+    );
+}
+
+#[test]
+fn an_emulator_that_draws_on_the_cpu_is_warned_about() {
+    let warned = |rest: &[&str]| {
+        let mut argv = vec!["/e/qemu-system-aarch64-headless", "-avd", "p"];
+        argv.extend(rest);
+        what(&argv).warning.is_some()
+    };
+    assert!(warned(&["-no-window"]));
+    assert!(warned(&["-no-window", "-gpu", "swiftshader_indirect"]));
+    assert!(!warned(&["-no-window", "-gpu", "host"]));
+    // With a window the default is the graphics card.
+    assert!(!warned(&[]));
+}
+
+#[test]
+fn only_the_session_id_is_read_from_the_environment() {
+    let env = ["API_TOKEN=hunter2", "CLAUDE_CODE_SESSION_ID=ab12-cd", "X=1"];
+    let w = classify(&["node"], env.into_iter());
+    assert_eq!(w.session.as_deref(), Some("ab12-cd"));
+    assert!(!format!("{w:?}").contains("hunter2"));
+    let odd = classify(&["node"], ["CLAUDE_CODE_SESSION_ID=not an id"].into_iter());
+    assert_eq!(odd.session, None);
+}
+
+#[test]
+fn a_folder_names_its_project_and_worktree() {
+    let repos = [("app".to_owned(), PathBuf::from("/g/application"))];
+    let at = |p: &str| place(Path::new(p), &repos);
+    let s = |x: &str| Some(x.to_owned());
+    assert_eq!(
+        at("/g/application/.claude/worktrees/fix/web"),
+        (s("app"), s("fix"))
+    );
+    assert_eq!(at("/g/application/web"), (s("app"), None));
+    assert_eq!(at("/g/other/.claude/worktrees/w1"), (s("other"), s("w1")));
+    assert_eq!(at("/"), (None, None));
+}
+
+#[test]
+fn use_is_averaged_over_the_window() {
+    let mut m = Meter::default();
+    let mut cpu = 100.0;
+    let mut add = |m: &mut Meter, secs: f64| {
+        cpu += secs;
+        m.add(
+            vec![proc(5, 1, "java", cpu)],
+            STEP,
+            Some(60_000_000_000),
+            &[],
+            NOW,
+        )
+    };
+    // The time it used before anyone looked is not counted.
+    assert_eq!(add(&mut m, 0.0), None);
+    assert_eq!(cores(&add(&mut m, 40.0).unwrap(), "java"), 4.0);
+    let u = add(&mut m, 0.0).unwrap();
+    assert_eq!(
+        (cores(&u, "java"), u.cores, u.other_cores, u.secs),
+        (2.0, 6.0, 4.0, 20)
+    );
+    for _ in 0..3 {
+        add(&mut m, 0.0);
+    }
+    assert_eq!(cores(&add(&mut m, 0.0).unwrap(), "java"), 0.0);
+}
+
+#[test]
+fn short_lived_children_count_once_toward_their_parent() {
+    let mut m = Meter::default();
+    let shell = |child_secs: u64| Proc {
+        child_ns: child_secs * 1_000_000_000,
+        ..proc(5, 1, "zsh", 0.0)
+    };
+    let step = |m: &mut Meter, ps| m.add(ps, STEP, None, &[], NOW);
+    step(&mut m, vec![shell(0), proc(6, 5, "java", 500.0)]);
+    // One that came and went between samples.
+    let u = step(&mut m, vec![shell(10), proc(6, 5, "java", 500.0)]).unwrap();
+    assert_eq!(cores(&u, "zsh"), 1.0);
+    // The long one ends, its parent not having reaped it yet, then reaps it: no spike.
+    step(&mut m, vec![shell(10)]);
+    let u = step(&mut m, vec![shell(511)]).unwrap();
+    assert!((cores(&u, "zsh") - 11.0 / 30.0).abs() < 1e-6, "{u:?}");
+}
+
+#[test]
+fn an_old_process_first_seen_late_brings_no_past_time() {
+    let mut m = Meter::default();
+    m.add(vec![proc(5, 1, "a", 1.0)], STEP, None, &[], NOW);
+    let fresh = Proc {
+        started_ms: NOW - 5_000,
+        ..proc(8, 1, "fresh", 20.0)
+    };
+    let u = m
+        .add(
+            vec![proc(5, 1, "a", 1.0), proc(7, 1, "old", 900.0), fresh],
+            STEP,
+            None,
+            &[],
+            NOW,
+        )
+        .unwrap();
+    assert_eq!((cores(&u, "old"), cores(&u, "fresh")), (0.0, 2.0));
+}
+
+#[test]
+fn a_process_that_says_nothing_belongs_where_its_parent_does() {
+    let mut session = proc(5, 1, "zsh", 0.0);
+    session.what.session = Some("s1".into());
+    session.cwd = Some("/g/app/.claude/worktrees/w".into());
+    let mut child = proc(6, 5, "java", 0.0);
+    child.cwd = Some("/".into());
+    let mut sim = proc(7, 1, "ios simulator", 0.0);
+    sim.what.detail = Some("iPhone".into());
+    let app = proc(8, 7, "MyApp", 0.0);
+    let k = keys(&[session, child, sim.clone(), app], &[]);
+    assert_eq!(
+        (k[1].session.as_deref(), k[1].worktree.as_deref()),
+        (Some("s1"), Some("w"))
+    );
+    assert_eq!(k[2], k[3]);
+    // Parents that name each other end the search.
+    keys(
+        &[
+            proc(1, 2, "a", 0.0),
+            proc(2, 3, "b", 0.0),
+            proc(3, 2, "c", 0.0),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn a_long_list_keeps_the_busiest_and_the_biggest() {
+    let mut m = Meter::default();
+    let all = |secs: f64| -> Vec<Proc> {
+        (0..60)
+            .map(|i| {
+                let mut p = proc(i + 2, 1, &format!("p{i}"), secs * f64::from(i));
+                if i == 0 {
+                    p.mem_bytes = 20 << 30;
+                }
+                p
+            })
+            .collect()
+    };
+    m.add(all(0.0), STEP, None, &[], NOW);
+    let u = m.add(all(1.0), STEP, None, &[], NOW).unwrap();
+    assert!(u.groups.len() <= MAX_GROUPS);
+    assert_eq!(u.groups[0].kind, "p59");
+    assert!(u.groups.iter().any(|g| g.kind == "p0"));
+    let shown: f64 = u.groups.iter().map(|g| g.cores).sum();
+    assert!((shown + u.other_cores - u.cores).abs() < 1e-6);
+}
+
+#[test]
+fn kernel_argument_blocks_split() {
+    let mut buf = 2i32.to_ne_bytes().to_vec();
+    buf.extend(b"/bin/x\0\0\0\0x\0-v\0A=1\0B=2\0");
+    let (argv, env) = split_args(&buf);
+    assert_eq!(argv, ["x", "-v"]);
+    assert_eq!(env.take(2).collect::<Vec<_>>(), ["A=1", "B=2"]);
+    assert!(split_args(b"").0.is_empty());
+    assert!(split_args(&(-1i32).to_ne_bytes()).0.is_empty());
+}
+
+#[test]
+fn proc_files_parse() {
+    let line = "42 (a (b) c) S 7 1 1 0 -1 0 0 0 0 0 100 20 30 4 20 0 1 0 555 9999 250 0";
+    assert_eq!(
+        parse_stat(line),
+        Some(Stat {
+            ppid: 7,
+            own_ticks: 120,
+            child_ticks: 34,
+            start_ticks: 555,
+            rss_pages: 250
+        })
+    );
+    assert_eq!(parse_stat("garbage"), None);
+    assert_eq!(
+        parse_busy_ticks("cpu  10 1 5 900 50 2 3 4 0 0\ncpu0 1"),
+        Some(25)
+    );
+    assert_eq!(parse_busy_ticks("x"), None);
+}
+
+#[test]
+fn a_group_is_left_behind_once_its_session_is_gone_for_a_while() {
+    let group = |kind: &str, session: &str| UsageGroup {
+        kind: kind.into(),
+        session: Some(session.into()),
+        ..UsageGroup::default()
+    };
+    let mut o = Owners::default();
+    let t0 = Instant::now();
+    let mut mark = |listed: &[&str], complete: bool, at: Duration| {
+        let mut u = Usage {
+            groups: vec![
+                group("emulator", "gone"),
+                group("emulator", "live"),
+                group("emulator", "other-profile"),
+                group("gradle daemon", "gone"),
+            ],
+            ..Usage::default()
+        };
+        let listed: HashMap<&str, &str> = listed
+            .iter()
+            .map(|id| (*id, "/g/app/.claude/worktrees/w"))
+            .collect();
+        o.mark(
+            &mut u,
+            &listed,
+            &[],
+            complete,
+            |id| id != "other-profile",
+            t0 + at,
+        );
+        for g in &u.groups {
+            let known = listed.contains_key(g.session.as_deref().unwrap());
+            assert_eq!(g.project.as_deref(), known.then_some("app"));
+        }
+        u.groups.iter().map(|g| g.left_behind).collect::<Vec<_>>()
+    };
+    let none = [false; 4];
+    assert_eq!(mark(&["live"], true, Duration::ZERO), none);
+    assert_eq!(
+        mark(&["live"], true, MISSING_FOR),
+        [true, false, false, false]
+    );
+    // A listing that failed for some profile proves nothing.
+    assert_eq!(mark(&[], false, MISSING_FOR), none);
+    // Listed again (resumed): the wait starts over.
+    assert_eq!(mark(&["live", "gone"], true, MISSING_FOR), none);
+    assert_eq!(mark(&["live"], true, MISSING_FOR * 2), none);
+}
+
+#[test]
+fn a_conversation_is_found_in_its_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("projects/-g-app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("s1.jsonl"), "").unwrap();
+    let dirs = [dir.path().to_owned(), dir.path().join("missing")];
+    assert!(has_conversation(&dirs, "s1"));
+    assert!(!has_conversation(&dirs, "s2"));
+}
+
+/// The real probes: this test's own processor time is seen, in the right unit.
+#[test]
+fn this_process_is_measured() {
+    let mut looker = platform::Looker::default();
+    let me = std::process::id();
+    let mine = |l: &mut platform::Looker| l.look().into_iter().find(|p| p.pid == me).unwrap();
+    let before = mine(&mut looker);
+    let total = platform::total_ns().unwrap();
+    let start = Instant::now();
+    let mut x = 0u64;
+    while start.elapsed() < Duration::from_millis(400) {
+        x = std::hint::black_box(x.wrapping_add(1));
+    }
+    let after = mine(&mut looker);
+    let used = (after.cpu_ns - before.cpu_ns) as f64 / 1e9;
+    // Other tests run in this process too, and a busy machine gives it less.
+    assert!((0.02..60.0).contains(&used), "{used}");
+    assert!(platform::total_ns().unwrap() >= total);
+    assert!(after.mem_bytes > 1 << 20);
+    assert_eq!(after.cwd, std::env::current_dir().ok());
+}
+
+/// `cargo test usage_now -- --ignored --nocapture`: what this machine's screen would show.
+#[test]
+#[ignore = "prints this machine's use"]
+fn usage_now() {
+    let mut looker = platform::Looker::default();
+    let mut meter = Meter::default();
+    let mut last = (Instant::now(), platform::total_ns());
+    let mut out = None;
+    for i in 0..4 {
+        let t = Instant::now();
+        let procs = looker.look();
+        eprintln!("{} processes in {:?}", procs.len(), t.elapsed());
+        let total = platform::total_ns();
+        out = meter.add(
+            procs,
+            t.duration_since(last.0),
+            total.zip(last.1).map(|(a, b)| a - b),
+            &[],
+            crate::util::now_ms(),
+        );
+        last = (t, total);
+        if i < 3 {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+    let u = out.unwrap();
+    println!("{:.1} cores, {:.1} other", u.cores, u.other_cores);
+    for g in u.groups {
+        println!(
+            "{:5.2} {:6.1}G {:4} {:6}s {} {} [{}/{}] {} {}",
+            g.cores,
+            g.mem_bytes as f64 / (1u64 << 30) as f64,
+            g.procs,
+            g.age_secs,
+            g.kind,
+            g.detail.unwrap_or_default(),
+            g.project.unwrap_or_default(),
+            g.worktree.unwrap_or_default(),
+            g.session
+                .map(|s| s.chars().take(8).collect::<String>())
+                .unwrap_or_default(),
+            g.warning.unwrap_or_default(),
+        );
+    }
+}
