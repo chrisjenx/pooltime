@@ -4967,7 +4967,8 @@ A Claude Code session on one fleet machine can see the sessions on the other mac
 them, through Claude Code's own tools. Claude doesn't need to know the fleet exists. A session on
 `mini-a` shows up in `laptop`'s `ListAgents` and takes `SendMessage` like a local one. Sessions can
 also start new fleet sessions with the `fleet_start` tool, and stop or remove them with
-`fleet_stop` and `fleet_remove`. It is on by default and macOS only.
+`fleet_stop` and `fleet_remove`. Sleeping sessions are listed too, and a message wakes them. It is
+on by default and macOS only.
 
 ### What appears
 
@@ -4976,7 +4977,7 @@ also start new fleet sessions with the `fleet_start` tool, and stop or remove th
   Code lists it as a peer, with the remote session's status, and `SendMessage` and `@"Name"` reach
   it. A stand-in follows the remote session: a rename, a status change, a restart on the other
   side (a restarting session keeps its stand-in for 15 seconds) and its machine going offline
-  all show up. At most 64 stand-ins per profile.
+  all show up. At most 64 stand-ins per profile, running sessions first.
 - **Names.** A stand-in has the remote session's name, for example `refactor helper`, when that
   name is unique in the profile here. It is called `<name> (<machine>)`, for example
   `refactor helper (mini-a)`, when a local session or another stand-in has the same name (in any
@@ -4995,10 +4996,17 @@ also start new fleet sessions with the `fleet_start` tool, and stop or remove th
 - **No stand-ins of stand-ins.** A machine never exports a stand-in, so sessions don't echo from
   machine to machine. A message crosses the fleet at most once: the server hands it to the
   target's machine, which only ever delivers it to a real local session, never on.
-- **Running sessions only.** A stopped background session is removed by Claude Code from its
-  peer list, and a message to it can't be delivered: stopped sessions can't be reached, and
-  there is no wake of a stopped session. A session that is restarting gets 20 seconds to come
-  back before the sender is told it isn't running.
+- **Sleeping sessions.** Claude Code stops an idle background session after about an hour and then
+  no longer lists it. pooltime keeps it listed, on every machine that serves the profile, its own
+  included: every background session `pooltime view` shows is in `ListAgents`, until it is removed.
+  One that sleeps has no state after its kind (`bg · started 2h ago`). A message to it starts it
+  again with its conversation, then reaches it like any other message; it takes a second or so.
+  When it doesn't start (its folder is gone, say), the sender gets a notice with the reason. A
+  session you stopped yourself wakes the same way. On its own machine, its stand-in has ids of its
+  own: with the session's, Claude Code would take the stand-in for the session. A terminal session
+  (`claude` in a shell) that ended can't be woken and isn't listed, nor is one on a machine that is
+  offline. A session that is restarting gets 20 seconds to come back before the sender is told it
+  isn't running.
 - **Moves.** While a session moves, its stand-ins are held off. The machine it left stops the
   stand-in it starts there for the session before removing the session's old job (the stand-in
   would hold that job), and the stand-in comes back at once when the move ends, without the
@@ -5095,7 +5103,7 @@ removes it when peers are turned off, and never overwrites a value you set: a di
 as it is and `agent doctor` says so. The key is this machine's own for config sync. Other profiles
 are not written: in them, messages across modes are held for review, as Claude Code does for local
 sessions. This setting means a session on any fleet machine can wake sessions here in any mode,
-including ones that run without prompts. See the trust note below.
+sleeping ones and ones that run without prompts included. See the trust note below.
 
 ### Starting and ending sessions: `fleet_start`, `fleet_machines`, `fleet_stop`, `fleet_remove`
 
@@ -5122,7 +5130,7 @@ a call to one answers with that pointer.
   unique there, as for any stand-in), and pushes like any other session. The tool's answer
   doesn't promise one form, since only the asking machine knows the names it has.
 - `fleet_stop`: stops a session in the same profile, on whichever machine holds it (as Stop in
-  the view: `claude stop`). Its worktree and transcript stay.
+  the view: `claude stop`). Its worktree and transcript stay, and a message wakes it.
 - `fleet_remove`: removes a session in the same profile (as Remove in the view: `claude rm`). The
   machine refuses one whose worktree has commits that are on no remote, and the tool says why.
 

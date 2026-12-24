@@ -1,6 +1,7 @@
 # Cross-machine session messaging ("fleet peers")
 
 Status: approach A approved by the owner; spec reviewed by a builder check (resolutions folded in, see the end).
+Sleeping sessions, a non-goal here, are now listed and woken: `2026-12-24-wake-sleeping-sessions-design.md`.
 
 ## Intent
 

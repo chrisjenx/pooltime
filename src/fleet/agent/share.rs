@@ -88,8 +88,10 @@ fleet (`fleet_start`), never an agent; it starts where their setting says (a rem
 they changed it), so name a machine or `@local` only when they ask for one. A subagent, subworker or background agent or worker is an
 agent inside this session (your Agent tool), never a fleet session.
 The `pooltime-fleet` tools (when this profile has them) start, move
-(`/pooltime:move`) and end sessions on any machine, and `SendMessage` reaches a session on any
-machine: ask it for something or hand it work. Run on a schedule and start sessions nobody asked
+(`/pooltime:move`) and end sessions on any machine. `ListAgents` shows the sessions of every
+machine, sleeping ones too (those without a state), and `SendMessage` reaches any of them and wakes
+a sleeping one with its conversation: ask it for something or hand it work, rather than looking for
+it over SSH or starting another in its place. Run on a schedule and start sessions nobody asked
 for? Tag yourself and them automated (`fleet_tag`).
 
 **Clean up after yourself.** When a piece of work is done or merged, first keep what should last
@@ -143,6 +145,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "5debb75feb04de46b343534f73c165dd02ad0c6b0ce5dfcfe28ae24893963454",
     // Before it said to share emulators and simulators.
     "f77651a4ded75a6bd38e0750025bc25c3e31f6e6ef5077ec35d4a1cad77ee15a",
+    // Before it said that a message wakes a sleeping session.
+    "c4af4d25ae133a2d94f414664abb29590a34b52cc7f581e3a8dde101df119a3f",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1125,9 +1129,9 @@ mod tests {
         // added through the tunnel, 3800 until every file had to stay in the worktree,
         // 4000 until it said how to show the user a file, 4900 until it told a new session
         // from an agent inside this one, 5200 until automated sessions were tagged,
-        // 5400 until sessions shared emulators).
+        // 5400 until sessions shared emulators, 5900 until a message woke a sleeping one).
         assert!(
-            FLEET_RULE_TEXT.len() < 5900,
+            FLEET_RULE_TEXT.len() < 6200,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1135,7 +1139,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "c4af4d25ae133a2d94f414664abb29590a34b52cc7f581e3a8dde101df119a3f"
+            "877d0ac2a81de8bad055050ec5199d3d0a213d46ccb5482a3c940864dd1bc2b6"
         );
     }
 

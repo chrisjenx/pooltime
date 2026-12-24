@@ -393,3 +393,14 @@ profile off when it sees a peer protocol other than 1 or a version older than 2.
     full feature set, no other line types arrived during a session's life.
 16. A stand-in whose `cwd` doesn't exist locally (and `peerFeatures: []`) is listed and takes
     `SendMessage`.
+
+Sleeping sessions, checked against Claude Code 2.1.358 (2026-12-24), same setup:
+
+17. A stand-in for a stopped job of the same config dir is listed and takes `SendMessage`. With the
+    job's own `jobId` in its entry, `claude agents` shows its pid on the job and `claude respawn`
+    kills it; with the job's own `sessionId`, `claude respawn` refuses ("This conversation is
+    already open in another running Claude session"). With ids of its own, neither happens.
+18. After `claude respawn` of a stopped job, a peer line written to the new process's socket is
+    delivered (0.4 s after the send) to the session with its conversation, as fact 13 says.
+19. An entry whose `status` Claude Code doesn't know (`asleep`) is listed without a state and is
+    messageable.

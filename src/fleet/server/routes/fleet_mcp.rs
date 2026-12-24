@@ -131,7 +131,10 @@ fn initialize(params: &Value) -> Value {
             session shows in ListAgents and takes SendMessage like any other: address a session \
             on another machine by the exact name ListAgents prints (it adds the machine in \
             brackets only when the name isn't unique), and after a \"not delivered\" notice list \
-            agents again before resending. fleet_stop and \
+            agents again before resending. ListAgents shows the sessions of every machine, \
+            sleeping ones too (those without a state such as idle or busy): SendMessage wakes a \
+            sleeping one with its conversation, so message the session a piece of work belongs \
+            to rather than starting another, and never look for one over SSH. fleet_stop and \
             fleet_remove end a session in this profile (one you started, or your own) once its \
             work is done. fleet_move \
             moves a session (by default this one) to another machine with its conversation, \
@@ -169,7 +172,7 @@ fn tools() -> Value {
         },
         {
             "name": "fleet_stop",
-            "description": "Stop a Claude Code session in this profile on any fleet machine (one you started with fleet_start, or your own): its process ends, it stays listed and can be resumed. Name it by the session id fleet_start answered, its 8-character job id, or its exact name.",
+            "description": "Stop a Claude Code session in this profile on any fleet machine (one you started with fleet_start, or your own): its process ends, it stays listed, and a SendMessage to it starts it again. Name it by the session id fleet_start answered, its 8-character job id, or its exact name.",
             "inputSchema": session_schema(),
         },
         {

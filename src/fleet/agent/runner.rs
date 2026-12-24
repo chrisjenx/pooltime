@@ -240,6 +240,7 @@ pub(crate) fn peer_manager(
     profiles: &ProfileSet,
     os: &str,
     spawner: Arc<dyn super::peers::Spawner>,
+    waker: Arc<dyn super::peers::Waker>,
     state_file: PathBuf,
 ) -> Option<Arc<super::peers::PeerManager>> {
     if !cfg.peers.enabled || os != "macos" {
@@ -258,20 +259,35 @@ pub(crate) fn peer_manager(
         tracing::info!("peers: no served profile is peered");
         return None;
     }
-    Some(Arc::new(super::peers::PeerManager::new(
-        peered, spawner, state_file,
-    )))
+    Some(Arc::new(
+        super::peers::PeerManager::new(peered, spawner, state_file).with_waker(&cfg.machine, waker),
+    ))
+}
+
+/// Wakes sleeping sessions through their profile's Claude Code.
+pub(crate) struct ProfileWaker(pub(crate) Arc<ProfileSet>);
+
+#[async_trait::async_trait]
+impl super::peers::Waker for ProfileWaker {
+    async fn wake(&self, profile: &str, session_id: &str) -> anyhow::Result<Option<String>> {
+        match self.0.get(profile) {
+            Some(p) => p.cli.wake_session(session_id).await,
+            None => Ok(None),
+        }
+    }
 }
 
 /// The report's peers part: runs the version gate for every peered profile (with its Claude
-/// Code version from `versions`), then exports the live sessions. None when no profile passes.
+/// Code version from `versions`), then exports the live sessions and the sleeping ones among
+/// `rows` (the report's). None when no profile passes.
 /// Both run `ps`, so off the async threads.
 pub(crate) async fn peers_part(
     m: &Arc<super::peers::PeerManager>,
     versions: &HashMap<String, Option<String>>,
+    rows: &[SessionInfo],
 ) -> Option<report::Peers> {
-    let (m2, versions) = (m.clone(), versions.clone());
-    let exported = tokio::task::spawn_blocking(move || m2.gate_and_export(&versions))
+    let (m2, versions, rows) = (m.clone(), versions.clone(), rows.to_vec());
+    let exported = tokio::task::spawn_blocking(move || m2.gate_and_export(&versions, &rows))
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("peers: export failed: {e}");
@@ -521,6 +537,7 @@ pub async fn run(
             &profiles,
             std::env::consts::OS,
             Arc::new(spawner),
+            Arc::new(ProfileWaker(profiles.clone())),
             state_dir(&cfg).join("peers.json"),
         ),
         Err(e) => {
@@ -1151,7 +1168,8 @@ async fn report_loop(
                 moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
                 if let Some(m) = peers {
-                    report::add_peers(&mut report, &cfg.peers, peers_part(m, &by_id).await);
+                    let part = peers_part(m, &by_id, &report.sessions).await;
+                    report::add_peers(&mut report, &cfg.peers, part);
                 }
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
@@ -6155,8 +6173,9 @@ esac
             let set = f.set();
             let state = f.root().join("fleet/peers.json");
             let spawner = Arc::new(NoSpawn::default());
+            let waker = Arc::new(ProfileWaker(Arc::new(f.set())));
             let make = |cfg: &AgentConfig, os: &str| {
-                peer_manager(cfg, &set, os, spawner.clone(), state.clone())
+                peer_manager(cfg, &set, os, spawner.clone(), waker.clone(), state.clone())
             };
             let mut cfg = f.cfg();
             assert!(make(&cfg, "macos").is_some());
@@ -6171,7 +6190,7 @@ esac
             // On, but the profile's Claude Code is too old: no capability, nothing spawned.
             let m = make(&f.cfg(), "macos").unwrap();
             let old = HashMap::from([("claude-a".to_string(), Some("2.1.352".to_string()))]);
-            assert!(peers_part(&m, &old).await.is_none());
+            assert!(peers_part(&m, &old, &[]).await.is_none());
             m.apply(
                 "r1",
                 &[remote("claude-a", "s-1")],
@@ -6193,11 +6212,14 @@ esac
                 &set,
                 "macos",
                 Arc::new(NoSpawn::default()),
+                Arc::new(ProfileWaker(set.clone())),
                 f.root().join("fleet/peers.json"),
             )
             .unwrap();
             let versions = HashMap::from([("claude-a".to_string(), Some("2.1.353".to_string()))]);
-            let before = peers_part(&m, &versions).await.expect("the gate passes");
+            let before = peers_part(&m, &versions, &[])
+                .await
+                .expect("the gate passes");
             assert_eq!(before.rev, None, "no snapshot yet");
 
             let ledger = Ledger::new(&f.root().join("fleet"));
@@ -6236,7 +6258,7 @@ esac
                 peers: vec![],
             };
             run(cfg.clone(), "cmd-1", peers).await;
-            let after = peers_part(&m, &versions).await.unwrap();
+            let after = peers_part(&m, &versions, &[]).await.unwrap();
             assert_eq!(after.rev.as_deref(), Some("r1"));
             assert_eq!(results.lock().unwrap()[0]["ok"], true);
             assert!(

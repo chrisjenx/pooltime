@@ -35,6 +35,10 @@ pub enum ToChild {
         /// Whether the shown name ends in ` (<machine>)`; an agent that doesn't say means yes.
         #[serde(default = "yes")]
         suffix: bool,
+        /// It stands for a sleeping session of this machine, under ids of its own
+        /// ([`super::entry::alias_id`]).
+        #[serde(default)]
+        alias: bool,
     },
     Update {
         name: String,
@@ -135,7 +139,7 @@ async fn read_inbound(stream: UnixStream) -> Option<String> {
 }
 
 /// Connect to a local session's socket, write `line` and a newline, close.
-async fn deliver(socket: &Path, line: &str) -> anyhow::Result<()> {
+pub(crate) async fn deliver(socket: &Path, line: &str) -> anyhow::Result<()> {
     let work = async {
         let mut s = UnixStream::connect(socket).await?;
         let mut bytes = Vec::with_capacity(line.len() + 1);
@@ -182,7 +186,7 @@ pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send
 ) -> anyhow::Result<()> {
     // The first non-blank line is `init`. EOF before it: nothing was published.
     let mut line = Vec::new();
-    let (machine, remote, template, suffix) = loop {
+    let (machine, remote, template, suffix, alias) = loop {
         line.clear();
         if input.read_until(b'\n', &mut line).await? == 0 {
             return Ok(());
@@ -196,7 +200,8 @@ pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send
                 remote,
                 template,
                 suffix,
-            } => break (machine, remote, template, suffix),
+                alias,
+            } => break (machine, remote, template, suffix, alias),
             ToChild::Stop {} => return Ok(()),
             _ => bail!("the first line must be init"),
         }
@@ -224,6 +229,7 @@ pub(crate) async fn run_as<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin + Send
         remote,
         template,
         suffix,
+        alias,
     };
     let now = now_ms();
     let (mut name_since, mut status_since) = (now, now);
@@ -466,6 +472,7 @@ mod tests {
                 remote: remote(),
                 template: EntryTemplate::default(),
                 suffix: true,
+                alias: false,
             },
         )
         .await;
