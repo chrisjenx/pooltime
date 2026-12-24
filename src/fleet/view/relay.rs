@@ -1840,6 +1840,10 @@ fn pump(
                     if gated != Gated::Replies {
                         super::presence::touch();
                     }
+                    if let Some(sending) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
+                        pasting = Some(PasteNote::sending_now(now, sending));
+                        continue;
+                    }
                     if let Some(open) = open.filter(|_| gated == Gated::Pass) {
                         let judged = clicks.input(&data, now, |r, c| out.url_at(r, c));
                         for url in &judged.open {
@@ -1849,10 +1853,6 @@ fn pump(
                         if data.is_empty() {
                             continue;
                         }
-                    }
-                    if let Some(sending) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
-                        pasting = Some(PasteNote::sending_now(now, sending));
-                        continue;
                     }
                     if left_key {
                         left.press(now);
@@ -1899,6 +1899,7 @@ fn pump(
                         left = LeftWatch::default();
                         queries = Queries::default();
                         replies = Replies::new();
+                        clicks = super::clicks::Clicks::default();
                         match lead.filter(|_| first) {
                             Some(lead) => out.rehold(lead),
                             None => out.rehold(&[RESET_MODES, REATTACH_LEAD].concat()),
@@ -2609,7 +2610,7 @@ pub fn attach(
         winch: Some(&WINCH),
         ending: Some(super::ending::flag()),
         paste,
-        open: (!crate::cli::client::headless()).then_some(&open_here as OpenLink),
+        open: crate::cli::client::may_open_browser().then_some(&open_here as OpenLink),
     };
     let size = winsize(0);
     let res = launch

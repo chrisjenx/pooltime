@@ -329,14 +329,12 @@ impl Relink {
         let cell = self
             .mirror
             .cell(row, col)
-            .or_else(|| self.mirror.cell(row, col.checked_sub(1)?))?;
+            .or_else(|| self.mirror.cell(row, col.checked_sub(1)?))
+            .filter(|c| c.sure)?;
         let url = match self.mirror.links.get(cell.pen.link) {
             Some(Link::Ours { url, .. }) => url.clone(),
             Some(Link::Theirs(seq)) => String::from_utf8(osc8_uri(seq)?.to_vec()).ok()?,
-            _ => self
-                .row(row, cols.get())
-                .web_url_at(col, cols.get())?
-                .to_owned(),
+            _ => self.row(row, cols.get()).web_url_at(col)?.to_owned(),
         };
         super::ui::safe_url(&url).then_some(url)
     }
@@ -497,7 +495,6 @@ mod tests {
         }
     }
 
-    /// Claude Code links a markdown link's target as written: `[summary](docs/summary.md)`.
     #[test]
     fn a_cell_says_what_it_links_to() {
         let mut r = Relink::new(target(), n(6), n(60));
@@ -525,6 +522,37 @@ mod tests {
         assert_eq!(r.url_at(9, 99), None);
     }
 
+    #[test]
+    fn a_web_address_in_the_text_is_opened_whole_or_not_at_all() {
+        let at = |line: &str, on: &str| {
+            let mut r = Relink::new(target(), n(2), n(80));
+            r.apply(line.as_bytes());
+            let col = line[..line.find(on).unwrap()].chars().count();
+            r.url_at(0, col as u16)
+        };
+        let (a, b) = (Some("https://a.com/x"), Some("https://b.com/y"));
+        for line in [
+            "[https://a.com/x](https://b.com/y)",
+            "https://a.com/x,https://b.com/y",
+            "(https://a.com/x) **https://b.com/y**",
+        ] {
+            assert_eq!(at(line, "a.com").as_deref(), a, "{line}");
+            assert_eq!(at(line, "b.com").as_deref(), b, "{line}");
+        }
+        let inner = "https://a.com/?to=https://b.com/y";
+        assert_eq!(at(inner, "b.com").as_deref(), Some(inner));
+        assert_eq!(at("https://a.com/ab… x", "a.com"), None, "cut short");
+        // A table's column: it may go on in the next row of it.
+        assert_eq!(at("│ https://a.com/x │ more │", "a.com"), None);
+        assert_eq!(
+            at("│ https://a.com/x        │ more │", "a.com").as_deref(),
+            a
+        );
+        assert_eq!(at("é https://a.com/x é", "a.com").as_deref(), a);
+        assert_eq!(at("see https:// there", "https"), None);
+    }
+
+    /// Claude Code links a markdown link's target as written: `[summary](docs/summary.md)`.
     #[test]
     fn hyperlinks_to_relative_paths_are_joined_to_the_sessions_folder() {
         assert_eq!(
