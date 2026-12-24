@@ -54,7 +54,7 @@ const SUGGESTIONS_SHOWN: usize = 12;
 /// Narrowest the name column gets; it widens to the longest name shown, up to half the width.
 const SUGGESTION_LABEL: usize = 16;
 
-fn grey() -> Style {
+pub(super) fn grey() -> Style {
     Style::new().fg(GREY)
 }
 
@@ -645,7 +645,12 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         return "enter to create · esc×2 to clear · ctrl+f to find".into();
     }
     if app.mode == ViewMode::Machines {
-        return "ctrl+s to switch views · ctrl+o to choose machine · esc to go back".into();
+        let scroll = if app.machines_overflow > 0 {
+            "↑/↓ to scroll · "
+        } else {
+            ""
+        };
+        return format!("{scroll}ctrl+s to switch views · esc to go back · ? for shortcuts");
     }
     if let Some(h) = head {
         let fold = if h.collapsed {
@@ -1197,257 +1202,6 @@ fn hint_row(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<
     line
 }
 
-/// A machine's Bitwarden login for `pooltime secrets`, in words, and whether it needs a look.
-fn secrets_login_text(l: &crate::fleet::proto::SecretsLoginStatus) -> (String, bool) {
-    let has = match l.state.as_str() {
-        "fleet" => "the fleet's Bitwarden login",
-        "own" if l.pending => "a Bitwarden login typed here (the fleet's replaces it)",
-        "own" if l.takes => "a Bitwarden login typed here",
-        "own" => "its own Bitwarden login",
-        _ => "no Bitwarden login",
-    };
-    match (&l.problem, &l.note) {
-        (Some(p), _) => (format!("deploy keys: {has} · {p}"), true),
-        (None, Some(n)) => (format!("deploy keys: {has} · {n}"), false),
-        (None, None) => (format!("deploy keys: {has}"), false),
-    }
-}
-
-/// A machine's shared Claude files in a line, and whether it needs a look.
-fn share_text(sh: &crate::fleet::proto::ShareStatus) -> (String, bool) {
-    let role = if sh.seed { "seed" } else { "shared" };
-    if sh.server {
-        if !sh.online {
-            let why = sh.error.as_deref().unwrap_or("fleet server unreachable");
-            return (format!("claude files: {why}"), true);
-        }
-        let mut text = format!(
-            "claude files {role} via the fleet server · {} files",
-            sh.files
-        );
-        if !sh.conflicts.is_empty() {
-            text.push_str(&format!(
-                " · {} conflicts kept on the server",
-                sh.conflicts.len()
-            ));
-        }
-        if let Some(p) = sh.problems.first() {
-            text.push_str(&format!(" · {p}"));
-        }
-        return (text, !sh.conflicts.is_empty() || !sh.problems.is_empty());
-    }
-    if !sh.online {
-        let why = sh.error.as_deref().unwrap_or("share not mounted");
-        return (format!("claude files: {why} ({})", sh.dir), true);
-    }
-    let mut text = format!(
-        "claude files {role} via {} · {} folders linked",
-        sh.dir, sh.linked
-    );
-    if !sh.conflicts.is_empty() {
-        text.push_str(&format!(
-            " · {} conflicts kept in the share",
-            sh.conflicts.len()
-        ));
-    }
-    if let Some(p) = sh.problems.first() {
-        text.push_str(&format!(" · {p}"));
-    }
-    (text, !sh.conflicts.is_empty() || !sh.problems.is_empty())
-}
-
-/// The machines screen: each machine's health, its sessions, worktrees and recent cleanups.
-fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    let name_w = app
-        .snap
-        .machines
-        .iter()
-        .map(|m| m.name.chars().count())
-        .max()
-        .unwrap_or(0);
-    for m in &app.snap.machines {
-        let (glyph, color) = if m.online {
-            ("●", GREEN)
-        } else {
-            ("○", GREY)
-        };
-        let sessions: Vec<_> = app
-            .snap
-            .sessions
-            .iter()
-            .filter(|s| s.machine == m.name)
-            .collect();
-        let count = |gs: &[Group]| {
-            sessions
-                .iter()
-                .filter(|s| gs.contains(&state_group(&s.info)))
-                .count()
-        };
-        let mut health = Vec::new();
-        if m.load.cores > 0 {
-            match m.load.load1 {
-                Some(l) => health.push(format!("load {l:.1}/{}", m.load.cores)),
-                None => health.push(format!("{} cores", m.load.cores)),
-            }
-        }
-        if let Some(f) = m.load.mem_free {
-            health.push(format!("mem {:.0}% free", f * 100.0));
-        }
-        // The kernel says the machine is short of memory, whatever the free share reads.
-        let pressed = m.online && m.load.mem_pressure == Some(true);
-        if pressed {
-            health.push("memory pressure".to_owned());
-        }
-        let r = &m.resources;
-        let mut disk_low = false;
-        if let (Some(free), Some(total)) = (r.disk_free_bytes, r.disk_total_bytes) {
-            let pct = free as f64 * 100.0 / total.max(1) as f64;
-            disk_low = pct < 10.0;
-            health.push(format!("disk {} free ({pct:.0}%)", human_bytes(free, true)));
-        }
-        let mut spans = vec![
-            Span::styled(format!("  {glyph} "), Style::new().fg(color)),
-            Span::styled(
-                pad(&m.name, name_w + 2),
-                Style::new().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if m.online {
-                    health.join(" · ")
-                } else {
-                    "offline".to_owned()
-                },
-                if disk_low || pressed {
-                    Style::new().fg(AMBER)
-                } else {
-                    grey()
-                },
-            ),
-        ];
-        let mut versions = Vec::new();
-        if let Some(cc) = &m.cc_version {
-            versions.push(format!("Claude Code {cc}"));
-        }
-        if let Some(pt) = &m.pooltime_version {
-            versions.push(format!("pooltime {pt}"));
-        }
-        if !versions.is_empty() {
-            spans.push(Span::styled(
-                format!("   {}", versions.join(" · ")),
-                Style::new().fg(DARK_GREY),
-            ));
-        }
-        // Only an update that needs a look: behind, waiting, failed or blocked.
-        if let Some(u) = m.update.as_ref().filter(|u| {
-            use crate::fleet::proto::UpdateState as S;
-            u.auto_update && matches!(u.state, S::Behind | S::Deferred | S::Failed | S::Blocked)
-        }) {
-            spans.push(Span::styled(
-                format!(" · {}", crate::fleet::server::update::update_words(u)),
-                Style::new().fg(AMBER),
-            ));
-        }
-        out.push(Line::from(spans));
-        let indent = " ".repeat(name_w + 6);
-        out.push(Line::styled(
-            {
-                let mut line = format!(
-                    "{indent}{} working · {} waiting",
-                    count(&[Group::Working]),
-                    count(&[Group::NeedsInput]),
-                );
-                let idle = count(&[Group::Idle]);
-                if idle > 0 {
-                    line.push_str(&format!(" · {idle} idle"));
-                }
-                line.push_str(&format!(" · {} done", count(&[Group::Completed])));
-                let scheduled = count(&[Group::Scheduled]);
-                if scheduled > 0 {
-                    line.push_str(&format!(" · {scheduled} scheduled"));
-                }
-                line
-            },
-            grey(),
-        ));
-        if !r.worktrees.is_empty() {
-            let total: u64 = r.worktrees.iter().filter_map(|w| w.bytes).sum();
-            let removable: Vec<_> = r.worktrees.iter().filter(|w| w.removable).collect();
-            let mut text = format!(
-                "{indent}{} worktrees ({})",
-                r.worktrees.len(),
-                human_bytes(total, true)
-            );
-            if !removable.is_empty() {
-                let reclaim = r
-                    .reclaimable_bytes
-                    .unwrap_or_else(|| removable.iter().filter_map(|w| w.bytes).sum());
-                text.push_str(&format!(
-                    " · {} safe to remove ({})",
-                    removable.len(),
-                    human_bytes(reclaim, true)
-                ));
-            }
-            let dirty = r.worktrees.iter().filter(|w| w.dirty || w.unpushed).count();
-            if dirty > 0 {
-                text.push_str(&format!(" · {dirty} with unsaved work"));
-            }
-            out.push(Line::styled(text, grey()));
-        }
-        // Shells open on this machine through the fleet server, from whom and for how long.
-        for sh in app.snap.ssh_sessions.iter().filter(|s| s.machine == m.name) {
-            out.push(Line::styled(
-                format!(
-                    "{indent}ssh from {} · {}",
-                    sh.from,
-                    age(now_ms, Some(sh.since_ms))
-                ),
-                Style::new().fg(AMBER),
-            ));
-        }
-        if let Some(sh) = &r.share {
-            let (text, warn) = share_text(sh);
-            out.push(Line::styled(
-                format!("{indent}{text}"),
-                if warn { Style::new().fg(AMBER) } else { grey() },
-            ));
-        }
-        if let Some(l) = &r.secrets_login {
-            let (text, warn) = secrets_login_text(l);
-            out.push(Line::styled(
-                format!("{indent}{text}"),
-                if warn { Style::new().fg(AMBER) } else { grey() },
-            ));
-        }
-        if let Some(c) = r.cleaned.first() {
-            let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_owned();
-            out.push(Line::styled(
-                format!(
-                    "{indent}cleaned {name} {} ago ({}, {})",
-                    age(now_ms, Some(c.at)),
-                    human_bytes(c.bytes, true),
-                    c.reason
-                ),
-                Style::new().fg(DARK_GREY),
-            ));
-        }
-        out.push(Line::raw(""));
-    }
-    if out.is_empty() {
-        out.push(Line::styled("  no machines have joined yet", grey()));
-    }
-    out.into_iter()
-        .map(|l| {
-            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            if text.chars().count() > width {
-                Line::styled(truncate(&text, width), grey())
-            } else {
-                l
-            }
-        })
-        .collect()
-}
-
 struct Areas {
     head: Rect,
     /// The list, without the rows the @-suggestions take from its bottom.
@@ -1636,6 +1390,8 @@ pub struct Hit {
     /// What each line of the Assistant's screen is, and how wide the screen is.
     assistant: (Vec<Option<super::assistant::Sel>>, u16),
     pub links: Vec<Link>,
+    /// Lines of the machines screen that don't fit.
+    pub machines_overflow: usize,
 }
 
 impl Hit {
@@ -1714,6 +1470,10 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         list: areas.list,
         ..Hit::default()
     };
+    if app.mode == ViewMode::Machines {
+        hit.machines_overflow =
+            super::machines::overflow(app, width, areas.list.height as usize, now_ms);
+    }
     let list = (!matches!(app.mode, ViewMode::Machines | ViewMode::Assistant)).then(|| {
         let view = list_view(app, width, now, now_ms);
         let offset = scroll_offset(
@@ -1942,7 +1702,15 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             }
             None => {}
         },
-        None => frame.render_widget(Paragraph::new(machine_lines(app, width, now_ms)), a.list),
+        None => frame.render_widget(
+            Paragraph::new(super::machines::visible(
+                app,
+                width,
+                a.list.height as usize,
+                now_ms,
+            )),
+            a.list,
+        ),
         Some(list) => {
             frame.render_widget(
                 Paragraph::new(list.lines).scroll((list.offset as u16, 0)),
@@ -2113,6 +1881,7 @@ pub fn render_opening(
 
 #[cfg(test)]
 mod tests {
+    use super::super::machines::secrets_login_text;
     use super::*;
 
     #[test]

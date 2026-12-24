@@ -780,6 +780,14 @@ fn move_ctx(
     ctx
 }
 
+/// This machine's checkouts by name, as [`super::usage`] tells projects by.
+fn usage_repos(cfg: &AgentConfig) -> Vec<(String, PathBuf)> {
+    cfg.all_repos()
+        .into_iter()
+        .map(|(name, path)| (name, path.into()))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn report_loop(
     cfg: &AgentConfig,
@@ -803,6 +811,8 @@ async fn report_loop(
     let sampler = LoadSampler {
         custom_probe: cfg.custom_probe.clone(),
     };
+    let mut owners = super::usage::Owners::default();
+    let usage = super::usage::Watch::start(usage_repos(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
     let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
@@ -915,6 +925,32 @@ async fn report_loop(
                 // The load never makes a report due on its own, so it is only sampled to send.
                 if report::due(last.as_ref(), &report, Instant::now()) {
                     report.load = sampler.sample().await;
+                    let mut used = usage.latest();
+                    let ids: Vec<String> = profiles
+                        .all()
+                        .iter()
+                        .flat_map(|p| p.cli.listed_ids())
+                        .collect();
+                    // Sessions in a terminal aren't reported, but they are there.
+                    let mut listed: HashMap<&str, &str> =
+                        ids.iter().map(|id| (id.as_str(), "")).collect();
+                    for s in &report.sessions {
+                        for id in std::iter::once(&s.session_id).chain(&s.other_ids) {
+                            listed.insert(id, &s.cwd);
+                        }
+                    }
+                    let repos = usage_repos(cfg);
+                    usage.set_repos(repos.clone());
+                    let dirs: Vec<PathBuf> = profiles.all().iter().map(|p| p.dir.clone()).collect();
+                    owners.mark(
+                        &mut used,
+                        &listed,
+                        &repos,
+                        complete && listing.missing.is_empty(),
+                        |id| super::usage::has_conversation(&dirs, id),
+                        Instant::now(),
+                    );
+                    report.load.usage = Some(used);
                     match post_report(link, &report).await {
                         Ok((assistant, update, relays)) => {
                             updates.answer(update);

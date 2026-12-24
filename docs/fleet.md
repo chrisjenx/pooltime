@@ -3408,6 +3408,31 @@ pooltime server weights --apply web         # take the suggestion for web
 The phone app lists them under Settings → Project weights, with Apply for an admin view (it
 writes `[fleet.weights]` in the server's `config.toml`, the one in its `POOLTIME_HOME`).
 
+### What uses a machine
+
+`Ctrl+S` in `pooltime view` reaches the machines screen. Under each machine it shows what its
+processor and memory go to, averaged over the last minute, the costliest first: emulators and
+simulators by name, build daemons, browsers and other programs, with their project, worktree and
+the session that started them. `↑`/`↓`, `PgUp`/`PgDn`, `Home` and `End` scroll.
+
+- A project's Gradle or Kotlin daemons are one row (`gradle daemon ×4`), and so is all of Claude
+  Code. Rows under half a core and 2 GB are added up in one line (`+ 6 smaller`), and on a machine that isn't busy so is all but the
+  top three.
+- Memory is what each process takes for itself (macOS' footprint, Linux' resident size).
+- `system and everything else` is what other users' processes, and those too small to list, use.
+- Amber needs a look: a machine short of processor or memory; an Android emulator without a window
+  that was started without `-gpu host`, which then draws on the CPU and can take several cores; and
+  an emulator, headless browser or Gradle test run whose session is done, or has not been on the
+  machine for five minutes (`left behind`), with the command that stops it. Other programs are
+  never called left behind: a database, `tmux` or a virtual machine may serve more than the session
+  that started it.
+
+The agent looks every 15 seconds, reading the kernel's counters rather than running `ps`; a look
+takes a few milliseconds. It sees the processes of its own user. It tells which session started a
+process by `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands it runs, and reads
+nothing else from a process's environment. macOS hides the environment of its own programs (`zsh`,
+`sleep`), which count as their parent's session, or as none once the parent is gone.
+
 ### Safe worktree auto-clean
 
 The agent removes linked git worktrees of its `--repo` repos (never `--repo-root` repos, never a
@@ -5610,7 +5635,9 @@ An agent sends the server, and the server passes to every view:
   command that runs Claude Code (with its config dir);
 - its repos (names, paths, GitHub projects) and the names and descriptions of the slash commands
   and skills a new session could use;
-- its role and capacity; load, memory, swap, memory pressure and disk numbers; its worktrees (path, branch, size, state) and what cleanup
+- its role and capacity; load, memory, swap, memory pressure and disk numbers; what uses it (program,
+  emulator and simulator names, project, worktree, session id, processor and memory use, never a
+  command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
 - for each session: name, folder, project, state, the row summary and the question it asks, PR
   numbers, links and check status, colour, branch and times.

@@ -453,6 +453,9 @@ pub struct App {
     pub tick: u64,
     /// Rows a page key moves; the event loop sets it from the list height.
     pub page: usize,
+    /// The machines screen's first line shown, and how far it can go (set by the event loop).
+    pub machines_scroll: usize,
+    pub machines_overflow: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
     /// The header's pool line, once the pool answered.
@@ -551,6 +554,8 @@ impl App {
             status: None,
             tick: 0,
             page: 10,
+            machines_scroll: 0,
+            machines_overflow: 0,
             width: 80,
             pool: None,
             local_cc: None,
@@ -1686,6 +1691,8 @@ impl App {
                 };
                 if self.mode == ViewMode::Assistant {
                     self.assistant_step(delta);
+                } else if self.mode == ViewMode::Machines {
+                    self.scroll_machines(delta);
                 } else {
                     self.step(delta);
                 }
@@ -2581,6 +2588,7 @@ impl App {
 
     fn enter_mode(&mut self, mode: ViewMode) {
         self.mode = mode;
+        self.machines_scroll = 0;
         if self.mode == ViewMode::Assistant {
             // Its keys are commands: a find left open would take the typing.
             self.finding = false;
@@ -2780,6 +2788,18 @@ impl App {
         }
     }
 
+    pub(super) fn set_machines_overflow(&mut self, lines: usize) {
+        self.machines_overflow = lines;
+        self.machines_scroll = self.machines_scroll.min(lines);
+    }
+
+    fn scroll_machines(&mut self, by: isize) {
+        self.machines_scroll = self
+            .machines_scroll
+            .saturating_add_signed(by)
+            .min(self.machines_overflow);
+    }
+
     /// Keys on the machines screen: typing a task still works; session keys do not apply.
     fn machines_key(&mut self, key: KeyEvent, now: Instant, second_esc: bool) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -2793,6 +2813,14 @@ impl App {
             }
             KeyCode::Esc => return self.escape(second_esc, now),
             KeyCode::Char('?') if self.input.is_empty() => self.help = !self.help,
+            KeyCode::Up => self.scroll_machines(-1),
+            KeyCode::Down => self.scroll_machines(1),
+            KeyCode::PageUp => self.scroll_machines(-(self.page as isize)),
+            KeyCode::PageDown => self.scroll_machines(self.page as isize),
+            KeyCode::Home if self.input.is_empty() => self.machines_scroll = 0,
+            KeyCode::End if self.input.is_empty() => {
+                self.machines_scroll = self.machines_overflow;
+            }
             KeyCode::Enter if EXIT_COMMANDS.contains(&self.input.text.trim()) => {
                 return Action::Quit
             }

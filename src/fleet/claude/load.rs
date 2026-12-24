@@ -59,6 +59,7 @@ async fn platform_load() -> Load {
         swap_used_mb,
         custom: None,
         mem_pressure: macos_pressure_level().map(macos_pressure),
+        usage: None,
     }
 }
 
@@ -144,6 +145,7 @@ async fn platform_load() -> Load {
         mem_pressure: std::fs::read_to_string("/proc/pressure/memory")
             .ok()
             .and_then(|s| parse_psi_memory(&s)),
+        usage: None,
     }
 }
 
