@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.63.0](https://github.com/chrisjenx/pooltime/compare/v1.62.0...v1.63.0) (2026-12-24)
+
+
+### Features
+
+* **fleet:** the agent stops what sessions left running and points out commands that never end ([#383](https://github.com/chrisjenx/pooltime/issues/383)) ([5929947](https://github.com/chrisjenx/pooltime/commit/5929947d535c526f3ea3b90a2fd2647ab974ccb0))
+* **view:** the machines screen shows what uses each machine ([#381](https://github.com/chrisjenx/pooltime/issues/381)) ([616d1cb](https://github.com/chrisjenx/pooltime/commit/616d1cb89ce8975c12f571343ac0b906539639b4))
+
 ## [1.62.0](https://github.com/chrisjenx/pooltime/compare/v1.61.0...v1.62.0) (2026-12-23)
 
 
