@@ -1092,6 +1092,36 @@ fn attach_prefers_the_sessions_command() {
 }
 
 #[test]
+fn a_pasted_image_goes_through_the_fleet_server_before_the_machines_own_ssh() {
+    use super::relay::ImageRoute;
+    use std::path::Path;
+    let exe = Path::new("/Users/me/bin/pooltime");
+    let mut m = machine("mini-1", "mini-1", true);
+    m.capabilities = vec![capability::SSH.into()];
+    let server = [server_capability::SSH.to_string()];
+    let direct = ImageRoute::Direct {
+        mux: super::relay::ssh_mux_opts(),
+        target: "x@mini-1".into(),
+    };
+    let fleet = ImageRoute::Fleet {
+        exe: exe.into(),
+        machine: "mini-1".into(),
+    };
+    assert_eq!(
+        super::image_routes(&server, &m, exe),
+        [fleet.clone(), direct.clone()]
+    );
+    // An older server, or no binary to run: the machine's own target, as before.
+    assert_eq!(
+        super::image_routes(&[], &m, exe),
+        std::slice::from_ref(&direct)
+    );
+    assert_eq!(super::image_routes(&server, &m, Path::new("")), [direct]);
+    m.ssh = None;
+    assert_eq!(super::image_routes(&server, &m, exe), [fleet]);
+}
+
+#[test]
 fn remote_launch_prefers_attach_then_ssh() {
     use super::relay;
     use std::path::Path;
