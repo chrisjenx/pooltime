@@ -133,3 +133,23 @@ fn a_command_that_names_no_id_may_use_any_simulator() {
     s.note(&[sim(Some("a")), command], &HashMap::new(), &at());
     assert_eq!(others(&s), ["b"]);
 }
+
+#[test]
+fn every_folder_and_worktree_of_a_repository_is_one_checkout() {
+    let d = tempfile::tempdir().unwrap();
+    let path = |p: &str| d.path().join(p).to_string_lossy().into_owned();
+    for p in ["app/.git/worktrees/w", "app/ios", "apart/ios", "plain/x"] {
+        std::fs::create_dir_all(d.path().join(p)).unwrap();
+    }
+    let link = format!("gitdir: {}\n", path("app/.git/worktrees/w"));
+    std::fs::write(d.path().join("apart/.git"), link).unwrap();
+    for p in [
+        "app",
+        "app/ios",
+        "app/.claude/worktrees/gone/ios",
+        "apart/ios",
+    ] {
+        assert_eq!(checkout(&path(p)), path("app"), "{p}");
+    }
+    assert_eq!(checkout(&path("plain/x")), path("plain/x"));
+}

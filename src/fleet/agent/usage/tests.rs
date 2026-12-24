@@ -424,6 +424,31 @@ fn a_group_is_left_behind_once_its_session_is_gone_for_a_while() {
 }
 
 #[test]
+fn a_simulator_with_a_user_nobody_can_name_is_never_left_behind() {
+    let mut u = Usage {
+        groups: vec![UsageGroup {
+            kind: SIMULATOR.into(),
+            device: Some("D".into()),
+            ..UsageGroup::default()
+        }],
+        ..Usage::default()
+    };
+    let users = r#"{"D":{"booted":"a","unnamed":[7]}}"#;
+    name_users(&mut u, &serde_json::from_str(users).unwrap());
+    assert_eq!(u.groups[0].session.as_deref(), Some("a"));
+    let mut o = Owners::default();
+    let t0 = Instant::now();
+    for at in [Duration::ZERO, MISSING_FOR * 2] {
+        let ours = |id: &str| id == "a";
+        o.mark(&mut u, &HashMap::new(), &[], true, ours, t0 + at);
+        assert!(!u.groups[0].left_behind);
+    }
+    // A prompt that speaks of simulators uses none.
+    assert!(!what(&["/x/claude", "run simctl boot"]).any_simulator);
+    assert!(what(&["/bin/zsh", "-c", "simctl io booted"]).any_simulator);
+}
+
+#[test]
 fn a_shared_simulator_is_left_behind_once_every_session_is_gone() {
     let mut o = Owners::default();
     let t0 = Instant::now();

@@ -180,7 +180,8 @@ pub(super) fn classify<'a>(
     What {
         device: detail.clone().filter(|_| kind == "ios simulator"),
         names: simulators::named(argv),
-        any_simulator: simulators::names_none(argv),
+        // A session's own prompt may speak of them.
+        any_simulator: kind != "claude" && simulators::names_none(argv),
         installed_app: exe.contains("/data/Containers/Bundle/Application/"),
         kind: if kind.is_empty() {
             plain_name(exe)
@@ -501,13 +502,19 @@ fn keys(procs: &[Proc], repos: &[(String, PathBuf)]) -> Vec<Key> {
 pub const DISPOSABLE: [&str; 4] = ["emulator", SIMULATOR, "headless chrome", "gradle tests"];
 pub const SIMULATOR: &str = "ios simulator";
 
+/// Stands for the id of a session that uses a simulator and can't be named.
+const UNNAMED: &str = "unnamed";
+
 /// Says whose the simulators among the groups are.
 fn name_users(usage: &mut Usage, users: &HashMap<String, Users>) {
     for g in &mut usage.groups {
         if let Some(u) = g.device.as_ref().and_then(|d| users.get(d)) {
-            // With a user nobody can name yet, nothing says that all are over.
-            g.session = u.booted.clone().filter(|_| u.unnamed.is_empty());
+            g.session.clone_from(&u.booted);
             g.shared_with = u.others.iter().cloned().collect();
+            // A session in a terminal, say: no listing has it, so nothing says that all are over.
+            if !u.unnamed.is_empty() {
+                g.shared_with.push(UNNAMED.to_owned());
+            }
         }
     }
 }

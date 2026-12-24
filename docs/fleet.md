@@ -3553,7 +3553,7 @@ running, on every machine it runs on.
   same way ([whose a simulator is](#what-uses-a-machine)), with `simctl shutdown`. It stays while
   Simulator.app is open, when an installed app was started in it within the last hour, while a
   session of the same project isn't over (it may use it unseen), and when no session is known to
-  have booted it. One a minute; one that doesn't shut down is tried again an hour later.
+  have booted it, or that one was gone before the agent saw where it worked. One a minute; one that doesn't shut down is tried again an hour later.
 - `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
   waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
   are part of then goes on or ends, and its session hears of it.

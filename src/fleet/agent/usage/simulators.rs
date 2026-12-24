@@ -108,8 +108,8 @@ impl Simulators {
                 u.others.remove(b);
             }
             let ids = u.booted.iter().chain(&u.others);
-            let at = ids.filter_map(|id| folders.get(id)).map(|f| checkout(f));
-            u.folders.extend(at.map(str::to_owned));
+            u.folders
+                .extend(ids.filter_map(|id| folders.get(id)).map(|f| checkout(f)));
         }
         if now != self.known {
             self.known = now;
@@ -152,11 +152,27 @@ fn user(p: &Proc, by_pid: &HashMap<u32, &Proc>, claudes: &HashMap<u32, String>) 
     None
 }
 
-/// The checkout a session's folder belongs to, whichever of its worktrees that is.
-pub fn checkout(folder: &str) -> &str {
-    folder
+/// The checkout a session's folder belongs to: the repository's main one, for any folder in it
+/// and any of its worktrees; the folder itself outside a repository.
+pub fn checkout(folder: &str) -> String {
+    // Its worktree may be gone already.
+    let folder = folder
         .split_once("/.claude/worktrees/")
-        .map_or(folder, |(root, _)| root)
+        .map_or(folder, |(root, _)| root);
+    for at in Path::new(folder).ancestors() {
+        let git = at.join(".git");
+        if git.is_dir() {
+            return at.to_string_lossy().into_owned();
+        }
+        // A worktree elsewhere: `gitdir: <main>/.git/worktrees/<name>`.
+        if let Ok(link) = std::fs::read_to_string(&git) {
+            let main = link
+                .strip_prefix("gitdir: ")
+                .and_then(|l| l.split_once("/.git/worktrees/"));
+            return main.map_or_else(|| at.to_string_lossy().into_owned(), |m| m.0.to_owned());
+        }
+    }
+    folder.to_owned()
 }
 
 /// Whether a command line works on simulators without saying which by id: `simctl … booted`,

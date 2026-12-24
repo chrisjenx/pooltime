@@ -1209,7 +1209,6 @@ async fn report_loop(
                                 busy: here
                                     .iter()
                                     .map(|(_, cwd)| super::usage::simulators::checkout(cwd))
-                                    .map(str::to_owned)
                                     .collect(),
                             },
                             on_machine,
