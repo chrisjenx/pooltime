@@ -826,6 +826,57 @@ fn finished(
     out
 }
 
+/// The sessions running here by their Claude Code process.
+fn running(reported: &[SessionInfo], default: &str) -> HashMap<u32, super::stuck::Running> {
+    reported
+        .iter()
+        .filter(|s| s.moving.is_none())
+        .filter_map(|s| {
+            let r = super::stuck::Running {
+                session: s.session_id.clone(),
+                profile: s.profile.clone().unwrap_or_else(|| default.to_owned()),
+                servers: s.ports.iter().map(|p| p.process.clone()).collect(),
+            };
+            Some((s.pid?, r))
+        })
+        .collect()
+}
+
+/// Tells sessions of commands that seem stuck, without holding up the caller: a message can
+/// wait 20 seconds for its session. One that doesn't get through is tried again next time.
+fn tell_stuck(
+    watch: &Arc<Mutex<super::stuck::Watch>>,
+    sessions: HashMap<u32, super::stuck::Running>,
+    peers: &Arc<super::peers::PeerManager>,
+    machine: &str,
+) {
+    let (watch, peers, machine) = (watch.clone(), peers.clone(), machine.to_owned());
+    tokio::spawn(async move {
+        let w = watch.clone();
+        let look = move || {
+            let (now, now_ms) = (Instant::now(), crate::util::now_ms());
+            lock_any(&w).look(&super::usage::look(), &sessions, now, now_ms)
+        };
+        let Ok(found) = tokio::task::spawn_blocking(look).await else {
+            return;
+        };
+        for s in found {
+            match peers
+                .tell(&s.profile, &s.session, &machine, &s.text())
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(session = %s.session, pid = s.id.0, "told of a stuck command");
+                    lock_any(&watch).told(s.id);
+                }
+                Err(e) => {
+                    tracing::debug!(session = %s.session, "not told of a stuck command: {e:#}")
+                }
+            }
+        }
+    });
+}
+
 /// One pass of the process cleaner.
 async fn reap(
     reaper: Arc<Mutex<processes::Reaper>>,
@@ -906,6 +957,7 @@ async fn report_loop(
     let mut owners = super::usage::Owners::default();
     let reaper = Arc::new(Mutex::new(processes::Reaper::default()));
     let mut last_reap = Instant::now();
+    let stuck = Arc::new(Mutex::new(super::stuck::Watch::load(&state_dir(cfg))));
     let usage = super::usage::Watch::start(usage_repos(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
@@ -1050,6 +1102,10 @@ async fn report_loop(
                         };
                         let log = super::cleanup::log::Log::path(&state_dir(cfg));
                         reap(reaper.clone(), seen, mode, log).await;
+                        if let Some(m) = peers {
+                            let running = running(&report.sessions, &profiles.default().id);
+                            tell_stuck(&stuck, running, m, &cfg.machine);
+                        }
                     }
                     report.load.usage = Some(used);
                     match post_report(link, &report).await {

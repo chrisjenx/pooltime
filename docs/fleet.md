@@ -3544,6 +3544,14 @@ the sessions can't all be listed, nothing is stopped. Stopping is SIGTERM to the
 runs under it, after a second look shows it is the same process; one that ignores it is left. Each
 is in the cleanup log (`reaped`), with why. To keep it from acting, `report_only = ["processes"]`.
 
+**Commands that never end.** A command of a session that has used less than 1% of a core for two
+hours is probably stuck: a poll whose condition never comes true, a program waiting for something
+that won't happen. The agent tells the session once, as a message from `pooltime`, with the process
+id and how long it has run; the session stops it or leaves it. The agent never stops it itself, as a
+long wait that is meant looks the same. Commands that hold an `ssh` connection or a server listening
+on a port are left out. It needs sessions talking across machines
+([below](#sessions-talking-across-machines)) on for the profile.
+
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
 folders only when all of these hold: its work has landed (commits were made on the branch, per its

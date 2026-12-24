@@ -1976,6 +1976,28 @@ impl PeerManager {
         r
     }
 
+    /// Writes `text` to a local session as a message from pooltime itself: marked as one from
+    /// another session, so it neither speaks for the user nor notifies them.
+    pub async fn tell(
+        &self,
+        profile: &str,
+        session: &str,
+        machine: &str,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        self.deliver(&PeerDeliverArgs {
+            profile: profile.to_owned(),
+            to_session: session.to_owned(),
+            from_machine: machine.to_owned(),
+            from_session: "pooltime-notices".to_owned(),
+            from_name: "pooltime".to_owned(),
+            hop: 1,
+            // The stand-in it goes through fills in its own socket.
+            line: line::notice(Path::new("/pooltime"), "pooltime", "bypass", text),
+        })
+        .await
+    }
+
     async fn deliver_locked(
         &self,
         profile: &PeerProfile,
