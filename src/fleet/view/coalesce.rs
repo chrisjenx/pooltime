@@ -19,7 +19,7 @@ pub const QUIET: Duration = Duration::from_millis(400);
 pub enum Send {
     /// Set the session's `stateOrder` stamp.
     Order(FleetSession, u64),
-    /// Move a pinned session to this place in its machine's pin list.
+    /// Move a pinned session to this place among the pins.
     Pin(FleetSession, u32),
 }
 

@@ -707,7 +707,7 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
-    /// Move a pinned session to position `to` of its machine's pin list.
+    /// Move a pinned session to position `to` among the pins.
     pub async fn move_pin(
         &self,
         session_id: &str,

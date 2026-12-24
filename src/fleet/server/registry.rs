@@ -283,6 +283,8 @@ pub struct Registry {
     placements: HashMap<String, (Placement, Instant)>,
     /// The sessions tagged automated, by session id.
     automated: HashMap<String, Automated>,
+    /// The fleet's order of pinned sessions ([`super::pin_order`]).
+    pin_order: Vec<String>,
     /// Sessions' moves, by session id.
     moves: HashMap<String, MoveOverlay>,
     /// Sessions seen lately in machines' `peers`.
@@ -350,6 +352,7 @@ impl Registry {
             cached: None,
             server_capabilities: [
                 server_capability::AUTOMATED,
+                server_capability::PIN_ORDER,
                 server_capability::PROFILES,
                 server_capability::TUNNEL,
                 server_capability::WEIGHTS,
@@ -365,6 +368,7 @@ impl Registry {
             start_on: StartOn::default(),
             placements: HashMap::new(),
             automated: HashMap::new(),
+            pin_order: Vec::new(),
             moves: HashMap::new(),
             recent: Recent::default(),
             peers_online: Vec::new(),
@@ -435,6 +439,16 @@ impl Registry {
             Some(t) => self.automated.insert(session_id.to_owned(), t),
             None => self.automated.remove(session_id),
         };
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// The fleet's order of pinned sessions.
+    pub fn pin_order(&self) -> &[String] {
+        &self.pin_order
+    }
+
+    pub fn set_pin_order(&mut self, order: Vec<String>) {
+        self.pin_order = order;
         self.version = self.version.wrapping_add(1);
     }
 
@@ -726,6 +740,7 @@ impl Registry {
                 });
             }
         }
+        super::pin_order::rank(&self.pin_order, &mut out);
         out.sort_by(|a, b| (&a.machine, &a.info.session_id).cmp(&(&b.machine, &b.info.session_id)));
         out
     }
@@ -823,6 +838,13 @@ impl Registry {
     /// until the target lists it, the row another machine reports is shown on the target (and
     /// not at all while the target is offline).
     fn sessions(&self, now: Instant) -> Vec<FleetSession> {
+        let mut out = self.reported_sessions(now);
+        super::pin_order::rank(&self.pin_order, &mut out);
+        out
+    }
+
+    /// [`Self::sessions`] with each pin's place in its own machine's list.
+    pub fn reported_sessions(&self, now: Instant) -> Vec<FleetSession> {
         let mut by_id: BTreeMap<&str, (Instant, FleetSession)> = BTreeMap::new();
         let mut handed: Vec<(&str, &SessionInfo)> = Vec::new();
         for (name, e) in self.machines.iter().filter(|(_, e)| self.online(e, now)) {
@@ -1740,6 +1762,7 @@ mod tests {
             snap.server_capabilities,
             [
                 "automated",
+                "pin_order",
                 "profiles",
                 "tunnel",
                 "weights",
@@ -1755,6 +1778,7 @@ mod tests {
             v["server_capabilities"],
             serde_json::json!([
                 "automated",
+                "pin_order",
                 "profiles",
                 "tunnel",
                 "weights",

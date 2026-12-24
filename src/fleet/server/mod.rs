@@ -8,6 +8,7 @@ pub mod local_pool;
 pub mod mcp;
 pub mod moves;
 pub mod peers;
+pub mod pin_order;
 pub mod placement;
 pub mod push;
 pub mod registry;
@@ -380,6 +381,9 @@ pub struct FleetState {
     pub weight_store: Option<weights::WeightStore>,
     /// The tags of automated sessions; `None` without a `fleet.db` (kept in memory only).
     automated: Option<automated::AutomatedStore>,
+    /// The order of pinned sessions; `None` without a `fleet.db` (kept in memory only). Its lock
+    /// is held over every change of the order.
+    pins: Mutex<Option<pin_order::PinOrderStore>>,
     /// The sessions the owner untagged ([`FleetState::tag_by_owner`]).
     owned: Mutex<std::collections::HashSet<String>>,
     /// When each machine was last sampled for it.
@@ -497,6 +501,17 @@ impl FleetState {
                 })
                 .ok()
         });
+        let pins = settings.fleet_db.as_deref().and_then(|db| {
+            pin_order::PinOrderStore::open(db)
+                .and_then(|store| {
+                    registry.set_pin_order(store.load()?);
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "the order of pins won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
         let weights_file = weights::WeightsFile::new(
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
@@ -559,6 +574,7 @@ impl FleetState {
             weights_file: Mutex::new(weights_file),
             weight_store,
             automated,
+            pins: Mutex::new(pins),
             owned: Mutex::new(owned),
             sampled: Default::default(),
             sync,
@@ -887,6 +903,49 @@ impl FleetState {
 
     fn bump(&self) {
         self.changed.send_modify(|v| *v += 1);
+    }
+
+    /// Change the fleet's order of pinned sessions to what `f` makes of it and of the sessions
+    /// as their machines report them, and show it to every view.
+    fn change_pin_order<T>(
+        &self,
+        f: impl FnOnce(&[String], &[crate::fleet::proto::FleetSession]) -> Option<(Vec<String>, T)>,
+    ) -> anyhow::Result<Option<T>> {
+        let store = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        let made = {
+            let reg = self.registry();
+            f(reg.pin_order(), &reg.reported_sessions(Instant::now()))
+        };
+        let Some((order, out)) = made else {
+            return Ok(None);
+        };
+        if let Some(store) = store.as_ref() {
+            store.save(&order)?;
+        }
+        self.registry().set_pin_order(order);
+        self.bump();
+        Ok(Some(out))
+    }
+
+    /// Move the pinned session `session_id` to place `to` of the fleet's order. `None` when it
+    /// is not pinned; else the place in its own machine's pin list that goes with it, when that
+    /// changes too.
+    pub fn move_pin(&self, session_id: &str, to: u32) -> anyhow::Result<Option<Option<u32>>> {
+        self.change_pin_order(|order, rows| {
+            pin_order::move_to(order, rows, session_id, to as usize)
+                .map(|m| (m.order, m.on_machine))
+        })
+    }
+
+    /// `session_id` was pinned or unpinned: pinned next, it goes last, as in Claude Code.
+    pub fn forget_pin_place(&self, session_id: &str) -> anyhow::Result<()> {
+        self.change_pin_order(|order, _| {
+            let mut order = order.to_vec();
+            let i = order.iter().position(|id| id == session_id)?;
+            order.remove(i);
+            Some((order, ()))
+        })
+        .map(drop)
     }
 
     /// Tag `session_id` automated, or (`None`) untag it, and show it to every view.

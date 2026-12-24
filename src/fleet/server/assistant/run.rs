@@ -8131,6 +8131,7 @@ mod tests {
             snap.server_capabilities,
             [
                 "automated",
+                "pin_order",
                 "profiles",
                 "tunnel",
                 "weights",
