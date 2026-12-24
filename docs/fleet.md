@@ -2283,9 +2283,9 @@ daily_summary_cap = 20
 | `default_care` | `"normal"` | care of every project and session that has no setting of its own |
 | `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
 | `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing) |
-| `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile) |
-| `daily_judge_cap` | `100` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged once the budget returns |
-| `daily_summary_cap` | `60` | project summaries per profile per day (UTC; the count survives a server restart), apart from `daily_judge_cap` and inside the same `allowance`. When it is used up, a project keeps its last lines, grey and dated for up to a day, then shows without them. `0`: none |
+| `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile), over all its runs on every machine. This is the real limit; the daily caps below only stop a runaway. A profile on its own account has no allowance, only the caps: set lower ones there if they matter |
+| `daily_judge_cap` | `500` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged as soon as the budget returns |
+| `daily_summary_cap` | `200` | project summaries per profile per day (UTC; the count survives a server restart), apart from `daily_judge_cap` and inside the same `allowance`. When it is used up, a project keeps its last lines, grey and dated for up to a day, then shows without them. `0`: none |
 | `routine_model` | `"sonnet"` | model for routine stalls and project summaries; care `strict` uses the profile's default model instead |
 | `judge_timeout` | `"10m"` | longest a judge run may take |
 | `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |

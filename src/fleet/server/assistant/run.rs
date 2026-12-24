@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 use tokio::task::{Id, JoinError, JoinSet};
 
 use super::act::{self, Action};
+use super::budget::Allowance;
 use super::grounds::Unfound;
 use super::levels::{self, Suggestion};
 use super::stall::{self, Gate};
@@ -287,6 +288,9 @@ enum End {
     Settled,
     /// Look again at this stall after the wait.
     Retry(Duration),
+    /// The budget is paused: held meanwhile, and looked at again once it returns
+    /// ([`Supervisor::budget_back`]).
+    Unpaid,
     /// The stall moved on under the judge: look again on the next pass.
     Again,
     /// No stall after all (its items were closed).
@@ -317,6 +321,8 @@ pub(crate) struct Supervisor {
     /// When this loop started (Unix ms), and the stalls it looked at again for a brief.
     started_at: u64,
     rebriefed: HashSet<String>,
+    /// Sessions whose stall waits for its profile's budget.
+    unpaid: HashSet<String>,
     /// When an item was last read again for its facts ([`Supervisor::without_facts`]).
     faced: Option<Instant>,
     last_daily: Option<Instant>,
@@ -338,6 +344,7 @@ impl Supervisor {
             levels: HashMap::new(),
             started_at: now_ms(),
             rebriefed: HashSet::new(),
+            unpaid: HashSet::new(),
             faced: None,
             last_daily: None,
             summaries: Summaries::default(),
@@ -350,7 +357,7 @@ impl Supervisor {
         let Some(survey) = self.survey(state).await else {
             return;
         };
-        {
+        let paid = {
             // Every profile seen has a budget before the refresh, so the pool's figures reach
             // the first judge runs after a start.
             let mut budgets = self.a.budgets.lock().await;
@@ -358,7 +365,12 @@ impl Supervisor {
                 budgets.for_profile(&row.policy);
             }
             budgets.refresh(state.pool.get()).await;
-        }
+            let today = OffsetDateTime::now_utc();
+            let ok = |r: &&Row| budgets.for_profile(&r.policy).check(today) == Allowance::Ok;
+            let paid = survey.rows.iter().filter(ok);
+            paid.map(|r| r.session.info.session_id.clone()).collect()
+        };
+        self.budget_back(&paid);
         self.sync_push_claims(&survey);
         self.look_again(&survey).await;
         self.overdue(state, &survey).await;
@@ -492,6 +504,7 @@ impl Supervisor {
         }
         self.done.retain(|k, _| present.contains(k));
         self.scanned.retain(|k, _| present.contains(k));
+        self.unpaid.retain(|k| present.contains(k));
         self.levels.retain(|k, _| present.contains(k));
         self.a.retain_sessions(&present);
         if self
@@ -505,6 +518,20 @@ impl Supervisor {
         self.summaries
             .pass(state, &self.a, &survey, &self.busy)
             .await;
+    }
+
+    /// The stalls held while the budget was paused are looked at again, for the sessions that are
+    /// `paid` for now: a working session's question too, without waiting for its next scan.
+    fn budget_back(&mut self, paid: &HashSet<String>) {
+        let (done, scanned) = (&mut self.done, &mut self.scanned);
+        self.unpaid.retain(|sid| {
+            let back = paid.contains(sid);
+            if back {
+                done.remove(sid);
+                scanned.remove(sid);
+            }
+            !back
+        });
     }
 
     /// A session whose level went up since the last pass, to one that judges, has its open
@@ -832,6 +859,7 @@ impl Supervisor {
             return;
         };
         self.busy.remove(&sid);
+        self.unpaid.remove(&sid);
         // A job that ended with nothing held or sent lets go of the session's claim, so its
         // generic push is not kept waiting.
         if matches!(end, End::Settled | End::Cleared) {
@@ -849,6 +877,11 @@ impl Supervisor {
             }
             End::Retry(wait) => {
                 let retry_at = Some(Instant::now() + wait);
+                self.done.insert(sid, Done { key, retry_at });
+            }
+            End::Unpaid => {
+                self.unpaid.insert(sid.clone());
+                let retry_at = Some(Instant::now() + BUDGET_RETRY);
                 self.done.insert(sid, Done { key, retry_at });
             }
             End::Again => {
@@ -1313,7 +1346,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
             tracing::info!(session = job.sid(), why = %why, "assistant: budget paused");
             rec.held_for_now(&format!("couldn't judge: {why}"), job.level, job.care)
                 .await;
-            return End::Retry(BUDGET_RETRY);
+            return End::Unpaid;
         }
         Err(Fail::Why(why)) => {
             tracing::info!(session = job.sid(), why = %why, "assistant: couldn't judge");
@@ -5947,6 +5980,65 @@ mod tests {
                 .unwrap()
                 .resolution,
             Some(Resolution::ResolvedWithoutYou)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_working_sessions_question_is_judged_as_soon_as_the_budget_returns() {
+        let d = tempfile::tempdir().unwrap();
+        // The next scan is an hour away.
+        let state = fleet_in(
+            d.path(),
+            AssistantCfg {
+                daily_judge_cap: 1,
+                buried_scan_every: Duration::from_secs(3600),
+                ..on()
+            },
+        );
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let works = session("s1", "default", "o/shop", SessionState::Working, None);
+        report_default(&state, vec![works]);
+        let hold = judged(verdict(Verdict::Hold, Confidence::High, None));
+        let f = fake(
+            &state,
+            "m1",
+            answers(&[ASK, "Meanwhile I fixed the UI."], hold),
+        );
+        let policy = a(&state).policy_for(&fleet_session(&state, "s1"), &state.snapshot());
+        let today = time::OffsetDateTime::now_utc();
+        let spend = |back: bool| {
+            let (state, policy) = (state.clone(), policy.clone());
+            async move {
+                let mut b = a(&state).budgets().lock().await;
+                let b = b.for_profile(&policy);
+                if back {
+                    b.refund(today)
+                } else {
+                    b.ran(today)
+                }
+            }
+        };
+        spend(false).await;
+        let mut sup = Supervisor::new(a(&state).clone());
+        for _ in 0..3 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!((f.peeks(), f.judges().len()), (1, 0));
+        assert_eq!(
+            open(&state)[0].reason,
+            "couldn't judge: daily run cap reached"
+        );
+        spend(true).await;
+        for _ in 0..3 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!((f.peeks(), f.judges().len()), (2, 1), "once");
+        let items = open(&state);
+        assert_eq!((items.len(), items[0].stall), (1, StallKind::BuriedAsk));
+        assert!(
+            !items[0].reason.contains("couldn't judge"),
+            "{}",
+            items[0].reason
         );
     }
 

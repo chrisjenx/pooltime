@@ -2,7 +2,7 @@
 //!
 //! Every profile has a daily cap on runs, and another on summaries: neither uses up
 //! the other's. The pooled profile also has an allowance: a share of the pool's 7-day usage the
-//! assistant's own runs (the pool attributes them to the project named [`WORK_DIR_NAME`]) may
+//! assistant's own runs (the pool attributes them to projects named [`WORK_DIR_NAME`], one for each work folder) may
 //! use, and it pauses while the pool's capacity is low. A profile on its own account has the cap
 //! only: pool figures are never applied to it.
 
@@ -16,6 +16,7 @@ use serde_json::Value;
 use time::{Date, OffsetDateTime, UtcOffset};
 use tower::ServiceExt;
 
+use crate::analytics::projects::is_named;
 use crate::config::{AssistantCfg, ProfilePolicy};
 use crate::fleet::agent::judge::WORK_DIR_NAME;
 use crate::fleet::server::Pool;
@@ -187,7 +188,8 @@ impl Budget {
     }
 
     /// Take the assistant's share from an analytics `projects` answer. A document with no
-    /// `projects` array leaves the last value; one without the assistant's line means 0.
+    /// `projects` array leaves the last value; one without a line of the assistant's means 0.
+    /// Every machine and profile has a work folder of its own, and each is a line.
     pub fn from_projects(&mut self, doc: &Value) {
         let Some(lines) = doc["projects"].as_array() else {
             return;
@@ -195,9 +197,12 @@ impl Budget {
         self.used_share = Some(
             lines
                 .iter()
-                .find(|l| l["project"].as_str() == Some(WORK_DIR_NAME))
-                .and_then(|l| l["share"].as_f64())
-                .unwrap_or(0.0),
+                .filter(|l| {
+                    let of = |k: &str| l[k].as_str().unwrap_or_default();
+                    is_named(of("project"), of("key"), WORK_DIR_NAME)
+                })
+                .filter_map(|l| l["share"].as_f64())
+                .sum(),
         );
     }
 
@@ -629,6 +634,41 @@ mod tests {
         let mut b = Budget::new(0.15, 100);
         b.from_projects(&projects(0.2));
         assert_eq!(b.view("acct-a", now()).used_share, Some(0.2));
+    }
+
+    /// The document as analytics writes it, for work folders on two machines and a project of the
+    /// owner's whose name starts alike.
+    #[test]
+    fn every_work_folder_counts_and_a_like_name_does_not() {
+        use crate::analytics::projects::{compute, Range};
+        use crate::store::projects::UsageRow;
+        let row = |project: &str, hash: &str, tokens: i64| UsageRow {
+            ts: 1_000,
+            input_tokens: tokens,
+            project: Some(project.into()),
+            path_hash: Some(hash.into()),
+            ..UsageRow::default()
+        };
+        let share = |rows: &[UsageRow]| {
+            let report = compute(rows, &BTreeMap::new(), Range::Week, 2_000);
+            let mut b = Budget::new(0.15, 100);
+            b.from_projects(&serde_json::to_value(report).unwrap());
+            (b.used_share.unwrap(), paused(&b.check(now())))
+        };
+        let like = format!("{WORK_DIR_NAME} (notes)");
+        let (used, over) = share(&[
+            row(WORK_DIR_NAME, "5ed7aa", 10),
+            row(WORK_DIR_NAME, "3ee8bb", 15),
+            row(&like, "9999cc", 50),
+            row("shop-app", "1234dd", 25),
+        ]);
+        assert!((used - 0.25).abs() < 1e-9 && over, "{used}");
+        let one = share(&[
+            row(WORK_DIR_NAME, "5ed7aa", 10),
+            row("shop-app", "1234dd", 90),
+        ]);
+        assert_eq!(one, (0.1, false));
+        assert_eq!(share(&[row(&like, "9999cc", 50)]), (0.0, false));
     }
 
     #[test]
