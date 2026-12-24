@@ -505,6 +505,33 @@ fn a_handed_down_socket_has_the_same_name_and_another_has_not() {
     }
 }
 
+/// A profile that listed nothing for a while, then only some of its sessions: the others have
+/// not been gone for that while.
+#[test]
+fn the_wait_starts_over_when_a_session_may_be_here_after_all() {
+    let mut o = Owners::default();
+    let t0 = Instant::now();
+    let mut mark = |ours: bool, at: Duration| {
+        let mut u = Usage {
+            groups: vec![UsageGroup {
+                kind: "emulator".into(),
+                session: Some("s".into()),
+                ..UsageGroup::default()
+            }],
+            ..Usage::default()
+        };
+        o.mark(&mut u, &HashMap::new(), &[], true, |_| ours, t0 + at);
+        (
+            u.groups[0].left_behind,
+            o.missing_for(MISSING_FOR, t0 + at).count(),
+        )
+    };
+    mark(false, Duration::ZERO);
+    mark(false, MISSING_FOR * 6);
+    assert_eq!(mark(true, MISSING_FOR * 6), (false, 0));
+    assert_eq!(mark(true, MISSING_FOR * 7), (true, 1));
+}
+
 /// The real probes: this test's own processor time is seen, in the right unit.
 #[test]
 fn this_process_is_measured() {

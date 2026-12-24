@@ -522,11 +522,15 @@ impl Owners {
                 self.missing.remove(id);
                 continue;
             }
+            // Without a break: one that may be somebody's after all starts over.
+            if !ours(id) {
+                self.missing.insert(id.clone(), now);
+                continue;
+            }
             let since = *self.missing.entry(id.clone()).or_insert(now);
             g.left_behind = now.duration_since(since) >= MISSING_FOR
                 && !g.attached
-                && DISPOSABLE.contains(&g.kind.as_str())
-                && ours(id);
+                && DISPOSABLE.contains(&g.kind.as_str());
         }
         self.missing.retain(|id, _| seen.contains(id));
     }
@@ -544,7 +548,7 @@ impl Owners {
 
 /// Whether session `id`, which isn't listed, is one of `profile_dirs`' and really over. A session
 /// gets a new id from `/clear`, a resume or a compaction, and what it started before carries the
-/// old one: with an unfinished session of the same folder (`here`: id and working folder), it
+/// old one: with a session of the same folder that isn't over (`here`: id and working folder), it
 /// may be that one's.
 pub fn abandoned(profile_dirs: &[PathBuf], id: &str, here: &[(&str, &str)]) -> bool {
     use super::cleanup::live::{project_dir_name, MAX_PROJECT_DIR};
