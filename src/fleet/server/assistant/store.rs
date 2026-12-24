@@ -192,6 +192,10 @@ pub struct Item {
     /// When the session wrote that message (Unix ms), where its machine says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_at: Option<u64>,
+    /// It is about a question in the session's own text, which stands however the session goes on
+    /// until the owner writes or it asks another.
+    #[serde(skip)]
+    pub in_text: bool,
 }
 
 impl Item {
@@ -396,7 +400,7 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask, looks, question_at";
+    judged_at, ask, looks, question_at, in_text";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
@@ -501,6 +505,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
         question_at: row.get::<_, Option<i64>>(34)?.map(|v| v as u64),
+        in_text: row.get(35)?,
     })
 }
 
@@ -681,6 +686,7 @@ impl AssistantStore {
             ("ask", "TEXT"),
             ("looks", "TEXT"),
             ("question_at", "INTEGER"),
+            ("in_text", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -775,7 +781,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -819,6 +825,7 @@ impl AssistantStore {
                     .then(|| serde_json::to_string(&item.looks))
                     .transpose()?,
                 item.question_at.map(|v| v as i64),
+                item.in_text,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -2025,6 +2032,7 @@ pub(crate) mod tests {
             ask: None,
             looks: vec![],
             question_at: None,
+            in_text: false,
         }
     }
 

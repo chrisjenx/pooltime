@@ -592,7 +592,7 @@ async fn live_peek(
         tracing::debug!(item = item.id, "assistant: live question unavailable");
         return None;
     };
-    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+    if !stall::still_at(&s, &peek, item.stall, &item.fingerprint) {
         tracing::debug!(
             item = item.id,
             "assistant: session moved on; no live question"
@@ -638,7 +638,7 @@ async fn answer(
     if !req.force {
         let fresh = peek_session(&state, &item.session_id)
             .await
-            .map(|(s, p)| stall::fingerprint_for(&s, &p, item.stall) == item.fingerprint);
+            .map(|(s, p)| stall::still_at(&s, &p, item.stall, &item.fingerprint));
         match fresh {
             Some(true) => {}
             Some(false) => {
@@ -829,7 +829,7 @@ async fn ask_session(
         ));
     };
     let typed = owner_typed_at(&a, &item.session_id, peek.last_user_at).await;
-    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+    if !stall::still_at(&s, &peek, item.stall, &item.fingerprint) {
         return Err(not_asked(Refusal::MovedOn, "the session has moved on"));
     }
     // Woken by work of its own, with nothing said since. It is no dialog, and it will stop again.
@@ -979,7 +979,7 @@ pub(super) async fn before_owner_reply(
         return None;
     };
     let (s, peek) = peeked?;
-    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+    if !stall::still_at(&s, &peek, item.stall, &item.fingerprint) {
         tracing::debug!(
             item = item.id,
             "assistant: owner reply after the session moved on"
@@ -2259,6 +2259,7 @@ mod tests {
             ask: None,
             looks: vec![],
             question_at: None,
+            in_text: false,
         }
     }
 

@@ -1137,7 +1137,7 @@ fn asked_of(peek: &Peek, stall: StallKind) -> (Option<String>, Option<String>, V
     if stall != StallKind::BuriedAsk {
         return (question_text(peek), None, said);
     }
-    let asks = asking_message(peek, stall).map(|(m, _)| m.to_owned());
+    let asks = asking_message(None, peek, stall).map(|(m, _)| m.to_owned());
     for m in said.iter_mut().filter(|m| Some(&**m) == asks.as_ref()) {
         *m = ASK_STOOD_HERE.to_owned();
     }

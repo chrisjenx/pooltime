@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use pooltime_plugin::{Peek, ToolStatus};
 use sha2::{Digest, Sha256};
 
-use super::closing::closing_ask;
+use super::closing::{closing_ask, is_reminder};
 use crate::fleet::ask::{Askable, Refusal};
 use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, StallKind};
 use crate::fleet::server::push::watch::needs_input;
@@ -289,8 +289,15 @@ pub fn buried_questions(peek: &Peek) -> Vec<String> {
 
 /// The message a stall of `kind` is about and when it was written: the one that asks for a
 /// buried ask, else the session's last.
-pub fn asking_message(peek: &Peek, kind: StallKind) -> Option<(&str, Option<u64>)> {
+pub fn asking_message<'a>(
+    s: Option<&FleetSession>,
+    peek: &'a Peek,
+    kind: StallKind,
+) -> Option<(&'a str, Option<u64>)> {
     let last = || Some((peek.said.last()?.as_str(), peek.said_at));
+    if kind == StallKind::Question {
+        return s.and_then(|s| standing(s, peek)).or_else(last);
+    }
     if kind != StallKind::BuriedAsk {
         return last();
     }
@@ -303,11 +310,56 @@ pub fn asking_message(peek: &Peek, kind: StallKind) -> Option<(&str, Option<u64>
     }
 }
 
-/// What a finished session's last message asks the owner at its end ([`closing_ask`]).
+/// What a finished session asks the owner at its end ([`closing_ask`]): where that only says again
+/// that it waits, the question it waits on.
 pub fn closing_question(s: &FleetSession, peek: &Peek) -> Option<String> {
-    (s.info.state == SessionState::Done)
-        .then(|| last_text(peek).and_then(closing_ask))
-        .flatten()
+    if s.info.state != SessionState::Done {
+        return None;
+    }
+    closing_ask(standing(s, peek)?.0).or_else(|| question_of(standing(s, peek)?.0))
+}
+
+/// The question in one message that makes it the same question wherever the session goes on to:
+/// the last one put to the owner, else what it closes on.
+fn question_of(message: &str) -> Option<String> {
+    let mut asked = owner_questions(std::slice::from_ref(&message.to_owned()));
+    asked.pop().or_else(|| closing_ask(message))
+}
+
+/// The message with the question the session stands on, and when it was written, where that is a
+/// question in its text and no dialog or permission prompt.
+fn standing<'a>(s: &FleetSession, peek: &'a Peek) -> Option<(&'a str, Option<u64>)> {
+    let last = (last_text(peek)?, peek.said_at);
+    match s.info.state {
+        SessionState::Done if is_reminder(&closing_ask(last.0)?) => {
+            Some(waited_on(peek).unwrap_or(last))
+        }
+        SessionState::Done => Some(last),
+        SessionState::Working if activity_kind(s) == Some(ActivityKind::Idle) => {
+            ends_on_offer(last.0).then_some(last)
+        }
+        SessionState::Blocked => {
+            let needs = s.info.needs.as_deref().unwrap_or_default();
+            let dialog = peek.question.is_some()
+                || is_permission(Some(needs))
+                || needs.trim_start().starts_with("answer:");
+            let (said, needs) = (words(last.0), words(needs));
+            let same = needs.is_empty() || has_cue(&said, &[needs.as_str()]);
+            (!dialog && same && question_of(last.0).is_some()).then_some(last)
+        }
+        _ => None,
+    }
+}
+
+/// The question an earlier message asked, for a session that only says that it waits.
+fn waited_on(peek: &Peek) -> Option<(&str, Option<u64>)> {
+    let earlier = peek.said.split_last()?.1;
+    let asks = |m: &&String| question_of(m).is_some_and(|q| !is_reminder(&q));
+    let kept = peek.asks.as_ref().map(|m| (m.text.as_str(), m.at));
+    match earlier.iter().rfind(asks) {
+        Some(m) => Some((m, kept.filter(|k| k.0 == m).and_then(|k| k.1))),
+        None => kept.filter(|k| Some(k.0) != peek.said.last().map(String::as_str)),
+    }
 }
 
 /// What a look at a stopped session says it still asks the owner, from the judge's own words
@@ -373,17 +425,56 @@ pub fn fingerprint(s: &FleetSession, peek: &Peek) -> String {
     hex::encode(h.finalize())
 }
 
-/// [`fingerprint`] for a stall of `kind`. A buried ask is the question itself: the session id,
-/// the latest question it put to the owner and when the owner last wrote, so a working session
-/// that keeps talking is still the same stall while that question stands.
+/// [`fingerprint`] for a stall of `kind`. A question in the session's own text is the question
+/// itself: the session id, its words and when the owner last wrote. So it is one stall while it
+/// stands, whether the session works on, finishes on it, says again that it waits or is woken.
 pub fn fingerprint_for(s: &FleetSession, peek: &Peek, kind: StallKind) -> String {
-    if kind != StallKind::BuriedAsk {
-        return fingerprint(s, peek);
+    match kind {
+        StallKind::BuriedAsk => {
+            question_print(&s.info.session_id, peek, buried_questions(peek).pop())
+        }
+        StallKind::Question | StallKind::Offer => {
+            let asked = standing(s, peek).and_then(|(m, _)| question_of(m));
+            match asked {
+                Some(q) => question_print(&s.info.session_id, peek, Some(q)),
+                None => fingerprint(s, peek),
+            }
+        }
+        _ => fingerprint(s, peek),
     }
+}
+
+/// Whether a stall of `kind` with this fingerprint is where the session stands now: also one
+/// filed before a question was its own fingerprint, and a question it works on from.
+pub fn still_at(s: &FleetSession, peek: &Peek, kind: StallKind, print: &str) -> bool {
+    fingerprint_for(s, peek, kind) == print
+        || fingerprint(s, peek) == print
+        || (goes_on(s) && asked_at_place(s, peek, print).is_some())
+}
+
+/// A session that may go on from a question of its own: at work, or with a wake-up to come.
+pub fn goes_on(s: &FleetSession) -> bool {
+    s.info.state == SessionState::Working
+        || (s.info.state == SessionState::Done && activity_kind(s) == Some(ActivityKind::Scheduled))
+}
+
+/// Where in `said` the newest message stands that asks the question with this fingerprint: 0 for
+/// one from before all of them, else its place counted from 1.
+pub fn asked_at_place(s: &FleetSession, peek: &Peek, print: &str) -> Option<usize> {
+    let is = |m: &str| {
+        question_of(m).is_some_and(|q| question_print(&s.info.session_id, peek, Some(q)) == print)
+    };
+    let place = peek.said.iter().rposition(|m| is(m)).map(|n| n + 1);
+    place.or_else(|| peek.asks.as_ref().filter(|m| is(&m.text)).map(|_| 0))
+}
+
+/// The fingerprint of a question in the session's text, since the owner last wrote. One asked
+/// again after the assistant asked for what it lacked is another.
+fn question_print(sid: &str, peek: &Peek, question: Option<String>) -> String {
     let mut h = Sha256::new();
     h.update(b"buried_ask\0");
-    put_str(&mut h, &s.info.session_id);
-    match buried_questions(peek).last() {
+    put_str(&mut h, sid);
+    match &question {
         Some(q) => {
             h.update([1]);
             put_str(&mut h, q);
@@ -396,6 +487,10 @@ pub fn fingerprint_for(s: &FleetSession, peek: &Peek, kind: StallKind) -> String
             h.update(at.to_le_bytes());
         }
         None => h.update([0]),
+    }
+    if let Some(at) = peek.asked_at {
+        h.update([2]);
+        h.update(at.to_le_bytes());
     }
     hex::encode(h.finalize())
 }

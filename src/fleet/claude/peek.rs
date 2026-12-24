@@ -23,7 +23,7 @@ const TAIL_BYTES: u64 = 2_000_000;
 pub const DEFAULT_TOOLS: usize = 12;
 pub const MAX_TOOLS: usize = 50;
 /// Messages kept in `said` (the newest).
-const MAX_SAID: usize = 20;
+pub(crate) const MAX_SAID: usize = 20;
 const MAX_TEXT: usize = 20_000;
 const MAX_IMAGES: usize = 8;
 

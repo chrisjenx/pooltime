@@ -9,21 +9,13 @@ use super::stall::{has_cue, is_question, starts_with_cue, words, ANSWER_LEADS};
 
 /// A question that starts like this asks for a decision, also when a sentence follows it.
 const DECISION_LEADS: &[&str] = &[
-    "are",
-    "is",
     "should",
     "shall",
-    "can",
-    "could",
     "would",
     "may",
     "want me",
     "do you",
     "do we",
-    "do these",
-    "do they look",
-    "does this",
-    "does that",
     "which",
     "ok",
     "okay",
@@ -42,6 +34,33 @@ const DECISION_LEADS: &[&str] = &[
     "merge",
     "ship",
     "keep",
+];
+/// One that starts like this does when it also says one of [`VERDICTS`]: "is the build green?" is
+/// as often answered by the next sentence.
+const CHECK_LEADS: &[&str] = &["are", "is", "can", "could", "do", "does"];
+const VERDICTS: &[&str] = &[
+    "ok",
+    "okay",
+    "good",
+    "fine",
+    "right",
+    "happy",
+    "enough",
+    "acceptable",
+    "alright",
+    "better",
+    "look",
+    "sound",
+    "go",
+    "merge",
+    "ship",
+    "stay",
+    "keep",
+    "drop",
+    "want",
+    "prefer",
+    "instead",
+    "like this",
 ];
 /// Any other question (why, what, how, "the result?") is usually answered by the sentence that
 /// follows it, unless it says one of these.
@@ -140,11 +159,31 @@ const REQUEST_CUES: &[&str] = &[
     "waits on you",
     "waits on your",
     "awaiting your",
-    "ready for you to",
+    "ready for you to review",
+    "ready for you to check",
+    "ready for you to look",
+    "ready for you to try",
+    "ready for you to test",
+    "ready for you to approve",
+    "ready for you to merge",
+    "ready for you to decide",
+    "ready for you to pick",
     "over to you",
     "up to you",
     "your call",
-    "your turn",
+    "need a decision",
+    "need an answer",
+    "needs a decision",
+    "needs an answer",
+    "decision from you",
+    "answer from you",
+    "input from you",
+    "blocked on you",
+    "can't continue without",
+    "cannot continue without",
+    "can't go on without",
+    "can't proceed without",
+    "cannot proceed without",
     "until you say",
     "until you approve",
     "until you confirm",
@@ -174,7 +213,27 @@ const NOT_NEEDED: &[&str] = &[
     "for details",
     "for the details",
 ];
-/// "please" and one of these.
+/// A sentence that starts with "your" ("Your approval ...") and says one of these.
+const YOURS_NEEDED: &[&str] = &["is needed", "are needed", "is required"];
+/// A sentence that only starts like a request says one of these when it tells what is there
+/// ("Reply with images works now.").
+const TOLD: &[&str] = &[
+    "works now",
+    "work now",
+    "now works",
+    "now work",
+    "works again",
+    "is live",
+    "are live",
+    "is fixed",
+    "are fixed",
+    "is in place",
+    "was added",
+    "were added",
+];
+/// A clause that starts with "please" and none of these after it is a request.
+const PLEASE_NOT: &[&str] = &["note", "see", "find", "be", "don't", "ignore", "enjoy"];
+/// "please" and one of these, anywhere.
 const PLEASE_VERBS: &[&str] = &[
     "reply", "respond", "answer", "choose", "pick", "select", "confirm", "approve", "decide",
     "review", "check", "look", "tell", "say", "test", "try", "verify", "merge", "open", "sign",
@@ -264,7 +323,43 @@ const DECIDE_LEADS: &[&str] = &[
     "have a look",
 ];
 /// A clause that is only this is a request too ("Approve, or tell me what to change").
-const DECIDE_WORDS: &[&str] = &["approve", "confirm", "choose", "pick", "reply", "decide"];
+const DECIDE_WORDS: &[&str] = &[
+    "approve",
+    "confirm",
+    "choose",
+    "pick",
+    "reply",
+    "decide",
+    "your turn",
+    "it's your turn",
+];
+/// A sentence that ends like this only says again that an earlier question waits.
+const REMINDERS: &[&str] = &[
+    "waiting for you",
+    "waiting on you",
+    "waiting for your answer",
+    "waiting on your answer",
+    "waiting for your reply",
+    "waiting on your reply",
+    "waiting for your response",
+    "waiting for your decision",
+    "waiting on your decision",
+    "waiting for your call",
+    "waiting for your input",
+    "waiting on your input",
+    "awaiting your answer",
+    "awaiting your reply",
+    "awaiting your decision",
+    "awaiting your input",
+    "need your answer",
+    "need your decision",
+    "need your reply",
+    "need your input",
+];
+/// The most a paragraph after the one that asks may have, in bytes, and how many there may be: a
+/// line on a pull request, a footer.
+const ASIDE_BYTES: usize = 160;
+const ASIDES: usize = 2;
 /// What the clause of a request or question may start with.
 const LEAD_INS: &[&str] = &[
     "and",
@@ -284,15 +379,73 @@ const LEAD_INS: &[&str] = &[
 
 /// What the closing part of `text`, a session's last message, asks the owner, in its own words:
 /// from the first sentence that asks to the last. `None` when it asks nothing. The closing part is
-/// the last paragraph, with the one before it when the last is only a list, a table or links.
-/// Code blocks, quoted lines and headings are not read.
+/// the last paragraph, with the one before it when the last is only a list, a table or links, or
+/// is short and asks nothing itself. Code blocks, quoted lines and headings are not read.
 pub fn closing_ask(text: &str) -> Option<String> {
-    let said = sentences(text);
-    let asks = |i: &usize| said[*i].requests() || (said[*i].question && stays_open(&said, *i));
-    let first = (0..said.len()).find(asks)?;
-    let last = (first..said.len()).rfind(asks)?;
-    let raw: Vec<&str> = said[first..=last].iter().map(|s| s.raw).collect();
-    Some(raw.join(" "))
+    let blocks = blocks(text);
+    if blocks.is_empty() {
+        return None;
+    }
+    let attached = |line: &&str| {
+        list_item(line).is_some() || line.starts_with(['|', '[', '!']) || line.starts_with("http")
+    };
+    let mut from = blocks
+        .iter()
+        .rposition(|b| !b.iter().all(attached))
+        .unwrap_or(0);
+    for _ in 0..=ASIDES {
+        let said = sentences(blocks.get(from..)?);
+        let asks = asking(&said);
+        if let (Some(first), Some(last)) = (asks.first(), asks.last()) {
+            let raw: Vec<&str> = said[*first..=*last].iter().map(|s| s.raw).collect();
+            return Some(raw.join(" "));
+        }
+        let size: usize = blocks[from].iter().map(|l| l.len()).sum();
+        if from == 0 || size > ASIDE_BYTES {
+            return None;
+        }
+        from -= 1;
+    }
+    None
+}
+
+/// Whether what a message asks ([`closing_ask`]) only says again that an earlier question waits
+/// ("Still waiting for your answer.").
+pub fn is_reminder(asks: &str) -> bool {
+    let w = words(asks);
+    let w = [" on this", " on that", " here", " above", " still"]
+        .iter()
+        .fold(w.as_str(), |w, end| w.strip_suffix(end).unwrap_or(w));
+    !is_asked(asks)
+        && REMINDERS.iter().any(|r| {
+            w.strip_suffix(r)
+                .is_some_and(|b| b.is_empty() || b.ends_with(' '))
+        })
+}
+
+/// Which of `said` ask the owner something. One pass from the end, however many there are.
+fn asking(said: &[Sentence]) -> Vec<usize> {
+    let mut asks = Vec::new();
+    // The next sentence that only tells, and whether any after it answers.
+    let mut told: Option<&Sentence> = None;
+    let mut answered = false;
+    for (i, s) in said.iter().enumerate().rev() {
+        let requests = s.requests();
+        if requests || (s.question && !answered && s.stays_open(told)) {
+            asks.push(i);
+        }
+        answered |= starts_with_cue(&s.words, ANSWER_LEADS);
+        if !requests && !s.question {
+            told = Some(s);
+        }
+    }
+    asks.reverse();
+    asks
+}
+
+/// Ends in a question mark, of either width.
+fn is_asked(text: &str) -> bool {
+    is_question(text) || text.trim_end_matches(['"', ')', '*', '_']).ends_with('？')
 }
 
 /// A sentence of the closing part.
@@ -327,7 +480,7 @@ impl<'a> Sentence<'a> {
                 .split([',', ';', ':', '(', '\u{2013}', '\u{2014}'])
                 .map(clause)
                 .collect(),
-            question: is_question(masked),
+            question: is_asked(masked),
             item,
         }
     }
@@ -339,15 +492,37 @@ impl<'a> Sentence<'a> {
             return false;
         }
         let all: Vec<&str> = w.split(' ').collect();
+        let please = |c: &String| {
+            c.strip_prefix("please ")
+                .is_some_and(|r| !starts_with_cue(r, PLEASE_NOT))
+        };
         has_cue(w, REQUEST_CUES)
+            || (w.starts_with("your ") && has_cue(w, YOURS_NEEDED))
+            || self.clauses.iter().any(please)
             || all
                 .windows(2)
                 .any(|p| p[0] == "please" && PLEASE_VERBS.contains(&p[1]))
-            || self.clauses.iter().any(|c| {
-                starts_with_cue(c, REPLY_LEADS)
-                    || (!self.item
-                        && (starts_with_cue(c, DECIDE_LEADS) || DECIDE_WORDS.contains(&c.as_str())))
-            })
+            || (!has_cue(w, TOLD)
+                && self.clauses.iter().any(|c| {
+                    starts_with_cue(c, REPLY_LEADS)
+                        || (!self.item
+                            && (starts_with_cue(c, DECIDE_LEADS)
+                                || DECIDE_WORDS.contains(&c.as_str())))
+                }))
+    }
+
+    /// The question is left to the owner by `next`, the first sentence after it that only tells.
+    fn stays_open(&self, next: Option<&Sentence>) -> bool {
+        if has_cue(&self.words, COURTESY_QUESTIONS) || self.words == "questions" {
+            return false;
+        }
+        let Some(next) = next else { return true };
+        !next.settles()
+            && (has_cue(&self.words, DECISION_CUES)
+                || self.clauses.iter().any(|c| {
+                    starts_with_cue(c, DECISION_LEADS)
+                        || (starts_with_cue(c, CHECK_LEADS) && has_cue(c, VERDICTS))
+                }))
     }
 
     /// It answers the question before it.
@@ -360,25 +535,9 @@ impl<'a> Sentence<'a> {
     }
 }
 
-/// Whether the question `said[i]` is left to the owner: nothing after it answers it.
-fn stays_open(said: &[Sentence], i: usize) -> bool {
-    let q = &said[i];
-    if has_cue(&q.words, COURTESY_QUESTIONS) || q.words == "questions" {
-        return false;
-    }
-    let later = &said[i + 1..];
-    let Some(next) = later.iter().find(|s| !s.question && !s.requests()) else {
-        return true;
-    };
-    let answered = |s: &Sentence| starts_with_cue(&s.words, ANSWER_LEADS);
-    if next.settles() || later.iter().any(answered) {
-        return false;
-    }
-    has_cue(&q.words, DECISION_CUES) || q.clauses.iter().any(|c| starts_with_cue(c, DECISION_LEADS))
-}
-
-/// The sentences of `text`'s closing part ([`closing_ask`]).
-fn sentences(text: &str) -> Vec<Sentence<'_>> {
+/// The paragraphs of `text`, by line: code blocks, quoted lines, headings and rules end one and
+/// are left out.
+fn blocks(text: &str) -> Vec<Vec<&str>> {
     let mut blocks: Vec<Vec<&str>> = vec![Vec::new()];
     let mut code = false;
     for line in text.lines().map(str::trim) {
@@ -392,15 +551,12 @@ fn sentences(text: &str) -> Vec<Sentence<'_>> {
         }
     }
     blocks.retain(|b| !b.is_empty());
-    let attached = |line: &&str| {
-        list_item(line).is_some() || line.starts_with(['|', '[', '!']) || line.starts_with("http")
-    };
-    let from = blocks
-        .iter()
-        .rposition(|b| !b.iter().all(attached))
-        .unwrap_or(0);
+    blocks
+}
+
+fn sentences<'a>(blocks: &[Vec<&'a str>]) -> Vec<Sentence<'a>> {
     let mut out = Vec::new();
-    for line in blocks.into_iter().skip(from).flatten() {
+    for line in blocks.iter().flatten().copied() {
         let (line, item) = list_item(line).map_or((line, false), |rest| (rest, true));
         let masked = without_quotes(line);
         let mut start = 0;
@@ -432,25 +588,29 @@ fn list_item(line: &str) -> Option<&str> {
 fn without_quotes(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    // No closing mark is left: not looked for again.
+    let mut open = false;
     while let Some(c) = rest.chars().next() {
         out.push(c);
         rest = &rest[c.len_utf8()..];
         let close = match c {
             '"' | '`' => c,
-            '\u{201c}' => '\u{201d}',
+            '\u{201c}' if !open => '\u{201d}',
             _ => continue,
         };
         if let Some(n) = rest.find(close) {
             out.push_str(&"q".repeat(n));
             out.push(close);
             rest = &rest[n + close.len_utf8()..];
+        } else {
+            open |= c == '\u{201c}';
         }
     }
     out
 }
 
 /// Where each sentence of `line` ends: after `.`, `!` or `?` and any closing marks, before a
-/// space; and at its end.
+/// space (the full-width marks need none); and at its end.
 fn sentence_ends(line: &str) -> Vec<usize> {
     let mut ends = Vec::new();
     for (i, _) in line.match_indices(['.', '!', '?']) {
@@ -460,7 +620,11 @@ fn sentence_ends(line: &str) -> Vec<usize> {
             ends.push(line.len() - after.len());
         }
     }
+    let wide = line.match_indices(['？', '。', '！']);
+    ends.extend(wide.map(|(i, m)| i + m.len()));
     ends.push(line.len());
+    ends.sort_unstable();
+    ends.dedup();
     ends
 }
 
@@ -553,6 +717,39 @@ mod tests {
                 "It needs your call on the price.",
             ),
             (
+                "Can this go out?\n\nPR: https://example.com/pull/12",
+                "Can this go out?",
+            ),
+            (
+                "Should the banner stay?\n\nNo changes were made yet.",
+                "Should the banner stay?",
+            ),
+            (
+                "Which one do you want?\n\n---\n_Drawn in 3 minutes._",
+                "Which one do you want?",
+            ),
+            (
+                "I need a decision from you on the price.",
+                "I need a decision from you on the price.",
+            ),
+            (
+                "Your approval is needed before I merge.",
+                "Your approval is needed before I merge.",
+            ),
+            (
+                "Blocked: I can't continue without the staging URL.",
+                "Blocked: I can't continue without the staging URL.",
+            ),
+            (
+                "Please add the key to Bitwarden.",
+                "Please add the key to Bitwarden.",
+            ),
+            ("完成了。可以合并吗？", "可以合并吗？"),
+            (
+                "Listo. \u{bf}Quieres que lo publique?",
+                "\u{bf}Quieres que lo publique?",
+            ),
+            (
                 "Run this, then tell me what it prints:\n\n```sh\nshop --check\n```",
                 "Run this, then tell me what it prints:",
             ),
@@ -574,6 +771,8 @@ mod tests {
             "Can the header stay? I kept it.",
             "Should it be cached? Because the page is slow, it is.",
             "Is the old key still used? Let me check.",
+            "Is the build green? All 40 checks passed.",
+            "Is it done? The last test passed.",
             // Quoted, or in code.
             "The dialog now asks \"Are you sure?\"",
             "The dialog asks \"Are you sure? This can't be undone.\" before it deletes.",
@@ -599,6 +798,11 @@ mod tests {
             "What it does:\n- Confirm the address before sign-in\n- Pick the nearest shop",
             "Look at `docs/shop.md` for details.",
             "The PR is up, ready for your review.",
+            "Reply with images works now.",
+            "Pick a plan: page is live.",
+            "Your turn timer now shows 30 s.",
+            "The change is live, ready for you to use.",
+            "Please note the new address.",
             "\"",
             "\u{201c}\u{e9}? \u{201d}? `",
             "",
@@ -608,9 +812,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_bare_reminder_is_one() {
+        for (text, is) in [
+            ("Still waiting for your answer.", true),
+            ("I still need your decision on this.", true),
+            ("Waiting on you.", true),
+            ("Waiting for your OK to merge #12.", false),
+            ("Do you want the blue one?", false),
+            ("I need your decision on the price.", false),
+        ] {
+            assert_eq!(is_reminder(text), is, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_message_is_read_in_no_time() {
+        for text in [
+            format!("{}b.", "a? ".repeat(20_000)),
+            "\u{201c}".repeat(20_000),
+            "a, ".repeat(20_000),
+        ] {
+            let start = std::time::Instant::now();
+            closing_ask(&text);
+            assert!(start.elapsed().as_millis() < 1500, "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
     fn cues_are_written_as_they_are_matched() {
         for list in [
             DECISION_LEADS,
+            CHECK_LEADS,
+            VERDICTS,
+            YOURS_NEEDED,
+            TOLD,
+            PLEASE_NOT,
+            REMINDERS,
             DECISION_CUES,
             SETTLED_LEADS,
             SETTLED,

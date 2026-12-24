@@ -4507,6 +4507,7 @@ mod tests {
             ask: None,
             looks: vec![],
             question_at: None,
+            in_text: false,
         }
     }
 
