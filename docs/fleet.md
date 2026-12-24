@@ -832,10 +832,14 @@ Opening and leaving are meant to feel like `claude agents`:
   prompt box (a dialog) is shown once it settles, or after 3 s if it keeps changing; a session
   that has drawn nothing usable after 8 s is shown as it is.
 - `Ctrl+V` in a session on another machine pastes the image on *your* clipboard, though Claude
-  Code there reads that machine's: the view copies the image over the shared connection into a
-  private folder of that machine's temp dir (`pooltime-pasted`) and pastes its path, which
-  Claude Code takes as `[Image #n]`. With no image on your clipboard the key goes to the session
-  as it is.
+  Code there reads that machine's: the view copies the image into a private folder of that
+  machine's temp dir (`pooltime-pasted`) and pastes its path, which Claude Code takes as
+  `[Image #n]`. The copy goes through the fleet server (`pooltime ssh`), so it works from any
+  network the view does; if that fails, straight to the machine's own ssh target. The bottom line
+  says while it is on its way, and why if it fails. Keys typed meanwhile reach the session after
+  the image; if it fails, up to the first `Enter`, so the prompt isn't sent without it. `Esc` or
+  `Ctrl+C` cancels it, and `Ctrl+]` still leaves at once. With no image on your clipboard the key goes to the
+  session as it is.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
   leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything
   typed in the prompt.
@@ -979,9 +983,14 @@ every machine, wherever each keeps it; a folder that isn't a repo's top folder i
   The list shows in the box under the reply. `Esc` hides it; a second `Esc` closes the box.
 - **Pin:** `Ctrl+T` pins in Claude Code's own pin list on the session's machine, so `claude agents`
   there shows the pin too. Pinned sessions list first.
-- **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour. Order is stored in Claude Code's own
-  files on each machine. Two pinned sessions on different machines can't swap: each machine keeps its
-  own pin order.
+- **Reorder:** `Shift+↑`/`↓` swaps a session with its neighbour, on any machine. No view keeps an
+  order of its own, so every view and the phone app show the same one. The order inside a group is
+  stored in Claude Code's own files on each machine. The order of pinned sessions is the fleet
+  server's (in `fleet.db`), as each machine's pin list knows only its own; a session keeps its place
+  when it moves or its machine is offline, and one pinned anew goes last (one unpinned
+  and pinned again in `claude agents` gets its old place back). The server keeps each
+  machine's own list in step, but a reorder made in `claude agents` there doesn't change the
+  fleet's order. With an older fleet server, pins on different machines can't swap.
 - **Remove:** `Ctrl+X` stops a running session; a second `Ctrl+X` within 1.5 s removes it
   (`claude stop`, then `claude rm`).
 
@@ -1002,7 +1011,10 @@ on a port of that session's own:
 
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
-the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
+the view's own machine). In an open session a plain click opens the link in your browser, a web address
+in the text too (one that ends at the edge, and so may go on in the next row, only as your
+terminal's own Cmd-click has it); a drag still selects, and every other click goes to the session.
+Your browser opens the file:
 images, HTML mocks, PDFs and text show in place.
 
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole

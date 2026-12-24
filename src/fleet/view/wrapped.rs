@@ -21,6 +21,9 @@ use super::links::{file_ref, is_stop, named_ext, starts_abs, starts_ref, Found, 
 /// What stands in for a cell no reference may use: no path holds it, and it is no blank.
 pub const FENCE: &str = "\0";
 
+/// The most columns Claude Code leaves free at the end of a full line (a tool's output).
+const WEB_MARGIN: u16 = 5;
+
 /// One row of a screen, cell by cell.
 #[derive(Default)]
 pub struct Row {
@@ -94,6 +97,61 @@ impl Row {
         }
         row.finish(cols, false);
         row
+    }
+
+    /// The web address in its text at column `col`. None when it may go on in the next row (it
+    /// ends near the edge of the screen, or of its table's column) or was cut short: half an
+    /// address opens the wrong page.
+    pub fn web_url_at(&self, col: u16) -> Option<&str> {
+        let at = |c: &Cell| (c.col..c.col + c.width).contains(&col);
+        let i = self.cells.iter().position(at)?;
+        let part = self.parts.iter().find(|p| (p.first..p.end).contains(&i))?;
+        let stop = |i: &usize| matches!(self.cell(*i), " " | FENCE | "<" | ">" | "\"" | "`");
+        if stop(&i) {
+            return None;
+        }
+        let from = (part.first..i)
+            .rev()
+            .find(stop)
+            .map_or(part.first, |s| s + 1);
+        let to = (i..part.end).find(stop).unwrap_or(part.end);
+        let word = self.slice(from, to);
+        let click = self.cells[i].byte - self.cells[from].byte;
+        // Each address in the word: `[https://a](https://b)`, `https://a,https://b`. One inside
+        // another (`https://a/?to=https://b`) is part of it.
+        let starts = |i: &usize| {
+            let rest = &word.as_bytes()[*i..];
+            (rest.starts_with(b"https://") || rest.starts_with(b"http://"))
+                && (*i == 0 || b"([{,;|'*_".contains(&word.as_bytes()[*i - 1]))
+        };
+        let start = (0..=click).rev().find(starts)?;
+        let end = (start + 1..word.len()).find(starts).unwrap_or(word.len());
+        let mut url = &word[start..end];
+        // The text around it goes on in the same word: `get('https://a').json()`, `[https://a](b)`.
+        let close = if word[..start].ends_with('\'') {
+            "'"
+        } else {
+            "]("
+        };
+        url = url.split_once(close).map_or(url, |(u, _)| u);
+        loop {
+            let cut = url.trim_end_matches(|c| ".,;:!?'*_[]({}|".contains(c));
+            // A `)` is the text's own unless the address opened it.
+            let cut = match cut.strip_suffix(')') {
+                Some(c) if cut.matches(')').count() > cut.matches('(').count() => c,
+                _ => cut,
+            };
+            if cut.len() == url.len() {
+                break;
+            }
+            url = cut;
+        }
+        let last = self.cells[to - 1];
+        let whole = last.col + last.width + WEB_MARGIN < part.right && !url.contains('…');
+        let named = url
+            .split_once("://")
+            .is_some_and(|(_, host)| !host.is_empty());
+        (whole && named && click < start + url.len()).then_some(url)
     }
 
     fn width(&self) -> u16 {

@@ -707,7 +707,9 @@ pub struct SessionInfo {
     /// Unix milliseconds the session was created (survives respawns, unlike `started_at`).
     pub created_at: Option<u64>,
     pub pinned: bool,
-    /// Position in Claude Code's pin list (0 = first); only set for pinned sessions.
+    /// Position among the pinned sessions (0 = first); only set for those. From an agent, in its
+    /// machine's own pin list; from a server with [`server_capability::PIN_ORDER`], in the
+    /// fleet's.
     pub pin_order: Option<u32>,
     /// Claude Code's `stateOrder` stamp: higher lists first inside a group, none lists first.
     pub order: Option<u64>,
@@ -1197,6 +1199,9 @@ pub mod server_capability {
     /// Keeps the automated tag of sessions ([`SessionInfo::automated`],
     /// `POST /fleet/v1/sessions/{id}/automated`).
     pub const AUTOMATED: &str = "automated";
+    /// Keeps one order for pinned sessions across machines ([`SessionInfo::pin_order`] is a
+    /// place in it): two pins on different machines can swap.
+    pub const PIN_ORDER: &str = "pin_order";
     /// Forwards a dispatch's `profile` to the agent (an older server drops it, and the
     /// session would start in the machine's default profile).
     pub const PROFILES: &str = "profiles";

@@ -623,6 +623,9 @@ async fn report(
     state.record_versions(&p.name, &report);
     let moves = report.moves.clone();
     state.registry().report(&p.name, report, Instant::now());
+    if let Err(e) = state.settle_pins() {
+        tracing::warn!("a new pin's place: {e:#}");
+    }
     state.bump();
     // Every report, even one listing none: a kept old copy no longer listed is gone.
     state.feed_moves(&p.name, moves);
@@ -1207,6 +1210,59 @@ fn tag_session(
     })
 }
 
+/// Move a pinned session in the fleet's order, and in its own machine's pin list to match (what
+/// `claude agents` there shows; the fleet's order holds even when that fails).
+async fn move_pin(
+    state: &FleetState,
+    session_id: &str,
+    body: &[u8],
+) -> Result<CommandOutcome, ApiError> {
+    use crate::fleet::proto::CommandResult;
+    let req: PinOrderRequest = json_body(body, r#"{"to": 0}"#)?;
+    let machine = {
+        let reg = state.registry();
+        let now = Instant::now();
+        reg.holder(session_id, now)
+            .ok_or_else(|| no_holder(&reg, session_id, now))?
+    };
+    let moved = state.move_pin(session_id, req.to).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the order couldn't be saved: {e:#}"),
+        )
+    })?;
+    let result = match moved {
+        None => CommandResult::err("that session is not pinned"),
+        Some(on_machine) => {
+            if let Some(to) = on_machine {
+                let command = Command::MovePin {
+                    session_id: session_id.to_owned(),
+                    to,
+                };
+                let wait = state.settings.command_wait;
+                let why = match state.call(&machine, command, wait).await {
+                    Ok(r) if r.ok => None,
+                    Ok(r) => Some(r.error.unwrap_or_default()),
+                    Err(CallError::Enqueue(e)) => Some(e.to_string()),
+                    Err(CallError::Timeout) => Some("no answer in time".to_owned()),
+                };
+                if let Some(why) = why {
+                    tracing::info!(%machine, "its own pin list keeps its order: {why}");
+                }
+            }
+            CommandResult {
+                ok: true,
+                ..Default::default()
+            }
+        }
+    };
+    Ok(CommandOutcome {
+        machine,
+        result,
+        placement: None,
+    })
+}
+
 async fn session_action(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -1221,6 +1277,9 @@ async fn session_action(
         .map_or(session_id, |s| s.info.session_id);
     if action == "automated" {
         return tag_session(&state, &session_id, &body).map(Json);
+    }
+    if action == "pin_order" {
+        return move_pin(&state, &session_id, &body).await.map(Json);
     }
     let command = match action.as_str() {
         "stop" => Command::Stop {
@@ -1253,13 +1312,6 @@ async fn session_action(
             Command::SetOrder {
                 session_id: session_id.clone(),
                 order: req.order,
-            }
-        }
-        "pin_order" => {
-            let req: PinOrderRequest = json_body(&body, r#"{"to": 0}"#)?;
-            Command::MovePin {
-                session_id: session_id.clone(),
-                to: req.to,
             }
         }
         "peek" => {
@@ -1331,6 +1383,14 @@ async fn session_action(
             .max(crate::fleet::claude::rewind::ANSWER_WAIT),
         _ => state.settings.command_wait,
     };
+    // Pinned anew or unpinned: its old place among the pins is gone.
+    let repinned = match &command {
+        Command::Pin { pinned, .. } => state
+            .registry()
+            .session(&session_id, Instant::now())
+            .is_some_and(|s| s.info.pinned != *pinned),
+        _ => false,
+    };
     let mut pending = None;
     if let (Command::Reply { text, .. }, Some(a)) = (&command, &state.assistant) {
         // The owner answers from a view: the assistant keeps quiet in this session for a while.
@@ -1343,6 +1403,11 @@ async fn session_action(
             .map(|p| (a.clone(), p, text.clone()));
     }
     let out = run_command_for(&state, machine, command, wait).await;
+    if repinned && out.as_ref().is_ok_and(|o| o.result.ok) {
+        if let Err(e) = state.forget_pin_place(&session_id) {
+            tracing::warn!("a pin's old place: {e:#}");
+        }
+    }
     if let (Some((a, p, text)), Ok(Json(o))) = (pending, &out) {
         if o.result.ok {
             assistant::after_owner_reply(&state, &a, p, text);

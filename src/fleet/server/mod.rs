@@ -8,6 +8,7 @@ pub mod local_pool;
 pub mod mcp;
 pub mod moves;
 pub mod peers;
+pub mod pin_order;
 pub mod placement;
 pub mod push;
 pub mod registry;
@@ -380,6 +381,9 @@ pub struct FleetState {
     pub weight_store: Option<weights::WeightStore>,
     /// The tags of automated sessions; `None` without a `fleet.db` (kept in memory only).
     automated: Option<automated::AutomatedStore>,
+    /// The order of pinned sessions; `None` without a `fleet.db` (kept in memory only). Its lock
+    /// is held over every change of the order.
+    pins: Mutex<Option<pin_order::PinOrderStore>>,
     /// The sessions the owner untagged ([`FleetState::tag_by_owner`]).
     owned: Mutex<std::collections::HashSet<String>>,
     /// When each machine was last sampled for it.
@@ -497,6 +501,17 @@ impl FleetState {
                 })
                 .ok()
         });
+        let pins = settings.fleet_db.as_deref().and_then(|db| {
+            pin_order::PinOrderStore::open(db)
+                .and_then(|store| {
+                    registry.set_pin_order(store.load()?);
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "the order of pins won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
         let weights_file = weights::WeightsFile::new(
             settings.config.as_ref().map(|p| p.config.clone()),
             settings.weights.clone(),
@@ -559,6 +574,7 @@ impl FleetState {
             weights_file: Mutex::new(weights_file),
             weight_store,
             automated,
+            pins: Mutex::new(pins),
             owned: Mutex::new(owned),
             sampled: Default::default(),
             sync,
@@ -887,6 +903,55 @@ impl FleetState {
 
     fn bump(&self) {
         self.changed.send_modify(|v| *v += 1);
+    }
+
+    /// Change the fleet's order of pinned sessions to what `f` makes of it and of the sessions
+    /// as their machines report them, and show it to every view.
+    fn change_pin_order<T>(
+        &self,
+        f: impl FnOnce(&[String], &[crate::fleet::proto::FleetSession]) -> Option<(Vec<String>, T)>,
+    ) -> anyhow::Result<Option<T>> {
+        let store = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        let made = {
+            let reg = self.registry();
+            f(reg.pin_order(), &reg.reported_sessions(Instant::now()))
+        };
+        let Some((order, out)) = made else {
+            return Ok(None);
+        };
+        if let Some(store) = store.as_ref() {
+            store.save(&order)?;
+        }
+        self.registry().set_pin_order(order);
+        self.bump();
+        Ok(Some(out))
+    }
+
+    /// Give the pins that have no place in the fleet's order yet the last ones.
+    pub fn settle_pins(&self) -> anyhow::Result<()> {
+        self.change_pin_order(|order, rows| Some((pin_order::settle(order, rows)?, ())))
+            .map(drop)
+    }
+
+    /// Move the pinned session `session_id` to place `to` of the fleet's order. `None` when it
+    /// is not pinned; else the place in its own machine's pin list that goes with it, when that
+    /// changes too.
+    pub fn move_pin(&self, session_id: &str, to: u32) -> anyhow::Result<Option<Option<u32>>> {
+        self.change_pin_order(|order, rows| {
+            pin_order::move_to(order, rows, session_id, to as usize)
+                .map(|m| (m.order, m.on_machine))
+        })
+    }
+
+    /// `session_id` was pinned or unpinned: pinned next, it goes last, as in Claude Code.
+    pub fn forget_pin_place(&self, session_id: &str) -> anyhow::Result<()> {
+        self.change_pin_order(|order, _| {
+            let mut order = order.to_vec();
+            let i = order.iter().position(|id| id == session_id)?;
+            order.remove(i);
+            Some((order, ()))
+        })
+        .map(drop)
     }
 
     /// Tag `session_id` automated, or (`None`) untag it, and show it to every view.
@@ -1839,6 +1904,58 @@ mod tests {
         assert!(!tagged(&second));
         drop(second);
         assert!(!tagged(&open()));
+    }
+
+    #[test]
+    fn the_order_of_pins_outlasts_a_restart_and_a_pin_made_anew_goes_last() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = d.path().join("fleet.db");
+            FleetState::new(
+                FleetAuth::open(&db).unwrap(),
+                Settings {
+                    fleet_db: Some(db),
+                    ..Settings::default()
+                },
+            )
+        };
+        let report = |s: &FleetState, machine: &str, pins: &[&str]| {
+            let mut r = crate::fleet::proto::MachineReport::default();
+            for (i, id) in pins.iter().enumerate() {
+                r.sessions.push(crate::fleet::proto::SessionInfo {
+                    session_id: id.to_string(),
+                    pinned: true,
+                    pin_order: Some(i as u32),
+                    ..Default::default()
+                });
+            }
+            s.registry().report(machine, r, Instant::now());
+            s.settle_pins().unwrap();
+        };
+        let listed = |s: &FleetState| {
+            let mut rows = s.snapshot().sessions;
+            rows.sort_by_key(|s| s.info.pin_order);
+            rows.into_iter()
+                .map(|s| s.info.session_id)
+                .collect::<Vec<_>>()
+        };
+        let first = open();
+        report(&first, "a", &["a1", "a2"]);
+        report(&first, "b", &["b1"]);
+        assert_eq!(listed(&first), ["a1", "a2", "b1"], "b1 came last");
+        assert_eq!(first.move_pin("b1", 0).unwrap(), Some(None));
+        assert_eq!(first.move_pin("a2", 1).unwrap(), Some(Some(0)));
+        assert_eq!(first.move_pin("x", 0).unwrap(), None);
+        assert_eq!(listed(&first), ["b1", "a2", "a1"]);
+        drop(first);
+        let second = open();
+        // a2 is on b now, last in its list: it keeps its place.
+        report(&second, "a", &["a1"]);
+        report(&second, "b", &["b1", "a2"]);
+        assert_eq!(listed(&second), ["b1", "a2", "a1"]);
+        second.forget_pin_place("b1").unwrap();
+        second.settle_pins().unwrap();
+        assert_eq!(listed(&second), ["a2", "a1", "b1"]);
     }
 
     fn state_in(d: &Path) -> Arc<FleetState> {

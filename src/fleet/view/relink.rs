@@ -318,6 +318,27 @@ impl Relink {
         runs
     }
 
+    /// What the cell at `row`, `col` links to, as a web address: our link, the session's own, or
+    /// an address in plain text. None where the model isn't sure of the screen.
+    pub fn url_at(&self, row: u16, col: u16) -> Option<String> {
+        let (rows, cols) = self.mirror.size();
+        if row >= rows.get() || col >= cols.get() || !self.mirror.steady() {
+            return None;
+        }
+        // The second half of a wide character has the first's link.
+        let cell = self
+            .mirror
+            .cell(row, col)
+            .or_else(|| self.mirror.cell(row, col.checked_sub(1)?))
+            .filter(|c| c.sure)?;
+        let url = match self.mirror.links.get(cell.pen.link) {
+            Some(Link::Ours { url, .. }) => url.clone(),
+            Some(Link::Theirs(seq)) => String::from_utf8(osc8_uri(seq)?.to_vec()).ok()?,
+            _ => self.row(row, cols.get()).web_url_at(col)?.to_owned(),
+        };
+        super::ui::safe_url(&url).then_some(url)
+    }
+
     /// The link all the cells `at` (row, from, to) carry.
     fn link_of(&self, at: &[(usize, u16, u16)]) -> Option<u32> {
         let mut links = at.iter().flat_map(|&(row, from, to)| {
@@ -472,6 +493,70 @@ mod tests {
             let l = osc8(other, "x");
             assert_eq!(raw(&l), l, "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_cell_says_what_it_links_to() {
+        let mut r = Relink::new(target(), n(6), n(60));
+        let own = "\x1b]8;;https://example.com/pr/7\x1b\\#7\x1b]8;;\x1b\\";
+        let mail = "\x1b]8;;mailto:me@example.com\x1b\\me\x1b]8;;\x1b\\";
+        r.apply(
+            format!(
+                "see docs/a.md now\r\n{own} {mail}\r\n(at https://example.com/x_(y)). ok\r\n\
+                 a long one that is cut by the edge https://example.com/abc\r\nplain"
+            )
+            .as_bytes(),
+        );
+        let ours = r.url_at(0, 5).unwrap();
+        assert!(ours.ends_with("docs/a.md"), "{ours}");
+        assert_eq!(r.url_at(0, 1), None);
+        assert_eq!(r.url_at(1, 1).as_deref(), Some("https://example.com/pr/7"));
+        assert_eq!(r.url_at(1, 4), None, "only web addresses are opened");
+        let text = Some("https://example.com/x_(y)");
+        assert_eq!(r.url_at(2, 4).as_deref(), text);
+        assert_eq!(r.url_at(2, 28).as_deref(), text);
+        assert_eq!(r.url_at(2, 29), None, "the bracket around it");
+        assert_eq!(r.url_at(2, 1), None);
+        assert_eq!(r.url_at(3, 40), None, "it may go on in the next row");
+        assert_eq!(r.url_at(4, 2), None);
+        assert_eq!(r.url_at(9, 99), None);
+    }
+
+    #[test]
+    fn a_web_address_in_the_text_is_opened_whole_or_not_at_all() {
+        let at = |line: &str, on: &str| {
+            let mut r = Relink::new(target(), n(2), n(80));
+            r.apply(line.as_bytes());
+            let col = line[..line.find(on).unwrap()].chars().count();
+            r.url_at(0, col as u16)
+        };
+        let (a, b) = (Some("https://a.com/x"), Some("https://b.com/y"));
+        for line in [
+            "[https://a.com/x](https://b.com/y)",
+            "https://a.com/x,https://b.com/y",
+            "(https://a.com/x) **https://b.com/y**",
+        ] {
+            assert_eq!(at(line, "a.com").as_deref(), a, "{line}");
+            assert_eq!(at(line, "b.com").as_deref(), b, "{line}");
+        }
+        for line in [
+            "requests.get('https://a.com/x').json()",
+            "f('https://a.com/x',timeout=3)",
+            "[https://a.com/x](./r)",
+        ] {
+            assert_eq!(at(line, "a.com").as_deref(), a, "{line}");
+        }
+        let inner = "https://a.com/?to=https://b.com/y";
+        assert_eq!(at(inner, "b.com").as_deref(), Some(inner));
+        assert_eq!(at("https://a.com/ab… x", "a.com"), None, "cut short");
+        // A table's column: it may go on in the next row of it.
+        assert_eq!(at("│ https://a.com/x │ more │", "a.com"), None);
+        assert_eq!(
+            at("│ https://a.com/x        │ more │", "a.com").as_deref(),
+            a
+        );
+        assert_eq!(at("é https://a.com/x é", "a.com").as_deref(), a);
+        assert_eq!(at("see https:// there", "https"), None);
     }
 
     /// Claude Code links a markdown link's target as written: `[summary](docs/summary.md)`.
