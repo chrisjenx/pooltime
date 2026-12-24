@@ -560,7 +560,7 @@ fn words_that_are_queued_are_not_called_unsent() {
     for (error, says, not) in [
         (
             queued,
-            "laptop has it queued but could not wake the session",
+            "queued on laptop, which could not wake the session",
             "not sent",
         ),
         ("no such session", "not sent: no such session", "queued"),

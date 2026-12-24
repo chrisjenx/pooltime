@@ -142,7 +142,9 @@ These three hold for every screen.
 
 24. **Leaving a view never stops the work in it, and stopping or deleting is never a single swipe.**
     - Check: Recording: leave a running session, then check it is still running.
-    - Evidence: 2 (2 after shipping)
+    - Evidence: 3 (3 after shipping). The owner on the Assistant's answers, from daily use: two keys are fine, three are
+      too much, and `enter` is expected to send. A tick, `enter` and 5 seconds to take it back meet this rule: no y/n
+      on top, and what sending does is said before and while it is held.
     - Automatic test: Yes. Assert the work continues after leaving, and that no single gesture ends a session.
 
 25. **A dropped connection stays in place: sessions remain listed as offline and an open one reconnects by itself.**

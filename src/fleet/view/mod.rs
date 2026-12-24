@@ -994,7 +994,7 @@ fn say_refused(id: i64, text: String, machine: &str, error: Option<String>) -> M
         text,
         reason: match queued {
             true => format!(
-                "{machine} has it queued but could not wake the session: sent when that next starts"
+                "queued on {machine}, which could not wake the session: sent when it next starts"
             ),
             false => error,
         },

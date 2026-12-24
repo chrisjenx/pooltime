@@ -507,3 +507,32 @@ fn only_a_refused_answer_is_asked_about() {
         "{sent:?}"
     );
 }
+
+/// Where the screen is full, the line of a tick takes the place of why: nothing else goes.
+#[test]
+fn a_tick_pushes_nothing_off_a_full_screen() {
+    let all = || {
+        let mut m = merge(1);
+        m["brief"]["facts"] = json!([
+            {"state": "done", "text": "All 6 checks passed"},
+            {"state": "done", "text": "Two reviewers approved"}
+        ]);
+        let mut all = vec![m];
+        all.extend((2..=6).map(plain));
+        all
+    };
+    // The last height at which nothing goes before the tick.
+    let mut a = paged(home(all()));
+    to(&mut a, 1);
+    let full = |a: &App, h: u16| {
+        let text = screen(a, 80, h);
+        !text.contains("↓") && text.contains("Two reviewers approved")
+    };
+    let h = (18..40)
+        .find(|h| full(&a, *h) && screen(&a, 80, *h).contains("Why "))
+        .unwrap();
+    later(&mut a, KeyCode::Tab);
+    assert_eq!(act_line(&a, 80, h), "merges #12");
+    assert!(full(&a, h), "{}", screen(&a, 80, h));
+    assert!(!screen(&a, 80, h).contains("Why "));
+}

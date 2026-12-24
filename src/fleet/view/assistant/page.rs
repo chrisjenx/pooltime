@@ -166,7 +166,8 @@ impl Room {
 /// How the page is tried, in the order things give way until every decision is in sight. Neither
 /// what a decision is called, what it needs nor its answers ever go. `narrow`: one line a closed
 /// decision from the start; `short` or narrow: the project's own facts go before a decision's.
-fn rooms(narrow: bool, short: bool) -> Vec<Room> {
+/// `given`: there is an answer on the line, so why another was suggested goes before the facts.
+fn rooms(narrow: bool, short: bool, given: bool) -> Vec<Room> {
     let mut r = Room {
         between: !narrow,
         around: true,
@@ -193,6 +194,9 @@ fn rooms(narrow: bool, short: bool) -> Vec<Room> {
     give(&|r| r.standing = 0);
     if short {
         give(&|r| r.head = false);
+    }
+    if given {
+        give(&|r| r.open.why = false);
     }
     give(&|r| r.open.facts = 2);
     give(&|r| r.open.why = false);
@@ -1909,7 +1913,8 @@ impl App {
         // As much as fits; past that it scrolls.
         let mut blocks = Vec::new();
         let mut scrolls = None;
-        for room in rooms(!wide, height < SHORT) {
+        let given = self.assistant.reply().is_some();
+        for room in rooms(!wide, height < SHORT, given) {
             d = Drawn::default();
             self.page_head(&mut d, h, width, (room.form(), room.standing), now_ms);
             blocks = self.page_blocks(width, room, now_ms, now);
@@ -1921,8 +1926,8 @@ impl App {
             // The answers on the line are read against the facts: the decisions around the open
             // one go before those.
             // While y/n is asked, its facts go before a line of what goes out.
-            let read = self.assistant.reply().is_some() && !asked;
-            let more = |r: &(Room, Drawn)| read && r.0.open != room.open;
+            let read = given && !asked;
+            let more = |r: &(Room, Drawn)| read && r.0.open.facts != room.open.facts;
             if scrolls.as_ref().is_some_and(more) {
                 break;
             }
@@ -1952,7 +1957,9 @@ impl App {
             d = head;
         } else {
             d = Drawn::default();
-            let last = rooms(!wide, height < SHORT).pop().map_or(2, |r| r.form());
+            let last = rooms(!wide, height < SHORT, given)
+                .pop()
+                .map_or(2, |r| r.form());
             self.page_head(&mut d, h, width, (last, 0), now_ms);
         }
         // Whole decisions around the cursor, a row for what is below and one for what is above,
@@ -2694,23 +2701,28 @@ impl App {
                 _ => self.session_says(s),
             }
         };
-        let mut lines = wrap_spans(said, room.max(8)).into_iter();
-        let mut first = lines.next().unwrap_or_default();
-        let mut more: Vec<Vec<Span<'static>>> = lines.collect();
-        if !more.is_empty() && !selected {
-            // As much of it as the row has room for.
-            let all = std::iter::once(&first).chain(&more).flatten();
-            first = cut_spans(all.cloned().collect(), room);
-            more.clear();
-        } else if more.len() >= most {
-            let rest = more.split_off(most - 2).into_iter().flatten().collect();
-            more.push(cut_spans(rest, room));
+        let mut lines = if selected {
+            wrap_spans(said, room.max(8))
+        } else {
+            vec![cut_spans(said, room)]
+        };
+        if lines.len() > most {
+            // The last one goes on past its end, to be cut with the mark that says so.
+            let next = lines.swap_remove(most);
+            lines.truncate(most);
+            if let Some(last) = lines.last_mut() {
+                last.push(Span::raw(" "));
+                last.extend(next);
+                *last = cut_spans(std::mem::take(last), room);
+            }
         }
+        let mut lines = lines.into_iter();
+        let first = lines.next().unwrap_or_default();
         let mut out = CardLines::default();
         let left = session_line(&self.session_name(id), selected, first).spans;
         let when = if aged { when } else { String::new() };
         out.push(ends(left, vec![Span::styled(when, grey)], edge));
-        for l in more {
+        for l in lines {
             let mut spans = vec![Span::raw(" ".repeat(SAID_AT))];
             spans.extend(l);
             out.push(Line::from(spans));
