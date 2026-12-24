@@ -837,7 +837,8 @@ Opening and leaving are meant to feel like `claude agents`:
   `[Image #n]`. The copy goes through the fleet server (`pooltime ssh`), so it works from any
   network the view does; if that fails, straight to the machine's own ssh target. The bottom line
   says while it is on its way, and why if it fails. Keys typed meanwhile reach the session after
-  the image (`Ctrl+]` still leaves at once). With no image on your clipboard the key goes to the
+  the image; if it fails, up to the first `Enter`, so the prompt isn't sent without it. `Esc` or
+  `Ctrl+C` cancels it, and `Ctrl+]` still leaves at once. With no image on your clipboard the key goes to the
   session as it is.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
   leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything

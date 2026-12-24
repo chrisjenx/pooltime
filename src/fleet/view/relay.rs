@@ -1424,6 +1424,14 @@ enum PasteNote {
 const PASTE_FAILED_FOR: Duration = Duration::from_secs(8);
 
 impl PasteNote {
+    fn sending_now(now: Instant, sending: Sending) -> PasteNote {
+        PasteNote::Sending {
+            since: now,
+            sending,
+            drawn: None,
+        }
+    }
+
     fn sending(&self) -> bool {
         matches!(self, PasteNote::Sending { .. })
     }
@@ -1447,7 +1455,10 @@ impl PasteNote {
                     0 => String::new(),
                     s => format!(" {s}s"),
                 };
-                format!("{spin} sending your image to {}…{secs}", sending.machine)
+                format!(
+                    "{spin} sending your image to {}…{secs} · esc cancels",
+                    sending.machine
+                )
             }
             PasteNote::Failed { text, .. } => text.clone(),
         }
@@ -1476,6 +1487,43 @@ fn own_bottom_line(screen: &vt100::Screen) -> Vec<u8> {
     out.extend(row.unwrap_or_default().into_bytes());
     out.extend_from_slice(b"\x1b[0m\x1b8");
     out
+}
+
+/// Esc or Ctrl+C pressed on its own, raw or in its kitty keyboard form.
+fn is_cancel(data: &[u8]) -> bool {
+    [
+        &b"\x1b"[..],
+        b"\x1b[27u",
+        b"\x1b[27;1u",
+        b"\x1b[27;1:1u",
+        b"\x03",
+        b"\x1b[99;5u",
+        b"\x1b[99;5:1u",
+        b"\x1b[27;5;99~",
+    ]
+    .contains(&data)
+}
+
+/// Drop what was typed from the first Enter on: the image it was to go with isn't coming. A
+/// newline (Alt+Enter) and pasted text stay.
+fn drop_from_enter(held: &mut Vec<Vec<u8>>) {
+    let enter = |k: &[u8]| {
+        if k.starts_with(b"\x1b[200~") {
+            return None;
+        }
+        if k.starts_with(b"\x1b[13u") || k.starts_with(b"\x1b[13;1") {
+            return Some(0);
+        }
+        (0..k.len()).find(|&i| k[i] == b'\r' && (i == 0 || k[i - 1] != 0x1b))
+    };
+    let first = held
+        .iter()
+        .enumerate()
+        .find_map(|(i, k)| enter(k).map(|at| (i, at)));
+    if let Some((i, at)) = first {
+        held.truncate(i + 1);
+        held[i].truncate(at);
+    }
 }
 
 /// Ctrl+V pressed on its own: the raw byte, or its kitty keyboard or modifyOtherKeys form.
@@ -1549,7 +1597,7 @@ fn pump(
     let mut pasting: Option<PasteNote> = None;
     // What was typed while an image was on its way, read by read: it goes on after the image, so
     // an Enter never sends the prompt without it.
-    let mut held: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut held: Vec<Vec<u8>> = Vec::new();
     loop {
         if ending.is_some_and(|e| e.load(Ordering::Relaxed)) {
             return Ok((End::Detached, false));
@@ -1596,10 +1644,6 @@ fn pump(
         ];
         let busy = reveal.busy() || nudge.busy();
         let mut wait = if busy { 10 } else { 200 };
-        let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
-        if !held.is_empty() && !hold_keys {
-            wait = 0;
-        }
         if notice.is_some() || pasting.is_some() {
             wait = wait.min(NOTICE_EVERY.as_millis() as i32);
         }
@@ -1677,6 +1721,7 @@ fn pump(
                     write_all_fd(m, &pasted_path(&path))?;
                 }
                 Some(Err(why)) => {
+                    drop_from_enter(&mut held);
                     pasting = Some(PasteNote::Failed {
                         text: format!("couldn't paste your image on {why}"),
                         until: now + PASTE_FAILED_FOR,
@@ -1689,27 +1734,40 @@ fn pump(
                 pasting = None;
                 out.overlay(&own_bottom_line(screen.screen()))?;
             }
-            if let Some(p) = pasting.as_mut().filter(|p| !p.sending() || hold_keys) {
+            // What was typed meanwhile, straight to the session: its screen doesn't show the
+            // image yet, so nothing in it is judged by the screen (a `←` never leaves).
+            if !held.is_empty() && !pasting.as_ref().is_some_and(PasteNote::sending) {
+                let mut reads = std::mem::take(&mut held).into_iter();
+                while let Some(keys) = reads.next() {
+                    if let Some(sending) = paste.filter(|_| is_ctrl_v(&keys)).and_then(|p| p()) {
+                        pasting = Some(PasteNote::sending_now(now, sending));
+                        held = reads.collect();
+                        break;
+                    }
+                    write_all_fd(m, &replies.input(&keys, now, &queries))?;
+                }
+            }
+            if let Some(p) = pasting.as_mut() {
                 if p.due(now) {
                     out.overlay(&bottom_line(&p.text(now), rows.get(), cols.get()))?;
                 }
             }
         }
         let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
-        let replay = if hold_keys { None } else { held.pop_front() };
-        if replay.is_some() || fds[0].revents != 0 {
-            let n = match replay {
-                Some(k) => {
-                    buf[..k.len()].copy_from_slice(&k);
-                    k.len()
-                }
-                None => read_fd(input, &mut buf[..1024]).unwrap_or(0),
-            };
+        if fds[0].revents != 0 {
+            let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
             if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
             }
             if hold_keys {
-                held.push_back(buf[..n].to_vec());
+                if is_cancel(&buf[..n]) {
+                    debug_log("sending the clipboard image was cancelled");
+                    pasting = None;
+                    out.overlay(&own_bottom_line(screen.screen()))?;
+                    drop_from_enter(&mut held);
+                } else {
+                    held.push(buf[..n].to_vec());
+                }
                 continue;
             }
             let gated = soften(
@@ -1742,11 +1800,7 @@ fn pump(
                         super::presence::touch();
                     }
                     if let Some(sending) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
-                        pasting = Some(PasteNote::Sending {
-                            since: now,
-                            sending,
-                            drawn: None,
-                        });
+                        pasting = Some(PasteNote::sending_now(now, sending));
                         continue;
                     }
                     if left_key {
@@ -2880,10 +2934,11 @@ mod tests {
         assert_eq!(joined(h).unwrap(), End::Detached);
     }
 
-    /// What the session gets and the terminal shows when ctrl+v, then Enter, are typed with
+    /// What the session gets and the terminal shows when ctrl+v, then `keys`, are typed with
     /// `image` as what sending the clipboard's image comes to (`None`: there is none).
-    fn ctrl_v_then_enter(
+    fn ctrl_v_then(
         image: Option<Result<&'static str, &'static str>>,
+        keys: &[&[u8]],
         want: &[u8],
         until: &str,
     ) -> (Vec<u8>, String) {
@@ -2920,7 +2975,10 @@ mod tests {
         read_until(output.r.as_raw_fd(), "READY");
         write_all_fd(input.w.as_raw_fd(), b"\x16").unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        write_all_fd(input.w.as_raw_fd(), b"\r").unwrap();
+        for k in keys {
+            write_all_fd(input.w.as_raw_fd(), k).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
         let shown = read_until(output.r.as_raw_fd(), until);
         joined(h).unwrap();
         (std::fs::read(&got).unwrap(), shown)
@@ -2932,19 +2990,47 @@ mod tests {
         assert!(!is_ctrl_v(b"v") && !is_ctrl_v(b"\x16\x16") && !is_ctrl_v(b"\x1b[118;5:3u"));
         // Enter typed while the image is on its way goes after it.
         let want = b"\x1b[200~/tmp/x/a.png\x1b[201~\r";
-        let (got, shown) = ctrl_v_then_enter(Some(Ok("/tmp/x/a.png")), want, "DONE");
+        let sent = Some(Ok("/tmp/x/a.png"));
+        let (got, shown) = ctrl_v_then(sent, &[b"\r"], want, "DONE");
         assert_eq!(got, want);
         assert!(shown.contains("sending your image to mini"), "{shown:?}");
-        let (got, shown) = ctrl_v_then_enter(None, b"\x16\r", "DONE");
+        // So does a `←`, which at an empty prompt would leave the session.
+        let want = b"\x1b[200~/tmp/x/a.png\x1b[201~hi\x1b[D";
+        let (got, _) = ctrl_v_then(sent, &[b"hi", b"\x1b[D"], want, "DONE");
+        assert_eq!(got, want);
+        let (got, shown) = ctrl_v_then(None, &[b"\r"], b"\x16\r", "DONE");
         assert_eq!(got, b"\x16\r");
         assert!(!shown.contains("image"), "{shown:?}");
     }
 
     #[test]
-    fn an_image_that_cannot_be_sent_says_why() {
+    fn an_image_that_cannot_be_sent_says_why_and_the_prompt_is_not_sent_without_it() {
         let why = "couldn't paste your image on mini: no route";
-        let (got, _) = ctrl_v_then_enter(Some(Err("no route")), b"\r", why);
-        assert_eq!(got, b"\r", "the key typed after it still goes");
+        let keys: [&[u8]; 3] = [b"look", b"\r", b"more"];
+        let (got, _) = ctrl_v_then(Some(Err("no route")), &keys, b"look", why);
+        assert_eq!(got, b"look");
+    }
+
+    #[test]
+    fn esc_cancels_an_image_on_its_way() {
+        let keys: [&[u8]; 3] = [b"hi\r", b"\x1b", b"!"];
+        let (got, shown) = ctrl_v_then(Some(Ok("/tmp/x/a.png")), &keys, b"hi!", "DONE");
+        assert_eq!(got, b"hi!", "neither the Esc nor the Enter before it");
+        assert!(shown.contains("esc cancels"), "{shown:?}");
+    }
+
+    #[test]
+    fn only_an_enter_and_what_follows_it_is_dropped() {
+        let cut = |reads: &[&[u8]]| {
+            let mut held: Vec<Vec<u8>> = reads.iter().map(|r| r.to_vec()).collect();
+            drop_from_enter(&mut held);
+            held.concat()
+        };
+        assert_eq!(cut(&[b"a", b"\x1b\r", b"b"]), b"a\x1b\rb");
+        assert_eq!(cut(&[b"a", b"\x1b[13;2u", b"b"]), b"a\x1b[13;2ub");
+        assert_eq!(cut(&[b"a", b"\x1b[13u", b"b"]), b"a");
+        let pasted: &[u8] = b"\x1b[200~x\ry\x1b[201~";
+        assert_eq!(cut(&[pasted, b"z\rq"]), [pasted, b"z"].concat());
     }
 
     #[test]
