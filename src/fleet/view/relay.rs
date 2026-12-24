@@ -1505,25 +1505,30 @@ fn is_cancel(data: &[u8]) -> bool {
 }
 
 /// Drop what was typed from the first Enter on: the image it was to go with isn't coming. A
-/// newline (Alt+Enter) and pasted text stay.
+/// newline (Alt+Enter) and pasted text, which may go over several reads, stay.
 fn drop_from_enter(held: &mut Vec<Vec<u8>>) {
-    let enter = |k: &[u8]| {
-        if k.starts_with(b"\x1b[200~") {
-            return None;
+    let all = held.concat();
+    let mut pasted = false;
+    let first = (0..all.len()).find(|&i| {
+        let rest = &all[i..];
+        if rest.starts_with(b"\x1b[200~") {
+            pasted = true;
+        } else if rest.starts_with(b"\x1b[201~") {
+            pasted = false;
         }
-        if k.starts_with(b"\x1b[13u") || k.starts_with(b"\x1b[13;1") {
-            return Some(0);
-        }
-        (0..k.len()).find(|&i| k[i] == b'\r' && (i == 0 || k[i - 1] != 0x1b))
+        let enter = (all[i] == b'\r' && (i == 0 || all[i - 1] != 0x1b))
+            || rest.starts_with(b"\x1b[13u")
+            || rest.starts_with(b"\x1b[13;1");
+        enter && !pasted
+    });
+    let Some(mut left) = first else {
+        return;
     };
-    let first = held
-        .iter()
-        .enumerate()
-        .find_map(|(i, k)| enter(k).map(|at| (i, at)));
-    if let Some((i, at)) = first {
-        held.truncate(i + 1);
-        held[i].truncate(at);
+    for read in held.iter_mut() {
+        read.truncate(left);
+        left -= read.len();
     }
+    held.retain(|r| !r.is_empty());
 }
 
 /// Ctrl+V pressed on its own: the raw byte, or its kitty keyboard or modifyOtherKeys form.
@@ -1598,6 +1603,8 @@ fn pump(
     // What was typed while an image was on its way, read by read: it goes on after the image, so
     // an Enter never sends the prompt without it.
     let mut held: Vec<Vec<u8>> = Vec::new();
+    // The image those were typed after is not on the session's screen: it never came.
+    let mut no_image = false;
     loop {
         if ending.is_some_and(|e| e.load(Ordering::Relaxed)) {
             return Ok((End::Detached, false));
@@ -1717,11 +1724,13 @@ fn pump(
                 Some(Ok(path)) => {
                     debug_log("pasted a clipboard image on the session's machine");
                     pasting = None;
+                    no_image = false;
                     out.overlay(&own_bottom_line(screen.screen()))?;
                     write_all_fd(m, &pasted_path(&path))?;
                 }
                 Some(Err(why)) => {
                     drop_from_enter(&mut held);
+                    no_image = true;
                     pasting = Some(PasteNote::Failed {
                         text: format!("couldn't paste your image on {why}"),
                         until: now + PASTE_FAILED_FOR,
@@ -1734,8 +1743,9 @@ fn pump(
                 pasting = None;
                 out.overlay(&own_bottom_line(screen.screen()))?;
             }
-            // What was typed meanwhile, straight to the session: its screen doesn't show the
-            // image yet, so nothing in it is judged by the screen (a `←` never leaves).
+            // What was typed meanwhile, straight to the session: its screen doesn't show what
+            // went just before, so a `←` in it is not judged by the screen, but for one typed
+            // first when no image came.
             if !held.is_empty() && !pasting.as_ref().is_some_and(PasteNote::sending) {
                 let mut reads = std::mem::take(&mut held).into_iter();
                 while let Some(keys) = reads.next() {
@@ -1744,7 +1754,21 @@ fn pump(
                         held = reads.collect();
                         break;
                     }
-                    write_all_fd(m, &replies.input(&keys, now, &queries))?;
+                    let first = std::mem::take(&mut no_image);
+                    match typed(replies.input(&keys, now, &queries), screen.screen()) {
+                        Typed::Leave(end) if first => return Ok((end, false)),
+                        Typed::Nothing => {}
+                        Typed::Leave(_) => {
+                            left.press(now);
+                            write_all_fd(m, &keys)?;
+                        }
+                        Typed::Keys { data, left_key } => {
+                            if left_key {
+                                left.press(now);
+                            }
+                            write_all_fd(m, &data)?;
+                        }
+                    }
                 }
             }
             if let Some(p) = pasting.as_mut() {
@@ -1765,7 +1789,9 @@ fn pump(
                     pasting = None;
                     out.overlay(&own_bottom_line(screen.screen()))?;
                     drop_from_enter(&mut held);
+                    no_image = true;
                 } else {
+                    super::presence::touch();
                     held.push(buf[..n].to_vec());
                 }
                 continue;
@@ -2942,12 +2968,14 @@ mod tests {
         want: &[u8],
         until: &str,
     ) -> (Vec<u8>, String) {
+        // Read whole, so anything sent besides `want` shows.
         let dir = tempfile::tempdir().unwrap();
         let got = dir.path().join("got");
         let script = format!(
-            "stty raw -echo; echo READY; head -c {} > {}; echo DONE; sleep 0.5",
+            "stty raw -echo; echo READY; head -c {} > {got}; echo DONE; \
+             (sleep 0.3; kill $$) & cat >> {got}",
             want.len(),
-            got.display()
+            got = got.display()
         );
         let (input, output) = (pipe(), pipe());
         let paste = move || {
@@ -3031,6 +3059,9 @@ mod tests {
         assert_eq!(cut(&[b"a", b"\x1b[13u", b"b"]), b"a");
         let pasted: &[u8] = b"\x1b[200~x\ry\x1b[201~";
         assert_eq!(cut(&[pasted, b"z\rq"]), [pasted, b"z"].concat());
+        // A long paste comes in several reads; an Enter may come in the last one.
+        let reads: [&[u8]; 3] = [b"\x1b[200~x\r", b"y\rz", b"w\x1b[201~\r"];
+        assert_eq!(cut(&reads), b"\x1b[200~x\ry\rzw\x1b[201~");
     }
 
     #[test]
