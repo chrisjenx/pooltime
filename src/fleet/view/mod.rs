@@ -1522,6 +1522,25 @@ fn has_attach(server: &[String], m: &MachineInfo) -> bool {
         && m.capabilities.iter().any(|c| c == capability::ATTACH)
 }
 
+/// The ways an image pasted into a session on `m` gets there: through the fleet server with this
+/// binary (`exe`) when both take shells, as the session itself is opened, then `m`'s own ssh
+/// target, which may only be known on its network.
+fn image_routes(server: &[String], m: &MachineInfo, exe: &Path) -> Vec<relay::ImageRoute> {
+    use crate::fleet::proto::{capability, server_capability};
+    let fleet = !exe.as_os_str().is_empty()
+        && server.iter().any(|c| c == server_capability::SSH)
+        && m.capabilities.iter().any(|c| c == capability::SSH);
+    let fleet = fleet.then(|| relay::ImageRoute::Fleet {
+        exe: exe.to_path_buf(),
+        machine: m.name.clone(),
+    });
+    let direct = m.ssh.clone().map(|target| relay::ImageRoute::Direct {
+        mux: relay::ssh_mux_opts(),
+        target,
+    });
+    fleet.into_iter().chain(direct).collect()
+}
+
 /// What opens `s` on `m`: `claude attach` here (`local`), else the helper `exe` through the
 /// fleet server when `m` reports `attach` and the `server` relays it, else ssh (older agents
 /// and servers). Err says why it can't.
@@ -1610,7 +1629,11 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     let exe = exe.unwrap_or_default();
     let argv = remote_launch(&server, m, s, local, &exe);
     let online = m.online;
-    let paste_to = m.ssh.clone().filter(|_| !local);
+    let image_routes = if local {
+        Vec::new()
+    } else {
+        image_routes(&server, m, &exe)
+    };
     let argv = match argv {
         Ok(argv) => argv,
         Err(why) => {
@@ -1673,18 +1696,26 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
     };
     // Claude Code on another machine reads that machine's clipboard: an image copied here goes
     // there with Ctrl+V.
-    let paste = |target: &str| {
+    let machine = s.machine.clone();
+    let paste = move || {
         let png = clipboard::read_image(&clipboard::dir())?;
-        let sent = relay::send_image(&relay::ssh_mux_opts(), target, &png);
-        let _ = std::fs::remove_file(&png);
-        sent
+        let (tx, done) = std::sync::mpsc::channel();
+        let routes = image_routes.clone();
+        std::thread::spawn(move || {
+            let sent = relay::send_image(&routes, &png);
+            let _ = std::fs::remove_file(&png);
+            let _ = tx.send(sent);
+        });
+        Some(relay::Sending {
+            machine: machine.clone(),
+            done,
+        })
     };
-    let paste_remote = paste_to.as_deref().map(|t| move || paste(t));
     let res = relay::attach(
         launch,
         &session,
         links.as_ref(),
-        paste_remote.as_ref().map(|f| f as relay::PasteImage),
+        (!local).then_some(&paste as relay::PasteImage),
         Some(&mut opening),
     );
     let back = Instant::now();

@@ -832,10 +832,13 @@ Opening and leaving are meant to feel like `claude agents`:
   prompt box (a dialog) is shown once it settles, or after 3 s if it keeps changing; a session
   that has drawn nothing usable after 8 s is shown as it is.
 - `Ctrl+V` in a session on another machine pastes the image on *your* clipboard, though Claude
-  Code there reads that machine's: the view copies the image over the shared connection into a
-  private folder of that machine's temp dir (`pooltime-pasted`) and pastes its path, which
-  Claude Code takes as `[Image #n]`. With no image on your clipboard the key goes to the session
-  as it is.
+  Code there reads that machine's: the view copies the image into a private folder of that
+  machine's temp dir (`pooltime-pasted`) and pastes its path, which Claude Code takes as
+  `[Image #n]`. The copy goes through the fleet server (`pooltime ssh`), so it works from any
+  network the view does; if that fails, straight to the machine's own ssh target. The bottom line
+  says while it is on its way, and why if it fails. Keys typed meanwhile reach the session after
+  the image (`Ctrl+]` still leaves at once). With no image on your clipboard the key goes to the
+  session as it is.
 - The list comes back as soon as you press `←` or `Ctrl+]`. `claude attach` is then told to
   leave with its own `Ctrl+Z` in the background (`Esc` if agent view is up), keeping anything
   typed in the prompt.

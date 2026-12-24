@@ -209,36 +209,102 @@ fn mux_opts_in(dir: &Path) -> Vec<String> {
     .collect()
 }
 
-/// The PNG at `png` copied to a private folder in the temp dir of the machine at `target`
-/// (over the shared connection, never asking anything); its path there, or `None`.
-pub fn send_image(mux: &[String], target: &str, png: &Path) -> Option<String> {
-    if !ssh_target_ok(target) {
-        return None;
+/// A way to copy a pasted image to a session's machine.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageRoute {
+    /// Through the fleet server, as the session itself is opened: `EXE ssh MACHINE`. Works from
+    /// anywhere the view does.
+    Fleet { exe: PathBuf, machine: String },
+    /// Straight to the machine's own ssh target, over the shared connection: often a name only
+    /// its own network knows.
+    Direct { mux: Vec<String>, target: String },
+}
+
+impl ImageRoute {
+    /// The command that runs the shell `script` there (it never asks anything); `None` when the
+    /// machine's name or target is not plain.
+    fn command(&self, script: &str) -> Option<Command> {
+        let remote = format!("sh -c {}", shell_quote(script));
+        match self {
+            ImageRoute::Fleet { exe, machine } => {
+                if !crate::fleet::server::auth::valid_name(machine) {
+                    return None;
+                }
+                let mut cmd = Command::new(exe);
+                cmd.args(["ssh", machine, "--", &remote]);
+                Some(cmd)
+            }
+            ImageRoute::Direct { mux, target } => {
+                if !ssh_target_ok(target) {
+                    return None;
+                }
+                let mut cmd = Command::new("ssh");
+                cmd.args(mux)
+                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--"])
+                    .args([target, &remote]);
+                Some(cmd)
+            }
+        }
     }
+}
+
+/// How long one [`ImageRoute`] may take: a large screenshot over a slow uplink.
+const SEND_WITHIN: Duration = Duration::from_secs(60);
+
+/// The PNG at `png` copied to a private folder in the temp dir of the session's machine, by the
+/// first of `routes` that works; its path there, or why the first one failed.
+pub fn send_image(routes: &[ImageRoute], png: &Path) -> Result<String, String> {
     let name = format!("{}.png", crate::util::random_hex(8));
     let script = send_script(&name);
-    let file = std::fs::File::open(png).ok()?;
-    let mut cmd = Command::new("ssh");
-    cmd.args(mux)
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "--",
-            target,
-        ])
-        .arg(format!("sh -c {}", shell_quote(&script)))
-        .stdin(file)
+    let mut why = None;
+    for route in routes {
+        let Some(cmd) = route.command(&script) else {
+            continue;
+        };
+        match send_by(cmd, png, &name, SEND_WITHIN) {
+            Ok(path) => return Ok(path),
+            Err(e) => {
+                debug_log(&format!("image not sent by {route:?}: {e}"));
+                why.get_or_insert(e);
+            }
+        }
+    }
+    Err(why.unwrap_or_else(|| "there is no way to send files there".to_owned()))
+}
+
+/// Run `cmd` with the PNG as its stdin; the path it printed, which must be `name`'s.
+fn send_by(mut cmd: Command, png: &Path, name: &str, within: Duration) -> Result<String, String> {
+    let file = std::fs::File::open(png).map_err(|e| e.to_string())?;
+    cmd.stdin(file)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let out = spawn_locked(&mut cmd, &[]).ok()?.wait_with_output().ok()?;
-    let path = String::from_utf8(out.stdout).ok()?;
-    let ok = out.status.success()
+        .stderr(Stdio::piped());
+    let mut child = spawn_locked(&mut cmd, &[]).map_err(|e| e.to_string())?;
+    let until = Instant::now() + within;
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("no answer in {} s", within.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let path = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success()
         && path.starts_with('/')
-        && path.ends_with(&name)
-        && !path.chars().any(char::is_control);
-    ok.then_some(path)
+        && path.ends_with(name)
+        && !path.chars().any(char::is_control)
+    {
+        return Ok(path);
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let last = said.lines().map(str::trim).rfind(|l| !l.is_empty());
+    let last: String = last
+        .unwrap_or("the copy failed")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    Err(last)
 }
 
 /// The shell script [`send_image`] runs there: the PNG on its stdin saved as `name` in a
@@ -1324,13 +1390,93 @@ pub struct PtyIo<'a> {
     /// Leave the session when set: the view is ending ([`super::ending`]).
     pub ending: Option<&'a AtomicBool>,
     /// Ctrl+V in a session on another machine, whose Claude Code reads that machine's
-    /// clipboard: the view's clipboard image put there, as the path to paste; `None` (no image)
-    /// lets the key through.
+    /// clipboard: starts putting the view's clipboard image there; `None` (no image) lets the
+    /// key through.
     pub paste: Option<PasteImage<'a>>,
 }
 
 /// See [`PtyIo::paste`].
-pub type PasteImage<'a> = &'a (dyn Fn() -> Option<String> + Sync);
+pub type PasteImage<'a> = &'a (dyn Fn() -> Option<Sending> + Sync);
+
+/// An image on its way to the session's machine.
+pub struct Sending {
+    pub machine: String,
+    /// Its path there, or why it did not get there; once.
+    pub done: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+/// The line over the session's bottom row about a pasted image: on its way, or why it failed
+/// (for [`PASTE_FAILED_FOR`]). The session keeps drawing under it.
+enum PasteNote {
+    Sending {
+        since: Instant,
+        sending: Sending,
+        drawn: Option<Instant>,
+    },
+    Failed {
+        text: String,
+        until: Instant,
+        drawn: Option<Instant>,
+    },
+}
+
+/// How long a failed paste says why.
+const PASTE_FAILED_FOR: Duration = Duration::from_secs(8);
+
+impl PasteNote {
+    fn sending(&self) -> bool {
+        matches!(self, PasteNote::Sending { .. })
+    }
+
+    /// Whether it is to be drawn (again) now.
+    fn due(&mut self, now: Instant) -> bool {
+        let (PasteNote::Sending { drawn, .. } | PasteNote::Failed { drawn, .. }) = self;
+        let due = drawn.is_none_or(|t| now.duration_since(t) >= NOTICE_EVERY);
+        if due {
+            *drawn = Some(now);
+        }
+        due
+    }
+
+    fn text(&self, now: Instant) -> String {
+        match self {
+            PasteNote::Sending { since, sending, .. } => {
+                let since = now.duration_since(*since);
+                let spin = super::model::spinner((since.as_millis() / 80) as u64);
+                let secs = match since.as_secs() {
+                    0 => String::new(),
+                    s => format!(" {s}s"),
+                };
+                format!("{spin} sending your image to {}…{secs}", sending.machine)
+            }
+            PasteNote::Failed { text, .. } => text.clone(),
+        }
+    }
+}
+
+/// `text` in the view's amber on the bottom row of a screen of `rows` x `cols`, leaving the
+/// cursor and colours as they were.
+fn bottom_line(text: &str, rows: u16, cols: u16) -> Vec<u8> {
+    let room = usize::from(cols).saturating_sub(2);
+    let text: String = text.chars().take(room).collect();
+    let (r, g, b) = match super::ui::AMBER {
+        ratatui::style::Color::Rgb(r, g, b) => (r, g, b),
+        _ => (255, 193, 7),
+    };
+    format!("\x1b7\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[38;2;{r};{g};{b}m  {text}\x1b[0m\x1b8")
+        .into_bytes()
+}
+
+/// The session's own bottom row, drawn again where [`bottom_line`] was.
+fn own_bottom_line(screen: &vt100::Screen) -> Vec<u8> {
+    let (rows, cols) = screen.size();
+    let last = usize::from(rows.get()).saturating_sub(1);
+    let row = screen.rows_formatted(0, cols.get()).nth(last);
+    let mut out = format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K", rows.get()).into_bytes();
+    out.extend(row.unwrap_or_default().into_bytes());
+    out.extend_from_slice(b"\x1b[0m\x1b8");
+    out
+}
 
 /// Ctrl+V pressed on its own: the raw byte, or its kitty keyboard or modifyOtherKeys form.
 fn is_ctrl_v(data: &[u8]) -> bool {
@@ -1400,6 +1546,10 @@ fn pump(
     let mut ended: Option<String> = None;
     // An attach got back after the link went is held until it is ready.
     let mut reattach = false;
+    let mut pasting: Option<PasteNote> = None;
+    // What was typed while an image was on its way, read by read: it goes on after the image, so
+    // an Enter never sends the prompt without it.
+    let mut held: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
     loop {
         if ending.is_some_and(|e| e.load(Ordering::Relaxed)) {
             return Ok((End::Detached, false));
@@ -1446,7 +1596,11 @@ fn pump(
         ];
         let busy = reveal.busy() || nudge.busy();
         let mut wait = if busy { 10 } else { 200 };
-        if notice.is_some() {
+        let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
+        if !held.is_empty() && !hold_keys {
+            wait = 0;
+        }
+        if notice.is_some() || pasting.is_some() {
             wait = wait.min(NOTICE_EVERY.as_millis() as i32);
         }
         if let Some(due) = replies.due() {
@@ -1504,10 +1658,59 @@ fn pump(
                 out.overlay(&n.bytes(now, rows.get(), cols.get()))?;
             }
         }
-        if fds[0].revents != 0 {
-            let n = read_fd(input, &mut buf[..1024]).unwrap_or(0);
+        // Nothing is pasted, nor said, while the link is down: its own notice is up.
+        if notice.is_none() && !out.waiting() {
+            let (rows, cols) = screen.screen().size();
+            let result = match pasting.as_ref() {
+                Some(PasteNote::Sending { sending, .. }) => match sending.done.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(_) => Some(Err("the copy stopped".to_owned())),
+                    Ok(r) => Some(r.map_err(|e| format!("{}: {e}", sending.machine))),
+                },
+                _ => None,
+            };
+            match result {
+                Some(Ok(path)) => {
+                    debug_log("pasted a clipboard image on the session's machine");
+                    pasting = None;
+                    out.overlay(&own_bottom_line(screen.screen()))?;
+                    write_all_fd(m, &pasted_path(&path))?;
+                }
+                Some(Err(why)) => {
+                    pasting = Some(PasteNote::Failed {
+                        text: format!("couldn't paste your image on {why}"),
+                        until: now + PASTE_FAILED_FOR,
+                        drawn: None,
+                    });
+                }
+                None => {}
+            }
+            if matches!(&pasting, Some(PasteNote::Failed { until, .. }) if now >= *until) {
+                pasting = None;
+                out.overlay(&own_bottom_line(screen.screen()))?;
+            }
+            if let Some(p) = pasting.as_mut().filter(|p| !p.sending() || hold_keys) {
+                if p.due(now) {
+                    out.overlay(&bottom_line(&p.text(now), rows.get(), cols.get()))?;
+                }
+            }
+        }
+        let hold_keys = pasting.as_ref().is_some_and(PasteNote::sending) && !unlinked;
+        let replay = if hold_keys { None } else { held.pop_front() };
+        if replay.is_some() || fds[0].revents != 0 {
+            let n = match replay {
+                Some(k) => {
+                    buf[..k.len()].copy_from_slice(&k);
+                    k.len()
+                }
+                None => read_fd(input, &mut buf[..1024]).unwrap_or(0),
+            };
             if n == 0 || is_detach(&buf[..n]) {
                 return Ok((End::Detached, false));
+            }
+            if hold_keys {
+                held.push_back(buf[..n].to_vec());
+                continue;
             }
             let gated = soften(
                 gate.judge(&buf[..n], waiting || out.waiting(), now),
@@ -1538,9 +1741,12 @@ fn pump(
                     if gated != Gated::Replies {
                         super::presence::touch();
                     }
-                    if let Some(path) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
-                        debug_log("pasted a clipboard image on the session's machine");
-                        write_all_fd(m, &pasted_path(&path))?;
+                    if let Some(sending) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
+                        pasting = Some(PasteNote::Sending {
+                            since: now,
+                            sending,
+                            drawn: None,
+                        });
                         continue;
                     }
                     if left_key {
@@ -1718,14 +1924,7 @@ impl Notice {
 
     /// It drawn on a screen of `rows` x `cols`, leaving the cursor and colours as they were.
     fn bytes(&self, now: Instant, rows: u16, cols: u16) -> Vec<u8> {
-        let room = usize::from(cols).saturating_sub(2);
-        let text: String = self.text(now).chars().take(room).collect();
-        let (r, g, b) = match super::ui::AMBER {
-            ratatui::style::Color::Rgb(r, g, b) => (r, g, b),
-            _ => (255, 193, 7),
-        };
-        format!("\x1b7\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[38;2;{r};{g};{b}m  {text}\x1b[0m\x1b8")
-            .into_bytes()
+        bottom_line(&self.text(now), rows, cols)
     }
 }
 
@@ -2681,42 +2880,112 @@ mod tests {
         assert_eq!(joined(h).unwrap(), End::Detached);
     }
 
+    /// What the session gets and the terminal shows when ctrl+v, then Enter, are typed with
+    /// `image` as what sending the clipboard's image comes to (`None`: there is none).
+    fn ctrl_v_then_enter(
+        image: Option<Result<&'static str, &'static str>>,
+        want: &[u8],
+        until: &str,
+    ) -> (Vec<u8>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let script = format!(
+            "stty raw -echo; echo READY; head -c {} > {}; echo DONE; sleep 0.5",
+            want.len(),
+            got.display()
+        );
+        let (input, output) = (pipe(), pipe());
+        let paste = move || {
+            let image = image?;
+            let (tx, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = tx.send(image.map(str::to_owned).map_err(str::to_owned));
+            });
+            Some(Sending {
+                machine: "mini".into(),
+                done,
+            })
+        };
+        let h = std::thread::spawn({
+            let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+            move || {
+                let io = PtyIo {
+                    paste: Some(&paste),
+                    ..plain_io(i, o)
+                };
+                run_pty(&sh(&script), None, io, false, None)
+            }
+        });
+        read_until(output.r.as_raw_fd(), "READY");
+        write_all_fd(input.w.as_raw_fd(), b"\x16").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        write_all_fd(input.w.as_raw_fd(), b"\r").unwrap();
+        let shown = read_until(output.r.as_raw_fd(), until);
+        joined(h).unwrap();
+        (std::fs::read(&got).unwrap(), shown)
+    }
+
     #[test]
     fn ctrl_v_pastes_the_image_sent_to_the_sessions_machine_or_passes_through() {
         assert!(is_ctrl_v(b"\x16") && is_ctrl_v(b"\x1b[118;5u") && is_ctrl_v(b"\x1b[27;5;118~"));
         assert!(!is_ctrl_v(b"v") && !is_ctrl_v(b"\x16\x16") && !is_ctrl_v(b"\x1b[118;5:3u"));
-        for (image, want) in [
-            (
-                Some("/tmp/x/a.png"),
-                b"\x1b[200~/tmp/x/a.png\x1b[201~".to_vec(),
+        // Enter typed while the image is on its way goes after it.
+        let want = b"\x1b[200~/tmp/x/a.png\x1b[201~\r";
+        let (got, shown) = ctrl_v_then_enter(Some(Ok("/tmp/x/a.png")), want, "DONE");
+        assert_eq!(got, want);
+        assert!(shown.contains("sending your image to mini"), "{shown:?}");
+        let (got, shown) = ctrl_v_then_enter(None, b"\x16\r", "DONE");
+        assert_eq!(got, b"\x16\r");
+        assert!(!shown.contains("image"), "{shown:?}");
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_sent_says_why() {
+        let why = "couldn't paste your image on mini: no route";
+        let (got, _) = ctrl_v_then_enter(Some(Err("no route")), b"\r", why);
+        assert_eq!(got, b"\r", "the key typed after it still goes");
+    }
+
+    #[test]
+    fn an_image_goes_by_the_first_route_that_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let png = tmp.path().join("a.png");
+        std::fs::write(&png, b"\x89PNGdata").unwrap();
+        // Stands in for `pooltime`: runs the command after `ssh mini --` here.
+        let exe = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ImageRoute::Fleet {
+                exe: p,
+                machine: "mini".into(),
+            }
+        };
+        let tmpdir = tmp.path().display();
+        let good = exe(
+            "good",
+            &format!(
+                "[ \"$1 $2 $3\" = 'ssh mini --' ] || exit 1; export TMPDIR={tmpdir}; eval \"$4\""
             ),
-            (None, b"\x16".to_vec()),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let got = dir.path().join("got");
-            let script = format!(
-                "stty raw -echo; echo READY; head -c {} > {}; echo DONE; sleep 0.2",
-                want.len(),
-                got.display()
-            );
-            let (input, output) = (pipe(), pipe());
-            let paste = move || image.map(str::to_owned);
-            let h = std::thread::spawn({
-                let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
-                move || {
-                    let io = PtyIo {
-                        paste: Some(&paste),
-                        ..plain_io(i, o)
-                    };
-                    run_pty(&sh(&script), None, io, false, None)
-                }
-            });
-            read_until(output.r.as_raw_fd(), "READY");
-            write_all_fd(input.w.as_raw_fd(), b"\x16").unwrap();
-            read_until(output.r.as_raw_fd(), "DONE");
-            assert_eq!(std::fs::read(&got).unwrap(), want);
-            joined(h).unwrap();
-        }
+        );
+        let bad = exe("bad", "echo 'machine is offline' >&2; exit 255");
+        let path = send_image(&[bad.clone(), good], &png).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"\x89PNGdata");
+        let odd = ImageRoute::Direct {
+            mux: Vec::new(),
+            target: "-oProxyCommand=x".into(),
+        };
+        assert_eq!(
+            send_image(&[bad, odd], &png),
+            Err("machine is offline".into())
+        );
+        assert!(send_image(&[], &png).is_err());
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let e = send_by(slow, &png, "x.png", Duration::from_millis(50)).unwrap_err();
+        assert!(e.starts_with("no answer"), "{e}");
     }
 
     #[test]
