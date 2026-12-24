@@ -579,27 +579,28 @@ pub(super) fn act_spans(pieces: Vec<(String, bool)>) -> Vec<Span<'static>> {
 }
 
 /// `spans` in lines of `width`, broken at spaces: nothing is cut.
-fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+pub(super) fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
     let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
     let mut left = spans.into_iter().flat_map(|s| {
         let style = s.style;
         let all: Vec<char> = s.content.chars().collect();
         all.into_iter().map(move |c| (c, style))
     });
-    let chars: Vec<char> = text.chars().collect();
-    let rows = crate::fleet::view::input::wrap_row(&chars, width);
-    rows.into_iter()
-        .map(|(a, b)| {
-            let mut row: Vec<Span<'static>> = Vec::new();
-            for (c, style) in left.by_ref().take(b - a) {
-                match row.last_mut().filter(|s| s.style == style) {
-                    Some(s) => s.content.to_mut().push(c),
-                    None => row.push(Span::styled(c.to_string(), style)),
-                }
+    let style_line = |l: String| {
+        let mut row: Vec<Span<'static>> = Vec::new();
+        for c in l.chars() {
+            // Past the spaces a line was broken at.
+            let Some((_, style)) = left.find(|(had, _)| *had == c) else {
+                break;
+            };
+            match row.last_mut().filter(|s| s.style == style) {
+                Some(s) => s.content.to_mut().push(c),
+                None => row.push(Span::styled(c.to_string(), style)),
             }
-            row
-        })
-        .collect()
+        }
+        row
+    };
+    wrap(&text, width).into_iter().map(style_line).collect()
 }
 
 /// `why`, after its label (nothing where it is empty).

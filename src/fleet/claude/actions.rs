@@ -9,6 +9,9 @@ use super::jobfiles::valid_job_id;
 use super::reply::Delivery;
 use super::ClaudeCli;
 
+/// How the error of a reply starts that the session has as its next prompt, but was not woken for.
+pub const REPLY_QUEUED: &str = "the reply is queued";
+
 /// How long a quick reply waits for a stopped session to restart before answering.
 pub(super) const RESTART_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(300)
@@ -601,8 +604,8 @@ impl ClaudeCli {
         match tokio::time::timeout(wait, restart).await {
             Ok(done) => done?.map_err(|e| {
                 anyhow::anyhow!(
-                    "the reply is queued but the session did not restart ({e:#}); it is sent \
-                     when the session next starts"
+                    "{REPLY_QUEUED} but the session did not restart ({e:#}); it is sent when the \
+                     session next starts"
                 )
             }),
             // Still restarting; it delivers the reply when it is up.
@@ -1260,6 +1263,34 @@ esac
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(respawned.exists(), "the restart was cut short");
+    }
+
+    /// However a session ended, a reply is its next prompt and starts it again.
+    #[tokio::test]
+    async fn a_reply_wakes_a_session_however_it_ended() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        // Its own id: restarts are marked for the whole process.
+        let sid = "e32fa35d-5151-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        for state in ["done", "failed", "stopped", "blocked", "working"] {
+            let was = fake.calls().len();
+            let json = format!(r#"{{"sessionId":"{sid}","state":"{state}"}}"#);
+            std::fs::write(job.join("state.json"), json).unwrap();
+            cli.reply_session(sid, "carry on").await.unwrap();
+            let now = std::fs::read_to_string(job.join("state.json")).unwrap();
+            let now: serde_json::Value = serde_json::from_str(&now).unwrap();
+            assert_eq!(now["queuedPrompt"], "carry on", "{state}");
+            // On a loaded machine the reply can answer before the restart is recorded.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let woken =
+                || (fake.calls().iter().skip(was)).any(|c| c.ends_with("|respawn e32fa35d"));
+            while !woken() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(woken(), "{state}");
+        }
     }
 
     #[tokio::test]

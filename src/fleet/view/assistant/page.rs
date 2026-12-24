@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::asks::{Asks, NAME_MIN, NAME_MOST};
-use super::block::{act_spans, first_clause, needs_line, without_options, Fit, Frame};
+use super::block::{act_spans, first_clause, needs_line, without_options, wrap_spans, Fit, Frame};
 use super::brief::{Brief, Rec};
 use super::first::{asking_words, Stage};
 use super::home::{
@@ -27,9 +27,11 @@ use super::{
     REPEAT_GAP, SENT_KINDS,
 };
 use crate::config::Level;
-use crate::fleet::proto::{FleetSession, PrInfo};
+use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::fleet::view::app::{Action, App};
-use crate::fleet::view::model::{age, pad, row_age, summary, truncate};
+use crate::fleet::view::model::{
+    age, needs_input, pad, row_age, state_group, summary, truncate, Group,
+};
 use crate::fleet::view::ui::{safe_url, AMBER, DARK_GREY, GREY, LAVENDER, RED};
 
 /// From this width the page keeps its left [`PAGE_WIDTH`] columns and shows what the open
@@ -49,11 +51,33 @@ const NAME_LEAST: usize = 24;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
     Working,
+    /// Every other session that has no line above or under To check.
+    Other,
     ToCheck,
     Handled,
+    /// The rows of [`Section::Other`] past the first [`OTHER_MOST`]: a line at its end, until it is
+    /// opened.
+    Older,
 }
 
-const SECTIONS: [Section; 3] = [Section::Working, Section::ToCheck, Section::Handled];
+const SECTIONS: [Section; 4] = [
+    Section::Working,
+    Section::Other,
+    Section::ToCheck,
+    Section::Handled,
+];
+/// How many rows of the other sessions show at once.
+const OTHER_MOST: usize = 8;
+/// How many lines what a session said takes under the cursor.
+const SAID_MOST: usize = 3;
+
+/// Where a session's row is, and what puts it in its place there: one that asks first, then the
+/// one that stopped last.
+#[derive(Clone, Copy, Debug)]
+struct Stay {
+    section: Section,
+    place: (bool, u64),
+}
 
 /// An open project page.
 #[derive(Clone, Debug)]
@@ -72,6 +96,9 @@ pub(super) struct Page {
     /// The same, the latest last: `u` brings them back one by one.
     last_x: Vec<i64>,
     open: BTreeSet<Section>,
+    /// The rows of sessions that stay where they are whatever the session does: the one under the
+    /// cursor, and those with words of the owner's that are not sent.
+    stays: HashMap<String, Stay>,
     /// What was read of each decision's session, for coming back to it.
     read: HashMap<i64, Card>,
     /// `enter` is dropped until then: after the page opened or the cursor moved on by itself, so
@@ -311,6 +338,7 @@ impl App {
             } else {
                 BTreeSet::new()
             },
+            stays: HashMap::new(),
             read: HashMap::new(),
             quiet: now + AGREE_AFTER,
             quiet_tab: now + AGREE_AFTER,
@@ -324,6 +352,13 @@ impl App {
         self.page_sync(now);
         if let Some(p) = &mut self.assistant.page {
             p.came.clear();
+        }
+        let written: Vec<String> = (self.assistant.says.keys())
+            .filter(|id| self.session_out(id))
+            .cloned()
+            .collect();
+        for id in written {
+            self.page_stay(&id);
         }
         if quiet {
             let first = self.page_stops().into_iter().next();
@@ -433,6 +468,11 @@ impl App {
         let mut gone = cursor
             .as_ref()
             .is_some_and(|c| !self.page_stops().contains(c));
+        if gone && cursor == Some(Sel::Section(Section::Older)) {
+            // There are fewer of them now: on their heading.
+            self.page_land(Some(Sel::Section(Section::Other)), None);
+            gone = !self.page_stops().contains(&Sel::Section(Section::Other));
+        }
         // Something is being written or read about it: it stays, as a line that says it is
         // gone, and the words with it.
         let st = &mut self.assistant;
@@ -521,26 +561,108 @@ impl App {
         match s {
             Section::ToCheck => items(&h.to_check),
             Section::Handled => items(&h.handled),
-            Section::Working => h
-                .sessions
-                .iter()
-                .filter(|s| {
-                    // One the owner wrote to stays while that is not sent.
-                    if self.session_out(&s.info.session_id) {
-                        return true;
-                    }
-                    // With no project all of them: each has its own level and care to set.
-                    let group = super::super::model::state_group(&s.info);
-                    (key.1.is_empty() || group == super::super::model::Group::Working)
-                        && !h
-                            .decisions
-                            .iter()
-                            .any(|i| i.session_id == s.info.session_id)
-                })
-                .map(|s| s.info.session_id.clone())
-                .chain(self.sessions_gone(&key))
-                .map(Sel::Session)
-                .collect(),
+            Section::Working | Section::Other => {
+                let mut rows: Vec<(Stay, String)> = (h.sessions.iter())
+                    .filter_map(|s| Some((self.session_stay(h, s)?, s.info.session_id.clone())))
+                    .chain(self.sessions_gone(&key, h))
+                    .filter(|(stay, _)| stay.section == s)
+                    .collect();
+                if s == Section::Other {
+                    rows.sort_by_key(|(stay, _)| {
+                        let (asks, stopped) = stay.place;
+                        (!asks, std::cmp::Reverse(stopped))
+                    });
+                }
+                rows.into_iter().map(|(_, id)| Sel::Session(id)).collect()
+            }
+            Section::Older => Vec::new(),
+        }
+    }
+
+    /// The rows of an open section, and how many more there are. Never left out: a session that
+    /// asks, one with the owner's words, and the row under the cursor.
+    fn page_rows(&self, s: Section) -> (Vec<Sel>, usize) {
+        let mut rows = self.page_section(s);
+        let page = self.assistant.page.as_ref();
+        let all = page.is_none_or(|p| p.open.contains(&Section::Older));
+        if s != Section::Other || all {
+            return (rows, 0);
+        }
+        let of = rows.len();
+        let mut n = 0;
+        rows.retain(|sel| {
+            n += 1;
+            let Sel::Session(id) = sel else {
+                return true;
+            };
+            let st = &self.assistant;
+            let said = |id: &String| {
+                st.says
+                    .get(id)
+                    .is_some_and(|say| st.answer_of(*say).is_some())
+            };
+            n <= OTHER_MOST
+                || self.page_on(id)
+                || self.session_out(id)
+                || said(id)
+                || (self.assistant_session(id)).is_some_and(|s| needs_input(&s.info))
+        });
+        let left = of - rows.len();
+        (rows, left)
+    }
+
+    /// Whether the page's cursor is on session `id`.
+    fn page_on(&self, id: &str) -> bool {
+        let cursor = self.assistant.page.as_ref().and_then(|p| p.cursor.as_ref());
+        matches!(cursor, Some(Sel::Session(on)) if on == id)
+    }
+
+    /// Where the row of session `s` is; `None` for one that has a line among the decisions or under
+    /// To check.
+    fn session_stay(&self, h: &Has, s: &FleetSession) -> Option<Stay> {
+        let id = &s.info.session_id;
+        let p = self.assistant.page.as_ref()?;
+        let out = self.session_out(id);
+        if let Some(stay) = p.stays.get(id).filter(|_| out || self.page_on(id)) {
+            return Some(*stay);
+        }
+        let place = (needs_input(&s.info), row_age(&s.info).unwrap_or(0));
+        let stay = |section| Some(Stay { section, place });
+        let decides = h.decisions.iter().any(|i| i.session_id == *id);
+        if p.project.is_empty() {
+            // All of them: each has its own level and care to set.
+            return stay(Section::Working).filter(|_| out || !decides);
+        }
+        let has_line = || {
+            let mine = |i: &AItem| i.session_id == *id;
+            // Not one that is off the list or was resolved: nothing can be written there.
+            let lines = p.order.iter().filter(|n| {
+                self.page_item(**n).is_some_and(|i| mine(&i))
+                    && !matches!(self.page_stand(**n), Stand::Off | Stand::Gone)
+            });
+            let check = h.to_check.iter().any(|i| mine(i));
+            decides || check || lines.count() > 0
+        };
+        if !out && has_line() {
+            return None;
+        }
+        stay(match state_group(&s.info) {
+            Group::Working => Section::Working,
+            _ => Section::Other,
+        })
+    }
+
+    /// Keep the row of session `id` where it is now ([`Page::stays`]).
+    fn page_stay(&mut self, id: &str) {
+        let Some(key) = self.page_key_of() else {
+            return;
+        };
+        let all = self.assistant_has();
+        let h = all.get(&key);
+        let s = h.and_then(|h| h.sessions.iter().find(|s| s.info.session_id == id));
+        let stay = s.zip(h).and_then(|(s, h)| self.session_stay(h, s));
+        if let (Some(stay), Some(p)) = (stay, self.assistant.page.as_mut()) {
+            p.stays.entry(id.to_owned()).or_insert(stay);
         }
     }
 
@@ -556,19 +678,31 @@ impl App {
         })
     }
 
-    /// The sessions of project `key` that are no longer in the fleet and have such words.
-    fn sessions_gone(&self, key: &Key) -> Vec<String> {
+    /// The sessions of project `key` that are no longer in the fleet, or offline, and have such
+    /// words.
+    fn sessions_gone(&self, key: &Key, h: &Has) -> Vec<(Stay, String)> {
         let mut gone: Vec<String> = (self.assistant.says.iter())
             .filter(|(sid, id)| {
                 self.say_item_of(**id)
                     .is_some_and(|i| i.profile == key.0 && i.project == key.1)
-                    && self.assistant_session(sid).is_none()
+                    && !h.sessions.iter().any(|s| s.info.session_id == **sid)
                     && self.session_out(sid)
             })
             .map(|(sid, _)| sid.clone())
             .collect();
         gone.sort();
-        gone
+        let stays = self.assistant.page.as_ref().map(|p| &p.stays);
+        let was = |id: &String| {
+            let section = if key.1.is_empty() {
+                Section::Working
+            } else {
+                Section::Other
+            };
+            let place = (false, 0);
+            let stay = stays.and_then(|s| s.get(id).copied());
+            stay.unwrap_or(Stay { section, place })
+        };
+        gone.into_iter().map(|id| (was(&id), id)).collect()
     }
 
     /// The item that stands for a session the owner wrote to.
@@ -586,13 +720,14 @@ impl App {
         };
         let mut out: Vec<Sel> = p.order.iter().map(|id| Sel::Item(*id)).collect();
         for s in SECTIONS {
-            let rows = self.page_section(s);
+            let (rows, older) = self.page_rows(s);
             if rows.is_empty() {
                 continue;
             }
             out.push(Sel::Section(s));
             if p.open.contains(&s) {
                 out.extend(rows);
+                out.extend((older > 0).then_some(Sel::Section(Section::Older)));
             }
         }
         out
@@ -700,6 +835,19 @@ impl App {
                 r.asleep = true;
             }
         }
+        // The row it comes to stays there, and the ones left behind go where they belong now.
+        let left: Vec<String> = (self.assistant.page.iter())
+            .flat_map(|p| p.stays.keys())
+            .filter(|id| !self.page_on(id) && !self.session_out(id))
+            .cloned()
+            .collect();
+        if let Some(p) = self.assistant.page.as_mut() {
+            p.stays.retain(|id, _| !left.contains(id));
+            if let Some(Sel::Session(id)) = p.cursor.clone() {
+                self.page_stay(&id);
+            }
+        }
+        let st = &self.assistant;
         let now = landed.unwrap_or_else(Instant::now);
         if let Some(id) = st.here().filter(|_| landed.is_none()) {
             self.take_up(id, now);
@@ -877,6 +1025,9 @@ impl App {
         let at = st.page.as_ref().and_then(|p| p.cursor.as_ref()) == Some(&sel);
         if let Sel::Section(s) = sel {
             self.page_toggle(s);
+            if s == Section::Older {
+                return;
+            }
         }
         if !at {
             self.page_land(Some(sel), None);
@@ -884,6 +1035,17 @@ impl App {
     }
 
     fn page_toggle(&mut self, s: Section) {
+        if s == Section::Older {
+            // Its line goes: on to the first row that was behind it.
+            let was = self.page_rows(Section::Other).0;
+            if let Some(p) = self.assistant.page.as_mut() {
+                p.open.insert(s);
+            }
+            let rows = self.page_rows(Section::Other).0;
+            let first = rows.into_iter().find(|r| !was.contains(r));
+            self.page_land(first, None);
+            return;
+        }
         if let Some(p) = self.assistant.page.as_mut() {
             if !p.open.remove(&s) {
                 p.open.insert(s);
@@ -1085,10 +1247,13 @@ impl App {
             if let Some(a) = self.assistant_take_back() {
                 let id = a.item.id;
                 let sel = if id < 0 {
+                    let sid = a.item.session_id.clone();
+                    self.page_stay(&sid);
                     if let Some(p) = self.assistant.page.as_mut() {
-                        p.open.insert(Section::Working);
+                        let at = p.stays.get(&sid).map_or(Section::Other, |s| s.section);
+                        p.open.insert(at);
                     }
-                    Sel::Session(a.item.session_id.clone())
+                    Sel::Session(sid)
                 } else {
                     Sel::Item(id)
                 };
@@ -1491,6 +1656,10 @@ impl App {
                 if live && wide && !given && !matches!(stand, Stand::Theirs) {
                     add("x off the list", 5);
                 }
+            }
+            Some(Sel::Section(Section::Older)) => {
+                add("→ show them", 0);
+                add("↑↓ move", 1);
             }
             Some(Sel::Section(_)) => {
                 add("→ show / hide", 0);
@@ -2299,7 +2468,7 @@ impl App {
         }
         let mut first = true;
         for s in SECTIONS {
-            let rows = self.page_section(s);
+            let (rows, older) = self.page_rows(s);
             if rows.is_empty() {
                 continue;
             }
@@ -2309,19 +2478,24 @@ impl App {
             let name = match s {
                 Section::Working if p.project.is_empty() => "Other sessions".to_owned(),
                 Section::Working => "Working".to_owned(),
+                Section::Other | Section::Older => "Other sessions".to_owned(),
                 Section::ToCheck => "To check".to_owned(),
                 Section::Handled => format!("Handled since {}", clock(self.assistant.since)),
             };
-            let text = format!("{name}  {} {}", rows.len(), if open { "▾" } else { "▸" });
-            let mut l = CardLines::default();
-            l.push(if selected {
-                Line::from(vec![
-                    Span::styled("❯ ", lavender),
-                    Span::styled(text, lavender),
-                ])
+            let of = rows.len() + older;
+            let text = format!("{name}  {of} {}", if open { "▾" } else { "▸" });
+            let mut head = if selected {
+                vec![Span::styled("❯ ", lavender), Span::styled(text, lavender)]
             } else {
-                Line::styled(format!(" {text}"), grey)
-            });
+                vec![Span::styled(format!(" {text}"), grey)]
+            };
+            if !open && matches!(s, Section::Working | Section::Other) && !p.project.is_empty() {
+                let used = head.iter().map(Span::width).sum::<usize>() + 2;
+                head.push(Span::raw("  "));
+                head.extend(self.session_names(s, edge.saturating_sub(used)));
+            }
+            let mut l = CardLines::default();
+            l.push(Line::from(head));
             out.push(Block {
                 sel: Some(sel),
                 gap: first || (fit.between && open),
@@ -2335,8 +2509,7 @@ impl App {
                 let selected = p.cursor.as_ref() == Some(&sel);
                 let l = match &sel {
                     Sel::Session(id) => {
-                        let mut l = CardLines::default();
-                        l.push(self.session_row(id, selected, width, now_ms, now));
+                        let mut l = self.session_row(id, selected, width, now_ms, now);
                         if let Some(say) = self.assistant.says.get(id).filter(|_| selected) {
                             self.words_under(&mut l, *say, edge);
                         }
@@ -2361,8 +2534,70 @@ impl App {
                     out: l,
                 });
             }
+            if older > 0 {
+                let sel = Sel::Section(Section::Older);
+                let on = p.cursor.as_ref() == Some(&sel);
+                let lead = if on { "❯   " } else { "    " };
+                let style = if on { lavender } else { grey };
+                let mut l = CardLines::default();
+                l.push(Line::styled(format!("{lead}{older} older ▸"), style));
+                out.push(Block {
+                    sel: Some(sel),
+                    gap: false,
+                    out: l,
+                });
+            }
         }
         out
+    }
+
+    /// Who is in a folded section, in the order of its rows: as many as fit in `room`, and how many
+    /// more. One that asks is in amber.
+    fn session_names(&self, s: Section, room: usize) -> Vec<Span<'static>> {
+        let grey = Style::new().fg(GREY);
+        let names: Vec<(String, bool)> = (self.page_section(s).iter())
+            .filter_map(|sel| match sel {
+                Sel::Session(id) => Some((
+                    clip(&one_line(&self.session_name(id)), 32),
+                    (self.assistant_session(id)).is_some_and(|s| needs_input(&s.info)),
+                )),
+                _ => None,
+            })
+            .collect();
+        let more = |n: usize| match names.len() - n {
+            0 => String::new(),
+            left => format!(" · +{left}"),
+        };
+        let long = |n: usize| {
+            let own: usize = names[..n].iter().map(|(t, _)| t.chars().count() + 3).sum();
+            own.saturating_sub(3) + more(n).chars().count()
+        };
+        // One at least, cut where that is too long.
+        let n = (1..=names.len()).rev().find(|n| long(*n) <= room);
+        let n = n.unwrap_or(1).min(names.len());
+        let mut out: Vec<Span<'static>> = Vec::new();
+        for (name, asks) in &names[..n] {
+            if !out.is_empty() {
+                out.push(Span::styled(" · ", grey));
+            }
+            let left = room.saturating_sub(more(n).chars().count()).max(4);
+            let color = if *asks { AMBER } else { GREY };
+            out.push(Span::styled(clip(name, left), Style::new().fg(color)));
+        }
+        out.push(Span::styled(more(n), grey));
+        out
+    }
+
+    /// What session `id` is called: as the fleet has it, or as it was when the owner wrote to it.
+    fn session_name(&self, id: &str) -> String {
+        let say = self.assistant.says.get(id).copied();
+        match (self.assistant_session(id), say) {
+            (Some(s), _) => s.info.name.clone(),
+            (None, Some(say)) => self
+                .say_item_of(say)
+                .map_or_else(String::new, |i| i.name.clone()),
+            _ => String::new(),
+        }
     }
 
     /// The owner's words for `id` under its row, as they are or being typed.
@@ -2389,8 +2624,9 @@ impl App {
         }
     }
 
-    /// A session's row: what it is doing, or how the owner's words to it stand.
-    /// At its right its age, as the sessions list has it.
+    /// A session's row: what it is doing or how it ended, or how the owner's words to it stand.
+    /// At its right its age, as the sessions list has it. Under the cursor what has no room on the
+    /// row goes on under it.
     fn session_row(
         &self,
         id: &str,
@@ -2398,58 +2634,126 @@ impl App {
         width: usize,
         now_ms: u64,
         now: Instant,
-    ) -> Line<'static> {
+    ) -> CardLines {
         let edge = width.saturating_sub(1);
         let grey = Style::new().fg(GREY);
         let amber = Style::new().fg(AMBER);
         let st = &self.assistant;
         let say = st.says.get(id).copied();
         let s = self.assistant_session(id);
-        let name = match (s, say.and_then(|say| self.say_item_of(say))) {
-            (Some(s), _) => s.info.name.clone(),
-            (None, Some(i)) => i.name.clone(),
-            _ => String::new(),
-        };
-        // The owner's words need the room where it is narrow.
-        let out = say.is_some_and(|say| st.answer_of(say).is_some());
-        let when = (s.filter(|_| width >= WIDE || !out))
-            .map(|s| age(now_ms, row_age(&s.info)))
-            .unwrap_or_default();
-        let room = edge.saturating_sub(4 + 34 + 2 + when.chars().count());
-        let out = say.and_then(|say| {
-            if let Some(a) = st.answer_of(say) {
-                let (tail, back) = self.answer_tail(a, true, now);
-                let key = match back {
-                    // As on a decision's line: the words need the room.
-                    true if width < WIDE => " · u undo",
-                    true => " · u take it back",
-                    false => "",
-                };
-                let after = "you said \"\" · ".chars().count() + tail.len() + key.len();
-                let words = clip(&one_line(&a.words.text), room.saturating_sub(after).max(4));
-                return Some(vec![
-                    Span::styled("you said \"", grey),
-                    Span::raw(words),
-                    Span::styled(format!("\" · {tail}{key}"), grey),
-                ]);
-            }
-            let r = match st.returned.get(&say) {
-                Some(r) => r.said(),
-                None => {
-                    let r = st.replies.get(&say);
-                    let r = r.filter(|r| r.has_words() && !selected)?;
-                    format!("{}, not sent", r.count())
-                }
+        let sent = say.and_then(|say| st.answer_of(say));
+        let when = s.map(|s| age(now_ms, row_age(&s.info)));
+        let when = when.unwrap_or_default();
+        let whole = edge.saturating_sub(SAID_AT + 2);
+        let mut room = whole.saturating_sub(when.chars().count());
+        let mut most = SAID_MOST;
+        let mut under = Vec::new();
+        let mut aged = true;
+        let said = if let Some(a) = sent {
+            let (tail, back) = self.answer_tail(a, true, now);
+            let key = match back {
+                // As on a decision's line: the words need the room.
+                true if width < WIDE => " · u undo",
+                true => " · u take it back",
+                false => "",
             };
-            Some(vec![Span::styled(clip(&r, room), amber)])
-        });
-        let doing = || match s {
-            Some(s) => one_line(&summary(s)),
-            None => "no longer in the fleet".to_owned(),
+            let words = one_line(&a.words.text);
+            let n = |s: &str| s.chars().count();
+            let after = n("you said \"\" · ") + n(&tail) + n(key);
+            // The owner's words need the room where it is narrow.
+            aged = width >= WIDE;
+            let wide = if aged { room } else { whole + 2 };
+            let mut spans = Vec::new();
+            if selected && n(&words) + after > wide {
+                // Said once: whole, under the row.
+                aged = true;
+                under = said_lines(&a.words.text, edge);
+                spans.push(Span::styled(tail, grey));
+            } else {
+                room = wide;
+                let words = clip(&words, room.saturating_sub(after).max(4));
+                spans.push(Span::styled("you said \"", grey));
+                spans.push(Span::raw(words));
+                spans.push(Span::styled(format!("\" · {tail}"), grey));
+            }
+            if back {
+                spans.extend(undo_key(key));
+            }
+            spans
+        } else {
+            let returned = say.and_then(|say| st.returned.get(&say));
+            let kept = say.and_then(|say| st.replies.get(&say));
+            let kept = kept.filter(|r| r.has_words() && !selected);
+            match (returned, kept) {
+                (Some(r), _) => {
+                    // Why it is back is read whole.
+                    most = parts::SAY_MOST;
+                    vec![Span::styled(one_line(&r.said()), amber)]
+                }
+                (None, Some(r)) => vec![Span::styled(format!("{}, not sent", r.count()), amber)],
+                _ => self.session_says(s),
+            }
         };
-        let rest = out.unwrap_or_else(|| vec![Span::styled(clip(&doing(), room), grey)]);
-        let left = session_line(&name, selected, rest).spans;
-        ends(left, vec![Span::styled(when, grey)], edge)
+        let mut lines = wrap_spans(said, room.max(8)).into_iter();
+        let mut first = lines.next().unwrap_or_default();
+        let mut more: Vec<Vec<Span<'static>>> = lines.collect();
+        if !more.is_empty() && !selected {
+            // As much of it as the row has room for.
+            let all = std::iter::once(&first).chain(&more).flatten();
+            first = cut_spans(all.cloned().collect(), room);
+            more.clear();
+        } else if more.len() >= most {
+            let rest = more.split_off(most - 2).into_iter().flatten().collect();
+            more.push(cut_spans(rest, room));
+        }
+        let mut out = CardLines::default();
+        let left = session_line(&self.session_name(id), selected, first).spans;
+        let when = if aged { when } else { String::new() };
+        out.push(ends(left, vec![Span::styled(when, grey)], edge));
+        for l in more {
+            let mut spans = vec![Span::raw(" ".repeat(SAID_AT))];
+            spans.extend(l);
+            out.push(Line::from(spans));
+        }
+        out.lines.extend(under);
+        out
+    }
+
+    /// What a session says on its row: what it asks, how it ended, what it said last.
+    fn session_says(&self, s: Option<&FleetSession>) -> Vec<Span<'static>> {
+        let grey = Style::new().fg(GREY);
+        let Some(s) = s else {
+            return vec![Span::styled("no longer in the fleet", grey)];
+        };
+        if s.offline_since.is_some() {
+            return vec![Span::styled(format!("{} is offline", s.machine), grey)];
+        }
+        let no_project = (self.assistant.page.as_ref()).is_some_and(|p| p.project.is_empty());
+        let last = |t: &Option<String>| t.as_deref().map(one_line).unwrap_or_default();
+        let after = |lead: &str, text: String| match text.is_empty() {
+            true => lead.to_owned(),
+            false => format!("{lead} · {text}"),
+        };
+        if no_project {
+            return vec![Span::styled(one_line(&summary(s)), grey)];
+        }
+        if needs_input(&s.info) {
+            let asks = s.info.needs.as_ref().or(s.info.detail.as_ref()).cloned();
+            let text = after("asks", last(&asks));
+            return vec![Span::styled(text, Style::new().fg(AMBER))];
+        }
+        let detail = last(&s.info.detail);
+        let ended = state_group(&s.info) == Group::Completed;
+        match s.info.state {
+            SessionState::Failed => vec![
+                Span::styled("failed", Style::new().fg(RED)),
+                Span::styled(after("", detail), grey),
+            ],
+            SessionState::Stopped => vec![Span::styled(after("stopped", detail), grey)],
+            _ if ended && detail.is_empty() => vec![Span::styled("done", grey)],
+            _ if ended => vec![Span::styled(detail, grey)],
+            _ => vec![Span::styled(one_line(&summary(s)), grey)],
+        }
     }
 
     fn assistant_session(&self, id: &str) -> Option<&FleetSession> {
@@ -2962,6 +3266,55 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
         }
         keys.retain(|(_, d)| *d != soonest);
     }
+}
+
+/// The column what a session says starts at, after its name.
+const SAID_AT: usize = 4 + 34;
+
+/// The owner's words `text` after their label, whole: past [`parts::SAY_MOST`] lines how many more
+/// there are.
+fn said_lines(text: &str, edge: usize) -> Vec<Line<'static>> {
+    let grey = Style::new().fg(GREY);
+    let room = edge.saturating_sub(INDENT + LABEL).max(8);
+    let all: Vec<String> = (text.lines()).flat_map(|l| super::wrap(l, room)).collect();
+    let left = all.len().saturating_sub(parts::SAY_MOST);
+    let lead = |n: usize| {
+        let label = if n == 0 { "you said" } else { "" };
+        Span::styled(format!("{}{}", " ".repeat(INDENT), pad(label, LABEL)), grey)
+    };
+    let mut out: Vec<Line<'static>> = (all.into_iter().take(parts::SAY_MOST).enumerate())
+        .map(|(n, l)| Line::from(vec![lead(n), Span::raw(l)]))
+        .collect();
+    if left > 0 {
+        let s = if left == 1 { "" } else { "s" };
+        let text = Span::styled(format!("↓ {left} line{s}"), grey);
+        out.push(Line::from(vec![lead(1), text]));
+    }
+    out
+}
+
+/// `spans` in at most `room` characters.
+fn cut_spans(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
+    if spans.iter().map(Span::width).sum::<usize>() <= room {
+        return spans;
+    }
+    let mut left = room;
+    let mut out = Vec::new();
+    for s in spans {
+        let n = s.content.chars().count();
+        // Whole only where the mark that it is cut fits after it.
+        if n < left {
+            left -= n;
+            out.push(s);
+            continue;
+        }
+        out.push(Span::styled(
+            clip(&format!("{}  ", s.content), left),
+            s.style,
+        ));
+        break;
+    }
+    out
 }
 
 /// A session's row: its name, then `rest`.

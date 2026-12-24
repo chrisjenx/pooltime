@@ -964,12 +964,7 @@ fn send_answer(
         } => rt.spawn(async move {
             let msg = match c.reply(&session_id, &text, &[]).await {
                 Ok((_, r)) if r.ok => Msg::AssistantSent { id },
-                Ok((m, r)) => Msg::AssistantRestore {
-                    id,
-                    text,
-                    reason: r.error.unwrap_or_else(|| format!("{m} refused it")),
-                    unconfirmed: false,
-                },
+                Ok((m, r)) => say_refused(id, text, &m, r.error),
                 Err(e) => answer_failed(id, text, true, &e),
             };
             let _ = tx.send(msg);
@@ -987,6 +982,24 @@ fn send_answer(
         }),
         _ => return None,
     })
+}
+
+/// The words `text` to a session that `machine` did not take, and why. One that has them and could
+/// not wake the session keeps them for when it starts: they are not "not sent".
+fn say_refused(id: i64, text: String, machine: &str, error: Option<String>) -> Msg {
+    let error = error.unwrap_or_else(|| format!("{machine} refused it"));
+    let queued = error.starts_with(crate::fleet::claude::actions::REPLY_QUEUED);
+    Msg::AssistantRestore {
+        id,
+        text,
+        reason: match queued {
+            true => format!(
+                "{machine} has it queued but could not wake the session: sent when that next starts"
+            ),
+            false => error,
+        },
+        unconfirmed: queued,
+    }
 }
 
 /// What the server's `item` (`None`: it could not be asked) says of the answer `text` to it.

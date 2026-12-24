@@ -808,8 +808,12 @@ fn words_to_a_working_session_go_from_its_row() {
     };
     assert!(row(&a).contains("you said \"delete the old rows, x\" · sends in"));
     let lines = lines_of(&a, 80, 24);
-    let narrow = &lines[row_with(&lines, "Search index")];
-    assert!(narrow.ends_with("s · u undo"), "{narrow}");
+    let at = row_with(&lines, "Search index");
+    // Too long for the row there: whole under it, and said once.
+    assert!(lines[at].contains(" sends in "), "{}", lines[at]);
+    assert!(lines[at].contains("s · u undo  "), "{}", lines[at]);
+    assert!(lines[at].ends_with("  12m"), "{}", lines[at]);
+    assert_eq!(lines[at + 1], "    you said   delete the old rows, x");
     ch(&mut a, 'u');
     assert_eq!(text_of(&a), "delete the old rows, x");
     later(&mut a, KeyCode::Enter);
