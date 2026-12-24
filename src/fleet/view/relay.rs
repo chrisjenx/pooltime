@@ -2978,11 +2978,15 @@ mod tests {
             got = got.display()
         );
         let (input, output) = (pipe(), pipe());
+        // The image gets there (or fails) only once the relay has read every key.
+        let typed = std::sync::Arc::new(AtomicBool::new(false));
+        let all_typed = typed.clone();
         let paste = move || {
             let image = image?;
             let (tx, done) = std::sync::mpsc::channel();
+            let typed = typed.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
+                wait_until(|| typed.load(Ordering::Relaxed));
                 let _ = tx.send(image.map(str::to_owned).map_err(str::to_owned));
             });
             Some(Sending {
@@ -3001,12 +3005,17 @@ mod tests {
             }
         });
         read_until(output.r.as_raw_fd(), "READY");
-        write_all_fd(input.w.as_raw_fd(), b"\x16").unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        for k in keys {
+        for k in [&[&b"\x16"[..]], keys].concat() {
             write_all_fd(input.w.as_raw_fd(), k).unwrap();
-            std::thread::sleep(Duration::from_millis(30));
+            // Each key in a read of its own.
+            wait_until(|| {
+                let mut left: libc::c_int = 0;
+                // SAFETY: FIONREAD writes one int, for a pipe that is open.
+                unsafe { libc::ioctl(input.r.as_raw_fd(), libc::FIONREAD as _, &mut left) };
+                left == 0
+            });
         }
+        all_typed.store(true, Ordering::Relaxed);
         let shown = read_until(output.r.as_raw_fd(), until);
         joined(h).unwrap();
         (std::fs::read(&got).unwrap(), shown)
