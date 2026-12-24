@@ -539,6 +539,13 @@ mod tests {
             assert_eq!(at(line, "a.com").as_deref(), a, "{line}");
             assert_eq!(at(line, "b.com").as_deref(), b, "{line}");
         }
+        for line in [
+            "requests.get('https://a.com/x').json()",
+            "f('https://a.com/x',timeout=3)",
+            "[https://a.com/x](./r)",
+        ] {
+            assert_eq!(at(line, "a.com").as_deref(), a, "{line}");
+        }
         let inner = "https://a.com/?to=https://b.com/y";
         assert_eq!(at(inner, "b.com").as_deref(), Some(inner));
         assert_eq!(at("https://a.com/ab… x", "a.com"), None, "cut short");

@@ -127,6 +127,13 @@ impl Row {
         let start = (0..=click).rev().find(starts)?;
         let end = (start + 1..word.len()).find(starts).unwrap_or(word.len());
         let mut url = &word[start..end];
+        // The text around it goes on in the same word: `get('https://a').json()`, `[https://a](b)`.
+        let close = if word[..start].ends_with('\'') {
+            "'"
+        } else {
+            "]("
+        };
+        url = url.split_once(close).map_or(url, |(u, _)| u);
         loop {
             let cut = url.trim_end_matches(|c| ".,;:!?'*_[]({}|".contains(c));
             // A `)` is the text's own unless the address opened it.
