@@ -36,7 +36,6 @@ use crate::fleet::guess;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
 use crate::fleet::server::assistant::own_folder;
 use crate::fleet::server::assistant::stall::waiting_sentence;
-use asks::Asks;
 use block::{Fit, Frame};
 use brief::{Brief, BriefIn, Rec};
 use first::Ended;
@@ -536,8 +535,8 @@ impl Picker {
     }
 }
 
-/// An answer that waits for `y`: one the server wanted a second thought about (a 409 that
-/// `force` overrides), or an agreed reply to an always-ask item (the risk named).
+/// An answer the server wanted a second thought about (a 409 that `force` overrides): `y` sends
+/// it past that. Nothing else is asked about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Confirm {
     id: i64,
@@ -545,10 +544,6 @@ struct Confirm {
     label: String,
     text: String,
     reason: String,
-    /// `y` sends with `force` (past the server's 409).
-    force: bool,
-    /// What sending it does, for an agreed reply.
-    asks: Option<Asks>,
 }
 
 #[derive(Default)]
@@ -831,21 +826,11 @@ impl State {
         self.confirm.is_some()
     }
 
-    /// The y/n that is asked, in `room` characters: what the answers above it do, or why the
-    /// server wants a second thought.
-    fn asked_line(&self, room: usize) -> String {
+    /// The y/n that is asked: why the server wants a second thought.
+    fn asked_line(&self) -> String {
         let Some(c) = &self.confirm else {
             return String::new();
         };
-        if let Some(asks) = &c.asks {
-            // The whole reply is right above.
-            let several = self.replies.get(&c.id).filter(|r| r.several());
-            let sends = match several {
-                Some(r) => asks::Sends::Answers(r.answers()),
-                None => asks::Sends::Reply(&c.text),
-            };
-            return asks.line(&sends, room);
-        }
         // A reason that names the session needs no label before it.
         let lead = if c.reason.starts_with(&c.label) {
             String::new()
@@ -1030,17 +1015,6 @@ fn item_peek<'a>(i: &AItem, peek: Option<&'a Peek>) -> Option<&'a Peek> {
             && p.last_user_at.is_none_or(|t| t <= i.created_at)
             && (i.stall != "question" || p.question.is_some())
     })
-}
-
-/// Whether `draft` is one of the answers a number puts on the line (the server's or the
-/// session's options), as it was put there: a number may replace it.
-fn is_a_pick(i: &AItem, peek: Option<&Peek>, draft: &str) -> bool {
-    let key = answer_key(draft);
-    i.suggested_answers.iter().any(|a| answer_key(a) == key)
-        || asked(peek)
-            .iter()
-            .flat_map(|q| &q.options)
-            .any(|o| answer_key(&o.label) == key)
 }
 
 /// What a session has left open, as the snapshot shows it now: its open and draft pull requests
@@ -2323,7 +2297,7 @@ impl App {
             self.set_status("the answers changed: enter to send them", false, now);
             return;
         }
-        self.page_hold(item, c.force, now);
+        self.page_hold(item, true, now);
     }
 
     /// Keys on the first screen.
@@ -3346,10 +3320,6 @@ impl App {
             })
             .into_iter()
             .collect();
-        if self.asks_first(&i, &b, Some(card)) {
-            let sep = if right.is_empty() { "" } else { " · " };
-            right.push(Span::styled(format!("{sep}y/n first"), grey));
-        }
         if self.assistant.replies.get(&i.id).is_some_and(|r| r.changed) {
             right = vec![Span::styled(reply::CHANGED, Style::new().fg(AMBER))];
         }
@@ -3374,6 +3344,8 @@ impl App {
             }
         }
         out.keep = block.keep.map(|(from, end)| (from + at, end + at));
+        let pinned = std::mem::take(&mut block.pinned).into_iter();
+        out.pinned = pinned.map(|(from, end)| (from + at, end + at)).collect();
         out.append(block);
 
         // What it has open: its PRs, and the work still running.

@@ -1,5 +1,6 @@
 //! Keys, refreshes and answers that come back, at random: no answer reaches another item or
-//! question, no word the owner typed is lost, and nothing goes that was not on screen.
+//! question, no word the owner typed is lost, nothing goes that was not on screen, one `enter` sends
+//! one answer at most and only one the owner gave or looked at, and none goes before its 5 seconds.
 
 use super::*;
 
@@ -193,4 +194,125 @@ fn the_footer_says_one_thing_of_enter() {
         }
     }
     assert!(sends > 40 && goes > 40, "{sends} {goes}");
+}
+
+/// Runs of `enter` between other keys at any pace, over two projects. `enter` never sends where the
+/// cursor came by itself until another key was pressed there, never sends two, and never ends a hold.
+#[test]
+fn no_enter_sends_what_the_owner_did_not_just_give_or_see() {
+    let (mut sent, mut stray, mut back) = (0, 0, 0);
+    for seed in 1..150u64 {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut all = some(&mut s);
+        for id in 4..=6 {
+            let mut v = ask(id, &format!("m{id}"), &format!("Merge #{id} now?"));
+            v["suggested_answers"] = json!(["Merge it", "Not yet"]);
+            all.push(v);
+        }
+        let mut other = ask(7, "o", "Which one?");
+        other["project"] = json!("acme/trip-planner");
+        other["suggested_answers"] = json!(["Aa", "Bb"]);
+        all.push(other);
+        let mut a = paged(home(all));
+        a.width = 120;
+        let mut t = Instant::now() + Duration::from_secs(1000);
+        // Whether the owner pressed a key that takes up or gives since the cursor came here.
+        let mut touched = false;
+        // What is held, since when, and whether the page was left since.
+        let mut held: Vec<(i64, String, Instant)> = Vec::new();
+        let mut log = Vec::new();
+        for _ in 0..80 {
+            t += Duration::from_millis([30, 60, 160, 400, 900, 2500][next(&mut s) as usize % 6]);
+            let key = match next(&mut s) % 16 {
+                0..=5 => KeyCode::Enter,
+                6 | 7 => KeyCode::Char('1'),
+                8 | 9 => KeyCode::Tab,
+                10 => KeyCode::Char(' '),
+                11 => KeyCode::Down,
+                12 => KeyCode::Up,
+                13 => KeyCode::Char('u'),
+                14 => KeyCode::Esc,
+                _ => KeyCode::Char('x'),
+            };
+            log.push((key, a.assistant.card_id()));
+            let (was, page) = (a.assistant.card_id(), a.assistant.on_page());
+            let line = act_line(&a, 120, 60);
+            // What is due goes first, as in the event loop.
+            for act in a.assistant_tick(t) {
+                let Action::AssistantAnswer { id, text, .. } = act else {
+                    panic!("{seed}: {act:?} {log:?}");
+                };
+                let n = held.iter().position(|(i, x, _)| *i == id && *x == text);
+                let (.., since) = held.remove(n.unwrap_or_else(|| panic!("{seed}: {id} {log:?}")));
+                assert!(t >= since + Duration::from_secs(5), "{seed}: {id} {log:?}");
+                sent += 1;
+            }
+            let typed = a.assistant.writing();
+            let act = key_at(&mut a, key, t);
+            if matches!(
+                (key, &act),
+                (KeyCode::Char('u'), Action::AssistantBringBack(_))
+            ) {
+                continue;
+            }
+            let off = was.filter(|_| key == KeyCode::Char('x') && !typed && page);
+            assert!(
+                act == Action::None || off.is_some_and(|id| act == Action::AssistantDismiss(id)),
+                "{seed}: {act:?} {log:?}"
+            );
+            let now = a.assistant.held_all();
+            let new = now
+                .iter()
+                .filter(|h| !held.iter().any(|o| (o.0, &o.1) == (h.0, &h.1)));
+            let new: Vec<_> = new.cloned().collect();
+            assert!(new.len() <= 1, "{seed}: {new:?} {log:?}");
+            if let [(id, text)] = &new[..] {
+                assert_eq!(key, KeyCode::Enter, "{seed}: {log:?}");
+                assert_eq!(Some(*id), was, "{seed}: {log:?}");
+                assert!(touched, "{seed}: sent where nothing was pressed: {log:?}");
+                // A merge that was ticked said so before it went.
+                if text == "Merge it" && !typed {
+                    assert_eq!(line, format!("merges #{id}"), "{seed}: {log:?}");
+                }
+                held.push((*id, text.clone(), t));
+            }
+            let gone = held.len()
+                - held
+                    .iter()
+                    .filter(|h| now.iter().any(|n| (n.0, &n.1) == (h.0, &h.1)))
+                    .count();
+            if key == KeyCode::Char('u') && !typed {
+                assert!(gone <= 1);
+                back += gone;
+                held.retain(|h| now.iter().any(|n| (n.0, &n.1) == (h.0, &h.1)));
+                touched = true;
+            } else {
+                assert_eq!(gone, 0, "{seed}: {log:?}");
+            }
+            // Where the cursor went by itself nothing is given yet.
+            let moved = a.assistant.card_id() != was || !a.assistant.on_page();
+            match key {
+                KeyCode::Enter if moved => {
+                    touched = false;
+                    assert!(a.assistant.reply_text().is_empty(), "{seed}: {log:?}");
+                }
+                KeyCode::Enter => stray += usize::from(!touched),
+                KeyCode::Char('x') if moved && !typed => touched = false,
+                KeyCode::Char('u') => {}
+                _ => touched = true,
+            }
+            if !a.assistant.on_page() {
+                // `esc` left it: what was held goes at once, as before.
+                assert_eq!(key, KeyCode::Esc, "{seed}: {log:?}");
+                let out = a.assistant_tick(t);
+                assert_eq!(out.len(), held.len(), "{seed}: {log:?}");
+                held.clear();
+                break;
+            }
+        }
+    }
+    assert!(
+        sent > 60 && stray > 200 && back > 20,
+        "{sent} {stray} {back}"
+    );
 }

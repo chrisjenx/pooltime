@@ -9,8 +9,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::asks::Asks;
-use super::block::{first_clause, needs_line, without_options, Fit, Frame};
+use super::asks::{Asks, NAME_MIN, NAME_MOST};
+use super::block::{act_spans, first_clause, needs_line, without_options, Fit, Frame};
 use super::brief::{Brief, Rec};
 use super::first::{asking_words, Stage};
 use super::home::{
@@ -74,13 +74,13 @@ pub(super) struct Page {
     open: BTreeSet<Section>,
     /// What was read of each decision's session, for coming back to it.
     read: HashMap<i64, Card>,
-    /// `tab` and `enter` are dropped until then: after the page opened or the cursor moved on
-    /// by itself, so a key meant for what was there never acts on what came. A dropped one puts
-    /// it off a little ([`REPEAT_GAP`]), so a key that is held down never gets through and one
-    /// pressed again does.
+    /// `enter` is dropped until then: after the page opened or the cursor moved on by itself, so
+    /// a key meant for what was there never acts on what came. A dropped one puts it off a little
+    /// ([`REPEAT_GAP`]), so a key that is held down never gets through and one pressed again does.
+    /// After the owner's own answer a short pause is enough: where the cursor comes to by itself
+    /// nothing is given that an `enter` could send ([`Reply::rests`]).
     quiet: Instant,
-    /// The same for a `tab`, which only fills the line: after the owner's own answer a short
-    /// pause is enough, since it can't send. A held key never makes one.
+    /// The same for `tab`.
     quiet_tab: Instant,
     /// The same for the keys that act at once on what the cursor is on, after it moved on by
     /// itself; moving it ends the wait.
@@ -436,7 +436,7 @@ impl App {
         // Something is being written or read about it: it stays, as a line that says it is
         // gone, and the words with it.
         let st = &mut self.assistant;
-        let busy = st.reply().is_some_and(Reply::has_words)
+        let busy = st.here().is_some_and(|id| st.has_words(id))
             || st.writing()
             || st.card_open()
             || st.confirming();
@@ -638,8 +638,8 @@ impl App {
     // -- the cursor --
 
     /// Put the cursor on `sel`. What was given at the decision it leaves stays there. `landed`: when
-    /// it lands there by itself, so `tab` and `enter` wait, and answers that came back wait for
-    /// `tab`: they are never one held key away from going again. `None` for a move of the
+    /// it lands there by itself, so `tab` and `enter` wait, and answers that came back or were
+    /// given earlier wait for `tab`: they are never one `enter` away from going. `None` for a move of the
     /// owner's own, which ends the wait of the keys that act at once.
     fn page_land(&mut self, sel: Option<Sel>, landed: Option<Instant>) {
         let st = &mut self.assistant;
@@ -695,6 +695,11 @@ impl App {
             card.since = Instant::now();
             st.card = Some(card);
         }
+        if let (Some(id), true) = (st.here(), landed.is_some()) {
+            if let Some(r) = st.replies.get_mut(&id) {
+                r.asleep = true;
+            }
+        }
         let now = landed.unwrap_or_else(Instant::now);
         if let Some(id) = st.here().filter(|_| landed.is_none()) {
             self.take_up(id, now);
@@ -709,11 +714,11 @@ impl App {
         }
     }
 
-    /// The cursor moved on because of what the owner did: a shorter wait, for `enter` too, and
-    /// for `tab` only a pause.
+    /// The cursor moved on because of what the owner did: a shorter wait, and for `enter` and
+    /// `tab` only a pause.
     fn page_moved_on(&mut self, now: Instant) {
         if let Some(p) = self.assistant.page.as_mut() {
-            p.quiet = now + OWN_MOVE_FOR;
+            p.quiet = now + REPEAT_GAP;
             p.quiet_tab = now + REPEAT_GAP;
             p.displaced = Some(now + OWN_MOVE_FOR);
         }
@@ -1151,14 +1156,13 @@ impl App {
         if self.page_dropped(true, now) {
             return Action::None;
         }
-        let waiting = self.assistant.waiting(id).is_some();
+        if self.take_up(id, now) {
+            self.part_in_sight();
+            return Action::None;
+        }
         let offers = self.card_brief().is_some_and(|(_, b)| b.offers());
         match self.page_stand(id) {
             Stand::Open | Stand::Theirs => {}
-            Stand::Returned if waiting => {
-                self.take_up(id, now);
-                return Action::None;
-            }
             Stand::Returned if offers || self.page_can_agree() => {}
             _ => return Action::None,
         }
@@ -1176,7 +1180,7 @@ impl App {
         // A `tab` that itself moved the cursor on: held down, it must not agree to the next.
         if self.assistant.card.as_ref().map(|c| c.id) != Some(id) {
             if let Some(p) = self.assistant.page.as_mut() {
-                p.quiet_tab = p.quiet;
+                p.quiet_tab = now + OWN_MOVE_FOR;
             }
         }
         action
@@ -1188,7 +1192,7 @@ impl App {
         let Some(id) = st.here() else {
             return Enter::Empty;
         };
-        let Some(r) = st.replies.get(&id) else {
+        let Some(r) = st.replies.get(&id).filter(|r| !r.rests()) else {
             return Enter::Empty;
         };
         let takes = match self.page_stand(id) {
@@ -1217,9 +1221,14 @@ impl App {
         }
     }
 
-    /// `enter`, on the page and on the card: send what is given, after its y/n where one is
-    /// asked, and then held for a few seconds. With nothing left it goes to the next project.
-    /// With nothing given it does nothing.
+    /// Whether `enter` would send what is given here.
+    pub(super) fn enter_sends(&self) -> bool {
+        self.enter_does() == Enter::Send
+    }
+
+    /// `enter`, on the page and on the card: send what is given, held for a few seconds first. One
+    /// the server refused asks "Send anyway?" before that. With nothing left and nothing held it
+    /// goes to the next project. With nothing given it does nothing.
     pub(super) fn page_send(&mut self, now: Instant) -> Action {
         if self.enter_too_soon(now) || self.page_dropped(false, now) {
             return Action::None;
@@ -1261,8 +1270,8 @@ impl App {
     /// `enter` with nothing given: the next project where this one is done, else what does give.
     fn page_nothing(&mut self, now: Instant) {
         if self.page_open_ids().is_empty() && !self.assistant.card_open() {
-            // Leaving sends what is held: not by the key that gave it, held down.
-            if self.page_guarded(now) {
+            // Leaving sends what is held at once: `enter` never does that.
+            if self.assistant_holding() || self.page_guarded(now) {
                 return;
             }
             if let Some(k) = self.page_key_of().and_then(|k| self.home_next(&k)) {
@@ -1273,8 +1282,8 @@ impl App {
         }
         let mut say: Vec<String> = Vec::new();
         let back = |id| self.assistant.waiting(id).is_some();
-        if self.assistant.here().is_some_and(back) {
-            say.push("tab your answers again".into());
+        if let Some(id) = self.assistant.here().filter(|id| *id > 0 && back(*id)) {
+            say.push(self.take_up_key(id));
         } else if self.page_can_agree() {
             say.push("tab agrees".into());
         }
@@ -1285,17 +1294,16 @@ impl App {
         self.set_status(say.join(" · "), false, now);
     }
 
-    /// Send what is given here: held at once, or after its y/n, which is asked on the page.
+    /// Send what is given here: held, or for one the server refused after "Send anyway?", which is
+    /// asked on the page.
     fn page_give(&mut self, now: Instant) {
         let st = &self.assistant;
         let Some(id) = st.here() else {
             return;
         };
         let returned = st.returned.get(&id);
-        // To a session, or more words for one already answered: typed ones are never screened, a
-        // tick always is.
+        // To a session, or more words for one already answered.
         let more = id < 0 || st.answer_of(id).is_some() || returned.is_some_and(|r| r.more);
-        let typed = more && !st.reply().is_some_and(Reply::sends_pick);
         let asking = st.reply().is_some_and(|r| r.asking().is_some());
         let item = match st.card_item().filter(|_| !more) {
             Some(i) => Some(i),
@@ -1304,25 +1312,16 @@ impl App {
         let Some(item) = item else {
             return;
         };
-        // Asking the session decides nothing: no y/n.
-        let force = returned.is_some_and(|r| r.force) && !asking;
-        let asks = self.send_asks().filter(|_| !typed && !asking);
-        if !force && asks.is_none() {
+        // Asking the session decides nothing: there is nothing to send past the refusal.
+        let Some(refused) = returned.filter(|r| r.force && !asking) else {
             self.page_hold(item, false, now);
             return;
-        }
-        let reason = returned.map(|r| r.reason.clone()).unwrap_or_default();
+        };
         let confirm = Confirm {
             id,
             label: item.name.clone(),
             text: st.reply_text(),
-            // Sent past a refusal, a risk is still named.
-            asks: asks.map(|a| Asks {
-                refused: force.then(|| reason.clone()),
-                ..a
-            }),
-            reason,
-            force,
+            reason: refused.reason.clone(),
         };
         let st = &mut self.assistant;
         st.stop_writing();
@@ -1337,6 +1336,11 @@ impl App {
     pub(super) fn page_hold(&mut self, item: AItem, force: bool, now: Instant) {
         let id = item.id;
         self.assistant.stop_writing();
+        // Its row says what it does.
+        let asks = self.send_asks();
+        if let Some(r) = self.assistant.replies.get_mut(&id) {
+            r.asks = asks;
+        }
         let Some(words) = self.reply_words(id) else {
             return;
         };
@@ -1404,9 +1408,9 @@ impl App {
         }
     }
 
-    /// What `enter` does with nothing left: the next project that needs the owner.
+    /// What `enter` does with nothing left and nothing held: the next project that needs the owner.
     fn page_next(&self) -> Option<String> {
-        if !self.page_open_ids().is_empty() {
+        if !self.page_open_ids().is_empty() || self.assistant_holding() {
             return None;
         }
         let k = self.home_next(&self.page_key_of()?)?;
@@ -1445,6 +1449,8 @@ impl App {
                         add("space edit", 1);
                     }
                     add("ctrl+c clear", 0);
+                } else if st.waiting(*id).is_some() {
+                    add(&self.take_up_key(*id), 0);
                 }
                 if live {
                     // Once something is given, what answers and sends it stays longest.
@@ -1528,6 +1534,20 @@ impl App {
         clip(&name.unwrap_or_else(|| "the session".into()), 32)
     }
 
+    /// `tab` where answers wait to be taken up.
+    fn take_up_key(&self, id: i64) -> String {
+        let asks = self
+            .assistant
+            .waiting(id)
+            .is_some_and(|r| r.asking().is_some());
+        let key = if asks {
+            "tab ask first"
+        } else {
+            "tab your answers again"
+        };
+        key.to_owned()
+    }
+
     /// The keys that give and send the open decision's answers, for the page's footer and the
     /// card's: what `enter` does now comes first.
     pub(super) fn giving_keys(&self, wide: bool) -> Vec<(String, u8)> {
@@ -1538,7 +1558,7 @@ impl App {
         };
         let mut add = |k: String, drop: u8| out.push((k, drop));
         if st.waiting(id).is_some() {
-            add("tab your answers again".into(), 0);
+            add(self.take_up_key(id), 0);
             return out;
         }
         let back = st.returned.contains_key(&id);
@@ -1716,6 +1736,7 @@ impl App {
             .get(&(p.profile.clone(), p.project.clone()))
             .unwrap_or(&none);
 
+        let asked = self.assistant.confirming();
         // As much as fits; past that it scrolls.
         let mut blocks = Vec::new();
         let mut scrolls = None;
@@ -1731,7 +1752,7 @@ impl App {
             // The answers on the line are read against the facts: the decisions around the open
             // one go before those.
             // While y/n is asked, its facts go before a line of what goes out.
-            let read = self.assistant.reply().is_some() && !self.assistant.confirming();
+            let read = self.assistant.reply().is_some() && !asked;
             let more = |r: &(Room, Drawn)| read && r.0.open != room.open;
             if scrolls.as_ref().is_some_and(more) {
                 break;
@@ -1773,7 +1794,7 @@ impl App {
             .position(|b| b.sel.is_some() && b.sel == p.cursor)
             .unwrap_or(0);
         // At a reply that is longer than the screen the decision's title stays above it, and
-        // under it what is ticked further on and the y/n.
+        // under it what is ticked further on, what sending it does and the y/n.
         let (mut title, mut pinned) = (None, Vec::new());
         if let Some(b) = blocks.get_mut(at).filter(|b| b.out.len() >= room) {
             (title, pinned) = b.out.unpin(room);
@@ -1783,12 +1804,13 @@ impl App {
         let tall = |b: &[Block]| b.iter().map(|b| b.out.len()).sum::<usize>();
         let less = room.saturating_sub(1).max(1);
         let long = blocks.get(at).map_or(0, |b| b.out.len());
+        // What goes out is to be read: from its first line, and how much of it is cut.
+        let read = !pinned.is_empty() && !self.assistant.writing();
         // Not scrolled by the owner: what the keys act on is in sight.
         let keep = blocks.get(at).and_then(|b| b.out.in_sight(less));
         let wanted = match (p.scroll, keep) {
             (Some(scroll), _) => scroll,
-            // The whole reply is to be read: from its first line.
-            (None, Some((from, end))) if !pinned.is_empty() => from.min(end.saturating_sub(less)),
+            (None, Some((from, end))) if read => from.min(end.saturating_sub(less)),
             (None, Some((_, end))) if end > less => end - less,
             _ => 0,
         };
@@ -1816,10 +1838,10 @@ impl App {
         d.at = scroll;
         d.step = less.saturating_sub(1).max(1);
         let above = count(&blocks[..from]);
-        // Lines of the reply itself.
-        let cut = match keep.filter(|_| !pinned.is_empty()) {
-            Some((from, _)) => scroll.saturating_sub(from),
-            None => 0,
+        let cut = match keep {
+            _ if pinned.is_empty() => 0,
+            Some((from, _)) if read => scroll.saturating_sub(from),
+            _ => scroll,
         };
         let s = if cut == 1 { "" } else { "s" };
         if cut > 0 {
@@ -2102,7 +2124,7 @@ impl App {
             let sel = Sel::Item(*id);
             let selected = p.cursor.as_ref() == Some(&sel);
             let title = titles.get(id).cloned().unwrap_or_default();
-            let line = |rest: Vec<Span<'static>>| {
+            let line_at = |title_w: usize, rest: Vec<Span<'static>>| {
                 let mut spans = vec![
                     Span::styled(if selected { "❯ " } else { "  " }, lavender),
                     Span::styled(pad(&clip(&title, title_w), title_w + 2), grey),
@@ -2112,6 +2134,7 @@ impl App {
                 l.push(Line::from(spans));
                 l
             };
+            let line = |rest: Vec<Span<'static>>| line_at(title_w, rest);
             let room = edge.saturating_sub(title_w + 4);
             let stand = self.page_stand(*id);
             let is_open = matches!(stand, Stand::Open | Stand::Returned);
@@ -2148,30 +2171,38 @@ impl App {
                         0 => String::new(),
                         n => format!(" · {n} kept, not sent"),
                     };
-                    let after = 3
-                        + tail.chars().count()
-                        + kept.chars().count()
-                        + if back { key.chars().count() } else { 0 };
-                    let words = clip(
-                        &option_label(&one_line(&a.words.text)),
-                        room.saturating_sub(after + "you said \"\"".len()).max(4),
-                    );
-                    let cut = words != option_label(&one_line(&a.words.text));
-                    let mut rest = vec![
-                        Span::styled("you said \"", grey),
-                        Span::raw(words),
-                        Span::styled(format!("\" · {tail}"), grey),
-                    ];
-                    if back {
-                        rest.push(Span::styled(" · ", grey));
-                        rest.push(Span::styled("u", lavender));
-                        rest.push(Span::styled(
-                            key.trim_start_matches(" · u").to_owned(),
-                            grey,
-                        ));
-                    }
-                    rest.push(Span::styled(kept, Style::new().fg(AMBER)));
-                    let mut l = line(rest);
+                    let whole = option_label(&one_line(&a.words.text));
+                    let (mut l, cut) = match a.words.reply.asks.as_ref().filter(|_| back) {
+                        Some(asks) => {
+                            let row = HeldRow {
+                                words: &whole,
+                                asks,
+                                tail: &tail,
+                                kept: &kept,
+                            };
+                            let (w, rest, all) = row.fit(width, title_w);
+                            (line_at(w, rest), !all)
+                        }
+                        None => {
+                            let after = 3
+                                + tail.chars().count()
+                                + kept.chars().count()
+                                + if back { key.chars().count() } else { 0 };
+                            let max = room.saturating_sub(after + "you said \"\"".len()).max(4);
+                            let words = clip(&whole, max);
+                            let cut = words != whole;
+                            let mut rest = vec![
+                                Span::styled("you said \"", grey),
+                                Span::raw(words),
+                                Span::styled(format!("\" · {tail}"), grey),
+                            ];
+                            if back {
+                                rest.extend(undo_key(key));
+                            }
+                            rest.push(Span::styled(kept, Style::new().fg(AMBER)));
+                            (line(rest), cut)
+                        }
+                    };
                     // Under the cursor, all of what was cut.
                     if selected && cut {
                         let whole = crate::fleet::guess::plain(&a.words.text);
@@ -2338,7 +2369,6 @@ impl App {
     fn words_under(&self, out: &mut CardLines, id: i64, edge: usize) {
         let st = &self.assistant;
         let writing = st.says_at(id);
-        let asked = st.confirm.as_ref().is_some_and(|c| c.id == id);
         let place = Place::on_page(edge + 1);
         let from = out.len();
         let kept = st.replies.get(&id);
@@ -2351,10 +2381,8 @@ impl App {
         if let Some(c) = st.compose.as_ref().filter(|c| c.id == id) {
             parts::note_lines(out, &c.text, &place);
         }
-        if asked {
-            let yn = out.len();
-            self.asked_lines(out, INDENT, edge);
-            out.pinned.push((yn, out.len()));
+        if st.here() == Some(id) {
+            self.sending_lines(out, (INDENT, INDENT + LABEL, edge), from);
         }
         if out.len() > from {
             out.keep = Some((from, out.len()));
@@ -2429,8 +2457,7 @@ impl App {
     }
 
     /// Which session, what risk and how long, for the right of a title.
-    /// `asks`: agreeing with what is suggested asks y/n first.
-    fn page_meta(&self, i: &AItem, wide: bool, asks: bool, now_ms: u64) -> Vec<Span<'static>> {
+    fn page_meta(&self, i: &AItem, wide: bool, now_ms: u64) -> Vec<Span<'static>> {
         let grey = Style::new().fg(GREY);
         let mut out = Vec::new();
         if wide && !i.name.is_empty() {
@@ -2441,10 +2468,6 @@ impl App {
                 out.push(Span::styled(" · ", grey));
             }
             out.push(Span::styled(t, Style::new().fg(RED)));
-        }
-        if asks {
-            let sep = if out.is_empty() { "" } else { " · " };
-            out.push(Span::styled(format!("{sep}y/n first"), grey));
         }
         let when = waited(i, now_ms);
         let sep = if out.is_empty() { "" } else { " · " };
@@ -2564,7 +2587,7 @@ impl App {
                 ],
                 // Nothing to answer: whose it is.
                 None if SENT_KINDS.contains(&i.kind.as_str()) => {
-                    self.page_meta(i, width >= WIDE, false, now_ms)
+                    self.page_meta(i, width >= WIDE, now_ms)
                 }
                 None => {
                     let hint = self.page_hint(i, (edge / 2).saturating_sub(6), now_ms);
@@ -2600,7 +2623,7 @@ impl App {
         }
         let right = match back.or(not_asked.map(str::to_owned)) {
             Some(t) => vec![Span::styled(clip(&t, edge / 2), amber)],
-            None => self.page_meta(i, true, false, now_ms),
+            None => self.page_meta(i, true, now_ms),
         };
         let drawn = clip(title, edge.saturating_sub(w(&right) + 4));
         out.push(row(title, right));
@@ -2641,25 +2664,19 @@ impl App {
         let edge = width.saturating_sub(1);
         let card = self.assistant.card.as_ref().filter(|c| c.id == i.id);
         let b = self.assistant_brief_of(i, card, now_ms);
-        let asks = self.asks_first(i, &b, card);
         let changed = self.assistant.replies.get(&i.id).is_some_and(|r| r.changed);
         let right = match self.assistant.returned.get(&i.id) {
             _ if changed => vec![Span::styled(CHANGED, Style::new().fg(AMBER))],
             Some(r) => {
                 let said = clip(&r.said(), edge / 2);
-                let mut out = vec![Span::styled(said, Style::new().fg(AMBER))];
-                if asks {
-                    out.push(Span::styled(" · y/n first", Style::new().fg(GREY)));
-                }
-                out
+                vec![Span::styled(said, Style::new().fg(AMBER))]
             }
             None => match self.assistant.not_asked(i.id) {
-                // No `y/n first`: it would read as part of why.
                 Some(said) => {
                     let said = clip(said, (edge * 2) / 3);
                     vec![Span::styled(said, Style::new().fg(AMBER))]
                 }
-                None => self.page_meta(i, wide, asks, now_ms),
+                None => self.page_meta(i, wide, now_ms),
             },
         };
         let frame = Frame {
@@ -2752,6 +2769,104 @@ enum Enter {
     Left,
     /// What is given goes.
     Send,
+}
+
+/// ` · u take it back`, with the key in its colour.
+fn undo_key(key: &str) -> [Span<'static>; 3] {
+    let grey = Style::new().fg(GREY);
+    [
+        Span::styled(" · ", grey),
+        Span::styled("u", Style::new().fg(LAVENDER)),
+        Span::styled(key.trim_start_matches(" · u").to_owned(), grey),
+    ]
+}
+
+/// The row of a held answer that does something: what it does, the countdown and `u` never go.
+struct HeldRow<'a> {
+    /// The owner's, whole.
+    words: &'a str,
+    asks: &'a Asks,
+    /// `sends in 5s`.
+    tail: &'a str,
+    /// The words that are kept beside it.
+    kept: &'a str,
+}
+
+impl HeldRow<'_> {
+    /// The first form that fits a page `width` wide after a title of `title_w`: how wide that may
+    /// be, what follows it, and whether the owner's words are all there.
+    fn fit(&self, width: usize, title_w: usize) -> (usize, Vec<Span<'static>>, bool) {
+        const TAKE: &str = " · u take it back";
+        const UNDO: &str = " · u undo";
+        /// The least of a title beside it, where nothing else is left to give.
+        const TITLE_MIN: usize = 8;
+        let n = |s: &str| s.chars().count();
+        let room = width.saturating_sub(title_w + 5);
+        let short = self.tail.replacen("sends in ", "in ", 1);
+        let all = self.asks.pieces(NAME_MOST);
+        let wide = |acts: &[(String, bool)], after: &str| {
+            let dots = acts.len().saturating_sub(1) * 3;
+            acts.iter().map(|(t, _)| n(t)).sum::<usize>() + dots + 3 + n(after)
+        };
+        let spans =
+            |words: Option<&str>, acts: Vec<(String, bool)>, tail: &str, key, kept: &str| {
+                let grey = Style::new().fg(GREY);
+                let mut out = Vec::new();
+                if let Some(words) = words {
+                    out.push(Span::styled("you said \"", grey));
+                    out.push(Span::raw(words.to_owned()));
+                    out.push(Span::styled("\" · ", grey));
+                }
+                out.extend(act_spans(acts));
+                out.push(Span::styled(format!(" · {tail}"), grey));
+                out.extend(undo_key(key));
+                out.push(Span::styled(kept.to_owned(), Style::new().fg(AMBER)));
+                out
+            };
+        for kept in [self.kept, ""] {
+            let said = n("you said \"\" · ");
+            for (tail, key) in [(self.tail, TAKE), (self.tail, UNDO), (&short, UNDO)] {
+                if key == TAKE && width < WIDE {
+                    continue;
+                }
+                let after = format!("{tail}{key}{kept}");
+                if said + n(self.words) + wide(&all, &after) <= room {
+                    let out = spans(Some(self.words), all.clone(), tail, key, kept);
+                    return (title_w, out, true);
+                }
+            }
+            let after = format!("{short}{UNDO}{kept}");
+            let left = room.saturating_sub(said + wide(&all, &after));
+            if left >= NAME_MIN {
+                let words = truncate(self.words, left);
+                return (title_w, spans(Some(&words), all, &short, UNDO, kept), false);
+            }
+            for tail in [self.tail, &short] {
+                if wide(&all, &format!("{tail}{UNDO}{kept}")) <= room {
+                    return (title_w, spans(None, all, tail, UNDO, kept), false);
+                }
+            }
+            // To the last column, before more of a name goes.
+            for max in (NAME_MIN..NAME_MOST).rev() {
+                let acts = self.asks.pieces(max);
+                if wide(&acts, &after) <= room + 1 {
+                    return (title_w, spans(None, acts, &short, UNDO, kept), false);
+                }
+            }
+        }
+        // The title gives way, then the lesser of what it does.
+        let short = short.replace("waits for the move", "moving");
+        let after = format!("{short}{UNDO}");
+        let most = width.saturating_sub(4);
+        let acts = [self.asks.pieces(NAME_MIN), self.asks.weightiest(NAME_MIN)];
+        let [every, one] = acts;
+        let fits = wide(&every, &after) + TITLE_MIN <= most;
+        let acts = if fits { every } else { one };
+        let title = most
+            .saturating_sub(wide(&acts, &after))
+            .clamp(TITLE_MIN, title_w);
+        (title, spans(None, acts, &short, UNDO, ""), false)
+    }
 }
 
 /// How wide a page is on a screen of `width`.
@@ -2879,6 +2994,61 @@ fn fit_parts(parts: &[String], max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::view::assistant::asks::Act;
+
+    /// However much it does, and at every width, the row is one line with the weightiest of it, the
+    /// countdown and `u`.
+    #[test]
+    fn a_held_row_never_loses_what_it_does() {
+        let act = |text: &str, lasts: bool| Act {
+            text: text.into(),
+            sure: true,
+            lasts,
+        };
+        let long = "Quarterly backups of the old EU bucket";
+        let all = [
+            act("merges #5120", false),
+            act("mentions a migration", false),
+            act(&format!("deletes \"{long}\""), true),
+            act(&format!("turns \"{long}\" off for good"), true),
+            act("takes out a subscription", true),
+        ];
+        for from in 0..all.len() {
+            for to in from + 1..=all.len() {
+                let asks = Asks {
+                    for_good: false,
+                    acts: all[from..to].to_vec(),
+                };
+                for width in 80..=118 {
+                    for tail in ["sends in 5s", "waits for the move"] {
+                        let row = HeldRow {
+                            words: "Yes, all of it, but keep the newest of each",
+                            asks: &asks,
+                            tail,
+                            kept: " · 1 kept, not sent",
+                        };
+                        let (title, spans, _) = row.fit(width, 24);
+                        let line: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                        let at = format!("{width}: {title} {line}");
+                        assert!(
+                            title >= 8 && 4 + title + line.chars().count() <= width,
+                            "{at}"
+                        );
+                        let short = tail
+                            .trim_start_matches("sends ")
+                            .trim_start_matches("waits ");
+                        assert!(
+                            line.contains(short) || line.contains(" · moving · "),
+                            "{at}"
+                        );
+                        assert!(line.contains(" · u "), "{at}");
+                        let lasts = asks.acts.iter().any(|a| a.lasts);
+                        assert_eq!(line.contains("can't be undone: "), lasts, "{at}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn pull_requests_that_dont_fit_are_counted() {

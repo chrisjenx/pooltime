@@ -1565,6 +1565,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
                     *l = Line::raw("");
                 }
             }
+            card.pin_at(offset, last);
             // Its links, where they are on screen.
             hit.links.extend(card_links(card.links, body, offset));
             Assist::Card {

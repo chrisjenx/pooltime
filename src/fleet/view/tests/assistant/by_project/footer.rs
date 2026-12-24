@@ -28,11 +28,16 @@ fn foot(a: &App, w: u16) -> String {
     lines_of(a, w, 24).last().unwrap().trim().to_owned()
 }
 
-/// Both answered, and its y/n asked.
+/// Both answered and refused by the server, and "Send anyway?" asked.
 fn at_yn() -> App {
     let mut a = paged(home(vec![merge_and_lid(), ask(2, "two", "B?")]));
     later(&mut a, KeyCode::Tab);
     later(&mut a, KeyCode::Char('1'));
+    let text = a.assistant.reply_text();
+    later(&mut a, KeyCode::Enter);
+    held_out(&mut a);
+    a.assistant_conflict(1, text, "the session has moved on".into(), Instant::now());
+    press(&mut a, KeyCode::Up);
     later(&mut a, KeyCode::Enter);
     assert!(a.assistant.confirming());
     a

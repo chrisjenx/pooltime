@@ -44,6 +44,24 @@ fn say(a: &mut App, text: &str) {
     type_text(a, text);
 }
 
+/// `v` with its first question agreed with and the rest picked by the last number, refused by the
+/// server and taken up again: what "Send anyway?" is asked about.
+fn refused(v: Value) -> App {
+    let questions = v["brief"]["parts"].as_array().unwrap().len();
+    let mut a = paged(home(vec![v, ask(2, "two", "B?")]));
+    later(&mut a, KeyCode::Tab);
+    for _ in 1..questions {
+        later(&mut a, KeyCode::Char('2'));
+    }
+    let text = text_of(&a);
+    later(&mut a, KeyCode::Enter);
+    assert!(!a.assistant.confirming(), "never on a first send");
+    assert_eq!(held_out(&mut a), [answer(1, &text)]);
+    a.assistant_conflict(1, text, "the session has moved on".into(), Instant::now());
+    press(&mut a, KeyCode::Up);
+    a
+}
+
 fn text_of(a: &App) -> String {
     a.assistant.reply_text()
 }
@@ -124,31 +142,20 @@ fn words_and_picks_mix_in_one_reply() {
     row_with(&lines, "    ✓ 1 of 2   Merge #12: yes, merge it.");
     row_with(&lines, "    You say    teal, like the box");
     assert!(footer(&a).starts_with("enter send · shift+enter new line"));
-    // The merge that is ticked asks, whatever was typed beside it.
-    later(&mut a, KeyCode::Enter);
-    assert!(a.assistant.confirming());
+    // The merge that is ticked is said, whatever was typed beside it.
+    press(&mut a, KeyCode::Esc);
     let lines = lines_of(&a, 120, 40);
-    let at = row_with(&lines, "✓ 1 of 2   Merge #12: yes, merge it.");
-    assert_eq!(
-        lines[at + 1].trim(),
-        "✓ 2 of 2   Lid colour: teal, like the box"
-    );
-    assert_eq!(
-        lines[at + 2].trim(),
-        "merges #12: send these 2 answers? y merge and send · n cancel"
-    );
-    assert!(screen(&a, 120, 40).ends_with("─\n"), "no other key acts");
-    ch(&mut a, 'y');
+    let at = row_with(&lines, "    You say    teal, like the box");
+    assert_eq!(lines[at + 1], "    enter      merges #12");
+    later(&mut a, KeyCode::Enter);
     let all = "Merge #12: yes, merge it.\nLid colour: teal, like the box";
     assert_eq!(held_out(&mut a), [answer(1, all)]);
 }
 
 #[test]
 fn the_yn_is_under_the_answers_and_only_y_sends() {
-    let mut a = paged(home(vec![two_things(1, "one")]));
+    let mut a = refused(two_things(1, "one"));
     a.width = 120;
-    later(&mut a, KeyCode::Tab);
-    later(&mut a, KeyCode::Char('2'));
     for no in [KeyCode::Char('n'), KeyCode::Esc] {
         later(&mut a, KeyCode::Enter);
         for other in [
@@ -169,7 +176,8 @@ fn the_yn_is_under_the_answers_and_only_y_sends() {
     }
     // Short: the answers and the question stay in sight, the facts go.
     later(&mut a, KeyCode::Enter);
-    let text = screen(&a, 80, 14);
+    assert!(screen(&a, 120, 40).ends_with("─\n"), "no other key acts");
+    let text = screen(&a, 80, 16);
     for t in [MERGE, "Lid colour: red.", "n cancel"] {
         assert!(text.contains(t), "{t}: {text}");
     }
@@ -213,8 +221,11 @@ fn typed_words_are_never_screened_and_never_cleared_by_esc_or_a_number() {
     press(&mut a, KeyCode::Esc);
     assert!(!a.assistant.on_page());
     press(&mut a, KeyCode::Enter);
-    assert_eq!(text_of(&a), "Merge #12: after lunch", "still there");
     row_with(&lines_of(&a, 120, 40), "Merge #12: after lunch");
+    // The page came to it by itself: a key takes it up.
+    assert!(text_of(&a).is_empty());
+    later(&mut a, KeyCode::Tab);
+    assert_eq!(text_of(&a), "Merge #12: after lunch", "still there");
 }
 
 #[test]
@@ -289,11 +300,19 @@ fn what_goes_without_a_question_says_so_while_yn_is_asked() {
     later(&mut a, KeyCode::Tab);
     say(&mut a, "teal");
     later(&mut a, KeyCode::Enter);
+    let foot = a.assistant_footer(120);
+    assert!(foot.starts_with("enter send without question 3"), "{foot}");
+    assert_eq!(act_line(&a, 120, 40), "merges #12");
+    later(&mut a, KeyCode::Enter);
+    let text = sent_text(&held_out(&mut a));
+    a.assistant_conflict(1, text, "the session has moved on".into(), Instant::now());
+    later(&mut a, KeyCode::Tab);
     later(&mut a, KeyCode::Enter);
     let lines = lines_of(&a, 120, 40);
     let row = &lines[row_with(&lines, "3 of 3   Which box?")];
     assert!(row.ends_with("goes without an answer"), "{row}");
-    assert!(foot_of(&lines).contains("send these 2 answers? y merge and send"));
+    row_with(&lines, "    y          merges #12");
+    assert!(foot_of(&lines).contains("Send anyway? y send · n cancel"));
 }
 
 #[test]
@@ -311,7 +330,7 @@ fn picks_alone_never_go_without_the_rest() {
 
 #[test]
 fn a_double_enter_sends_one_answer() {
-    for gap in [40, 200, 400] {
+    for gap in [40, 200, 400, 700, 2000] {
         let mut a = paged(home(vec![calm(1, "one"), calm(2, "two")]));
         // The other decision is answered already, and not sent.
         press(&mut a, KeyCode::Down);
@@ -328,6 +347,10 @@ fn a_double_enter_sends_one_answer() {
         assert_eq!(a.assistant.card_id(), Some(2));
         let sent = a.assistant_tick(t + Duration::from_secs(60));
         assert_eq!(sent.len(), 1, "{gap}: {sent:?}");
+        // It waits for a key of its own.
+        assert!(text_of(&a).is_empty());
+        row_with(&lines_of(&a, 120, 40), "tab your answers again");
+        key_at(&mut a, KeyCode::Tab, t + Duration::from_secs(9));
         assert!(text_of(&a).starts_with("Photo: the red kettle."));
     }
 }
@@ -345,16 +368,16 @@ fn a_paste_keeps_its_line_breaks_and_sends_nothing() {
     let at = row_with(&lines, "    You say    teal");
     assert_eq!(lines[at + 1].trim(), "");
     assert_eq!(lines[at + 2], "                 - like the box");
-    later(&mut a, KeyCode::Enter);
+    press(&mut a, KeyCode::Esc);
     assert_eq!(
         text_of(&a),
         "Merge #12: yes, merge it.\nLid colour: teal\n\n  - like the box\n  - not the lid"
     );
-    // All of it above the y/n, line for line.
+    // All of it above what it does, line for line.
     let lines = lines_of(&a, 80, 24);
-    let at = row_with(&lines, "✓ 2 of 2   Lid colour: teal");
+    let at = row_with(&lines, "    You say    teal");
     assert_eq!(lines[at + 3].trim(), "- not the lid");
-    assert!(lines[at + 4].contains("n cancel"));
+    assert!(lines[at + 5].contains("enter      merges #12"));
 }
 
 #[test]
@@ -460,9 +483,13 @@ fn a_returned_answer_is_at_its_questions() {
         "{}",
         footer(&a)
     );
-    // It asks again: what it does, and that the session moved on.
+    // It asks: what it does, and that the session moved on.
     later(&mut a, KeyCode::Enter);
-    assert!(footer(&a).contains("moved on") && footer(&a).contains("merges #12"));
+    row_with(&lines_of(&a, 120, 40), "    y          merges #12");
+    assert_eq!(
+        footer(&a),
+        "one has moved on. Send anyway? y send · n cancel"
+    );
     ch(&mut a, 'y');
     assert_eq!(
         held_out(&mut a),
@@ -520,6 +547,9 @@ fn unsent_answers_stay_with_their_decision() {
     ctrl_n(&mut a);
     ctrl_n(&mut a);
     press(&mut a, KeyCode::Enter);
+    // The page came to the first by itself.
+    assert!(text_of(&a).is_empty());
+    later(&mut a, KeyCode::Tab);
     let mut seen = Vec::new();
     for _ in 0..3 {
         seen.push((a.assistant.card_id().unwrap(), text_of(&a)));
@@ -634,9 +664,7 @@ fn an_answer_never_lands_under_another_question() {
 
 #[test]
 fn questions_that_change_under_the_yn_send_nothing() {
-    let mut a = paged(home(vec![two_things(1, "one")]));
-    later(&mut a, KeyCode::Tab);
-    later(&mut a, KeyCode::Char('1'));
+    let mut a = refused(two_things(1, "one"));
     later(&mut a, KeyCode::Enter);
     assert!(a.assistant.confirming());
     let mut v = two_things(1, "one");
@@ -653,29 +681,23 @@ fn questions_that_change_under_the_yn_send_nothing() {
 }
 
 #[test]
-fn a_new_question_beside_a_ticked_merge_still_asks() {
+fn a_new_question_beside_a_ticked_merge_leaves_what_it_does() {
     let mut a = paged(home(vec![two_things(1, "one")]));
     later(&mut a, KeyCode::Tab);
+    assert_eq!(act_line(&a, 120, 40), "", "`enter` would not send");
     let mut v = two_things(1, "one");
     add_box(&mut v);
     reread(&mut a, vec![v]);
     later(&mut a, KeyCode::Char('1'));
+    assert_eq!(act_line(&a, 120, 40), "");
     later(&mut a, KeyCode::Char('1'));
-    later(&mut a, KeyCode::Enter);
-    assert!(a.assistant.confirming());
-    assert!(footer(&a).contains("merges #12: send these 3 answers?"));
-    // The owner's words in the merge's place: it no longer says that it merges.
-    ch(&mut a, 'n');
+    assert_eq!(act_line(&a, 120, 40), "merges #12");
+    // The owner's words in the merge's place: nothing is said of those.
     for _ in 0..3 {
         press(&mut a, KeyCode::Backspace);
     }
     say(&mut a, "hold on until Monday");
-    later(&mut a, KeyCode::Enter);
-    let foot = footer(&a);
-    assert!(
-        foot.starts_with("mentions a merge: send these 3 answers?"),
-        "{foot}"
-    );
+    assert_eq!(act_line(&a, 120, 40), "");
 }
 
 #[test]
@@ -722,12 +744,10 @@ fn the_card_has_the_same_answers_in_the_same_places() {
     press(&mut a, KeyCode::Left);
     assert!(text_of(&a).ends_with("Lid colour: teal"));
     press(&mut a, KeyCode::Right);
-    later(&mut a, KeyCode::Enter);
     let lines = lines_of(&a, 120, 40);
-    // Asked on its page, like any other.
-    let at = row_with(&lines, "✓ 2 of 2   Lid colour: teal");
-    assert!(lines[at + 1].contains("merges #12: send these 2 answers?"));
-    ch(&mut a, 'y');
+    let at = row_with(&lines, " You say     teal");
+    assert_eq!(lines[at + 1], " enter       merges #12");
+    later(&mut a, KeyCode::Enter);
     let all = "Merge #12: yes, merge it.\nLid colour: teal";
     assert_eq!(held_out(&mut a), [answer(1, all)]);
 }
@@ -1230,9 +1250,7 @@ fn a_note_is_still_there_when_its_item_goes() {
 #[test]
 fn y_sends_only_what_it_was_asked_about() {
     let on = || {
-        let mut a = paged(home(vec![two_things(1, "one"), ask(2, "two", "B?")]));
-        later(&mut a, KeyCode::Tab);
-        later(&mut a, KeyCode::Char('1'));
+        let mut a = refused(two_things(1, "one"));
         later(&mut a, KeyCode::Enter);
         assert!(a.assistant.confirming());
         a
@@ -1250,16 +1268,8 @@ fn y_sends_only_what_it_was_asked_about() {
     reread(&mut a, vec![ask(2, "two", "B?")]);
     ch(&mut a, 'y');
     assert!(held_out(&mut a).is_empty());
-    // The answer nobody confirmed did arrive, while it was asked whether to send it again.
+    // It did arrive, while it was asked whether to send it again.
     let mut a = on();
-    ch(&mut a, 'y');
-    let text = sent_text(&held_out(&mut a));
-    a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
-    // (It asks the server what became of it.)
-    assert_eq!(held_out(&mut a).len(), 1);
-    press(&mut a, KeyCode::Up);
-    later(&mut a, KeyCode::Enter);
-    assert!(a.assistant.confirming());
     a.assistant_settled(1, Some(true), Instant::now());
     ch(&mut a, 'y');
     assert!(held_out(&mut a).is_empty());
@@ -1290,34 +1300,23 @@ fn kept_words_never_stand_in_for_an_answer_that_came_back() {
     assert!(shown.contains("the green one"), "{shown}");
 }
 
-/// An answer that is offered asks the same whether it is picked or typed out.
+/// What the owner typed is theirs, also where it is an answer that is offered: nothing is said of it.
 #[test]
-fn an_offered_answer_typed_out_asks_like_its_number() {
+fn an_offered_answer_typed_out_is_the_owners_own() {
     let mut one = ask(1, "one", "Merge #12?");
     one["suggested_answers"] = json!(["Yes, merge it", "No"]);
-    for v in [one, two_things(1, "one")] {
+    let mut two = two_things(1, "one");
+    two["brief"]["parts"].as_array_mut().unwrap().reverse();
+    for (v, questions) in [(one, 1), (two, 2)] {
         let mut a = paged(home(vec![v, ask(2, "two", "B?")]));
+        if questions == 2 {
+            later(&mut a, KeyCode::Char('1'));
+        }
         say(&mut a, "yes, merge it");
+        assert_eq!(act_line(&a, 120, 40), "");
         later(&mut a, KeyCode::Enter);
-        if !a.assistant.confirming() {
-            later(&mut a, KeyCode::Enter);
-        }
-        assert!(a.assistant.confirming());
-        assert!(footer(&a).contains("merges #12"), "{}", footer(&a));
-        ch(&mut a, 'n');
-        // A word more, and it is the owner's own.
-        ch(&mut a, ' ');
-        if text_of(&a).starts_with("Merge") {
-            press(&mut a, KeyCode::Esc);
-            press(&mut a, KeyCode::Backspace);
-            ch(&mut a, ' ');
-        }
-        type_text(&mut a, " after lunch");
-        for _ in 0..2 {
-            later(&mut a, KeyCode::Enter);
-        }
-        assert!(!a.assistant.confirming());
-        assert!(sent_text(&held_out(&mut a)).ends_with("yes, merge it after lunch"));
+        assert!(!screen(&a, 120, 40).contains("merges #12"));
+        assert!(sent_text(&held_out(&mut a)).ends_with("yes, merge it"));
     }
 }
 
@@ -1364,9 +1363,9 @@ fn a_session_that_leaves_the_fleet_takes_no_line_with_it() {
     }
 }
 
-/// What was ticked when it could not be undone still asks, whatever the next look says.
+/// What was ticked when it could not be undone still says so, whatever the next look says.
 #[test]
-fn a_tick_that_asked_still_asks_after_the_next_look() {
+fn a_tick_still_says_what_it_does_after_the_next_look() {
     let mut was = calm_less(1, "one");
     was["brief"]["irreversible"] = json!(true);
     // The same questions, and one more that goes without an answer.
@@ -1376,10 +1375,11 @@ fn a_tick_that_asked_still_asks_after_the_next_look() {
         say(&mut a, "only on phones");
         press(&mut a, KeyCode::Esc);
         reread(&mut a, vec![now, ask(2, "two", "B?")]);
-        for _ in 0..2 {
+        if a.assistant.reply_text().lines().count() < 3 && act_line(&a, 120, 40).is_empty() {
+            // On to the new question, which may go without an answer.
             later(&mut a, KeyCode::Enter);
         }
-        assert!(a.assistant.confirming(), "{}", screen(&a, 120, 40));
+        assert_eq!(act_line(&a, 120, 40), "can't be undone");
     }
 }
 
@@ -1586,18 +1586,16 @@ fn ctrl_c_on_kept_words_leaves_the_answer_that_came_back() {
     assert_eq!(a.assistant.returned_count(), 0);
 }
 
-/// The answer nobody confirmed did arrive after the owner ticked another: that one still asks.
+/// The answer nobody confirmed did arrive after the owner ticked another: that one says what it
+/// does too.
 #[test]
-fn a_tick_asks_also_when_it_goes_as_further_words() {
+fn a_tick_that_goes_as_further_words_says_what_it_does() {
     for card in [false, true] {
         let mut one = ask(1, "one", "Merge #12 now?");
         one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
         let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
         later(&mut a, KeyCode::Char('2'));
         later(&mut a, KeyCode::Enter);
-        if a.assistant.confirming() {
-            ch(&mut a, 'y');
-        }
         let text = sent_text(&held_out(&mut a));
         a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
         held_out(&mut a);
@@ -1608,12 +1606,11 @@ fn a_tick_asks_also_when_it_goes_as_further_words() {
         later(&mut a, KeyCode::Char('1'));
         assert_eq!(text_of(&a), "Yes, merge it");
         a.assistant_settled(1, Some(true), Instant::now());
+        if !card {
+            assert_eq!(act_line(&a, 120, 40), "merges #12");
+        }
         later(&mut a, KeyCode::Enter);
         let at = format!("card {card}: {}", screen(&a, 120, 40));
-        assert!(a.assistant.confirming(), "{at}");
-        assert!(a.assistant.held_text().is_none(), "{at}");
-        row_with(&lines_of(&a, 120, 40), "y merge and send · n cancel");
-        ch(&mut a, 'y');
         let sent = held_out(&mut a);
         assert!(
             matches!(&sent[..], [Action::AssistantSay { text, .. }] if text == "Yes, merge it"),
@@ -1690,10 +1687,8 @@ fn y_sends_nothing_once_the_answer_above_it_went() {
     for _ in 0..2 {
         later(&mut a, KeyCode::Enter);
     }
-    ch(&mut a, 'y');
     let text = sent_text(&held_out(&mut a));
-    a.assistant_restore(1, text, "no answer".into(), true, Instant::now());
-    held_out(&mut a);
+    a.assistant_conflict(1, text, "the session has moved on".into(), Instant::now());
     press(&mut a, KeyCode::Up);
     later(&mut a, KeyCode::Tab);
     later(&mut a, KeyCode::Enter);
@@ -1731,102 +1726,111 @@ fn long_text(n: usize) -> String {
     (1..=n).map(|n| format!("line {n}.\n")).collect()
 }
 
-/// A merge that is ticked and a colour in `n` lines, with the y/n under them.
+/// A colour in `n` lines and a merge that is ticked, with what that does under them.
 fn long_yn(n: usize) -> App {
-    let mut a = paged(home(vec![
-        ask(1, "one", "A?"),
-        two_things(2, "two"),
-        ask(3, "three", "C?"),
-    ]));
+    let mut v = two_things(2, "two");
+    v["brief"]["parts"].as_array_mut().unwrap().reverse();
+    let mut a = paged(home(vec![ask(1, "one", "A?"), v, ask(3, "three", "C?")]));
     a.width = 80;
     a.page = 15;
     while a.assistant.card_id() != Some(2) {
         press(&mut a, KeyCode::Down);
     }
-    later(&mut a, KeyCode::Tab);
     ch(&mut a, ' ');
     a.paste(&long_text(n), Instant::now());
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Tab);
     a
 }
 
-/// Wherever the page was scrolled to, the y/n comes with the first line of what goes out.
+/// What goes out shows from its first line, with what it does under it.
 #[test]
-fn the_yn_shows_the_answers_from_their_first_line() {
+fn a_long_answer_shows_from_its_first_line_with_what_it_does() {
     let mut a = long_yn(24);
-    press(&mut a, KeyCode::Esc);
-    // So small that the decision scrolls before it asks.
     a.page = 7;
-    let was = screen(&a, 80, 16);
-    press(&mut a, KeyCode::PageUp);
-    assert_eq!(a.assistant.card_id(), Some(2));
-    assert_ne!(screen(&a, 80, 16), was);
-    later(&mut a, KeyCode::Enter);
-    assert!(a.assistant.confirming());
+    assert_eq!(act_line(&a, 80, 16), "merges #12");
     let text = screen(&a, 80, 16);
-    let first = text.contains("✓ 1 of 2   Merge #12") && text.contains("line 1.");
+    let first = text.contains("✓ 1 of 2   Lid colour: line 1.");
     assert!(first, "{text}");
 }
 
 #[test]
-fn at_a_long_yn_the_title_stays_and_the_rows_say_how_much_is_cut() {
-    let mut a = long_yn(24);
-    later(&mut a, KeyCode::Enter);
-    let lines = lines_of(&a, 80, 24);
-    let title = row_with(&lines, "❯ Merge and lid");
-    row_with(&lines, "↑ more");
-    assert!(lines[title + 1].contains("✓ 1 of 2"), "{lines:#?}");
-    press(&mut a, KeyCode::Down);
-    let lines = lines_of(&a, 80, 24);
-    let title = row_with(&lines, "❯ Merge and lid");
-    assert!(lines[title + 1].ends_with("↑ 1 line"), "{lines:#?}");
-    press(&mut a, KeyCode::Down);
-    press(&mut a, KeyCode::Down);
-    let lines = lines_of(&a, 80, 24);
-    let title = row_with(&lines, "❯ Merge and lid");
-    assert!(lines[title + 1].ends_with("↑ 3 lines"), "{lines:#?}");
-    assert!(!lines.iter().any(|l| l.contains(" above")), "{lines:#?}");
-    row_with(&lines, "y merge and send · n cancel");
+fn at_a_long_answer_the_title_stays_and_the_rows_say_how_much_is_cut() {
+    for anyway in [false, true] {
+        let mut a = long_yn(24);
+        let below = if anyway {
+            let text = text_of(&a);
+            later(&mut a, KeyCode::Enter);
+            held_out(&mut a);
+            a.assistant_conflict(2, text, "the session has moved on".into(), Instant::now());
+            while a.assistant.card_id() != Some(2) {
+                press(&mut a, KeyCode::Up);
+            }
+            later(&mut a, KeyCode::Enter);
+            assert!(a.assistant.confirming());
+            "y send · n cancel"
+        } else {
+            "    enter      merges #12"
+        };
+        let lines = lines_of(&a, 80, 24);
+        let title = row_with(&lines, "❯ Merge and lid");
+        assert!(lines[title + 1].contains("✓ 1 of 2"), "{lines:#?}");
+        // The arrows are for the next decision, but where only y or n does anything.
+        for _ in 0..2 {
+            press(
+                &mut a,
+                if anyway {
+                    KeyCode::Down
+                } else {
+                    KeyCode::PageDown
+                },
+            );
+            let lines = lines_of(&a, 80, 24);
+            let title = row_with(&lines, "❯ Merge and lid");
+            assert!(lines[title + 1].contains("↑ "), "{lines:#?}");
+            assert!(lines[title + 1].contains(" line"), "{lines:#?}");
+            assert!(!lines.iter().any(|l| l.contains(" above")), "{lines:#?}");
+            row_with(&lines, below);
+        }
+    }
 }
 
-/// Only typed lines are ever below the fold at the y/n: what is ticked at a later question, and
-/// that one goes without an answer, stay in sight.
+/// Only typed lines are ever below the fold: what is ticked at a later question, and what sending
+/// does, stay in sight.
 #[test]
-fn a_long_yn_never_hides_what_is_ticked_further_on() {
+fn a_long_answer_never_hides_what_is_ticked_further_on() {
     let mut v = two_things(1, "one");
     v["brief"]["parts"].as_array_mut().unwrap().reverse();
     add_box(&mut v);
-    for box_ in [true, false] {
-        let mut a = paged(home(vec![v.clone(), ask(2, "two", "B?")]));
-        a.width = 80;
-        a.page = 15;
-        ch(&mut a, ' ');
-        a.paste(&long_text(24), Instant::now());
-        later(&mut a, KeyCode::Enter);
-        later(&mut a, KeyCode::Tab);
-        if box_ {
-            later(&mut a, KeyCode::Char('2'));
+    let mut a = paged(home(vec![v, ask(2, "two", "B?")]));
+    a.width = 80;
+    a.page = 15;
+    ch(&mut a, ' ');
+    a.paste(&long_text(24), Instant::now());
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Char('2'));
+    let mut seen = std::collections::BTreeSet::new();
+    for n in 0..20 {
+        let text = screen(&a, 80, 24);
+        for t in [
+            "✓ 2 of 3   Merge #12",
+            "✓ 3 of 3   Box: B.",
+            "    enter      merges #12",
+        ] {
+            assert!(text.contains(t), "{n} {t} {text}");
         }
-        later(&mut a, KeyCode::Enter);
-        assert!(a.assistant.confirming(), "{}", screen(&a, 80, 24));
-        let mut seen = std::collections::BTreeSet::new();
-        for n in 0..40 {
-            let text = screen(&a, 80, 24);
-            assert!(text.contains("✓ 2 of 3   Merge #12"), "{n} {text}");
-            let last = match box_ {
-                true => "✓ 3 of 3   Box: B.",
-                false => "goes without an answer",
-            };
-            assert!(text.contains(last), "{n} {text}");
-            assert!(text.contains("n cancel"), "{n} {text}");
-            seen.extend((1..=24).filter(|n| text.contains(&format!("line {n}."))));
-            press(&mut a, KeyCode::Down);
+        seen.extend((1..=24).filter(|n| text.contains(&format!("line {n}."))));
+        if !text.contains(" more line") {
+            break;
         }
-        assert_eq!(seen.len(), 24, "{seen:?}");
-        // Too small for all of them, the y/n stays.
-        for h in 13..24 {
-            let text = screen(&a, 80, h);
-            assert!(text.contains("n cancel"), "{h} {text}");
-        }
+        press(&mut a, KeyCode::PageDown);
+    }
+    assert_eq!(a.assistant.card_id(), Some(1));
+    assert_eq!(seen.len(), 24, "{seen:?}");
+    // Too small for all of them, what it does stays.
+    for h in 13..24 {
+        assert_eq!(act_line(&a, 80, h), "merges #12", "{h}");
     }
 }
 
