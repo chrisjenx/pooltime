@@ -98,8 +98,13 @@ background processes, emulators and dev servers, and the sessions you started (`
 pooltime's own cleanup is only a backstop.
 
 **Run headless where nobody watches.** On a `remote` machine (see `fleet_machines`), run
-emulators, simulators and browsers without a window (`emulator -no-window`, `xcrun simctl boot`
-without Simulator.app, `--headless`).
+emulators, simulators and browsers without a window (`emulator -no-window`, on a Mac with
+`-gpu host`; `xcrun simctl boot` without Simulator.app; `--headless`).
+
+**Share the machine.** Other sessions work on it too. One emulator or simulator per project is
+normally enough: look for a running one first (`adb devices`, `xcrun simctl list devices booted`)
+and use it, unless your test needs its own; never one per agent. Before you stop one, check that
+no other session uses it. Give every wait and poll loop a time limit.
 
 **Other machines.** `pooltime ssh <machine> -- <cmd>`, or `ssh`/`scp`/`rsync` to
 `<machine>.pooltime`, reach any fleet machine that is up and takes shells, the laptop too, through
@@ -136,6 +141,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "f65731771bc42581c1591fe545a29aa71de5151d2fe739a39ab2c3a1f6b9f765",
     // Before it said a new session runs on a remote machine.
     "5debb75feb04de46b343534f73c165dd02ad0c6b0ce5dfcfe28ae24893963454",
+    // Before it said to share emulators and simulators.
+    "f77651a4ded75a6bd38e0750025bc25c3e31f6e6ef5077ec35d4a1cad77ee15a",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -943,18 +950,30 @@ pub fn missing_plugins(config_dir: &Path) -> Vec<String> {
     };
     let settings = read(config_dir.join("settings.json"));
     let installed = read(config_dir.join("plugins/installed_plugins.json"));
-    let has = |id: &str| {
-        installed["plugins"][id]
-            .as_array()
-            .is_some_and(|l| l.iter().any(|i| i["scope"] == "user"))
-    };
     settings["enabledPlugins"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(id, on)| on.as_bool() == Some(true) && valid_plugin_id(id) && !has(id))
+        .filter(|(id, on)| {
+            on.as_bool() == Some(true) && valid_plugin_id(id) && !for_user(&installed, id)
+        })
         .map(|(id, _)| id.clone())
         .collect()
+}
+
+/// Whether `installed` (Claude Code's list) has plugin `id` for the user.
+fn for_user(installed: &Value, id: &str) -> bool {
+    installed["plugins"][id]
+        .as_array()
+        .is_some_and(|l| l.iter().any(|i| i["scope"] == "user"))
+}
+
+/// Whether plugin `id` is installed here for the user.
+pub(super) fn plugin_installed(config_dir: &Path, id: &str) -> bool {
+    std::fs::read(config_dir.join("plugins/installed_plugins.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .is_some_and(|v| for_user(&v, id))
 }
 
 /// A plugin a repo's settings enable that isn't installed for that repo here.
@@ -1105,9 +1124,10 @@ mod tests {
         // Every session reads it: raise this only on purpose (3400 until a missing key was
         // added through the tunnel, 3800 until every file had to stay in the worktree,
         // 4000 until it said how to show the user a file, 4900 until it told a new session
-        // from an agent inside this one, 5200 until automated sessions were tagged).
+        // from an agent inside this one, 5200 until automated sessions were tagged,
+        // 5400 until sessions shared emulators).
         assert!(
-            FLEET_RULE_TEXT.len() < 5400,
+            FLEET_RULE_TEXT.len() < 5900,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1115,7 +1135,7 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "f77651a4ded75a6bd38e0750025bc25c3e31f6e6ef5077ec35d4a1cad77ee15a"
+            "c4af4d25ae133a2d94f414664abb29590a34b52cc7f581e3a8dde101df119a3f"
         );
     }
 
@@ -1441,6 +1461,7 @@ mod tests {
             r#"{"version":2,"plugins":{"a@m":[{"scope":"user"}],"d@m":[{"scope":"project"}]}}"#,
         );
         assert_eq!(missing_plugins(&c), ["b@m", "d@m"]);
+        assert!(plugin_installed(&c, "a@m") && !plugin_installed(&c, "b@m"));
     }
 
     #[test]

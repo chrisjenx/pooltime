@@ -1,6 +1,6 @@
 ---
 name: audit
-description: Audit this project's Claude Code setup (CLAUDE.md, AGENTS.md, .claude/ files, .mcp.json, project memory) against the pooltime fleet rule, and clean up what assumes one machine, relies on secrets on disk, keeps files outside the worktree or uses memory as a status log. Asks before it moves or deletes anything.
+description: Audit this project's Claude Code setup (CLAUDE.md, AGENTS.md, .claude/ files, .mcp.json, project memory) against the pooltime fleet rule, and clean up what assumes one machine, relies on secrets on disk, wastes the machine, keeps files outside the worktree or uses memory as a status log. Asks before it moves or deletes anything.
 argument-hint: "[report]"
 disable-model-invocation: true
 ---
@@ -62,6 +62,17 @@ model the project must fit (the user's copy, even if they edited it). Without it
   a way the fleet rule's "Showing the user a file" rules out: copying it to their laptop or
   Desktop, `open`, a local server, a folder, a type neither viewer shows (an archive, an Office or
   design file), or a path without checking the file is there.
+- **Waste on a shared machine:** instructions, scripts or agents that
+  - start an emulator or simulator for each session, worktree or agent, or without looking for a
+    running one first, where the project's tests could share one;
+  - start an Android emulator without a window and without `-gpu host` on a Mac (it then draws on
+    the processor and takes several cores), or don't stop what they start when they finish or fail;
+  - poll or wait with no time limit (`while ! …; do sleep …; done`, `tail -f`, `log stream`);
+  - give Gradle, Kotlin or another build daemon far more memory or workers than the project needs,
+    or start one per worktree that never ends when idle.
+
+  Say what each costs now, when the machine shows it (`ps`, `adb devices`,
+  `xcrun simctl list devices booted`).
 - **State with no lasting copy:** results, ledgers, databases or downloads that would be costly to
   remake and exist only on this disk, in `.scratch/` too.
 - **Status in memory:** PR or branch states, "in flight", "next steps", dated progress logs,
@@ -136,6 +147,13 @@ Decide wording and other edits to instruction files yourself and say what you de
 - **Results the user can't open:** rewrite them to leave the file in the worktree and link it by its
   full path, as the fleet rule says; have a script that makes many pictures also write one
   `html` page showing them.
+- **Waste on a shared machine:** have the instructions name the project's one emulator or simulator,
+  and its scripts use the running one, start it only when there is none, and stop it at the end
+  only when they started it and no other session uses it (a test that needs a device of its own
+  says why). Give every wait a limit. Stop nothing that runs now unless you started it: list it for
+  the user. Lower a daemon's memory only after asking: the limit may be deliberate. A script that
+  runs `xcrun simctl` with an emptied environment (`env -i`) passes on
+  `SIMCTL_CHILD_CLAUDE_CODE_SESSION_ID`, which tells pooltime whose the simulator is.
 - **State with no lasting copy:** give it a home the project already uses (git, its PR or issue,
   project storage) and have the instructions or the tool save to it periodically while it works,
   not only at the end, and say how to restore it: a session can be killed or its worktree deleted
@@ -144,6 +162,7 @@ Decide wording and other edits to instruction files yourself and say what you de
   ask each to re-read `rules/pooltime-fleet.md` in its profile folder (it may have started before
   the rule changed); to keep every new file in its worktree's `.scratch/` from now on, and to show
   its user files only from the worktree, linked by full path, never copied to their laptop;
+  to share the project's emulator or simulator, and stop those it started and no longer needs;
   to list the files it made outside its worktree; to ask its user (AskUserQuestion) before it
   moves or deletes any of them or saves them anywhere others can see; to save what couldn't be
   remade to lasting storage once agreed; and to reply with what it moved where and what it left.

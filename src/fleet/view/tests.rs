@@ -12591,6 +12591,65 @@ fn a_done_sessions_emulator_says_so_and_how_to_stop_it() {
     }
 }
 
+/// Several sessions may use one simulator: the row names one still at work, and how it is stopped
+/// is never cut.
+#[test]
+fn a_simulator_says_who_uses_it_and_how_to_shut_it_down() {
+    use crate::fleet::proto::UsageGroup;
+    let device = "81124D84-ABB2-4158-8844-4BC3875B4860";
+    let shown = |ids: &[&str], left_behind: bool, width: u16| {
+        let mut a = machines_with_usage();
+        let mut snap = a.snap.clone();
+        let here = snap.sessions.iter().find(|s| s.machine == "mini-1");
+        let mut s = here.unwrap().clone();
+        for (id, state) in [
+            ("live", SessionState::Working),
+            ("done-1", SessionState::Done),
+            ("done-2", SessionState::Done),
+        ] {
+            s.info.session_id = id.into();
+            s.info.name = format!("web {id}");
+            s.info.state = state;
+            s.info.activity = None;
+            snap.sessions.push(s.clone());
+        }
+        let m = snap.machines.iter_mut().find(|m| m.name == "mini-1");
+        let groups = &mut m.unwrap().load.usage.as_mut().unwrap().groups;
+        *groups = vec![UsageGroup {
+            kind: "ios simulator".into(),
+            detail: Some("iPhone 17".into()),
+            device: Some(device.into()),
+            session: ids.first().map(|s| (*s).to_owned()),
+            shared_with: ids.iter().skip(1).map(|s| (*s).to_owned()).collect(),
+            left_behind,
+            cores: 1.0,
+            mem_bytes: 3 << 30,
+            procs: 200,
+            ..UsageGroup::default()
+        }];
+        a.set_snapshot(snap);
+        let s = screen(&a, width, 60);
+        assert!(s.lines().all(|l| l.chars().count() <= width as usize));
+        s
+    };
+    let stop = format!("xcrun simctl shutdown {device}");
+    for width in [80, 100, 140] {
+        let s = shown(&["done-1", "live"], false, width);
+        assert!(s.contains("web live +1") && !s.contains(&stop), "{s}");
+        let s = shown(&["done-1", "done-2"], false, width);
+        assert!(s.contains("web done-1 +1 (done)"), "{s}");
+        assert!(s.contains("its 2 sessions are done"), "{s}");
+        assert!(s.contains(&stop), "{s}");
+        // One nobody lists may be another profile's.
+        let s = shown(&["done-1", "x"], false, width);
+        assert!(s.contains("web done-1") && !s.contains(&stop), "{s}");
+        let s = shown(&["x", "y"], true, width);
+        assert!(s.contains("no live session") && s.contains(&stop), "{s}");
+        let s = shown(&[], false, width);
+        assert!(s.contains("no session known") && !s.contains(&stop), "{s}");
+    }
+}
+
 #[test]
 fn the_machines_screen_scrolls_to_its_end() {
     use crossterm::event::KeyCode;

@@ -80,6 +80,14 @@ fn known_programs_are_named() {
         (sim.kind.as_str(), sim.detail.as_deref()),
         ("ios simulator", Some("AB-1"))
     );
+    assert_eq!(sim.device.as_deref(), Some("AB-1"));
+    let app = |at: &str| {
+        let exe = format!("/U/x/Library/Developer/CoreSimulator/Devices/AB-1/data/{at}");
+        what(&[&exe])
+    };
+    let mine = app("Containers/Bundle/Application/CD/My.app/My");
+    assert!(mine.installed_app && mine.device.is_none());
+    assert!(!app("other/tool").installed_app);
 }
 
 /// Programs that rewrite their title put their whole command line in `argv[0]`.
@@ -413,6 +421,60 @@ fn a_group_is_left_behind_once_its_session_is_gone_for_a_while() {
     // Listed again (resumed): the wait starts over.
     assert_eq!(mark(&["live", "gone"], true, MISSING_FOR), none);
     assert_eq!(mark(&["live"], true, MISSING_FOR * 2), none);
+}
+
+#[test]
+fn a_simulator_with_a_user_nobody_can_name_is_never_left_behind() {
+    let mut u = Usage {
+        groups: vec![UsageGroup {
+            kind: SIMULATOR.into(),
+            device: Some("D".into()),
+            ..UsageGroup::default()
+        }],
+        ..Usage::default()
+    };
+    let users = r#"{"D":{"booted":"a","unnamed":[7]}}"#;
+    name_users(&mut u, &serde_json::from_str(users).unwrap());
+    assert_eq!(u.groups[0].session.as_deref(), Some("a"));
+    let mut o = Owners::default();
+    let t0 = Instant::now();
+    for at in [Duration::ZERO, MISSING_FOR * 2] {
+        let ours = |id: &str| id == "a";
+        o.mark(&mut u, &HashMap::new(), &[], true, ours, t0 + at);
+        assert!(!u.groups[0].left_behind);
+    }
+    // A prompt that speaks of simulators uses none.
+    assert!(!what(&["/x/claude", "run simctl boot"]).any_simulator);
+    assert!(what(&["/bin/zsh", "-c", "simctl io booted"]).any_simulator);
+}
+
+#[test]
+fn a_shared_simulator_is_left_behind_once_every_session_is_gone() {
+    let mut o = Owners::default();
+    let t0 = Instant::now();
+    let mut left = |listed: &[&str], at: Duration| {
+        let mut u = Usage {
+            groups: vec![UsageGroup {
+                kind: SIMULATOR.into(),
+                device: Some("D".into()),
+                ..UsageGroup::default()
+            }],
+            ..Usage::default()
+        };
+        let users = r#"{"D":{"booted":"a","others":["b"]}}"#;
+        name_users(&mut u, &serde_json::from_str(users).unwrap());
+        let listed: HashMap<&str, &str> = listed.iter().map(|id| (*id, "/w")).collect();
+        let repos = [("app".to_owned(), PathBuf::from("/w"))];
+        o.mark(&mut u, &listed, &repos, true, |_| true, t0 + at);
+        // The project of whichever session is still there.
+        let project = (!listed.is_empty()).then_some("app");
+        assert_eq!(u.groups[0].project.as_deref(), project);
+        u.groups[0].left_behind
+    };
+    assert!(!left(&["b"], Duration::ZERO));
+    assert!(!left(&["b"], MISSING_FOR));
+    assert!(!left(&[], MISSING_FOR));
+    assert!(left(&[], MISSING_FOR * 2));
 }
 
 /// A session's ids change under it (`/clear`, a resume); an earlier one isn't over while any

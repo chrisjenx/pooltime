@@ -877,9 +877,19 @@ impl Overseer {
         let plan = self.reaper.plan(procs, sessions, stdin, now, now_ms);
         let again = || self.eyes.look();
         let kill = processes::terminate;
-        let mut done = processes::carry_out(&plan.stops, report_only, again, kill, now_ms);
+        let shut_down = super::usage::simulators::shut_down;
+        let mut done =
+            processes::carry_out(&plan.stops, report_only, again, kill, shut_down, now_ms);
+        let failed = |s: &processes::Stop| {
+            let target = s.target();
+            done.iter()
+                .any(|d| d.action == super::cleanup::log::Action::Failed && d.target == target)
+        };
         for s in &plan.stops {
-            self.reaper.done(s);
+            match s.device.is_some() && failed(s) {
+                true => self.reaper.failed(s, now),
+                false => self.reaper.done(s),
+            }
         }
         for d in &done {
             tracing::info!(target = %d.target, action = ?d.action, why = %d.why.join(", "), "process cleanup");
@@ -900,6 +910,8 @@ impl Overseer {
 struct Look {
     sessions: processes::Sessions,
     running: HashMap<u32, super::stuck::Running>,
+    on_machine: super::usage::Here,
+    simulators: Arc<Mutex<super::usage::simulators::Simulators>>,
     mode: super::config::CleanupMode,
     log: PathBuf,
     /// Tells sessions of stuck commands; `None` when that is off.
@@ -921,7 +933,8 @@ async fn look_over(
     let tells = turn.is_ok() && look.peers.is_some();
     let o = overseer.clone();
     let (mode, log) = (look.mode, look.log);
-    let (sessions, running) = (look.sessions, look.running);
+    let (mut sessions, running) = (look.sessions, look.running);
+    let (here, simulators) = (look.on_machine, look.simulators);
     let pass = move || {
         let mut o = match o.try_lock() {
             Ok(o) => o,
@@ -931,6 +944,12 @@ async fn look_over(
         let (now, now_ms) = (Instant::now(), crate::util::now_ms());
         let procs = o.eyes.look();
         if mode != CleanupMode::Off {
+            // From this very look: one may have been booted again, or found a user, just now.
+            {
+                let mut s = lock_any(&simulators);
+                s.note(&procs, &here.claudes, &here.folders);
+                sessions.simulators = s.users().clone();
+            }
             let report_only = mode == CleanupMode::Report;
             o.clean(&procs, &sessions, report_only, &log, now, now_ms);
         }
@@ -1024,7 +1043,7 @@ async fn report_loop(
     }));
     let sending = Arc::new(tokio::sync::Mutex::new(()));
     let mut last_look = Instant::now();
-    let usage = super::usage::Watch::start(usage_repos(cfg));
+    let usage = super::usage::Watch::start(usage_repos(cfg), &state_dir(cfg));
     let mut versions: HashMap<String, (Option<String>, Instant)> = HashMap::new();
     // The assistant's status line clause, from the answers to the reports.
     let mut status_cache = super::status_cache::Writer::new(state_dir(cfg));
@@ -1145,6 +1164,18 @@ async fn report_loop(
                     let here = going_on(&listed, &ends, crate::util::now_ms());
                     let repos = usage_repos(cfg);
                     usage.set_repos(repos.clone());
+                    let running = running(&report.sessions, &profiles.default().id);
+                    let on_machine = super::usage::Here {
+                        claudes: running
+                            .iter()
+                            .map(|(pid, r)| (*pid, r.session.clone()))
+                            .collect(),
+                        folders: listed
+                            .iter()
+                            .map(|(id, cwd)| ((*id).to_owned(), (*cwd).to_owned()))
+                            .collect(),
+                    };
+                    usage.set_sessions(on_machine.clone());
                     // A profile that lists nothing at all proves none of its sessions gone, nor
                     // does a listing with a row that can't be told.
                     let dirs: Vec<PathBuf> = profiles
@@ -1170,8 +1201,18 @@ async fn report_loop(
                             false => super::config::CleanupMode::Off,
                         };
                         let look = Look {
-                            running: running(&report.sessions, &profiles.default().id),
-                            sessions: processes::Sessions { listed: ends, gone },
+                            running,
+                            sessions: processes::Sessions {
+                                listed: ends,
+                                gone,
+                                simulators: HashMap::new(),
+                                busy: here
+                                    .iter()
+                                    .map(|(_, cwd)| super::usage::simulators::checkout(cwd))
+                                    .collect(),
+                            },
+                            on_machine,
+                            simulators: usage.simulators(),
                             mode,
                             log: super::cleanup::log::Log::path(&state_dir(cfg)),
                             peers: peers.filter(|_| cfg.peers.stuck_notices).cloned(),
@@ -1816,6 +1857,7 @@ async fn share_loop(
                     synced,
                 };
                 install_missing_plugins(cli, &place, folders, &mut tried, &mut plugin_notes).await;
+                keep_own_plugin(cli, &mut tried).await;
                 st.problems.extend(plugin_notes.values().cloned());
             }
             lock(tracker).set_share(st);
@@ -2629,6 +2671,40 @@ async fn install_missing_plugins(
         }
     }
     notes.retain(|k, _| still.contains(k));
+}
+
+/// pooltime's own plugin, whose hooks and skills go with this agent. Claude Code updates only
+/// its own marketplaces' plugins by itself.
+const OWN_PLUGIN: &str = "pooltime@pooltime";
+const OWN_PLUGIN_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Bring [`OWN_PLUGIN`] up to date where it is installed for the user: when the agent starts (so
+/// after each update of pooltime too) and daily, or hourly while that fails. Sessions started
+/// afterwards have it.
+async fn keep_own_plugin(cli: &ClaudeCli, tried: &mut std::collections::HashMap<String, Instant>) {
+    let (key, done) = (
+        format!("update {OWN_PLUGIN}"),
+        format!("updated {OWN_PLUGIN}"),
+    );
+    let within = |key: &str, long: Duration| tried.get(key).is_some_and(|t| t.elapsed() < long);
+    if within(&done, OWN_PLUGIN_EVERY)
+        || within(&key, Duration::from_secs(3600))
+        || !super::share::plugin_installed(&cli.resolved_config_dir(), OWN_PLUGIN)
+    {
+        return;
+    }
+    tried.insert(key, Instant::now());
+    for args in [
+        &["plugin", "marketplace", "update", "pooltime"][..],
+        &["plugin", "update", OWN_PLUGIN, "--scope", "user"],
+    ] {
+        if let Err(e) = cli.run(args, None).await {
+            tracing::warn!("share: updating plugin {OWN_PLUGIN}: {e:#}");
+            return;
+        }
+    }
+    tried.insert(done, Instant::now());
+    tracing::info!("share: plugin {OWN_PLUGIN} is up to date");
 }
 
 fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {

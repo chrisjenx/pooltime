@@ -12,7 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::log::{Action, Decision};
-use crate::fleet::agent::usage::{attached, Proc, DISPOSABLE};
+use crate::fleet::agent::usage::simulators::Users;
+use crate::fleet::agent::usage::{attached, Proc, DISPOSABLE, SIMULATOR};
 
 pub const ID: &str = "processes";
 
@@ -24,6 +25,8 @@ pub const GONE_FOR: Duration = Duration::from_secs(30 * 60);
 const DONE_FOR_MS: u64 = 60 * 60 * 1000;
 /// How long a filter must have waited without using the processor at all.
 const BLOCKED_FOR: Duration = Duration::from_secs(30 * 60);
+/// When a simulator that didn't shut down is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 type Id = (u32, u64);
 
 /// What the reaper needs to know of a listed session.
@@ -51,6 +54,10 @@ pub struct Sessions {
     pub listed: HashMap<String, SessionNow>,
     /// Sessions of this machine's profiles missing from the listing for [`GONE_FOR`].
     pub gone: HashSet<String>,
+    /// Who used each booted simulator, by device id.
+    pub simulators: HashMap<String, Users>,
+    /// The checkouts sessions that aren't over work in.
+    pub busy: HashSet<String>,
 }
 
 /// One process to stop, with everything under it.
@@ -61,6 +68,15 @@ pub struct Stop {
     pub why: String,
     /// The deepest first, `id` last.
     pub tree: Vec<Id>,
+    /// A simulator's device id: shut down as a whole, as its processes come back when stopped.
+    pub device: Option<String>,
+}
+
+impl Stop {
+    /// As the log names it.
+    pub fn target(&self) -> String {
+        format!("pid {} {}", self.id.0, self.name)
+    }
 }
 
 /// What a look over the processes came to.
@@ -85,6 +101,8 @@ pub struct Reaper {
     still: HashMap<Id, (u64, Instant)>,
     /// Told to stop before: not again, and not logged again.
     asked: HashSet<Id>,
+    /// Simulators that didn't shut down, and when.
+    failed: HashMap<Id, Instant>,
 }
 
 impl Reaper {
@@ -105,14 +123,21 @@ impl Reaper {
         let ids: HashSet<Id> = procs.iter().map(id).collect();
         self.still.retain(|i, _| ids.contains(i));
         self.asked.retain(|i| ids.contains(i));
+        self.failed
+            .retain(|i, at| ids.contains(i) && now.duration_since(*at) < RETRY_AFTER);
         let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
         let mut out = Plan::default();
+        let simulators = Simulated::of(procs);
         for (p, attached) in procs.iter().zip(attached(procs)) {
-            if self.asked.contains(&id(p)) || out.stops.iter().any(|s| s.tree.contains(&id(p))) {
+            if self.asked.contains(&id(p))
+                || self.failed.contains_key(&id(p))
+                || out.stops.iter().any(|s| s.tree.contains(&id(p)))
+            {
                 continue;
             }
             let verdict = match self.blocked(p, &by_pid, &stdin_id, now) {
                 true => Verdict::Stop("waited 30 minutes for input that never comes"),
+                false if p.what.kind == SIMULATOR => simulators.left(p, sessions, now_ms),
                 false => left(p, attached, sessions, now_ms),
             };
             let name = match &p.what.detail {
@@ -139,8 +164,13 @@ impl Reaper {
                 name,
                 why: why.to_owned(),
                 tree,
+                device: p.what.device.clone(),
             });
         }
+        // One simulator a pass: it takes seconds, in which another may find a user.
+        let mut first = true;
+        out.stops
+            .retain(|s| s.device.is_none() || std::mem::take(&mut first));
         out
     }
 
@@ -174,6 +204,11 @@ impl Reaper {
     pub fn done(&mut self, stop: &Stop) {
         self.asked.extend(stop.tree.iter().copied());
     }
+
+    /// Notes that simulator `stop` didn't shut down: tried again after [`RETRY_AFTER`].
+    pub fn failed(&mut self, stop: &Stop, now: Instant) {
+        self.failed.insert(stop.id, now);
+    }
 }
 
 /// The shell Claude Code runs the command in that `p` is part of, with only shells in between.
@@ -206,6 +241,79 @@ fn left(p: &Proc, attached: bool, sessions: &Sessions, now_ms: u64) -> Verdict {
     if attached {
         return Verdict::Spare("a session still runs it");
     }
+    session_left(session, sessions, now_ms)
+}
+
+/// What a look says of the simulators.
+struct Simulated {
+    /// Simulator.app shows every booted one.
+    window: bool,
+    /// When the newest installed app in each was started, by the pid of its first process.
+    newest_app: HashMap<u32, u64>,
+}
+
+impl Simulated {
+    fn of(procs: &[Proc]) -> Simulated {
+        let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+        let mut newest_app: HashMap<u32, u64> = HashMap::new();
+        for p in procs.iter().filter(|p| p.what.installed_app) {
+            let first = std::iter::successors(Some(p), |q| by_pid.get(&q.ppid).copied())
+                .take(32)
+                .find(|q| q.what.device.is_some());
+            if let Some(first) = first {
+                let at = newest_app.entry(first.pid).or_default();
+                *at = p.started_ms.max(*at);
+            }
+        }
+        Simulated {
+            window: procs.iter().any(|p| p.what.kind == "Simulator"),
+            newest_app,
+        }
+    }
+
+    /// Whether every session that used simulator `p` has no more use for it. One whose boot
+    /// says no session may be anybody's. A command too short to be seen leaves no link, so an
+    /// app started lately counts as use too.
+    fn left(&self, p: &Proc, sessions: &Sessions, now_ms: u64) -> Verdict {
+        let Some(device) = &p.what.device else {
+            return Verdict::Other;
+        };
+        if self.window {
+            return Verdict::Spare("it has a window someone may be looking at");
+        }
+        let users = sessions.simulators.get(device);
+        let Some((booted, users)) = users.and_then(|u| Some((u.booted.as_ref()?, u))) else {
+            return Verdict::Spare("no session known");
+        };
+        if !users.unnamed.is_empty() {
+            return Verdict::Spare("a session not known yet uses it");
+        }
+        let app = self.newest_app.get(&p.pid);
+        if app.is_some_and(|at| now_ms.saturating_sub(*at) < DONE_FOR_MS) {
+            return Verdict::Spare("an app was started in it less than an hour ago");
+        }
+        let mut all = std::iter::once(booted).chain(&users.others);
+        let live = all.find_map(|id| match session_left(id, sessions, now_ms) {
+            Verdict::Stop(_) => None,
+            other => Some(other),
+        });
+        // One of the same project may share it with commands too short to be seen.
+        if live.is_none() && users.folders.is_empty() {
+            return Verdict::Spare("its project isn't known");
+        }
+        if live.is_none() && users.folders.iter().any(|f| sessions.busy.contains(f)) {
+            return Verdict::Spare("a session of its project may use it");
+        }
+        match live {
+            Some(spare) => spare,
+            None if users.others.is_empty() => session_left(booted, sessions, now_ms),
+            None => Verdict::Stop("every session that used it is gone or long finished"),
+        }
+    }
+}
+
+/// Whether `session` is over, and why.
+fn session_left(session: &str, sessions: &Sessions, now_ms: u64) -> Verdict {
     match sessions.listed.get(session) {
         None if sessions.gone.contains(session) => Verdict::Stop("its session is gone"),
         None => Verdict::Spare("its session may still be here"),
@@ -264,6 +372,7 @@ pub fn carry_out(
     report_only: bool,
     look: impl FnOnce() -> Vec<Proc>,
     kill: impl Fn(u32) -> std::io::Result<()>,
+    shut_down: impl Fn(&str) -> std::io::Result<()>,
     now_ms: u64,
 ) -> Vec<Decision> {
     if stops.is_empty() {
@@ -278,8 +387,9 @@ pub fn carry_out(
             let action = if report_only {
                 Action::WouldRemove
             } else {
-                let mut failed = None;
-                for (pid, _) in s.tree.iter().filter(|i| there.contains(i)) {
+                let mut failed = s.device.as_deref().and_then(|d| shut_down(d).err());
+                let tree = s.tree.iter().filter(|_| s.device.is_none());
+                for (pid, _) in tree.filter(|i| there.contains(i)) {
                     match kill(*pid) {
                         // Gone in between, as a child is once its parent stops.
                         Err(e) if e.raw_os_error() != Some(libc::ESRCH) => failed = Some(e),
@@ -297,7 +407,7 @@ pub fn carry_out(
             Decision {
                 at: now_ms,
                 cleaner: ID.to_owned(),
-                target: format!("pid {} {}", s.id.0, s.name),
+                target: s.target(),
                 bytes: None,
                 count: None,
                 action,

@@ -319,6 +319,9 @@ pub struct UsageGroup {
     /// The emulator's or simulator's name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// A simulator's device id, which `simctl` takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -326,13 +329,16 @@ pub struct UsageGroup {
     /// The id of the session that started it, listed or not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Other sessions that used it, by id: known for simulators.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
     pub cores: f64,
     pub mem_bytes: u64,
     pub procs: u32,
     /// The oldest process, and how long it has run.
     pub pid: u32,
     pub age_secs: u64,
-    /// Its session isn't on this machine any more.
+    /// None of its sessions is on this machine any more.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub left_behind: bool,
     /// It still runs under a Claude Code process; the agent's own note, never sent.
@@ -5480,6 +5486,8 @@ mod tests {
                         procs: 1,
                         pid: 42,
                         age_secs: 600,
+                        device: Some("81124D84".into()),
+                        shared_with: vec!["s-2".into()],
                         left_behind: true,
                         attached: false,
                         warning: Some("draws on the CPU".into()),

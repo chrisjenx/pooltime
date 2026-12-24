@@ -35,7 +35,13 @@ fn sessions() -> Sessions {
         ]
         .into(),
         gone: ["gone".to_owned()].into(),
+        ..Sessions::default()
     }
+}
+
+/// Shuts down no simulator.
+fn keep(device: &str) -> std::io::Result<()> {
+    panic!("shut down {device}")
 }
 
 fn whole(procs: &[Proc]) -> Plan {
@@ -232,6 +238,7 @@ fn only_the_same_process_is_stopped_and_failures_are_said() {
         name: "emulator x".into(),
         why: "its session is gone".into(),
         tree: vec![(pid + 1, 0), (pid, u64::from(pid) * 10)],
+        device: None,
     };
     // 20's pid now belongs to another process; 5's child's too.
     let there = || {
@@ -244,7 +251,7 @@ fn only_the_same_process_is_stopped_and_failures_are_said() {
         killed.borrow_mut().push(pid);
         Ok(())
     };
-    let d = carry_out(&[stop(5), stop(20)], false, there, kill, NOW);
+    let d = carry_out(&[stop(5), stop(20)], false, there, kill, keep, NOW);
     assert_eq!(*killed.borrow(), [5]);
     assert_eq!(d.len(), 1);
     assert_eq!(
@@ -252,17 +259,17 @@ fn only_the_same_process_is_stopped_and_failures_are_said() {
         (Action::Reaped, "pid 5 emulator x")
     );
     // Report mode stops nothing, and the log says what it would have.
-    let d = carry_out(&[stop(5)], true, there, |_| panic!("stopped"), NOW);
+    let d = carry_out(&[stop(5)], true, there, |_| panic!("stopped"), keep, NOW);
     assert_eq!(d[0].action, Action::WouldRemove);
     assert!(d[0].logged());
     let refuse = |_| Err(std::io::Error::from_raw_os_error(libc::EPERM));
     assert_eq!(
-        carry_out(&[stop(5)], false, there, refuse, NOW)[0].action,
+        carry_out(&[stop(5)], false, there, refuse, keep, NOW)[0].action,
         Action::Failed
     );
     let ended = |_| Err(std::io::Error::from_raw_os_error(libc::ESRCH));
     assert_eq!(
-        carry_out(&[stop(5)], false, there, ended, NOW)[0].action,
+        carry_out(&[stop(5)], false, there, ended, keep, NOW)[0].action,
         Action::Reaped
     );
 }
@@ -277,4 +284,135 @@ fn a_real_child_is_told_to_stop() {
     terminate(child.id()).unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
     assert!(terminate(0).is_err() && terminate(1).is_err());
+}
+
+/// Simulator `D` with an app under it, booted by the first of `users`.
+fn simulator(users: &[&str], app_age_ms: u64) -> (Vec<Proc>, Sessions) {
+    let mut sim = proc(50, 1, "ios simulator", users.first().unwrap_or(&""));
+    sim.what.device = Some("D".into());
+    let mut app = proc(51, 50, "ios simulator", "done");
+    app.what.installed_app = true;
+    app.started_ms = NOW - app_age_ms;
+    let mut u = Users::default();
+    u.booted = users.first().map(|b| (*b).to_owned());
+    u.others = users.iter().skip(1).map(|o| (*o).to_owned()).collect();
+    u.folders = ["/g/app".to_owned()].into();
+    let sessions = Sessions {
+        simulators: [("D".to_owned(), u)].into(),
+        ..sessions()
+    };
+    (vec![sim, app], sessions)
+}
+
+fn judge(procs: &[Proc], sessions: &Sessions) -> Plan {
+    Reaper::default().plan(procs, sessions, |_| None, Instant::now(), NOW)
+}
+
+#[test]
+fn a_simulator_goes_once_every_session_that_used_it_is_over() {
+    let why = |users: &[&str]| {
+        let (procs, sessions) = simulator(users, 2 * HOUR);
+        let plan = judge(&procs, &sessions);
+        let stops: Vec<_> = plan.stops.iter().map(|s| (s.id.0, &*s.why)).collect();
+        let spared: Vec<_> = plan.spared.iter().map(|s| (s.0 .0, s.2)).collect();
+        // One word on the simulator, none on what runs in it.
+        assert_eq!(stops.len() + spared.len(), 1);
+        assert!(plan.stops.iter().all(|s| s.device.as_deref() == Some("D")));
+        match stops.first() {
+            Some((50, why)) => format!("stop: {why}"),
+            _ => spared[0].1.to_owned(),
+        }
+    };
+    assert_eq!(why(&["gone"]), "stop: its session is gone");
+    assert_eq!(
+        why(&["done", "gone"]),
+        "stop: every session that used it is gone or long finished"
+    );
+    assert_eq!(why(&["gone", "live"]), "its session isn't finished");
+    assert_eq!(why(&["pinned", "done"]), "its session is pinned");
+    assert_eq!(why(&["gone", "elsewhere"]), "its session may still be here");
+    assert_eq!(why(&[]), "no session known");
+}
+
+#[test]
+fn a_simulator_someone_may_be_using_stays() {
+    let spared = |procs: &[Proc], sessions: &Sessions| {
+        let plan = judge(procs, sessions);
+        assert_eq!(plan.stops, []);
+        plan.spared[0].2
+    };
+    // A session that shares it only ran short commands, which nobody saw.
+    let (procs, sessions) = simulator(&["gone"], HOUR / 2);
+    assert_eq!(
+        spared(&procs, &sessions),
+        "an app was started in it less than an hour ago"
+    );
+    let (mut procs, mut sessions) = simulator(&["gone"], 2 * HOUR);
+    let users = sessions.simulators.get_mut("D").unwrap();
+    users.unnamed.insert(7);
+    assert_eq!(spared(&procs, &sessions), "a session not known yet uses it");
+    let users = sessions.simulators.get_mut("D").unwrap();
+    users.unnamed.clear();
+    sessions.busy.insert("/g/app".into());
+    assert_eq!(
+        spared(&procs, &sessions),
+        "a session of its project may use it"
+    );
+    let users = sessions.simulators.get_mut("D").unwrap();
+    users.folders.clear();
+    assert_eq!(spared(&procs, &sessions), "its project isn't known");
+    // Its session known by its own word alone, not yet noted.
+    sessions.simulators.clear();
+    assert_eq!(spared(&procs, &sessions), "no session known");
+    procs.push(proc(60, 1, "Simulator", ""));
+    assert_eq!(
+        spared(&procs, &sessions),
+        "it has a window someone may be looking at"
+    );
+}
+
+#[test]
+fn a_simulator_is_shut_down_not_killed() {
+    let (procs, sessions) = simulator(&["gone"], 2 * HOUR);
+    let stops = judge(&procs, &sessions).stops;
+    let asked = std::cell::RefCell::new(Vec::new());
+    let shut = |d: &str| {
+        asked.borrow_mut().push(d.to_owned());
+        Ok(())
+    };
+    let none = |_| panic!("killed");
+    let d = carry_out(&stops, false, || procs.clone(), none, shut, NOW);
+    assert_eq!(d[0].action, Action::Reaped);
+    let d = carry_out(&stops, true, || procs.clone(), none, shut, NOW);
+    assert_eq!(d[0].action, Action::WouldRemove);
+    assert_eq!(*asked.borrow(), ["D"]);
+    let fails = |_: &str| Err(std::io::Error::other("no"));
+    let d = carry_out(&stops, false, || procs.clone(), none, fails, NOW);
+    assert_eq!(d[0].action, Action::Failed);
+}
+
+#[test]
+fn a_simulator_that_did_not_shut_down_is_tried_again_later() {
+    let (procs, sessions) = simulator(&["gone"], 2 * HOUR);
+    let mut r = Reaper::default();
+    let t0 = Instant::now();
+    let stops = |r: &mut Reaper, at| r.plan(&procs, &sessions, |_| None, t0 + at, NOW).stops;
+    let first = stops(&mut r, Duration::ZERO);
+    r.failed(&first[0], t0);
+    assert_eq!(stops(&mut r, EVERY), []);
+    assert_eq!(stops(&mut r, RETRY_AFTER).len(), 1);
+}
+
+#[test]
+fn one_simulator_is_shut_down_a_pass() {
+    let (mut procs, mut sessions) = simulator(&["gone"], 2 * HOUR);
+    let mut other = procs[0].clone();
+    other.pid = 70;
+    other.what.device = Some("E".into());
+    procs.push(other);
+    procs.push(proc(80, 1, "emulator", "gone"));
+    let users = sessions.simulators["D"].clone();
+    sessions.simulators.insert("E".into(), users);
+    let stops = judge(&procs, &sessions).stops;
+    assert_eq!(stops.iter().map(|s| s.id.0).collect::<Vec<_>>(), [50, 80]);
 }
