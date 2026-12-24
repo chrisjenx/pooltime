@@ -3,6 +3,7 @@
 pub mod app;
 pub mod assistant;
 pub mod attach_pty;
+mod clicks;
 pub mod client;
 pub mod clipboard;
 pub mod coalesce;

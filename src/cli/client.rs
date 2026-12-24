@@ -529,10 +529,15 @@ fn headless_with(set: impl Fn(&str) -> bool) -> bool {
     set("SSH_TTY") || (cfg!(target_os = "linux") && !set("DISPLAY") && !set("WAYLAND_DISPLAY"))
 }
 
+/// Whether [`open_browser`] may open one here.
+pub fn may_open_browser() -> bool {
+    !std::env::var_os(NO_BROWSER_ENV).is_some_and(|v| !v.is_empty() && v != "0") && !headless()
+}
+
 /// Open `url` with `open` (macOS) / `xdg-open` (Linux). Returns whether a browser was launched;
 /// never when `POOLTIME_NO_BROWSER` is set or the session is [`headless`].
 pub fn open_browser(url: &str) -> bool {
-    if std::env::var_os(NO_BROWSER_ENV).is_some_and(|v| !v.is_empty() && v != "0") || headless() {
+    if !may_open_browser() {
         return false;
     }
     let opener = if cfg!(target_os = "macos") {

@@ -413,6 +413,7 @@ impl Term {
                 winch: None,
                 ending: None,
                 paste: None,
+                open: None,
             };
             let end = relay::run_pty(&argv, Some(&repo), io, false, None);
             drop((in_r, out_w));

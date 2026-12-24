@@ -1393,6 +1393,19 @@ pub struct PtyIo<'a> {
     /// clipboard: starts putting the view's clipboard image there; `None` (no image) lets the
     /// key through.
     pub paste: Option<PasteImage<'a>>,
+    /// Opens a link clicked in a session on another machine ([`super::clicks`]); None leaves
+    /// every click to the session.
+    pub open: Option<OpenLink<'a>>,
+}
+
+/// See [`PtyIo::open`].
+pub type OpenLink<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// Open `url` in the browser here, without waiting for it.
+fn open_here(url: &str) {
+    debug_log("opening a clicked link");
+    let url = url.to_owned();
+    std::thread::spawn(move || crate::cli::client::open_browser(&url));
 }
 
 /// See [`PtyIo::paste`].
@@ -1571,6 +1584,7 @@ fn pump(
         winch,
         ending,
         paste,
+        open,
     } = io;
     let mut buf = vec![0u8; 65536];
     let started = Instant::now();
@@ -1600,6 +1614,7 @@ fn pump(
     // An attach got back after the link went is held until it is ready.
     let mut reattach = false;
     let mut pasting: Option<PasteNote> = None;
+    let mut clicks = super::clicks::Clicks::default();
     // What was typed while an image was on its way, read by read: it goes on after the image, so
     // an Enter never sends the prompt without it.
     let mut held: Vec<Vec<u8>> = Vec::new();
@@ -1820,7 +1835,7 @@ fn pump(
             match typed(keys, screen.screen()) {
                 Typed::Leave(end) => return Ok((end, false)),
                 Typed::Nothing => continue,
-                Typed::Keys { data, left_key } => {
+                Typed::Keys { mut data, left_key } => {
                     // Only when it was typed: the bytes go on unchanged.
                     if gated != Gated::Replies {
                         super::presence::touch();
@@ -1828,6 +1843,16 @@ fn pump(
                     if let Some(sending) = paste.filter(|_| is_ctrl_v(&data)).and_then(|p| p()) {
                         pasting = Some(PasteNote::sending_now(now, sending));
                         continue;
+                    }
+                    if let Some(open) = open.filter(|_| gated == Gated::Pass) {
+                        let judged = clicks.input(&data, now, |r, c| out.url_at(r, c));
+                        for url in &judged.open {
+                            open(url);
+                        }
+                        data = judged.pass;
+                        if data.is_empty() {
+                            continue;
+                        }
                     }
                     if left_key {
                         left.press(now);
@@ -1874,6 +1899,7 @@ fn pump(
                         left = LeftWatch::default();
                         queries = Queries::default();
                         replies = Replies::new();
+                        clicks = super::clicks::Clicks::default();
                         match lead.filter(|_| first) {
                             Some(lead) => out.rehold(lead),
                             None => out.rehold(&[RESET_MODES, REATTACH_LEAD].concat()),
@@ -2239,6 +2265,11 @@ impl Shown {
         }
     }
 
+    /// What the cell at `row`, `col` links to ([`Relink::url_at`]).
+    fn url_at(&self, row: u16, col: u16) -> Option<String> {
+        self.links.as_ref()?.url_at(row, col)
+    }
+
     /// The terminal's size.
     fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
         if let Some(r) = self.links.as_mut() {
@@ -2579,6 +2610,7 @@ pub fn attach(
         winch: Some(&WINCH),
         ending: Some(super::ending::flag()),
         paste,
+        open: crate::cli::client::may_open_browser().then_some(&open_here as OpenLink),
     };
     let size = winsize(0);
     let res = launch
@@ -2754,6 +2786,7 @@ mod tests {
             winch: None,
             ending: None,
             paste: None,
+            open: None,
         }
     }
 
@@ -3038,6 +3071,45 @@ mod tests {
         let (got, shown) = ctrl_v_then(None, &[b"\r"], b"\x16\r", "DONE");
         assert_eq!(got, b"\x16\r");
         assert!(!shown.contains("image"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_clicked_link_opens_here_and_other_clicks_reach_the_session() {
+        let want = b"\x1b[<0;40;1M\x1b[<0;40;1m";
+        let dir = tempfile::tempdir().unwrap();
+        let got = dir.path().join("got");
+        let script = format!(
+            "stty raw -echo; printf 'see docs/a.md READY'; head -c {} > {}; echo DONE; sleep 0.2",
+            want.len(),
+            got.display()
+        );
+        let target = super::super::links::Links::fixed("http://127.0.0.1:9/t")
+            .target("mini", "s-1", "/Users/me/app")
+            .unwrap();
+        let opened = std::sync::Mutex::new(Vec::new());
+        let open = |url: &str| opened.lock().unwrap().push(url.to_owned());
+        let (input, output) = (pipe(), pipe());
+        let (i, o) = (input.r.as_raw_fd(), output.w.as_raw_fd());
+        std::thread::scope(|s| {
+            let (open, target) = (&open, &target);
+            let h = s.spawn(move || {
+                let io = PtyIo {
+                    open: Some(open),
+                    ..plain_io(i, o)
+                };
+                run_pty(&sh(&script), None, io, false, Some(target))
+            });
+            read_until(output.r.as_raw_fd(), "READY");
+            write_all_fd(input.w.as_raw_fd(), b"\x1b[<0;7;1M\x1b[<0;7;1m").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            write_all_fd(input.w.as_raw_fd(), want).unwrap();
+            read_until(output.r.as_raw_fd(), "DONE");
+            h.join().unwrap().unwrap();
+        });
+        assert_eq!(std::fs::read(&got).unwrap(), want);
+        let opened = opened.into_inner().unwrap();
+        assert_eq!(opened.len(), 1);
+        assert!(opened[0].ends_with("docs/a.md"), "{opened:?}");
     }
 
     #[test]
@@ -3430,6 +3502,7 @@ mod tests {
                     winch: None,
                     ending: None,
                     paste: None,
+                    open: None,
                 };
                 run_pty(&sh(&script), None, io, true, None)
             }
