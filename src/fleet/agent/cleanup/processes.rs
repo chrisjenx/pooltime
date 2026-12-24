@@ -1,0 +1,341 @@
+//! Stops what sessions left running: an emulator whose session is done or gone, a filter waiting
+//! for input that never comes (`docs/superpowers/specs/2026-12-19-fleet-cleanup-design.md`,
+//! "Process reaping").
+//!
+//! Only what is known to come from a Claude Code session is considered: by its session id, or by
+//! running in the shell of a session's command. Of that, only kinds that serve nobody else
+//! ([`DISPOSABLE`]); a build daemon, a server, a database or `tmux` stays, whoever started it.
+//! Any doubt spares. A stop is SIGTERM to the process and what runs under it, the deepest first,
+//! after a fresh look shows the same process; one that ignores it is left.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use super::log::{Action, Decision};
+use crate::fleet::agent::usage::{attached, Proc, DISPOSABLE};
+
+pub const ID: &str = "processes";
+
+/// How often processes are looked over.
+pub const EVERY: Duration = Duration::from_secs(60);
+/// How long a session must have been gone before what it left is stopped.
+pub const GONE_FOR: Duration = Duration::from_secs(30 * 60);
+/// How long a session must have been done: its owner may still come back to it.
+const DONE_FOR_MS: u64 = 60 * 60 * 1000;
+/// How long a filter must have waited without using the processor at all.
+const BLOCKED_FOR: Duration = Duration::from_secs(30 * 60);
+type Id = (u32, u64);
+
+/// What the reaper needs to know of a listed session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionNow {
+    /// When it finished; `None` while it has work or waits for someone.
+    pub done_at_ms: Option<u64>,
+    pub pinned: bool,
+}
+
+impl SessionNow {
+    /// Finished long enough that its owner isn't likely back in a moment, and not pinned. The
+    /// one test of a session being over, for what it started under its id and under others.
+    pub fn over(&self, now_ms: u64) -> bool {
+        !self.pinned
+            && self
+                .done_at_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) >= DONE_FOR_MS)
+    }
+}
+
+/// The sessions as the last complete listing had them, terminal ones too.
+#[derive(Clone, Debug, Default)]
+pub struct Sessions {
+    pub listed: HashMap<String, SessionNow>,
+    /// Sessions of this machine's profiles missing from the listing for [`GONE_FOR`].
+    pub gone: HashSet<String>,
+}
+
+/// One process to stop, with everything under it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stop {
+    pub id: Id,
+    pub name: String,
+    pub why: String,
+    /// The deepest first, `id` last.
+    pub tree: Vec<Id>,
+}
+
+/// What a look over the processes came to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub stops: Vec<Stop>,
+    /// What could have gone and stays, and why.
+    pub spared: Vec<(Id, String, &'static str)>,
+}
+
+enum Verdict {
+    Stop(&'static str),
+    Spare(&'static str),
+    /// Nothing this cleaner looks at.
+    Other,
+}
+
+/// Finds what to stop. Kept between passes: whether a process made progress takes two looks.
+#[derive(Default)]
+pub struct Reaper {
+    /// Processor time each waiting filter had used, and since when that hasn't changed.
+    still: HashMap<Id, (u64, Instant)>,
+    /// Told to stop before: not again, and not logged again.
+    asked: HashSet<Id>,
+}
+
+impl Reaper {
+    /// `stdin_id` names the socket a process reads as its input, so that two can be compared;
+    /// `None` when it isn't a socket.
+    pub fn plan(
+        &mut self,
+        procs: &[Proc],
+        sessions: &Sessions,
+        stdin_id: impl Fn(u32) -> Option<String>,
+        now: Instant,
+        now_ms: u64,
+    ) -> Plan {
+        // A look that failed: nothing to go by, and nothing to forget.
+        if procs.is_empty() {
+            return Plan::default();
+        }
+        let ids: HashSet<Id> = procs.iter().map(id).collect();
+        self.still.retain(|i, _| ids.contains(i));
+        self.asked.retain(|i| ids.contains(i));
+        let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+        let mut out = Plan::default();
+        for (p, attached) in procs.iter().zip(attached(procs)) {
+            if self.asked.contains(&id(p)) || out.stops.iter().any(|s| s.tree.contains(&id(p))) {
+                continue;
+            }
+            let verdict = match self.blocked(p, &by_pid, &stdin_id, now) {
+                true => Verdict::Stop("waited 30 minutes for input that never comes"),
+                false => left(p, attached, sessions, now_ms),
+            };
+            let name = match &p.what.detail {
+                Some(d) => format!("{} {d}", p.what.kind),
+                None => p.what.kind.clone(),
+            };
+            let why = match verdict {
+                Verdict::Other => continue,
+                Verdict::Spare(why) => {
+                    out.spared.push((id(p), name, why));
+                    continue;
+                }
+                Verdict::Stop(why) => why,
+            };
+            let Some(tree) = tree(p, procs) else {
+                out.spared
+                    .push((id(p), name, "something others use runs under it"));
+                continue;
+            };
+            // One found first inside this one's tree goes with it.
+            out.stops.retain(|s| !tree.contains(&s.id));
+            out.stops.push(Stop {
+                id: id(p),
+                name,
+                why: why.to_owned(),
+                tree,
+            });
+        }
+        out
+    }
+
+    /// A filter of a session's command that reads the very input Claude Code gave the command's
+    /// shell, which stays open and empty for as long as the command runs. One in a pipeline, or
+    /// started by a program that feeds it, reads something else.
+    fn blocked(
+        &mut self,
+        p: &Proc,
+        by_pid: &HashMap<u32, &Proc>,
+        stdin_id: &impl Fn(u32) -> Option<String>,
+        now: Instant,
+    ) -> bool {
+        if !p.what.waits_for_input {
+            return false;
+        }
+        let (cpu, since) = self.still.entry(id(p)).or_insert((p.cpu_ns, now));
+        if *cpu != p.cpu_ns {
+            (*cpu, *since) = (p.cpu_ns, now);
+        }
+        if now.duration_since(*since) < BLOCKED_FOR {
+            return false;
+        }
+        let Some(shell) = command_shell(p, by_pid) else {
+            return false;
+        };
+        stdin_id(p.pid).is_some_and(|i| stdin_id(shell.pid) == Some(i))
+    }
+
+    /// Notes that `stop` was carried out (or, in report mode, logged).
+    pub fn done(&mut self, stop: &Stop) {
+        self.asked.extend(stop.tree.iter().copied());
+    }
+}
+
+/// The shell Claude Code runs the command in that `p` is part of, with only shells in between.
+fn command_shell<'a>(p: &Proc, by_pid: &HashMap<u32, &'a Proc>) -> Option<&'a Proc> {
+    let mut at = *by_pid.get(&p.ppid)?;
+    for _ in 0..32 {
+        if !matches!(at.what.kind.as_str(), "zsh" | "bash" | "sh") {
+            return None;
+        }
+        let parent = *by_pid.get(&at.ppid)?;
+        if at.what.wrapper && parent.what.kind == "claude" {
+            return Some(at);
+        }
+        at = parent;
+    }
+    None
+}
+
+/// Whether `p` was left by a session that has no more use for it.
+fn left(p: &Proc, attached: bool, sessions: &Sessions, now_ms: u64) -> Verdict {
+    if !DISPOSABLE.contains(&p.what.kind.as_str()) {
+        return Verdict::Other;
+    }
+    if p.what.kind == "emulator" && !p.what.windowless {
+        return Verdict::Spare("it has a window someone may be looking at");
+    }
+    let Some(session) = &p.what.session else {
+        return Verdict::Spare("no session known");
+    };
+    if attached {
+        return Verdict::Spare("a session still runs it");
+    }
+    match sessions.listed.get(session) {
+        None if sessions.gone.contains(session) => Verdict::Stop("its session is gone"),
+        None => Verdict::Spare("its session may still be here"),
+        Some(s) if s.over(now_ms) => Verdict::Stop("its session finished over an hour ago"),
+        Some(s) if s.done_at_ms.is_none() => Verdict::Spare("its session isn't finished"),
+        Some(s) if s.pinned => Verdict::Spare("its session is pinned"),
+        Some(_) => Verdict::Spare("its session finished less than an hour ago"),
+    }
+}
+
+fn id(p: &Proc) -> Id {
+    (p.pid, p.start_id)
+}
+
+/// `p` and what runs under it, the deepest first; `None` when that holds something that must
+/// stay: Claude Code, pooltime (this agent included), or a process others may use.
+fn tree(p: &Proc, procs: &[Proc]) -> Option<Vec<Id>> {
+    let mut children: HashMap<u32, Vec<&Proc>> = HashMap::new();
+    for q in procs {
+        children.entry(q.ppid).or_default().push(q);
+    }
+    let mut line = vec![p];
+    let mut at = 0;
+    while let Some(q) = line.get(at) {
+        if q.pid <= 1 || q.pid == std::process::id() || STAYS.contains(&q.what.kind.as_str()) {
+            return None;
+        }
+        for c in children.get(&q.pid).into_iter().flatten() {
+            if !line.iter().any(|l| l.pid == c.pid) {
+                line.push(c);
+            }
+        }
+        at += 1;
+    }
+    Some(line.into_iter().rev().map(id).collect())
+}
+
+/// Kinds that keep the whole tree they run in.
+const STAYS: [&str; 10] = [
+    "claude",
+    "pooltime",
+    "adb",
+    "gradle daemon",
+    "kotlin daemon",
+    "postgres",
+    "redis-server",
+    "tmux",
+    "screen",
+    "ssh",
+];
+
+/// Stops each of `stops` still there as `look` finds it, and says what came of it. In report
+/// mode nothing is stopped.
+pub fn carry_out(
+    stops: &[Stop],
+    report_only: bool,
+    look: impl FnOnce() -> Vec<Proc>,
+    kill: impl Fn(u32) -> std::io::Result<()>,
+    now_ms: u64,
+) -> Vec<Decision> {
+    if stops.is_empty() {
+        return Vec::new();
+    }
+    let there: HashSet<Id> = look().iter().map(id).collect();
+    stops
+        .iter()
+        .filter(|s| there.contains(&s.id))
+        .map(|s| {
+            let mut why = vec![s.why.clone()];
+            let action = if report_only {
+                Action::WouldRemove
+            } else {
+                let mut failed = None;
+                for (pid, _) in s.tree.iter().filter(|i| there.contains(i)) {
+                    match kill(*pid) {
+                        // Gone in between, as a child is once its parent stops.
+                        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => failed = Some(e),
+                        _ => {}
+                    }
+                }
+                match failed {
+                    Some(e) => {
+                        why.push(e.to_string());
+                        Action::Failed
+                    }
+                    None => Action::Reaped,
+                }
+            };
+            Decision {
+                at: now_ms,
+                cleaner: ID.to_owned(),
+                target: format!("pid {} {}", s.id.0, s.name),
+                bytes: None,
+                count: None,
+                action,
+                why,
+            }
+        })
+        .collect()
+}
+
+/// What was spared, for the log beside what was stopped.
+pub fn spared(plan: &Plan, now_ms: u64) -> Vec<Decision> {
+    plan.spared
+        .iter()
+        .map(|((pid, _), name, why)| Decision {
+            at: now_ms,
+            cleaner: ID.to_owned(),
+            target: format!("pid {pid} {name}"),
+            bytes: None,
+            count: None,
+            action: Action::Spared,
+            why: vec![(*why).to_owned()],
+        })
+        .collect()
+}
+
+/// SIGTERM.
+pub fn terminate(pid: u32) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(std::io::Error::other)?;
+    if pid <= 1 {
+        return Err(std::io::Error::other("not a process to stop"));
+    }
+    // SAFETY: only sends a signal to one process.
+    match unsafe { libc::kill(pid, libc::SIGTERM) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(test)]
+#[path = "processes/tests.rs"]
+mod tests;

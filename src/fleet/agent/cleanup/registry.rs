@@ -15,12 +15,13 @@ use super::log::{Action, Decision};
 use crate::fleet::agent::config::CleanupMode;
 
 /// Every cleaner id, in the order a pass runs them (for `off` / `report_only` in `agent.toml`).
-pub const IDS: [&str; 5] = [
+pub const IDS: [&str; 6] = [
     "worktrees",
     "build-output",
     "caches",
     "session-folders",
     super::temp::ID,
+    super::processes::ID,
 ];
 
 /// How short of disk the machine is; only `Normal` until disk tiers land.

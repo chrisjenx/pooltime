@@ -152,6 +152,17 @@ fn only_the_session_id_is_read_from_the_environment() {
 }
 
 #[test]
+fn what_may_be_stopped_is_told_from_what_looks_like_it() {
+    let emu = |argv: &[&str]| what(&[&["/e/qemu-system-aarch64", "-avd", "p"], argv].concat());
+    assert!(emu(&["-no-window"]).windowless && !emu(&[]).windowless);
+    let worker = "worker.org.gradle.process.internal.worker.GradleWorkerMain";
+    let gradle = |name: &str| what(&["/j/bin/java", "-cp", "x", worker, name]).kind;
+    assert_eq!(gradle("Gradle Test Executor 12"), "gradle tests");
+    // Compilers that a shared Gradle daemon lends to other builds.
+    assert_eq!(gradle("Gradle Worker Daemon 3"), "java");
+}
+
+#[test]
 fn a_folder_names_its_project_and_worktree() {
     let repos = [("app".to_owned(), PathBuf::from("/g/application"))];
     let at = |p: &str| place(Path::new(p), &repos);
@@ -404,15 +415,121 @@ fn a_group_is_left_behind_once_its_session_is_gone_for_a_while() {
     assert_eq!(mark(&["live"], true, MISSING_FOR * 2), none);
 }
 
+/// A session's ids change under it (`/clear`, a resume); an earlier one isn't over while any
+/// session of its folder goes on.
 #[test]
-fn a_conversation_is_found_in_its_profile() {
+fn an_id_is_abandoned_only_when_nobody_in_its_folder_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("projects/-g-app");
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("s1.jsonl"), "").unwrap();
+    for id in ["old", "now"] {
+        std::fs::write(project.join(format!("{id}.jsonl")), "").unwrap();
+    }
     let dirs = [dir.path().to_owned(), dir.path().join("missing")];
-    assert!(has_conversation(&dirs, "s1"));
-    assert!(!has_conversation(&dirs, "s2"));
+    let over = |here: &[(&str, &str)]| abandoned(&dirs, "old", here);
+    assert!(over(&[]));
+    assert!(over(&[("elsewhere", "/g/other")]));
+    // The same folder, by where a session works or by where its conversation is.
+    assert!(!over(&[("unknown", "/g/app")]));
+    assert!(!over(&[("now", "/g/app/.claude/worktrees/w")]));
+    // Of no profile here: nothing is known about it.
+    assert!(!abandoned(&dirs, "foreign", &[]));
+}
+
+#[test]
+fn only_a_filter_with_no_file_waits_for_input() {
+    let waits = |line: &str| {
+        let argv: Vec<&str> = line.split(' ').collect();
+        what(&argv).waits_for_input
+    };
+    for l in [
+        "/usr/bin/grep -nE x",
+        "/bin/cat",
+        "/usr/bin/head -14",
+        "/usr/bin/cut -c1-500",
+        "/usr/bin/grep -n x",
+        "/o/rg x",
+        "/o/jq .a",
+        "/usr/bin/wc -l",
+    ] {
+        assert!(waits(l), "{l}");
+    }
+    for l in [
+        "/bin/cat a",
+        "/usr/bin/tail -f",
+        "/usr/bin/tail -n1 -F log",
+        "/usr/bin/grep x a",
+        "/usr/bin/grep -rn x",
+        "/o/rg --files",
+        "/usr/bin/grep -m1 -eREADY ./fifo",
+        "/usr/bin/grep --regexp=READY ./fifo",
+        "/usr/bin/grep -fpatterns ./fifo",
+        "/usr/bin/tail --follow=name",
+        "/bin/sleep",
+        "/o/node",
+        "/usr/bin/head -n 5",
+    ] {
+        assert!(!waits(l), "{l}");
+    }
+    assert!(
+        what(&[
+            "/bin/zsh",
+            "-c",
+            "source /h/.claude/shell-snapshots/s.sh && x"
+        ])
+        .wrapper
+    );
+    assert!(!what(&["/bin/zsh", "-l"]).wrapper);
+}
+
+#[test]
+fn a_handed_down_socket_has_the_same_name_and_another_has_not() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    let cat = |stdin: Stdio| Command::new("cat").stdin(stdin).spawn().unwrap();
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (other_ours, other) = UnixStream::pair().unwrap();
+    let mut first = cat(OwnedFd::from(theirs.try_clone().unwrap()).into());
+    let mut second = cat(OwnedFd::from(theirs).into());
+    let mut third = cat(OwnedFd::from(other).into());
+    let mut piped = cat(Stdio::piped());
+    let name = stdin_id(first.id());
+    assert!(name.is_some());
+    assert_eq!(stdin_id(second.id()), name);
+    assert_ne!(stdin_id(third.id()), name);
+    assert_eq!(stdin_id(piped.id()), None);
+    drop((ours, other_ours, piped.stdin.take()));
+    for c in [&mut first, &mut second, &mut third, &mut piped] {
+        c.wait().unwrap();
+    }
+}
+
+/// A profile that listed nothing for a while, then only some of its sessions: the others have
+/// not been gone for that while.
+#[test]
+fn the_wait_starts_over_when_a_session_may_be_here_after_all() {
+    let mut o = Owners::default();
+    let t0 = Instant::now();
+    let mut mark = |ours: bool, at: Duration| {
+        let mut u = Usage {
+            groups: vec![UsageGroup {
+                kind: "emulator".into(),
+                session: Some("s".into()),
+                ..UsageGroup::default()
+            }],
+            ..Usage::default()
+        };
+        o.mark(&mut u, &HashMap::new(), &[], true, |_| ours, t0 + at);
+        (
+            u.groups[0].left_behind,
+            o.missing_for(MISSING_FOR, t0 + at).count(),
+        )
+    };
+    mark(false, Duration::ZERO);
+    mark(false, MISSING_FOR * 6);
+    assert_eq!(mark(true, MISSING_FOR * 6), (false, 0));
+    assert_eq!(mark(true, MISSING_FOR * 7), (true, 1));
 }
 
 /// The real probes: this test's own processor time is seen, in the right unit.

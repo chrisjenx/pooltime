@@ -423,6 +423,8 @@ pub struct PeersConfig {
     pub accept_starts: bool,
     /// Sessions on other machines may message sessions here.
     pub inbound: bool,
+    /// pooltime tells a session here of its commands that never end.
+    pub stuck_notices: bool,
 }
 
 impl Default for PeersConfig {
@@ -432,6 +434,7 @@ impl Default for PeersConfig {
             profiles: Vec::new(),
             accept_starts: true,
             inbound: true,
+            stuck_notices: true,
         }
     }
 }

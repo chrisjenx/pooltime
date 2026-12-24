@@ -3521,9 +3521,40 @@ with the last report's counts, and `pooltime agent cleanup --dry-run` lists ever
 
 **Modes and the log.** `[cleanup] mode = "report"` runs every cleaner's plan and logs it without
 deleting anything; `off = [...]` and `report_only = [...]` do the same per cleaner (`worktrees`,
-`build-output`, `caches`, `session-folders`, `temp-folders`). Every removal and failure is written to
+`build-output`, `caches`, `session-folders`, `temp-folders`, `processes`). Every removal and failure is written to
 `~/.pooltime/fleet/cleanup-log.json` (the last 2,000 entries and 30 days), with one summary per pass
 that counts what each cleaner kept, by reason, and what one in report mode would have removed.
+
+**Processes** (`processes`, on by default): once a minute the agent stops what sessions left
+running, on every machine it runs on.
+
+- An Android emulator without a window, a headless browser or a Gradle test run whose session
+  finished over an hour ago (and isn't pinned, and has nothing running, scheduled or asked), or has
+  been gone from this machine for 30 minutes (removed, moved away, or its terminal closed). As a
+  session's id changes with `/clear`, one counts as gone only when every session of the same folder
+  finished over an hour ago, and none of those is pinned.
+- `cat`, `grep x`, `head` and the like in a session's command, without a file to read, that have
+  waited 30 minutes for the input Claude Code gave the command, which never comes. The command they
+  are part of then goes on or ends, and its session hears of it.
+
+Everything else stays, whoever started it: build daemons (they end by themselves when idle), `adb`,
+databases, `tmux`, servers, simulators, emulators with a window, and anything still running under
+Claude Code. An emulator goes with the session that started it, even if another uses it. When the
+sessions can't all be listed, nothing is stopped. Stopping is SIGTERM to the process and what runs
+under it, after a second look shows it is the same process; one that ignores it is left. Each is in
+the cleanup log (`reaped`), with why, beside a count of what was spared, by reason. With
+`report_only = ["processes"]` nothing is stopped, and the log names what would have been.
+
+**Commands that never end.** A command of a session that has used less than 1% of a core for two
+hours is probably stuck: a poll whose condition never comes true, a program waiting for something
+that won't happen. The agent tells the session once, as a message from `pooltime`, with the process
+id and how long it has run; the session stops it or leaves it. The agent never stops it itself, as a
+long wait that is meant looks the same. Commands that hold an `ssh` connection or listen on a port
+are left out, and a session that waits for your answer is told after you gave it. This uses the
+messages between sessions ([below](#sessions-talking-across-machines)), so peers must be on for the
+profile and its `crossSessionInbound` be `accept`, or the message would wait for you to accept it.
+`[peers] stuck_notices = false` in `agent.toml` turns it off; `inbound = false` alone does too,
+unless you set `crossSessionInbound` yourself.
 
 **Build output** (`[cleanup] build_output`, on by default): a worktree that isn't removed yet
 (still inside its idle wait, or kept for an untracked file) loses its `target/` and `build/`
@@ -4970,6 +5001,7 @@ enabled = true            # default; macOS only
 # profiles = ["claude-personal"]   # default: every profile this machine serves
 accept_starts = true      # others may start sessions here through fleet_start
 inbound = true            # sessions on other machines may message sessions here
+stuck_notices = true      # pooltime tells a session of its commands that never end
 ```
 
 - `pooltime agent set --peers on|off` turns the whole feature on or off (`enabled`); restart the
