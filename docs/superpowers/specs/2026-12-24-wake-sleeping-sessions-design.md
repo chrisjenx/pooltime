@@ -63,7 +63,18 @@ machine, and wake a sleeping one just by messaging it. No new tool, no SSH.
   from this machine keeps its sender's address; one from another machine is rewritten to the
   sender's stand-in as today. Two messages at once restart it once.
 - **Failure.** The sender gets the usual notice saying the session did not start and why.
+  `claude respawn` answers before the session is up, so a job that turns `failed` after it was
+  asked for counts too, with the reason Claude Code gives.
+- **Just started.** A new or restarted session is listed for a moment before its process is: it
+  counts as asleep only 15 seconds after it started.
 - **Words.** `fleet_start`'s server instructions, the fleet rule and `docs/fleet.md`.
+
+## Checked end to end
+
+Two peer managers as two machines, with the real `pooltime agent peer` and Claude Code 2.1.358 in
+sandbox profiles: a session told only to use `ListAgents` and `SendMessage` woke a sleeping session
+on its own machine and one on the other, and got both their answers. The server's route was not in
+the loop (its tests cover it; it passes `asleep` on as any other status).
 
 ## Afterwards
 

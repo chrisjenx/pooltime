@@ -1477,13 +1477,39 @@ impl PeerManager {
     }
 }
 
+/// Why job `job`, started again at `since_ms` or later, failed since then; `None` when it didn't.
+fn start_failure(p: &PeerProfile, job: &str, since_ms: u64) -> Option<String> {
+    let config_dir = p.sessions_dir.parent()?;
+    let j = crate::fleet::claude::state::read(config_dir, job)?;
+    (j.state.as_deref() == Some("failed") && j.updated_at.is_some_and(|at| at >= since_ms)).then(
+        || {
+            let why = j.detail.unwrap_or_default();
+            let why: String = why.trim().chars().take(200).collect();
+            if why.is_empty() {
+                "it gave no reason".into()
+            } else {
+                why
+            }
+        },
+    )
+}
+
+/// A background session listed without a process counts as asleep only this long after it
+/// started: one just started, or just restarted, is listed before its process is.
+const STARTING_MS: u64 = 15_000;
+
 /// The sleeping sessions of profile `p` among `rows` (this machine's listing), as peers: the
 /// background ones with no process, which a message can wake. Not one that runs after all
 /// (`live`), nor one being moved away.
 fn sleeping(p: &PeerProfile, rows: &[SessionInfo], live: &[LiveEntry]) -> Vec<PeerEntry> {
     let config_dir = p.sessions_dir.parent().unwrap_or(&p.sessions_dir);
+    let now = crate::util::now_ms();
     rows.iter()
         .filter(|s| s.profile.as_deref() == Some(p.id.as_str()) && s.pid.is_none())
+        .filter(|s| {
+            s.started_at
+                .is_none_or(|at| now.saturating_sub(at) >= STARTING_MS)
+        })
         // Without its job file Claude Code can't start it again.
         .filter(|s| !s.job_id.is_empty() && !s.degraded)
         .filter(|s| {
@@ -2271,6 +2297,7 @@ impl PeerManager {
         if let Some(s) = self.live_socket(profile, session_id, None).await {
             return Ok(s);
         }
+        let asked_ms = crate::util::now_ms();
         let woken = match &self.waker {
             None => None,
             Some(w) => {
@@ -2293,6 +2320,13 @@ impl PeerManager {
                 if woken.is_none() || tokio::net::UnixStream::connect(&s).await.is_ok() {
                     return Ok(s);
                 }
+            }
+            // `claude respawn` answers before the session is up, and it may fail after that.
+            if let Some(why) = woken
+                .as_deref()
+                .and_then(|job| start_failure(profile, job, asked_ms))
+            {
+                bail!("that session is asleep and did not start: {why}");
             }
             if start.elapsed() >= TARGET_WAIT {
                 bail!("session is not running");
@@ -4624,6 +4658,28 @@ mod tests {
         assert_eq!(m.standins().await.len(), 1, "it still sleeps");
     }
 
+    #[test]
+    fn a_start_that_failed_after_it_was_asked_for_says_why() {
+        let tmp = Tmp::new();
+        let p = PeerProfile {
+            id: "default".into(),
+            sessions_dir: tmp.sub("default/sessions"),
+        };
+        let job = tmp.sub("default/jobs/aaaabbbb");
+        let write = |state: &str| {
+            let v = format!(
+                r#"{{"state":"{state}","detail":"No folder.","updatedAt":"1970-01-01T00:00:05Z"}}"#
+            );
+            std::fs::write(job.join("state.json"), v).unwrap();
+        };
+        write("failed");
+        let why = |since| start_failure(&p, ASLEEP_JOB, since);
+        assert_eq!(why(5000).as_deref(), Some("No folder."));
+        assert_eq!(why(5001), None, "an older failure");
+        write("done");
+        assert_eq!(why(5000), None);
+    }
+
     #[tokio::test]
     async fn a_message_from_another_machine_wakes_a_sleeping_session() {
         let tmp = Tmp::new();
@@ -4682,6 +4738,9 @@ mod tests {
         rows[2].profile = Some("work".into());
         rows[3].degraded = true;
         rows[4].other_ids = vec!["cccc0005-moving".into()];
+        let mut starting = row("cccc0008");
+        starting.started_at = Some(crate::util::now_ms());
+        rows.push(starting);
         crate::fleet::claude::lock::set_moving("cccc0005-moving", "laptop");
         let mut live = gate_entry("/tmp/cc-socks/1.sock", Some(1));
         live.job_id = "cccc0006".into();
