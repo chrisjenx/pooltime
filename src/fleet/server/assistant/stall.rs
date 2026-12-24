@@ -166,7 +166,7 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
             {
                 return Some(StallKind::Offer);
             }
-            if owner_questions(&peek.said).is_empty() {
+            if buried_questions(peek).is_empty() {
                 None
             } else {
                 Some(StallKind::BuriedAsk)
@@ -277,6 +277,32 @@ pub fn owner_questions(said: &[String]) -> Vec<String> {
     found
 }
 
+/// The questions a session put to the owner and went on from: those of its newest message that
+/// asks one, however long ago that was, until the owner writes. (An older agent sends only the
+/// latest messages.)
+pub fn buried_questions(peek: &Peek) -> Vec<String> {
+    match &peek.asks {
+        Some(m) => owner_questions(std::slice::from_ref(&m.text)),
+        None => owner_questions(&peek.said),
+    }
+}
+
+/// The message a stall of `kind` is about and when it was written: the one that asks for a
+/// buried ask, else the session's last.
+pub fn asking_message(peek: &Peek, kind: StallKind) -> Option<(&str, Option<u64>)> {
+    let last = || Some((peek.said.last()?.as_str(), peek.said_at));
+    if kind != StallKind::BuriedAsk {
+        return last();
+    }
+    match &peek.asks {
+        Some(m) => Some((&m.text, m.at)),
+        None => {
+            let asks = |m: &&String| !owner_questions(std::slice::from_ref(*m)).is_empty();
+            Some((peek.said.iter().rfind(asks)?, None))
+        }
+    }
+}
+
 /// What a finished session's last message asks the owner at its end ([`closing_ask`]).
 pub fn closing_question(s: &FleetSession, peek: &Peek) -> Option<String> {
     (s.info.state == SessionState::Done)
@@ -357,7 +383,7 @@ pub fn fingerprint_for(s: &FleetSession, peek: &Peek, kind: StallKind) -> String
     let mut h = Sha256::new();
     h.update(b"buried_ask\0");
     put_str(&mut h, &s.info.session_id);
-    match owner_questions(&peek.said).last() {
+    match buried_questions(peek).last() {
         Some(q) => {
             h.update([1]);
             put_str(&mut h, q);

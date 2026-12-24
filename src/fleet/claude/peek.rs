@@ -10,10 +10,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use pooltime_plugin::{OpenQuestion, Peek, Question, QuestionOption, ToolCall, ToolStatus};
+use pooltime_plugin::{
+    AskingMessage, OpenQuestion, Peek, Question, QuestionOption, ToolCall, ToolStatus,
+};
 use serde_json::Value;
 
 use super::ClaudeCli;
+use crate::fleet::server::assistant::stall::owner_questions;
 
 /// How much of the transcript's end is read.
 const TAIL_BYTES: u64 = 2_000_000;
@@ -305,6 +308,11 @@ fn parse_question(input: &Value) -> Vec<Question> {
         .collect()
 }
 
+/// When a row was written (Unix ms).
+fn written_at(row: &Value) -> Option<u64> {
+    super::state::parse_iso_ms(row.get("timestamp")?.as_str()?)
+}
+
 /// The first text of a message row, a plain string or its first block.
 fn first_text(row: &Value) -> &str {
     let content = row.pointer("/message/content");
@@ -325,6 +333,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut answered: HashSet<String> = HashSet::new();
     let mut tools: Vec<(String, ToolCall)> = Vec::new();
     let mut said: Vec<String> = Vec::new();
+    let mut said_at: Option<u64> = None;
+    let mut asks: Option<AskingMessage> = None;
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
     let mut asked_at: Option<u64> = None;
@@ -350,14 +360,11 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             } else {
                 &mut last_user_at
             };
-            if let Some(t) = row
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(super::state::parse_iso_ms)
-            {
+            if let Some(t) = written_at(&row) {
                 *last = Some(last.map_or(t, |l| l.max(t)));
             }
             said.clear();
+            (said_at, asks) = (None, None);
         }
         let Some(content) = row.pointer("/message/content").and_then(Value::as_array) else {
             continue;
@@ -370,6 +377,13 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     if !t.is_empty() {
                         let t = cut(&redact(t), MAX_TEXT);
                         last_text = Some(t.clone());
+                        said_at = written_at(&row);
+                        if !owner_questions(std::slice::from_ref(&t)).is_empty() {
+                            asks = Some(AskingMessage {
+                                text: t.clone(),
+                                at: said_at,
+                            });
+                        }
                         said.push(t);
                     }
                 }
@@ -425,6 +439,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         question,
         last_text,
         said,
+        said_at,
+        asks,
         tools: tools.into_iter().skip(skip).map(|(_, t)| t).collect(),
         images,
         last_user_at,
@@ -575,6 +591,31 @@ mod tests {
             json!({"questions": [{"question": "Ship it?", "header": "Ship", "multiSelect": false,
                 "options": [{"label": "Yes (Recommended)", "description": "go"}, {"label": "No"}]}]}),
         )
+    }
+
+    #[test]
+    fn a_question_stays_in_the_peek_however_much_is_said_after_it() {
+        let row = |n: usize, kind: &str, text: &str| {
+            serde_json::json!({
+                "type": kind, "origin": {"kind": "human"},
+                "timestamp": format!("2026-12-01T10:{n:02}:00Z"),
+                "message": {"role": kind, "content": [{"type": "text", "text": text}]},
+            })
+            .to_string()
+        };
+        const ASK: &str = "Drawn: [Voice](/w/voice.png)\n\nAre you happy with the screens?";
+        let mut rows = vec![row(1, "user", "Draw it."), row(2, "assistant", ASK)];
+        rows.extend((3..40).map(|n| row(n, "assistant", &format!("Step {n} is done."))));
+        let p = parse(&rows.join("\n"), 5);
+        let at = |n: usize| super::super::state::parse_iso_ms(&format!("2026-12-01T10:{n:02}:00Z"));
+        assert!(!p.said.iter().any(|s| s == ASK), "{}", p.said.len());
+        let asks = p.asks.unwrap();
+        assert_eq!((asks.text.as_str(), asks.at), (ASK, at(2)));
+        assert_eq!(p.said_at, at(39));
+        // The owner wrote since: it is answered.
+        rows.push(row(41, "user", "Yes."));
+        let p = parse(&rows.join("\n"), 5);
+        assert_eq!((p.asks, p.said_at), (None, None));
     }
 
     #[test]

@@ -30,6 +30,7 @@ use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::ask::{self, Askable, Refusal};
 use crate::fleet::guess;
+use crate::fleet::looks::{self, Look};
 use crate::fleet::proto::{
     capability, ActivityKind, AskType, BriefOf, BriefPart, Command, Confidence, FleetSession,
     ItemBrief, JudgeVerdict, SessionState, StallKind, Verdict,
@@ -1239,6 +1240,8 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         shown: None,
         answers: Vec::new(),
         parts: Vec::new(),
+        looks: Vec::new(),
+        question_at: None,
         examples: false,
         own_words: false,
         askable: Askable::No(None),
@@ -1311,7 +1314,10 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         Ok(at) => at.is_some_and(|at| !wrote_since(at)),
         Err(_) => true,
     };
+    let (looks, question_at) = looks_of(&job.session, &peek, stall);
     let rec = Recorder {
+        looks,
+        question_at,
         wrote: typed.max(replied),
         askable: match before {
             true => Askable::No(Some(Refusal::Asked)),
@@ -1590,10 +1596,10 @@ async fn judge<'a>(
 /// one closes on, with the last question it put to the owner in its text. For the keyword screen:
 /// all of what it asks.
 pub fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
-    let buried = || stall::owner_questions(&peek.said).pop();
     if stall == StallKind::BuriedAsk {
-        return buried();
+        return stall::buried_questions(peek).pop();
     }
+    let buried = || stall::owner_questions(&peek.said).pop();
     prompted(s, peek).or_else(|| match closes_on(s, peek, stall) {
         Some(asks) => Some(match buried() {
             Some(q) if !asks.contains(&q) => format!("{asks} {q}"),
@@ -1654,6 +1660,18 @@ pub(crate) fn shown_question(s: &FleetSession, peek: &Peek, stall: StallKind) ->
         asked.join(" ")
     };
     Some(guess::no_home_paths(&guess::plain(&text)))
+}
+
+/// What the message the stall is about links to, and when it was written.
+pub(crate) fn looks_of(
+    s: &FleetSession,
+    peek: &Peek,
+    stall: StallKind,
+) -> (Vec<Look>, Option<u64>) {
+    let message = stall::asking_message(peek, stall);
+    message.map_or((Vec::new(), None), |(text, at)| {
+        (looks::looks(text, &s.info.cwd), at)
+    })
 }
 
 /// The answers the open dialog offers, when it asks one thing and takes one of them.
@@ -1744,6 +1762,9 @@ struct Recorder<'a> {
     /// What the session's open dialog offers: its answers, or its questions when several.
     answers: Vec<String>,
     parts: Vec<BriefPart>,
+    /// What the message it is about links to, and when that was written ([`looks_of`]).
+    looks: Vec<Look>,
+    question_at: Option<u64>,
     /// The judge was shown the owner's past answers: its verdict may lean on them, so it is
     /// never acted on at a level that sends.
     examples: bool,
@@ -2617,6 +2638,8 @@ impl Recorder<'_> {
             judged_at: Some(now),
             // What waits on nobody owes nothing.
             ask: d.ask.filter(|a| !to_check || a.at.is_some()),
+            looks: self.looks.clone(),
+            question_at: self.question_at,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -2628,6 +2651,7 @@ impl Recorder<'_> {
             precedent: item.precedent.clone(),
             decision_key: item.decision_key.clone(),
             brief: item.brief.clone(),
+            looks: item.looks.clone(),
             created_at: now,
         });
         let (label, line) = activity_of(&item);
@@ -7757,6 +7781,61 @@ mod tests {
         }
     }
 
+    /// Six messages ago, with pictures: the item carries them whoever judged, or nobody.
+    #[tokio::test]
+    async fn an_item_carries_what_its_message_links_to() {
+        const SCREENS: &str = "Drawn:\n- [Voice search while you drive](/w/voice.png)\n\
+                               - [The list](shots/list.png)\n\n\
+                               Are you happy with them, or is there anything you'd change?";
+        let mut p = the_peek(&["Step 7 is done, see [the log](/w/log.md)."]);
+        p.asks = Some(pooltime_plugin::AskingMessage {
+            text: SCREENS.into(),
+            at: Some(77),
+        });
+        let look = |label: &str, target: &str| Look {
+            label: label.into(),
+            target: target.into(),
+        };
+        let screens = vec![
+            look("Voice search while you drive", "/w/voice.png"),
+            look("The list", "/w/shots/list.png"),
+        ];
+        for (at, cap) in [(Level::Watch, 5), (Level::Shadow, 0), (Level::Shadow, 5)] {
+            let d = tempfile::tempdir().unwrap();
+            let cfg = AssistantCfg {
+                daily_judge_cap: cap,
+                ..on()
+            };
+            let state = fleet_in(d.path(), cfg);
+            level(&state, "default", "o/shop", at, Care::Normal);
+            let mut s = session("s1", "default", "o/shop", SessionState::Working, None);
+            s.cwd = "/w".into();
+            report_default(&state, vec![s]);
+            let hold = judged(verdict(Verdict::Hold, Confidence::High, None));
+            let _f = fake(&state, "m1", answers_peek(p.clone(), hold));
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let items = open(&state);
+            assert_eq!(items.len(), 1, "{at:?} {cap}");
+            assert_eq!(items[0].stall, StallKind::BuriedAsk);
+            assert_eq!(
+                (&items[0].looks, items[0].question_at),
+                (&screens, Some(77))
+            );
+        }
+        // Any other stall: its last message's.
+        let mut s = done("s1", "o/shop");
+        s.cwd = "/w".into();
+        let s = crate::fleet::proto::FleetSession {
+            machine: "m1".into(),
+            info: s,
+            offline_since: None,
+            placement: None,
+        };
+        let (looks, _) = looks_of(&s, &p, StallKind::Question);
+        assert_eq!(looks, [look("the log", "/w/log.md")]);
+    }
+
     const ASK: &str = "Step one is done. Should I also backfill the old rows?";
     const TALKING: &[&[&str]] = &[
         &[ASK],
@@ -8183,6 +8262,8 @@ mod tests {
             brief: None,
             judged_at: None,
             ask: None,
+            looks: vec![],
+            question_at: None,
         }
     }
 

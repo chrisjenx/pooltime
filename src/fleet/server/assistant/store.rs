@@ -23,6 +23,7 @@ use super::repo_project;
 use crate::config::{Care, Level};
 use crate::fleet::ask::{self, Askable, Missing, Refusal};
 use crate::fleet::grounds;
+use crate::fleet::looks::Look;
 use crate::fleet::proto::{
     BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
 };
@@ -184,6 +185,13 @@ pub struct Item {
     /// What the session has not given the owner yet, on an item that waits on them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<SessionAsk>,
+    /// What the message it is about links to, in order (at most 8): taken from the message, not
+    /// written by the judge, so it is there when none ran. Text, kept as the other text is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub looks: Vec<Look>,
+    /// When the session wrote that message (Unix ms), where its machine says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question_at: Option<u64>,
 }
 
 impl Item {
@@ -388,7 +396,7 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask";
+    judged_at, ask, looks, question_at";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
@@ -488,6 +496,11 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         ask: row
             .get::<_, Option<String>>(32)?
             .and_then(|s| serde_json::from_str(&s).ok()),
+        looks: row
+            .get::<_, Option<String>>(33)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        question_at: row.get::<_, Option<i64>>(34)?.map(|v| v as u64),
     })
 }
 
@@ -666,6 +679,8 @@ impl AssistantStore {
             ("brief", "TEXT"),
             ("judged_at", "INTEGER"),
             ("ask", "TEXT"),
+            ("looks", "TEXT"),
+            ("question_at", "INTEGER"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -760,7 +775,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -800,6 +815,10 @@ impl AssistantStore {
                     .transpose()?,
                 item.judged_at.map(|v| v as i64),
                 item.ask.as_ref().map(serde_json::to_string).transpose()?,
+                (keep && !item.looks.is_empty())
+                    .then(|| serde_json::to_string(&item.looks))
+                    .transpose()?,
+                item.question_at.map(|v| v as i64),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -2004,6 +2023,8 @@ pub(crate) mod tests {
             brief: None,
             judged_at: None,
             ask: None,
+            looks: vec![],
+            question_at: None,
         }
     }
 

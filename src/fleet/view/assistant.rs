@@ -4505,6 +4505,8 @@ mod tests {
             brief: None,
             judged_at: None,
             ask: None,
+            looks: vec![],
+            question_at: None,
         }
     }
 

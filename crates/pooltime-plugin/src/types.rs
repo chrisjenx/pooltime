@@ -298,6 +298,13 @@ pub struct Peek {
     pub question: Option<OpenQuestion>,
     /// The session's text since the owner's last message, oldest first (redacted).
     pub said: Vec<String>,
+    /// When the last of `said` was written (Unix milliseconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<u64>,
+    /// The newest message since the owner's last one that asks them something, also when so much
+    /// was said since that `said` no longer has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asks: Option<AskingMessage>,
     /// Its latest text (the last of `said`, or before the last message when `said` is empty).
     pub last_text: Option<String>,
     /// The most recent tool calls, oldest first.
@@ -315,6 +322,17 @@ pub struct Peek {
     pub suggested_reply: Option<String>,
     /// The transcript was read; `false` = older agent or no transcript, only `needs` is known.
     pub transcript: bool,
+}
+
+/// A message in which a session asks its owner something.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskingMessage {
+    /// All of it (redacted).
+    pub text: String,
+    /// When it was written (Unix milliseconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// Previous values in a `session.changed` / `session.waiting` / `session.finished` event.
@@ -739,6 +757,11 @@ mod tests {
                 }],
             }),
             said: vec!["hi".into()],
+            said_at: Some(2),
+            asks: Some(AskingMessage {
+                text: "ok?".into(),
+                at: Some(1),
+            }),
             last_text: Some("hi".into()),
             tools: vec![ToolCall {
                 name: "Bash".into(),

@@ -35,7 +35,7 @@ use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::rules::{Change, Rule, Rules};
 use crate::fleet::server::assistant::run::{
-    figures_since, owner_typed_at, shown_question, JUDGE_SLACK,
+    figures_since, looks_of, owner_typed_at, shown_question, JUDGE_SLACK,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
@@ -528,7 +528,7 @@ fn session_levels(
 // ---- GET /fleet/v1/assistant/items/{id} ----
 
 /// The item. An open one whose profile keeps no text, and whose text the server no longer has
-/// in memory, gets its question fetched live with a peek: returned, never stored.
+/// in memory, gets its question and links fetched live with a peek: returned, never stored.
 async fn item_get(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -538,7 +538,10 @@ async fn item_get(
     let id = item_id(&raw)?;
     let mut item = load(&a, id).await?;
     if !item.text_stored && a.item_text(id).is_none() && item.resolution.is_none() {
-        item.question = live_question(&state, &a, &item).await;
+        if let Some((s, peek)) = live_peek(&state, &a, &item).await {
+            item.question = shown_question(&s, &peek, item.stall);
+            (item.looks, item.question_at) = looks_of(&s, &peek, item.stall);
+        }
     }
     Ok(Json(item))
 }
@@ -564,10 +567,14 @@ async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession,
     }
 }
 
-/// The session's own question now, from a quiet peek of its machine. None when the session is
+/// The item's session now, with a quiet peek of its machine. None when the session is
 /// not online, is `off` (never read), the peek fails, or the session has moved on from the
 /// item's stall (its question now is not this item's).
-async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Option<String> {
+async fn live_peek(
+    state: &Shared,
+    a: &Arc<Assistant>,
+    item: &Item,
+) -> Option<(FleetSession, Peek)> {
     let snap = state.snapshot();
     let s = snap
         .sessions
@@ -592,7 +599,7 @@ async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Optio
         );
         return None;
     }
-    shown_question(&s, &peek, item.stall)
+    Some((s, peek))
 }
 
 // ---- POST /fleet/v1/assistant/items/{id}/answer ----
@@ -2250,6 +2257,8 @@ mod tests {
             brief: None,
             judged_at: None,
             ask: None,
+            looks: vec![],
+            question_at: None,
         }
     }
 
