@@ -269,7 +269,11 @@ pub(crate) struct ProfileWaker(pub(crate) Arc<ProfileSet>);
 
 #[async_trait::async_trait]
 impl super::peers::Waker for ProfileWaker {
-    async fn wake(&self, profile: &str, session_id: &str) -> anyhow::Result<Option<String>> {
+    async fn wake(
+        &self,
+        profile: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Option<super::peers::Woken>> {
         match self.0.get(profile) {
             Some(p) => p.cli.wake_session(session_id).await,
             None => Ok(None),

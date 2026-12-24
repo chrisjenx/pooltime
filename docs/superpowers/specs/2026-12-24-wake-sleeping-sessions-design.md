@@ -62,6 +62,15 @@ machine, and wake a sleeping one just by messaging it. No new tool, no SSH.
   running or a restart is under way), then wait for its live entry and write the line. A message
   from this machine keeps its sender's address; one from another machine is rewritten to the
   sender's stand-in as today. Two messages at once restart it once.
+- **Until it has the message.** From before its start until the line is written, the session counts
+  as restarting, and then as just replied to: no automatic removal, move or respawn gets in
+  between.
+- **Names.** A sleeping session never changes a live one's name: when they share one, only the
+  sleeping one shows its machine. Two sleeping ones that still look the same are told apart by the
+  `[ref]` Claude Code adds.
+- **At the cap.** A live session, or a sender that needs a stand-in, takes a sleeping one's place at
+  once.
+- **pooltime's own notices** never wake a session.
 - **Failure.** The sender gets the usual notice saying the session did not start and why.
   `claude respawn` answers before the session is up, so a job that turns `failed` after it was
   asked for counts too, with the reason Claude Code gives.
@@ -78,5 +87,5 @@ the loop (its tests cover it; it passes `asleep` on as any other status).
 
 ## Afterwards
 
-The haynet-app watcher's instructions still replace sleeping sessions; a PR there makes it message
-them.
+A watcher whose instructions replace sleeping sessions, or look for them over SSH, can message them
+instead.

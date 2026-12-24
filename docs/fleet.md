@@ -5003,7 +5003,8 @@ on by default and macOS only.
   again with its conversation, then reaches it like any other message; it takes a second or so.
   When it doesn't start (its folder is gone, say), the sender gets a notice with the reason. A
   session you stopped yourself wakes the same way. On its own machine, its stand-in has ids of its
-  own: with the session's, Claude Code would take the stand-in for the session. A terminal session
+  own: with the session's, Claude Code would take the stand-in for the session. When a sleeping and a
+  running session share a name, only the sleeping one shows its machine. A terminal session
   (`claude` in a shell) that ended can't be woken and isn't listed, nor is one on a machine that is
   offline. A session that is restarting gets 20 seconds to come back before the sender is told it
   isn't running.
