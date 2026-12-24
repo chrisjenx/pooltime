@@ -21,6 +21,9 @@ use super::links::{file_ref, is_stop, named_ext, starts_abs, starts_ref, Found, 
 /// What stands in for a cell no reference may use: no path holds it, and it is no blank.
 pub const FENCE: &str = "\0";
 
+/// The most columns Claude Code leaves free at the end of a full line (a tool's output).
+const WEB_MARGIN: u16 = 5;
+
 /// One row of a screen, cell by cell.
 #[derive(Default)]
 pub struct Row {
@@ -94,6 +97,45 @@ impl Row {
         }
         row.finish(cols, false);
         row
+    }
+
+    /// The web address in its text at column `col`. None when it may go on in the next row (it
+    /// ends near the edge of a screen `cols` wide): half an address opens the wrong page.
+    pub fn web_url_at(&self, col: u16, cols: u16) -> Option<&str> {
+        let i = self
+            .cells
+            .iter()
+            .position(|c| (c.col..c.col + c.width).contains(&col))?;
+        let stop = |i: &usize| matches!(self.cell(*i), " " | FENCE | "<" | ">" | "\"" | "`" | "│");
+        let from = (0..=i).rev().find(stop).map_or(0, |s| s + 1);
+        let to = (i..self.cells.len()).find(stop).unwrap_or(self.cells.len());
+        if from > i || i >= to {
+            return None;
+        }
+        let word = self.slice(from, to);
+        let click = self.cells[i].byte - self.cells[from].byte;
+        let start = [word.find("https://"), word.find("http://")]
+            .into_iter()
+            .flatten()
+            .min()?;
+        let mut url = &word[start..];
+        loop {
+            let cut =
+                url.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '*', '_', ']', '}']);
+            // A `)` is the text's own unless the address opened it.
+            let cut = match cut.strip_suffix(')') {
+                Some(c) if cut.matches(')').count() > cut.matches('(').count() => c,
+                _ => cut,
+            };
+            if cut.len() == url.len() {
+                break;
+            }
+            url = cut;
+        }
+        let last = self.cells[to - 1];
+        let whole = last.col + last.width + WEB_MARGIN < cols;
+        let on_it = (start..start + url.len()).contains(&click);
+        (whole && on_it && url.len() > "https://".len()).then_some(url)
     }
 
     fn width(&self) -> u16 {

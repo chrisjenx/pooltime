@@ -1011,7 +1011,10 @@ on a port of that session's own:
 
 A trailing `:LINE` (`:12`, `:12:5`, `:12-20`) is kept: a text file then opens as numbered lines
 at that line. The peek box links the files it names the same way (as `file://` for a session on
-the view's own machine). Click one (Cmd-click in most terminals) and your browser opens the file:
+the view's own machine). In an open session a plain click opens the link in your browser, a web address
+in the text too (one that ends at the edge, and so may go on in the next row, only as your
+terminal's own Cmd-click has it); a drag still selects, and every other click goes to the session.
+Your browser opens the file:
 images, HTML mocks, PDFs and text show in place.
 
 A path too long for its line, which Claude Code breaks over two or more, is one link to the whole
