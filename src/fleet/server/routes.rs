@@ -623,6 +623,9 @@ async fn report(
     state.record_versions(&p.name, &report);
     let moves = report.moves.clone();
     state.registry().report(&p.name, report, Instant::now());
+    if let Err(e) = state.settle_pins() {
+        tracing::warn!("a new pin's place: {e:#}");
+    }
     state.bump();
     // Every report, even one listing none: a kept old copy no longer listed is gone.
     state.feed_moves(&p.name, moves);

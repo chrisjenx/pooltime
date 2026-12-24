@@ -927,6 +927,12 @@ impl FleetState {
         Ok(Some(out))
     }
 
+    /// Give the pins that have no place in the fleet's order yet the last ones.
+    pub fn settle_pins(&self) -> anyhow::Result<()> {
+        self.change_pin_order(|order, rows| Some((pin_order::settle(order, rows)?, ())))
+            .map(drop)
+    }
+
     /// Move the pinned session `session_id` to place `to` of the fleet's order. `None` when it
     /// is not pinned; else the place in its own machine's pin list that goes with it, when that
     /// changes too.
@@ -1898,6 +1904,58 @@ mod tests {
         assert!(!tagged(&second));
         drop(second);
         assert!(!tagged(&open()));
+    }
+
+    #[test]
+    fn the_order_of_pins_outlasts_a_restart_and_a_pin_made_anew_goes_last() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || {
+            let db = d.path().join("fleet.db");
+            FleetState::new(
+                FleetAuth::open(&db).unwrap(),
+                Settings {
+                    fleet_db: Some(db),
+                    ..Settings::default()
+                },
+            )
+        };
+        let report = |s: &FleetState, machine: &str, pins: &[&str]| {
+            let mut r = crate::fleet::proto::MachineReport::default();
+            for (i, id) in pins.iter().enumerate() {
+                r.sessions.push(crate::fleet::proto::SessionInfo {
+                    session_id: id.to_string(),
+                    pinned: true,
+                    pin_order: Some(i as u32),
+                    ..Default::default()
+                });
+            }
+            s.registry().report(machine, r, Instant::now());
+            s.settle_pins().unwrap();
+        };
+        let listed = |s: &FleetState| {
+            let mut rows = s.snapshot().sessions;
+            rows.sort_by_key(|s| s.info.pin_order);
+            rows.into_iter()
+                .map(|s| s.info.session_id)
+                .collect::<Vec<_>>()
+        };
+        let first = open();
+        report(&first, "a", &["a1", "a2"]);
+        report(&first, "b", &["b1"]);
+        assert_eq!(listed(&first), ["a1", "a2", "b1"], "b1 came last");
+        assert_eq!(first.move_pin("b1", 0).unwrap(), Some(None));
+        assert_eq!(first.move_pin("a2", 1).unwrap(), Some(Some(0)));
+        assert_eq!(first.move_pin("x", 0).unwrap(), None);
+        assert_eq!(listed(&first), ["b1", "a2", "a1"]);
+        drop(first);
+        let second = open();
+        // a2 is on b now, last in its list: it keeps its place.
+        report(&second, "a", &["a1"]);
+        report(&second, "b", &["b1", "a2"]);
+        assert_eq!(listed(&second), ["b1", "a2", "a1"]);
+        second.forget_pin_place("b1").unwrap();
+        second.settle_pins().unwrap();
+        assert_eq!(listed(&second), ["a2", "a1", "b1"]);
     }
 
     fn state_in(d: &Path) -> Arc<FleetState> {

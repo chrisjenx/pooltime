@@ -118,7 +118,7 @@ pub enum Action {
     Automated(FleetSession, bool),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
-    /// Move a pinned session to this place in its machine's pin list.
+    /// Move a pinned session to this place among the pins.
     MovePin(FleetSession, u32),
     /// The text and the pasted images it refers to.
     Reply(FleetSession, String, Vec<(u32, PathBuf)>),

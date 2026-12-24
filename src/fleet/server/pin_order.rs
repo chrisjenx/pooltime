@@ -1,10 +1,10 @@
 //! The fleet's one order of pinned sessions. Claude Code keeps a pin list per machine, which
 //! can't say how pins on different machines go together; this list can, and every view gets it as
 //! [`SessionInfo::pin_order`](crate::fleet::proto::SessionInfo::pin_order). It is keyed by
-//! session id, which a move keeps. A session no view has placed yet goes after those that are,
-//! in its machine's order.
+//! session id, which a move keeps. A pin gets its place, after every other, when a report first
+//! lists it ([`settle`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -112,13 +112,36 @@ pub fn rank(order: &[String], rows: &mut [FleetSession]) {
     }
 }
 
+/// `order` with every pin of `rows` in it: new ones last. `None` when they all are already.
+pub fn settle(order: &[String], rows: &[FleetSession]) -> Option<Vec<String>> {
+    let known: HashSet<&str> = order.iter().map(String::as_str).collect();
+    let new: Vec<String> = pinned(order, rows)
+        .into_iter()
+        .map(|s| s.info.session_id.clone())
+        .filter(|id| !known.contains(id.as_str()))
+        .collect();
+    if new.is_empty() {
+        return None;
+    }
+    let mut out = [order, &new].concat();
+    let mut over = out.len().saturating_sub(KEPT_MAX);
+    out.retain(|id| {
+        let listed = rows
+            .iter()
+            .any(|s| s.info.pinned && s.info.session_id == *id);
+        let goes = over > 0 && !listed;
+        over -= usize::from(goes);
+        !goes
+    });
+    Some(out)
+}
+
 /// A pin's move to another place.
 #[derive(Debug, PartialEq)]
 pub struct Moved {
     /// The fleet's order after it.
     pub order: Vec<String>,
-    /// The place in its own machine's pin list that agrees with it, when it passed a session of
-    /// the same machine and profile.
+    /// Its place in its own machine's pin list that agrees with it, when that isn't where it is.
     pub on_machine: Option<u32>,
 }
 
@@ -128,16 +151,7 @@ pub fn move_to(order: &[String], rows: &[FleetSession], id: &str, to: usize) -> 
     let mut now = pinned(order, rows);
     let from = now.iter().position(|s| s.info.session_id == id)?;
     let to = to.min(now.len() - 1);
-    let me = now[from];
-    let mate = |s: &&&FleetSession| s.machine == me.machine && s.info.profile == me.info.profile;
-    // The furthest one of its own list that it passes: it takes that one's place there.
-    let on_machine = if to > from {
-        now[from + 1..=to].iter().rfind(mate)
-    } else {
-        now[to..from].iter().find(mate)
-    }
-    .and_then(|s| s.info.pin_order);
-    now.remove(from);
+    let me = now.remove(from);
     now.insert(to, me);
     let mut new: Vec<String> = now.iter().map(|s| s.info.session_id.clone()).collect();
     // Those not listed now (their machine is offline) keep their place after the one before them.
@@ -145,17 +159,37 @@ pub fn move_to(order: &[String], rows: &[FleetSession], id: &str, to: usize) -> 
         if new.contains(gone) {
             continue;
         }
-        if new.len() >= KEPT_MAX {
-            break;
-        }
         let before = i.checked_sub(1).map(|b| &order[b]);
         let at = before.and_then(|b| new.iter().position(|n| n == b));
         new.insert(at.map_or(0, |a| a + 1), gone.clone());
     }
     Some(Moved {
         order: new,
-        on_machine,
+        on_machine: on_machine(&now, to),
     })
+}
+
+/// Where `now[at]` goes in its own machine's pin list so it follows there the pin of that list
+/// before it in `now` (or comes first). The machine takes it out, then puts it in at the place
+/// said. `None` when it is there already, or the machine told no place.
+fn on_machine(now: &[&FleetSession], at: usize) -> Option<u32> {
+    let me = now[at];
+    let place = me.info.pin_order?;
+    let mate = |s: &&&FleetSession| s.machine == me.machine && s.info.profile == me.info.profile;
+    let to = match now[..at].iter().rfind(mate) {
+        Some(before) => {
+            let before = before.info.pin_order?;
+            // Taking it out moves those after it up by one.
+            before + u32::from(before < place)
+        }
+        None => now[at + 1..]
+            .iter()
+            .filter(mate)
+            .filter_map(|s| s.info.pin_order)
+            .min()?
+            .min(place),
+    };
+    (to != place).then_some(to)
 }
 
 #[cfg(test)]
@@ -191,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn every_pin_gets_its_own_place_and_new_ones_go_last() {
+    fn every_pin_gets_its_own_place() {
         let rows = [
             row("a", "a1", Some(0)),
             row("a", "a2", Some(1)),
@@ -225,6 +259,39 @@ mod tests {
         assert_eq!(m.order, ["a2", "a1", "b1"]);
         assert_eq!(m.on_machine, Some(0));
         assert_eq!(move_to(&start, &rows, "gone", 0), None);
+    }
+
+    #[test]
+    fn a_machines_list_that_drifted_is_put_right_around_the_pin_moved() {
+        // x moved to b, which put it last in its own list; the fleet still has it first.
+        let rows = [
+            row("b", "x", Some(2)),
+            row("b", "b1", Some(0)),
+            row("b", "b2", Some(1)),
+        ];
+        let m = move_to(&ids(&["x", "b1", "b2"]), &rows, "b1", 0).unwrap();
+        assert_eq!(m.order, ["b1", "x", "b2"]);
+        assert_eq!(m.on_machine, None, "first there already");
+        let m = move_to(&ids(&["x", "b1", "b2"]), &rows, "x", 1).unwrap();
+        assert_eq!(m.order, ["b1", "x", "b2"]);
+        assert_eq!(m.on_machine, Some(1), "right after b1");
+    }
+
+    #[test]
+    fn a_new_pin_goes_last_whatever_its_place_on_its_machine() {
+        let mut rows = vec![row("a", "a1", Some(0)), row("a", "a2", Some(1))];
+        let order = settle(&[], &rows).unwrap();
+        assert_eq!(order, ["a1", "a2"]);
+        assert_eq!(settle(&order, &rows), None);
+        rows.push(row("b", "b1", Some(0)));
+        let order = settle(&order, &rows).unwrap();
+        assert_eq!(order, ["a1", "a2", "b1"]);
+        // Past the limit, those not pinned now go first.
+        let old: Vec<String> = (0..KEPT_MAX).map(|i| format!("o{i}")).collect();
+        let kept = settle(&old, &rows).unwrap();
+        assert_eq!(kept.len(), KEPT_MAX);
+        assert_eq!(kept[0], "o3");
+        assert_eq!(kept[KEPT_MAX - 3..], ["a1", "b1", "a2"], "all new at once");
     }
 
     #[test]
