@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::repo_project;
 use crate::config::{Care, Level};
-use crate::fleet::ask::{self, Missing};
+use crate::fleet::ask::{self, Askable, Missing, Refusal};
 use crate::fleet::grounds;
 use crate::fleet::proto::{
     BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
@@ -99,19 +99,27 @@ pub struct SessionAsk {
     /// When it was asked (Unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+    /// Why it is barred, where that is known.
+    #[serde(
+        default,
+        deserialize_with = "crate::fleet::ask::known_why",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub why: Option<Refusal>,
 }
 
 impl SessionAsk {
-    /// `missing` is owed and nothing was sent; `askable`: the session can be asked for it.
-    pub fn owed(missing: Vec<Missing>, askable: bool) -> SessionAsk {
+    /// `missing` is owed and nothing was sent; `askable`: whether the session can be asked for it.
+    pub fn owed(missing: Vec<Missing>, askable: Askable) -> SessionAsk {
+        let (state, why) = match askable {
+            Askable::Yes => (AskState::Offered, None),
+            Askable::No(why) => (AskState::Barred, why),
+        };
         SessionAsk {
             missing,
-            state: if askable {
-                AskState::Offered
-            } else {
-                AskState::Barred
-            },
+            state,
             at: None,
+            why,
         }
     }
 }
@@ -705,14 +713,14 @@ impl AssistantStore {
     /// closed already, and return its id with where its ask stands. For the question it shares
     /// with one of them it knows what they knew: an ask that was made, unless the owner has
     /// written there since (`wrote`), and else what was missing, where it waits on the owner and
-    /// names nothing itself. `askable`: the session can be asked for that. Read and stored in one
+    /// names nothing itself. `askable`: whether the session can be asked for that. Read and stored in one
     /// step: once an item is closed no ask begins from it ([`Self::begin_ask`]).
     pub fn insert_in_place_of(
         &self,
         item: &mut Item,
         closed: &[i64],
         wrote: Option<u64>,
-        askable: bool,
+        askable: Askable,
     ) -> anyhow::Result<i64> {
         let id = {
             let mut conn = self.conn();
@@ -1613,6 +1621,21 @@ impl AssistantStore {
         Ok(Some(ask))
     }
 
+    /// Open item `id` was refused its ask for `why`, which lasts: it is no longer offered.
+    pub fn bar_ask(&self, id: i64, why: Refusal) -> anyhow::Result<()> {
+        let conn = self.conn();
+        let open = get_item(&conn, id)?.filter(|i| i.resolution.is_none());
+        let ask = open.and_then(|i| i.ask);
+        if let Some(ask) = ask.filter(|a| a.state == AskState::Offered) {
+            let barred = SessionAsk::owed(ask.missing, Askable::No(Some(why)));
+            conn.execute(
+                "UPDATE assistant_items SET ask = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&barred)?],
+            )?;
+        }
+        Ok(())
+    }
+
     /// The ask session `sid` was sent at `at` did not arrive: every item that has it can be asked
     /// about again.
     pub fn take_back_ask(&self, sid: &str, at: u64) -> anyhow::Result<()> {
@@ -1628,7 +1651,7 @@ impl AssistantStore {
                     "UPDATE assistant_items SET ask = ?2 WHERE id = ?1",
                     params![
                         id,
-                        serde_json::to_string(&SessionAsk::owed(ask.missing, true))?
+                        serde_json::to_string(&SessionAsk::owed(ask.missing, Askable::Yes))?
                     ],
                 )?;
             }
@@ -2083,6 +2106,7 @@ pub(crate) mod tests {
             missing: vec![Missing::Picture],
             state,
             at,
+            why: None,
         };
         let insert = |fp: &str, stored, a: Option<SessionAsk>| {
             s.insert_item(&Item {
@@ -2129,7 +2153,28 @@ pub(crate) mod tests {
         // One that did not arrive is taken back, and only that one.
         s.take_back_ask("s1", 99).unwrap();
         assert_eq!(read(next), Some(ask(AskState::Offered, None)));
+        assert_eq!(read(id), Some(begun.clone()));
+        // One that was refused for good is no longer offered; one that was sent stays as it is.
+        s.bar_ask(next, Refusal::Dialog).unwrap();
+        s.bar_ask(id, Refusal::Asked).unwrap();
+        let dialog = Askable::No(Some(Refusal::Dialog));
+        assert_eq!(
+            read(next),
+            Some(SessionAsk::owed(vec![Missing::Picture], dialog))
+        );
         assert_eq!(read(id), Some(begun));
+        s.resolve(next, Resolution::Dismissed, 100).unwrap();
+        s.bar_ask(next, Refusal::Asked).unwrap();
+        assert_eq!(read(next).unwrap().why, Some(Refusal::Dialog));
+    }
+
+    #[test]
+    fn an_ask_of_another_version_is_still_read() {
+        let old: SessionAsk =
+            serde_json::from_str(r#"{"missing": ["picture"], "state": "barred"}"#).unwrap();
+        assert_eq!(old.why, None);
+        let new = r#"{"missing": ["picture"], "state": "barred", "why": "later"}"#;
+        assert_eq!(serde_json::from_str::<SessionAsk>(new).unwrap(), old);
     }
 
     #[test]
@@ -2139,23 +2184,28 @@ pub(crate) mod tests {
             missing: vec![Missing::Picture],
             state,
             at,
+            why: None,
         };
         let made = Some(ask(AskState::Waiting, Some(70)));
         let offered = Some(ask(AskState::Offered, None));
-        let barred = Some(ask(AskState::Barred, None));
+        let barred = Some(SessionAsk {
+            why: Some(Refusal::Dialog),
+            ..ask(AskState::Barred, None)
+        });
+        let (yes, no) = (Askable::Yes, Askable::No(Some(Refusal::Dialog)));
         let hold = ItemKind::WouldHold;
         let cases = [
             // Whatever the new kind, unless the owner has written since.
-            (&made, "fp", hold, None, true, &made),
-            (&made, "fp", ItemKind::WouldReply, Some(70), true, &made),
-            (&made, "fp", ItemKind::Handled, None, false, &made),
-            (&made, "fp", hold, Some(71), true, &offered),
-            (&made, "other", hold, None, true, &None),
+            (&made, "fp", hold, None, yes, &made),
+            (&made, "fp", ItemKind::WouldReply, Some(70), yes, &made),
+            (&made, "fp", ItemKind::Handled, None, no, &made),
+            (&made, "fp", hold, Some(71), yes, &offered),
+            (&made, "other", hold, None, yes, &None),
             // Never asked: it is still missing, where the item waits on the owner.
-            (&offered, "fp", hold, None, true, &offered),
-            (&offered, "fp", hold, None, false, &barred),
-            (&offered, "fp", ItemKind::Handled, None, true, &None),
-            (&offered, "other", hold, None, true, &None),
+            (&offered, "fp", hold, None, yes, &offered),
+            (&offered, "fp", hold, None, no, &barred),
+            (&offered, "fp", ItemKind::Handled, None, yes, &None),
+            (&offered, "other", hold, None, yes, &None),
         ];
         for (old, fp, kind, wrote, askable, want) in cases {
             let id = |i: &Item| s.insert_item(i).unwrap();
@@ -2170,7 +2220,7 @@ pub(crate) mod tests {
             };
             let new = s.insert_in_place_of(&mut new, &[old], wrote, askable);
             let is = s.item(new.unwrap()).unwrap().unwrap();
-            assert_eq!(&is.ask, want, "{fp} {kind:?} {wrote:?} {askable}");
+            assert_eq!(&is.ask, want, "{fp} {kind:?} {wrote:?} {askable:?}");
         }
     }
 
@@ -2181,6 +2231,7 @@ pub(crate) mod tests {
             missing: vec![missing],
             state,
             at,
+            why: None,
         };
         let made = ask(Missing::Picture, AskState::Waiting, Some(70));
         let offered = ask(Missing::Picture, AskState::Offered, None);

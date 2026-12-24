@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::ask;
+use crate::fleet::ask::{self, Refusal};
 use crate::fleet::proto::{
     Command, FleetSession, ProjectSummary, ReportAnswer, Snapshot, StallKind,
 };
@@ -765,8 +765,18 @@ async fn record_answer(a: &Arc<Assistant>, item: &Item, text: &str) -> Result<bo
 
 // ---- POST /fleet/v1/assistant/items/{id}/ask ----
 
-fn conflict(why: &str) -> ApiError {
-    ApiError::new(StatusCode::CONFLICT, why)
+/// The session is not asked: `why`, for a view to go by, and in words.
+fn not_asked(why: Refusal, said: &str) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, said).coded(why.as_str())
+}
+
+/// [`not_asked`] for something that stays so for this question: the item says so from now on.
+async fn barred(state: &Shared, a: &Arc<Assistant>, id: i64, why: Refusal, said: &str) -> ApiError {
+    if let Err(e) = db(a, move |st| st.bar_ask(id, why)).await {
+        return e;
+    }
+    changed(state, a);
+    not_asked(why, said)
 }
 
 /// The owner has the session asked for what its question lacks: the fixed text of
@@ -780,36 +790,50 @@ async fn ask_session(
 ) -> Result<Json<Item>, ApiError> {
     let a = view(&state, &headers)?;
     let id = item_id(&raw)?;
-    let claim = Claim::take(&a, id)?;
+    let claim = Claim::take(&a, id).map_err(|e| e.coded(Refusal::Busy.as_str()))?;
     let item = load(&a, id).await?;
     if item.resolution.is_some() {
-        return Err(conflict("that item is already resolved"));
+        return Err(not_asked(Refusal::MovedOn, "that item is already resolved"));
     }
     match item.ask.as_ref().map(|k| k.state) {
         Some(AskState::Offered) => {}
         Some(AskState::Barred) => {
-            return Err(conflict(
+            let why = item.ask.as_ref().and_then(|k| k.why);
+            return Err(not_asked(
+                why.unwrap_or(Refusal::Asked),
                 "that session can't be asked: a dialog is open, or it was asked once already",
+            ));
+        }
+        Some(_) => return Err(not_asked(Refusal::Asked, "that session was asked already")),
+        None => {
+            return Err(not_asked(
+                Refusal::MovedOn,
+                "nothing is missing from that question",
             ))
         }
-        Some(_) => return Err(conflict("that session was asked already")),
-        None => return Err(conflict("nothing is missing from that question")),
     }
-    let (machine, _, _) = holder(&state, &a, &item.session_id)?;
+    let (machine, _, _) =
+        holder(&state, &a, &item.session_id).map_err(|e| e.coded(Refusal::Unreachable.as_str()))?;
     let Some((s, peek)) = peek_session(&state, &item.session_id).await else {
-        return Err(conflict("couldn't check the session before asking it"));
+        return Err(not_asked(
+            Refusal::Unreachable,
+            "couldn't check the session before asking it",
+        ));
     };
     let typed = owner_typed_at(&a, &item.session_id, peek.last_user_at).await;
     if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
-        return Err(conflict("the session has moved on"));
+        return Err(not_asked(Refusal::MovedOn, "the session has moved on"));
     }
     if !stall::takes_a_message(&s, &peek, item.stall) {
-        return Err(conflict(
-            "a dialog or permission prompt is open there: a message would count as its answer",
-        ));
+        let said =
+            "a dialog or permission prompt is open there: a message would count as its answer";
+        return Err(barred(&state, &a, id, Refusal::Dialog, said).await);
     }
     if peek.attached {
-        return Err(conflict("that session is open in a terminal: ask it there"));
+        return Err(not_asked(
+            Refusal::Attached,
+            "that session is open in a terminal: ask it there",
+        ));
     }
     // Read last, on the state it would be sent in.
     let (a2, snap, sid) = (a.clone(), state.snapshot(), item.session_id.clone());
@@ -820,10 +844,16 @@ async fn ask_session(
     .await
     .map_err(|_| store_failed())?;
     if level == Level::Off {
-        return Err(conflict("the assistant is off for that session"));
+        return Err(not_asked(
+            Refusal::Off,
+            "the assistant is off for that session",
+        ));
     }
     if driving {
-        return Err(conflict("you are driving that session: ask it there"));
+        return Err(not_asked(
+            Refusal::Driving,
+            "you are driving that session: ask it there",
+        ));
     }
     // Its own task, as an answer's: a view that disconnects can't leave a sent ask unrecorded.
     let (state, a) = (state.clone(), a.clone());
@@ -852,7 +882,8 @@ async fn deliver_ask(
     let wrote = typed.max(a.owner_replied_at(&item.session_id));
     let begun = db(&a, move |st| st.begin_ask(id, at, wrote)).await?;
     let Some((begun, text)) = begun.and_then(|b| ask::message(&b.missing).map(|t| (b, t))) else {
-        return Err(conflict("that session was asked already"));
+        let said = "that session was asked already";
+        return Err(barred(&state, &a, id, Refusal::Asked, said).await);
     };
     let sent = send_reply(&state, &machine, &item.session_id, text).await;
     if let Err(e) = &sent {
@@ -860,7 +891,7 @@ async fn deliver_ask(
             let sid = item.session_id.clone();
             db(&a, move |st| st.take_back_ask(&sid, at)).await?;
             changed(&state, &a);
-            return Err(sent.unwrap_err());
+            return Err(sent.unwrap_err().coded(Refusal::Unreachable.as_str()));
         }
     }
     a.note_sent(&item.session_id, now_ms());
@@ -3174,6 +3205,7 @@ mod tests {
                 missing: vec![ask::Missing::Picture],
                 state,
                 at: None,
+                why: None,
             }),
             ..item("default", "s1", ItemKind::WouldHold, None, true)
         }
@@ -3240,6 +3272,9 @@ mod tests {
             item: Item,
             level: Level,
             driving: bool,
+            code: &'static str,
+            /// Why the item can't be asked about from now on.
+            bars: Option<Refusal>,
         }
         let case = |what| Case {
             what,
@@ -3248,43 +3283,54 @@ mod tests {
             item: owing(AskState::Offered),
             level: Level::Autopilot,
             driving: false,
+            code: "dialog",
+            bars: None,
         };
         let cases = [
             Case {
                 peek: dialog(),
                 needs: "answer: Which region?",
+                bars: Some(Refusal::Dialog),
                 ..case("dialog")
             },
             Case {
                 needs: "answer: Which region?",
+                bars: Some(Refusal::Dialog),
                 ..case("dialog the peek misses")
             },
             Case {
                 needs: "Allow Bash to run ls?",
+                bars: Some(Refusal::Dialog),
                 ..case("permission")
             },
             Case {
                 peek: attached(),
+                code: "attached",
                 ..case("terminal")
             },
             Case {
                 driving: true,
+                code: "driving",
                 ..case("driving")
             },
             Case {
                 level: Level::Off,
+                code: "off",
                 ..case("off")
             },
             Case {
                 item: owing(AskState::Barred),
+                code: "asked",
                 ..case("asked before")
             },
             Case {
                 item: owing(AskState::Unanswered),
+                code: "asked",
                 ..case("asked, no answer")
             },
             Case {
                 item: item("default", "s1", ItemKind::Held, None, true),
+                code: "moved_on",
                 ..case("nothing missing")
             },
         ];
@@ -3307,7 +3353,12 @@ mod tests {
             let (status, v) = ask_it(&state, id).await;
             assert_eq!(status, StatusCode::CONFLICT, "{}: {v}", c.what);
             assert!(f.replies().is_empty(), "{}", c.what);
-            assert_eq!(stored(&state, id).ask, c.item.ask, "{}", c.what);
+            assert_eq!(v["code"], c.code, "{}: {v}", c.what);
+            let want = c.item.ask.map(|k| match c.bars {
+                Some(why) => SessionAsk::owed(k.missing, ask::Askable::No(Some(why))),
+                None => k,
+            });
+            assert_eq!(stored(&state, id).ask, want, "{}", c.what);
         }
         // The session moved on, or the item is over.
         let d = tempfile::tempdir().unwrap();
@@ -3318,7 +3369,11 @@ mod tests {
             Command::Peek { .. } => peeked(moved()),
             _ => ok(),
         });
-        assert_eq!(ask_it(&state, id).await.0, StatusCode::CONFLICT);
+        let (status, v) = ask_it(&state, id).await;
+        assert_eq!(
+            (status, &v["code"]),
+            (StatusCode::CONFLICT, &json!("moved_on"))
+        );
         let st = a(&state).store();
         st.resolve(id, Resolution::Dismissed, now_ms()).unwrap();
         assert_eq!(ask_it(&state, id).await.0, StatusCode::CONFLICT);
@@ -3363,6 +3418,15 @@ mod tests {
             let (status, v) = ask_it(&state, id).await;
             assert_eq!(status.is_success(), ok_, "{typed:?} {replied:?}: {v}");
             assert_eq!(f.replies().len(), usize::from(ok_));
+            if !ok_ {
+                // It is not offered again.
+                assert_eq!(v["code"], "asked");
+                let ask = stored(&state, id).ask.unwrap();
+                assert_eq!(
+                    (ask.state, ask.why),
+                    (AskState::Barred, Some(Refusal::Asked))
+                );
+            }
         }
     }
 
@@ -3472,6 +3536,29 @@ mod tests {
         agent.abort();
     }
 
+    /// Two views at once: one message, and the other is told that the session was asked.
+    #[tokio::test]
+    async fn two_views_that_ask_at_once_send_one_message() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        set_project(&state, "default", "o/homelab", Level::Shadow, Care::Normal);
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let id = insert(&state, &owing(AskState::Offered));
+        let f = fake(&state, "m1", agent(true));
+        let (one, two) = tokio::join!(ask_it(&state, id), ask_it(&state, id));
+        assert_eq!(f.replies().len(), 1);
+        let (ok, no) = if one.0.is_success() {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert_eq!(ok.0, StatusCode::OK);
+        assert_eq!(no.0, StatusCode::CONFLICT);
+        let code = no.1["code"].as_str().unwrap();
+        assert!(["busy", "asked"].contains(&code), "{code}");
+        assert_eq!(stored(&state, id).ask.unwrap().state, AskState::Waiting);
+    }
+
     /// An ask that did not arrive after all is taken back from the item that took over too.
     #[tokio::test]
     async fn an_ask_that_failed_is_taken_back_wherever_it_went() {
@@ -3523,8 +3610,11 @@ mod tests {
                 Command::Peek { .. } => peeked(the_peek()),
                 _ => answer.clone(),
             });
-            let (status, _) = ask_it(&state, id).await;
+            let (status, v) = ask_it(&state, id).await;
             assert!(!status.is_success());
+            // A view knows one that may have arrived by its having no code.
+            let code = v["code"].as_str();
+            assert_eq!(code, (want == AskState::Offered).then_some("unreachable"));
             assert_eq!(stored(&state, id).ask.unwrap().state, want);
         }
     }

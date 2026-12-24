@@ -156,8 +156,8 @@ pub enum AssistantSub {
     Pause,
     /// Resume after a pause.
     Resume,
-    /// Have the session of an item asked for what its question lacks (a picture, why it asks,
-    /// proof it was tested). It answers nothing for you. The item's number is in the list.
+    /// Have the session of an item asked for what its question lacks (a picture, the reason,
+    /// proof of testing). It answers nothing for you. The item's number is in the list.
     Ask { id: i64 },
     /// The rules the assistant may answer on, of one profile (`--profile`, else `default`).
     /// Needs an admin view.
@@ -929,6 +929,7 @@ mod tests {
                 status,
                 retry_after: None,
                 message: "this needs a admin token".into(),
+                code: None,
             })
         };
         let said = admin_only(refused(reqwest::StatusCode::FORBIDDEN)).to_string();

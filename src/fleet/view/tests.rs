@@ -3388,6 +3388,7 @@ mod assistant {
             status: reqwest::StatusCode::from_u16(status).unwrap(),
             retry_after: None,
             message: message.into(),
+            code: None,
         }
         .into()
     }

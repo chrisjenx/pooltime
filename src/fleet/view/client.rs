@@ -287,13 +287,11 @@ impl Client {
             return Err(crate::fleet::retry::Refused::of(&resp, busy).into());
         }
         let mut refused = crate::fleet::retry::Refused::of(&resp, String::new());
-        refused.message = resp
-            .bytes()
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["error"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| status.to_string());
+        let body = resp.bytes().await.ok();
+        let body = body.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let said = |k: &str| body.as_ref()?[k].as_str().map(str::to_owned);
+        refused.message = said("error").unwrap_or_else(|| status.to_string());
+        refused.code = said("code");
         Err(refused.into())
     }
 

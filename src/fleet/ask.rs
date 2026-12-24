@@ -31,8 +31,8 @@ impl Missing {
     pub fn words(self) -> &'static str {
         match self {
             Missing::Picture => "a picture",
-            Missing::Why => "why it asks",
-            Missing::Tested => "proof it was tested",
+            Missing::Why => "the reason",
+            Missing::Tested => "proof of testing",
         }
     }
 
@@ -50,7 +50,7 @@ impl Missing {
     }
 }
 
-/// `missing` as words: "a picture and why it asks".
+/// `missing` as words: "a picture and the reason".
 pub fn listed(missing: &[Missing]) -> String {
     let w: Vec<&str> = missing.iter().map(|m| m.words()).collect();
     match w.as_slice() {
@@ -58,6 +58,88 @@ pub fn listed(missing: &[Missing]) -> String {
         [one] => (*one).to_owned(),
         [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
+}
+
+/// The same where there is room for one: "a picture", "2 things".
+pub fn short(missing: &[Missing]) -> String {
+    match missing {
+        [_, _, ..] => format!("{} things", missing.len()),
+        _ => listed(missing),
+    }
+}
+
+/// Why a session is not asked. The server sends it as a code with its refusal, and on an item that
+/// can't be asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// A dialog or permission prompt is open there: a message would count as its answer.
+    Dialog,
+    /// It was asked once already.
+    Asked,
+    /// The question is no longer the one the item is about, or the item is resolved.
+    MovedOn,
+    /// The assistant is off for it.
+    Off,
+    /// It is open in a terminal.
+    Attached,
+    /// The owner drives it.
+    Driving,
+    /// Its machine or the session could not be reached.
+    Unreachable,
+    /// Something else is on its way to it for the same item.
+    Busy,
+}
+
+impl Refusal {
+    pub const ALL: [Refusal; 8] = [
+        Refusal::Dialog,
+        Refusal::Asked,
+        Refusal::MovedOn,
+        Refusal::Off,
+        Refusal::Attached,
+        Refusal::Driving,
+        Refusal::Unreachable,
+        Refusal::Busy,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::Dialog => "dialog",
+            Refusal::Asked => "asked",
+            Refusal::MovedOn => "moved_on",
+            Refusal::Off => "off",
+            Refusal::Attached => "attached",
+            Refusal::Driving => "driving",
+            Refusal::Unreachable => "unreachable",
+            Refusal::Busy => "busy",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Refusal> {
+        Refusal::ALL.into_iter().find(|r| r.as_str() == code)
+    }
+
+    /// Whether asking about the same question again would be refused the same way.
+    pub fn lasts(self) -> bool {
+        matches!(
+            self,
+            Refusal::Dialog | Refusal::Asked | Refusal::MovedOn | Refusal::Off
+        )
+    }
+}
+
+/// Whether a session can be asked, and why not where that is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Askable {
+    Yes,
+    No(Option<Refusal>),
+}
+
+/// Reads a [`Refusal`]; one it doesn't know is none.
+pub fn known_why<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Refusal>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_str().and_then(Refusal::from_code))
 }
 
 /// Reads the names it knows, each once and in one order; anything else is left out.
@@ -113,6 +195,14 @@ pub fn is_ask(text: &str) -> bool {
     text.trim_start().starts_with(LEAD)
 }
 
+/// What the assistant's message `text` asks for; `None` for any other text.
+pub fn asked_for(text: &str) -> Option<Vec<Missing>> {
+    is_ask(text).then(|| {
+        let named = Missing::ALL.into_iter();
+        named.filter(|m| text.contains(m.asks())).collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +223,7 @@ mod tests {
             for k in Missing::ALL {
                 assert_eq!(m.contains(k.asks()), missing.contains(&k), "{k:?}: {m}");
             }
+            assert_eq!(asked_for(&m), Some(missing.clone()));
             // The same text whatever order the judge named them in.
             let back: Vec<Missing> = missing.iter().rev().copied().collect();
             assert_eq!(message(&back).unwrap(), m);
@@ -145,8 +236,11 @@ mod tests {
         assert_eq!(listed(&[Picture]), "a picture");
         assert_eq!(
             listed(&[Picture, Why, Tested]),
-            "a picture, why it asks and proof it was tested"
+            "a picture, the reason and proof of testing"
         );
+        assert_eq!(short(&[Tested]), "proof of testing");
+        assert_eq!(short(&[Picture, Why]), "2 things");
+        assert_eq!(asked_for("a picture"), None);
         #[derive(Deserialize)]
         struct V {
             #[serde(default, deserialize_with = "known")]
@@ -164,6 +258,15 @@ mod tests {
             let v: V = serde_json::from_str(json).unwrap();
             assert_eq!(v.missing, want, "{json}");
         }
+    }
+
+    #[test]
+    fn a_refusal_is_known_by_its_code_and_an_unknown_one_is_none() {
+        for r in Refusal::ALL {
+            assert_eq!(Refusal::from_code(r.as_str()), Some(r));
+            assert_eq!(serde_json::json!(r), r.as_str());
+        }
+        assert_eq!(Refusal::from_code("later"), None);
     }
 
     #[test]

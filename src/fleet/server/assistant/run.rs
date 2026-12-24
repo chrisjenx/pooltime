@@ -27,7 +27,7 @@ use super::store::{
 use super::summary::Summaries;
 use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::ask;
+use crate::fleet::ask::{self, Askable, Refusal};
 use crate::fleet::guess;
 use crate::fleet::proto::{
     capability, ActivityKind, AskType, BriefOf, BriefPart, Command, Confidence, FleetSession,
@@ -1203,7 +1203,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         parts: Vec::new(),
         examples: false,
         own_words: false,
-        askable: false,
+        askable: Askable::No(None),
         wrote: None,
         started,
     };
@@ -1275,7 +1275,10 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     };
     let rec = Recorder {
         wrote: typed.max(replied),
-        askable: !before && stall::takes_a_message(&job.session, &peek, stall),
+        askable: match before {
+            true => Askable::No(Some(Refusal::Asked)),
+            false => stall::askable(&job.session, &peek, stall),
+        },
         stall,
         fp: fp.clone(),
         own: own_question(&job.session, &peek, stall),
@@ -1691,9 +1694,9 @@ struct Recorder<'a> {
     /// Some of those are answers in the owner's own words, not guesses they agreed with: only
     /// then does "habit" rest on anything.
     own_words: bool,
-    /// The session can be asked for what the owner needs: a message would answer nothing
+    /// Whether the session can be asked for what the owner needs: a message would answer nothing
     /// ([`stall::takes_a_message`]) and it was not asked since the owner last wrote there.
-    askable: bool,
+    askable: Askable,
     /// When the owner last wrote in the session, as the job began (Unix ms).
     wrote: Option<u64>,
     /// When the job began (Unix ms).
@@ -2194,7 +2197,7 @@ impl Recorder<'_> {
     /// hears of it when the session has answered. `None`: not asked, and nothing filed.
     async fn ask_first(&self, v: &JudgeVerdict, f: &Filed) -> Option<End> {
         let text = ask::message(&v.missing)?;
-        if !f.level.sends() || !self.askable || !self.asks_owner(v) {
+        if !f.level.sends() || self.askable != Askable::Yes || !self.asks_owner(v) {
             return None;
         }
         let sid = self.job.sid();
@@ -4057,6 +4060,7 @@ mod tests {
                 missing: vec![Missing::Why],
                 state: AskState::Unanswered,
                 at: Some(now_ms()),
+                why: None,
             };
             if case == "asked" {
                 a(&state).store().set_ask(was.id, &asked).unwrap();
@@ -4229,6 +4233,7 @@ mod tests {
                 missing: vec![want],
                 state: AskState::Offered,
                 at: None,
+                why: None,
             };
             assert_eq!(is.ask, Some(want), "{name}");
         }
@@ -6521,7 +6526,7 @@ mod tests {
             assert!(!asked.by_owner);
             assert_eq!(
                 asked.text,
-                "Asked the session for a picture and proof it was tested"
+                "Asked the session for a picture and proof of testing"
             );
         }
     }

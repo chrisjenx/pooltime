@@ -477,6 +477,7 @@ mod tests {
                 status: reqwest::StatusCode::from_u16(code).unwrap(),
                 retry_after: None,
                 message: String::new(),
+                code: None,
             })
         };
         assert!(final_error(&refused(409)));

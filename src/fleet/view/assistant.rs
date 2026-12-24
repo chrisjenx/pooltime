@@ -4619,6 +4619,7 @@ mod tests {
                 missing: vec![Missing::Picture, Missing::Tested],
                 state,
                 at,
+                why: None,
             });
             let i: AItem = serde_json::from_value(serde_json::to_value(i).unwrap()).unwrap();
             let ov = Overview {
@@ -4631,18 +4632,18 @@ mod tests {
         };
         assert_eq!(
             line(AskState::Offered, None),
-            "I'd ask for a picture and proof it was tested first: \
+            "I'd ask for a picture and proof of testing first: \
              pooltime view assistant ask 7"
         );
         assert_eq!(
             line(AskState::Waiting, Some(60_000)),
-            "asked the session for a picture and proof it was tested 3m ago"
+            "asked the session for a picture and proof of testing 3m ago"
         );
         assert!(line(AskState::Unanswered, Some(60_000)).ends_with("3m ago: no answer yet"));
         assert!(line(AskState::Answered, Some(60_000)).starts_with("the session answered"));
         assert_eq!(
             line(AskState::Barred, None),
-            "it still lacks a picture and proof it was tested"
+            "it still lacks a picture and proof of testing"
         );
         // A state or a name of a newer server.
         let i: AItem = serde_json::from_value(json!({"id": 1, "level": "safe", "care": "normal",

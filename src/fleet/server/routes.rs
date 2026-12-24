@@ -38,7 +38,8 @@ mod uploads;
 
 type Shared = Arc<FleetState>;
 
-pub struct ApiError(StatusCode, String);
+/// The status, what to say, and for a refusal that a view tells apart, its code.
+pub struct ApiError(StatusCode, String, Option<&'static str>);
 
 /// Why no machine takes a command for `session_id` now: its machine is offline (the session is
 /// listed offline), or no machine has it.
@@ -61,7 +62,12 @@ pub(crate) fn no_holder(
 
 impl ApiError {
     pub(super) fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
-        ApiError(status, message.into())
+        ApiError(status, message.into(), None)
+    }
+
+    /// The same with `code` for a view to go by, whatever the message says.
+    pub(super) fn coded(self, code: &'static str) -> ApiError {
+        ApiError(self.0, self.1, Some(code))
     }
 
     pub(crate) fn message(&self) -> &str {
@@ -71,7 +77,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        let mut body = json!({ "error": self.1 });
+        if let Some(code) = self.2 {
+            body["code"] = json!(code);
+        }
+        (self.0, Json(body)).into_response()
     }
 }
 
