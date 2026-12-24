@@ -425,8 +425,8 @@ impl Supervisor {
                     && activity_kind(s) != Some(ActivityKind::Scheduled) =>
                 {
                     // Finished, and fleet state shows no stall: only its transcript can show an
-                    // offer, a wait on CI or a silent end. What was held for any other stall is
-                    // over; those three wait for the look.
+                    // question, an offer, a wait on CI or a silent end. What was held for any
+                    // other stall is over; those wait for the look.
                     sweeps.extend(
                         survey
                             .held_of(sid, |i| !DONE_STALLS.contains(&i.stall) && !stands(i))
@@ -1077,8 +1077,13 @@ pub(crate) fn figures_since(set_at: u64, now: u64) -> u64 {
     now.saturating_sub(SUGGEST_DAYS * DAY_MS).max(set_at)
 }
 
-/// The stalls only a finished session's transcript shows ([`stall::confirm`]).
-const DONE_STALLS: [StallKind; 3] = [StallKind::Offer, StallKind::Waiting, StallKind::SilentEnd];
+/// The stalls a finished session's transcript alone can show ([`stall::confirm`]).
+const DONE_STALLS: [StallKind; 4] = [
+    StallKind::Question,
+    StallKind::Offer,
+    StallKind::Waiting,
+    StallKind::SilentEnd,
+];
 
 fn activity_kind(s: &FleetSession) -> Option<ActivityKind> {
     s.info.activity.as_ref().map(|a| a.kind)
@@ -1548,26 +1553,40 @@ async fn judge<'a>(
     Ok((verdict, sent, judging))
 }
 
-/// The session's own question: its `needs`, else its open question prompt, else the last
-/// question it put to the owner in its text.
+/// The session's own question: its `needs`, else its open question prompt, else what a finished
+/// one closes on, with the last question it put to the owner in its text. For the keyword screen:
+/// all of what it asks.
 pub fn own_question(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
     let buried = || stall::owner_questions(&peek.said).pop();
     if stall == StallKind::BuriedAsk {
         return buried();
     }
+    prompted(s, peek).or_else(|| match closes_on(s, peek, stall) {
+        Some(asks) => Some(match buried() {
+            Some(q) if !asks.contains(&q) => format!("{asks} {q}"),
+            _ => asks,
+        }),
+        None => buried(),
+    })
+}
+
+/// What a session waits on by Claude Code's word: its `needs`, else its open question prompt.
+fn prompted(s: &FleetSession, peek: &Peek) -> Option<String> {
     let nonblank = |t: &String| !t.trim().is_empty();
-    s.info
-        .needs
-        .clone()
-        .filter(nonblank)
-        .or_else(|| {
-            peek.question
-                .as_ref()
-                .and_then(|q| q.questions.first())
-                .map(|q| q.question.clone())
-                .filter(nonblank)
-        })
-        .or_else(buried)
+    s.info.needs.clone().filter(nonblank).or_else(|| {
+        peek.question
+            .as_ref()
+            .and_then(|q| q.questions.first())
+            .map(|q| q.question.clone())
+            .filter(nonblank)
+    })
+}
+
+/// What a finished session that stalled on a question asks at its end.
+fn closes_on(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<String> {
+    (stall == StallKind::Question)
+        .then(|| stall::closing_question(s, peek))
+        .flatten()
 }
 
 /// The questions of the session's open dialog (none for a question it only wrote).
@@ -1589,7 +1608,11 @@ pub(crate) fn shown_question(s: &FleetSession, peek: &Peek, stall: StallKind) ->
         .filter(|q| !q.is_empty())
         .collect();
     let text = if asked.is_empty() {
-        let own = own_question(s, peek, stall)?;
+        let own = match prompted(s, peek) {
+            None => closes_on(s, peek, stall),
+            Some(_) => None,
+        };
+        let own = own.or_else(|| own_question(s, peek, stall))?;
         match own.trim_start().strip_prefix("answer: ") {
             Some(q) => q.to_owned(),
             None => own,
@@ -7470,6 +7493,8 @@ mod tests {
         )
         .await;
         assert_eq!(silent, (Some(StallKind::SilentEnd), 1));
+        let asks = listed_at_watch(done("s1", "o/shop"), the_peek(CLOSES_ON_A_QUESTION)).await;
+        assert_eq!(asks, (Some(StallKind::Question), 1));
         // Working: a buried ask.
         let buried = listed_at_watch(
             session("s1", "default", "o/shop", SessionState::Working, None),
@@ -7481,6 +7506,85 @@ mod tests {
         let plain =
             listed_at_watch(done("s1", "o/shop"), the_peek(&["Merged and released."])).await;
         assert_eq!(plain, (None, 1));
+    }
+
+    const CLOSES_ON_A_QUESTION: &[&str] = &[
+        "Should the old bucket be deleted for you?",
+        "Both screens are built. Are they good, so I can merge #12? If not, tell me what to change.",
+    ];
+
+    #[test]
+    fn a_closing_question_is_shown_as_asked_and_screened_with_all_that_was() {
+        let mut s = crate::fleet::proto::FleetSession {
+            machine: "m1".into(),
+            info: done("s1", "o/shop"),
+            offline_since: None,
+            placement: None,
+        };
+        let p = the_peek(CLOSES_ON_A_QUESTION);
+        const ASKS: &str = "Are they good, so I can merge #12? If not, tell me what to change.";
+        let of = |s: &_, k| (shown_question(s, &p, k), own_question(s, &p, k));
+        let (shown, own) = of(&s, StallKind::Question);
+        assert_eq!(shown.as_deref(), Some(ASKS));
+        let own = own.unwrap();
+        assert!(own.contains(ASKS) && own.contains("deleted"), "{own}");
+        // What Claude Code says it waits on goes first.
+        s.info.needs = Some("Which region?".into());
+        let region = Some("Which region?".to_owned());
+        assert_eq!(of(&s, StallKind::Question), (region.clone(), region));
+    }
+
+    /// Judged once per state it stands in: not at the next pass, nor when only its pull requests
+    /// change; and closed once it ends on something else.
+    #[tokio::test]
+    async fn a_question_a_session_closes_on_is_judged_once_and_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        report_default(&state, vec![done("s1", "o/shop")]);
+        let f = fake(
+            &state,
+            "m1",
+            answers(
+                CLOSES_ON_A_QUESTION,
+                low_risk(StallKind::Offer, "Yes, merge."),
+            ),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        for _ in 0..4 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!((f.peeks(), f.judges().len()), (1, 1));
+        let items = open(&state);
+        assert_eq!(items.len(), 1);
+        // The judge's safer name for it does not count.
+        assert_eq!(items[0].stall, StallKind::Question);
+        let mut merged = done("s1", "o/shop");
+        merged.prs = vec![crate::fleet::proto::PrInfo {
+            number: 7,
+            state: "merged".into(),
+            ..Default::default()
+        }];
+        report_default(&state, vec![merged.clone()]);
+        for _ in 0..2 {
+            run(&mut sup, &state).await;
+        }
+        assert_eq!((f.peeks(), f.judges().len()), (2, 1));
+        assert_eq!(open(&state).len(), 1);
+        // After a restart too.
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!(f.judges().len(), 1);
+        assert_eq!(open(&state).len(), 1);
+        // It went on and ends on nothing.
+        drop(f);
+        let _f = fake(&state, "m1", answers(&["Merged."], ok()));
+        merged.prs.clear();
+        report_default(&state, vec![merged]);
+        for _ in 0..2 {
+            run(&mut sup, &state).await;
+        }
+        assert!(open(&state).is_empty());
     }
 
     #[tokio::test]
@@ -7532,6 +7636,7 @@ mod tests {
         };
         let st = a(&state).store();
         let question = st.insert_item(&held(StallKind::Question)).unwrap();
+        let loose = st.insert_item(&held(StallKind::LooseEnds)).unwrap();
         let offer = st.insert_item(&held(StallKind::Offer)).unwrap();
         report_default(&state, vec![done("s1", "o/shop")]);
         let f = fake(&state, "m1", answers(&["Merged."], ok()));
@@ -7539,8 +7644,9 @@ mod tests {
         run(&mut sup, &state).await;
         assert_eq!(f.peeks(), 0, "not ripe yet");
         let resolution = |id| st.item(id).unwrap().unwrap().resolution;
-        assert_eq!(resolution(question), Some(Resolution::ResolvedWithoutYou));
+        assert_eq!(resolution(loose), Some(Resolution::ResolvedWithoutYou));
         assert_eq!(resolution(offer), None, "the transcript check decides");
+        assert_eq!(resolution(question), None, "it may close on one");
     }
 
     /// Peeks answer the next of `said` each time (the last one from then on).
@@ -9358,7 +9464,12 @@ mod tests {
         };
         let one = Scope::Session("s1".into());
         a(&state).store().set(&one, &raised).unwrap();
-        let f = fake(&state, "m1", standing_agent("x"));
+        let agent = standing_agent("x");
+        let f = fake(&state, "m1", move |c| match c {
+            // The finished one asks nothing.
+            Command::Peek { session_id, .. } if session_id == "s3" => peeked(&["Merged."]),
+            c => agent(c),
+        });
         let g = fake(&state, "m2", standing_agent("x"));
         let h = fake(&state, "m3", standing_agent("x"));
         let mut sup = Supervisor::new(a(&state).clone());

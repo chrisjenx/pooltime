@@ -5,6 +5,7 @@
 pub mod act;
 pub mod budget;
 pub mod claims;
+pub mod closing;
 pub mod grounds;
 pub mod levels;
 pub mod rules;

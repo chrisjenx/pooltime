@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use pooltime_plugin::{Peek, ToolStatus};
 use sha2::{Digest, Sha256};
 
+use super::closing::closing_ask;
 use crate::fleet::ask::{Askable, Refusal};
 use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, StallKind};
 use crate::fleet::server::push::watch::needs_input;
@@ -40,7 +41,7 @@ const READER_CUES: &[&str] = &[
 /// A question that says one of these asks the reader outright, even when the session carries on.
 const DIRECT_ASKS: &[&str] = &["for you", "can you", "do you want", "should i", "your call"];
 /// A sentence after a question that starts like this answers it.
-const ANSWER_LEADS: &[&str] = &[
+pub(super) const ANSWER_LEADS: &[&str] = &[
     "because",
     "since",
     "that's because",
@@ -180,6 +181,10 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
             if last.is_some_and(ends_on_offer) {
                 return Some(StallKind::Offer);
             }
+            // Before the kinds `safe` may answer by itself: a question put to the owner is none.
+            if last.and_then(closing_ask).is_some() {
+                return Some(StallKind::Question);
+            }
             // Background work (an armed watch) is loose ends, which `suspect` reports.
             if kind != Some(ActivityKind::Background) && last.is_some_and(says_waiting) {
                 return Some(StallKind::Waiting);
@@ -270,6 +275,13 @@ pub fn owner_questions(said: &[String]) -> Vec<String> {
         }
     }
     found
+}
+
+/// What a finished session's last message asks the owner at its end ([`closing_ask`]).
+pub fn closing_question(s: &FleetSession, peek: &Peek) -> Option<String> {
+    (s.info.state == SessionState::Done)
+        .then(|| last_text(peek).and_then(closing_ask))
+        .flatten()
 }
 
 /// What a look at a stopped session says it still asks the owner, from the judge's own words
@@ -519,7 +531,7 @@ fn push_sentence<'a>(out: &mut Vec<&'a str>, s: &'a str) {
 }
 
 /// Ends in `?`, ignoring closing quotes, brackets and emphasis marks.
-fn is_question(sentence: &str) -> bool {
+pub(super) fn is_question(sentence: &str) -> bool {
     sentence
         .trim_end_matches(['"', '\'', ')', '*', '_', '`'])
         .ends_with('?')
@@ -527,7 +539,7 @@ fn is_question(sentence: &str) -> bool {
 
 /// The text as lowercase words (letters, digits and apostrophes) joined by single spaces, with
 /// each `:` as a word of its own. This is the form the cue lists are written in.
-fn words(text: &str) -> String {
+pub(super) fn words(text: &str) -> String {
     let spaced: String = text
         .to_lowercase()
         .chars()
@@ -542,7 +554,7 @@ fn words(text: &str) -> String {
 }
 
 /// Any cue appears in `text` (already through `words`) as whole words.
-fn has_cue(text: &str, cues: &[&str]) -> bool {
+pub(super) fn has_cue(text: &str, cues: &[&str]) -> bool {
     let hay: Vec<&str> = text.split(' ').collect();
     cues.iter().any(|cue| {
         let n = cue.split(' ').count();
@@ -551,7 +563,7 @@ fn has_cue(text: &str, cues: &[&str]) -> bool {
 }
 
 /// `text` (already through `words`) starts with a cue as whole words.
-fn starts_with_cue(text: &str, cues: &[&str]) -> bool {
+pub(super) fn starts_with_cue(text: &str, cues: &[&str]) -> bool {
     let hay: Vec<&str> = text.split(' ').collect();
     cues.iter().any(|cue| {
         let n = cue.split(' ').count();
@@ -957,6 +969,34 @@ mod tests {
             None
         );
         assert_eq!(confirm(&sess(Done, None), &peek(&[])), None);
+    }
+
+    /// `safe` may answer loose ends, a wait and a silent end by itself, and never a question.
+    #[test]
+    fn a_finished_sessions_question_outranks_the_kinds_that_may_be_answered() {
+        const ASKS: &str = "Is this good to merge? If not, tell me what to change.";
+        let done = sess(Done, None);
+        assert_eq!(confirm(&done, &peek(&[ASKS])), Some(StallKind::Question));
+        let mut open = sess(Done, None);
+        open.info.prs = vec![pr("open")];
+        assert_eq!(confirm(&open, &peek(&[ASKS])), Some(StallKind::Question));
+        let armed = activity(sess(Done, None), ActivityKind::Background);
+        assert_eq!(confirm(&armed, &peek(&[ASKS])), Some(StallKind::Question));
+        let waits = format!("Waiting on CI. {ASKS}");
+        assert_eq!(confirm(&done, &peek(&[&waits])), Some(StallKind::Question));
+        let mut failed =
+            peek(&["Still need to fix the lint errors. Should I go on? The rest is small."]);
+        failed.tools = vec![tool(ToolStatus::Error)];
+        assert_eq!(confirm(&done, &failed), Some(StallKind::Question));
+        // One that wakes by itself goes on by itself.
+        let wakes = activity(sess(Done, None), ActivityKind::Scheduled);
+        assert_eq!(confirm(&wakes, &peek(&[ASKS])), None);
+        // An offer at the very end is still one, and earlier messages are not the closing part.
+        assert_eq!(
+            confirm(&done, &peek(&["Built. Want me to merge it?"])),
+            Some(StallKind::Offer)
+        );
+        assert_eq!(confirm(&done, &peek(&[ASKS, "Merged it."])), None);
     }
 
     #[test]
