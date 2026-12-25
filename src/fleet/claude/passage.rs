@@ -19,6 +19,8 @@ pub struct Said {
     pub when: When,
     /// Only its start is here.
     pub cut: bool,
+    /// It is an open dialog: its items are the answers to pick from, not steps.
+    pub dialog: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -247,10 +249,17 @@ pub fn grounded(
     for s in steps {
         let from = source(&s.from);
         let look = |quote: &str| {
-            let all = find(quote, &texts, from);
+            let mut all = find(quote, &texts, from);
             if all.is_empty() && from.is_none() {
-                return find(quote, &texts, None);
+                all = find(quote, &texts, None);
             }
+            for h in &mut all {
+                let line = &texts[h.text].lines[h.lines.start];
+                let item = texts[h.text].blocks[line.block].kind == Kind::Item;
+                h.dropped |= item && said.get(h.text).is_some_and(|s| s.dialog);
+            }
+            let fine = all.iter().any(|h| !h.dropped);
+            all.retain(|h| !(fine && h.dropped));
             all
         };
         let mut hits = vec![look(&s.text)];

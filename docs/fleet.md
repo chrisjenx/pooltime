@@ -3323,7 +3323,7 @@ dropped, and so is one that is ticked off or struck out, or has "Don't do this y
 it in or in a heading over it is put before it. For a profile without `store_text` nothing it names is read: only
 the message counts.
 
-Only the quoted lines are steps. What the lines around them mean is yours to read: `→` has the passage as
+Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
 written, from its heading and the line that leads it in to the sentence after it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
 decides what it does to the list. The row has up to 4 steps (`+10 more`) with the line that leads them in, and says

@@ -420,6 +420,7 @@ impl JudgeInput {
                 at,
                 when,
                 cut: cut || short,
+                dialog: false,
             });
         };
         if let Some(q) = &self.question {
@@ -447,6 +448,9 @@ impl JudgeInput {
         // It says the question again.
         if let Some(n) = self.needs.as_ref().filter(|_| self.question.is_none()) {
             put(n, None, When::Asks, false);
+        }
+        if let (Some(first), true) = (out.first_mut(), self.question.is_some()) {
+            first.dialog = true;
         }
         out
     }
