@@ -18,7 +18,7 @@ use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{AMBER, GREY};
 
 /// The most steps on the page. None is cut: what is left out may be what it must not be.
-const STEPS: usize = 4;
+pub(super) const STEPS: usize = 4;
 
 /// Whether `answer` says that something was done.
 fn says_done(answer: &str) -> bool {
@@ -41,7 +41,7 @@ fn says_done(answer: &str) -> bool {
 }
 
 /// What the row of a decision says.
-enum Says {
+pub(super) enum Says {
     Steps,
     /// The session, and what it names, don't say them: only where that is known.
     Unsaid,
@@ -52,7 +52,7 @@ enum Says {
 }
 
 /// Something said of the steps, kept on one line: `text`, then a name that may open.
-struct Piece {
+pub(super) struct Piece {
     before: String,
     name: String,
     /// Where the name opens.
@@ -64,7 +64,7 @@ struct Piece {
 }
 
 impl Piece {
-    fn say(before: impl Into<String>, style: Style) -> Piece {
+    pub(super) fn say(before: impl Into<String>, style: Style) -> Piece {
         Piece {
             before: before.into(),
             name: String::new(),
@@ -87,7 +87,7 @@ impl Piece {
 
 /// What is said of the steps besides themselves: that there are none, where others are, and what
 /// couldn't be read. `full`: on the card, which has what was asked.
-fn besides(says: &Says, b: Option<&ItemBrief>, full: bool) -> Vec<Piece> {
+pub(super) fn besides(says: &Says, b: Option<&ItemBrief>, full: bool) -> Vec<Piece> {
     let (amber, grey) = (Style::new().fg(AMBER), Style::new().fg(GREY));
     let mut out = Vec::new();
     match says {
@@ -234,7 +234,7 @@ impl App {
 }
 
 /// The pieces of [`besides`], as many to a line as there is room for.
-fn put(
+pub(super) fn put(
     out: &mut CardLines,
     pieces: Vec<Piece>,
     mut lead: impl FnMut(&'static str) -> Vec<Span<'static>>,

@@ -643,12 +643,12 @@ impl CardLines {
 
     /// Take the title (the first line) and the pinned lines out, for a screen of `rows`. One too
     /// small for them has the last of those alone.
-    pub fn unpin(&mut self, rows: usize) -> (Option<CardLines>, Vec<Line<'static>>) {
+    pub fn unpin(&mut self, rows: usize) -> (Option<CardLines>, CardLines) {
         // The rows that say how much is cut, and some of the text.
         const REST: usize = 4;
         let mut pins = std::mem::take(&mut self.pinned);
         let Some(yn) = pins.last().copied() else {
-            return (None, Vec::new());
+            return (None, CardLines::default());
         };
         let of = |pins: &[(usize, usize)]| pins.iter().map(|(a, b)| b - a).sum::<usize>();
         // The question goes before some of the text does.
@@ -660,10 +660,7 @@ impl CardLines {
             pins = vec![yn];
         }
         let titled = 1 + of(&pins) + REST <= rows;
-        let mut out = Vec::new();
-        for (from, end) in pins.into_iter().rev() {
-            out.splice(0..0, self.lines.drain(from..end));
-        }
+        let out = self.take_pins(pins);
         let title = titled.then(|| {
             let (own, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.links)
                 .into_iter()
@@ -682,16 +679,48 @@ impl CardLines {
         (title, out)
     }
 
+    /// The lines of `pins` with their links, taken out.
+    fn take_pins(&mut self, pins: Vec<(usize, usize)>) -> CardLines {
+        let mut out = CardLines::default();
+        for (from, end) in pins.into_iter().rev() {
+            let rows = end - from;
+            out.links.iter_mut().for_each(|l| l.line += rows);
+            out.lines.splice(0..0, self.lines.drain(from..end));
+            for mut l in std::mem::take(&mut self.links) {
+                if (from..end).contains(&l.line) {
+                    l.line -= from;
+                    out.links.push(l);
+                } else {
+                    l.line -= if l.line < from { 0 } else { rows };
+                    self.links.push(l);
+                }
+            }
+        }
+        out
+    }
+
+    /// The lines `from..end` with their links.
+    fn part(&self, (from, end): (usize, usize)) -> CardLines {
+        let links = self.links.iter().filter(|l| (from..end).contains(&l.line));
+        CardLines {
+            lines: self.lines[from..end].to_vec(),
+            links: (links.cloned())
+                .map(|mut l| {
+                    l.line -= from;
+                    l
+                })
+                .collect(),
+            ..CardLines::default()
+        }
+    }
+
     /// The same where the lines of the question, `asked`, stay under the title.
     fn unpin_asked(
         &mut self,
         pins: Vec<(usize, usize)>,
         asked: std::ops::Range<usize>,
-    ) -> (Option<CardLines>, Vec<Line<'static>>) {
-        let mut out = Vec::new();
-        for (from, end) in pins.into_iter().rev() {
-            out.splice(0..0, self.lines.drain(from..end));
-        }
+    ) -> (Option<CardLines>, CardLines) {
+        let out = self.take_pins(pins);
         let up = 1 + asked.len();
         let mut title = CardLines::default();
         title.lines.extend(self.lines.drain(asked.clone()));
@@ -725,7 +754,7 @@ impl CardLines {
             return;
         }
         // Before anything is drawn over them.
-        let question = self.head.map(|(q, end)| self.lines[q..end].to_vec());
+        let question = self.head.map(|at| self.part(at));
         let typed = self.cursor.map(|(l, _)| l);
         let mut at = a.min(to);
         if a < from || b > to {
@@ -733,7 +762,7 @@ impl CardLines {
             if typed.is_some_and(|l| (at..to).contains(&l)) {
                 return;
             }
-            self.cover(at, self.lines[a..b].to_vec(), to);
+            self.cover(at, self.part((a, b)), to);
         }
         let Some((q, end)) = self.head.filter(|(q, end)| *q < from || *end > at) else {
             return;
@@ -752,12 +781,18 @@ impl CardLines {
         self.cover(on, question.unwrap_or_default(), at);
     }
 
-    /// Draw `lines` over those from `at` on, up to `to`.
-    fn cover(&mut self, at: usize, lines: Vec<Line<'static>>, to: usize) {
-        let end = to.min(at + lines.len());
+    /// Draw `part` over the lines from `at` on, up to `to`.
+    fn cover(&mut self, at: usize, part: CardLines, to: usize) {
+        let end = to.min(at + part.len());
         self.links.retain(|l| !(at..end).contains(&l.line));
-        for (n, line) in (at..end).zip(lines) {
+        for (n, line) in (at..end).zip(part.lines) {
             self.lines[n] = line;
+        }
+        for mut l in part.links {
+            l.line += at;
+            if l.line < end {
+                self.links.push(l);
+            }
         }
     }
 

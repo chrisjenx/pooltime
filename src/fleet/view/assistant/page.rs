@@ -2201,7 +2201,7 @@ impl App {
             .unwrap_or(0);
         // At a reply that is longer than the screen the decision's title stays above it, and
         // under it what is ticked further on, what sending it does and the y/n.
-        let (mut title, mut pinned) = (None, Vec::new());
+        let (mut title, mut pinned) = (None, CardLines::default());
         if let Some(b) = blocks.get_mut(at).filter(|b| b.out.len() >= room) {
             (title, pinned) = b.out.unpin(room);
             let taken = pinned.len() + title.as_ref().map_or(0, CardLines::len);
@@ -2211,7 +2211,7 @@ impl App {
         let less = room.saturating_sub(1).max(1);
         let long = blocks.get(at).map_or(0, |b| b.out.len());
         // What goes out is to be read: from its first line, and how much of it is cut.
-        let read = !pinned.is_empty() && !self.assistant.writing();
+        let read = pinned.len() > 0 && !self.assistant.writing();
         // Not scrolled by the owner: what the keys act on is in sight.
         let keep = blocks.get(at).and_then(|b| b.out.in_sight(less));
         let wanted = match (p.scroll, keep) {
@@ -2245,7 +2245,7 @@ impl App {
         d.step = less.saturating_sub(1).max(1);
         let above = count(&blocks[..from]);
         let cut = match keep {
-            _ if pinned.is_empty() => 0,
+            _ if pinned.len() == 0 => 0,
             Some((from, _)) if read => scroll.saturating_sub(from),
             _ => scroll,
         };
@@ -2280,15 +2280,13 @@ impl App {
             d.block(b.out, b.sel.as_ref());
         }
         d.over = over;
-        if !pinned.is_empty() {
+        if pinned.len() > 0 {
             let left = over - scroll;
             if left > 0 {
                 let s = if left == 1 { "" } else { "s" };
                 d.line(mark(format!("↓ {left} more line{s}")), None);
             }
-            for l in pinned {
-                d.line(l, None);
-            }
+            d.block(pinned, None);
         } else if below > 0 {
             d.line(mark(format!("↓ {below} below")), None);
         } else if more || scroll < over {
