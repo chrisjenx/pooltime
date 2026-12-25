@@ -529,17 +529,38 @@ pub fn check(
         }
     }
     *shown = out;
-    let mut seen: std::collections::HashMap<String, Option<String>> = Default::default();
+    type Found = (Option<String>, Option<String>);
+    let mut seen: std::collections::HashMap<String, Found> = Default::default();
     let files = |s: &&mut Shown| !s.target.contains("://") && s.from != "used" && !s.unchecked;
     for s in shown.iter_mut().filter(files) {
-        let found = seen.entry(s.target.clone()).or_insert_with(|| {
+        let (found, to) = seen.entry(s.target.clone()).or_insert_with(|| {
             let path = expand_tilde(&s.target, home);
-            let why = read(&s.target).err()?;
-            Some(match why.as_str() {
+            let Err(why) = read(&s.target) else {
+                return (None, None);
+            };
+            let why = match why.as_str() {
                 GUARDED => why,
                 _ => wont(&path, &why).to_owned(),
-            })
+            };
+            let root = looks::in_checkout(&s.target).filter(|_| why == "gone");
+            let root = root.filter(|t| !guarded(&expand_tilde(t, home), home));
+            match root.filter(|t| read(t).is_ok()) {
+                Some(root) => (None, Some(root)),
+                None => (Some(why), None),
+            }
         });
+        if let Some(to) = to
+            .as_ref()
+            .filter(|_| s.from == "message" || s.from == "dialog")
+        {
+            // It is not in the worktree, but in the checkout that is of.
+            (s.target, s.unchecked) = (to.clone(), false);
+            continue;
+        }
+        if to.is_some() {
+            (s.wont, s.unchecked) = (Some("gone".into()), false);
+            continue;
+        }
         s.unchecked = found.as_deref() == Some(GUARDED);
         s.wont = found.clone().filter(|_| !s.unchecked);
     }
@@ -956,6 +977,46 @@ mod tests {
         assert_eq!(got.len(), MAX_MADE);
         assert_eq!(got.last().unwrap().target, "/w/39.md");
         assert_eq!(got.iter().filter(|s| s.target == "/w/39.md").count(), 1);
+    }
+
+    /// A path is from the session's folder first: from the checkout its worktree is of only where it
+    /// is not in the worktree.
+    #[test]
+    fn a_file_that_is_not_in_the_worktree_is_looked_for_in_its_checkout() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let tree = root.join(".claude/worktrees/badges");
+        std::fs::create_dir_all(tree.join("docs")).unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        for f in ["docs/both.svg", "docs/old.svg", "docs/no.svg"] {
+            std::fs::write(root.join(f), "x").unwrap();
+        }
+        std::fs::write(tree.join("docs/both.svg"), "x").unwrap();
+        let of = |name: &str, from: &str| Shown {
+            target: tree.join("docs").join(name).to_string_lossy().into_owned(),
+            from: from.into(),
+            ..Shown::default()
+        };
+        let mut all = vec![
+            of("both.svg", "message"),
+            of("old.svg", "dialog"),
+            of("none.svg", "message"),
+            of("no.svg", "message"),
+        ];
+        check(&mut all, None, |t| {
+            let there = Path::new(t).exists() && !t.ends_with("no.svg");
+            there.then_some(()).ok_or_else(|| "no".into())
+        });
+        let got: Vec<_> = (all.iter())
+            .map(|s| (Path::new(&s.target).to_path_buf(), s.wont.as_deref()))
+            .collect();
+        let want = [
+            (tree.join("docs/both.svg"), None),
+            (root.join("docs/old.svg"), None),
+            (tree.join("docs/none.svg"), Some("gone")),
+            (tree.join("docs/no.svg"), Some("gone")),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]

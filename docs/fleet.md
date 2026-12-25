@@ -2647,8 +2647,9 @@ there before anything was read:
   (`https://linear.app/<workspace>/issue/`, `https://<host>/browse/`) both are there as far as there is room, the session's first, each a `maybe`, and
   the row says whose each is (`ABC-1710 (linear.app/acme)`). No address is ever guessed or replaced: without one an issue is only named,
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
-  a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
-  after the session's folder, and one in its home starts with `~/`. A label that is or names an address
+  a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
+  worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
+  look, and `gone` where it is in neither. One in the session's home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
 
@@ -3437,7 +3438,11 @@ the rest dimmed. So "Already done:" over a list, or "Skip the second one for now
 decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
 `→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
-`Also see` names every other place that may have steps, without a guess whether it does: the issues and
+A line over the steps that says not to do them stands before each step too (`Never do these: Delete the bucket`); one
+that tells to do them and then how not to (`Run these in your own terminal, not in a container:`) stands over them once.
+
+`Also see` names every other place that may have steps, without a guess whether it does (the message that asks only
+where none of its steps are shown, or it was cut): the issues and
 documents that the message or its sources name, the web pages they link to (`http://` ones too, but no server the session runs itself), the session's other messages since you last wrote that have a
 list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
 `others' words not read`). What the question itself names comes first. What only the session's other messages name

@@ -119,6 +119,27 @@ fn a_step_is_the_sentence_its_source_says() {
             "Publish the form today",
             Some("Not yet: Publish the form today."),
         ),
+        // Told to do, and how not to: that stands over it once.
+        (
+            "Please run these in your own terminal, not in a container:\n```\nnode --version\n```",
+            "node --version",
+            Some("node --version"),
+        ),
+        (
+            "Run these on your Mac (never mind the warning):\n- Open the form",
+            "Open the form",
+            Some("Run these on your Mac (never mind the warning): Open the form"),
+        ),
+        (
+            "Run none of these, not in a container either:\n- Delete the bucket",
+            "Delete the bucket",
+            Some("Run none of these, not in a container either: Delete the bucket"),
+        ),
+        (
+            "On your Mac, do not run these:\n- Delete the bucket",
+            "Delete the bucket",
+            Some("On your Mac, do not run these: Delete the bucket"),
+        ),
         // Each line of code is a step of its own.
         (
             "Run:\n```\n! app sign in\n! app update --check # says 1.2\n```\nThen wait.",
@@ -541,6 +562,11 @@ fn what_else_may_have_steps_is_named() {
     let got = grounded(vec![step("Set A to 1", "message")], &own, &[], Vec::new());
     assert_eq!(got.passages[0].at, Some(77));
     assert_eq!(labels(&got), ["its message"]);
+    // One whose steps are before them is no other place, though a quote of it is in none.
+    let own = [message("Run these:\n- Press Save\n- Press Send")];
+    let quotes = vec![step("Press Save", "message"), step("Press Keep", "message")];
+    let got = grounded(quotes, &own, &[], Vec::new());
+    assert_eq!((todo(&got), labels(&got)), (vec!["Press Save"], vec![]));
     // An issue, whether a step is from it or not, and what couldn't be read.
     let own = [message("Press Save after, as issue #163 says.")];
     let unread = TodoAlso {
