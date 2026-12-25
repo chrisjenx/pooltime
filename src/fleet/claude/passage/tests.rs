@@ -446,6 +446,16 @@ fn a_passage_has_what_turns_it_around() {
             &["On the mini, run"],
             &["* On the mini, run:", "  1. app sign in", "  2. app update", "  Then wait."],
         ),
+        // All of the paragraph that leads a line in: it may say where.
+        (
+            "It is one command, run in the shop folder. It gets it ready:\n\n`app sync --all`".into(),
+            &["app sync --all"],
+            &[
+                "  It is one command, run in the shop folder.",
+                ": It gets it ready:",
+                "* `app sync --all`",
+            ],
+        ),
         // What is left out between its heading and it is counted.
         (
             "# Form\n\nIt is new.\n\nIt is slow. It is red.\n\nSet A to 1 now.\n\nThanks. Bye.".into(),
@@ -518,9 +528,10 @@ fn what_else_may_have_steps_is_named() {
     assert_eq!(todo(&got), ["Set Retention to 30 days."]);
     assert_eq!(labels(&got), ["an earlier message"]);
     assert_eq!((got.also[0].at, &got.also[0].link), (Some(77), &None));
-    // Quoted from there it is told when that was said.
+    // Quoted from there it is told when that was said, and that the one that asks has its own.
     let got = grounded(vec![step("Set A to 1", "message")], &own, &[], Vec::new());
-    assert_eq!((got.passages[0].at, got.also.len()), (Some(77), 0));
+    assert_eq!(got.passages[0].at, Some(77));
+    assert_eq!(labels(&got), ["its message"]);
     // An issue, whether a step is from it or not, and what couldn't be read.
     let own = [message("Press Save after, as issue #163 says.")];
     let unread = TodoAlso {
@@ -547,7 +558,9 @@ fn what_else_may_have_steps_is_named() {
             &[named],
             vec![unread.clone()],
         );
-        let want = if quote.starts_with("It") { 3 } else { 2 };
+        // The message that asks has some of its own where the steps are from elsewhere.
+        let own_too = quote.starts_with("It") || from != "message";
+        let want = if own_too { 3 } else { 2 };
         assert_eq!(got.also.len(), want);
         assert_eq!(labels(&got)[want - 2..], ["#163", "#170"]);
         assert_eq!(got.also[want - 2].link.as_deref(), Some(LINK));

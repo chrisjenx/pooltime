@@ -245,8 +245,8 @@ const BRIEF_PROMPT: &str = "\
   - `todo`: with `job`, what exactly they have to do, in order, at most 24 steps. `quote` is one step
     copied from the text it stands in, word for word and in one piece: the action, the value and
     where (\"Set Retention to 30 days in the Data form\", or a whole row of a table). Of a list or a
-    table quote each line that is theirs to do, one step for each, and no other: only those are marked
-    as steps where the owner reads the list. A quote that isn't there is dropped. `from` is where that is: `message`
+    table quote each line that is theirs to do, one step for each, also what is to check, or to do
+    later, and no other line: only those are marked as steps where the owner reads the list. A quote that isn't there is dropped. `from` is where that is: `message`
     for what the session said below, or the title of a text under \"What it names\", word for word.
     Never one that only says the job again (\"Update the form\"), nor something already done, not to
     be done, or for the session to do. Leave
