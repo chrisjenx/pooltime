@@ -50,11 +50,7 @@ const LOOK: Duration = if cfg!(test) {
     Duration::from_millis(700)
 };
 /// How long the session may take to go on once the hook printed its answer.
-const CONFIRM: Duration = if cfg!(test) {
-    Duration::from_millis(600)
-} else {
-    Duration::from_secs(10)
-};
+const CONFIRM: Duration = Duration::from_secs(10);
 /// Hooks served at once. One more is let go: its dialog takes one text, as without a hook.
 const MAX_HOOKS: usize = 256;
 
@@ -171,24 +167,29 @@ impl Dialogs {
             // It ended meanwhile, with nothing printed.
             return CommandResult::err(NO_HOOK);
         }
-        let until = Instant::now() + CONFIRM;
-        while Instant::now() < until {
-            let rows = read(transcript).await;
-            let done = rows.and_then(|r| r.done.into_iter().find(|d| d.id == id));
-            if let Some(d) = done {
-                return match d.is(&given) {
-                    true => CommandResult {
-                        ok: true,
-                        ..CommandResult::default()
-                    },
-                    // The owner was faster: Claude Code ignores what a hook says after that.
-                    false => CommandResult::err(ANSWERED_FIRST),
-                };
-            }
-            tokio::time::sleep(LOOK.min(Duration::from_millis(200))).await;
-        }
-        CommandResult::err(ANSWER_UNSURE)
+        confirmed(transcript, id, &given, CONFIRM).await
     }
+}
+
+/// Whether the session took what was `given` to its dialog `id`, once its transcript says so.
+async fn confirmed(transcript: &Path, id: &str, given: &Given, within: Duration) -> CommandResult {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        let rows = read(transcript).await;
+        let done = rows.and_then(|r| r.done.into_iter().find(|d| d.id == id));
+        if let Some(d) = done {
+            return match d.is(given) {
+                true => CommandResult {
+                    ok: true,
+                    ..CommandResult::default()
+                },
+                // The owner was faster: Claude Code ignores what a hook says after that.
+                false => CommandResult::err(ANSWERED_FIRST),
+            };
+        }
+        tokio::time::sleep(LOOK.min(Duration::from_millis(200))).await;
+    }
+    CommandResult::err(ANSWER_UNSURE)
 }
 
 /// `answers`, with each image saved here and pointed at in the text that names it.
@@ -698,8 +699,7 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some(ANSWERED_FIRST));
         // Nothing came of it at all: that can't be told.
         rig.opens("t2");
-        let c = rig.waiting("t2").await;
-        let (r, _) = tokio::join!(rig.answer("t2", &red), heard(c));
+        let r = confirmed(&rig.transcript, "t2", &Given::default(), LOOK * 5).await;
         assert_eq!(r.error.as_deref(), Some(ANSWER_UNSURE));
     }
 
