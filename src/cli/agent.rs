@@ -2776,12 +2776,7 @@ async fn run_launched(
             }
         }
     };
-    // What ends it at its start is the machine's (Claude Code's profiles can't be listed): one
-    // time doesn't speak against this version, though five in a trial do.
-    if let Err(e) = agent::run_launched(cfg, cli, Some(launched), ends).await {
-        tracing::error!("{e:#}");
-        return Ok(NOT_ITS_FAULT);
-    }
+    agent::run_launched(cfg, cli, Some(launched), ends).await?;
     Ok(0)
 }
 
