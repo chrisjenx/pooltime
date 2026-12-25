@@ -3437,6 +3437,29 @@ pub struct FleetUpdate {
     /// update now, without waiting for session turns, and retry soon. Older agents ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nudge_ms: Option<u64>,
+    /// This machine waits for its turn to go to another version, and why; `version` is then the
+    /// one it runs. Left out by older servers, which send every machine at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<String>,
+}
+
+/// Where the fleet's update is, one machine at a time (`fleet/server/rollout.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RolloutStatus {
+    /// The version machines go to.
+    pub target: String,
+    /// The machine that may update now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// The machine whose failure stopped it, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Machines passed over, and why: they can't go there, or are tried again later.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub passed: BTreeMap<String, String>,
 }
 
 /// The fleet server's own update, for `pooltime fleet update` (`GET`/`POST /fleet/v1/update`).
@@ -3471,6 +3494,9 @@ pub struct ServerUpdate {
     /// supervised pool). False from older servers, whose restart cuts them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keeps_ssh: bool,
+    /// Whose turn it is. `None` from older servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutStatus>,
 }
 
 /// One self-update of the server's host, as `self-update.json` keeps it.

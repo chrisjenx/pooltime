@@ -544,7 +544,13 @@ fn one_machine(
         ),
     ];
     if !m.online {
-        spans.push(Span::styled("offline", grey()));
+        let local = app.local_machine() == Some(m.name.as_str());
+        let (text, style) = if local {
+            ("agent not connected", Style::new().fg(AMBER))
+        } else {
+            ("offline", grey())
+        };
+        spans.push(Span::styled(text, style));
         out.push(Line::from(spans));
         return;
     }

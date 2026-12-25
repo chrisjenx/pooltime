@@ -3564,7 +3564,7 @@ impl App {
             return vec![Span::styled("no longer in the fleet", grey)];
         };
         if s.offline_since.is_some() {
-            return vec![Span::styled(format!("{} is offline", s.machine), grey)];
+            return vec![Span::styled(self.offline_words(&s.machine), grey)];
         }
         let no_project = (self.assistant.page.as_ref()).is_some_and(|p| p.project.is_empty());
         let last = |t: &Option<String>| t.as_deref().map(one_line).unwrap_or_default();

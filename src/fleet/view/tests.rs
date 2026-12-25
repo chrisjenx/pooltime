@@ -12301,17 +12301,48 @@ fn a_session_of_an_offline_machine_shows_under_offline_with_its_machine_and_sinc
     assert!(text.contains("2 working"), "{text}");
 }
 
+/// On the offline machine itself nothing on screen calls it offline, and what to run fits.
+#[test]
+fn the_machine_the_view_runs_on_is_not_listed_as_offline() {
+    let mut snap = fleet();
+    snap.machines = vec![machine("mini-04", "mini-04.local", false)];
+    snap.sessions.clear();
+    let mut gone = sess("mini-04", "slack watcher", SessionState::Working, 3600, "");
+    gone.offline_since = Some(NOW - 2 * 3600 * 1000);
+    snap.offline_sessions = vec![gone];
+    for (local, own) in [(Some("mini-04"), true), (None, false)] {
+        let mut a = App::new(local.map(str::to_owned));
+        a.set_snapshot(snap.clone());
+        for w in [80, 120] {
+            let text = screen(&a, w, 30);
+            assert_eq!(text.contains("mini-04 offline"), !own, "{text}");
+            assert_eq!(text.contains("run pooltime agent doctor"), own, "{text}");
+            assert_eq!(text.contains("agent not connected for 2h"), own, "{text}");
+        }
+        let page: String = super::machines::machine_lines(&a, 80, NOW)
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(page.contains("agent not connected"), own, "{page}");
+        assert_eq!(page.contains("offline"), !own, "{page}");
+    }
+}
+
 #[test]
 fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
+    use super::app::Action;
+    let mut a = App::new(None);
     let mut s = sess("mini-04", "slack watcher", SessionState::Working, 60, "");
     assert!(matches!(
-        super::refuse_offline(super::app::Action::Stop(s.clone())),
-        Ok(super::app::Action::Stop(_))
+        super::refuse_offline(Action::Stop(s.clone()), &a),
+        Ok(Action::Stop(_))
     ));
     s.offline_since = Some(NOW);
-    let why = super::refuse_offline(super::app::Action::Stop(s.clone())).unwrap_err();
+    let why = super::refuse_offline(Action::Stop(s.clone()), &a).unwrap_err();
     assert!(why.starts_with("mini-04 is offline"), "{why}");
-    assert!(super::refuse_offline(super::app::Action::Reply(s, "hi".into(), vec![])).is_err());
+    a = App::new(Some("mini-04".into()));
+    let why = super::refuse_offline(Action::Reply(s, "hi".into(), vec![]), &a).unwrap_err();
+    assert!(why.starts_with("this machine's agent is not"), "{why}");
 }
 
 #[test]

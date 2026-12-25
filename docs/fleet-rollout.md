@@ -304,7 +304,7 @@ refuses with the first one's pid, and `agent doctor` warns when it sees more tha
 - **Rerun the install** (and the root steps) after the pooltime binary moves (e.g. switching
   install method) or `PATH` should change. Homebrew upgrades keep the same path, and the agent
   restarts itself onto updates.
-- **Restart onto changed settings:** `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent`.
+- **Restart onto changed settings:** `sudo launchctl bootout system/dev.pooltime.fleet-agent; sleep 3; sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist`.
 - **Remove:** `pooltime agent service uninstall` (through `sudo`; `--print` prints the steps).
 - **A machine someone is always logged in to** can use the login-session service instead:
   `pooltime agent service install` (no sudo; runs only while that user is logged in).
@@ -408,7 +408,7 @@ The pooltime MCP server stays on the laptop (it answers on loopback only).
   self-update`, see [Updates](fleet.md#updates)); the minis follow.
 - **Now, everywhere:** `ansible-playbook install.yml service.yml -e pooltime_upgrade=true
   -e pooltime_service_reinstall=true -K`, or on each mini `pooltime update --yes`, then
-  `sudo launchctl kickstart -k system/dev.pooltime.fleet-agent` to restart the agent onto the new
+  `sudo launchctl bootout system/dev.pooltime.fleet-agent; sleep 3; sudo launchctl bootstrap system /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist` to restart the agent onto the new
   binary.
 - **Hold a version:** pin it on the server (`pooltime server update-policy --target 1.28.0`): the
   agents go to the pin (back to it, where they can), and `pooltime server self-update` goes up to
