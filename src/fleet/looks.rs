@@ -1016,16 +1016,17 @@ fn tracker_ids(text: &str) -> Vec<String> {
 /// [`Shown::from`] of an issue's address that the owner typed.
 pub const TYPED: &str = "typed";
 
-/// Whose issue it is (`linear.app/acme`), and which, on an issue's page `target` of the trackers whose
-/// addresses say so: `https://linear.app/<workspace>/issue/ABC-12` and
-/// `https://<site>.atlassian.net/browse/ABC-12`.
+/// Whose issue it is (`linear.app/acme`), and which, on an issue's page `target` where the address says
+/// so: `https://linear.app/<workspace>/issue/ABC-12` and `https://<host>/browse/ABC-12`.
 fn issue_in(target: &str) -> Option<(String, String)> {
     let target = target.to_ascii_lowercase();
     let page = target.strip_prefix("https://")?.split(['?', '#']).next()?;
     let parts: Vec<&str> = page.split('/').collect();
     let (of, id) = match parts[..] {
         ["linear.app", of, "issue", id, ..] => (format!("linear.app/{of}"), id),
-        [site, "browse", id, ..] if site.ends_with(".atlassian.net") => (site.to_owned(), id),
+        [site, "browse", id, ..] if !site.contains('@') && is_page_of(&target, id) => {
+            (site.to_owned(), id)
+        }
         _ => return None,
     };
     let id = id.to_ascii_uppercase();
@@ -1055,20 +1056,24 @@ pub fn both_given(looks: &mut Vec<Look>, shown: &[Shown]) {
     let mut n = 0;
     while let Some(l) = looks.get(n) {
         n += 1;
-        let Some((_, id)) = issue_in(&l.target) else {
+        let Some((of, id)) = issue_in(&l.target) else {
             continue;
         };
+        let mut maybe = disputed(l, looks).is_some();
         let mut end = n;
         for page in given(shown, &id) {
-            let other = Look::new(id.clone(), page.to_owned());
-            let of = |l: &Look| issue_in(&l.target);
-            let new = of(&other).is_some_and(|o| !looks.iter().any(|l| of(l) == Some(o.clone())));
+            let Some(other) = issue_in(page) else {
+                continue;
+            };
+            // Without room for it too.
+            maybe |= other.0 != of;
+            let new = !(looks.iter()).any(|l| issue_in(&l.target).as_ref() == Some(&other));
             if new && looks.len() < MAX_LOOKS {
-                looks.insert(end, other);
+                looks.insert(end, Look::new(id.clone(), page.to_owned()));
                 end += 1;
             }
         }
-        if disputed(&looks[n - 1], looks).is_some() {
+        if maybe {
             looks[n - 1].maybe = true;
         }
     }
@@ -2087,6 +2092,20 @@ mod tests {
         let mut got = looks(&page("a"), "/w");
         both_given(&mut got, &many);
         assert_eq!(got.len(), MAX_LOOKS);
+        // With no room for the other one the session's is no more certain.
+        let full: String = (1..MAX_LOOKS).map(|n| format!(" /w/{n}.png")).collect();
+        let mut got = looks(&format!("{}{full}", page("a")), "/w");
+        both_given(&mut got, &[typed("b")]);
+        assert_eq!(
+            (got.len(), got[0].maybe, got[1].maybe),
+            (MAX_LOOKS, true, false)
+        );
+        // The same on any host whose address is an issue's page.
+        let jira = |site: &str| format!("https://{site}.example/browse/ABC-1710");
+        let mut got = looks(&jira("a"), "/w");
+        both_given(&mut got, &[shown("", &jira("b"), 0, TYPED)]);
+        let got: Vec<_> = got.iter().map(|l| (l.target.clone(), l.maybe)).collect();
+        assert_eq!(got, [(jira("a"), true), (jira("b"), true)]);
         // Other links are left alone.
         let mut own = looks("https://example.com/ABC-1710 /w/a.png", "/w");
         let was = own.clone();
@@ -2152,10 +2171,16 @@ mod tests {
             "https://me@linear.app/shop/issue/ABC-12",
             "https://linear.app/shop/project/ABC-12",
             "https://linear.app/shop/issue/ABC-12-the-form",
-            "https://shop.atlassian.net.evil.example/browse/ABC-12",
+            "https://me:pw@shop.example/browse/ABC-12", // pooltime-allow-private: an invented sign-in in an address
+            "https://shop.example/a/browse/ABC-12",
+            "https://github.com/browse/ABC-12",
         ] {
             assert_eq!(issue_in(page), None, "{page}");
         }
+        // Any other host is told as what it is.
+        let evil = "shop.atlassian.net.evil.example";
+        let of = issue_in(&format!("https://{evil}/browse/ABC-12"));
+        assert_eq!(of, Some((evil.into(), "ABC-12".into())));
         assert!(is_issue("https://t.example/show?issue=abc-12"));
         assert!(
             !is_issue("https://example.com/a") && !is_issue("https://github.com/o/r/tree/ABC-1")

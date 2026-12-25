@@ -168,8 +168,8 @@ fn issues_typed(row: &str) -> Vec<(Look, String)> {
     // Quoted: the session's words.
     let own = |l: &&str| !l.trim_start().starts_with('>') && !l.starts_with("You asked: \"");
     let all = text.lines().filter(own).flat_map(|l| links(l, ""));
-    // The line itself is not needed.
-    let all = all.map(|(l, _)| (l, String::new()));
+    // Only the address: what they called it and the line are their own words.
+    let all = all.map(|(l, _)| (Look::new(String::new(), l.target), String::new()));
     all.filter(|(l, _)| looks::is_issue(&l.target)).collect()
 }
 
@@ -650,6 +650,18 @@ mod tests {
             "prompt": text}});
         assert_eq!(typed_of(vec![typed(&text).to_string(), hi()]), mine);
         assert_eq!(typed_of(vec![hi(), queued.to_string()]), mine);
+        // Nothing else of theirs goes with it.
+        let words = format!(
+            "My secret plan: [my private words]({}) are mine",
+            page("mine")
+        );
+        let got = shown(None, [typed(&words).to_string()].into_iter(), |_| true);
+        let only = Shown {
+            target: page("mine"),
+            from: "typed".into(),
+            ..Shown::default()
+        };
+        assert_eq!(got, [only]);
         let with = |k: &str, v: Value| {
             let mut row = typed(&text);
             row[k] = v;
