@@ -2565,6 +2565,11 @@ mod tests {
             queued: false,
             answers: Vec::new(),
             hook: false,
+            since: None,
+            answered: None,
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
         }
     }
 

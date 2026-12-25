@@ -63,6 +63,8 @@ pub mod capability {
     /// Its judge says whether the question it is told of ([`super::Command::Judge`]'s `earlier`)
     /// still stands ([`super::JudgeVerdict::earlier_stands`]).
     pub const JUDGE_EARLIER: &str = "judge_earlier";
+    /// Its judge writes a decision as a question dialog ([`super::ItemBrief`]'s `dialog`).
+    pub const JUDGE_DIALOG: &str = "judge_dialog";
     /// Answers [`super::Command::Summarise`]: two lines on where a project stands.
     pub const SUMMARISE: &str = "summarise";
     /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
@@ -1236,6 +1238,11 @@ pub mod server_capability {
     /// Takes `answers` (one per question of a dialog) for an answer's `text`, says how they went
     /// (`sent_as`), and on an item whether a hook waits for them (`hook`).
     pub const ASSISTANT_ANSWERS: &str = "assistant_answers";
+    /// Gives a decision as a question dialog (an item's `brief.dialog`), with what happened `since`
+    /// it was asked, how it was asked before (`asked.quote`, `first_at`, `times`, `earlier`) and how
+    /// it was `answered` in its session; keeps a job the owner put off (`later`, listed under
+    /// `jobs`); takes `POST /fleet/v1/assistant/items/{id}/looked`.
+    pub const ASSISTANT_DIALOG: &str = "assistant_dialog";
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
     pub const TRANSCRIPT_AT: &str = "transcript_at";
@@ -1877,6 +1884,12 @@ pub struct ItemBrief {
     /// an agent that doesn't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<bool>,
+    /// The job in one clause ("Set the values of the data form").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_what: Option<String>,
+    /// The place to do it, where the session or what it names says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_where: Option<Place>,
     /// What exactly, step by step: only what stands in the texts the judge was given.
     #[serde(
         default,
@@ -1884,6 +1897,22 @@ pub struct ItemBrief {
         deserialize_with = "steps_or_none"
     )]
     pub todo: Vec<TodoStep>,
+    /// The decision as Claude Code's question dialog, a question each: the session's own with the
+    /// assistant's picks, or the one the assistant made of what it wrote. It says all that `needs`,
+    /// `parts` and `recommend_reply` do, which stay for views that don't know it. Empty: a view
+    /// makes it from what the session asked.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "dialog_or_none"
+    )]
+    pub dialog: Vec<DialogQuestion>,
+    /// What the session did since it asked, on one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// What the owner wrote to it since, where that answers nothing ("the footer").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yours_about: Option<String>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -1910,12 +1939,185 @@ fn steps_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<TodoStep>
         .collect())
 }
 
+/// The questions that read as questions ([`facts_or_none`]).
+fn dialog_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<DialogQuestion>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let all = v.as_array().cloned().unwrap_or_default();
+    Ok(all
+        .into_iter()
+        .filter_map(|q| serde_json::from_value(q).ok())
+        .collect())
+}
+
+/// One question of a decision, as Claude Code's question dialog has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogQuestion {
+    /// Its tab: a word or two.
+    pub header: String,
+    pub question: String,
+    /// Whose words the question and its options are.
+    pub whose: Whose,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
+    /// In order. "Type something else" is never among them.
+    pub options: Vec<DialogOption>,
+    /// The options (from 0) the assistant would pick: one, or more with `multi_select`. Empty: it
+    /// has none, and `why` says why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pick: Vec<usize>,
+    /// What the pick rests on; none without a pick, and for one that asks the session
+    /// ([`OptionMeans::Ask`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<PickBasis>,
+    /// Why this pick, or why none, as one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// An answer does something that lasts (a merge, a release, a delete): the pick is shown, and
+    /// never chosen for the owner before they do.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lasting: bool,
+}
+
+/// One option of a [`DialogQuestion`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogOption {
+    /// The answer: what goes to the session, word for word.
+    pub label: String,
+    /// What happens then. Never sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What it says of a job, where it does.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "means_or_none"
+    )]
+    pub means: Option<OptionMeans>,
+}
+
+/// What an option comes to beyond its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionMeans {
+    /// The owner did it. Never picked for them.
+    Done,
+    /// Not yet: the job stays on the owner's page.
+    Later,
+    /// Not an answer: the assistant asks the session for what is missing (the item's `ask` route)
+    /// and the decision stays. The one option that is the assistant's in a dialog of the session's.
+    Ask,
+}
+
+fn means_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<OptionMeans>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+/// Whose words a question and its options are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whose {
+    /// All the session's: the dialog it has open, word for word.
+    Its,
+    /// The question and its options stand in the session's message; the header is the assistant's.
+    ItsList,
+    /// The question does; the options are the assistant's.
+    MyOptions,
+    /// All the assistant's, for a question that can't be read alone. Anything this version doesn't
+    /// know too: it is then never shown as the session's.
+    #[default]
+    MyWording,
+    /// All the assistant's: the session asked nothing.
+    NothingAsked,
+}
+
+impl<'de> Deserialize<'de> for Whose {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Whose, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(match v.as_str().unwrap_or_default() {
+            "its" => Whose::Its,
+            "its_list" => Whose::ItsList,
+            "my_options" => Whose::MyOptions,
+            "nothing_asked" => Whose::NothingAsked,
+            _ => Whose::MyWording,
+        })
+    }
+}
+
+/// What a pick rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickBasis {
+    /// A standing rule of the owner's.
+    Rule,
+    /// What the owner answered or said before.
+    Answer,
+    /// Nothing of the owner's; anything this version doesn't know too.
+    Guess,
+}
+
+impl<'de> Deserialize<'de> for PickBasis {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<PickBasis, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(match v.as_str().unwrap_or_default() {
+            "rule" => PickBasis::Rule,
+            "answer" => PickBasis::Answer,
+            _ => PickBasis::Guess,
+        })
+    }
+}
+
+/// A place the owner opens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    pub label: String,
+    /// An address or a path on the session's machine; empty where only words say it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub target: String,
+}
+
+/// What happened in the session since it asked, counted by code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SinceAsked {
+    /// Its messages since, and the owner's to it.
+    pub messages: u32,
+    pub yours: u32,
+    /// `messages` is at least that: older ones are no longer read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
+    /// The first sentence of its newest one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest: Option<String>,
+    /// When it stopped after it went on (Unix ms); none while it works, or when it never went on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<u64>,
+}
+
+/// Something that was said at a time (Unix ms).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaidAt {
+    pub at: u64,
+    pub text: String,
+}
+
 /// One thing the owner is to do.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoStep {
-    /// The action, with its value and where.
+    /// The action, with its value and where. With a `value` it ends in `: ` and that.
     #[serde(rename = "do")]
     pub text: String,
+    /// The exact value to set, as the source has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Not settled yet: it can't be done now, and `note` says what it waits for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Where that stands: `message`, `issue #163`, `docs/ops/shop.md`.
     #[serde(default)]
     pub from: String,
@@ -2242,6 +2444,7 @@ impl ItemBrief {
                     text,
                     from,
                     link: s.link,
+                    ..TodoStep::default()
                 });
             }
         }
@@ -2388,6 +2591,7 @@ impl ItemBrief {
             job: job.filter(|j| *j),
             todo,
             irreversible: false,
+            ..ItemBrief::default()
         };
         if !of.held && b.recommend_action.as_deref() == Some(Self::GUESS) {
             // What it would send by itself is what it says.
@@ -4003,6 +4207,52 @@ impl CommandResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// What the view of a decision is built against: every shape there is, as the server sends it.
+    #[test]
+    fn the_dialogs_the_view_is_built_against_are_on_the_wire_as_they_stand() {
+        use crate::fleet::server::assistant::store::AskedOf;
+        use serde_json::Value;
+        let text = include_str!("../../tests/fixtures/assistant-dialogs.json");
+        let all: Value = serde_json::from_str(text).unwrap();
+        let mut whose = std::collections::BTreeSet::new();
+        let mut seen = 0;
+        for i in ["needs_you", "jobs", "handled"]
+            .iter()
+            .flat_map(|l| all[l].as_array().unwrap())
+        {
+            fn same<T: serde::de::DeserializeOwned + Serialize>(v: &Value, of: &str) {
+                if !v[of].is_null() {
+                    let read: T = serde_json::from_value(v[of].clone()).unwrap();
+                    assert_eq!(serde_json::to_value(read).unwrap(), v[of], "{of}");
+                }
+            }
+            same::<ItemBrief>(i, "brief");
+            same::<AskedOf>(i, "asked");
+            same::<SinceAsked>(i, "since");
+            same::<SaidAt>(i, "answered");
+            same::<SaidAt>(i, "later");
+            serde_json::from_value::<crate::fleet::view::assistant::AItem>(i.clone()).unwrap();
+            let brief: ItemBrief = serde_json::from_value(i["brief"].clone()).unwrap_or_default();
+            for q in &brief.dialog {
+                whose.insert(serde_json::to_string(&q.whose).unwrap());
+                assert!(q.pick.iter().all(|n| *n < q.options.len()), "{q:?}");
+                assert!(q.why.is_some() || q.pick.is_empty(), "{q:?}");
+            }
+            seen += 1;
+        }
+        assert_eq!((seen, whose.len()), (14, 5), "{whose:?}");
+        // What a later version says, or a judge gets wrong, costs nothing else.
+        let odd = serde_json::json!({"topic": "T", "dialog": [
+            {"question": "Q?", "whose": "a_friend", "basis": "hunch",
+             "options": [{"label": "A", "means": "maybe"}]},
+            {"question": 5}]});
+        let b: ItemBrief = serde_json::from_value(odd).unwrap();
+        assert_eq!((b.topic.as_deref(), b.dialog.len()), (Some("T"), 1));
+        assert_eq!(b.dialog[0].whose, Whose::MyWording);
+        assert_eq!(b.dialog[0].basis, Some(PickBasis::Guess));
+        assert_eq!(b.dialog[0].options[0].means, None);
+    }
 
     #[test]
     fn a_verdict_with_or_without_the_brief_parses() {

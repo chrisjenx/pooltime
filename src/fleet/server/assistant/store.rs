@@ -26,7 +26,7 @@ use crate::fleet::dialog::DialogAnswer;
 use crate::fleet::grounds;
 use crate::fleet::looks::Look;
 use crate::fleet::proto::{
-    BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, StallKind,
+    BriefPart, Confidence, ItemBrief, JudgeExample, ProjectSummary, SaidAt, SinceAsked, StallKind,
 };
 
 /// Longest reason copied into a `decisions.md` line.
@@ -195,6 +195,17 @@ pub struct AskedOf {
     /// How many more it has.
     #[serde(skip_serializing_if = "is_none")]
     pub more: usize,
+    /// Where the question stands in `text`, word for word; none where the assistant had to word it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// When it first asked this (Unix ms) and how often, where it asked more than once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<u64>,
+    #[serde(skip_serializing_if = "is_none")]
+    pub times: usize,
+    /// What it asked before it changed the question, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<SaidAt>,
     /// A list has only the short parts: the text, descriptions and previews are on the item's own
     /// route.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -359,6 +370,22 @@ pub struct Item {
     /// the way to a view, never stored.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hook: bool,
+    /// What happened in its session since it asked; none where it has stood there since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<SinceAsked>,
+    /// The owner answered it in the session itself. Text, kept as `owner_text` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<SaidAt>,
+    /// The owner put off the job it is about, in these words: it waits on them no more, and stays
+    /// listed. Text, kept as `owner_text` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub later: Option<SaidAt>,
+    /// When the owner opened something of what there is to look at, and saw the job's steps, from
+    /// any view (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub looked_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_seen_at: Option<u64>,
 }
 
 impl Item {
@@ -683,6 +710,11 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
         hook: false,
+        since: None,
+        answered: None,
+        later: None,
+        looked_at: None,
+        job_seen_at: None,
     })
 }
 
@@ -2363,6 +2395,11 @@ pub(crate) mod tests {
             queued: false,
             answers: Vec::new(),
             hook: false,
+            since: None,
+            answered: None,
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
         }
     }
 

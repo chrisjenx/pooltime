@@ -279,6 +279,7 @@ pub fn grounded(steps: Vec<TodoStep>, own: &str, named: &[Named]) -> Vec<TodoSte
             text: s.text,
             from: found.map_or_else(|| "message".to_owned(), |n| n.title.clone()),
             link: found.map(|n| n.link.clone()),
+            ..s
         })
     };
     steps.into_iter().filter_map(of).collect()
@@ -430,6 +431,7 @@ mod tests {
             text: text.into(),
             from: from.into(),
             link: None,
+            ..TodoStep::default()
         };
         let named = [Named {
             title: "issue #163".into(),

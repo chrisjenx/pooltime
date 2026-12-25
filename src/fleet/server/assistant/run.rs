@@ -2165,7 +2165,7 @@ pub(crate) fn asked_of(s: &FleetSession, peek: &Peek, stall: StallKind) -> Optio
         text,
         dialog,
         more,
-        short: false,
+        ..AskedOf::default()
     })
 }
 
@@ -3706,6 +3706,11 @@ impl Recorder<'_> {
             queued: false,
             answers: Vec::new(),
             hook: false,
+            since: None,
+            answered: None,
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -9529,6 +9534,7 @@ mod tests {
             text: "Set Retention to 30 days".into(),
             from: "issue #163".into(),
             link: Some(issue.into()),
+            ..TodoStep::default()
         };
         // `job` as the agent says it; an older one doesn't.
         for (job, todo, owes) in [
@@ -10007,6 +10013,11 @@ mod tests {
             queued: false,
             answers: Vec::new(),
             hook: false,
+            since: None,
+            answered: None,
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
         }
     }
 
