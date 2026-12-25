@@ -1,7 +1,9 @@
 package dev.pooltime.core.sessions
 
 import dev.pooltime.core.proto.ActivityKind
+import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.PrInfo
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
@@ -41,6 +43,30 @@ fun activityOf(s: FleetSession): ActivityKind? = s.activity?.kind?.takeIf { it !
 fun needsInput(s: FleetSession): Boolean =
     s.state == SessionState.Blocked || (s.state == SessionState.Working && s.status == SessionStatus.Waiting)
 
+/** Waiting for its owner: for an answer, or with a flag up ([FleetSession.needsYou]), which it may have while it works. */
+fun needsOwner(s: FleetSession): Boolean = needsInput(s) || s.needsYou != null
+
+/**
+ * Whether the session has nothing else to do until its owner does what its flag says (as the
+ * server's `flag_blocks`, for reminders). A shell's flag says so itself; with the agent's, the
+ * session may also just have come to rest.
+ */
+fun flagBlocks(s: FleetSession): Boolean {
+    val flag = s.needsYou ?: return false
+    if (flag.blocked || flag.source == FlagSource.Shell) return flag.blocked
+    return when (activityOf(s)) {
+        ActivityKind.Idle, ActivityKind.Scheduled -> true
+        ActivityKind.Active, ActivityKind.Background, ActivityKind.Stalled -> false
+        else -> s.state == SessionState.Done || s.state == SessionState.Stopped || s.state == SessionState.Failed
+    }
+}
+
+/** It has a flag up and goes on with other work meanwhile. One at a question doesn't. */
+fun stillWorking(s: FleetSession): Boolean = s.needsYou != null && !needsInput(s) && !flagBlocks(s)
+
+/** Whether [a] and [b] are one flag, which may have come to block its session meanwhile. */
+fun sameFlag(a: NeedsYou, b: NeedsYou): Boolean = a.copy(blocked = false) == b.copy(blocked = false)
+
 /**
  * Its turn ended (Claude Code says `done`) but work it started (subagents, background shells, MCP
  * tasks) is still running: that is working.
@@ -48,8 +74,11 @@ fun needsInput(s: FleetSession): Boolean =
 fun doneButWorking(s: FleetSession): Boolean =
     s.state == SessionState.Done && activityOf(s) == ActivityKind.Background
 
-/** The group a session's state and activity put it in, pins aside. */
-fun stateGroup(s: FleetSession): Group {
+/** The group a session's flag, state and activity put it in, pins aside. */
+fun stateGroup(s: FleetSession): Group = if (needsOwner(s)) Group.NeedsInput else workGroup(s)
+
+/** The same with its flag aside: how its own work stands. */
+fun workGroup(s: FleetSession): Group {
     if (needsInput(s)) return Group.NeedsInput
     val activity = activityOf(s)
     return when (s.state) {
@@ -156,7 +185,8 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
             }
             if (!ok) return false
         }
-        return text.isEmpty() || n.contains(text) || summary(s).lowercase().contains(text)
+        return text.isEmpty() || n.contains(text) || summary(s).lowercase().contains(text) ||
+            s.needsYou?.let { oneLine(it.what).lowercase().contains(text) } == true
     }
 
     companion object {
@@ -182,10 +212,62 @@ data class Filter(val text: String = "", val state: String? = null, val name: St
  */
 fun summary(s: FleetSession): String {
     val raw = if (needsInput(s)) s.needs ?: s.detail else s.detail
-    val text = (raw ?: "").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+    val text = oneLine(raw ?: "")
     val held = s.automated?.let { t -> t.waitingOn?.let { "waiting on $it" } ?: t.kept?.let { "not removed: $it" } }
     return listOfNotNull(held, activityLabel(s), text).filter { it.isNotEmpty() }.joinToString(" · ")
 }
+
+private fun oneLine(text: String): String = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+
+/** Before what a flag asks for, where no header says it. */
+private const val NEEDS_YOU = "needs you: "
+
+/** After what a flag asks for, while its session has other work. */
+private const val STILL_WORKING = " · still working"
+
+/** What a flag asks for keeps this many characters, or [STILL_WORKING] goes. */
+private const val WHAT_LEAST = 20
+
+/** What a row says of its session's flag: [text], then [tail], which stays when the text is cut ([fit]). */
+data class FlagLine(
+    val text: String,
+    val tail: String,
+    /** The shortest [text] may be cut to. */
+    val least: Int,
+)
+
+/**
+ * The row's words for the flag of [s], in place of its summary; null without one. [underNeedsInput]:
+ * the header over the row says that it needs you.
+ */
+fun flagLine(s: FleetSession, underNeedsInput: Boolean): FlagLine? {
+    val flag = s.needsYou ?: return null
+    val lead = if (underNeedsInput) "" else NEEDS_YOU
+    val asks = if (needsInput(s)) summary(s) else ""
+    val what = listOf(oneLine(flag.what), asks).filter { it.isNotEmpty() }.joinToString(" · ")
+    return FlagLine(lead + what, if (stillWorking(s)) STILL_WORKING else "", lead.length + WHAT_LEAST)
+}
+
+/**
+ * The line in the room that [fits] knows: whole, else with its text cut for the tail's sake; the
+ * text alone (for the row to cut) when too little of it would be left.
+ */
+fun FlagLine.fit(fits: (String) -> Boolean): String {
+    if (tail.isEmpty() || fits(text + tail)) return text + tail
+    fun cut(n: Int) = text.take(if (n > 0 && text[n - 1].isHighSurrogate()) n - 1 else n) + "…" + tail
+    var short = 0
+    var long = text.length
+    while (long - short > 1) {
+        val mid = (short + long) / 2
+        if (fits(cut(mid))) short = mid else long = mid
+    }
+    // The least counts the ellipsis, as the terminal's columns do.
+    return if (short + 1 >= least) cut(short) else text
+}
+
+/** Under a flag in full: how long it has stood, and whose reading it is when not the agent's word. */
+fun flagNote(flag: NeedsYou, nowMs: Long): String =
+    "for ${age(nowMs, flag.since)}" + if (flag.source == FlagSource.Shell) " · read from a waiting script" else ""
 
 /** When the session was created; the start time stands in for older reports. */
 fun created(s: FleetSession): Long? = s.createdAt ?: s.startedAt
@@ -334,8 +416,9 @@ fun offlineMessage(m: OfflineMark, nowMs: Long, offset: (Long) -> Long = ::local
     else -> "${m.machine} is offline — this session reconnects when it's back"
 }
 
-/** The state word shown before a summary. */
+/** The state word shown before a summary, and on the session's own screen, where a flag has its bar. */
 fun stateLabel(s: FleetSession): String = when {
+    stillWorking(s) -> "Working"
     stateGroup(s) == Group.NeedsInput -> "Needs input"
     stateGroup(s) == Group.Idle -> "Idle"
     stateGroup(s) == Group.Scheduled -> "Scheduled"
@@ -357,9 +440,10 @@ fun processAlive(s: FleetSession): Boolean = s.status != null
 
 /**
  * Age a row shows: since creation while working or waiting, since it finished once done, since
- * it last did anything while idle or waiting on a wake-up.
+ * it last did anything while idle or waiting on a wake-up. With a flag up, since that was raised.
  */
 fun rowAge(s: FleetSession): Long? {
+    s.needsYou?.let { return it.since }
     val g = stateGroup(s)
     val since = s.activity?.since
     if ((g == Group.Idle || g == Group.Scheduled) && since != null) return since
@@ -404,11 +488,17 @@ fun prsOf(s: FleetSession): List<PrInfo> =
     s.prs.ifEmpty { listOfNotNull(s.pr?.let { PrInfo(number = it.number, url = it.url, state = it.state) }) }
 
 /**
- * Whether the list's dot for [s] moves: the session works now, running a turn (activity active) or
- * waiting on work it started (background). Still for idle, scheduled, waiting and finished sessions.
+ * Whether the list's dot for [s] moves: the session is [atWork], or, with a flag up, still has
+ * other work ([stillWorking]).
+ */
+fun pulses(s: FleetSession): Boolean = if (s.needsYou != null) stillWorking(s) else atWork(s)
+
+/**
+ * Whether the session works now, running a turn (activity active) or waiting on work it started
+ * (background). Not idle, scheduled, waiting and finished ones. A flag makes no difference.
  * Older agents report no activity: then a busy status (or a working state with a live process) counts.
  */
-fun pulses(s: FleetSession): Boolean {
+fun atWork(s: FleetSession): Boolean {
     if (needsInput(s)) return false
     if (doneButWorking(s)) return true
     if (s.state != SessionState.Working && s.state != SessionState.Unknown) return false

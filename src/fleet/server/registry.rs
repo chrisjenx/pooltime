@@ -16,17 +16,19 @@
 //! A dispatch's answer carries the new session's row; it is listed at once, before the machine's
 //! next report, for up to [`PROVISIONAL_FOR`] or until a report lists it.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 
+use super::needs_you::AGENTS;
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
-    capability, server_capability, Automated, Command, CommandResult, FleetSession, MachineInfo,
-    MachineReport, Moving, Placement, QueuedCommand, SessionInfo, Snapshot, StartOn,
+    capability, server_capability, Automated, Command, CommandResult, FlagSource, FleetSession,
+    MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, ShellWait,
+    Snapshot, StartOn,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -177,6 +179,8 @@ struct Pending {
     starts: bool,
     /// The session a stop or remove ends: done, its row from a dispatch's answer goes.
     ends: Option<String>,
+    /// That session, for a remove.
+    removes: Option<String>,
 }
 
 /// Why a tunnel to a machine's port is refused.
@@ -283,6 +287,18 @@ pub struct Registry {
     placements: HashMap<String, (Placement, Instant)>,
     /// The sessions tagged automated, by session id.
     automated: HashMap<String, Automated>,
+    /// The flags agents raised for their sessions, by session id.
+    needs_you: HashMap<String, NeedsYou>,
+    /// The shells whose flags the owner dismissed, by session id.
+    dismissed_shells: HashMap<String, HashSet<String>>,
+    /// The flags the owner was told of, by session id: shell ids, and [`AGENTS`].
+    told_flags: HashMap<String, HashSet<String>>,
+    /// The shells whose flags are not pushed before a moment, by session id
+    /// ([`NeedsYou::not_before`]). Not kept over a restart: they go a little early then.
+    delayed_shells: HashMap<String, (HashSet<String>, Instant)>,
+    /// The shell whose flag a session showed at its machine's last report, by session id: only
+    /// that one's goes on showing once the shell has ended.
+    shown_shells: HashMap<String, String>,
     /// The fleet's order of pinned sessions ([`super::pin_order`]).
     pin_order: Vec<String>,
     /// Sessions' moves, by session id.
@@ -369,6 +385,11 @@ impl Registry {
             start_on: StartOn::default(),
             placements: HashMap::new(),
             automated: HashMap::new(),
+            needs_you: HashMap::new(),
+            dismissed_shells: HashMap::new(),
+            told_flags: HashMap::new(),
+            delayed_shells: HashMap::new(),
+            shown_shells: HashMap::new(),
             pin_order: Vec::new(),
             moves: HashMap::new(),
             recent: Recent::default(),
@@ -443,6 +464,184 @@ impl Registry {
         self.version = self.version.wrapping_add(1);
     }
 
+    /// `session_id`'s agent needs the owner, or (`None`) no longer does.
+    pub fn set_needs_you(&mut self, session_id: &str, flag: Option<NeedsYou>) {
+        match flag {
+            Some(f) => self.needs_you.insert(session_id.to_owned(), f),
+            None => self.needs_you.remove(session_id),
+        };
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// The flag `session_id`'s agent raised.
+    pub fn needs_you(&self, session_id: &str) -> Option<&NeedsYou> {
+        self.needs_you.get(session_id)
+    }
+
+    /// Show no flag for this shell of `session_id` any more.
+    pub fn dismiss_shell(&mut self, session_id: &str, shell_id: &str) {
+        self.dismissed_shells
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(shell_id.to_owned());
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// The owner was told of these flags of `session_id`: its shells', or [`AGENTS`].
+    pub fn tell_flags(&mut self, session_id: &str, flags: &[String]) {
+        if !flags.is_empty() {
+            let told = self.told_flags.entry(session_id.to_owned()).or_default();
+            told.extend(flags.iter().cloned());
+        }
+    }
+
+    /// `session_id`'s agent has another flag, or none.
+    pub fn untell_agents(&mut self, session_id: &str) {
+        if let Some(told) = self.told_flags.get_mut(session_id) {
+            told.remove(AGENTS);
+        }
+    }
+
+    /// Whether the owner was told of this flag of `session_id`.
+    pub fn told_of(&self, session_id: &str, flag: &str) -> bool {
+        self.told_flags
+            .get(session_id)
+            .is_some_and(|t| t.contains(flag))
+    }
+
+    /// The shell waits last reported of `session_id`.
+    fn waits_of(&self, session_id: &str) -> impl Iterator<Item = &ShellWait> {
+        let id = session_id.to_owned();
+        self.machines
+            .values()
+            .flat_map(|e| e.report.sessions.iter().chain(&e.carry))
+            .filter(move |s| s.session_id == id)
+            .flat_map(|s| &s.shell_waits)
+    }
+
+    /// The shells of `session_id` that wait on the owner, whether their flags show or not, and
+    /// those that did and have just ended; `ended`: only these.
+    pub fn waiting_shells(&self, session_id: &str, ended: bool) -> Vec<String> {
+        let waits = self.waits_of(session_id).filter(|w| w.ended || !ended);
+        waits.map(|w| w.shell_id.clone()).collect()
+    }
+
+    /// Push nothing of these shells' flags of `session_id` before `until`.
+    pub fn delay_shells(&mut self, session_id: &str, shells: &[String], until: Instant) {
+        let now = Instant::now();
+        // One whose moment is just over is still to be seen as one that had to wait.
+        self.delayed_shells
+            .retain(|_, (_, at)| *at + Duration::from_secs(60) > now);
+        if !shells.is_empty() {
+            let shells = shells.iter().cloned().collect();
+            self.delayed_shells
+                .insert(session_id.to_owned(), (shells, until));
+        }
+    }
+
+    /// The shells of [`Registry::waiting_shells`] that wait for `what`, in these very words.
+    pub fn shells_saying(&self, session_id: &str, what: &str) -> Vec<String> {
+        let says = |w: &&ShellWait| super::needs_you::one_line(&w.what).as_deref() == Some(what);
+        let waits = self.waits_of(session_id).filter(says);
+        waits.map(|w| w.shell_id.clone()).collect()
+    }
+
+    /// The flags of `session_id` that say `what`, of which the owner was not told yet.
+    pub fn untold(&self, session_id: &str, what: &str) -> Vec<String> {
+        let agents = self.needs_you(session_id).filter(|f| f.what == what);
+        let mut flags = self.shells_saying(session_id, what);
+        flags.extend(agents.map(|_| AGENTS.to_owned()));
+        flags.retain(|f| !self.told_of(session_id, f));
+        flags
+    }
+
+    /// `session_id` was removed: its flag and its dismissed shells go. So do the shell waits
+    /// last reported of it, or a dismissed one would show until the next report.
+    pub fn forget_needs_you(&mut self, session_id: &str) {
+        self.needs_you.remove(session_id);
+        self.dismissed_shells.remove(session_id);
+        self.told_flags.remove(session_id);
+        self.shown_shells.remove(session_id);
+        self.delayed_shells.remove(session_id);
+        for e in self.machines.values_mut() {
+            for s in e.report.sessions.iter_mut().chain(&mut e.carry) {
+                if s.session_id == session_id {
+                    s.shell_waits.clear();
+                }
+            }
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Make a reported session the one views see: with the server's tag and flag, and without
+    /// what the flag is made of.
+    fn mark(&self, info: &mut SessionInfo) {
+        let id = &info.session_id;
+        let waits = std::mem::take(&mut info.shell_waits);
+        info.automated = self.automated(id).cloned();
+        info.needs_you = self.flag(id, &waits);
+        // The agent's flag blocks the session too once all that runs is a shell that waits on the
+        // owner, or any one shell: nobody may have looked yet what that does.
+        let only = |w: &ShellWait| w.only_work && !w.ended;
+        let alone = std::mem::take(&mut info.only_shell) || waits.iter().any(only);
+        let agents = info.needs_you.as_mut().filter(|f| f.shell_id.is_none());
+        if let Some(f) = agents {
+            f.blocked |= alone;
+        }
+    }
+
+    /// The flag `session_id` shows with these shell waits: its agent's, or else the oldest wait
+    /// the owner didn't dismiss. One whose shell has ended doesn't come up now, but stays if it
+    /// showed.
+    fn flag(&self, session_id: &str, waits: &[ShellWait]) -> Option<NeedsYou> {
+        if let Some(f) = self.needs_you(session_id) {
+            return Some(NeedsYou {
+                told: self.told_of(session_id, AGENTS),
+                ..f.clone()
+            });
+        }
+        let dismissed = self.dismissed_shells.get(session_id);
+        let shown = self.shown_shells.get(session_id);
+        let delayed = self.delayed_shells.get(session_id);
+        waits
+            .iter()
+            .filter(|w| !dismissed.is_some_and(|d| d.contains(&w.shell_id)))
+            .filter(|w| !w.ended || shown == Some(&w.shell_id))
+            .filter_map(|w| {
+                Some(NeedsYou {
+                    what: super::needs_you::one_line(&w.what)?,
+                    blocked: w.only_work,
+                    source: FlagSource::Shell,
+                    shell_id: Some(w.shell_id.clone()),
+                    since: w.since,
+                    ended: w.ended,
+                    told: self.told_of(session_id, &w.shell_id),
+                    not_before: delayed
+                        .filter(|(shells, _)| shells.contains(&w.shell_id))
+                        .map(|(_, until)| *until),
+                })
+            })
+            .min_by(|a, b| (a.since, &a.shell_id).cmp(&(b.since, &b.shell_id)))
+    }
+
+    /// Note which shells' flags the sessions `machine` just reported show.
+    fn note_shown(&mut self, machine: &str) {
+        let sessions = self.report_of(machine).map_or(&[][..], |r| &r.sessions);
+        let shown: Vec<(String, Option<String>)> = sessions
+            .iter()
+            .map(|s| &s.session_id)
+            .zip(sessions.iter().map(|s| &s.shell_waits))
+            .filter(|(id, waits)| !waits.is_empty() || self.shown_shells.contains_key(*id))
+            .map(|(id, waits)| (id.clone(), self.flag(id, waits).and_then(|f| f.shell_id)))
+            .collect();
+        for (id, shell) in shown {
+            match shell {
+                Some(shell) => self.shown_shells.insert(id, shell),
+                None => self.shown_shells.remove(&id),
+            };
+        }
+    }
+
     /// The fleet's order of pinned sessions.
     pub fn pin_order(&self) -> &[String] {
         &self.pin_order
@@ -455,6 +654,15 @@ impl Registry {
 
     pub fn automated(&self, session_id: &str) -> Option<&Automated> {
         self.automated.get(session_id)
+    }
+
+    /// The sessions tagged automated that `machine` reported last.
+    pub fn automated_on(&self, machine: &str) -> Vec<String> {
+        let sessions = self.report_of(machine).map_or(&[][..], |r| &r.sessions);
+        let ids = sessions.iter().map(|s| &s.session_id);
+        ids.filter(|id| self.automated.contains_key(*id))
+            .cloned()
+            .collect()
     }
 
     pub fn start_on(&self) -> StartOn {
@@ -569,6 +777,7 @@ impl Registry {
                 self.machines.insert(name.to_string(), e);
             }
         }
+        self.note_shown(name);
         if let Some(e) = self.machines.get(name) {
             self.recent.note(name, &e.report.peers, now);
         }
@@ -730,12 +939,11 @@ impl Registry {
                 if held(&s.session_id) || out.iter().any(|o| o.info.session_id == s.session_id) {
                     continue;
                 }
+                let mut info = s.clone();
+                self.mark(&mut info);
                 out.push(FleetSession {
                     machine: name.clone(),
-                    info: SessionInfo {
-                        automated: self.automated(&s.session_id).cloned(),
-                        ..s.clone()
-                    },
+                    info,
                     placement: None,
                     offline_since: Some(since),
                 });
@@ -917,7 +1125,7 @@ impl Registry {
         }
         let mut out: Vec<FleetSession> = by_id.into_values().map(|(_, s)| s).collect();
         for row in &mut out {
-            row.info.automated = self.automated(&row.info.session_id).cloned();
+            self.mark(&mut row.info);
             let Some(m) = self.moves.get(&row.info.session_id) else {
                 continue;
             };
@@ -946,6 +1154,12 @@ impl Registry {
     /// The session `id` names ([`named`]).
     pub fn session_named(&self, id: &str, now: Instant) -> Option<FleetSession> {
         named(&self.sessions(now), &self.offline_sessions(now), id).cloned()
+    }
+
+    /// The session `id` names among those listed, offline ones too.
+    pub fn listed(&self, id: &str, now: Instant) -> Option<FleetSession> {
+        self.session_named(id, now)
+            .or_else(|| named(&self.offline_sessions(now), &[], id).cloned())
     }
 
     /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).
@@ -1236,6 +1450,10 @@ impl Registry {
             | Command::RemoveFinished { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
+        let removes = match &command {
+            Command::Stop { .. } => None,
+            _ => ends.clone(),
+        };
         e.queue.push_back(QueuedCommand {
             id: id.clone(),
             command,
@@ -1249,9 +1467,19 @@ impl Registry {
                 tx,
                 starts,
                 ends,
+                removes,
             },
         );
         Ok((id, rx))
+    }
+
+    /// The session the command `id` removes from `machine`, which nobody has answered yet. `None`
+    /// for one a move handed to another machine: only its old copy goes.
+    pub fn removing(&self, machine: &str, id: &str) -> Option<String> {
+        let p = self.pending.get(id).filter(|p| p.machine == machine)?;
+        let session = p.removes.as_ref()?;
+        let holder = self.moves.get(session).and_then(|m| m.holder.as_deref());
+        holder.is_none_or(|h| h == machine).then(|| session.clone())
     }
 
     /// Deliver an agent's result; false when the command is unknown, already answered or
@@ -1998,6 +2226,169 @@ mod tests {
         assert!(tagged.contains(r#""automated":{}"#), "{tagged}");
         r.set_automated("s1", None);
         assert_eq!(*r.snapshot_json(t0), *before);
+    }
+
+    fn wait(shell_id: &str, since: u64) -> ShellWait {
+        ShellWait {
+            shell_id: shell_id.into(),
+            what: format!("Look at {shell_id}"),
+            since,
+            ..Default::default()
+        }
+    }
+
+    /// `s1` on `a`, with these shells waiting.
+    fn waiting(shells: Vec<ShellWait>) -> MachineReport {
+        let mut rep = report(&["s1"]);
+        rep.sessions[0].shell_waits = shells;
+        rep
+    }
+
+    fn flag(r: &Registry, now: Instant) -> Option<NeedsYou> {
+        r.snapshot(now).sessions[0].info.needs_you.clone()
+    }
+
+    #[test]
+    fn a_shell_wait_is_listed_and_goes_when_the_report_drops_it() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        // The oldest shows, whatever the order.
+        r.report("a", waiting(vec![wait("b2", 20), wait("b1", 10)]), t0);
+        let first = NeedsYou {
+            what: "Look at b1".into(),
+            blocked: false,
+            source: FlagSource::Shell,
+            shell_id: Some("b1".into()),
+            since: 10,
+            ..Default::default()
+        };
+        assert_eq!(flag(&r, t0), Some(first.clone()));
+        let json = r.snapshot_json(t0);
+        assert!(!json.contains("shell_waits"), "{json}");
+        let late = t0 + Duration::from_secs(16);
+        let off = r.snapshot(late).offline_sessions[0].info.clone();
+        assert_eq!((off.needs_you, off.shell_waits), (Some(first), vec![]));
+        r.report("a", waiting(vec![wait("b2", 20)]), t0);
+        assert_eq!(flag(&r, t0).unwrap().shell_id.as_deref(), Some("b2"));
+        r.report("a", waiting(vec![]), t0);
+        assert_eq!(flag(&r, t0), None);
+        assert!(!r.snapshot_json(t0).contains("needs_you"));
+    }
+
+    #[test]
+    fn a_shell_wait_blocks_when_it_is_the_only_work_and_says_so_in_one_line() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let blank = ShellWait {
+            what: " \n".into(),
+            ..wait("b0", 1)
+        };
+        let alone = ShellWait {
+            what: format!("Look\n at {}", "x".repeat(200)),
+            only_work: true,
+            ..wait("b1", 10)
+        };
+        r.report("a", waiting(vec![blank, alone]), t0);
+        let f = flag(&r, t0).unwrap();
+        assert!(f.blocked);
+        assert!(f.what.starts_with("Look at"), "{}", f.what);
+        assert!(f.what.chars().count() <= 120);
+    }
+
+    #[test]
+    fn the_agents_flag_shows_before_a_shells() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        r.report("a", waiting(vec![wait("b1", 10)]), t0);
+        let own = NeedsYou {
+            what: "Add the key".into(),
+            source: FlagSource::Agent,
+            since: 50,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(own.clone()));
+        assert_eq!(flag(&r, t0), Some(own));
+        r.set_needs_you("s1", None);
+        assert_eq!(flag(&r, t0).unwrap().source, FlagSource::Shell);
+    }
+
+    #[test]
+    fn the_agents_flag_blocks_once_only_a_shell_runs() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let own = NeedsYou {
+            what: "Add the key".into(),
+            source: FlagSource::Agent,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(own.clone()));
+        let alone = ShellWait {
+            only_work: true,
+            ..wait("b1", 10)
+        };
+        for (only_shell, waits, blocks) in [
+            (false, vec![], false),
+            (false, vec![wait("b1", 10)], false),
+            (false, vec![wait("b0", 5), alone.clone()], true),
+            // It is no wait on the owner, or nobody knows yet.
+            (true, vec![], true),
+        ] {
+            let mut rep = waiting(waits);
+            rep.sessions[0].only_shell = only_shell;
+            r.report("a", rep, t0);
+            let f = flag(&r, t0).unwrap();
+            assert_eq!((f.source, f.blocked), (FlagSource::Agent, blocks));
+            assert!(!r.snapshot_json(t0).contains("only_shell"));
+        }
+        // The owner dismissed the shell's: it is still all that runs.
+        r.dismiss_shell("s1", "b1");
+        r.report("a", waiting(vec![alone]), t0);
+        assert!(flag(&r, t0).unwrap().blocked);
+        // Without a flag it says nothing.
+        r.set_needs_you("s1", None);
+        assert_eq!(flag(&r, t0), None);
+        assert!(!r.needs_you("s1").is_some_and(|f| f.blocked), "not kept");
+    }
+
+    fn over(w: ShellWait) -> ShellWait {
+        ShellWait { ended: true, ..w }
+    }
+
+    #[test]
+    fn an_ended_shell_s_flag_stays_but_does_not_come_up() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let shown = |r: &Registry| flag(r, t0).map(|f| (f.shell_id.unwrap_or_default(), f.ended));
+        let b1 = |ended| Some(("b1".to_owned(), ended));
+        // It ended before it was ever listed.
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(shown(&r), None);
+        // Started again, ended, and again: one flag all along.
+        for ended in [false, true, true, false, true] {
+            let w = wait("b1", 10);
+            let w = if ended { over(w) } else { w };
+            r.report("a", waiting(vec![w, over(wait("b0", 5))]), t0);
+            assert_eq!(shown(&r), b1(ended));
+        }
+        // Behind the agent's it stood there unseen, and ended so.
+        r.set_needs_you("s1", Some(NeedsYou::default()));
+        r.report("a", waiting(vec![wait("b1", 10)]), t0);
+        r.set_needs_you("s1", None);
+        assert_eq!(shown(&r), b1(false), "it still runs");
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(shown(&r), None);
+    }
+
+    #[test]
+    fn what_an_agent_reports_as_needs_you_is_ignored() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let mut rep = report(&["s1"]);
+        rep.sessions[0].needs_you = Some(NeedsYou::default());
+        r.report("a", rep, t0);
+        assert_eq!(flag(&r, t0), None);
+        let late = t0 + Duration::from_secs(16);
+        assert_eq!(r.snapshot(late).offline_sessions[0].info.needs_you, None);
     }
 
     #[test]

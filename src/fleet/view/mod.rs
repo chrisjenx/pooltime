@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod coalesce;
 mod ending;
 pub mod escapes;
+mod flags;
 pub mod input;
 pub mod links;
 mod machines;
@@ -78,6 +79,13 @@ enum Msg {
     Failed {
         session_id: String,
         text: String,
+    },
+    /// The server has the dismissal of this session's flag that began at `since`; `error` says
+    /// why it was refused.
+    Dismissed {
+        session_id: String,
+        since: Option<u64>,
+        error: Option<String>,
     },
     Done {
         text: String,
@@ -422,8 +430,8 @@ fn is_input(ev: &Event) -> bool {
     }
 }
 
-/// The view until it is quit, or its terminal fails: either way what the owner answered and is
-/// still held goes now, and what the server did not confirm is in the [`End`].
+/// The view until it is quit, or its terminal fails: either way what the owner answered or
+/// dismissed and is still held goes now, and what the server did not confirm is in the [`End`].
 fn ui_loop(
     mut app: App,
     client: Client,
@@ -432,19 +440,20 @@ fn ui_loop(
     rx: Receiver<Msg>,
 ) -> (End, anyhow::Result<()>) {
     let mut places = coalesce::Coalescer::default();
-    // The owner's answers on their way: the end waits for them.
+    // The owner's answers and dismissed flags on their way: the end waits for them.
     let mut answers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let res = ui_turns(&mut app, &client, &rt, &tx, &rx, &mut places, &mut answers);
     let now = Instant::now();
-    // Reorders still waiting for the keys to stop go now, as do answers still held, and both
-    // get a moment to land.
+    // Reorders still waiting for the keys to stop go now, as do answers and dismissals still
+    // held, and all get a moment to land.
     let mut sends: Vec<_> = places
         .flush()
         .into_iter()
         .map(|s| send_place(&rt, &client, &tx, s))
         .collect();
     sends.append(&mut answers);
-    for a in app.assistant_flush(now) {
+    app.flags_quit();
+    for a in app.held_due(now, true) {
         sends.extend(send_answer(&rt, &client, &tx, a));
     }
     if !sends.is_empty() {
@@ -460,7 +469,7 @@ fn ui_loop(
     drain(&mut app, &mut places, &rx, now);
     let end = End {
         place: app.place.clone(),
-        unsent: app.assistant_unsent(),
+        unsent: [app.assistant_unsent(), app.flags_unsent()].concat(),
         seen: app.assistant.seen.then(now_ms),
     };
     (end, res)
@@ -670,6 +679,7 @@ fn ui_turns(
                     c.set_automated(&id, on).await
                 });
             }
+            a @ Action::DismissFlag(_) => answers.extend(send_answer(rt, client, tx, a)),
             Action::Respawn(s) => {
                 let (c, tx) = (client.clone(), tx.clone());
                 rt.spawn(async move {
@@ -897,13 +907,8 @@ fn ui_turns(
             app.hold_place(send.session_id(), now);
             send_place(rt, client, tx, send);
         }
-        // Answers whose hold is over; opening a session leaves the page, so all of them then.
-        let due = if attach.is_some() {
-            app.assistant_flush(now)
-        } else {
-            app.assistant_tick(now)
-        };
-        for a in due {
+        // What was held long enough; opening a session leaves the page, so all of it then.
+        for a in app.held_due(now, attach.is_some()) {
             answers.extend(send_answer(rt, client, tx, a));
         }
         answers.retain(|h| !h.is_finished());
@@ -938,15 +943,15 @@ fn refuse_offline(action: Action) -> Result<Action, String> {
 }
 
 /// How the view ended: where new sessions go, when the assistant was last looked at, and a line
-/// for each answer of the owner's that the server did not confirm.
+/// for each answer and dismissal of the owner's that the server did not confirm.
 struct End {
     place: Option<String>,
     seen: Option<u64>,
     unsent: Vec<String>,
 }
 
-/// Send one of the owner's answers (or more words for an answered session), or ask what became
-/// of one; what comes of it is a message. `None` for any other action.
+/// Send one of the owner's answers (or more words for an answered session), ask what became of
+/// one, or dismiss a flag; what comes of it is a message. `None` for any other action.
 fn send_answer(
     rt: &tokio::runtime::Handle,
     client: &Client,
@@ -985,6 +990,22 @@ fn send_answer(
             let item = c.assistant_item(id).await.ok();
             let _ = tx.send(settled(id, item.as_ref(), &text));
         }),
+        Action::DismissFlag(s) => {
+            let id = s.info.session_id.clone();
+            let since = s.info.needs_you.as_ref().map(|f| f.since);
+            rt.spawn(async move {
+                let error = match c.dismiss_flag(&id, since).await {
+                    Ok((_, r)) if r.ok => None,
+                    Ok((m, r)) => Some(r.error.unwrap_or_else(|| format!("{m} refused it"))),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                let _ = tx.send(Msg::Dismissed {
+                    session_id: id,
+                    since,
+                    error,
+                });
+            })
+        }
         _ => return None,
     })
 }
@@ -1172,7 +1193,7 @@ fn spawn_change(
     what: &'static str,
     done: Option<String>,
     call: impl std::future::Future<Output = anyhow::Result<(String, CommandResult)>> + Send + 'static,
-) {
+) -> tokio::task::JoinHandle<()> {
     let tx = tx.clone();
     rt.spawn(async move {
         let r = call.await;
@@ -1188,7 +1209,7 @@ fn spawn_change(
             ok => ok,
         };
         let _ = tx.send(msg);
-    });
+    })
 }
 
 /// Read what Assistant mode and the list header need: the overview, and the projects when
@@ -1386,6 +1407,11 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 app.change_failed(&session_id);
                 app.set_status(text, true, now);
             }
+            Msg::Dismissed {
+                session_id,
+                since,
+                error,
+            } => app.dismiss_answered(&session_id, since, error, now),
             Msg::Done { text, error, open } => {
                 app.set_status(text, error, now);
                 match open {

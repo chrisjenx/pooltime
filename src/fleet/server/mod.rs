@@ -7,6 +7,7 @@ pub mod automated;
 pub mod local_pool;
 pub mod mcp;
 pub mod moves;
+pub mod needs_you;
 pub mod peers;
 pub mod pin_order;
 pub mod placement;
@@ -381,6 +382,9 @@ pub struct FleetState {
     pub weight_store: Option<weights::WeightStore>,
     /// The tags of automated sessions; `None` without a `fleet.db` (kept in memory only).
     automated: Option<automated::AutomatedStore>,
+    /// The flags of sessions that need the owner; `None` without a `fleet.db` (kept in memory
+    /// only). Its lock is held over every change of one.
+    needs_you: Mutex<Option<needs_you::NeedsYouStore>>,
     /// The order of pinned sessions; `None` without a `fleet.db` (kept in memory only). Its lock
     /// is held over every change of the order.
     pins: Mutex<Option<pin_order::PinOrderStore>>,
@@ -501,6 +505,25 @@ impl FleetState {
                 })
                 .ok()
         });
+        let needs_you = settings.fleet_db.as_deref().and_then(|db| {
+            needs_you::NeedsYouStore::open(db)
+                .and_then(|store| {
+                    for (id, flag) in store.all()? {
+                        registry.set_needs_you(&id, Some(flag));
+                    }
+                    for (id, shell) in store.dismissed()? {
+                        registry.dismiss_shell(&id, &shell);
+                    }
+                    for (id, flag) in store.told()? {
+                        registry.tell_flags(&id, &[flag]);
+                    }
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "needs-you flags won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
         let pins = settings.fleet_db.as_deref().and_then(|db| {
             pin_order::PinOrderStore::open(db)
                 .and_then(|store| {
@@ -574,6 +597,7 @@ impl FleetState {
             weights_file: Mutex::new(weights_file),
             weight_store,
             automated,
+            needs_you: Mutex::new(needs_you),
             pins: Mutex::new(pins),
             owned: Mutex::new(owned),
             sampled: Default::default(),
@@ -1142,6 +1166,28 @@ impl FleetState {
                 Err(CallError::Timeout)
             }
         }
+    }
+
+    /// Take `machine`'s answer to the queued command `id`; false when nobody waits for it. A new
+    /// session in it is listed at once (or a stopped one's early row goes): that wakes the views.
+    /// A removed session's needs-you flag goes, before whoever asked hears of it.
+    pub fn complete(&self, machine: &str, id: &str, result: CommandResult) -> bool {
+        let removed = self.registry().removing(machine, id);
+        if let Some(session_id) = removed.filter(|_| result.ok) {
+            if let Err(e) = self.forget_flag(&session_id) {
+                tracing::warn!("a removed session's needs-you flag: {e:#}");
+            }
+        }
+        let (done, changed) = {
+            let mut reg = self.registry();
+            let before = reg.version();
+            let done = reg.complete(machine, id, result, Instant::now());
+            (done, reg.version() != before)
+        };
+        if done && changed {
+            self.bump();
+        }
+        done
     }
 
     /// The Claude Code profile ids `machine` last reported serving.

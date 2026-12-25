@@ -30,6 +30,7 @@ pub mod resources;
 pub mod runner;
 pub mod secrets_login;
 pub mod share;
+pub mod shell_waits;
 pub mod status_cache;
 pub mod stuck;
 pub mod summarise;

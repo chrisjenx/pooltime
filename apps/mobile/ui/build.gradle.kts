@@ -73,6 +73,8 @@ kotlin {
             implementation(libs.androidx.compose.ui.test.manifest)
             // An in-memory database for the drafts behind the new-session form.
             implementation(libs.sqldelight.jvm)
+            // A fleet server that answers in the test, for the whole app (FakeServer).
+            implementation(libs.ktor.client.mock)
         }
         androidMain.dependencies {
             implementation(libs.androidx.activity.compose)

@@ -179,7 +179,7 @@ pub fn page_at(
 
 /// When the row `line` was written, without reading all of it: a quoted `timestamp` in a message
 /// has its quotes escaped, one inside a tool's result does no harm (the row is read after).
-fn written_at(line: &[u8]) -> Option<u64> {
+pub(super) fn written_at(line: &[u8]) -> Option<u64> {
     const KEY: &[u8] = b"\"timestamp\":\"";
     let mut times = memchr::memmem::find_iter(line, KEY).filter_map(|i| {
         let rest = &line[i + KEY.len()..];

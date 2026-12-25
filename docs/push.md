@@ -1,7 +1,7 @@
 # Push notifications with your own Firebase project
 
-The phone app can be told "a session needs your input" (or "a session finished") while it is
-closed. Your fleet server sends these pushes through **Firebase Cloud Messaging (FCM)** with **your
+The phone app can be told "a session needs your input" (or that one needs you to do something, has
+news for you, or finished) while it is closed. Your fleet server sends these pushes through **Firebase Cloud Messaging (FCM)** with **your
 own** Firebase project: there are no shared keys and no pooltime relay. Without this setup
 everything else works; the app then notices waiting sessions only while it is open.
 
@@ -91,7 +91,8 @@ In the fleet server's `config.toml` (`~/.pooltime/config.toml`, or `$POOLTIME_HO
 enabled = true
 service_account = "~/.pooltime/firebase-service-account.json"
 events = ["needs_input", "finished"]   # or just ["needs_input"]
-include_names = false                  # true: the session's name as the title instead of "pooltime"
+include_names = false                  # true: the session's name as the title instead of "pooltime",
+                                       # and what it needs you for or tells you in the text
 min_interval = "60s"
 idle_after = "5m"                      # hold pushes while you are at a pooltime view; "0s": never
 
@@ -140,7 +141,54 @@ Troubleshooting:
 | Revoked a phone | `pooltime server revoke phone` also drops its push tokens |
 | Settings says the server is "too old for remote push" | upgrade pooltime on the fleet server |
 | The server log says FCM answered 404 | `project_id` in the service account does not match the Firebase project; no tokens are dropped |
-| A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) pushes are dropped, not queued |
+| A burst of sessions waited but fewer pushes came | while FCM asks the server to back off (429/5xx) pushes are dropped, not queued (flags and news wait) |
+| `PushNotification` says "Mobile push not sent", and nothing comes | the session needs an up-to-date pooltime plugin, with an up-to-date pooltime on its machine and the server, and the fleet must list it: `claude` in a terminal and `claude -p` runs are not listed |
+
+## Flags and news
+
+Two pushes come from sessions that go on working. Both follow the **Needs you** setting and
+`needs_input` in `events`, and neither comes from an automated session.
+
+**A flag** says what only you can do: "Needs you: Plug in your iPhone" (without `include_names`: "A session
+needs you"). The session's agent raises it, or a script of its that waits for you does
+([fleet.md](fleet.md#sessions-that-need-you-while-they-work)).
+
+- It is pushed once, and after a restart of the fleet server if it had not gone by then. While the session has
+  other work there are no reminders.
+- Reminders ("Still needs you: Plug in your iPhone", or "A session still needs you") come once the session can
+  only wait for you. With its agent's flag that is when it says it is blocked, when its turn is over and nothing
+  runs, when one background shell is all that runs (whatever that does), or when it stopped mid-turn and has
+  been silent for 90 seconds. With a script's flag it is when nothing runs but scripts that wait for you.
+- There are at most three per flag, counted from when it first came to that. If the session works now and then
+  (to start its script over, say), the count goes on and one that falls due meanwhile comes after. Several due
+  meanwhile are one, and the next comes an interval later. After a question you answered, they count afresh.
+- `min_interval`, a device's limit and an FCM backoff delay it and never drop it. A send that fails is
+  tried again after a minute, then at longer and longer intervals, up to 15 minutes, while the flag stands.
+- A flag that is settled or dismissed takes its notification with it, and one gone before its push went is
+  not pushed. If the session also asks a question, that notification stays.
+- A session that already waits for you when it raises a flag pushes no second time, once you were told of
+  the question.
+- An agent and its script often ask for the same thing. In the same words it is one flag. In other words, when
+  the agent's flag is settled, replaced or dismissed, that of a script behind it is pushed only if the script
+  runs 2 minutes later, also when it had just ended and was started again, and you were not told of it before.
+  If you dismissed the agent's, one whose script had ended goes with it for good.
+- No "finished" comes from a session while its flag stands. A script's that has ended keeps none back.
+
+**News** is what an agent tells you with Claude Code's `PushNotification` tool: "The build is on the test
+phone" (without `include_names`: "A session has news for you"). It raises no flag and gets no reminders. The
+pooltime plugin hands it over with a hook, and the agent is told that pooltime delivers it, as Claude
+Code's own answer says "Mobile push not sent" unless Remote Control is on. Only sessions the fleet lists can
+send it.
+
+- It takes the place of the session's notification on the phone. At most 200 characters are kept.
+- While you are at a view it waits, and it is dropped once you use a view after it came: read it in the
+  session then. A question asked meanwhile drops it too. `min_interval` and the limits only delay it. If the
+  send fails for any other reason it is not tried again.
+- A finish within 10 minutes after it is left out on a phone that still shows the news: it would replace what you
+  should read. A phone where the news was replaced or removed, or never came, gets the finish.
+
+`min_interval` counts per phone and session. A flag or news within it waits. A question or finish
+that repeats within it is dropped.
 
 ## While you are at a view: quiet
 
@@ -155,11 +203,11 @@ window starts that cool-off at once, and a view that stops reporting (lid closed
 out on it too.
 
 - While active, nothing is pushed and reminders wait. Once you have been away `idle_after`, the
-  server catches up: one push for each session that still needs input (never dropped, only
+  server catches up: one push for each session that still needs input or has a flag up (never dropped, only
   delayed; one past a device's limit goes on a later tick; one whose machine is offline waits
   for it to come back, for up to an hour), each assistant item still open (even for a session
   that finished), and each finish or "Moved to" you did
-  not see at a view (no input there since). A session you answered meanwhile gets nothing. Only
+  not see at a view (no input there since), and news in the same way. A session you answered meanwhile gets nothing. Only
   the first push of a catch-up sounds. A wait's reminders count from the catch-up.
 - `pooltime server push-test` is never held. Views older than this feature report nothing: pushes
   go at once, as before (as they do right after a server restart, which forgets presence).
@@ -167,26 +215,31 @@ out on it too.
 
 ## One notification per session
 
-Every push for a session replaces the one before it (needs input, reminder and finished share one
+Every push for a session replaces the one before it (needs input, flag, news, reminder and finished share one
 entry), and the shade groups them in one stack (one per profile when the title names sessions).
-When a session no longer needs input (answered anywhere) or is gone, the server sends the phone a
+When a session no longer needs input (answered anywhere) and has no flag up, or is gone, the server sends the phone a
 silent message that removes its notification (an assistant item's "Needs you" goes when the item
 is closed or the session is gone); when you come to a view it removes the "finished" ones, which
-the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. The Android app from this change draws these notifications itself
+the view shows. A removal held back by an FCM backoff or a failure is tried again on a later tick. A server
+restart forgets what the phones show: what was up before it goes when you open the app or tap it. The Android app from this change draws these notifications itself
 (it registers `draws` and `clears`): grouped with a summary, the profile under the title. On
 iOS the removal is a background push, which iOS may delay or drop when the phone is low on power
 or the app has not run lately: best effort. Older apps get the notifications as before and no
 removals.
 
 What a push contains: the title "pooltime" and the body "A session needs your input" / "A
-session finished" / "A session still needs your input"; with `include_names` the title is the
+session finished" / "A session still needs your input" / "A session needs you" / "A session still needs
+you" / "A session has news for you"; with `include_names` the title is the
 session's name (at most 60 characters) and the body what happened ("Needs your input", "Still
-needs your input", "Finished", "Needs you"). On the phone it also carries data `{session, event,
+needs your input", "Finished", "Needs you", "Needs you: Plug in your iPhone", "Still needs you: Plug in
+your iPhone", or the news itself). On the phone it also carries data `{session, event,
 url, group}`. With `include_names`, when the fleet's sessions span more than one Claude Code
 profile ([fleet.md](fleet.md#profiles)), each notification shows the session's profile label (an
 iOS subtitle, the Android app's sub-text; older Android apps show "Work · fix-login needs your
 input") and the profile is the group; generic wording never names it, and the group is then
-`pooltime`. Never transcript, question or file text.
+`pooltime`. **With `include_names` your lock screen can show words an agent wrote**: what a flag asks for (up to
+120 characters) and the message of a `PushNotification` (up to 200). For a script's flag they
+are the shell check's. Without it, never. Question, transcript and file text is never in a push.
 
 What else talks to Firebase: only messaging. The Android app turns off Firebase Analytics, FCM
 auto-init (no token is created until the app is joined with notifications on) and the BigQuery

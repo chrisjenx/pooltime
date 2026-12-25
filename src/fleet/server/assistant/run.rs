@@ -12851,6 +12851,58 @@ mod tests {
         assert_eq!(overall(&state, "default").unwrap().0, "The cart is built.");
     }
 
+    /// Raise the agent's flag of `s1`, or settle it.
+    fn flag(state: &FleetState, blocked: Option<bool>) {
+        let flag = blocked.map(|blocked| crate::fleet::proto::NeedsYou {
+            what: "Plug in your iPhone".into(),
+            blocked,
+            since: 1,
+            ..Default::default()
+        });
+        state.registry().set_needs_you("s1", flag);
+    }
+
+    #[tokio::test]
+    async fn a_flag_is_no_reason_to_write_again_and_drops_a_denial() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let f = fake(
+            &state,
+            "m1",
+            standing_agent("Nothing needs you. The cart is built."),
+        );
+        let mut sup = Supervisor::new(a(&state).clone());
+        report_shop(&state, vec![working("s1", "default", "o/shop")]);
+        flag(&state, Some(false));
+        run(&mut sup, &state).await;
+        until(&mut sup, &state, 2).await;
+        assert_eq!(summaries(&f)[0].2.sessions[0].state, "working");
+        assert_eq!(overall(&state, "default").unwrap().0, "The cart is built.");
+        // It comes to block its session, then it is settled: the lines still hold.
+        for blocked in [Some(true), None] {
+            flag(&state, blocked);
+            run(&mut sup, &state).await;
+            assert!(!overall(&state, "default").unwrap().1, "{blocked:?}");
+        }
+        until(&mut sup, &state, 90).await;
+        assert_eq!(summaries(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_its_flag_blocks_is_told_as_waiting() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let f = fake(&state, "m1", standing_agent("The cart is built."));
+        let mut sup = Supervisor::new(a(&state).clone());
+        report_shop(&state, vec![working("s1", "default", "o/shop")]);
+        flag(&state, Some(true));
+        run(&mut sup, &state).await;
+        until(&mut sup, &state, 2).await;
+        assert_eq!(summaries(&f)[0].2.sessions[0].state, "waiting");
+    }
+
     #[tokio::test]
     async fn a_session_that_stops_working_dates_the_lines() {
         let d = tempfile::tempdir().unwrap();

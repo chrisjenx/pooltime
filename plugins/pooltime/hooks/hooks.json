@@ -1,5 +1,5 @@
 {
-  "description": "Marks the iOS simulators a session boots as its own, so that pooltime can show whose they are and shut down forgotten ones; and lets pooltime answer each question of an open question dialog, which stays usable meanwhile.",
+  "description": "Marks the iOS simulators a session boots as its own, so that pooltime can show whose they are and shut down forgotten ones. Lets pooltime answer each question of an open question dialog, which stays usable meanwhile. Hands what Claude tells you with PushNotification to pooltime, which sends it to your phone.",
   "hooks": {
     "SessionStart": [
       {
@@ -32,6 +32,18 @@
             "type": "command",
             "command": "for p in \"$(command -v pooltime)\" \"$HOME/.local/bin/pooltime\" /opt/homebrew/bin/pooltime /usr/local/bin/pooltime /home/linuxbrew/.linuxbrew/bin/pooltime \"$HOME/.cargo/bin/pooltime\"; do [ -x \"$p\" ] && { \"$p\" agent dialog-hook 2>/dev/null; break; }; done; exit 0",
             "timeout": 604800
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "PushNotification",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v pooltime >/dev/null 2>&1 && pooltime agent notify-hook 2>/dev/null; exit 0",
+            "timeout": 10
           }
         ]
       }

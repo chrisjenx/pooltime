@@ -676,13 +676,92 @@ agent reads more than that state and reports an `activity` with each session:
 
 A session waiting for an answer (blocked, or working with Claude Code's status `waiting` or
 tempo `blocked`) lists under Needs input whatever else is pending, the same rule as the "needs
-input" push. Failed and stopped keep their state. A done session whose live process still has a
+input" push. So does one with a flag up, also while it works
+([Sessions that need you while they work](#sessions-that-need-you-while-they-work)). Failed and stopped keep their state. A done session whose live process still has a
 wake-up pending lists under Scheduled too, and its finishing sends no "finished" push, so each
 cron cycle stays quiet. Wake-up times are the agent machine's local time. Idle and scheduled
 rows show how long ago the session last wrote to its transcript, and placement does not count
 them as load. Agents that report no activity (older ones) are grouped by state as before.
 `s:idle` and `s:scheduled` in the find box filter on the new groups; `s:working` matches only
 the Working group. The phone app groups and counts sessions the same way.
+
+### Sessions that need you while they work
+
+A session can need something only you can do while it carries on with other work: plug in a phone, add
+a key, approve a sign-in, look at a mock. It then has a **flag** up, and lists under Needs input with
+what you have to do in place of its summary:
+
+```
+  Needs input
+❯ ✶ device tests   Plug in your iPhone · still working                                    laptop   2m
+  ✻ push setup     Add the APNs key to Bitwarden                                          laptop   7s
+```
+
+`still working` and a moving glyph mean that it has other work; without them it waits for you. The age is
+the flag's. The header counts flagged sessions as awaiting input. A pinned session stays under
+Pinned and says `needs you: …` in amber there. The peek (`Space`) has the whole line, then
+the session's own summary, and says `read from a waiting script` when the flag comes from the shell check
+(below).
+
+**What you do.** Do what it asks. The session settles the flag, or the waiting script ends, and the row
+goes back to its group by itself. If it stays, or was wrong, press `Opt+D`. The row reads `dismissed · opt+d to
+take it back` for 5 seconds, then the dismissal is sent. Quitting or opening the session sends it
+at once. The session isn't told: reply to it for that. Dismissing doesn't answer a question the session also
+asks, and works while its machine is offline. The
+[phone app](mobile.md#sessions-that-need-you) has the same flags, and on the Assistant's pages they are
+[to-dos](#in-pooltime-view).
+
+The phone gets one push for a new flag, and up to three reminders, only while the session has nothing else to do
+([push.md](push.md#flags-and-news)).
+
+A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
+dismissed flag again. A shell's stays away for that shell. When the agent's is settled, replaced or dismissed,
+that of a shell running behind it shows once no other covers it. The two often say the same in other words, so it is
+pushed only if the shell runs 2 minutes later. One whose shell has just ended shows if it is started again, unless
+you dismissed the agent's: then it goes with that. So does one in the same words as the flag you dismissed. An agent's flag follows a
+session that moves. The fleet server
+keeps the agents' flags, which shells you dismissed and which flags you were told of in `fleet.db`, so a restart
+loses none of them and pushes each flag once.
+
+**Raised by the agent.** Sessions have a tool for it, on the `pooltime-fleet` MCP server
+([the others](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-fleet_remove)):
+`fleet_needs_you { session, what, blocked, settled }`. The fleet rule tells them to call it before they
+wait for you.
+
+- `session`: its id (`$CLAUDE_CODE_SESSION_ID`), job id or exact name.
+- `what`: what you have to do, on one line that starts with a verb. Up to 120 characters are kept.
+- `blocked: true`: it can do nothing else until then.
+- `settled: true`: it is done, or no longer needed. Takes the agent's flag down.
+
+A new `what` replaces the one before. A session tagged [automated](#automated-sessions-fleet_tag) can't
+raise a flag, and its shells aren't checked. Nor can one the fleet doesn't list: `claude` in a terminal, or a
+`claude -p` run.
+
+**Raised by a waiting shell.** An agent may start a script that waits for you and never say so. The agent
+on the machine looks at each background shell that has run for 10 minutes and asks a small model (Haiku), once,
+whether it waits for something only you can do. Only a sure yes raises a flag. A wait on CI, a build, a
+deploy, a server, a tunnel, a timer or another session is a no.
+
+- **It runs** as `claude -p` in the session's own profile, with no tools, one check at a time. It counts in the pool's
+  usage, also with the Assistant off. A check that fails is tried twice more, 5 minutes apart.
+- **The model reads** the shell's command and its description, the start of the script it runs (8 KB), and what the
+  session said last (4 KB).
+- **Masked** first: in the command and the script, values given to names like `API_KEY` or `password`, `Authorization` and
+  other key headers, and sign-ins in URLs; in all of them, what looks like a key or token. Masking goes by form, so
+  an unusual one can get through. The text goes where the session's own requests go.
+- **Never read:** any file that isn't a script, a script outside the session's folders, hidden files, `.env`
+  and other settings files, files the command only sources (`. ./env.sh`), and files named after keys, tokens or passwords. One
+  named after waiting for such a thing (`wait-for-key.sh`) is read. Nothing is read in Desktop, Documents
+  or Downloads.
+- **Logs** say only that a check ran and what came of it. The answers are kept in `~/.pooltime/fleet/shell-waits.json`,
+  without the commands.
+- **When the shell ends**, a flag of its that showed stays up to 2 minutes, and pushes nothing. The same command
+  started again in that time is the same wait: no second check, no second push, and no flag if you dismissed it.
+
+**API:** each session in the snapshot has `needs_you`: `{what, blocked, source, shell_id, since}`, with `source`
+`agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
+`{"dismiss": true}` (view token) dismisses the flag that shows. Add `"since": <the flag's>` to name it: when
+another flag shows by then, or none, nothing changes and the answer is still 200.
 
 ### Keys
 
@@ -712,6 +791,7 @@ the Working group. The phone app groups and counts sessions the same way.
 | `Ctrl+R` | rename |
 | `Ctrl+T` | pin or unpin |
 | `Alt+A` | mark the session automated, or yours again |
+| `Opt+D` | dismiss what a session [needs you for](#sessions-that-need-you-while-they-work); again within 5 s to take that back |
 | `Ctrl+L` | respawn the session on its machine's installed Claude Code ([Sessions on an older Claude Code](#sessions-on-an-older-claude-code)) |
 | `Ctrl+F` | find: words match name or summary; `s:<state>` and `n:<name>` narrow it |
 | `Esc` | close what is open; on typed text press it twice to clear (`Ctrl+Y` brings it back); with nothing open, quit |
@@ -2134,7 +2214,7 @@ The Claude Code compat CI job runs them too, against the latest Claude Code.
 ## Push notifications
 
 The fleet server can send a push notification to the phone app when a session starts needing
-input or finishes, even while the app is closed. It is off by default. Pushes go through Firebase
+input, says it needs you or finishes, even while the app is closed. It is off by default. Pushes go through Firebase
 Cloud Messaging (FCM): each owner uses their own Firebase project and service account, so no
 pooltime relay sees anything. [docs/push.md](push.md) walks through creating the project and the
 app side.
@@ -2161,9 +2241,9 @@ sender_id = "123456789012"
 |---|---|---|
 | `enabled` | `false` | send pushes |
 | `service_account` | (none) | path of the Firebase service account JSON. Its contents are never logged; the project id and token URL come from it |
-| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
-| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). Never transcript or question text |
-| `min_interval` | `60s` | at most one push per device, session and event this often |
+| `events` | `["needs_input", "finished"]` | `needs_input`: a session became blocked (or Claude Code says it is waiting), put a [flag](#sessions-that-need-you-while-they-work) up, or has news for you (`PushNotification`). `finished`: a working session ended done or failed. `held`: the assistant holds an item for you in a session at `safe` or `autopilot` (a held item also pushes when only `needs_input` is on; for those sessions it replaces the generic `needs_input` push, which waits while the assistant may still answer and goes late if the assistant lets go of the stall without holding or replying, or if its deadline, `grace` plus a minute after the stall was first suspected, passes with no judge running; a server restart inside that window can lose a held-back generic push) |
+| `include_names` | `false` | off: lock-screen-safe wording ("A session needs your input", "A session finished"). On: the session name as the title (at most 60 characters) and what happened as the body ("Needs your input"), with the session's profile label as subtitle and group when the fleet's sessions span more than one profile (apps that draw nothing themselves show "Work · fix-login needs your input"). A flag's words ("Needs you: Plug in your iPhone") and the message of a `PushNotification` are then shown too, so they can be on the lock screen. Never question or file text |
+| `min_interval` | `60s` | at most one push per device, session and event this often. A repeated question or finish within it is dropped; a flag or news waits until it has passed |
 | `idle_after` | `5m` | pushes wait while you are at a pooltime view (a key or mouse input less than this long ago) and go, what still matters, once you have been away this long. `"0s"`: never held ([push.md](push.md)) |
 | `android` | (none) | `app_id`, `api_key`, `project_id`, `sender_id` of the Firebase Android app, served to views |
 
@@ -2181,7 +2261,8 @@ and event per `min_interval`, and at most 20 in any 10 minutes. A push tapped on
 says a device token is unregistered or invalid, the server forgets it. Any other 404 is taken as
 a configuration error (wrong `project_id` or endpoint): it is logged once and no token is dropped.
 A 429 or 5xx answer pauses sending (for `Retry-After`, else an exponential backoff up to 10
-minutes); transitions that happen during the pause are dropped, not queued. The server warns when
+minutes); transitions that happen during the pause are dropped, not queued, but for flags and news, which wait
+([push.md](push.md#flags-and-news)). The server warns when
 the service account file is readable by group or others. Logs show only counts
 and outcomes, never device tokens.
 
@@ -2191,7 +2272,7 @@ system settings:
 
 | Category | `data.event` | Android channel, FCM priority | iOS |
 |---|---|---|---|
-| Needs you | `needs_input`, `held` | `waiting`, high | `active`, sound |
+| Needs you | `needs_input` (a question or a flag), `held`, `news` | `waiting`, high | `active`, sound |
 | Reminders | `reminder` | `reminders`, high | `active`, sound |
 | Finished | `finished` | `finished` (low, silent), normal | `passive`, silent |
 | System | `test` | `system`, normal | `active`, sound |
@@ -2202,7 +2283,7 @@ One notification per session: whatever its category, a push replaces the session
 than one profile, else `pooltime`); tests and errors stack under `system`. An app that registers
 `draws` (Android) gets data-only messages (`data`: `event`, `session`, `url`, `title`, `body`,
 `profile`, `category`, `channel`, `group`, `silent`) and draws them itself; one that registers
-`clears` gets silent `{event: "clear", session}` messages when a session stops needing input or
+`clears` gets silent `{event: "clear", session}` messages when a session stops needing input, its flag goes, or it
 is gone, and `{event: "clear", scope: "finished"}` when you come to a view (outside the rate
 limits). Pushes wait while you are at a pooltime view and catch up once you are away
 `idle_after`: [push.md](push.md#while-you-are-at-a-view-quiet). A device whose
@@ -2216,7 +2297,9 @@ the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the 
 60). Each device gets only the categories it asked for. While a session still needs input, a
 device with Needs you and Reminders on gets a reminder ("fix-login still needs your input", or "A session still
 needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
-no more; answering stops them, and a new wait starts over. A changed interval applies from the
+no more; answering stops them, and a new wait starts over. A flag gets none while its session has other work; once
+it has none they start ("Still needs you: Plug in your iPhone", or "A session still needs you"), and work now and then
+doesn't start them over ([push.md](push.md#flags-and-news)). A changed interval applies from the
 next check (about every second); when it makes several reminders due at once, one is sent.
 Reminders follow `needs_input` in `events`. What has been sent is kept in memory: a session
 already waiting when the server (re)starts gets at most one reminder, never a burst. Reminders
@@ -2753,7 +2836,7 @@ list modes. It goes one step in at a time: the projects, a project's page, an it
 `→` goes in, `←` comes back.
 
 **The first screen lists projects**, one line each. Under "Needs you" are the ones with something for
-you to decide: how many decisions (in amber), how many have an answer ready to agree with, how many
+you to decide or to do: how many decisions (in amber), how many sessions have a flag up (`3 to do`), how many have an answer ready to agree with, how many
 only a guess (`· 2 guesses`, never counted as ready; several questions of which one has an answer ready count
 as one, and their own line says `2 questions · 1 ready`), how many need nothing (`· 1 to leave`, not counted as decisions), how many wait for a session that was [asked first](#asking-the-session-first) (`· 1 asked`, neither), how many open pull requests fail their checks (`1 PR failing`, in red; drafts don't count), what is to check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
 the figures argue for it) and the longest wait. A project with one decision names its always-ask risk
@@ -2849,7 +2932,9 @@ what it needs and its answers never go. Under 100 columns closed decisions are o
 and the project's own two lines go first. After that the page scrolls (`Decisions · 3 of 12`). An
 answer ready to agree with comes first, then those with a guess, then the rest, and last what is to be
 left alone, each by the longest wait; the order holds while the page is
-open, and what arrives meanwhile goes last (`· 1 new`). Below them are the project's other sections:
+open, and what arrives meanwhile goes last (`· 1 new`). Above them, under `To do`, is a line for each
+session of the project that has a flag up, with what it needs you to do. They take half of the screen at most, and one
+line in all on a very short one while the cursor is on something else. Below them are the project's other sections:
 Working, Other sessions, To check and Handled since you last looked. They are folded, and open on a page with nothing
 to decide. The [sessions](#the-sessions-of-a-project) of a folded one are named on its line. From 158 columns the right side shows
 what the open decision's session said and its recent lines (and, on the first screen, the decisions of
@@ -2857,18 +2942,18 @@ the project under the cursor).
 
 | Key | Does |
 |---|---|
-| `↑` `↓`, the wheel, a click | move between the decisions and the sections; a click never agrees, picks or sends |
+| `↑` `↓`, the wheel, a click | move between the to-dos, the decisions and the sections; a click never agrees, picks or sends |
 | `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), gets a tick; any other suggested action is done at once. It never sends |
 | `1`-`9` | tick that answer; of several questions, answer the marked one |
 | `backspace` | of several questions, back to the one before |
-| `space`, `r` | write your own words under what the cursor is on: a question, an answered decision (more for its session) or a session |
+| `space`, `r` | write your own words under what the cursor is on: a question, an answered decision (more for its session), a to-do (to its session) or a session |
 | `/` | write on the line at the bottom: new work in this project (below) |
-| `enter` | send what is given (see below). With nothing given it does nothing; with nothing left to decide, and once nothing is held, it opens the next project of the profile |
-| `u` | take the newest held answer back; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
-| `→` | the item's card; on a session's row, the session; on a section, open or close it; on `14 older ▸`, show them |
+| `enter` | send what is given (see below). With nothing given it does nothing; with nothing left to decide, and once no answer is held, it opens the next project of the profile (a dismissed to-do goes then) |
+| `u` | take back the newest of what is held, an answer or a dismissed to-do; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
+| `→` | the item's card; on a session's row or a to-do, the session; on a section, open or close it; on `14 older ▸`, show them |
 | `o` | open the session |
 | `b` | open the pull request the footer names in the browser: the one the brief mentions, else the newest open one, else the newest draft; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
-| `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then) |
+| `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then). On a to-do: dismiss it, held for 5 seconds like an answer (`dismissed · sends in 3s · u take it back`) |
 | `t` | take the session over, or hand it back |
 | `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
 | `l` / `L` / `c` | the project's level / this session's own level / the project's care |
@@ -2948,7 +3033,8 @@ answers are longer than the screen, on the page and on the card.
 
 A held line always has the act, how long is left and `u`. In less room your words go first, then the act's name is cut.
 The footer says it too, in amber and with the time left, since the line may be out of sight in a long list: `u take back:
-merges #12 · 5s`, or your answer where it does nothing of note (`u take back: "West" · 5s`). While you write, or a picker
+merges #12 · 5s`, your answer where it does nothing of note (`u take back: "West" · 5s`), or the to-do you dismissed
+(`u take back: dismisses "Plug in your iPhone" · 5s`). While you write, or a picker
 is open, `u` is a letter or does something else: the held line says `esc, then u takes it back` where it has the room.
 
 `Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
@@ -3007,10 +3093,13 @@ named).
 
 #### The sessions of a project
 
-Every session the page's header counts is on the page once: as a decision, under To check, under **Working**, or under
+Every session the page's header counts is on the page once: as a to-do, as a decision, under To check, under **Working**, or under
 **Other sessions**, which has the rest: done, failed, stopped, idle, scheduled, and one that asks with no decision held.
-Automated sessions and those on a machine that is offline are not counted and have no row. None of these rows adds to
-what needs you.
+Automated sessions and those on a machine that is offline are not counted and have no row. None of the rows under
+Working and Other sessions adds to what needs you. A session has two lines only where each is about something else: a to-do
+beside its decision, or beside its row under Other sessions while it asks something no decision has yet. A dismissed to-do
+keeps its line until the page closes, and you can write to its session there. When a flag goes up while the cursor is on
+the session's row, that row stays until the cursor leaves it.
 
 ```
  Working  2 ▸  payment-step · address-form
@@ -5378,7 +5467,8 @@ sleeping ones and ones that run without prompts included. See the trust note bel
 The agent adds a user-scope MCP server named `pooltime-fleet` to the default profile's
 `.claude.json`, pointing at the fleet server (`/fleet/v1/fleet-mcp/<profile>`) and signed with the
 machine token through the same `headersHelper` as the other fleet entries. It has these four
-tools, and `fleet_move` and `fleet_tag` (below). Files and apps go between machines over SSH
+tools, `fleet_move` and `fleet_tag` (below), and `fleet_needs_you`
+([Sessions that need you while they work](#sessions-that-need-you-while-they-work)). Files and apps go between machines over SSH
 ([Fetching files and showing apps over SSH](#fetching-files-and-showing-apps-over-ssh)): the
 `fleet_fetch`, `fleet_show_app` and `fleet_action_status` tools of earlier versions are gone, and
 a call to one answers with that pointer.
@@ -5441,7 +5531,7 @@ Code refuses (commits on no remote), the session stays and says why; it is tried
 has worked again. A removal that fails any other way (no answer, a timeout) is tried again an hour
 later. Only machines on this version or later are asked.
 
-Tagged sessions send no phone pushes, and the Assistant leaves them alone: it doesn't look at them,
+Tagged sessions send no phone pushes and raise no flags, and the Assistant leaves them alone: it doesn't look at them,
 answer them or count them under "need you".
 
 The fleet server keeps the tags in `fleet.db`, by session id, so a move or a restart keeps them. The
@@ -5981,8 +6071,9 @@ An agent sends the server, and the server passes to every view:
   emulator and simulator names, project, worktree, session id, processor and memory use, never a
   command line); its worktrees (path, branch, size, state) and what cleanup
   removed; the state of shared Claude files;
-- for each session: name, folder, project, state, the row summary and the question it asks, PR
-  numbers, links and check status, colour, branch and times.
+- for each session: name, folder, project, state, the row summary and the question it asks, what it
+  [needs you for](#sessions-that-need-you-while-they-work), PR numbers, links and check status, colour, branch and times;
+- the message of a session's `PushNotification` call, for your phone.
 - for a session being moved: the move's step, the machines and a short detail or error, and the names
   of the files left out of the pack (never their contents).
 

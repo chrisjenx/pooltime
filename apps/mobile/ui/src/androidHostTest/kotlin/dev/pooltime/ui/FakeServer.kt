@@ -1,0 +1,111 @@
+package dev.pooltime.ui
+
+import app.cash.sqldelight.db.SqlDriver
+import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import dev.pooltime.core.coreModule
+import dev.pooltime.core.db.PooltimeDb
+import dev.pooltime.core.net.FleetApi
+import dev.pooltime.core.notify.Notifier
+import dev.pooltime.core.notify.WaitingAlert
+import dev.pooltime.core.proto.FleetJson
+import dev.pooltime.core.proto.Snapshot
+import dev.pooltime.core.proto.TranscriptEntry
+import dev.pooltime.core.proto.TranscriptPage
+import dev.pooltime.core.repo.FleetApiFactory
+import dev.pooltime.core.repo.ThemeMode
+import dev.pooltime.core.store.CredentialStore
+import dev.pooltime.core.store.Credentials
+import dev.pooltime.core.store.FileCache
+import dev.pooltime.core.store.MemoryFileCache
+import dev.pooltime.core.store.MemoryStore
+import dev.pooltime.core.store.SecureStore
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.runBlocking
+import org.koin.core.module.Module
+import org.koin.dsl.module
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * A fleet server inside the test for the whole app ([PooltimeApp]): it streams [snapshot] and each
+ * session's [transcripts], and notes what the app sends. Nothing leaves the process.
+ */
+class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<String, List<TranscriptEntry>> = emptyMap()) {
+    /** The commands that came, as `path body`. */
+    val sent = CopyOnWriteArrayList<String>()
+
+    /** Set to refuse every command with this message. */
+    @Volatile
+    var refusal: String? = null
+
+    /** As with an old agent: no session has a transcript. */
+    @Volatile
+    var noTranscripts = false
+    private val streams = CopyOnWriteArrayList<ByteChannel>()
+
+    /** Send every open stream [next], as the server does when the fleet changed. */
+    fun push(next: Snapshot) {
+        snapshot = next
+        runBlocking { streams.filter { !it.isClosedForWrite }.forEach { it.event("snapshot", next.json()) } }
+    }
+
+    private fun Snapshot.json() = FleetJson.encodeToString(Snapshot.serializer(), this)
+
+    private suspend fun ByteChannel.event(name: String, data: String) {
+        writeStringUtf8("event: $name\ndata: $data\n\n")
+        flush()
+    }
+
+    private val engine = MockEngine { req ->
+        val path = req.url.encodedPath
+        val json = headersOf(HttpHeaders.ContentType, "application/json")
+        val stream = headersOf(HttpHeaders.ContentType, "text/event-stream")
+        when {
+            path.endsWith("/events") -> respond(ByteChannel().also { streams += it; it.event("snapshot", snapshot.json()) }, HttpStatusCode.OK, stream)
+            path.endsWith("/transcript") && !noTranscripts -> {
+                val page = TranscriptPage(transcripts[path.split('/').let { it[it.size - 2] }].orEmpty(), after = 1)
+                respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
+            }
+            path.endsWith("/sessions") -> respond(snapshot.json(), HttpStatusCode.OK, json)
+            req.method == HttpMethod.Post && "/sessions/" in path -> {
+                sent += path.substringAfter("/fleet/v1") + " " + (req.body as io.ktor.http.content.TextContent).text
+                refusal?.let { respond("""{"error":"$it"}""", HttpStatusCode.InternalServerError, json) }
+                    ?: respond("""{"machine":"mini-1","result":{"ok":true}}""", HttpStatusCode.OK, json)
+            }
+            else -> respond("""{"error":"not here"}""", HttpStatusCode.NotFound, json)
+        }
+    }
+
+    /** The app's own bindings, joined to this server, over memory. */
+    fun modules(theme: ThemeMode = ThemeMode.Light): List<Module> {
+        val store = MemoryStore()
+        CredentialStore(store).save(Credentials("https://fleet.example.lan:3470", "ab".repeat(32), "ptf_t", "phone", "admin"))
+        dev.pooltime.core.repo.SettingsRepository(dev.pooltime.core.store.Preferences(store)).run {
+            setTheme(theme)
+            setHaptics(false)
+        }
+        return listOf(
+            coreModule,
+            module {
+                single<SecureStore> { store }
+                single<FileCache> { MemoryFileCache() }
+                single<Notifier> { Quiet }
+                single<SqlDriver> { JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).also { PooltimeDb.Schema.create(it) } }
+                single<FleetApiFactory> { FleetApiFactory { s, _, t -> FleetApi(engine, s, t) } }
+            },
+        )
+    }
+
+    private object Quiet : Notifier {
+        override fun waiting(alert: WaitingAlert) {}
+        override fun clear(sessionId: String) {}
+        override fun clearAllBut(waiting: Set<String>) {}
+        override fun clearFinished() {}
+    }
+}

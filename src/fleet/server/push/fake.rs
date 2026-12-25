@@ -22,12 +22,21 @@ use crate::fleet::server::auth::{FleetAuth, Platform, Principal, Role};
 pub(crate) struct FakeFcm {
     base: String,
     sent: Arc<Mutex<Vec<Value>>>,
+    refused: Refused,
 }
+
+/// The device tokens a push to is refused (403).
+type Refused = Arc<Mutex<Vec<String>>>;
 
 impl FakeFcm {
     /// The `message` of each push received, in order.
     pub(crate) fn messages(&self) -> Vec<Value> {
         self.sent.lock().unwrap().clone()
+    }
+
+    /// Refuses pushes to `tokens` from now on, and to no others.
+    pub(crate) fn refuse(&self, tokens: &[&str]) {
+        *self.refused.lock().unwrap() = tokens.iter().map(|t| t.to_string()).collect();
     }
 
     /// The `(event, session)` of each push received.
@@ -100,7 +109,7 @@ pub(crate) fn register_phone_with(auth: &FleetAuth, prefs: Option<&super::PushPr
 }
 
 async fn handle(
-    State(sent): State<Arc<Mutex<Vec<Value>>>>,
+    State((sent, refused)): State<(Arc<Mutex<Vec<Value>>>, Refused)>,
     uri: Uri,
     body: String,
 ) -> axum::response::Response {
@@ -111,19 +120,28 @@ async fn handle(
         .into_response();
     }
     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let token = v["message"]["token"].as_str().unwrap_or_default();
+    if refused.lock().unwrap().iter().any(|t| t == token) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
     sent.lock().unwrap().push(v["message"].clone());
     axum::Json(json!({"name": "projects/demo-project/messages/1"})).into_response()
 }
 
 pub(crate) async fn fake_fcm() -> FakeFcm {
     let sent = Arc::new(Mutex::new(Vec::new()));
+    let refused = Refused::default();
     let app = axum::Router::new()
         .fallback(handle)
-        .with_state(sent.clone());
+        .with_state((sent.clone(), refused.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    FakeFcm { base, sent }
+    FakeFcm {
+        base,
+        sent,
+        refused,
+    }
 }
