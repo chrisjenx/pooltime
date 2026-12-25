@@ -54,12 +54,157 @@ pub fn of_session(asked: &[Question], judged: &[DialogQuestion]) -> Vec<DialogQu
     asked.iter().enumerate().map(of).collect()
 }
 
+/// The mark an item of a list begins with ("A)", "2.", "(b)"), and the rest.
+fn marked(item: &str) -> Option<(&str, &str)> {
+    let (mark, rest) = item.split_once(' ')?;
+    let open = mark.starts_with('(');
+    let name = mark.trim_start_matches('(');
+    let name = name.strip_suffix(')').or_else(|| match open {
+        true => None,
+        false => name.strip_suffix('.'),
+    })?;
+    let one = name.len() == 1 && name.starts_with(|c: char| c.is_ascii_alphabetic());
+    let number = !name.is_empty() && name.len() <= 2 && name.bytes().all(|b| b.is_ascii_digit());
+    (one || number).then_some((name, rest.trim_start()))
+}
+
+/// The lists in `message`, each with its whole items in one line: those with a mark or a bullet of
+/// their own lines, and those that one sentence runs through ("A) red, B) green or C) none").
+fn lists(message: &str) -> Vec<Vec<String>> {
+    let mut all: Vec<Vec<String>> = Vec::new();
+    let (mut open, mut blank, mut deep) = (false, false, 0);
+    for l in message.lines() {
+        let line = l.trim_start();
+        let at = l.len() - line.len();
+        let bullet = (["- ", "* ", "+ ", "\u{2022} "].iter()).find_map(|b| line.strip_prefix(b));
+        let text = flat(bullet.unwrap_or(line));
+        if text.is_empty() {
+            blank = true;
+            continue;
+        }
+        let item = bullet.is_some() || marked(&text).is_some();
+        match all.last_mut() {
+            Some(last) if item && open && at <= deep => last.push(text),
+            // Of the item above it.
+            Some(last) if open && (at > deep || (!item && !blank)) => {
+                let one = last.last_mut().expect("a list has an item");
+                one.push(' ');
+                one.push_str(&text);
+            }
+            _ if item => {
+                (open, deep) = (true, at);
+                all.push(vec![text]);
+            }
+            _ => open = false,
+        }
+        blank = false;
+    }
+    for l in message.lines() {
+        let l = flat(l);
+        let mut items: Vec<String> = Vec::new();
+        for w in l.split(' ') {
+            let mark = format!("{w} x");
+            let name = marked(&mark).map(|(m, _)| m.to_ascii_lowercase());
+            let next = match items.len() {
+                n if n < 26 => char::from(b'a' + n as u8).to_string(),
+                _ => String::new(),
+            };
+            let number = (items.len() + 1).to_string();
+            match name.filter(|m| w.ends_with(')') && (*m == next || *m == number)) {
+                Some(_) => items.push(w.to_owned()),
+                None => {
+                    if let Some(i) = items.last_mut() {
+                        i.push(' ');
+                        i.push_str(w);
+                    }
+                }
+            }
+        }
+        for i in &mut items {
+            let end = i.strip_suffix(" or").or_else(|| i.strip_suffix(" and"));
+            *i = end.unwrap_or(i).to_owned();
+        }
+        if items.len() > 1 {
+            all.push(items);
+        }
+    }
+    all
+}
+
+/// Whether `label` is what `item` of a list says, whole: all of it, or up to where it goes on
+/// about that ("the last five searches: kept").
+fn names_item(item: &str, label: &str) -> bool {
+    let (item, label) = (flat(item), flat(label));
+    let label = label.trim_start_matches("- ");
+    let bare = |t| marked(t).map_or(t, |(_, rest)| rest);
+    let item = match marked(label) {
+        Some(_) => item.as_str(),
+        None => bare(&item),
+    };
+    let Some(rest) = item.strip_prefix(label).filter(|_| !label.is_empty()) else {
+        return false;
+    };
+    let ends = rest.starts_with(['.', ',', ':', ';', '!', '?']) || rest.is_empty();
+    let on = [" (", " - ", " \u{2013} ", " \u{2014} ", " or "];
+    ends || on.iter().any(|m| rest.starts_with(m))
+}
+
+/// Whether `message` has the sentence `text`, whole and word for word: not as a part of one that
+/// may say something else ("delete the rows" in "don't delete the rows").
+pub fn has_sentence(message: &str, text: &str) -> bool {
+    let want = flat(text);
+    if want.is_empty() {
+        return false;
+    }
+    let mut all = String::new();
+    let mut starts = Vec::new();
+    for l in message.lines() {
+        let l = l.trim_start();
+        let bullet = (["- ", "* ", "+ "].iter()).find_map(|b| l.strip_prefix(b));
+        let l = flat(bullet.unwrap_or(l));
+        if l.is_empty() {
+            continue;
+        }
+        if !all.is_empty() {
+            all.push(' ');
+        }
+        starts.push(all.len());
+        if let Some((_, rest)) = marked(&l) {
+            starts.push(all.len() + l.len() - rest.len());
+        }
+        all.push_str(&l);
+    }
+    all.match_indices(&want).any(|(at, _)| {
+        let before = all[..at].trim_end();
+        let begins = starts.contains(&at)
+            || before.ends_with([
+                '.', '!', '?', ':', '(', '"', '\u{201C}', '\u{2013}', '\u{2014}',
+            ]);
+        let end = at + want.len();
+        let after = &all[end..];
+        let ends = want.ends_with(['.', '!', '?', ':'])
+            || after.is_empty()
+            || after.starts_with(['.', '!', '?', ':'])
+            || starts.contains(&(end + 1));
+        begins && ends
+    })
+}
+
 /// The dialog the judge made of what the session wrote (`message`). The words are the session's
 /// where they stand there, whatever the judge says; its options are cut down to what can be sent.
 pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion> {
     // Also as it was made to be shown: this runs where the session is, and on the server again.
-    let there = [flat(message), flat(&guess::no_home_paths(message))];
-    let stands = |t: &str| !t.trim().is_empty() && there.iter().any(|m| m.contains(&flat(t)));
+    let there = [message.to_owned(), guess::no_home_paths(message)];
+    let lists: Vec<Vec<String>> = there.iter().flat_map(|m| lists(m)).collect();
+    let stands = |t: &str| there.iter().any(|m| has_sentence(m, t));
+    // All of a list, in its order.
+    let listed = |options: &[DialogOption]| {
+        let is = |l: &&Vec<String>| {
+            let mut both = l.iter().zip(options);
+            l.len() == options.len() && both.all(|(i, o)| names_item(i, &o.label))
+        };
+        !options.is_empty() && lists.iter().any(|l| is(&l))
+    };
     let of = |mut q: DialogQuestion| {
         let mut options: Vec<DialogOption> = Vec::new();
         let mut pick = Vec::new();
@@ -88,11 +233,7 @@ pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion
         q.whose = match q.whose {
             Whose::NothingAsked => Whose::NothingAsked,
             // A bare "Yes" stands in many a message: that it is a list is the judge's to say.
-            Whose::Its | Whose::ItsList
-                if its && !options.is_empty() && options.iter().all(|o| stands(&o.label)) =>
-            {
-                Whose::ItsList
-            }
+            Whose::Its | Whose::ItsList if its && listed(&options) => Whose::ItsList,
             _ if its => Whose::MyOptions,
             _ => Whose::MyWording,
         };
@@ -119,7 +260,7 @@ fn flat(text: &str) -> String {
 pub struct About<'a> {
     pub ask_type: AskType,
     pub stall: StallKind,
-    /// The judge says that the answer can be undone, and points at words of the owner's.
+    /// The judge says that the answer can be undone, and code found the owner's words it points at.
     pub reversible: bool,
     pub cited: bool,
     /// Something has to be looked at first.
@@ -136,6 +277,8 @@ pub struct About<'a> {
 /// session itself recommends is no reason at all.
 pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
     let one = dialog.len() == 1;
+    // Something here can't be undone, and the judge says of none which it is.
+    let unsaid = one || !dialog.iter().any(|q| q.lasting);
     let kind = guess::barred_kind(of.ask_type, of.stall);
     let grave = !matches!(
         of.ask_type,
@@ -153,8 +296,11 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
         let direction = of.ask_type == AskType::Direction;
         let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
         let act = |t: &&str| !guess::all_acts(t).is_empty();
-        let named = guess::names_act(&asked, direction) || labels.iter().any(act);
-        let for_good = q.lasting || (one && (!of.reversible || grave));
+        let does: Vec<&str> = (q.options.iter())
+            .map(|o| o.description.as_deref().unwrap_or_default())
+            .collect();
+        let named = guess::names_act(&asked, direction) || labels.iter().chain(&does).any(act);
+        let for_good = q.lasting || (unsaid && (!of.reversible || grave));
         q.lasting = named || for_good;
 
         let had = !q.pick.is_empty();
@@ -185,6 +331,20 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
                 direction,
                 for_good,
             };
+            // What it does, as the option itself says it.
+            let does = q
+                .pick
+                .iter()
+                .map(|n| does[*n])
+                .collect::<Vec<_>>()
+                .join(" ");
+            let b = guess::Asked {
+                asked: &[],
+                reply: &does,
+                around: &[],
+                direction,
+                for_good: false,
+            };
             let ruled = match rests.as_deref() {
                 Some("rule") => true,
                 Some("precedent") => of.cited,
@@ -192,8 +352,12 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
             };
             let theirs = ItemBrief::grounded(rests.as_deref());
             if theirs {
-                if !ruled && guess::needs_a_rule(&a, signs == Some(true)) {
-                    no = Some(guess::barred(&a).unwrap_or_else(|| "this can't be undone.".into()));
+                let needs = guess::needs_a_rule(&a, signs == Some(true));
+                // Words of theirs that only the judge says there are.
+                let claimed = rests.as_deref() == Some("precedent") && q.lasting;
+                if !ruled && (needs || claimed || guess::does_more_than_merge(&does)) {
+                    let no_ = guess::barred(&a).or_else(|| guess::barred(&b));
+                    no = Some(no_.unwrap_or_else(|| "this can't be undone.".into()));
                 }
             } else if rests.as_deref() == Some("session") {
                 no = Some(recommends(q));
@@ -216,6 +380,7 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
                 no = kind
                     .map(str::to_owned)
                     .or_else(|| guess::barred(&a))
+                    .or_else(|| guess::barred(&b))
                     .or_else(lasts)
                     .or_else(look);
             }
@@ -301,6 +466,31 @@ pub fn means(label: &str) -> Option<OptionMeans> {
     }
 }
 
+/// Whether the answer `text` is the option `label`, whatever mark that has in its list.
+pub fn is_option(label: &str, text: &str) -> bool {
+    let plain = |t: &str| flat(&guess::plain(t)).to_lowercase();
+    let end = |t: &str| t.trim_end_matches(['.', '!']).to_owned();
+    let (label, text) = (end(&plain(label)), end(&plain(text)));
+    let bare = marked(&label).map(|(_, rest)| rest);
+    !text.is_empty() && (label == text || bare == Some(text.as_str()))
+}
+
+/// Whether `text` only puts a job off, and says nothing else that its session should know.
+pub fn only_later(text: &str) -> bool {
+    const BARE: &[&str] = &[
+        "later",
+        "not now",
+        "not yet",
+        "wait",
+        "i'll do it",
+        "i'll do it later",
+        "remind me",
+        "remind me later",
+    ];
+    let said = flat(text).to_lowercase();
+    BARE.contains(&said.trim_end_matches(['.', '!']))
+}
+
 /// The picks an older judge or an earlier look gave in `b`'s other fields, for a `dialog` of the
 /// session's that has none. Each as it stands there, already screened.
 pub fn carry(dialog: &mut [DialogQuestion], b: &ItemBrief) {
@@ -320,8 +510,11 @@ pub fn carry(dialog: &mut [DialogQuestion], b: &ItemBrief) {
         );
         let reply = b.recommend_reply.as_deref().filter(|_| reply);
         if let Some(n) = reply.and_then(|r| place(q, r)) {
-            q.pick = vec![n];
-            q.basis = Some(basis(b.recommend_basis.as_deref()));
+            let on = basis(b.recommend_basis.as_deref());
+            // It read no descriptions.
+            if !(q.lasting && on == PickBasis::Guess) {
+                (q.pick, q.basis) = (vec![n], Some(on));
+            }
         }
         if b.recommend_action.is_some() {
             q.why.clone_from(&b.recommend_why);
@@ -334,8 +527,10 @@ pub fn carry(dialog: &mut [DialogQuestion], b: &ItemBrief) {
     for (q, p) in dialog.iter_mut().zip(&b.parts) {
         let answer = p.pick.and_then(|n| p.options.get(n));
         if let Some(n) = answer.and_then(|a| place(q, a)) {
-            q.pick = vec![n];
-            q.basis = Some(basis(p.basis.as_deref()));
+            let on = basis(p.basis.as_deref());
+            if !(q.lasting && on == PickBasis::Guess) {
+                (q.pick, q.basis) = (vec![n], Some(on));
+            }
         }
     }
 }
@@ -422,11 +617,10 @@ pub fn older(v: &mut JudgeVerdict, own: bool) {
 }
 
 /// What the assistant answered or would answer (`reply`) as the pick of its one question: the
-/// option in those words, or one more of its own.
+/// option in those words, or one more of its own: the list is then no longer the session's.
 pub fn say(dialog: &mut [DialogQuestion], reply: &str, basis: PickBasis) {
     let [q] = dialog else { return };
-    let same = |o: &DialogOption| flat(&guess::plain(&o.label)) == flat(reply);
-    let at = q.options.iter().position(same);
+    let at = q.options.iter().position(|o| is_option(&o.label, reply));
     let at = at.or_else(|| {
         let fits = q.whose != Whose::Its && reply.chars().count() <= ItemBrief::OPTION_MAX;
         fits.then(|| {
@@ -434,6 +628,9 @@ pub fn say(dialog: &mut [DialogQuestion], reply: &str, basis: PickBasis) {
                 label: reply.to_owned(),
                 ..DialogOption::default()
             });
+            if q.whose == Whose::ItsList {
+                q.whose = Whose::MyOptions;
+            }
             q.options.len() - 1
         })
     });
@@ -558,6 +755,8 @@ mod tests {
             (colour("session"), FINE, None, false),
             (merge("rule"), FINE, Some(PickBasis::Rule), true),
             (merge("habit"), FINE, Some(PickBasis::Answer), true),
+            (merge("precedent"), cited, Some(PickBasis::Answer), true),
+            (merge("precedent"), FINE, None, true),
             (merge("guess"), FINE, None, true),
             (drop("rule"), FINE, Some(PickBasis::Rule), true),
             (drop("precedent"), cited, Some(PickBasis::Answer), true),
@@ -581,6 +780,131 @@ mod tests {
             ..FINE
         };
         assert!(left(colour("rule"), once).lasting);
+    }
+
+    /// What an option does stands in its description as often as in its label.
+    #[test]
+    fn descriptions_are_read_for_what_lasts() {
+        let go = |rests: &str, does: &str| {
+            let mut q = q("Go on with it?", &["Yes, go ahead", "Not yet"], &[0], rests);
+            q.options[0].description = Some(does.into());
+            q
+        };
+        let gone = "Merges #44 and deletes the old table.";
+        for rests in ["guess", "habit", "precedent"] {
+            let q = left(go(rests, gone), FINE);
+            assert!(q.lasting && q.pick.is_empty(), "{rests}");
+        }
+        assert_eq!(left(go("rule", gone), FINE).pick, [0]);
+        // A merge by itself, as they said yes to one before.
+        let q = left(go("habit", "Merges #44."), FINE);
+        assert_eq!((q.lasting, q.pick.as_slice()), (true, &[0][..]));
+        let q = left(go("guess", "It goes on with the badge."), FINE);
+        assert_eq!((q.lasting, q.pick.as_slice()), (false, &[0][..]));
+        // Of the other option: it lasts, and nothing is said for this one by a guess.
+        let mut other = go("guess", "It goes on with the badge.");
+        other.options[1].description = Some("Deletes the branch.".into());
+        assert!(left(other, FINE).lasting);
+    }
+
+    #[test]
+    fn several_questions_of_what_cant_be_undone_all_last_unless_one_is_named() {
+        let colour = |n: &str| q(&format!("Which {n}?"), &["Red", "Green"], &[1], "guess");
+        let once = About {
+            reversible: false,
+            ..FINE
+        };
+        let mut all = [colour("badge"), colour("banner")];
+        screen(&mut all, &once);
+        assert!(all.iter().all(|q| q.lasting && q.pick.is_empty()));
+        // The judge says which it is.
+        let mut all = [colour("badge"), colour("banner")];
+        all[0].lasting = true;
+        screen(&mut all, &once);
+        assert!(all[0].lasting && all[0].pick.is_empty());
+        assert!(!all[1].lasting && all[1].pick == [1]);
+    }
+
+    #[test]
+    fn what_the_assistant_would_say_is_no_option_of_the_sessions() {
+        let list = |labels: &[&str]| {
+            let mut q = q("Which region?", labels, &[], "");
+            q.whose = Whose::ItsList;
+            [q]
+        };
+        let marked = ["A) Region A", "B) Region B"];
+        for (labels, reply, at) in [
+            (&marked, "Region B", 1),
+            (&marked, "B) Region B", 1),
+            (&marked, "region b.", 1),
+            (&["1. Region A", "2. Region B"], "Region A", 0),
+        ] {
+            let mut q = list(labels);
+            say(&mut q, reply, PickBasis::Answer);
+            assert_eq!((q[0].options.len(), &q[0].pick), (2, &vec![at]), "{reply}");
+            assert_eq!(q[0].whose, Whose::ItsList);
+        }
+        let mut q = list(&marked);
+        say(&mut q, "Region C, it is closer", PickBasis::Answer);
+        assert_eq!((q[0].options.len(), q[0].whose), (3, Whose::MyOptions));
+    }
+
+    #[test]
+    fn a_list_is_the_sessions_only_whole_and_in_its_order() {
+        let of = |message: &str, question: &str, labels: &[&str]| {
+            let mut q = q(question, labels, &[], "");
+            q.whose = Whose::ItsList;
+            of_text(vec![q], message).remove(0).whose
+        };
+        use Whose::*;
+        let regions = "Where should it run?\n\nA) Region A: cheap\nB) **Region B** (far)\n\
+                       C) don't delete the rows";
+        let asks = "Where should it run?";
+        for (labels, whose) in [
+            (
+                &["A) Region A", "B) Region B", "C) don't delete the rows"][..],
+                ItsList,
+            ),
+            (&["Region A", "Region B", "don't delete the rows"], ItsList),
+            (&["Region A", "Region B", "delete the rows"], MyOptions),
+            (&["Region A", "Region B", "don't delete"], MyOptions),
+            (&["Region A", "Region B"], MyOptions),
+            (
+                &["Region B", "Region A", "don't delete the rows"],
+                MyOptions,
+            ),
+            (
+                &["B) Region A", "A) Region B", "C) don't delete the rows"],
+                MyOptions,
+            ),
+        ] {
+            assert_eq!(of(regions, asks, labels), whose, "{labels:?}");
+        }
+        let line = "Shall it be A) red, B) green or C) none?";
+        assert_eq!(of(line, line, &["A) red", "B) green", "C) none"]), ItsList);
+        assert_eq!(of(line, line, &["A) red", "C) none"]), MyOptions);
+        // A question is a whole sentence, not the end of another.
+        let not = "I don't delete the rows. Shall I go on? Tell me: is it fine?";
+        let yes = &["Yes", "No"][..];
+        for (question, whose) in [
+            ("delete the rows.", MyWording),
+            ("Shall I go", MyWording),
+            ("Shall I go on?", MyOptions),
+            ("is it fine?", MyOptions),
+        ] {
+            assert_eq!(of(not, question, yes), whose, "{question}");
+        }
+    }
+
+    /// A label with a masked part names nothing the session knows.
+    #[test]
+    fn a_masked_label_is_no_option() {
+        let labels = [&format!("Use {HIDDEN}")[..], "Make a new key"];
+        let mut all = vec![q("Which key?", &labels, &[1], "guess")];
+        all = of_text(all, "Which key?");
+        assert_eq!(all[0].options.len(), 1);
+        assert_eq!(all[0].options[0].label, "Make a new key");
+        assert_eq!(all[0].pick, [0]);
     }
 
     #[test]

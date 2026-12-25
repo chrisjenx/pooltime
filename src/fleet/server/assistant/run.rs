@@ -1446,6 +1446,17 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
     if said.at < asked || said.at > closed {
         return;
     }
+    // The assistant's own reply shows there as the owner's, and so does any other session's.
+    let (sid, at, lines) = (
+        item.session_id.clone(),
+        said.at,
+        crate::fleet::grounds::line_keys(&said.text),
+    );
+    let a2 = a.clone();
+    let typed = tokio::task::spawn_blocking(move || a2.typed_there(&sid, at, &lines)).await;
+    if !matches!(typed, Ok(Ok(true))) {
+        return;
+    }
     let text = cut_bytes(&looks::from_home(&said.text, &s.info.cwd), MAX_LABEL);
     let said = SaidAt { at: said.at, text };
     if matches!(db(&a, move |st| st.set_answered(id, &said)).await, Ok(true)) {
@@ -2593,10 +2604,7 @@ impl Recorder<'_> {
             reply,
             reason: v.map_or("", |v| v.reason.as_str()),
             reversible: v.is_none_or(|v| v.reversible),
-            cited: v.is_some_and(|v| {
-                let found = v.precedent.as_deref().unwrap_or_default();
-                !found.trim().is_empty()
-            }),
+            cited: v.is_some_and(super::grounds::theirs),
         });
         let message = self
             .peek
@@ -3429,6 +3437,29 @@ impl Recorder<'_> {
         self.state.bump();
     }
 
+    /// The jobs the owner put off that `item` asks of again: this session's, with the same question
+    /// or the same thing to do. Any other stays put off.
+    async fn asked_anew(&self, item: &Item) -> Vec<i64> {
+        if item.brief.as_ref().is_none_or(|b| b.job != Some(true)) {
+            return Vec::new();
+        }
+        let same = |a: &Option<String>, b: &Option<String>| {
+            let words = |t: &Option<String>| {
+                let t = guess::plain(t.as_deref().unwrap_or_default()).to_lowercase();
+                t.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
+            !words(a).is_empty() && words(a) == words(b)
+        };
+        let what = |i: &Item| i.brief.as_ref().and_then(|b| b.job_what.clone());
+        let jobs = db(self.a, move |st| st.jobs()).await.unwrap_or_default();
+        jobs.into_iter()
+            .filter(|old| old.session_id == item.session_id)
+            .map(|old| self.a.with_text(old))
+            .filter(|old| same(&old.question, &item.question) || same(&what(old), &what(item)))
+            .map(|old| old.id)
+            .collect()
+    }
+
     /// The questions in the session's text have the time they were written for a name since its
     /// agent tells it: the same ones, not to be read or pushed anew.
     async fn rename(&self, peek: &Peek) {
@@ -3945,6 +3976,7 @@ impl Recorder<'_> {
         // A new held item at `safe` or above is the push that needs the owner (the generic one
         // was deferred); a watch or shadow item never is, nor one only to check.
         let pushes = kind == ItemKind::Held && level.sends() && !item.to_check;
+        let anew = self.asked_anew(&item).await;
         let mine = item.asked_at();
         let replied = self.a.owner_replied_at(self.job.sid());
         let wrote = self.wrote.max(replied);
@@ -3958,13 +3990,8 @@ impl Recorder<'_> {
             let mut item = item;
             let (mut closed, mut went_on) = (Vec::new(), Vec::new());
             let mut before = None;
-            if item.brief.as_ref().is_some_and(|b| b.job == Some(true)) {
-                // It asks of its job anew: the one that was put off is this one.
-                for old in st.jobs()? {
-                    if old.session_id == item.session_id {
-                        st.set_later(old.id, None)?;
-                    }
-                }
+            for old in anew {
+                st.set_later(old, None)?;
             }
             for old in st.open_items_for_session(&item.session_id)? {
                 // But for a question that waits beside a dialog about something else.
@@ -3980,6 +4007,9 @@ impl Recorder<'_> {
                     // The same stall, read again: the owner has waited since it was first seen.
                     if about_a_stall(item.kind) && old.fingerprint == item.fingerprint {
                         item.created_at = item.created_at.min(old.created_at);
+                        // What they opened of it, they have seen.
+                        item.looked_at = item.looked_at.or(old.looked_at);
+                        item.job_seen_at = item.job_seen_at.or(old.job_seen_at);
                     }
                     resolve_without_you(st, &old, store_text, now)?;
                     if old.fingerprint != item.fingerprint {
@@ -5358,14 +5388,27 @@ mod tests {
     /// tells what they said there.
     #[tokio::test]
     async fn an_item_answered_in_the_session_says_with_what() {
-        for tells in [true, false] {
+        const SAID: &str = "under 20 only, please";
+        // Whether its agent tells, whether pooltime sent it, and when it stands there.
+        for (tells, sent, late) in [
+            (true, false, 0),
+            (false, false, 0),
+            // The assistant's own reply shows there as the owner's.
+            (true, true, 0),
+            // Before the question, or since it closed.
+            (true, false, -60_000),
+            (true, false, 60_000),
+        ] {
             let mut t = Asking::new(Level::Shadow);
             t.run().await;
             let (item, _) = t.item();
+            if sent {
+                a(&t.state).note_delivery("s1", SAID);
+            }
             let mut p = the_peek(&["On it."]);
             p.owner_said = Some(pooltime_plugin::OwnerWords {
-                text: "under 20 only".into(),
-                at: now_ms(),
+                text: SAID.into(),
+                at: now_ms().saturating_add_signed(late),
             });
             t.shows(p);
             let mut caps = vec![capability::PEEK, capability::JUDGE, capability::JUDGE_FACTS];
@@ -5385,13 +5428,76 @@ mod tests {
                 if now().answered.is_some() {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(if tells { 20 } else { 1 })).await;
+                let shows = tells && !sent && late == 0;
+                tokio::time::sleep(Duration::from_millis(if shows { 20 } else { 2 })).await;
             }
             let closed = now();
             assert_eq!(closed.resolution, Some(Resolution::ResolvedWithoutYou));
             let said = closed.answered.map(|a| a.text);
-            assert_eq!(said.as_deref(), tells.then_some("under 20 only"));
+            let shows = tells && !sent && late == 0;
+            assert_eq!(said.as_deref(), shows.then_some(SAID), "{sent} {late}");
         }
+    }
+
+    /// A job put off stays so until the session asks of that one again.
+    #[tokio::test]
+    async fn another_job_leaves_the_one_put_off() {
+        for (question, what, stays) in [
+            ("Is the form set?", "Fill the form in", false),
+            ("Did you set the form?", "Set the form", false),
+            ("Is the reader plugged in?", "Plug the reader in", true),
+        ] {
+            let mut t = Asking::new(Level::Shadow);
+            let ask = |t: &mut Asking, question: &str, what: &str| {
+                let said = format!("Something is yours to do. {question}");
+                t.shows(the_peek(&[&said]));
+                let mut v = verdict(Verdict::Hold, Confidence::High, None);
+                v.ask_type = AskType::Physical;
+                v.owner_question = Some(question.into());
+                v.brief.job = Some(true);
+                v.brief.job_what = Some(what.into());
+                t.desk.lock().unwrap().verdict = v;
+            };
+            ask(&mut t, "Is the form set?", "Set the form");
+            t.run().await;
+            let (first, _) = t.item();
+            let state = t.state.clone();
+            let st = a(&state).store();
+            st.resolve(first.id, Resolution::Answered, now_ms())
+                .unwrap();
+            let later = SaidAt {
+                at: now_ms(),
+                text: "Later".into(),
+            };
+            st.set_later(first.id, Some(&later)).unwrap();
+            ask(&mut t, question, what);
+            t.sup = Supervisor::new(a(&t.state).clone());
+            st.forget_seen(&first.fingerprint).unwrap();
+            st.forget_seen(&words_mark(&first.fingerprint)).unwrap();
+            t.run().await;
+            let new = open(&t.state);
+            assert_eq!(new.len(), 1, "{question}");
+            let jobs: Vec<i64> = st.jobs().unwrap().iter().map(|j| j.id).collect();
+            assert_eq!(jobs, if stays { vec![first.id] } else { vec![] }, "{what}");
+        }
+    }
+
+    /// The same question read again: what the owner opened of it, they have seen.
+    #[tokio::test]
+    async fn a_question_read_again_keeps_what_was_looked_at() {
+        let mut t = Asking::new(Level::Shadow);
+        t.run().await;
+        let (first, _) = t.item();
+        let state = t.state.clone();
+        let st = a(&state).store();
+        assert!(st.set_looked(first.id, false, 70).unwrap());
+        assert!(st.set_looked(first.id, true, 80).unwrap());
+        level(&t.state, "default", "o/shop", Level::Safe, Care::Normal);
+        t.run().await;
+        let (again, _) = t.item();
+        assert_ne!(again.id, first.id);
+        assert_eq!(again.fingerprint, first.fingerprint);
+        assert_eq!((again.looked_at, again.job_seen_at), (Some(70), Some(80)));
     }
 
     #[tokio::test]
@@ -6263,6 +6369,7 @@ mod tests {
         left.brief.recommend_reply = Some("Region A".into());
         left.brief.recommend_basis = Some("precedent".into());
         left.precedent = Some("You said region A today.".into());
+        left.grounds = Some(owner_said(earlier()));
         let (was, is) = looked_at_twice(owes_a_picture(None), left, |_, _| {}).await;
         assert_ne!(is.id, was.id);
         assert_eq!(is.kind, ItemKind::WouldHold);

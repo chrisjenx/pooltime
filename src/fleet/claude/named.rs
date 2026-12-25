@@ -369,11 +369,15 @@ pub fn grounded(steps: Vec<TodoStep>, own: &str, named: &[Named]) -> Vec<TodoSte
         };
         let (mut text, mut value, mut note) = (text, None, None);
         if let Some((name, said)) = apart(&text) {
+            text = format!("{name}: {said}");
             match s.open {
                 // It has no value yet: that part says what it waits for.
-                true => (text, note) = (name, Some(said)),
-                false => (text, value) = (format!("{name}: {said}"), Some(said)),
+                true => note = Some(said),
+                false => value = Some(said),
             }
+        }
+        if s.open {
+            text.insert_str(0, TodoStep::OPEN);
         }
         if out.iter().any(|o| o.text == text) {
             continue;
@@ -392,9 +396,12 @@ pub fn grounded(steps: Vec<TodoStep>, own: &str, named: &[Named]) -> Vec<TodoSte
 
 /// The name and the value of a step as its source says it, where it is just that: a row of two cells,
 /// or a line with a colon. Cut out of the source by code: a judge gives no value. None where the
-/// first part denies the rest ("Never run these: ...").
+/// first part denies the rest ("Never run these: ..."), or where what follows the colon is a
+/// sentence ("On the phone: open Settings."): that is something to do, not to copy.
 fn apart(said: &str) -> Option<(String, String)> {
-    let cut = said.split_once(" | ").or_else(|| said.split_once(": "));
+    let line = |c: &(&str, &str)| !c.1.trim_end().ends_with(['.', '?', '!']);
+    let cut = said.split_once(" | ");
+    let cut = cut.or_else(|| said.split_once(": ").filter(line));
     let (name, value) = cut.map(|(n, v)| (n.trim(), v.trim()))?;
     let short = !name.is_empty() && name.chars().count() <= 40;
     let named = short && !name.contains(['.', '?', '!']) && !denies(name) && !value.contains(" | ");
@@ -940,7 +947,7 @@ mod tests {
                    | Field | Answer |\n|---|---|\n| **Retention** | 30 days |\n\
                    | Contact | `privacy@example.com` |\n| Payment card | waits for the bank |\n\
                    | A | b c | d |\n\n\
-                   Then press Save twice.\n\nNever set these:\n- Sharing on";
+                   Then press Save twice.\n\nOn the phone: open the Data form.\n\nNever set these:\n- Sharing on";
         let step = |quote: &str, open: bool| TodoStep {
             text: quote.into(),
             // What a judge would put there itself.
@@ -956,7 +963,8 @@ mod tests {
             step("Retention | 60 days", false),
             step("| Payment card | waits for the bank |", true),
             step("press Save twice", false),
-            // What is not to be set is no value, nor are two cells.
+            // Something to do is no value to copy, nor is what is not to be set, nor two cells.
+            step("open the Data form", false),
             step("Sharing on", false),
             step("A | b c | d", false),
         ];
@@ -970,10 +978,25 @@ mod tests {
             [
                 ("Retention: 30 days", Some("30 days"), None),
                 ("Contact: privacy@example.com", Some(mail), None),
-                ("Payment card", None, Some("waits for the bank")),
+                (
+                    "Not settled yet: Payment card: waits for the bank",
+                    None,
+                    Some("waits for the bank"),
+                ),
                 ("Then press Save twice.", None, None),
+                ("On the phone: open the Data form.", None, None),
                 ("Never set these: Sharing on", None, None),
                 ("A | b c | d", None, None),
+            ]
+        );
+        let what: Vec<&str> = all.iter().map(|s| s.what()).collect();
+        assert_eq!(
+            what[..4],
+            [
+                "Retention",
+                "Contact",
+                "Payment card",
+                "Then press Save twice."
             ]
         );
         let at = |label: &str, target: &str| {

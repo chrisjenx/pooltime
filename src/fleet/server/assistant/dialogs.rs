@@ -9,8 +9,8 @@ use crate::fleet::dialog::DialogAnswer;
 use crate::fleet::guess;
 use crate::fleet::looks;
 use crate::fleet::proto::{
-    cut, one_line, AskType, DialogQuestion, FleetSession, ItemBrief, JudgeVerdict, OptionMeans,
-    PickBasis, SessionState, SinceAsked, StallKind, Whose,
+    cut, one_line, AskType, DialogOption, DialogQuestion, FleetSession, ItemBrief, JudgeVerdict,
+    OptionMeans, PickBasis, SessionState, SinceAsked, StallKind, Whose,
 };
 
 /// The longest line of a session's newest message that is shown.
@@ -90,16 +90,12 @@ pub fn made(of: &Of) -> Vec<DialogQuestion> {
         around.extend(said.into_iter().flatten().map(String::as_str));
         around.extend(b.facts.iter().map(|f| f.text.as_str()));
     }
-    let found = |v: &JudgeVerdict| {
-        let found = v.precedent.as_deref().unwrap_or_default();
-        !found.trim().is_empty()
-    };
     let tidied = |is: fn(&ItemBrief) -> bool| of.tidied.is_some_and(is);
     let about = About {
         ask_type: v.map_or(AskType::None, |v| v.ask_type),
         stall: of.stall,
         reversible: v.is_none_or(|v| v.reversible),
-        cited: v.is_some_and(found),
+        cited: v.is_some_and(super::grounds::theirs),
         look: tidied(|b| b.look_first.is_some()),
         job: tidied(|b| b.job == Some(true)),
         around: &around,
@@ -145,8 +141,8 @@ pub fn said(b: &mut ItemBrief, v: &JudgeVerdict, reply: &str, sent: bool) -> Vec
 /// The answer `text` to a dialog of one question.
 pub fn answers(dialog: &[DialogQuestion], text: &str) -> Vec<DialogAnswer> {
     let [q] = dialog else { return Vec::new() };
-    let is = |label: &str| guess::plain(label) == guess::plain(text);
-    let picked = q.options.iter().find(|o| is(&o.label));
+    let is = |o: &&DialogOption| decision::is_option(&o.label, text);
+    let picked = q.options.iter().find(is);
     vec![DialogAnswer {
         question: q.question.clone(),
         words: picked.is_none().then(|| text.to_owned()),
@@ -155,11 +151,35 @@ pub fn answers(dialog: &[DialogQuestion], text: &str) -> Vec<DialogAnswer> {
     }]
 }
 
-/// The dialog the session has opened about what its item asked before (`old`), with the picks that
-/// are still among its options.
+/// The dialog the session has opened about what its item asked before (`old`), with the picks on
+/// the same question that are still among its options, screened by what the dialog says of them.
 pub fn opened(asked: Option<&AskedOf>, old: &[DialogQuestion]) -> Vec<DialogQuestion> {
     let own = own(asked);
     let mut dialog = decision::of_session(&own, &[]);
+    let same = |t: &str| guess::plain(t).to_lowercase();
+    for q in &mut dialog {
+        let old = old.iter().find(|o| same(&o.question) == same(&q.question));
+        let Some(old) = old else { continue };
+        q.lasting = old.lasting;
+        let place = |n: &usize| {
+            let label = &old.options.get(*n)?.label;
+            (q.options.iter()).position(|o| decision::is_option(&o.label, label))
+        };
+        let pick: Option<Vec<usize>> = old.pick.iter().map(place).collect();
+        q.pick = pick.unwrap_or_default();
+        q.rests = old.basis.map(|b| {
+            let rests = match b {
+                PickBasis::Rule => "rule",
+                // Of their words only that they answered like this before.
+                PickBasis::Answer => "habit",
+                PickBasis::Guess => ItemBrief::GUESS,
+            };
+            rests.to_owned()
+        });
+        if !q.pick.is_empty() {
+            q.why.clone_from(&old.why);
+        }
+    }
     let about = About {
         ask_type: AskType::None,
         stall: StallKind::Question,
@@ -170,23 +190,21 @@ pub fn opened(asked: Option<&AskedOf>, old: &[DialogQuestion]) -> Vec<DialogQues
         around: &[],
     };
     decision::screen(&mut dialog, &about);
-    if dialog.len() != old.len() {
-        return dialog;
-    }
-    for (q, old) in dialog.iter_mut().zip(old) {
-        q.lasting |= old.lasting;
-        let place = |n: &usize| {
-            let label = guess::plain(&old.options.get(*n)?.label);
-            (q.options.iter()).position(|o| guess::plain(&o.label) == label)
-        };
-        let pick: Option<Vec<usize>> = old.pick.iter().map(place).collect();
-        let one = |p: &Vec<usize>| !p.is_empty() && (q.multi_select || p.len() == 1);
-        if let Some(pick) = pick.filter(one) {
-            (q.pick, q.basis) = (pick, old.basis);
-            q.why.clone_from(&old.why);
-        }
-    }
     dialog
+}
+
+/// Whether an answer says only that a job is put off, and nothing its session should know: that
+/// need not be sent again.
+pub fn only_later(answers: &[DialogAnswer], text: &str) -> bool {
+    let bare = |a: &DialogAnswer| {
+        let mut said = a.picked.iter().map(String::as_str).chain(a.words());
+        let noted = a.note.as_deref().is_some_and(|n| !n.trim().is_empty());
+        !noted && said.all(decision::only_later)
+    };
+    match answers.is_empty() {
+        true => decision::only_later(text),
+        false => answers.iter().all(bare),
+    }
 }
 
 /// Whether `text`, the owner's answer to a job's question, says that it is not done yet.
@@ -251,5 +269,108 @@ fn first_sentence(text: &str) -> String {
     match end {
         Some((n, _)) => line[..=n].to_owned(),
         None => line,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::server::assistant::store::{AskedOption, AskedQuestion};
+
+    fn option(label: &str, does: &str) -> DialogOption {
+        DialogOption {
+            label: label.into(),
+            description: Some(does.to_owned()).filter(|d| !d.is_empty()),
+            means: None,
+        }
+    }
+
+    fn before(question: &str, labels: &[&str], pick: usize, basis: PickBasis) -> DialogQuestion {
+        DialogQuestion {
+            question: question.into(),
+            options: labels.iter().map(|l| option(l, "")).collect(),
+            pick: vec![pick],
+            basis: Some(basis),
+            why: Some("As before.".into()),
+            ..DialogQuestion::default()
+        }
+    }
+
+    /// The picks a dialog with these `options` (label, description) has of what was asked before.
+    fn carried(question: &str, options: &[(&str, &str)], old: DialogQuestion) -> DialogQuestion {
+        let options = options.iter().map(|(label, does)| AskedOption {
+            label: (*label).into(),
+            description: Some((*does).into()),
+            ..AskedOption::default()
+        });
+        let asked = AskedOf {
+            dialog: vec![AskedQuestion {
+                question: question.into(),
+                options: options.collect(),
+                ..AskedQuestion::default()
+            }],
+            ..AskedOf::default()
+        };
+        opened(Some(&asked), &[old]).remove(0)
+    }
+
+    #[test]
+    fn a_pick_goes_with_its_question_and_option_into_the_dialog_that_opens() {
+        const Q: &str = "Which colour?";
+        let old = || before(Q, &["Red", "Green"], 1, PickBasis::Guess);
+        // By its label, wherever that stands now.
+        let q = carried(Q, &[("Green", "Calm"), ("Red", "Loud")], old());
+        assert_eq!((q.pick, q.basis), (vec![0], Some(PickBasis::Guess)));
+        assert_eq!(q.why.as_deref(), Some("As before."));
+        let q = carried("Which colour is out?", &[("Green", ""), ("Red", "")], old());
+        assert!(q.pick.is_empty() && q.why.is_none(), "another question");
+        let q = carried(Q, &[("Blue", ""), ("Red", "")], old());
+        assert!(q.pick.is_empty() && q.basis.is_none());
+        // What the dialog says of the option counts, too.
+        let gone = [("Red", ""), ("Green", "Deletes the old table.")];
+        for basis in [PickBasis::Guess, PickBasis::Answer] {
+            let q = carried(Q, &gone, before(Q, &["Red", "Green"], 1, basis));
+            assert!(q.lasting && q.pick.is_empty(), "{basis:?}");
+        }
+        let q = carried(Q, &gone, before(Q, &["Red", "Green"], 1, PickBasis::Rule));
+        assert_eq!((q.pick, q.basis), (vec![1], Some(PickBasis::Rule)));
+        let mut lasts = old();
+        lasts.lasting = true;
+        assert!(carried(Q, &[("Red", ""), ("Green", "")], lasts).lasting);
+    }
+
+    #[test]
+    fn only_a_bare_later_need_not_be_sent() {
+        for bare in [
+            "Later",
+            "not now.",
+            "Not yet",
+            "I\u{2019}ll do it",
+            "Remind me later",
+        ] {
+            assert!(only_later(&[], bare), "{bare}");
+        }
+        for more in [
+            "Not now, cancel the store upload first and tell me when it is off",
+            "wait until the bank says yes",
+            "I'll do it, but the name is wrong",
+            "Done",
+            "",
+        ] {
+            assert!(!only_later(&[], more), "{more}");
+        }
+        let picked = |label: &str| DialogAnswer {
+            question: "Is it set?".into(),
+            picked: vec![label.into()],
+            ..DialogAnswer::default()
+        };
+        assert!(only_later(&[picked("Later")], ""));
+        let mut noted = picked("Later");
+        noted.note = Some("the name is wrong".into());
+        assert!(!only_later(&[noted], ""));
+        let mut said = picked("Later");
+        said.words = Some("cancel the upload".into());
+        assert!(!only_later(&[said], ""));
+        assert!(!only_later(&[picked("Later"), picked("Blue")], ""));
     }
 }

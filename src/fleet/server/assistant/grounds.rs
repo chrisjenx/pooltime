@@ -32,12 +32,20 @@ pub fn proof(v: &JudgeVerdict, rules: &[Rule], project: &str, typed: bool) -> Pr
     }
 }
 
+/// Whether code found the owner's own words that `v`, as [`earned`], rests on.
+pub fn theirs(v: &JudgeVerdict) -> bool {
+    (v.grounds.as_ref()).is_some_and(|g| g.kind == Kind::Said && g.found_at.is_some())
+}
+
 /// `v` as far as it is earned: high confidence without a proof is medium, and a rule counts as
 /// cited, and as what a suggestion rests on, only when it was found. One that was not is a guess
 /// there, or the owner's own words where those were found.
 pub fn earned(v: &JudgeVerdict, proof: Proof) -> JudgeVerdict {
     let unfound = Unfound::of(v, proof);
     let mut v = v.clone();
+    if let Some(g) = v.grounds.as_mut().filter(|_| proof != Proof::Owner) {
+        g.found_at = None;
+    }
     if proof == Proof::None && v.confidence == Confidence::High {
         v.confidence = Confidence::Medium;
     }

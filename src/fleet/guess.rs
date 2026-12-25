@@ -438,6 +438,11 @@ pub(crate) fn needs_a_rule(a: &Asked, signs: bool) -> bool {
                 .any(|t| first_word(t, SIGN_OFF).is_some() || first_word(t, IN_PERSON).is_some()))
 }
 
+/// Whether `text` names an act that can't be taken back, other than a merge.
+pub(crate) fn does_more_than_merge(text: &str) -> bool {
+    act_but(text, false, "merge").is_some()
+}
+
 /// Whether `reply` only says yes, whatever to: one word that does at least, and none besides
 /// but those that go with it.
 pub(crate) fn bare_yes(reply: &str) -> bool {

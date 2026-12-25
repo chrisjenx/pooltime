@@ -2118,7 +2118,8 @@ pub struct SaidAt {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoStep {
     /// The action, with its value and where, as the text it comes from says it. A judge gives the
-    /// words it quotes. With a `value` it ends in `: ` and that.
+    /// words it quotes. With a `value` or a `note` it ends in `: ` and that. One that is `open`
+    /// begins with [`TodoStep::OPEN`], as a view that doesn't know `open` shows it as it stands.
     #[serde(rename = "do", alias = "quote")]
     pub text: String,
     /// The exact value to set, as the source has it.
@@ -2135,6 +2136,19 @@ pub struct TodoStep {
     /// Where that opens. Set by the agent, never by the judge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+}
+
+impl TodoStep {
+    pub const OPEN: &'static str = "Not settled yet: ";
+
+    /// What it is about, without its value or note, and without the mark of an open one.
+    pub fn what(&self) -> &str {
+        let text = self.text.strip_prefix(Self::OPEN).filter(|_| self.open);
+        let text = text.unwrap_or(&self.text);
+        let rest = self.value.as_deref().or(self.note.as_deref());
+        let name = rest.and_then(|r| text.strip_suffix(r)?.strip_suffix(": "));
+        name.unwrap_or(text)
+    }
 }
 
 /// One thing that is going on.
