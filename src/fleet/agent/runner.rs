@@ -5613,6 +5613,38 @@ esac
             assert!(!b[0].args.contains(&other), "A's memory is never named");
         }
 
+        /// What the server says was marked reaches the judge's run, which keeps it.
+        #[tokio::test]
+        async fn what_was_marked_is_passed_on_to_the_judge() {
+            let t = two();
+            let slug = crate::fleet::agent::share::project_dir_name(&t.repo);
+            let dir = t.f.dir(1).join("projects").join(slug);
+            std::fs::create_dir_all(&dir).unwrap();
+            let says = serde_json::json!({"type": "assistant", "uuid": "u-1", "sessionId": SB,
+                "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "Is it set? Press Save after."}]}});
+            std::fs::write(dir.join(format!("{SB}.jsonl")), format!("{says}\n")).unwrap();
+            let run = async |todo: serde_json::Value, was: Vec<crate::fleet::proto::TodoRead>| {
+                let mut out: serde_json::Value = serde_json::from_str(VERDICT).unwrap();
+                out["structured_output"]["job"] = todo[0].is_object().into();
+                out["structured_output"]["todo"] = todo;
+                std::fs::write(t.f.dir(1).join("judge-out.json"), out.to_string()).unwrap();
+                let mut cmd = judge_cmd(SB);
+                if let Command::Judge { marks, .. } = &mut cmd {
+                    *marks = was;
+                }
+                let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+                r.judge.expect("a verdict").brief
+            };
+            let quote = serde_json::json!([{"quote": "Press Save after", "from": "message"}]);
+            let first = run(quote, Vec::new()).await;
+            assert_eq!(first.todo.len(), 1);
+            let none = serde_json::json!([]);
+            assert!(run(none.clone(), Vec::new()).await.todo.is_empty());
+            let marks = vec![first.todo_read.clone().unwrap()];
+            assert_eq!(run(none, marks).await.todo, first.todo);
+        }
+
         #[tokio::test]
         async fn a_wrapper_whose_folder_isnt_named_runs_nothing_for_the_assistant() {
             let mut t = two();

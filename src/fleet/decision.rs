@@ -144,11 +144,15 @@ fn names_item(item: &str, label: &str, told: Option<&str>) -> bool {
     let Some(rest) = item.strip_prefix(label).filter(|_| !label.is_empty()) else {
         return false;
     };
-    let between = !rest.starts_with(char::is_alphanumeric);
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '\u{2019}');
+    let between = !rest.starts_with(part);
     let mark = |c: char| !c.is_alphanumeric();
     let rest = rest.trim_matches(mark).to_lowercase();
     let told = flat(told.unwrap_or_default()).to_lowercase();
-    between && (rest.is_empty() || told.contains(&rest))
+    let whole = |(at, r): (usize, &str)| {
+        !told[..at].ends_with(part) && !told[at + r.len()..].starts_with(part)
+    };
+    between && (rest.is_empty() || told.match_indices(&rest).any(whole))
 }
 
 /// Whether `a` and `b`, the judge's words for the job of one question, are one job told in two ways:
@@ -157,14 +161,20 @@ pub fn one_job(a: &str, b: &str) -> bool {
     /// What is done to a thing to have it filled in, and words that say nothing of which it is.
     const SAY_NOTHING: &[&str] = &[
         "set", "fill", "update", "complete", "change", "edit", "enter", "put", "finish", "do",
-        "in", "out", "up", "on", "to", "of", "for", "at", "the", "a", "an", "this", "that",
-        "these", "those", "your", "my", "its", "it", "and", "with", "value", "values", "now",
-        "please", "all",
+        "to", "of", "for", "at", "the", "a", "an", "this", "that", "these", "those", "your", "my",
+        "its", "it", "and", "with", "value", "values", "now", "please", "all",
     ];
     // Which words are left, and whose the thing is.
     let main = |t: &str| {
         let words = guess::words_at(t).into_iter().map(|(_, w)| w);
-        let (whose, words): (Vec<String>, Vec<String>) = words.partition(|w| w.ends_with("'s"));
+        let (whose, mut words): (Vec<String>, Vec<String>) = words.partition(|w| w.ends_with("'s"));
+        // To fill in and to fill out are one; to sign in and to sign out are not.
+        if let Some(fill) = words.iter().position(|w| w == "fill") {
+            let way = words[fill..].iter().position(|w| w == "in" || w == "out");
+            if let Some(way) = way {
+                words.remove(fill + way);
+            }
+        }
         let left = words
             .into_iter()
             .filter(|w| !SAY_NOTHING.contains(&w.as_str()));
@@ -978,6 +988,8 @@ mod tests {
             "Fill in the data form",
             "Update the store's data form",
             "Set the data forms",
+            "Fill out the data form",
+            "Fill the data form in",
         ] {
             assert!(one_job(form, same), "{same}");
         }
@@ -988,6 +1000,9 @@ mod tests {
             (form, "Set the form"),
             ("Update the store's form", "Update the shop's form"),
             ("Set it", "Update it"),
+            ("Sign in on the phone", "Sign out on the phone"),
+            ("Turn the light on", "Turn the light off"),
+            ("Set the volume up", "Set the volume down"),
         ] {
             assert!(!one_job(a, b), "{a}, {b}");
         }
@@ -1127,6 +1142,19 @@ mod tests {
                 ItsList,
                 "{item}"
             );
+        }
+        // What is said of it has the rest in whole words.
+        for (item, label, told, whose) in [
+            ("Keep it (no)", "Keep it", "Not now", MyOptions),
+            ("Keep it (no)", "Keep it", "No, it stays", ItsList),
+            ("Can't say", "Can", "It won't say", MyOptions),
+        ] {
+            let asks = "What about the rows?";
+            let mut q = q(asks, &[label, "Wait"], &[], "");
+            q.whose = ItsList;
+            q.options[0].description = Some(told.into());
+            let message = format!("{asks}\n\n- {item}\n- Wait");
+            assert_eq!(of_text(vec![q], &message).remove(0).whose, whose, "{item}");
         }
         // A question is a whole sentence, not the end of another.
         let not = "I don't delete the rows. Shall I go on? Tell me: is it fine?";

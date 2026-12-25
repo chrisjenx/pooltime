@@ -2608,8 +2608,7 @@ there before anything was read:
   Issues, pull requests and documents that only the session's other messages name are one last entry (`7 named in its
   other messages`); `more` is how many an entry only counts. A job without steps only means that none were found: `ask` then offers
   to ask for the `steps`, and that is the suggestion only where there are no `passages` and `also` has nothing but those with `other`. Only you ask for a
-  `link` or `steps`: the assistant doesn't by itself, at any level. `brief.todo_read` is for the next look at the same
-  question (hashes of the texts, and which lines were marked): a client leaves it alone.
+  `link` or `steps`: the assistant doesn't by itself, at any level.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is

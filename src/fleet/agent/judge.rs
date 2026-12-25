@@ -2753,6 +2753,30 @@ mod tests {
         assert!(p.contains(named), "{p}");
     }
 
+    /// A step that an earlier look marked stays, and with it that there is something to do, whatever
+    /// the judge says this time.
+    #[test]
+    fn a_kept_step_keeps_the_job() {
+        let answer = |job: bool, todo: Value| {
+            json!({"stall": "question", "verdict": "hold", "ask_type": "physical", "reason": "r",
+                "confidence": "high", "decision_key": "k", "job": job, "todo": todo})
+        };
+        let mut input = JudgeInput {
+            said: vec!["Is it set? Press Save after.".into()],
+            ..JudgeInput::default()
+        };
+        let quote = json!([{"quote": "Press Save after", "from": "message"}]);
+        let first = settled(answer(true, quote), &input).unwrap().brief;
+        input.marks = first.todo_read.clone().into_iter().collect();
+        let again = settled(answer(false, json!([])), &input).unwrap().brief;
+        assert_eq!((again.job, &again.todo), (Some(true), &first.todo));
+        assert_eq!(again.todo.len(), 1);
+        // Nothing is kept for another question.
+        input.said = vec!["Is it up? Press Save after.".into()];
+        let other = settled(answer(false, json!([])), &input).unwrap().brief;
+        assert_eq!((other.job, other.todo.len()), (Some(false), 0));
+    }
+
     /// The facts come through, and are said in the summary for a server that doesn't know them.
     #[tokio::test]
     async fn facts_leave_the_agent_with_a_summary_of_them() {
