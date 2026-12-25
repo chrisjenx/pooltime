@@ -1436,6 +1436,7 @@ async fn checked(
     shown: Vec<pooltime_plugin::Shown>,
 ) -> Vec<pooltime_plugin::Shown> {
     let scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    let cwd = scope.session_folders.first().cloned().unwrap_or_default();
     let reader = Reader::new(cfg, scope, true);
     let mut found = shown.clone();
     let done = read_bounded(SHOWN_WAIT, move || {
@@ -1446,6 +1447,8 @@ async fn checked(
                 read(path, Some(one)).map(|_| ())
             });
         });
+        let repo = crate::fleet::claude::prs::origin_cached(&cwd).unwrap_or_default();
+        crate::fleet::claude::shown::else_on_github(&mut found, Path::new(&cwd), &repo);
         found
     });
     done.await.unwrap_or(shown)
@@ -4307,10 +4310,12 @@ async fn handle(
             timeout_secs,
             examples,
             earlier,
+            named,
         } => {
             let mut input = judge::gather(cli, session_id, *stall, *care, rules).await?;
             input.examples = examples.clone();
             input.earlier = earlier.clone();
+            input.gh = named.then(|| crate::fleet::claude::named::gh().to_owned());
             // The session's folder is read only when it is not the home folder or a folder
             // holding (or inside) a profile's or this agent's own.
             let guard = judge::Guard::new(
@@ -5433,6 +5438,7 @@ esac
                 timeout_secs: None,
                 examples: Vec::new(),
                 earlier: None,
+                named: false,
             }
         }
 

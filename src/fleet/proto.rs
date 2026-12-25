@@ -1861,6 +1861,17 @@ pub struct ItemBrief {
     /// What the owner has to see before answering ("the new layout in PR #88").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_first: Option<String>,
+    /// The question wants the owner to do something themselves, or asks whether they did. None from
+    /// an agent that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<bool>,
+    /// What exactly, step by step: only what stands in the texts the judge was given.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "steps_or_none"
+    )]
+    pub todo: Vec<TodoStep>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -1875,6 +1886,30 @@ fn facts_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BriefFact
         .into_iter()
         .filter_map(|f| serde_json::from_value(f).ok())
         .collect())
+}
+
+/// The steps that read as steps ([`facts_or_none`]).
+fn steps_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<TodoStep>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let all = v.as_array().cloned().unwrap_or_default();
+    Ok(all
+        .into_iter()
+        .filter_map(|f| serde_json::from_value(f).ok())
+        .collect())
+}
+
+/// One thing the owner is to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoStep {
+    /// The action, with its value and where.
+    #[serde(rename = "do")]
+    pub text: String,
+    /// Where that stands: `message`, `issue #163`, `docs/ops/shop.md`.
+    #[serde(default)]
+    pub from: String,
+    /// Where that opens. Set by the agent, never by the judge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// One thing that is going on.
@@ -2035,6 +2070,9 @@ impl ItemBrief {
     pub const FACT_MAX: usize = 72;
     /// The most facts that are kept.
     pub const FACTS: usize = 4;
+    /// The longest step of what the owner is to do, and the most of them.
+    pub const STEP_MAX: usize = 200;
+    pub const STEPS: usize = 8;
 
     /// Whether it says nothing at all.
     pub fn is_empty(&self) -> bool {
@@ -2048,6 +2086,8 @@ impl ItemBrief {
             && self.facts.is_empty()
             && self.needs.is_none()
             && self.recommend_action.is_none()
+            && self.job != Some(true)
+            && self.todo.is_empty()
     }
 
     /// Put every fact the summary doesn't say in it, whole: an older server screens a guess by the
@@ -2175,6 +2215,24 @@ impl ItemBrief {
         let direction = of.ask_type == AskType::Direction;
         let unread = self.unread();
         let look = line(self.look_first, 40);
+        // Only a judge that says so of every question is taken at its word that there are no steps.
+        let physical = of.ask_type == AskType::Physical;
+        let job =
+            (self.job).map(|j| of.held && of.stall != StallKind::Permission && (j || physical));
+        let mut todo = Vec::new();
+        for s in self.todo.into_iter().filter(|_| job == Some(true)) {
+            let Some(text) = line(Some(s.text), Self::STEP_MAX) else {
+                continue;
+            };
+            if todo.len() < Self::STEPS && !todo.iter().any(|t: &TodoStep| t.text == text) {
+                let from = cut(one_line(&s.from), 60);
+                todo.push(TodoStep {
+                    text,
+                    from,
+                    link: s.link,
+                });
+            }
+        }
         let kind = guess::barred_kind(of.ask_type, of.stall)
             .or_else(|| (!of.reversible).then_some("this can't be undone."))
             .map(str::to_owned);
@@ -2315,6 +2373,8 @@ impl ItemBrief {
             topic: line(self.topic, Self::TOPIC_MAX),
             parts,
             look_first: look,
+            job: job.filter(|j| *j),
+            todo,
             irreversible: false,
         };
         if !of.held && b.recommend_action.as_deref() == Some(Self::GUESS) {
@@ -3513,6 +3573,10 @@ pub enum Command {
         /// as it is).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         earlier: Option<String>,
+        /// The issues and documents the question names may be read for it. Not for a profile whose
+        /// text is kept nowhere.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named: bool,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -4778,6 +4842,7 @@ mod tests {
             timeout_secs: None,
             examples: Vec::new(),
             earlier: None,
+            named: false,
         };
         let v = serde_json::to_value(&j).unwrap();
         assert!(!v.to_string().contains("examples"), "{v}");
@@ -4916,6 +4981,7 @@ mod tests {
                 ..JudgeExample::default()
             }],
             earlier: None,
+            named: false,
         };
         let c = Command::Compare {
             session_id: "s1".into(),

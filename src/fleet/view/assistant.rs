@@ -21,6 +21,7 @@ mod reply;
 pub(super) mod rich;
 mod sends;
 mod standing;
+mod todo;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pooltime_plugin::Peek;

@@ -1904,6 +1904,8 @@ async fn judge<'a>(
         timeout_secs: Some(u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX)),
         examples,
         earlier,
+        // Fetched text is kept nowhere: not even fetched where a profile keeps none.
+        named: job.policy.store_text,
     };
     // Checked and counted in one step, so jobs running side by side cannot both take the last
     // run.
@@ -2084,6 +2086,7 @@ pub(crate) fn name_numbers<'a>(
             all.push(&p.ask);
             all.extend(p.options.iter().map(String::as_str));
         }
+        all.extend(b.todo.iter().map(|s| s.text.as_str()));
     }
     all.extend(asked.map(|a| a.text.as_str()));
     looks::numbers(&all.join("\n"), looks::repo_of(project), looks);
@@ -2731,7 +2734,10 @@ impl Recorder<'_> {
         db(self.a, move |st| {
             let open = st.open_items_for_session(&sid)?.into_iter();
             let mut same = open.filter(|i| about_a_stall(i.kind) && i.fingerprint == fp);
-            Ok(same.find_map(|i| i.ask).map_or(Vec::new(), |a| a.missing))
+            let mut missing = same.find_map(|i| i.ask).map_or(Vec::new(), |a| a.missing);
+            // These two are looked for anew each time.
+            missing.retain(|m| !matches!(m, ask::Missing::Link | ask::Missing::Steps));
+            Ok(missing)
         })
         .await
     }
@@ -3627,6 +3633,15 @@ impl Recorder<'_> {
             && matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
             && !first.is_some_and(|l| looks::shows(&looks, l))
             && s.info.prs.is_empty();
+        // The same for something to do that nothing says the steps of.
+        let unsaid = matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
+            && (d.brief.as_ref()).is_some_and(|b| b.job == Some(true) && b.todo.is_empty());
+        for step in d.brief.iter().flat_map(|b| &b.todo) {
+            let link = step.link.as_deref().unwrap_or_default();
+            if !link.is_empty() && !looks.iter().any(|l| l.target == link) {
+                looks.push(Look::new(step.from.clone(), link.to_owned()));
+            }
+        }
         let said = [d.question.as_deref()].into_iter().flatten();
         let said = said.chain(d.suggested_answers.iter().map(String::as_str));
         let project = &s.info.project;
@@ -3637,10 +3652,16 @@ impl Recorder<'_> {
             d.brief.as_ref(),
             self.asked.as_ref(),
         );
-        let ask = match d.ask {
-            None if blind => Some(SessionAsk::owed(vec![Missing::Link], self.askable)),
-            ask => ask,
-        };
+        let own = [(blind, Missing::Link), (unsaid, Missing::Steps)];
+        let own = own.into_iter().filter(|(owes, _)| *owes).map(|(_, m)| m);
+        let mut ask = d.ask;
+        for m in own {
+            let ask = ask.get_or_insert_with(|| SessionAsk::owed(Vec::new(), self.askable));
+            // One it is being asked for stays what it was asked.
+            if ask.at.is_none() && !ask.missing.contains(&m) {
+                ask.missing.push(m);
+            }
+        }
         let item = Item {
             id: 0,
             profile: self.job.policy.profile.clone(),
@@ -9493,6 +9514,58 @@ mod tests {
                 assert_eq!(owed, want, "{shown:?}");
                 let issue = "https://github.com/o/shop/issues/163";
                 assert_eq!(item.looks.iter().any(|l| l.target == issue), link);
+            }
+        }
+    }
+
+    /// A job has its steps, each source to open, or the session owes them.
+    #[tokio::test]
+    async fn a_job_has_its_steps_or_owes_them() {
+        use crate::fleet::proto::{AskType, TodoStep};
+        let issue = "https://github.com/o/shop/issues/163";
+        let step = TodoStep {
+            text: "Set Retention to 30 days".into(),
+            from: "issue #163".into(),
+            link: Some(issue.into()),
+        };
+        // `job` as the agent says it; an older one doesn't.
+        for (job, todo, owes) in [
+            (Some(true), vec![step.clone()], false),
+            (Some(true), vec![], true),
+            (Some(false), vec![], true),
+            (None, vec![], false),
+        ] {
+            for store_text in [true, false] {
+                let d = tempfile::tempdir().unwrap();
+                let mut cfg = on();
+                let keeps = ProfileCfg {
+                    store_text: Some(store_text),
+                    ..ProfileCfg::default()
+                };
+                cfg.profiles.insert("default".into(), keeps);
+                let state = fleet_in(d.path(), cfg);
+                level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+                report_default(&state, vec![done("s1", "o/shop")]);
+                let mut v = verdict(Verdict::Hold, Confidence::High, None);
+                v.ask_type = AskType::Physical;
+                (v.brief.job, v.brief.todo) = (job, todo.clone());
+                let p = the_peek(&["Where does the data form stand?"]);
+                let f = fake(&state, "m1", answers_peek(p, judged(v)));
+                let mut sup = Supervisor::new(a(&state).clone());
+                run(&mut sup, &state).await;
+                let named = f.commands().into_iter().find_map(|c| match c {
+                    Command::Judge { named, .. } => Some(named),
+                    _ => None,
+                });
+                assert_eq!(named, Some(store_text));
+                let item = open(&state).remove(0);
+                // On disk only where text is kept.
+                let kept = if store_text { &todo[..] } else { &[] };
+                assert_eq!(item.brief.unwrap_or_default().todo, kept);
+                let opens = item.looks.iter().any(|l| l.target == issue);
+                assert_eq!(opens, !kept.is_empty());
+                let owed = item.ask.map(|a| a.missing);
+                assert_eq!(owed, owes.then(|| vec![Missing::Steps]), "{job:?}");
             }
         }
     }

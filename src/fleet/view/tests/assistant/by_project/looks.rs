@@ -264,3 +264,70 @@ fn the_card_has_all_it_asked_with_its_links() {
     assert!(has("#163", "/acme/shop-app/issues/163"));
     assert!(has("o/other#7", "/o/other/issues/7"));
 }
+
+/// Asks whether something the owner had to do is done; `todo`: the steps, as the judge gave them.
+fn job(todo: Value) -> Value {
+    let mut v = item(
+        json!([look("issue #163", "https://github.com/o/shop/issues/163")]),
+        None,
+    );
+    v["suggested_answers"] = json!(["Done, the form is updated", "Later"]);
+    v["brief"] = json!({"topic": "Data form", "needs": "Say where the data form stands.",
+        "recommend_action": "none", "job": true, "todo": todo});
+    v
+}
+
+fn step(text: &str, link: bool) -> Value {
+    let mut s = json!({"do": text, "from": "message"});
+    if link {
+        s["from"] = json!("issue #163");
+        s["link"] = json!("https://github.com/o/shop/issues/163");
+    }
+    s
+}
+
+#[test]
+fn a_job_shows_its_steps_above_done() {
+    let steps = json!([
+        step("Set Retention to 30 days", true),
+        step("Set Shared with to nobody", true),
+        step("Press Save", false),
+    ]);
+    let a = app(job(steps));
+    for (w, h) in [(120, 40), (80, 24)] {
+        let lines = lines_of(&a, w, h);
+        let at = row_with(&lines, "To do");
+        assert!(
+            lines[at].contains("- Set Retention to 30 days"),
+            "{lines:?}"
+        );
+        assert!(lines[at + 1].contains("nobody  issue #163"), "{lines:?}");
+        assert!(
+            lines[at + 2].contains("- Press Save  its message"),
+            "{lines:?}"
+        );
+        assert!(at < row_with(&lines, "1  Done"), "{lines:?}");
+    }
+    let hit = hits(&a, 40);
+    let link = hit.links.iter().filter(|l| l.text == "issue #163");
+    assert!(link.count() >= 2);
+}
+
+#[test]
+fn done_is_not_offered_without_saying_that_the_steps_are_missing() {
+    let mut v = job(json!([]));
+    v["ask"] = json!({"missing": ["steps"], "state": "offered"});
+    let text = screen(&app(v), 80, 24);
+    assert!(text.contains("it didn't say what to change"), "{text}");
+    assert!(
+        text.contains("Ask the session for the steps first"),
+        "{text}"
+    );
+    // From a server or agent that knows no steps.
+    let mut v = job(json!([]));
+    v["brief"].as_object_mut().unwrap().remove("job");
+    let text = screen(&app(v.clone()), 80, 24);
+    assert!(text.contains("the steps are not listed here"), "{text}");
+    v["suggested_answers"] = json!(["Red", "Green"]);
+    assert!(!screen(&app(v), 80, 24).contains("To do"));
+}

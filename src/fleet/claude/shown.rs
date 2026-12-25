@@ -226,6 +226,24 @@ pub fn check(
     shown.retain(|s| s.wont.is_none() || matches!(s.from.as_str(), "message" | "dialog"));
 }
 
+/// A file of the session's folder `cwd` that isn't there, but on the default branch of its `repo`,
+/// is linked to on GitHub.
+pub fn else_on_github(shown: &mut [Shown], cwd: &Path, repo: &str) {
+    let home = crate::config::home_dir();
+    for s in shown
+        .iter_mut()
+        .filter(|s| s.wont.as_deref() == Some("gone"))
+    {
+        let path = crate::fleet::agent::files::expand_tilde(&s.target, home.as_deref());
+        let Ok(rel) = path.strip_prefix(cwd) else {
+            continue;
+        };
+        if let Some((link, _)) = super::named::on_github(cwd, rel, repo) {
+            (s.target, s.wont) = (link, None);
+        }
+    }
+}
+
 /// The files to look at in the folder `dir` a message names: the page made to show them, else
 /// each by its name.
 fn inside(dir: &str, s: &Shown, home: Option<&Path>) -> Vec<Shown> {
@@ -279,6 +297,33 @@ mod tests {
 
     fn told(s: &Shown) -> (&str, &str) {
         (&s.target, &s.from)
+    }
+
+    #[test]
+    fn a_document_that_is_only_on_github_is_linked_to_there() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let all: Vec<&str> = id.iter().chain(args).copied().collect();
+            assert!(crate::fleet::git::git_out(&dir, &all).is_some(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.md"), "x").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let head = "refs/remotes/origin/HEAD";
+        git(&["symbolic-ref", head, "refs/remotes/origin/main"]);
+        let one = |name: &str| Shown {
+            target: dir.join(name).to_string_lossy().into_owned(),
+            wont: Some("gone".into()),
+            ..Shown::default()
+        };
+        let mut all = vec![one("a.md"), one("b.md")];
+        else_on_github(&mut all, &dir, "o/shop");
+        assert_eq!(all[0].target, "https://github.com/o/shop/blob/main/a.md");
+        assert_eq!((&all[0].wont, all[1].wont.is_some()), (&None, true));
     }
 
     #[test]

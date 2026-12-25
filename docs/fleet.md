@@ -2563,7 +2563,11 @@ there before anything was read:
   The session's machine looks whether each file opens, by the rules it [opens files by](#files-from-remote-sessions),
   when the item is made: `wont` says why one doesn't (`gone`, `folder`, `big`, `refused`). An older agent
   says none of this; the messages since you last wrote are then all that is searched. With nothing to open
-  and no pull request, the item's `ask` offers to ask the session for the `link`.
+  and no pull request, the item's `ask` offers to ask the session for the `link`. A document that is
+  not in the session's folder but on the repository's default branch is linked to on GitHub.
+- `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
+  up to 8 `{"do", "from", "link"}`, `from` being `message` or what the message names (`issue #163`,
+  `docs/ops/shop.md`), and `link` where that opens. Without any on a job, `ask` offers to ask for the `steps`.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
@@ -3128,6 +3132,23 @@ message says so (`from 14:08`), and so does a file that was only made (`made 14:
 is no link, and says `(gone)`. The closed row says `look first · 3 to see`. Where the session gave nothing to
 open, the row says `it gave no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
 links.
+
+**To do.** Where a question wants you to do something outside the session, or asks whether you did, the steps
+stand above the answers, each with where it says so (a link):
+
+```
+    To do      - Set Retention to 30 days
+               - Set Shared with to nobody  issue #163
+```
+
+They come from the session's message and what it names. The agent reads up to 3 issues or pull requests (with
+`gh`, one call each, kept in memory for 30 minutes; of the text and the last 5 comments only what the owner,
+members and collaborators of the repository wrote) and up to 3 `md` or `txt` documents of the session's
+repository (the section that is named, else the start), 8 KB of each at most, and gives them to the judge as
+data. Code then drops every step whose values and words don't stand in the text it is said to come from. For
+a profile without `store_text` nothing it names is read: only the message counts. Where no step is left the row says
+`it didn't say what to change`, and `tab` asks the session for the steps. With an older server or agent, an
+item that offers "Done" says that `the steps are not listed here`.
 
 **Several questions** at once are answered one by one, on the page and on the card:
 

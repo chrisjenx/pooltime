@@ -183,6 +183,8 @@ impl App {
         }
         // Colour is for what needs the owner: a pull request's number is only underlined.
         out.plain_links(from);
+        let answers = super::picks(i, peek, open.as_ref()).0;
+        self.todo_row(&mut out, i, b, &answers, linker, f);
         self.look_row(&mut out, i, b, f);
 
         // A reply the assistant sent: on the card, what it was asked; and what it said.

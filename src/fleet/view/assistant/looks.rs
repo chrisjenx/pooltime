@@ -98,7 +98,7 @@ fn why_not(e: &str, machine: &str) -> String {
 impl App {
     /// The things to look at of `i` with where each opens; none for one that can't be opened from
     /// here now.
-    fn look_urls(&self, i: &AItem) -> Vec<Option<String>> {
+    pub(super) fn look_urls(&self, i: &AItem) -> Vec<Option<String>> {
         let session = self.assistant_session_of(i);
         let target = session
             .filter(|s| s.offline_since.is_none())

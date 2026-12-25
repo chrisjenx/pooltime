@@ -320,7 +320,8 @@ impl App {
         let ask = i.ask.as_deref().filter(|a| !a.missing.is_empty())?;
         let look = i.brief.as_deref().and_then(|b| b.look_first.as_deref());
         // Unless there is nothing to look at: then that is what it owes.
-        let link = ask.missing.contains(&Missing::Link);
+        let own = |m: &Missing| matches!(m, Missing::Link | Missing::Steps);
+        let link = ask.missing.iter().any(own);
         let look = look.is_some_and(|l| !l.trim().is_empty()) && !link;
         if SENT_KINDS.contains(&i.kind.as_str()) || look {
             return None;

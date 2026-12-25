@@ -45,7 +45,7 @@ pub struct Look {
 }
 
 impl Look {
-    fn new(label: String, target: String) -> Look {
+    pub fn new(label: String, target: String) -> Look {
         Look {
             label,
             target,
