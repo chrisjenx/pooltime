@@ -925,6 +925,7 @@ impl Supervisor {
             scan,
             judges: row.judges,
             settles: row.judges && row.settles,
+            behind: None,
         };
         let sid = row.session.info.session_id.clone();
         let handle = self.jobs.spawn(run_job(state.clone(), self.a.clone(), job));
@@ -1301,6 +1302,7 @@ fn resolve_without_you(
 }
 
 /// One session's turn: what the pass knew when it started it.
+#[derive(Clone)]
 struct Job {
     session: FleetSession,
     policy: ProfilePolicy,
@@ -1310,6 +1312,9 @@ struct Job {
     scan: bool,
     judges: bool,
     settles: bool,
+    /// The fingerprint of the open dialog that the question it looks at waits behind
+    /// ([`Job::behind`]): nothing is sent for it, as any words would answer that dialog.
+    behind: Option<String>,
 }
 
 impl Job {
@@ -1318,6 +1323,32 @@ impl Job {
     }
     fn machine(&self) -> &str {
         &self.session.machine
+    }
+
+    /// A look, with its peek, at the question in the session's text that its open dialog does not
+    /// ask: as it would be found were the dialog not there. With that question's fingerprint.
+    fn behind(&self, peek: &Peek) -> Option<(Job, Peek, String)> {
+        stall::open_dialog(peek)?;
+        stall::beside(&self.session, peek)?;
+        let mut job = self.clone();
+        job.behind = Some(stall::fingerprint_for(
+            &self.session,
+            peek,
+            StallKind::Question,
+        ));
+        job.scan = true;
+        job.session.info.state = SessionState::Working;
+        job.session.info.needs = None;
+        job.session.info.activity = None;
+        let peek = Peek {
+            question: None,
+            tools: Vec::new(),
+            ..peek.clone()
+        };
+        let buried = StallKind::BuriedAsk;
+        let asks = stall::confirm(&job.session, &peek) == Some(buried);
+        let print = stall::fingerprint_for(&job.session, &peek, buried);
+        asks.then_some((job, peek, print))
     }
 }
 
@@ -1350,7 +1381,29 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         return End::Retry(RETRY);
     };
     let dialog = stall::open_dialog(&peek).is_some();
-    match look(state, a, job, peek, started).await {
+    let behind = job.behind(&peek);
+    let end = match behind {
+        // Its dialog is looked at as such once fleet state shows it.
+        Some((text, its, _)) if job.scan => look(state, a, text, its, started).await,
+        None => look(state, a, job, peek, started).await,
+        Some((text, its, print)) => {
+            let apart = stall::beside(&job.session, &peek).as_ref() == Some(&print);
+            let end = look(state.clone(), a.clone(), job, peek, started).await;
+            // Else it was looked at already, or is once the dialog's look is through.
+            let anew = apart
+                && !matches!(end, End::Again)
+                && matches!(db(&a, move |st| st.seen(&print)).await, Ok(false));
+            match end {
+                End::Settled if anew => look(state, a, text, its, started).await,
+                end if anew => {
+                    look(state, a, text, its, started).await;
+                    end
+                }
+                end => end,
+            }
+        }
+    };
+    match end {
         End::Settled if dialog => End::Look(DIALOG_LOOK),
         end => end,
     }
@@ -1447,7 +1500,7 @@ async fn look(
     }
     // Where it stood before is over, whatever comes of this look.
     let kept = asked.as_ref().map(|i| i.id);
-    let beside = stall::beside(&job.session, &peek);
+    let beside = (job.behind.clone()).or_else(|| stall::beside(&job.session, &peek));
     let here = [Some(fp.clone()), Some(place.clone()), beside.clone()];
     rec.moved_on_from(here.into_iter().flatten().collect(), kept)
         .await;
@@ -1525,6 +1578,7 @@ async fn look(
         question_at,
         wrote: typed.max(replied),
         askable: match before {
+            _ if job.behind.is_some() => Askable::No(Some(Refusal::Dialog)),
             true => Askable::No(Some(Refusal::Asked)),
             false => stall::askable(&job.session, &peek, stall),
         },
@@ -2610,12 +2664,15 @@ impl Recorder<'_> {
             Action::Send { .. } if self.answered_meanwhile() => {
                 return Decided::Done(self.moved_on().await);
             }
-            Action::Send { .. } if self.just_answered() => {
-                let reply = v.reply.clone();
+            Action::Send { .. } if self.job.behind.is_some() || self.just_answered() => {
+                let because = match self.job.behind {
+                    Some(_) => "a dialog is open there",
+                    None => "you just answered there",
+                };
                 let filed = Filed {
                     kind: ItemKind::Held,
-                    reply,
-                    ..filed(format!("you just answered there: {why}"))
+                    reply: v.reply.clone(),
+                    ..filed(format!("{because}: {why}"))
                 };
                 self.judged(v, filed).await;
             }
@@ -2797,10 +2854,13 @@ impl Recorder<'_> {
     }
 
     /// Whether the session `s` still stands as it was judged, in every word but for a buried ask,
-    /// which it talks on from.
+    /// which it talks on from until a dialog or permission prompt opens.
     fn unchanged(&self, s: &FleetSession, p: &Peek) -> bool {
         stall::fingerprint_for(s, p, self.stall) == self.fp
-            && (self.stall == StallKind::BuriedAsk || stall::fingerprint(s, p) == self.exact)
+            && match self.stall {
+                StallKind::BuriedAsk => !stall::prompt_open(s, p),
+                _ => stall::fingerprint(s, p) == self.exact,
+            }
     }
 
     /// The session's open item that it was asked for something about.
@@ -3463,6 +3523,7 @@ impl Recorder<'_> {
         let exact = self.exact.clone();
         let beside = self.beside.clone();
         let joined = self.joined.clone();
+        let behind = self.job.behind.clone();
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
             // an earlier one: one item per session stands for where it is now.
@@ -3486,6 +3547,10 @@ impl Recorder<'_> {
                     }
                     resolve_without_you(st, &old, store_text, now)?;
                     closed.push(old.id);
+                } else if about_a_stall(old.kind) && behind.as_ref() == Some(&old.fingerprint) {
+                    // The dialog came after it, and is what the session waits on first.
+                    let earlier = old.created_at.saturating_sub(1);
+                    item.created_at = item.created_at.min(earlier);
                 }
             }
             // After they are closed: an ask of theirs can't begin any more.
@@ -11219,11 +11284,8 @@ mod tests {
                     Some("answer: Which layout should I use (A / B)"),
                 )
                 .await;
-                assert_eq!(
-                    open(&t.state).len(),
-                    1 + usize::from(before.is_some()),
-                    "{case}"
-                );
+                let beside = before.is_some() || case == "between";
+                assert_eq!(open(&t.state).len(), 1 + usize::from(beside), "{case}");
                 match case {
                     "skipped" => t.told.answered(&[DIALOG]),
                     _ => t.told.answered(&[DIALOG, "Dark or light?"]),
@@ -11244,6 +11306,141 @@ mod tests {
                     assert!(open(&t.state).is_empty(), "{watch}");
                 }
             }
+        }
+    }
+
+    /// Only a text that reads as the dialog's own question gives way to it.
+    #[tokio::test]
+    async fn a_text_that_asks_something_else_is_listed_beside_the_dialog_after_it() {
+        const CART: &str = "Which layout should I use for the cart?";
+        const TABLE: &str = "The old cart data is still there. Should I delete the old table?";
+        for l in [Level::Watch, Level::Safe, Level::Autopilot] {
+            for (text, dialog, listed) in [
+                (TABLE, "Which table layout do you want?", true),
+                ("Two are drawn. Which one do you prefer?", CART, false),
+                ("Two are drawn. Which layout do you want?", CART, false),
+                (
+                    "Should I drop the orders table? Which layout do you want?",
+                    CART,
+                    true,
+                ),
+            ] {
+                let mut t = Story::new().await;
+                level(&t.state, "default", "o/shop", l, Care::Normal);
+                // Were it let, the assistant would answer: never into the dialog.
+                *t.judge.lock().unwrap() =
+                    judged(verdict(Verdict::Reply, Confidence::High, Some("Yes.")));
+                a(&t.state).owner_replied("s-safe", now_ms() - 1000);
+                t.told.says(text).asks(&[dialog]);
+                let needs = format!("answer: {dialog} (A / B)");
+                t.goes(SessionState::Blocked, Some(&needs)).await;
+                let during = open(&t.state);
+                assert_eq!(
+                    during.len(),
+                    1 + usize::from(listed),
+                    "{l:?} {text}: {during:?}"
+                );
+                // The dialog is what waits for the owner first, and the only one to answer now.
+                assert!(!during[0].in_text && stands_in(&t, during[0].id));
+                for i in &during[1..] {
+                    assert!(
+                        i.in_text && !stands_in(&t, i.id),
+                        "refused while it is open"
+                    );
+                }
+                let runs = t.fake.judges().len();
+                t.goes(SessionState::Blocked, Some(&needs)).await;
+                assert_eq!(
+                    (open(&t.state).len(), t.fake.judges().len()),
+                    (during.len(), runs)
+                );
+                t.told.answered(&[dialog]).says("Going on.");
+                t.goes(SessionState::Working, None).await;
+                let after: Vec<i64> = open(&t.state).iter().map(|i| i.id).collect();
+                let text_item: Vec<i64> = during[1..].iter().map(|i| i.id).collect();
+                assert_eq!(after, text_item, "{l:?} {text}");
+                if let Some(id) = after.first() {
+                    assert!(stands_in(&t, *id), "and takes its own answer");
+                }
+                assert!(t.fake.replies().is_empty());
+            }
+        }
+    }
+
+    /// Not even long after the owner wrote does the assistant answer a text beside an open dialog.
+    #[tokio::test]
+    async fn nothing_is_sent_for_a_text_beside_an_open_dialog() {
+        let mut t = Story::new().await;
+        level(
+            &t.state,
+            "default",
+            "o/shop",
+            Level::Autopilot,
+            Care::Relaxed,
+        );
+        *t.judge.lock().unwrap() = judged(hold_it());
+        t.told
+            .says("Should I backfill the old rows?")
+            .asks(&["Dark or light?"]);
+        let judge = t.judge.clone();
+        let needs = Some("answer: Dark or light? (A / B)");
+        // The dialog's own read holds it, the text's would answer.
+        t.goes(SessionState::Blocked, needs).await;
+        let text = open(&t.state).into_iter().find(|i| i.in_text).unwrap();
+        a(&t.state).store().forget_seen(&text.fingerprint).unwrap();
+        *judge.lock().unwrap() = judged(verdict(Verdict::Reply, Confidence::High, Some("Yes.")));
+        t.sup = Supervisor::new(a(&t.state).clone());
+        t.goes(SessionState::Blocked, needs).await;
+        assert!(t.fake.replies().is_empty(), "{:?}", t.fake.replies());
+        assert_eq!(open(&t.state).len(), 2);
+        let text = open(&t.state).into_iter().find(|i| i.in_text).unwrap();
+        assert!(text.reason.contains("a dialog is open there"), "{text:?}");
+    }
+
+    /// A dialog that fleet state does not show yet, open before the look or since it, gets no
+    /// answer that is meant for a question in the text.
+    #[tokio::test]
+    async fn a_buried_asks_answer_never_reaches_a_dialog_that_just_opened() {
+        for since in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let cfg = AssistantCfg {
+                buried_scan_every: Duration::ZERO,
+                ..on()
+            };
+            let state = fleet_in(d.path(), cfg);
+            level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+            let working = session("s1", "default", "o/shop", SessionState::Working, None);
+            report_default(&state, vec![working]);
+            let mut told = Told::default();
+            told.says("Should I backfill the old rows?");
+            let before = told.peek();
+            told.asks(&["Dark or light?"]);
+            let open_now = told.peek();
+            let peek = Arc::new(Mutex::new(if since { before } else { open_now.clone() }));
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => CommandResult {
+                    ok: true,
+                    peek: Some(peek.lock().unwrap().clone()),
+                    ..CommandResult::default()
+                },
+                Command::Judge { .. } => {
+                    *peek.lock().unwrap() = open_now.clone();
+                    judged(JudgeVerdict {
+                        stall: StallKind::BuriedAsk,
+                        ..verdict(Verdict::Reply, Confidence::High, Some("Yes."))
+                    })
+                }
+                _ => ok(),
+            });
+            let mut sup = Supervisor::new(a(&state).clone());
+            for _ in 0..4 {
+                run(&mut sup, &state).await;
+            }
+            assert!(f.replies().is_empty(), "{since}: {:?}", f.replies());
+            let items = open(&state);
+            assert_eq!(items.len(), 1, "{since}: {items:?}");
+            assert!(items[0].in_text && items[0].reason.contains("a dialog is open there"));
+            assert_eq!(f.judges().len(), 1 + usize::from(since), "{since}");
         }
     }
 

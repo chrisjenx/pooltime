@@ -209,7 +209,7 @@ last message, `said_at` when it wrote the last of that and `said_ats` when each 
 that asks you something (`{text, at}`; absent when none does), `tools` its last tool calls (`{name, summary, status: running|ok|error}`), `images`
 local image files it mentioned, `last_user_at` when you last typed into it (Unix ms), `answered_at` when you last answered a dialog there
 that asked all its text did by then (Unix ms; absent when you did not), `asked_in_dialog` the times
-(Unix ms) of its messages that led straight into a dialog that is open or was answered in full, `attached`
+(Unix ms) of its messages that led straight into a dialog that is open or was answered in full, and read as its question, `attached`
 whether a terminal or view has it open. `transcript: false` means only the session's `needs` is
 known. Text is redacted (token-shaped strings are masked).
 

@@ -4,7 +4,7 @@
 //! permission prompts, where a miss is the dangerous direction (a permission is always held, a
 //! question can be answered), so those cues are wide.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -350,7 +350,8 @@ fn is_answered(peek: &Peek, at: Option<u64>) -> bool {
     matches!((at, peek.answered_at), (Some(at), Some(answer)) if at <= answer)
 }
 
-/// Whether the message written `at` is one whose question a dialog put right after it.
+/// Whether the message written `at` is one whose question a dialog put right after it
+/// ([`reads_as`]).
 fn is_dialogs(peek: &Peek, at: Option<u64>) -> bool {
     at.is_some_and(|at| peek.asked_in_dialog.contains(&at))
 }
@@ -449,8 +450,56 @@ pub fn asks_apart(
         .is_some_and(|m| !asked_by(m, dialog))
 }
 
+/// Words that say nothing of what is asked.
+const PLAIN: &[&str] = &[
+    "a", "an", "and", "are", "be", "can", "could", "do", "does", "for", "go", "how", "i", "i'm",
+    "in", "is", "it", "me", "my", "of", "ok", "on", "one", "or", "pick", "choose", "prefer",
+    "should", "shall", "so", "that", "the", "them", "these", "this", "to", "use", "want", "we",
+    "what", "which", "who", "with", "would", "you", "your", "like", "please",
+];
+
 /// Whether a dialog with these questions asks all that `message` does.
 fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
+    let there = |q: &String| dialog.iter().any(|d| same_question(q, &d.question));
+    let asks = all_asks(message);
+    !asks.is_empty() && asks.iter().all(there)
+}
+
+/// Whether all that a message asks which led straight into a dialog reads as that dialog's own
+/// question: each says next to nothing by itself ("Which one do you prefer?"), or has at least
+/// half of its telling words in one question there, with its header and options. In doubt it does
+/// not: a question listed twice is better than one that is lost.
+pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
+    let of = |d: &pooltime_plugin::Question| {
+        let options = d.options.iter().map(|o| o.label.as_str());
+        let all = [d.question.as_str(), d.header.as_deref().unwrap_or_default()];
+        telling(&all.into_iter().chain(options).collect::<Vec<_>>().join(" "))
+    };
+    let there: Vec<BTreeSet<String>> = dialog.iter().map(of).collect();
+    let own = |q: &String| {
+        let says = telling(q);
+        let shares = |d: &BTreeSet<String>| says.intersection(d).count() * 2 >= says.len();
+        says.len() <= 1 || there.iter().any(shares)
+    };
+    let asks = all_asks(message);
+    !asks.is_empty() && asks.iter().all(own)
+}
+
+/// The words of `text` that say what it is about, each once, a plural as its singular.
+fn telling(text: &str) -> BTreeSet<String> {
+    let bare = words(&text.replace(':', " "));
+    let telling = bare
+        .split(' ')
+        .filter(|w| !w.is_empty() && !PLAIN.contains(w));
+    let one = |w: &str| match w.strip_suffix('s') {
+        Some(o) if o.len() > 2 && !o.ends_with('s') => o.to_owned(),
+        _ => w.to_owned(),
+    };
+    telling.map(one).collect()
+}
+
+/// All that a message asks the owner, with what it closes on.
+fn all_asks(message: &str) -> Vec<String> {
     let mut asks = owner_asks(message);
     let closing = closing_ask(message);
     if let Some(c) = closing.as_deref() {
@@ -459,21 +508,13 @@ fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
             asks.push(c);
         }
     }
-    let there = |q: &&str| dialog.iter().any(|d| same_question(q, &d.question));
-    !asks.is_empty() && asks.iter().all(there)
+    asks.into_iter().map(str::to_owned).collect()
 }
 
 /// Whether two questions are one: in the same words but for case, spaces, punctuation and
 /// markdown, or with the whole of the shorter one in the other, where that says enough by itself.
 /// In doubt they are two: an answer to one must not reach the other.
 fn same_question(a: &str, b: &str) -> bool {
-    // Words that say nothing of what is asked.
-    const PLAIN: &[&str] = &[
-        "a", "an", "and", "are", "be", "can", "could", "do", "does", "for", "go", "how", "i",
-        "i'm", "in", "is", "it", "me", "my", "of", "ok", "on", "one", "or", "pick", "choose",
-        "prefer", "should", "shall", "so", "that", "the", "them", "these", "this", "to", "use",
-        "want", "we", "what", "which", "who", "with", "would", "you", "your", "like", "please",
-    ];
     const ENOUGH: usize = 4;
     let bare = |t: &str| words(&t.replace(':', " "));
     let (x, y) = (bare(a), bare(b));
@@ -570,7 +611,7 @@ fn awaits_approval(s: &FleetSession, peek: &Peek) -> bool {
 }
 
 /// A dialog or a permission prompt is open, which any text counts as the answer to.
-fn prompt_open(s: &FleetSession, peek: &Peek) -> bool {
+pub fn prompt_open(s: &FleetSession, peek: &Peek) -> bool {
     let needs = s.info.needs.as_deref().unwrap_or_default();
     open_dialog(peek).is_some()
         || awaits_approval(s, peek)
@@ -1971,6 +2012,61 @@ mod tests {
         ] {
             assert_eq!(asked_by(text, &asks(dialog)), same, "{text} / {dialog:?}");
         }
+    }
+
+    #[test]
+    fn a_lead_in_reads_as_the_dialogs_question_by_half_its_telling_words() {
+        let ask = |question: &str, options: &[&str]| pooltime_plugin::Question {
+            question: question.into(),
+            header: Some("Checkout".into()),
+            options: (options.iter())
+                .map(|l| pooltime_plugin::QuestionOption {
+                    label: (*l).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let cart = ask(
+            "Which layout should I use for the cart?",
+            &["Wide columns", "Narrow rows"],
+        );
+        let table = ask("Which table layout do you want?", &[]);
+        let one = std::slice::from_ref(&cart);
+        let both = &[cart.clone(), table.clone()];
+        for (text, dialog, own) in [
+            // At most one telling word.
+            ("Which one do you prefer?", one, true),
+            ("Which layout do you want?", one, true),
+            ("Which style do you want?", one, true),
+            // Half of them there, and less than half.
+            ("Which cart theme do you want?", one, true),
+            ("Which layouts do you want on phones?", one, true),
+            ("Which cart theme colour do you want?", one, false),
+            // In its header and options.
+            ("Do you want wide columns at checkout?", one, true),
+            (
+                "Should I delete the old table?",
+                &[table.clone()][..],
+                false,
+            ),
+            // Not half in one question, though in two together.
+            (
+                "Do you want narrow table text for the old phones?",
+                &both[..],
+                false,
+            ),
+            // Each question of the text counts.
+            (
+                "Should I drop the orders table? Which layout do you want?",
+                one,
+                false,
+            ),
+            ("Two layouts are drawn.", one, false),
+        ] {
+            assert_eq!(reads_as(text, dialog), own, "{text}");
+        }
+        assert!(!reads_as("Should I delete the old table?", &[]));
     }
 
     /// With a dialog open, only that dialog's item stands, whatever the place.

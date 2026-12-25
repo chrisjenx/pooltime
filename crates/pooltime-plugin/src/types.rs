@@ -327,7 +327,8 @@ pub struct Peek {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<u64>,
     /// When its messages were written that went straight into a dialog, with nothing between, which
-    /// is open or had every question answered: what they ask is that dialog's (Unix milliseconds).
+    /// is open or had every question answered, and whose question reads as that dialog's own (Unix
+    /// milliseconds).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_in_dialog: Vec<u64>,
     /// Unix milliseconds of the assistant's last message asking the session for something.

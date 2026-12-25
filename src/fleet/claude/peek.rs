@@ -16,7 +16,7 @@ use pooltime_plugin::{
 use serde_json::Value;
 
 use super::ClaudeCli;
-use crate::fleet::server::assistant::stall::{asks_apart, owner_questions, prompts};
+use crate::fleet::server::assistant::stall::{asks_apart, owner_questions, prompts, reads_as};
 
 /// How much of the transcript's end is read.
 const TAIL_BYTES: u64 = 2_000_000;
@@ -348,12 +348,14 @@ struct Dialog {
     /// Its questions word for word, as its answers name them.
     names: Vec<String>,
     at: Option<u64>,
-    /// When the message was written that it follows directly.
+    /// When the message was written that it follows directly, where that asks the same.
     lead: Option<u64>,
 }
 
 impl Dialog {
-    fn opened(id: String, input: &Value, at: Option<u64>, lead: Option<u64>) -> Dialog {
+    fn opened(id: String, input: &Value, at: Option<u64>, lead: Option<(u64, String)>) -> Dialog {
+        let questions = parse_question(input);
+        let lead = lead.filter(|(_, text)| reads_as(text, &questions));
         let asked = input.get("questions").and_then(Value::as_array);
         let name = |q: &Value| {
             let name = q.get("question").and_then(Value::as_str);
@@ -361,10 +363,10 @@ impl Dialog {
         };
         Dialog {
             id,
-            questions: parse_question(input),
+            questions,
             names: (asked.into_iter().flatten()).map(name).collect(),
             at,
-            lead,
+            lead: lead.map(|(at, _)| at),
         }
     }
 
@@ -438,8 +440,9 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut answered_at: Option<u64> = None;
     // How many of `said` came before that answer.
     let mut settled = 0;
-    // The message just written, with nothing after it yet, and those that led into a dialog.
-    let mut lead: Option<u64> = None;
+    // The message just written, with nothing after it yet, and those that led into a dialog
+    // with what they ask.
+    let mut lead: Option<(u64, String)> = None;
     let mut asked_in_dialog: Vec<u64> = Vec::new();
     for line in text.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -493,9 +496,9 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                                 at,
                             });
                         }
+                        lead = at.map(|at| (at, t.clone()));
                         said.push(t);
                         said_ats.push(at);
-                        lead = at;
                     }
                 }
                 Some("tool_use") if assistant => {
