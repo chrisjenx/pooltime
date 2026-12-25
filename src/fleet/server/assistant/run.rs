@@ -11317,6 +11317,8 @@ mod tests {
         for l in [Level::Watch, Level::Safe, Level::Autopilot] {
             for (text, dialog, listed) in [
                 (TABLE, "Which table layout do you want?", true),
+                ("PR #12 is up. Can I merge it for you?", CART, true),
+                ("It is unused. Should I delete it?", CART, true),
                 ("Two are drawn. Which one do you prefer?", CART, false),
                 ("Two are drawn. Which layout do you want?", CART, false),
                 (

@@ -2504,9 +2504,10 @@ answering one does not hold back what the session asks next. Only the questions 
 answer count as answered: one you skipped stays open where the text asks it too.
 
 A message that leads straight into a dialog, with nothing between, is taken for that dialog's
-question when it reads as that: each question in it has at most one telling word ("Which one do you
-prefer?"), or at least half of its telling words are in one question of the dialog, with its header and
-options. While the dialog is open, and once all of it was answered, such a message is not listed by
+question when it reads as that: at least half of the telling words of each question in it are in one
+question of the dialog, with its header and options, or it only asks which, what, who, where, when or
+how, with at most one telling word and no act in it ("Which one do you prefer?", but not "Can I merge it
+for you?"). While the dialog is open, and once all of it was answered, such a message is not listed by
 itself; an item that is listed already stays. Any other question in the text is an item of its own,
 while the dialog is open and after it: only its own answer, your writing in the session or a look at
 it closes it. So one question can be there twice, in two wordings. The dialog's item comes first, and

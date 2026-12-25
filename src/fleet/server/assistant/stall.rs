@@ -466,8 +466,8 @@ fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
 }
 
 /// Whether all that a message asks which led straight into a dialog reads as that dialog's own
-/// question: each says next to nothing by itself ("Which one do you prefer?"), or has at least
-/// half of its telling words in one question there, with its header and options. In doubt it does
+/// question: each has at least half of its telling words in one question there, with its header and
+/// options, or only asks for a choice ([`only_chooses`]). In doubt it does
 /// not: a question listed twice is better than one that is lost.
 pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
     let of = |d: &pooltime_plugin::Question| {
@@ -478,11 +478,32 @@ pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
     let there: Vec<BTreeSet<String>> = dialog.iter().map(of).collect();
     let own = |q: &String| {
         let says = telling(q);
-        let shares = |d: &BTreeSet<String>| says.intersection(d).count() * 2 >= says.len();
-        says.len() <= 1 || there.iter().any(shares)
+        let shared = |d: &BTreeSet<String>| says.intersection(d).count();
+        let shares = |d: &BTreeSet<String>| shared(d) > 0 && shared(d) * 2 >= says.len();
+        there.iter().any(shares) || (says.len() <= 1 && only_chooses(q))
     };
     let asks = all_asks(message);
     !asks.is_empty() && asks.iter().all(own)
+}
+
+/// Whether a question with next to no telling words asks which, what or how, and not whether to act
+/// or about an act ("Which one do you prefer?", but not "Can I merge it?" or "When do I merge it?").
+fn only_chooses(question: &str) -> bool {
+    const ASKS: &[&str] = &["which", "what", "who", "where", "when", "how"];
+    // What a yes-or-no question begins with.
+    const WHETHER: &[&str] = &[
+        "am", "are", "can", "could", "do", "does", "is", "may", "shall", "should", "will", "would",
+    ];
+    // What a verb for something done comes right after.
+    const ACTS: &[&str] = &["i", "we", "to", "be"];
+    let bare = words(&question.replace(':', " "));
+    let all: Vec<&str> = bare.split(' ').collect();
+    let Some(asks) = all.iter().position(|w| ASKS.contains(w)) else {
+        return false;
+    };
+    let tells = |w: &&str| !PLAIN.contains(w);
+    let first = !all[..asks].iter().any(|w| WHETHER.contains(w) || tells(w));
+    first && !(all.windows(2)).any(|p| ACTS.contains(&p[0]) && tells(&p[1]))
 }
 
 /// The words of `text` that say what it is about, each once, a plural as its singular.
@@ -2035,14 +2056,22 @@ mod tests {
         let one = std::slice::from_ref(&cart);
         let both = &[cart.clone(), table.clone()];
         for (text, dialog, own) in [
-            // At most one telling word.
+            // At most one telling word: a choice, or that word is there.
             ("Which one do you prefer?", one, true),
             ("Which layout do you want?", one, true),
             ("Which style do you want?", one, true),
+            ("Can I use rows?", one, true),
+            // An act, whatever it begins with.
+            ("Can I merge it for you?", one, false),
+            ("Should I delete it?", one, false),
+            ("Can I go on?", one, false),
+            ("When should I merge it?", one, false),
+            ("Do you want to merge it when you can?", one, false),
             // Half of them there, and less than half.
             ("Which cart theme do you want?", one, true),
             ("Which layouts do you want on phones?", one, true),
             ("Which cart theme colour do you want?", one, false),
+            ("Which one looks best?", one, false),
             // In its header and options.
             ("Do you want wide columns at checkout?", one, true),
             (
