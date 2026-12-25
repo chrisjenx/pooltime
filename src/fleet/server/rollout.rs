@@ -319,6 +319,11 @@ fn judge(turn: &mut Turn, goal: &Goal, m: Option<&MachineInfo>, now_ms: u64) -> 
     if u.attempt_ms.is_some() && u.attempt_ms != turn.before {
         turn.began_ms.get_or_insert(now_ms);
     }
+    // Installed, and waiting for its turns before it restarts (for hours, if they go on): the
+    // time that takes doesn't count.
+    if u.state == UpdateState::Deferred && turn.began_ms.is_some() {
+        turn.began_ms = Some(now_ms);
+    }
     let detail = || u.detail.clone().unwrap_or_default();
     match u.state {
         UpdateState::Blocked => Judged::Passed(detail()),
@@ -519,6 +524,22 @@ mod tests {
         assert_eq!(t.after(44), ["m1"]);
         assert!(t.after(1).is_empty());
         assert!(t.r.status().why.unwrap().starts_with("not done after 45"));
+    }
+
+    #[test]
+    fn one_that_waits_for_its_turns_after_the_install_has_not_failed() {
+        let mut t = T::new();
+        t.after(0);
+        t.update("m1", UpdateState::Behind, 2);
+        t.after(1);
+        t.update("m1", UpdateState::Deferred, 2);
+        for _ in 0..5 {
+            // It keeps the turn: the new version is on its disk already.
+            assert_eq!(t.after(60), ["m1"]);
+        }
+        t.arrives("m1");
+        t.after(1);
+        assert_eq!(t.after(1), ["m2"]);
     }
 
     #[test]
