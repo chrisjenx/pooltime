@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.68.0](https://github.com/chrisjenx/pooltime/compare/v1.67.0...v1.68.0) (2026-12-25)
+
+
+### Features
+
+* **assistant:** two keys send an answer, and every session of a project is on its page ([#404](https://github.com/chrisjenx/pooltime/issues/404)) ([4cf44f4](https://github.com/chrisjenx/pooltime/commit/4cf44f42af13b6194186231cf3f7786e4b705a9b))
+
+
+### Bug Fixes
+
+* **assistant:** questions are found, kept, and answered where they were asked ([#401](https://github.com/chrisjenx/pooltime/issues/401)) ([2a17056](https://github.com/chrisjenx/pooltime/commit/2a1705623b1239079d4c983366751b919aa767ea))
+
 ## [1.67.0](https://github.com/chrisjenx/pooltime/compare/v1.66.0...v1.67.0) (2026-12-24)
 
 
