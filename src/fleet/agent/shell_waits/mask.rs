@@ -46,30 +46,61 @@ fn step(text: &str) -> usize {
     }
 }
 
-/// The quotes that are open on a line, the innermost last.
+/// The quotes that are open on a line, the innermost last. A quoted `$(…)` stands among them as a
+/// `(`, as do brackets in it: quotes inside are its own.
 #[derive(Clone, Default)]
 struct Quotes(Vec<Quote>);
 
 impl Quotes {
-    fn read(&mut self, text: &str) {
-        let mut at = 0;
-        while at < text.len() {
-            let rest = &text[at..];
-            match quote_at(rest) {
-                Some((_, q)) => self.turn(q),
-                None if rest.starts_with('\n') => self.0.clear(),
-                None => {}
+    /// Reads `text` from `from` to `to`.
+    fn read(&mut self, text: &str, from: usize, to: usize) {
+        let mut at = from;
+        while at < to {
+            if text[at..].starts_with('\n') {
+                self.0.clear();
             }
-            at += step(rest);
+            at += self.step(text, at);
         }
     }
 
-    /// `q` closes the one it opened, and those left open inside, or opens one.
+    /// Reads the [`step`] at `at`, and returns its length.
+    fn step(&mut self, text: &str, at: usize) -> usize {
+        let rest = &text[at..];
+        if let Some((_, q)) = quote_at(rest) {
+            self.turn(q);
+        } else if rest.starts_with('(') && self.opens(&text[..at]) {
+            self.0.push((0, '('));
+        } else if rest.starts_with(')') && self.in_command() {
+            self.0.pop();
+        }
+        step(rest)
+    }
+
+    /// `q` closes the one it opened, and those left open inside, or opens one. Only a `'` closes
+    /// one outside the `$(…)` it stands in: to a shell, all in `'…'` is text.
     fn turn(&mut self, q: Quote) {
-        match self.0.iter().position(|o| *o == q) {
-            Some(i) => self.0.truncate(i),
+        let own = match q.1 {
+            '\'' => 0,
+            _ => self.0.iter().rposition(|o| o.1 == '(').map_or(0, |i| i + 1),
+        };
+        match self.0[own..].iter().position(|o| *o == q) {
+            Some(i) => self.0.truncate(own + i),
             None => self.0.push(q),
         }
+    }
+
+    /// Whether a `(` after `before` is one to keep. That of `\$(` is in `\"…\"`: another shell's.
+    fn opens(&self, before: &str) -> bool {
+        match self.0.last() {
+            None | Some((_, '\'')) => false,
+            Some((_, '(')) => true,
+            Some((n, _)) => before.ends_with('$') && (*n > 0 || !before.ends_with("\\$")),
+        }
+    }
+
+    /// Whether the innermost is a `$(…)`, or a bracket in one.
+    fn in_command(&self) -> bool {
+        self.0.last().is_some_and(|q| q.1 == '(')
     }
 }
 
@@ -100,12 +131,12 @@ pub(super) fn values(text: &str) -> String {
             if let Some((from, to)) = value(text, at, at + n, quotes.clone()) {
                 out.push_str(&text[at + n..from]);
                 out.push_str(MARK);
-                quotes.read(&text[at + n..to]);
+                quotes.read(text, at + n, to);
                 n = to - at;
             }
         } else {
             out.push_str(&rest[..n]);
-            quotes.read(&rest[..n]);
+            quotes.read(text, at, at + n);
         }
         at += n;
     }
@@ -157,15 +188,12 @@ fn value(text: &str, start: usize, end: usize, mut quotes: Quotes) -> Option<(us
     // What closes around the name: `['API_KEY']`.
     let mut quoted = false;
     loop {
-        if let Some((n, q)) = quote_at(&text[at..]) {
+        if quote_at(&text[at..]).is_some() {
             quoted = true;
-            quotes.turn(q);
-            at += n;
-        } else if text[at..].starts_with([')', ']', '}']) {
-            at += 1;
-        } else {
+        } else if !text[at..].starts_with([')', ']', '}']) {
             break;
         }
+        at += quotes.step(text, at);
     }
     let gap = blanks(&text[at..]);
     at += gap;
@@ -184,6 +212,10 @@ fn value(text: &str, start: usize, end: usize, mut quotes: Quotes) -> Option<(us
         return (signs_in && !given.starts_with('-')).then_some((from, to));
     };
     at += gives.len();
+    // `-v $PWD:/app`, `$(pwd):/app` and `token::name` are no headers.
+    let variable = text[..start].ends_with('$') || text[..start].ends_with("$(");
+    let in_word =
+        text[at..].starts_with(':') || (variable && !text[at..].starts_with(char::is_whitespace));
     let mut from = at + blanks(&text[at..]);
     let string = |at: usize| {
         // `f"…"`
@@ -202,6 +234,7 @@ fn value(text: &str, start: usize, end: usize, mut quotes: Quotes) -> Option<(us
     let to = match *gives {
         ":" if joined => To::Word,
         ":" if string(from) => To::Item,
+        ":" if in_word => To::Word,
         ":" => To::Line,
         "=" if before.contains('?') => To::Parameter,
         "==" | "===" | "!=" | "!==" => To::Word,
@@ -213,7 +246,18 @@ fn value(text: &str, start: usize, end: usize, mut quotes: Quotes) -> Option<(us
 
 /// Where the value that starts at `from` starts and ends. `None` for an empty one and for a plain
 /// `$NAME`.
-fn reach(text: &str, from: usize, mut quotes: Quotes, mut to: To) -> Option<(usize, usize)> {
+fn reach(text: &str, mut from: usize, mut quotes: Quotes, mut to: To) -> Option<(usize, usize)> {
+    let ends = |c: char| c.is_whitespace() || ";|&),]}\\".contains(c);
+    if to == To::Parameter {
+        // `'…?key='hunter2` goes on after the quotes.
+        let mut start = from;
+        while let Some((n, _)) = quote_at(&text[start..]) {
+            start += n;
+        }
+        if !text[start..].starts_with(ends) {
+            from = start;
+        }
+    }
     let mut at = from;
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
@@ -221,7 +265,6 @@ fn reach(text: &str, from: usize, mut quotes: Quotes, mut to: To) -> Option<(usi
             if quotes.0.last() == Some(&q) {
                 // `'X-Key: '$KEY` and `"Bearer " + key` go on after the quotes.
                 let more = &rest[n..];
-                let ends = |c: char| c.is_whitespace() || ";|&),]}\\".contains(c);
                 if added(more) == 0 && (more.is_empty() || more.starts_with(ends)) {
                     break;
                 }
@@ -230,15 +273,17 @@ fn reach(text: &str, from: usize, mut quotes: Quotes, mut to: To) -> Option<(usi
                     to = if added(more) > 0 { To::Item } else { To::Word };
                 }
                 at += n;
-            } else if to == To::Line || (q.0 > 0 && quotes.0.is_empty()) {
+            } else if (to == To::Line && !quotes.in_command()) || (q.0 > 0 && quotes.0.is_empty()) {
                 at += n;
             } else {
                 at += string(rest);
             }
             continue;
         }
-        let free = quotes.0.is_empty();
+        let command = quotes.in_command();
+        let free = command || quotes.0.is_empty();
         let ends = match to {
+            To::Line | To::Statement if command && c == ')' => true,
             To::Line => c == '\n',
             To::Statement => {
                 // `a || "b"` is a value and another for when it is missing.
@@ -255,7 +300,7 @@ fn reach(text: &str, from: usize, mut quotes: Quotes, mut to: To) -> Option<(usi
                 n if n > 0 && to != To::Line && to != To::Parameter => n,
                 _ => break,
             },
-            '(' if to != To::Line => closed(rest, '(', ')'),
+            '(' if to != To::Line || command => closed(rest, '(', ')'),
             '{' if to != To::Line => closed(rest, '{', '}'),
             _ => step(rest),
         };
@@ -281,13 +326,11 @@ fn added(text: &str) -> usize {
 
 /// The length of the string `text` starts with; without an end, of its line.
 fn string(text: &str) -> usize {
-    let Some((mut at, open)) = quote_at(text) else {
-        return 0;
-    };
+    let mut quotes = Quotes::default();
+    let mut at = 0;
     while at < text.len() {
-        let rest = &text[at..];
-        at += step(rest);
-        if quote_at(rest).is_some_and(|(_, q)| q == open) {
+        at += quotes.step(text, at);
+        if quotes.0.is_empty() {
             return at;
         }
     }
@@ -468,6 +511,43 @@ mod tests {
                 "curl -H 'X-Api-Key: ••• url",
             ),
             ("Authorization: hun ter2x\nls", "Authorization: •••\nls"),
+            // Quotes in a quoted `$(…)` are its own.
+            (
+                r#"until [ "$(curl -s -H "Authorization: Bearer $TOKEN" https://x/approvals/7 | jq -r .status)" = approved ]; do sleep 10; done"#,
+                r#"until [ "$(curl -s -H "Authorization: •••" https://x/approvals/7 | jq -r .status)" = approved ]; do sleep 10; done"#,
+            ),
+            (
+                r#"s="$(curl -H "Authorization: Bearer hunter2x" https://x/y | jq .z)"; echo $s"#,
+                r#"s="$(curl -H "Authorization: •••" https://x/y | jq .z)"; echo $s"#,
+            ),
+            (
+                r#"[ "$(curl -u "$U:$P" https://x/y | jq -r .state)" == "SUCCESS" ]"#,
+                r#"[ "$(curl -u ••• https://x/y | jq -r .state)" == "SUCCESS" ]"#,
+            ),
+            (
+                r#"ssh h "[ \"\$(curl -H \"X-Key: hunter2x\" url)\" = ok ] && ./w.sh""#,
+                r#"ssh h "[ \"\$(curl -H \"X-Key: •••\" url)\" = ok ] && ./w.sh""#,
+            ),
+            (
+                r#"bash -c '[ "$(curl -H '\''X-Key: hunter2x'\'' url)" = ok ] && ./w.sh'"#,
+                r#"bash -c '[ "$(curl -H '\''X-Key: •••'\'' url)" = ok ] && ./w.sh'"#,
+            ),
+            (
+                r#"[ "$( (x); curl -H "X-Key: hunter2x" url)" = ok ] && ./w.sh"#,
+                r#"[ "$( (x); curl -H "X-Key: •••" url)" = ok ] && ./w.sh"#,
+            ),
+            (
+                r#"[ "$(echo token: $(x) hunter2x)" = "ok" ] && ./w.sh"#,
+                r#"[ "$(echo token: •••)" = "ok" ] && ./w.sh"#,
+            ),
+            (
+                r#"[ "$(x TOKEN)" = "hunter2x" ] && ./w.sh"#,
+                r#"[ "$(x TOKEN)" = ••• ] && ./w.sh"#,
+            ),
+            (
+                r#"TOKEN="$(curl -H "X: hun ter2x" url)" ./w.sh"#,
+                "TOKEN=••• ./w.sh",
+            ),
             // URLs.
             (
                 "psql postgres://me:hunter2x@db/x",
@@ -485,6 +565,36 @@ mod tests {
             (
                 "curl https://h/x?a=1&key=hunter2x -v",
                 "curl https://h/x?a=1&key=••• -v",
+            ),
+            (
+                "curl 'https://x/a?token='hunter2x'&id=3'",
+                "curl 'https://x/a?token='•••'&id=3'",
+            ),
+            (
+                "curl 'https://x/a?key='hunter2x",
+                "curl 'https://x/a?key='•••",
+            ),
+            (
+                "curl https://h/x?token=\"hunter2x\"",
+                "curl https://h/x?token=\"•••\"",
+            ),
+            ("curl -u$KEY:hunter2x url", "curl -u$KEY:••• url"),
+            // A variable or a path before a colon is no header.
+            (
+                "docker run --rm -v $PWD:/app -w /app node:20 ./wait-for-phone.sh",
+                "docker run --rm -v $PWD:••• -w /app node:20 ./wait-for-phone.sh",
+            ),
+            (
+                "docker run -v \"$(pwd)\":/app node:20 ./w.sh",
+                "docker run -v \"$(pwd)\":••• node:20 ./w.sh",
+            ),
+            (
+                "echo \"$KEY:hunter2x\" | nc h 1",
+                "echo \"$KEY:•••\" | nc h 1",
+            ),
+            (
+                "cargo test token:: && ./w.sh",
+                "cargo test token:••• && ./w.sh",
             ),
             ("PASS=\"hunter2x", "PASS=•••"),
         ];
@@ -529,6 +639,11 @@ mod tests {
             "echo é•ü \\",
             "KEY=\n./wait.sh",
             "for k in \"${KEYS[@]}\"; do ./wait.sh $k; done",
+            "docker run -v ${PWD}:/app node:20 ./wait.sh",
+            "PATH=$PWD:$PATH ./wait.sh",
+            "curl 'https://x/a?token='; ./wait.sh",
+            "curl 'https://x/a?token=';./wait.sh",
+            "curl 'https://x/a?token='$TOKEN'&id=3' | grep ok",
         ] {
             assert_eq!(values(text), text);
         }
