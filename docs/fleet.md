@@ -2595,16 +2595,21 @@ there before anything was read:
   quoted are steps, in the order they stand in, each by its place: the same words may be there twice.
   `brief.passages` has where they stand, as written: `{"from", "link", "at", "of", "rest", "lines"}`, `at` being
   when another message than the asking one was written, `of` how many lines the passage has and `rest` how many
-  more its text has. Each of `lines` is `{"n", "text", "deep", "step", "over", "joined", "code"}`: `n` its place
+  more its text has. Each of `lines` is `{"n", "text", "deep", "step", "over", "after", "joined", "code"}`: `n` its place
   from 1 to `of` (one that isn't there was left out: 60 lines and 8 KB at most, the steps first), `text` with its
   markdown, `step` which of `todo` it is, `over: true` what says what the steps under it are (the line that leads
-  the list in, a table's head, the item they are in), `joined: true` a further sentence of one paragraph, `code: true`
+  the list in, a table's head, the item they are in), `after: true` the line right after the last step, whatever it
+  says (shown, dimmed, wherever that step is: it may turn the steps around), `joined: true` a further sentence of one paragraph, `code: true`
   no markdown. A line without `step` is only there to read: a client never shows it as something to do, and
   one that shows fewer lines than `of` says so. `brief.also` names every other place that may have steps, whether it
-  does or not: `{"label", "link", "at", "why"}`, `why` having what the judge didn't get of it (`unread`, `skipped`,
-  `cut`, `section`, `comments`, `stranger`). A job without steps only means that none were found: `ask` then offers
-  to ask for the `steps`, and that is the suggestion only where `also` and `passages` are empty. Only you ask for a
-  `link` or `steps`: the assistant doesn't by itself, at any level.
+  does or not: `{"label", "link", "at", "why", "other", "more"}`, `why` having what the judge didn't get of it
+  (`unread`, `skipped`, `cut`, `section`, `comments`, `stranger`). In this order: what the message that asks names,
+  what the passages name, what was not read or not all, and then, with `other: true`, earlier messages with a list.
+  Issues, pull requests and documents that only the session's other messages name are one last entry (`7 named in its
+  other messages`); `more` is how many an entry only counts. A job without steps only means that none were found: `ask` then offers
+  to ask for the `steps`, and that is the suggestion only where there are no `passages` and `also` has nothing but those with `other`. Only you ask for a
+  `link` or `steps`: the assistant doesn't by itself, at any level. `brief.todo_read` is for the next look at the same
+  question (hashes of the texts, and which lines were marked): a client leaves it alone.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
@@ -3310,6 +3315,7 @@ stand above the answers, each with where it says so (a link):
     To do      In the Data form:
                - Set Retention to 30 days
                - Set Shared with to nobody  issue #163
+               The rest stays as it is.
                → all 7 lines as written · Also see: #170 · an earlier message, 14:02
 ```
 
@@ -3326,15 +3332,20 @@ the message counts.
 Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
 written, from its heading and the line that leads it in to the sentence after it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
-decides what it does to the list. The row has up to 4 steps (`+10 more`) with the line that leads them in, and says
+decides what it does to the list. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
 `→ all 7 lines as written` whenever the passage has more than that.
 
 `Also see` names every other place that may have steps, without a guess whether it does: the issues and
 documents that the message or its sources name, the session's other messages since you last wrote that have a
 list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
-`others' words not read`). Without steps the row says `I found no steps`, never that there are none, and names
-those places; to ask the session is then offered beside them (`Or`), and is the suggestion (`I'd do`) only where there is no
-such place. With an older server or agent, an item that offers "Done" says that `the steps are not listed here`.
+`others' words not read`). What the question itself names comes first. What only the session's other messages name
+is counted at the end (`7 named in its other messages`). Without steps the row says `I found no steps`, never that there are none, and names
+those places; to ask the session is then offered beside them (`Or`), and is the suggestion (`I'd do`) only where
+the question points to no such place: an earlier message with a list is none. With an older server or agent, an item that offers "Done" says that `the steps are not listed here`.
+
+A new look at a question that is still open keeps the steps that were marked, and only adds to them, as long as the
+message that asks, what it names and every source with a step read the same. When one of those changed, or can't be
+read any more, the steps are found anew.
 
 **Several questions** at once are answered one by one, on the page and on the card:
 

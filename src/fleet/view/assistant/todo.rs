@@ -127,8 +127,9 @@ fn besides(says: &Says, b: Option<&ItemBrief>, hidden: Option<String>, full: boo
         }
         out.push(p);
     }
-    if also.len() > most {
-        out.push(Piece::say(format!("+{}", also.len() - most), grey()));
+    let more: u32 = also.iter().skip(most).map(|a| a.more.max(1)).sum();
+    if more > 0 {
+        out.push(Piece::say(format!("+{more}"), grey()));
     }
     if asked {
         out.push(Piece::say("→ has what it asked", grey()));
@@ -225,8 +226,27 @@ impl App {
             let first = lead("- ");
             let next = vec![Span::raw(" ".repeat(f.text + 2))];
             out.wrapped(first, next, &s.text, linker, text_w - 2, None, Style::new());
+            // The line after the last step of a passage may turn it around: under where it stands.
+            let mut after = |out: &mut CardLines| {
+                for (k, p) in passages.iter().enumerate() {
+                    let last = p.lines.iter().rposition(|l| l.step.is_some());
+                    let next = last.filter(|at| is(&p.lines[*at]));
+                    let next = next.and_then(|at| p.lines.get(at + 1)).filter(|l| l.after);
+                    if let Some(l) = next {
+                        let next = vec![Span::raw(" ".repeat(f.text))];
+                        // Another item has no dash here: each with one is a step.
+                        let said = ["- ", "* ", "+ "]
+                            .iter()
+                            .find_map(|m| l.text.strip_prefix(m));
+                        let said = said.unwrap_or(&l.text);
+                        out.wrapped(next.clone(), next, said, linker, text_w, None, grey);
+                        shown.push((k, l.n));
+                    }
+                }
+            };
             // Where it stands, once after the last of those from the same.
             if steps.get(n + 1).is_some_and(|s2| s2.from == s.from) && n + 1 < most {
+                after(out);
                 continue;
             }
             let named = s.link.as_deref().filter(|_| !s.from.is_empty());
@@ -262,6 +282,7 @@ impl App {
                     bold,
                 });
             }
+            after(out);
         }
         shown.sort_unstable();
         shown.dedup();

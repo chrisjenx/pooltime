@@ -1978,6 +1978,12 @@ async fn judge<'a>(
         shown: !examples.is_empty(),
         own_words: examples.iter().any(|e| e.owner != AGREED_GUESS),
     };
+    // A new look at the same question keeps what was marked: the agent sees whether it is the same.
+    let sid = job.sid().to_owned();
+    let open = db(a, move |st| st.open_items_for_session(&sid)).await;
+    let open = open.unwrap_or_default().into_iter();
+    let marks = open.filter_map(|i| a.with_text(i).brief?.todo_read);
+    let marks = marks.collect();
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1990,6 +1996,7 @@ async fn judge<'a>(
         earlier,
         // Fetched text is kept nowhere: not even fetched where a profile keeps none.
         named: job.policy.store_text,
+        marks,
     };
     // Checked and counted in one step, so jobs running side by side cannot both take the last
     // run.
@@ -6191,6 +6198,39 @@ mod tests {
         assert_eq!(is.len(), 1);
         let figures = a(&state).store().figures("default", "o/shop", 0).unwrap();
         (was, is.remove(0), figures)
+    }
+
+    /// A new look is told what the last one marked.
+    #[tokio::test]
+    async fn a_second_look_is_told_what_was_marked() {
+        use crate::fleet::proto::{TodoRead, TodoStep};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let s = blocked("s1", "default", "o/shop", "Which region?");
+        let can = [ALL, &[capability::JUDGE_FACTS]].concat();
+        report(&state, "m1", &can, vec![profile("default", true)], vec![s]);
+        let read = TodoRead {
+            asks: "a1".into(),
+            ..TodoRead::default()
+        };
+        let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+        v.brief.job = Some(true);
+        v.brief.todo = vec![TodoStep {
+            text: "Press Save".into(),
+            ..TodoStep::default()
+        }];
+        v.brief.todo_read = Some(read.clone());
+        let f = fake(&state, "m1", answers(REGION, judged(v)));
+        for _ in 0..2 {
+            run(&mut Supervisor::new(a(&state).clone()), &state).await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let told = f.judges().into_iter().map(|c| match c {
+            Command::Judge { marks, .. } => marks,
+            _ => unreachable!(),
+        });
+        assert_eq!(told.collect::<Vec<_>>(), [vec![], vec![read]]);
     }
 
     /// Held before facts were written, for want of a picture; `suggests` "Region B" on `basis`.
@@ -10404,7 +10444,8 @@ mod tests {
     /// A job has its steps, each source to open, or the session owes them.
     #[tokio::test]
     async fn a_job_has_its_steps_or_owes_them() {
-        use crate::fleet::proto::{AskType, TodoAlso, TodoStep};
+        use crate::fleet::proto::{AskType, DialogOption, DialogQuestion, OptionMeans};
+        use crate::fleet::proto::{TodoAlso, TodoStep};
         let issue = "https://github.com/o/shop/issues/163";
         let step = TodoStep {
             text: "Set Retention to 30 days".into(),
@@ -10419,10 +10460,17 @@ mod tests {
             link: Some(issue.into()),
             ..TodoAlso::default()
         };
+        // The question doesn't point there.
+        let earlier = TodoAlso {
+            label: "an earlier message".into(),
+            other: true,
+            ..TodoAlso::default()
+        };
         for (job, todo, also, owes) in [
             (Some(true), vec![step.clone()], vec![], false),
             (Some(true), vec![], vec![], true),
             (Some(true), vec![], vec![place], true),
+            (Some(true), vec![], vec![earlier], true),
             (Some(false), vec![], vec![], true),
             (None, vec![], vec![], false),
         ] {
@@ -10441,6 +10489,15 @@ mod tests {
                 v.ask_type = AskType::Physical;
                 (v.brief.job, v.brief.todo) = (job, todo.clone());
                 v.brief.also = also.clone();
+                v.brief.dialog = vec![DialogQuestion {
+                    question: "Is the data form updated?".into(),
+                    options: vec![DialogOption {
+                        label: "Done".into(),
+                        means: Some(OptionMeans::Done),
+                        ..DialogOption::default()
+                    }],
+                    ..DialogQuestion::default()
+                }];
                 let p = the_peek(&["Where does the data form stand?"]);
                 let f = fake(&state, "m1", answers_peek(p, judged(v)));
                 let mut sup = Supervisor::new(a(&state).clone());
@@ -10453,9 +10510,15 @@ mod tests {
                 let item = open(&state).remove(0);
                 // On disk only where text is kept.
                 let kept = if store_text { &todo[..] } else { &[] };
-                assert_eq!(item.brief.unwrap_or_default().todo, kept);
+                let brief = item.brief.unwrap_or_default();
+                assert_eq!(brief.todo, kept);
+                // To ask is the pick only where nothing points to them.
+                if job == Some(true) && owes && store_text {
+                    let picked = brief.dialog.iter().any(|q| !q.pick.is_empty());
+                    assert_eq!(picked, also.iter().all(|a| a.other), "{also:?}");
+                }
                 let opens = item.looks.iter().any(|l| l.target == issue);
-                let links = !todo.is_empty() || !also.is_empty();
+                let links = !todo.is_empty() || also.iter().any(|a| a.link.is_some());
                 assert_eq!(opens, links && store_text);
                 let owed = item.ask.map(|a| a.missing);
                 assert_eq!(owed, owes.then(|| vec![Missing::Steps]), "{job:?}");

@@ -4367,10 +4367,12 @@ async fn handle(
             examples,
             earlier,
             named,
+            marks,
         } => {
             let mut input = judge::gather(cli, session_id, *stall, *care, rules).await?;
             input.examples = examples.clone();
             input.earlier = earlier.clone();
+            input.marks = marks.clone();
             input.gh = named.then(|| crate::fleet::claude::named::gh().to_owned());
             // The session's folder is read only when it is not the home folder or a folder
             // holding (or inside) a profile's or this agent's own.
@@ -5574,6 +5576,7 @@ esac
                 examples: Vec::new(),
                 earlier: None,
                 named: false,
+                marks: Vec::new(),
             }
         }
 
