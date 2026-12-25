@@ -218,6 +218,9 @@ impl Room {
     }
 }
 
+/// Takes what gives way next.
+type Give<'a> = dyn FnMut(&dyn Fn(&mut Room)) + 'a;
+
 /// How the page is tried, in the order things give way until every decision is in sight. Neither
 /// what a decision is called, what it needs nor its answers ever go. `narrow`: one line a closed
 /// decision from the start; `short` or narrow: the project's own facts go before a decision's.
@@ -258,16 +261,27 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>)
     if short {
         give(&|r| r.head = false);
     }
+    // Last of all a question loses what follows it, and then its own beginning.
+    let asked = |give: &mut Give| {
+        for n in [12, 8, 6, 4, 2, 1, 0] {
+            give(&|r| r.open.after = n);
+        }
+        for n in [12, 8, 6, 5, 4, 3] {
+            give(&|r| r.open.ask = n);
+        }
+    };
     if let Some((_, least)) = dialog.filter(|(most, _)| *most == ALL) {
+        give(&|r| r.open.told = false);
         // What each option says of itself is worth less than two rows of what it is about.
         for n in [12, 8, 6, 5, 4, 3, 2] {
             give(&|r| r.open.said = n);
         }
-        give(&|r| r.open.told = false);
         give(&|r| r.open.since = 1);
         give(&|r| r.open.facts = 0);
         give(&|r| r.open.why = false);
         give(&|r| r.open.about = false);
+        give(&|r| r.open.here = false);
+        asked(&mut give);
         give(&|r| r.open.said = 1);
         give(&|r| r.open.said = least);
         return out;
@@ -283,6 +297,8 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>)
         give(&|r| r.open.why = false);
         // The question and all of its options are worth more than what each says of itself.
         give(&|r| r.open.about = false);
+        give(&|r| r.open.here = false);
+        asked(&mut give);
         return out;
     }
     if given {
@@ -1456,7 +1472,7 @@ impl App {
 
     /// `→`: one step in. A section opens or closes, a decision shows its card, a working
     /// session opens.
-    fn page_deeper(&mut self, now: Instant) -> Action {
+    pub(super) fn page_deeper(&mut self, now: Instant) -> Action {
         match self.assistant.page.as_ref().and_then(|p| p.cursor.clone()) {
             Some(Sel::Section(s)) => self.page_toggle(s),
             Some(Sel::Session(_) | Sel::Todo(_)) => return self.open_here(now),
@@ -2488,14 +2504,25 @@ impl App {
             if scrolls.as_ref().is_some_and(more) {
                 break;
             }
-            // What a question is about has all the rows that are left.
+            // The question, what follows it and then what it is about have the rows that are left.
             let grown = |left: usize| {
-                let mut room = room;
+                let of = |b: &[Block]| b.iter().map(|b| b.out.len()).sum::<usize>();
+                let (has, about) = (
+                    of(&blocks),
+                    blocks.iter().map(|b| b.out.about).sum::<usize>(),
+                );
+                let mut ways = [room; 3];
+                ways[0].open.ask = room.open.ask.saturating_add(left);
+                ways[1].open.after = room.open.after.saturating_add(left);
                 if matches!(dialog, Some((ALL, _))) && room.open.said < ALL {
-                    let has = blocks.iter().map(|b| b.out.about).sum::<usize>();
-                    room.open.said = has + left;
+                    ways[2].open.said = about + left;
                 }
-                room
+                let more = ways.into_iter().filter(|r| left > 0 && *r != room);
+                let mut more = more.filter(|r| {
+                    let rows = of(&self.page_blocks(width, *r, now_ms, now));
+                    rows > has && rows <= has + left
+                });
+                more.next().unwrap_or(room)
             };
             if d.out.len() + tall <= height {
                 let more = grown(height - d.out.len() - tall);
@@ -2600,15 +2627,21 @@ impl App {
             _ => scroll,
         };
         let s = if cut == 1 { "" } else { "s" };
+        // What its session said has no row here.
+        let all = if dialog.is_some() {
+            "→ all of it · "
+        } else {
+            ""
+        };
         if cut > 0 {
             if let Some(t) = title.take() {
                 d.block(t, p.cursor.as_ref());
             }
-            d.line(mark(format!("↑ {cut} line{s}")), None);
+            d.line(mark(format!("{all}↑ {cut} line{s}")), None);
         } else if above > 0 {
             d.line(mark(format!("↑ {above} above")), None);
         } else if scroll > 0 {
-            d.line(mark("↑ more".into()), None);
+            d.line(mark(format!("{all}↑ more")), None);
         }
         if let Some(t) = title {
             d.block(t, p.cursor.as_ref());

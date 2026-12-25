@@ -41,6 +41,46 @@ pub(super) struct Frame {
     told: bool,
     /// All of it was in sight.
     whole: bool,
+    /// The question that was not all on screen yet.
+    unread: Option<usize>,
+}
+
+/// What of a question was on screen: it goes once all of it was, however long it is.
+#[derive(Debug, Default)]
+pub(super) struct Read {
+    text: String,
+    lines: Vec<String>,
+    had: std::collections::BTreeSet<usize>,
+    whole: bool,
+}
+
+impl Read {
+    /// `rows` are on screen, and `lines` are those of the question.
+    fn see(&mut self, text: String, lines: &[Line], rows: &[String]) {
+        let drawn: Vec<String> = lines.iter().map(|l| packed(&l.to_string())).collect();
+        if self.text != text {
+            *self = Read {
+                text,
+                ..Read::default()
+            };
+        }
+        if self.lines != drawn {
+            (self.lines, self.had) = (drawn, Default::default());
+        }
+        // Two at a time: a short one stands in many a row.
+        for (n, two) in lines.windows(2.min(lines.len()).max(1)).enumerate() {
+            if stand(two, rows) {
+                self.had.extend(n..n + two.len());
+            }
+        }
+        self.whole |= self.had.len() == lines.len();
+    }
+
+    /// Where to read on: at the last line before the first that was not on screen.
+    fn next(&self) -> usize {
+        let next = (0..).find(|n| !self.had.contains(n));
+        next.unwrap_or_default().saturating_sub(1)
+    }
 }
 
 /// `text` without what wrapping and columns put in it.
@@ -108,14 +148,20 @@ impl App {
         let goes = self.goes().filter(|_| on);
         let frame = goes.map(|goes| {
             let dialog = self.dialog_here();
-            let (told, whole) = match dialog {
+            let (told, whole, unread) = match dialog {
                 Some((i, f)) => {
                     let told = !self.dialog_waits(now) && !f.asleep && !f.changed;
-                    (told, self.dialog_whole(&i, &f, width, rows, now))
+                    let (whole, unread) = self.dialog_whole(&i, &f, width, rows, now);
+                    (told, whole, unread)
                 }
-                None => (true, self.words_whole(width, rows, now)),
+                None => (true, self.words_whole(width, rows, now), None),
             };
-            Frame { goes, told, whole }
+            Frame {
+                goes,
+                told,
+                whole,
+                unread,
+            }
         });
         self.assistant.frame.replace(frame);
     }
@@ -152,7 +198,15 @@ impl App {
         }
     }
 
-    /// Whether all that counts for the answers `f` stands in `rows`.
+    /// Whether all of question `n` of item `id`, `text`, was on screen.
+    pub(super) fn has_read(&self, id: i64, n: usize, text: &str) -> bool {
+        let read = self.assistant.read.borrow();
+        read.get(&(id, n))
+            .is_some_and(|r| r.whole && r.text == text)
+    }
+
+    /// Whether all that counts for the answers `f` stands in `rows`, and the question that was not all
+    /// on screen yet.
     fn dialog_whole(
         &self,
         i: &AItem,
@@ -160,7 +214,7 @@ impl App {
         width: usize,
         rows: &[String],
         now: Instant,
-    ) -> bool {
+    ) -> (bool, Option<usize>) {
         let now_ms = self.wall_ms();
         let block = if self.assistant.card_open() {
             self.assistant_card_lines(width, rows.len().saturating_sub(1), now_ms)
@@ -170,9 +224,28 @@ impl App {
             self.dialog_block(i, "", &b, f, Vec::new(), &frame, self.dialog_waits(now))
         };
         let rows: Vec<String> = rows.iter().map(|r| packed(r)).collect();
-        let head = block.head.into_iter();
+        let (from, end) = block.asked.unwrap_or_default();
+        // One that is looked at in passing is there with the answer.
+        let long = end - from > super::dialog::ASK_MOST || block.head != block.asked;
+        let unread = match f.tab {
+            Tab::Question(n) => {
+                let text = self.dialog_asked(i, f);
+                let mut read = self.assistant.read.borrow_mut();
+                read.retain(|(id, _), _| *id == i.id);
+                let read = read.entry((i.id, n)).or_default();
+                read.see(text, &block.lines[from..end], &rows);
+                (!read.whole && long).then_some(n)
+            }
+            Tab::Submit => {
+                let frame = page_frame(page_width(width), Fit::LEAST);
+                self.dialog_unread(i, f, frame.edge.saturating_sub(frame.indent).max(8))
+            }
+            Tab::Job => None,
+        };
+        let head = block.head.filter(|_| !long).into_iter();
         let mut must = (head.chain(block.must)).chain(block.pinned.last().copied());
-        must.all(|(from, end)| stand(&block.lines[from..end], &rows))
+        let there = must.all(|(from, end)| stand(&block.lines[from..end], &rows));
+        (there && unread.is_none(), unread)
     }
 
     /// A frame was drawn: with all of it in sight the window is no longer too small.
@@ -196,6 +269,15 @@ impl App {
         if seen == Some(true) {
             return true;
         }
+        let unread = self
+            .assistant
+            .frame
+            .borrow()
+            .as_ref()
+            .and_then(|f| f.unread);
+        if let Some(n) = unread.filter(|_| seen == Some(false)) {
+            return self.read_on(n, now);
+        }
         let at = |app: &App| {
             let page = app.assistant.page.as_ref().map(super::page::Page::scrolled);
             (
@@ -211,6 +293,39 @@ impl App {
             None => ("it was not on screen like this yet: look again", false),
         };
         self.set_status(text, bad, now);
+        false
+    }
+}
+
+impl App {
+    /// Question `n` was not all on screen: the card has it, from its first line that was not. Nothing
+    /// goes yet.
+    fn read_on(&mut self, n: usize, now: Instant) -> bool {
+        if let Some((_, mut f)) = self.dialog_here().filter(|(_, f)| f.several()) {
+            f.tab = Tab::Question(n);
+            self.dialog_put(f);
+        }
+        let opens = !self.assistant.card_open();
+        if opens {
+            self.page_deeper(now);
+        }
+        let rows = self.page + 1;
+        let card = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
+        let was = self.assistant.card_at(&card, rows);
+        let next = (self.assistant.card.as_ref().map(|c| c.id))
+            .and_then(|id| self.assistant.read.borrow().get(&(id, n)).map(Read::next))
+            .filter(|_| !opens)
+            .unwrap_or_default();
+        let to = card.asked.map_or(0, |(from, _)| from) + next;
+        self.card_scroll(to as isize - was as isize);
+        let card = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
+        if !opens && was == self.assistant.card_at(&card, rows) {
+            self.set_status(TOO_SMALL, true, now);
+            return false;
+        }
+        let text = "all of its question: read it, then enter";
+        self.set_status(text, false, now);
+        self.assistant.pause(now, text);
         false
     }
 }

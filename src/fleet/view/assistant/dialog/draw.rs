@@ -12,9 +12,9 @@ use super::super::first::Stage;
 use super::super::home::{clip, ends};
 use super::super::page::{page_frame, SIDE_FROM};
 use super::super::reply::CHANGED;
-use super::super::rich::{self, CardLines, Linker, Names};
+use super::super::rich::{CardLines, Linker, Names};
 use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open, Reads};
-use super::about::{about, asked_as, About, ASK_MOST};
+use super::about::{about, lines, About, Asks, Row, ASK_MOST};
 use super::job::{in_message, opens_at, passage};
 use super::{is_job, rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
@@ -52,12 +52,7 @@ fn label_at(q: &DialogQuestion) -> usize {
 /// All that the dialog `f` of `i` says.
 fn texts<'a>(i: &'a AItem, f: &'a Fill) -> impl Iterator<Item = &'a str> {
     let said = i.asked.as_deref().map(|a| a.text.as_str());
-    let all = f.of.iter().map(|s| &s.q).flat_map(|q| {
-        let options = q.options.iter();
-        let options = options.flat_map(|o| [Some(o.label.as_str()), o.description.as_deref()]);
-        let options = options.flatten();
-        options.chain([q.question.as_str()]).chain(q.why.as_deref())
-    });
+    let all = f.of.iter().flat_map(|s| super::words_of(&s.q));
     said.into_iter().chain(all)
 }
 
@@ -94,11 +89,47 @@ fn whose_words(f: &Fill) -> &'static str {
         Some(Whose::ItsList) => "its question and its list",
         Some(Whose::MyOptions) => "its question, my options",
         Some(Whose::MyWording) => "my wording of its question, my options",
+        Some(Whose::NothingAsked) if is_job(&f.item) => "my question and options",
         Some(Whose::NothingAsked) => "it asked nothing; my question and options",
     }
 }
 
-/// Where all of what the session said is.
+/// A question in white, what follows it in grey, and how much is missing where it stood.
+fn asked_rows(out: &mut CardLines, ask: &Asks, fr: &Frame) {
+    let grey = Style::new().fg(GREY);
+    let lead = || Span::raw(" ".repeat(fr.indent));
+    let mark = |out: &mut CardLines, text: String| {
+        out.push(Line::from(vec![lead(), Span::styled(text, grey)]));
+    };
+    if ask.above > 0 {
+        mark(out, format!("… {} before this", lines(ask.above)));
+    }
+    let rows = |out: &mut CardLines, of: &[Row], style: Style| {
+        for (mark, words) in of {
+            out.rich(
+                vec![lead(), Span::styled(mark.clone(), style)],
+                words.clone(),
+                style,
+            );
+        }
+    };
+    rows(out, &ask.ask, Style::new());
+    let from = out.len();
+    rows(out, &ask.after, grey);
+    out.plain_links(from);
+    if ask.under > 0 {
+        mark(
+            out,
+            format!(
+                "… goes on: {} more line{}",
+                ask.under,
+                if ask.under == 1 { "" } else { "s" }
+            ),
+        );
+    }
+}
+
+/// Where all of what the session said is: `of` lines, or 0 where another count stands beside it.
 fn more_text(f: &Fill, of: usize) -> String {
     match of {
         // `→` is the question there.
@@ -109,6 +140,30 @@ fn more_text(f: &Fill, of: usize) -> String {
 }
 
 impl App {
+    /// The first question of the answers `f` that has more to it than one looks at in passing, and that
+    /// was not all on screen.
+    pub(in crate::fleet::view::assistant) fn dialog_unread(
+        &self,
+        i: &AItem,
+        f: &Fill,
+        room: usize,
+    ) -> Option<usize> {
+        let beside = self.width as usize >= SIDE_FROM;
+        (0..f.of.len()).find(|n| {
+            let one = Fill {
+                tab: Tab::Question(*n),
+                ..f.clone()
+            };
+            let about = about(i, &one, beside);
+            about.is_long(Linker::default(), room) && !self.has_read(i.id, *n, &about.asked())
+        })
+    }
+
+    /// What the owner reads of the question that `f` of `i` shows before an answer to it goes.
+    pub(in crate::fleet::view::assistant) fn dialog_asked(&self, i: &AItem, f: &Fill) -> String {
+        about(i, f, self.width as usize >= SIDE_FROM).asked()
+    }
+
     /// Decision `i` as its dialog. `right`: what goes at the right of its title. `waits`: `enter`
     /// does nothing yet.
     #[allow(clippy::too_many_arguments)]
@@ -147,19 +202,30 @@ impl App {
             names: None,
         };
         let plain = linker;
-        // What the dialog says itself has paths by their names.
-        let names = Names::of(texts(i, f));
+        // What the dialog says itself has a long path on one row. The card has room for all of it.
+        let names = Names::of(texts(i, f), self.dialog_news(i, f));
         let linker = Linker {
-            names: Some(&names),
+            names: (!fr.full).then_some(&names),
             ..plain
         };
         let beside = self.width as usize >= SIDE_FROM;
         let mut about = about(i, f, beside);
-        if let Some(s) = f.slot().filter(|_| !fr.full) {
-            let room = fr.edge.saturating_sub(fr.indent).max(8);
-            let ask = linker.words(&asked_as(i, &s.q).ask);
-            about.more |= rich::wrap(&ask, room, None).len() > ASK_MOST;
+        let room = fr.edge.saturating_sub(fr.indent).max(8);
+        let most = match fr.full {
+            true => (usize::MAX, usize::MAX),
+            false => (fr.fit.ask, fr.fit.after),
+        };
+        let ask = about.asks(linker, room, most);
+        if ask.cut() {
+            // How much is missing stands beside it.
+            (about.more, about.of) = (true, 0);
         }
+        // Then `enter` is a look at all of it.
+        let unread = match f.tab {
+            Tab::Question(n) => ask.cut() && !self.has_read(i.id, n, &about.asked()),
+            Tab::Submit => self.dialog_unread(i, f, room).is_some(),
+            Tab::Job => false,
+        };
         self.dialog_context(&mut out, i, b, f, (plain, linker), &about, fr);
         // With no row of it here that is said beside what is asked.
         let some = about.more || !about.is_empty();
@@ -172,7 +238,15 @@ impl App {
         };
         gap(&mut out);
         if f.past {
-            self.dialog_was(&mut out, i, (title, b), f, (plain, linker), more, fr);
+            self.dialog_was(
+                &mut out,
+                i,
+                (title, b),
+                f,
+                (plain, linker),
+                (&ask, more),
+                fr,
+            );
             return out;
         }
         self.dialog_title(&mut out, f, more, fr);
@@ -194,7 +268,9 @@ impl App {
                     .assistant
                     .dialog_writes()
                     .is_some_and(|(id, _)| id == i.id);
-                self.dialog_question(&mut out, (i, s), (writing, f.asleep), linker, fr);
+                self.dialog_question(&mut out, s, (writing, f.asleep), linker, fr, |out| {
+                    self.dialog_asks_it(out, &about, &ask, plain, fr);
+                });
                 // The card scrolls, too: it stays with the question there.
                 // That no steps were found says nothing without the job.
                 let first = if out.steps.is_empty() { job } else { elsewhere };
@@ -216,7 +292,7 @@ impl App {
         if f.tab == Tab::Job {
             self.dialog_elsewhere(&mut out, i, f, fr);
         }
-        self.dialog_hint(&mut out, i, f, fr, waits);
+        self.dialog_hint(&mut out, i, f, fr, (waits, unread));
         out.pinned.push((hint, out.len()));
         out.keep = Some((first, out.len()));
         out
@@ -267,23 +343,30 @@ impl App {
             out.push(Line::from(vec![label(head), Span::styled(why, grey)]));
         }
         if fr.full {
-            self.dialog_said(out, i, head, times.clone(), plain, fr);
-            let ask = f.slot().map(|s| asked_as(i, &s.q)).unwrap_or_default();
-            let said = asked.map_or("", |a| a.text.as_str());
-            if !ask.before.is_empty() && !said.contains(&ask.before) {
+            self.dialog_said(out, i, (head, times.clone()), about.upto, plain, fr);
+            let said = asked.map_or("", |a| &a.text[..about.upto.unwrap_or(a.text.len())]);
+            let before = f.slot().map(|s| super::about::asked_as(i, &s.q).before);
+            let before = before.filter(|b| !b.is_empty() && !said.contains(b.as_str()));
+            if let Some(before) = before {
                 match said.trim().is_empty() {
                     true => out.push(Line::from(vec![label(head)])),
                     false => out.push(Line::raw("")),
                 }
-                message_lines(out, &ask.before, fr.edge.saturating_sub(1), linker);
+                message_lines(out, &before, fr.edge.saturating_sub(1), linker);
             }
         }
         let rows = fr.fit.said;
         if rows > 0 && !about.is_empty() && !fr.full {
             let all = about.all(linker, text_w, rows);
             let cut = about.more || all.is_none();
+            // How many are missing stands beside it.
+            let of = if all.is_none() && !is_job(i) {
+                0
+            } else {
+                about.of
+            };
             let mut more: Vec<String> = times.into_iter().collect();
-            more.extend(cut.then(|| more_text(f, about.of)));
+            more.extend(cut.then(|| more_text(f, of)));
             let room = |more: &[String]| match more.is_empty() {
                 true => text_w,
                 false => text_w.saturating_sub(more.join(" · ").width() + 2).max(8),
@@ -296,23 +379,35 @@ impl App {
                 more.push(more_text(f, about.of));
             }
             let room = room(&more);
-            let shown = all.unwrap_or_else(|| match super::is_job(i) {
+            let (above, shown) = match (all, super::is_job(i)) {
+                (Some(all), _) => (None, all),
                 // A job is read from why it is one.
-                true => about.first(linker, room, rows),
-                false => about.last(linker, (text_w, room), rows),
-            });
+                (None, true) => (None, about.first(linker, room, rows)),
+                (None, false) => {
+                    let (above, shown) = about.last(linker, text_w, rows);
+                    (Some(above), shown)
+                }
+            };
             let more = more.join(" · ");
             let from = out.len();
-            for (n, (lead, words)) in shown.into_iter().enumerate() {
+            // What is missing is said where it stood.
+            let mark = above.map(|n| match n {
+                0 => String::new(),
+                n => format!("… {} before this", lines(n)),
+            });
+            let rows = (mark.iter()).map(|m| (vec![Span::styled(m.clone(), grey)], Vec::new()));
+            let shown = shown.into_iter();
+            let shown = shown.map(|(lead, words)| (vec![Span::styled(lead, grey)], words));
+            for (n, (lead, words)) in rows.chain(shown).enumerate() {
                 let first = n == 0 && missing.is_none();
                 let head = label(if first { head } else { "" });
-                out.rich(vec![head, Span::styled(lead, grey)], words, grey);
+                out.rich([vec![head], lead].concat(), words, grey);
                 if n == 0 && !more.is_empty() {
                     out.right_align(vec![Span::styled(more.clone(), grey)], fr.edge);
                 }
             }
             out.plain_links(from);
-            out.about = out.len() - from;
+            out.about = out.len() - from - usize::from(above.is_some());
         }
         if f.tab == Tab::Job {
             return;
@@ -383,13 +478,13 @@ impl App {
         }
     }
 
-    /// All of what it said, on the card, with its question amber in it.
+    /// All of what it said, on the card, `upto` its question, which is under it; or with that amber in it.
     fn dialog_said(
         &self,
         out: &mut CardLines,
         i: &AItem,
-        head: &str,
-        times: Option<String>,
+        (head, times): (&str, Option<String>),
+        upto: Option<usize>,
         linker: Linker,
         fr: &Frame,
     ) {
@@ -398,6 +493,9 @@ impl App {
         let Some(asked) = asked.filter(|a| !a.text.trim().is_empty()) else {
             return;
         };
+        if upto.is_some_and(|n| asked.text[..n].trim().is_empty()) {
+            return;
+        }
         let lead = " ".repeat(fr.indent);
         out.push(Line::styled(format!("{lead}{head}"), grey));
         let at = asked.at.map(clock);
@@ -421,7 +519,10 @@ impl App {
                 }
                 message_lines(out, after, room, linker);
             }
-            None => message_lines(out, &asked.text, room, linker),
+            None => {
+                let upto = upto.unwrap_or(asked.text.len());
+                message_lines(out, &asked.text[..upto], room, linker);
+            }
         }
         let quote = asked.quote.as_deref().map(guess::plain).unwrap_or_default();
         for l in out.lines.iter_mut().skip(from) {
@@ -449,7 +550,7 @@ impl App {
         (title, b): (&str, &Brief),
         f: &Fill,
         (plain, linker): (Linker, Linker),
-        more: Option<String>,
+        (ask, more): (&Asks, Option<String>),
         fr: &Frame,
     ) {
         let grey = Style::new().fg(GREY);
@@ -485,14 +586,17 @@ impl App {
             false => Span::raw("  "),
         };
         for s in &f.of {
-            // Of several, what leads up to each is only on the card.
-            let question = match fr.full && f.several() {
-                true => one_line(&s.q.question),
-                false => one_line(&asked_as(i, &s.q).ask),
-            };
-            let most = (!fr.full).then_some(ASK_MOST);
-            let white = Style::new();
-            out.wrapped(lead(), lead(), &question, linker, room, most, white);
+            if f.several() {
+                let one = Fill {
+                    of: vec![s.clone()],
+                    ..f.clone()
+                };
+                let most = if fr.full { usize::MAX } else { ASK_MOST };
+                let ask = about(i, &one, true).asks(linker, room, (most, 0));
+                asked_rows(out, &ask, fr);
+            } else {
+                asked_rows(out, ask, fr);
+            }
             let (picked, marked) = (s.picked(), s.marked());
             // Of several, the page has only what was given.
             let all = fr.full || !f.several();
@@ -636,31 +740,53 @@ impl App {
         drawn.len() > rows
     }
 
-    /// A question with its options, as the tool draws them.
+    /// The question, and what follows it.
+    fn dialog_asks_it(
+        &self,
+        out: &mut CardLines,
+        about: &About,
+        ask: &Asks,
+        linker: Linker,
+        fr: &Frame,
+    ) {
+        let from = out.len();
+        let only = Asks {
+            above: ask.above,
+            ask: ask.ask.clone(),
+            ..Asks::default()
+        };
+        if !fr.full {
+            asked_rows(out, ask, fr);
+            let under = ask.after.len() + usize::from(ask.under > 0);
+            out.head = Some((from, out.len() - under));
+        } else {
+            asked_rows(out, &only, fr);
+            out.head = Some((from, out.len()));
+            // As the message above it is.
+            let at = out.len();
+            message_lines(out, &about.follows, fr.edge.saturating_sub(1), linker);
+            for s in out.lines.iter_mut().skip(at).flat_map(|l| &mut l.spans) {
+                s.style = s.style.fg(GREY);
+            }
+            out.plain_links(at);
+        }
+        out.asked = Some((from, out.len()));
+    }
+
+    /// A question with its options, as the tool draws them, after what `asked` draws.
     fn dialog_question(
         &self,
         out: &mut CardLines,
-        (i, s): (&AItem, &Slot),
+        s: &Slot,
         (writing, asleep): (bool, bool),
         linker: Linker,
         fr: &Frame,
+        asked: impl Fn(&mut CardLines),
     ) {
         let grey = Style::new().fg(GREY);
         let blue = Style::new().fg(LAVENDER);
         let bold = Style::new().add_modifier(Modifier::BOLD);
-        let lead = || vec![Span::raw(" ".repeat(fr.indent))];
-        let room = fr.edge.saturating_sub(fr.indent).max(8);
-        let ask = asked_as(i, &s.q);
-        let from = out.len();
-        let most = (!fr.full).then_some(ASK_MOST);
-        let white = Style::new();
-        out.wrapped(lead(), lead(), &ask.ask, linker, room, most, white);
-        out.head = Some((from, out.len()));
-        let said = i.asked.as_deref().map_or("", |a| a.text.as_str());
-        if fr.full && !ask.after.is_empty() && !said.contains(&ask.after) {
-            let after = one_line(&ask.after);
-            out.wrapped(lead(), lead(), &after, linker, room, None, grey);
-        }
+        asked(out);
         let marked = s.marked();
         let goes = s.picked();
         let at = fr.indent + label_at(&s.q);
@@ -708,7 +834,10 @@ impl App {
                 out.must.push((from, out.len()));
             }
             let on = s.at == Some(n);
-            let about = o.description.as_deref().filter(|_| on || fr.fit.about);
+            let about = o
+                .description
+                .as_deref()
+                .filter(|_| fr.fit.about || (on && fr.fit.here));
             if let Some(d) = about.filter(|d| !d.trim().is_empty()) {
                 let short = !fr.fit.about || (!on && !fr.fit.told);
                 let most = (short && !fr.full).then_some(1);
@@ -1011,7 +1140,15 @@ impl App {
     }
 
     /// The keys, in the tool's words; or what `enter` does where that is more than an answer.
-    fn dialog_hint(&self, out: &mut CardLines, i: &AItem, f: &Fill, fr: &Frame, waits: bool) {
+    /// `unread`: `enter` has all of the question come first.
+    fn dialog_hint(
+        &self,
+        out: &mut CardLines,
+        i: &AItem,
+        f: &Fill,
+        fr: &Frame,
+        (waits, unread): (bool, bool),
+    ) {
         let grey = Style::new().fg(GREY);
         let amber = Style::new().fg(AMBER);
         let st = &self.assistant;
@@ -1039,6 +1176,20 @@ impl App {
         // Several go from where they are together.
         let here = f.tab != Tab::Job && (!several || f.tab == Tab::Submit);
         let sends = full && here && !f.asleep && !waits && !f.changed;
+        if sends && unread && !self.message_waits() {
+            let own = f
+                .slot()
+                .map(|s| format!(" · {} to pick", span_of(s.own() + 1)));
+            let all = "enter for all of its question".to_owned();
+            let ways = [
+                own.filter(|_| !writing).map(|o| format!("{all}{o}")),
+                Some(all),
+            ];
+            let text = ways.into_iter().flatten().find(|w| w.width() <= room);
+            let text = text.unwrap_or_default();
+            out.push(Line::from(vec![lead(), Span::styled(text, amber)]));
+            return;
+        }
         let asks = asks.filter(|_| sends);
         let pieces = asks.map_or(Vec::new(), |a| a.pieces(NAME_MOST, false));
         let one = sends && several && !i.hook && self.dialog_by_question();
@@ -1262,9 +1413,9 @@ fn box_changes(s: &Slot) -> String {
     let on = name(picked.iter().filter(|n| !marked.contains(n)).collect());
     match (off.is_empty(), on.is_empty()) {
         (true, true) => String::new(),
-        (false, true) => format!(" You unticked {off}."),
+        (false, true) => format!(" You left out {off}."),
         (true, false) => format!(" You added {on}."),
-        (false, false) => format!(" You unticked {off} and added {on}."),
+        (false, false) => format!(" You left out {off} and added {on}."),
     }
 }
 

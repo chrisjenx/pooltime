@@ -3117,16 +3117,20 @@ and is never on what only the session recommends (`(Recommended)`). The title sa
 my options`, `my wording of its question`, `it asked nothing; my question and options`. The row under the options says
 why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
 
-- **A long question is split.** Over 160 characters, or on several lines, the last sentence that ends in `?` is the
-  question, three rows at most. What stands before it is above, under `It asks`, with its own lines and lists; without
-  such a sentence nothing is split. All of it shows where there is room. Else its end does, from the start of a sentence,
-  and `→ all 8 lines` says that the card has the rest. What the options say of themselves gives way before its last two
-  rows do; the options, the row to type on, the reason and the keys always stay.
-- Of a message in prose the part before the question is above it; what follows it is counted. What a session wrote
-  before it opened a dialog is mostly where it stands, so only the card has that.
-- **A path or an address is its file name**, as a link (`table.md`, `shop.example/…/sizes` for a page that is no file, `ABC-12`; `sale/plan.md` where another `plan.md` is named, too).
-  What is sent is the text as the session wrote it. A command in backticks, a pattern (`dist/*.js`) and the steps of a
-  job stay as written.
+- **A question is shown as it was written**, in its order: what leads up to it under `It asks`, the sentence that asks
+  in white, and what follows it (a condition, a command) in grey straight below. Over 160 characters, or on several
+  lines, that is the last sentence that ends in a question mark; not one in quotes or in code, and one of a list only
+  where no other asks. Where none does, or two sentences or more follow it, all of it is the question. Of a message in
+  prose what stands around the question is shown the same way.
+- **What has no room gives way** in this order: the options' own words to a row each, then what leads up to the question,
+  from its start (its last two rows stay), then the options' own words, and last what follows the question. What is
+  missing is said where it stood: `… 8 lines before this`, `… goes on: 3 more lines`. Where something of the
+  question itself, or of what follows it, is missing, the first `enter` sends nothing: it opens the card there. From
+  the card it goes once all of it was on screen. With several questions that holds for each before all answers go.
+- What a session wrote before it opened a dialog is mostly where it stands, so only the card has that (`→ all 8 lines`).
+- **An address always shows whole.** A path does where its row has the room; else its middle gives way
+  (`config/…/settings.toml`), never its first folder or its name, and its link opens the whole. Two that would read
+  the same are both whole, and so is one that changed since you looked. What is sent is the text as the session wrote it.
 - **`enter` sends what the pointer (`❯`) is on**, and the row above the footer says so. The pointer starts on the
   assistant's pick when that rests on a rule or an answer of yours. A guess and an answer that does something lasting
   are only marked: `tab` or the number picks it, then `enter` sends. With something to look at first, a job, or a
@@ -3151,7 +3155,7 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its
   dialog again when it is asked again. Such a decision still has what it asked and its options, without numbers, with
   `✔` at what you gave.
-- **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You unticked 1 and added 3.`).
+- **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You left out 1 and added 3.`).
 - **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
   question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every answer with why,
   and which are yours, and is the only tab `enter` sends from: elsewhere it goes there once each question has one. Without

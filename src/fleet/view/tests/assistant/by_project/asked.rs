@@ -4,7 +4,7 @@ use super::dialog::{go, page_of, samples, sent, sized};
 use super::gate::{by_hand, draw, fetched, keys, listed, status, went, WIDE};
 use super::*;
 
-const SMALL: (u16, u16) = (80, 24);
+pub const SMALL: (u16, u16) = (80, 24);
 const NOTE: &str = "The badge is done and its 14 tests pass.";
 const ASK: &str = "Which of these goes out first?";
 
@@ -28,7 +28,7 @@ fn long_question() -> String {
 }
 
 /// Item 9, a dialog of the session's own, with `question` and these options.
-fn asks(question: &str, options: &[(&str, &str)]) -> Value {
+pub fn asks(question: &str, options: &[(&str, &str)]) -> Value {
     let mut v = samples("needs_you", &[9]).remove(0);
     let options: Vec<Value> = (options.iter())
         .map(|(l, d)| json!({"label": l, "description": d}))
@@ -47,7 +47,7 @@ fn asks(question: &str, options: &[(&str, &str)]) -> Value {
     v
 }
 
-const THREE: [(&str, &str); 3] = [
+pub const THREE: [(&str, &str); 3] = [
     (
         "The banner",
         "It goes out tonight, and the other two next week with the size guide first.",
@@ -62,7 +62,7 @@ const THREE: [(&str, &str); 3] = [
     ),
 ];
 
-fn at(v: Value, size: (u16, u16)) -> App {
+pub fn at(v: Value, size: (u16, u16)) -> App {
     let mut a = page_of(vec![v]);
     sized(&mut a, size.0, size.1);
     a
@@ -112,17 +112,13 @@ fn a_long_question_is_its_last_sentence() {
             }
             assert!(!about.iter().any(|l| l.contains('…')), "{text}");
         } else {
-            // Its end, from the start of a sentence, two rows at the least.
-            assert!(lines[from].contains("It asks    …"), "{text}");
-            assert!(lines[from].contains("→ all "), "{text}");
+            // Its end, two rows at the least, under how much is missing.
+            assert!(lines[from].contains("It asks    … "), "{text}");
+            assert!(lines[from].contains(" lines before this"), "{text}");
+            assert!(lines[from].contains("→ all of it"), "{text}");
             let head = row_with(&lines, "Ask · Sale");
-            assert!(head >= from + 2, "{text}");
+            assert!(head >= from + 3, "{text}");
             assert!(lines[head - 1].ends_with("start page."), "{text}");
-            let first = lines[from].split('…').nth(1).unwrap().chars().next();
-            assert!(
-                first.unwrap().is_uppercase() || first.unwrap().is_numeric(),
-                "{text}"
-            );
         }
     }
 }
@@ -163,13 +159,9 @@ fn what_asks_is_the_last_sentence_that_does() {
     };
     let (ask, _) = shows(&format!("Should it go? {more} Or do we wait?"));
     assert_eq!(ask, "Or do we wait?");
-    // What stands after it is told, and not what leads up to it.
-    let (ask, s) = shows(&format!("{more} Do we wait? The table stays as it is."));
-    assert_eq!(ask, "Do we wait?");
-    assert!(
-        !s.contains("The table stays") && s.contains("→ all 4 lines"),
-        "{s}"
-    );
+    // What stands after it follows it.
+    let (ask, _) = shows(&format!("{more} Do we wait? The table stays as it is."));
+    assert_eq!(ask, "Do we wait? The table stays as it is.");
     let after = screen(
         &card(
             asks(
@@ -193,23 +185,13 @@ fn what_asks_is_the_last_sentence_that_does() {
     let (ask, _) = shows(&format!(
         "{more} Is v1.2 of `docs/list.md`, e.g. The short one, fine?"
     ));
-    assert_eq!(ask, "Is v1.2 of `list.md`, e.g. The short one, fine?");
+    assert_eq!(ask, "Is v1.2 of `docs/list.md`, e.g. The short one, fine?");
     // A short one is not cut up.
     let (ask, _) = shows("The badge is red. Keep it?");
     assert_eq!(ask, "The badge is red. Keep it?");
-    // The sentence itself has three rows at the most.
-    let (_, s) = shows(&format!(
-        "{} {}?",
-        more,
-        "and then what of the old one ".repeat(20)
-    ));
-    let from = s.lines().position(|l| l.contains("Ask · Sale")).unwrap();
-    let to = s.lines().position(|l| l.contains("1. The banner")).unwrap();
-    let rows = s.lines().skip(from + 1).take(to - from - 1);
-    assert!(rows.filter(|l| !l.trim().is_empty()).count() <= 3, "{s}");
 }
 
-/// Of a message in prose what stands before the question is what it is about; what follows is counted.
+/// Of a message in prose what stands before the question is what it is about; what follows is under it.
 #[test]
 fn prose_shows_what_stands_before_the_question() {
     let mut v = samples("needs_you", &[10]).remove(0);
@@ -223,11 +205,16 @@ fn prose_shows_what_stands_before_the_question() {
         s.contains("It asked   The nightly export writes one file a day."),
         "{s}"
     );
-    assert!(
-        !s.contains("by the way") && s.contains("→ all of it"),
-        "{s}"
-    );
-    assert!(screen(&card(v, WIDE), 120, 40).contains("The tests are green, by the way."));
+    for s in [s, screen(&card(v, WIDE), 120, 40)] {
+        let at = |t: &str| row_with(&s.lines().map(str::to_owned).collect::<Vec<_>>(), t);
+        let ask = at(&format!(" {q}"));
+        assert_eq!(at("The tests are green, by the way."), ask + 1, "{s}");
+        assert_eq!(s.matches(q).count(), 1, "{s}");
+        assert!(
+            at("1. Yes, all orders") == ask + 2 && !s.contains("→ all"),
+            "{s}"
+        );
+    }
 }
 
 /// Where not all of it fits it has every row that is left.
@@ -240,11 +227,11 @@ fn what_it_is_about_has_the_rows_that_are_left() {
         let bare = bare.skip(from).filter(|l| l.trim().is_empty()).count();
         (to - from, bare)
     };
-    let all: Vec<(usize, usize)> = (24..40).map(rows).collect();
+    let all: Vec<(usize, usize)> = (25..40).map(rows).collect();
     assert!(all.windows(2).all(|w| w[0].0 <= w[1].0), "{all:?}");
-    // A sentence that has no room for all of its rows is left out whole.
     assert!(all.iter().all(|(_, bare)| *bare <= 3), "{all:?}");
-    assert!(all[0].0 == 2 && all[15].0 > 12, "{all:?}");
+    // Two rows, and the one that says how much is missing.
+    assert!(all[0].0 == 3 && all[14].0 > 12, "{all:?}");
 }
 
 /// The descriptions of the options go before the last two rows of what it is about.
@@ -262,7 +249,7 @@ fn descriptions_go_before_the_context() {
     }
     let lines = lines_of(&at(v, SMALL), 80, 24);
     let (from, head) = (row_with(&lines, "It asks "), row_with(&lines, "Ask · Sale"));
-    assert_eq!(head - from, 2, "{lines:#?}");
+    assert_eq!(head - from, 3, "{lines:#?}");
     assert!(
         !lines.join("\n").contains("It goes out tonight"),
         "{lines:#?}"
@@ -271,32 +258,35 @@ fn descriptions_go_before_the_context() {
     row_with(&lines, "enter to submit");
 }
 
-/// A path or an address is its name, as a link; what is sent is what was written.
+/// An address is whole. A path is, too, where its row has the room, and else its middle gives way; as a
+/// link both open what was written, and that is what is sent.
 #[test]
-fn a_path_shows_as_its_name() {
-    let label = "Keep ~/shop-app/docs/sale/plan.md";
-    let q = "Is ~/shop-app/.scratch/mocks/2026-12/basket-on-a-phone.png fine, next to \
-             https://shop.example/guides/sizes/table.html?lang=en#top?";
-    let about = "Leaves ~/shop-app/docs/old/plan.md there";
+fn a_path_gives_way_in_its_middle() {
+    let label = "Keep ~/shop-app/docs/sale/plans/of/this/december/and/of/the/next/one/plan.md";
+    let page = "https://live.shop.example/guides/sizes/table.html?lang=en#top";
+    let q = format!("Is ~/shop-app/.scratch/basket-on-a-phone.png fine, next to {page}?");
+    let about = "Leaves ~/shop-app/docs/old/list.md there";
     for size in [WIDE, SMALL] {
-        let mut a = by_hand(at(asks(q, &[(label, about), ("No", "")]), size), size);
+        let mut a = by_hand(at(asks(&q, &[(label, about), ("No", "")]), size), size);
         let s = draw(&a, size);
-        assert!(
-            s.contains("Is basket-on-a-phone.png fine, next to table.html?"),
-            "{s}"
-        );
-        // Two of one name are told apart.
-        assert!(s.contains("1. Keep sale/plan.md"), "{s}");
-        assert!(s.contains("Leaves old/plan.md there"), "{s}");
+        let short = "~/shop-app/…/sale/plans/of/this/december/and/of/the/next/one/plan.md";
+        let name = if size == WIDE { &label[5..] } else { short };
+        for whole in [
+            "Is ~/shop-app/.scratch/basket-on-a-phone.png fine",
+            page,
+            about,
+            name,
+        ] {
+            assert!(s.contains(whole), "{whole}: {s}");
+        }
         let area = ratatui::layout::Rect::new(0, 0, size.0, size.1);
         let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
         for (name, to) in [
-            ("basket-on-a-phone.png", "basket-on-a-phone.png"),
+            (page, page),
             (
-                "table.html",
-                "https://shop.example/guides/sizes/table.html?lang=en#top",
+                name,
+                "docs/sale/plans/of/this/december/and/of/the/next/one/plan.md",
             ),
-            ("sale/plan.md", "docs/sale/plan.md"),
         ] {
             let link = hit.links.iter().find(|l| l.text == name);
             assert!(link.is_some_and(|l| l.url.contains(to)), "{name}: {s}");
@@ -421,7 +411,7 @@ fn nothing_is_left_out_unsaid() {
             let mut a = by_hand(at(asks(&q, &THREE), size), size);
             let s = draw(&a, size);
             // The row with the keys is never pushed off.
-            assert!(s.contains("enter to submit"), "{size:?}: {s}");
+            assert!(s.contains("enter "), "{size:?}: {s}");
             keys(&mut a, size, &[KeyCode::Enter]);
             if went(&mut a) == 0 {
                 continue;
@@ -430,7 +420,7 @@ fn nothing_is_left_out_unsaid() {
             let words = words.join(" ");
             assert!(words.contains(asks_it), "{size:?}: {s}");
             assert!(words.contains("2. The size guide"), "{size:?}: {s}");
-            let more = s.contains("→ all ") || s.contains("↑ ");
+            let more = s.contains("→ all ") || s.contains("↑ ") || s.contains(" before this");
             let all = words.contains(begins);
             assert!(more || all, "{size:?}: {s}");
             whole += usize::from(all);
@@ -459,7 +449,7 @@ fn a_closed_long_question_is_split_the_same() {
     load(&mut a, overview(left, vec![], vec![]), vec![]);
     let lines = lines_of(&a, 80, 24);
     let (from, ask) = (
-        row_with(&lines, "It asked   …"),
+        row_with(&lines, "It asked   … "),
         row_with(&lines, &format!("    {ASK}")),
     );
     assert!(lines[from].contains("→ all "), "{lines:#?}");
@@ -559,32 +549,15 @@ fn a_message_that_comes_later_is_no_change() {
 /// Its row says what the assistant would answer, whether or not its brief has that, too.
 #[test]
 fn a_closed_row_has_the_pick_of_its_dialog() {
-    let label = "The size guide, into ~/shop-app/docs/guide.md";
+    let label = "Into ~/shop-app/docs/guide.md";
     let v = asks(&long_question(), &[("The banner", ""), (label, "")]);
     let mut a = page_of(vec![samples("needs_you", &[4]).remove(0), v]);
     go(&mut a, 4);
     let s = screen(&a, 120, 40);
     assert!(
-        s.contains("I'd say \"The size guide, into guide.md\""),
+        s.contains("I'd say \"Into ~/shop-app/docs/guide.md\""),
         "{s}"
     );
-}
-
-/// A question of one sentence that is longer than its rows says that there is more of it.
-#[test]
-fn a_sentence_with_no_room_says_so() {
-    let mut v = asks(
-        &format!("Shall I {}?", "move the old ones over and ".repeat(20)),
-        &THREE,
-    );
-    v["asked"].as_object_mut().unwrap().remove("text");
-    let s = screen(&at(v.clone(), WIDE), 120, 40);
-    let row = s.lines().find(|l| l.contains("Ask · Sale")).unwrap();
-    assert!(row.trim_end().ends_with("→ all of it"), "{s}");
-    let words: Vec<&str> = v["question"].as_str().unwrap().split_whitespace().collect();
-    let s = screen(&card(v.clone(), WIDE), 120, 40);
-    let shown: Vec<&str> = s.split_whitespace().collect();
-    assert!(shown.join(" ").contains(&words.join(" ")), "{s}");
 }
 
 /// What leads up to the question is there once, wherever else it stands.
@@ -621,7 +594,7 @@ fn a_long_question_in_prose_is_there_once() {
     assert_eq!(s.matches("Nothing else waits.").count(), 1, "{s}");
 }
 
-/// What the page can't show is said: what stands after the question, but not what is beside the page.
+/// What the page doesn't show is said, but not what is beside the page.
 #[test]
 fn what_is_elsewhere_is_said() {
     let more =
@@ -633,26 +606,10 @@ fn what_is_elsewhere_is_said() {
     };
     let mut v = asks(&q, &THREE);
     v["asked"].as_object_mut().unwrap().remove("text");
-    assert!(arrow(&v, 120), "what follows it");
+    assert!(!arrow(&v, 120), "all of it is here");
     let short = asks("Do we wait?", &THREE);
     assert!(arrow(&short, 120), "the note");
     assert!(!arrow(&short, 170), "it is beside the page");
-}
-
-/// The answers of several questions have paths by their names, too.
-#[test]
-fn the_answers_together_have_names() {
-    let mut v = samples("needs_you", &[1]).remove(0);
-    let path = "Into ~/shop-app/docs/sizes/guide.md";
-    let pick = v["brief"]["dialog"][0]["pick"][0].as_u64().unwrap() as usize;
-    v["brief"]["dialog"][0]["options"][pick]["label"] = json!(path);
-    let mut a = at(v, WIDE);
-    press(&mut a, KeyCode::Tab);
-    let s = screen(&a, 120, 40);
-    assert!(
-        s.contains("Into guide.md") && !s.contains("docs/sizes"),
-        "{s}"
-    );
 }
 
 /// The question is found in its message with the marks around and in it, and leaves none behind.
@@ -660,23 +617,27 @@ fn the_answers_together_have_names() {
 fn marks_hide_no_question() {
     let archived = "Should the export have the archived orders too?";
     let short = "Should the export have them too?";
-    for (asks, q, more) in [
+    for (asks, q, after) in [
         (
             "**Should the export have the archived orders too?**",
             archived,
-            false,
+            "",
         ),
         (
             "1. Should the export have the archived orders too?",
             archived,
-            false,
+            "",
         ),
         (
             "Should the `export` have the **archived** orders too?",
             archived,
-            false,
+            "",
         ),
-        ("Should the `export` have them too? No hurry.", short, true),
+        (
+            "Should the `export` have them too? No hurry.",
+            short,
+            "No hurry.",
+        ),
     ] {
         let mut v = samples("needs_you", &[10]).remove(0);
         v["asked"]["times"] = json!(1);
@@ -697,7 +658,7 @@ fn marks_hide_no_question() {
             let row = row.split_once("It asked ").unwrap().1.trim();
             let (said, all) = row.split_once("  →").unwrap_or((row, ""));
             assert_eq!(said.trim(), "It writes one file a day.", "{asks}: {s}");
-            assert_eq!(!all.is_empty(), more, "{asks}: {s}");
+            assert!(all.is_empty() && s.contains(after), "{asks}: {s}");
             assert_eq!(s.matches(q).count(), 1, "{asks}: {s}");
         }
     }

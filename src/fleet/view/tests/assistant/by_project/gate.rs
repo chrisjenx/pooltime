@@ -282,11 +282,12 @@ fn a_pick_out_of_sight_never_goes() {
             }
         }
     }
-    let mut a = by_hand(sample(14), SMALL);
-    keys(&mut a, SMALL, &[KeyCode::Right, KeyCode::Enter]);
+    let short = (80, 21);
+    let mut a = by_hand(sample(14), short);
+    keys(&mut a, short, &[KeyCode::Right, KeyCode::Enter]);
     assert_eq!(went(&mut a), 0);
     assert!(status(&a).contains("look again"), "{}", status(&a));
-    keys(&mut a, SMALL, &[KeyCode::Enter]);
+    keys(&mut a, short, &[KeyCode::Enter]);
     assert_eq!(went(&mut a), 1);
 }
 
@@ -864,7 +865,7 @@ fn a_pick_of_several_is_said() {
     go(&mut a, 4);
     keys(&mut a, WIDE, &[KeyCode::Tab, C1]);
     let s = draw(&a, WIDE);
-    assert!(s.contains("You send both now. You unticked 1."), "{s}");
+    assert!(s.contains("You send both now. You left out 1."), "{s}");
 }
 
 /// A table in what it asks reads as its cells.

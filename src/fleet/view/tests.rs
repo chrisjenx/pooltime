@@ -6381,6 +6381,7 @@ mod assistant {
         mod two_keys;
         mod waits;
         mod writing;
+        mod written;
 
         const SHOP: &str = "acme/shop-app";
 

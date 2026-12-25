@@ -460,7 +460,7 @@ fn several_questions_are_tabs() {
     ch(&mut a, '3');
     row(
         &a,
-        "The two that need no new work; the others need a supplier. You unticked 1 and added 3.",
+        "The two that need no new work; the others need a supplier. You left out 1 and added 3.",
     );
     press(&mut a, KeyCode::Right);
     press(&mut a, KeyCode::Right);
@@ -781,7 +781,7 @@ fn the_question_stays_over_its_options() {
             "✦ 1. [ ] Gift wrap",
             "Adds €9 and two working days.",
             "5. [ ] Type something else",
-            "✦ My guess · You unticked 1 and added 3.",
+            "✦ My guess · You left out 1 and added 3.",
             "to toggle",
         ] {
             assert!(s.contains(text), "{text:?} at {h}:\n{s}");

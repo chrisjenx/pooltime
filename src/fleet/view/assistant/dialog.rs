@@ -31,6 +31,8 @@ use crate::fleet::view::app::Action;
 use crate::fleet::view::input::Input;
 use pooltime_plugin::Question;
 
+pub(super) use about::ASK_MOST;
+
 /// The assistant's own choice, wherever it shows.
 pub(super) const MARK: &str = "✦";
 /// The option that is a text field, after the others.
@@ -487,6 +489,14 @@ struct Message {
     text: Option<String>,
 }
 
+/// All that `q` says to the owner.
+fn words_of(q: &DialogQuestion) -> impl Iterator<Item = &str> {
+    let options = q.options.iter();
+    let options = options.flat_map(|o| [Some(o.label.as_str()), o.description.as_deref()]);
+    let all = options.flatten().chain([q.question.as_str()]);
+    all.chain(q.why.as_deref())
+}
+
 /// Whether the message `is` another than `was`. One not fetched yet goes by its time, and by the
 /// question it is of where it has none.
 fn another_message(was: &Option<Message>, is: &Option<Message>) -> bool {
@@ -599,9 +609,31 @@ impl App {
             || (is.free && !was.free && !own)
     }
 
+    /// The paths in the dialog of `i` that were not there when the owner last saw it.
+    fn changed_paths(&self, i: &AItem) -> Vec<String> {
+        let was = self.assistant.shown.get(&i.id);
+        let Some((was, is)) = was.zip(self.dialog_shows(i)) else {
+            return Vec::new();
+        };
+        let was = Names::paths(was.of.iter().flat_map(words_of));
+        let mut is = Names::paths(is.of.iter().flat_map(words_of));
+        is.retain(|p| !was.contains(p));
+        is
+    }
+
+    /// The paths of `f` that show whole, as they changed.
+    fn dialog_news(&self, i: &AItem, f: &Fill) -> Vec<String> {
+        match f.changed {
+            true => self.changed_paths(i),
+            false => self.assistant.news.get(&i.id).cloned().unwrap_or_default(),
+        }
+    }
+
     /// `enter` on a dialog that changed: this one is only a look.
     pub(super) fn dialog_look_again(&mut self, i: &AItem, now: Instant) {
         let shows = self.dialog_shows(i);
+        let news = self.changed_paths(i);
+        self.assistant.news.insert(i.id, news);
         self.assistant.shown.extend(shows.map(|s| (i.id, s)));
         self.set_status("what it asks changed: look again", false, now);
     }
@@ -790,7 +822,7 @@ impl App {
         Some((i, f))
     }
 
-    fn dialog_put(&mut self, f: Fill) {
+    pub(super) fn dialog_put(&mut self, f: Fill) {
         self.assistant.fills.insert(f.item.id, f);
     }
 
@@ -831,19 +863,13 @@ impl App {
         }
     }
 
-    /// What the assistant would answer to the one question of `f`, with paths by their names, and whether
-    /// it guesses.
+    /// What the assistant would answer to the one question of `f`, and whether it guesses.
     pub(super) fn dialog_pick(f: &Fill) -> Option<(bool, String)> {
         let [s] = &f.of[..] else {
             return None;
         };
         let label = &s.q.options.get(*s.marked().first()?)?.label;
-        let names = Names::of(std::iter::once(label.as_str()));
-        let linker = Linker {
-            names: Some(&names),
-            ..Linker::default()
-        };
-        Some((is_guess(&s.q), as_written(&linker.shown(label))))
+        Some((is_guess(&s.q), as_written(&Linker::default().shown(label))))
     }
 
     /// What a decision the cursor is not on says of its dialog; `None` where the answer it is

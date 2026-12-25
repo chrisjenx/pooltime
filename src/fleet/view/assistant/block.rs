@@ -44,6 +44,11 @@ pub(super) struct Fit {
     pub told: bool,
     /// What the options say of themselves, else only that of the one the pointer is on.
     pub about: bool,
+    /// Then that one's, too.
+    pub here: bool,
+    /// How many rows of a question, from its end, and of what follows it.
+    pub ask: usize,
+    pub after: usize,
 }
 
 impl Fit {
@@ -56,6 +61,9 @@ impl Fit {
         since: 2,
         told: true,
         about: true,
+        here: true,
+        ask: usize::MAX,
+        after: usize::MAX,
     };
 
     /// What of a decision goes on its card, in the order it gives way there, as on the page: never
@@ -91,6 +99,9 @@ impl Fit {
         since: 1,
         told: false,
         about: true,
+        here: true,
+        ask: usize::MAX,
+        after: usize::MAX,
     };
 
     /// The same of a dialog.

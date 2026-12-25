@@ -1,18 +1,19 @@
-//! What a question is about: what the session said before the sentence that asks, in its own lines, and
-//! as much of it as there is room for.
+//! What a question is about, in the order it was written: what the session said before the sentence that
+//! asks, that sentence, and what follows it. Where there is no room some of it gives way, and how much
+//! stands where it was.
 
 use std::ops::Range;
 
 use super::super::asking::{asking, sentences, Asking};
 use super::super::rich::{wrap, Linker, Piece};
 use super::super::todo::{command, commands, plain};
-use super::super::{list_mark, message_len, one_line, table, AItem};
+use super::super::{code_rows, list_mark, message_len, one_line, table, AItem};
 use super::{Fill, Slot};
 use crate::fleet::guess;
 use crate::fleet::proto::{DialogQuestion, Whose};
 
-/// The most rows of the sentence that asks, on the page.
-pub(super) const ASK_MOST: usize = 3;
+/// A question of more rows than this is read before all of several answers go.
+pub(in crate::fleet::view::assistant) const ASK_MOST: usize = 3;
 
 /// A line that the session wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,14 +22,19 @@ struct Said {
     /// Of a list.
     mark: String,
     text: String,
-    /// It has no sentences to cut it at.
-    whole: bool,
+    code: bool,
 }
 
-/// What stands above a question.
+/// What stands around a question, and the question.
 #[derive(Debug, Default)]
 pub(super) struct About {
     lines: Vec<Said>,
+    ask: Vec<Said>,
+    after: Vec<Said>,
+    /// What follows the question, as it was written.
+    pub follows: String,
+    /// Where in the session's message that begins: the card has it under the question.
+    pub upto: Option<usize>,
     /// How many lines the message has, with the question.
     pub of: usize,
     /// There is more than these lines, whatever the room.
@@ -38,35 +44,70 @@ pub(super) struct About {
 /// One row: what stands before it, and its words.
 pub(super) type Row = (String, Vec<Piece>);
 
-impl Said {
-    /// Where it can begin.
-    fn starts(&self) -> Vec<Range<usize>> {
-        match self.whole {
-            true => std::iter::once(0..self.text.len()).collect(),
-            false => sentences(&self.text),
-        }
-    }
+/// A question in rows.
+#[derive(Debug, Default)]
+pub(super) struct Asks {
+    /// How many rows there are before those of `ask`.
+    pub above: usize,
+    pub ask: Vec<Row>,
+    pub after: Vec<Row>,
+    /// How many there are under those of `after`.
+    pub under: usize,
+}
 
-    /// It from the byte `from` on, in rows of `width`. `cut`: there is more before it.
-    fn rows(&self, from: usize, cut: bool, linker: Linker, width: usize) -> Vec<Row> {
-        let mark = if from == 0 { self.mark.as_str() } else { "" };
-        let cut = match (cut, mark) {
-            (false, _) => "",
-            (true, "") => "…",
-            (true, _) => "… ",
-        };
-        let lead = format!("{}{cut}{mark}", " ".repeat(self.deep));
+impl Asks {
+    /// Not all of it is here.
+    pub fn cut(&self) -> bool {
+        self.above + self.under > 0
+    }
+}
+
+/// How many of `rows` give way where there is room for `most`, and a row that says so.
+fn left_out(rows: &[Row], most: usize) -> usize {
+    match rows.len() <= most.saturating_add(1) {
+        true => 0,
+        false => rows.len() - most,
+    }
+}
+
+/// `n` lines, for people.
+pub(super) fn lines(n: usize) -> String {
+    format!("{n} line{}", if n == 1 { "" } else { "s" })
+}
+
+impl Said {
+    fn rows(&self, linker: Linker, width: usize) -> Vec<Row> {
+        let lead = format!("{}{}", " ".repeat(self.deep), self.mark);
         let hang = " ".repeat(lead.chars().count());
         let room = width.saturating_sub(hang.len()).max(8);
-        let rows = wrap(&linker.words(&self.text[from..]), room, None);
+        let rows = match self.code {
+            true => (code_rows(&self.text, room).into_iter())
+                .map(|l| vec![Piece::plain(l)])
+                .collect(),
+            false => wrap(&linker.fitted(&self.text, room), room, None),
+        };
         let lead = |n| if n == 0 { lead.clone() } else { hang.clone() };
         let rows = rows.into_iter().enumerate();
         rows.map(|(n, r)| (lead(n), r)).collect()
     }
 }
 
-/// The lines of `text` that say something, without those that `skip`.
+fn rows_of(lines: &[Said], linker: Linker, width: usize) -> Vec<Row> {
+    lines.iter().flat_map(|l| l.rows(linker, width)).collect()
+}
+
+/// The lines of `question` with its marks.
+fn asked_lines(question: &str) -> Vec<Said> {
+    lines_in(question, |_| false, one_line)
+}
+
+/// The lines of `text` that say something, without those that `skip`, as they are read.
 fn lines_of(text: &str, skip: impl Fn(&str) -> bool) -> Vec<Said> {
+    lines_in(text, skip, |l| plain(&commands(l)))
+}
+
+/// The lines of `text` that say something, without those that `skip`, each as `read`.
+fn lines_in(text: &str, skip: impl Fn(&str) -> bool, read: impl Fn(&str) -> String) -> Vec<Said> {
     let mut out = Vec::new();
     let mut code = false;
     for l in text.lines().map(str::trim_end) {
@@ -75,18 +116,19 @@ fn lines_of(text: &str, skip: impl Fn(&str) -> bool) -> Vec<Said> {
             code = !code;
             continue;
         }
-        let deep = l.chars().take_while(|c| *c == ' ').count().min(4);
+        let deep = l.chars().take_while(|c| *c == ' ').count();
         if code {
             if !body.is_empty() {
                 out.push(Said {
-                    deep,
+                    deep: deep.min(16),
                     mark: String::new(),
                     text: command(body),
-                    whole: true,
+                    code: true,
                 });
             }
             continue;
         }
+        let deep = deep.min(4);
         let body = body.trim_start_matches(['>', ' ']);
         let (mark, rest) = body.split_at(list_mark(body));
         // A table is read cell by cell, without the line under its head.
@@ -94,7 +136,7 @@ fn lines_of(text: &str, skip: impl Fn(&str) -> bool) -> Vec<Said> {
         let text = match &cells {
             Some(_) if table::is_rule(rest) => continue,
             Some(r) => r.iter().map(|c| plain(c)).collect::<Vec<_>>().join(" · "),
-            None => plain(&commands(rest)),
+            None => read(rest),
         };
         let text = one_line(&text);
         if text.is_empty() || skip(body) {
@@ -104,7 +146,7 @@ fn lines_of(text: &str, skip: impl Fn(&str) -> bool) -> Vec<Said> {
             deep: if mark.is_empty() { 0 } else { deep },
             mark: mark.to_owned(),
             text,
-            whole: cells.is_some(),
+            code: false,
         });
     }
     out
@@ -172,7 +214,7 @@ pub(super) fn about(i: &AItem, f: &Fill, beside: bool) -> About {
     let questions: Vec<String> = (f.of.iter().filter(its))
         .map(|s| guess::plain(&one_line(&s.q.question)))
         .collect();
-    let skip = |l: &str| {
+    let skip = &|l: &str| {
         let words = guess::plain(&one_line(&plain(l)));
         let words = words[list_mark(&words)..].trim();
         // Only links, which have a row of their own.
@@ -183,6 +225,7 @@ pub(super) fn about(i: &AItem, f: &Fill, beside: bool) -> About {
             || questions.iter().any(|q| words == *q)
     };
     let slot = shown(f);
+    let mut follows = String::new();
     let ask = slot.map(|s| asked_as(i, &s.q)).unwrap_or_default();
     let mut out = About {
         of: message_len(text),
@@ -204,7 +247,7 @@ pub(super) fn about(i: &AItem, f: &Fill, beside: bool) -> About {
         // What was written before a dialog mostly is where the session is, not what it asks about.
         out.of += slot.map_or(0, |s| message_len(&s.q.question));
         out.more = slot.is_some() && !text.trim().is_empty() && !beside;
-    } else if !beside {
+    } else {
         let quote = asked.and_then(|a| a.quote.as_deref());
         let first = f.of.iter().find(|s| its(s));
         let of = slot.filter(|s| its(s)).or(first).map(|s| &s.q.question);
@@ -212,16 +255,44 @@ pub(super) fn about(i: &AItem, f: &Fill, beside: bool) -> About {
             true => of.map(String::as_str).into_iter().chain(quote).collect(),
             false => quote.into_iter().chain(of.map(String::as_str)).collect(),
         };
-        let (before, after) = around(text, &asks).unwrap_or((text, ""));
-        out.lines = lines_of(before, skip);
-        out.more = !lines_of(after, skip).is_empty();
+        let found = around(text, &asks);
+        let (before, mut after) = found.unwrap_or((text, ""));
+        if !beside {
+            out.lines = lines_of(before, skip);
+        }
+        if slot.is_none() {
+            after = "";
+        } else if f.several() {
+            // It ends where the next one begins.
+            let others = f.of.iter().filter(its).map(|s| s.q.question.trim());
+            let next = others.filter_map(|q| after.find(q)).min();
+            after = &after[..next.unwrap_or(after.len())];
+        } else if found.is_some() {
+            // What the assistant worded has the session's own sentence above it.
+            let own = slot.is_some_and(|s| its(&s));
+            let end = text.len() - after.len();
+            out.upto = Some(if own { before.len() } else { end });
+        }
+        if !lines_of(after, skip).is_empty() {
+            follows = after.trim_end().to_owned();
+        }
     }
     // The words of the question that lead up to what it asks.
     let own = lines_of(&ask.before, |_| false);
     if !own.iter().all(|l| out.lines.contains(l)) {
         out.lines.extend(own);
     }
-    out.more |= !ask.after.is_empty();
+    if !follows.contains(ask.after.trim()) {
+        let both = [ask.after.trim_end(), &follows].map(str::to_owned);
+        follows = both.join("\n").trim_end().to_owned();
+    }
+    out.after = lines_of(&follows, skip);
+    out.follows = follows;
+    out.ask = match ask.before.is_empty() && ask.after.is_empty() {
+        true => asked_lines(&ask.ask),
+        // It is one sentence.
+        false => asked_lines(&one_line(&ask.ask)),
+    };
     out
 }
 
@@ -230,11 +301,38 @@ impl About {
         self.lines.is_empty()
     }
 
+    /// What the owner reads before an answer goes.
+    pub fn asked(&self) -> String {
+        let ask = self.ask.iter().map(|l| l.text.as_str());
+        ask.chain([self.follows.as_str()])
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whether it is more than one looks at in passing.
+    pub fn is_long(&self, linker: Linker, width: usize) -> bool {
+        !self.after.is_empty() || rows_of(&self.ask, linker, width).len() > ASK_MOST
+    }
+
+    /// The question in at most `ask` rows, of which its end stays, and what follows it in `after`.
+    pub fn asks(&self, linker: Linker, width: usize, (ask, after): (usize, usize)) -> Asks {
+        let mut out = Asks {
+            ask: rows_of(&self.ask, linker, width),
+            after: rows_of(&self.after, linker, width),
+            ..Asks::default()
+        };
+        out.above = left_out(&out.ask, ask);
+        out.ask.drain(..out.above);
+        out.under = left_out(&out.after, after);
+        out.after.truncate(out.after.len() - out.under);
+        out
+    }
+
     /// All of it, where that is no more than `most` rows.
     pub fn all(&self, linker: Linker, width: usize, most: usize) -> Option<Vec<Row>> {
         let mut out = Vec::new();
         for l in &self.lines {
-            out.extend(l.rows(0, false, linker, width));
+            out.extend(l.rows(linker, width));
             if out.len() > most {
                 return None;
             }
@@ -249,7 +347,7 @@ impl About {
             if out.len() > most {
                 break;
             }
-            out.extend(l.rows(0, false, linker, width.saturating_sub(2)));
+            out.extend(l.rows(linker, width.saturating_sub(2)));
         }
         if out.len() > most {
             out.truncate(most);
@@ -260,45 +358,11 @@ impl About {
         out
     }
 
-    /// The last `most` rows, from the start of a sentence. The first line has only `first` columns.
-    pub fn last(&self, linker: Linker, (width, first): (usize, usize), most: usize) -> Vec<Row> {
-        let mut best: Option<Vec<Row>> = None;
-        let mut under: Vec<Row> = Vec::new();
-        'lines: for (n, l) in self.lines.iter().enumerate().rev() {
-            for r in l.starts().iter().rev() {
-                let cut = n > 0 || r.start > 0;
-                let mut rows = l.rows(r.start, cut, linker, first);
-                rows.extend(under.iter().cloned());
-                if rows.len() > most {
-                    break 'lines;
-                }
-                best = Some(rows);
-            }
-            let mut rows = l.rows(0, false, linker, width);
-            rows.append(&mut under);
-            under = rows;
-        }
-        best.unwrap_or_else(|| self.end(linker, first, most))
-    }
-
-    /// The end of a last sentence that is longer than `most` rows.
-    fn end(&self, linker: Linker, width: usize, most: usize) -> Vec<Row> {
-        let Some(l) = self.lines.last() else {
-            return Vec::new();
-        };
-        let from = l.starts().last().map_or(0, |r| r.start);
-        let words = linker.words(&l.text[from..]);
-        let room = width.saturating_sub(1).max(8);
-        // No row has more words than columns.
-        let first = words.len().saturating_sub(most * room);
-        for n in first..words.len() {
-            let rows = wrap(&words[n..], room, None);
-            if rows.len() <= most || n + 1 == words.len() {
-                let lead = |n| if n == 0 { "…" } else { " " }.to_owned();
-                let rows = rows.into_iter().take(most).enumerate();
-                return rows.map(|(n, r)| (lead(n), r)).collect();
-            }
-        }
-        Vec::new()
+    /// The last `most` rows, and how many stand before them: that has a row of its own.
+    pub fn last(&self, linker: Linker, width: usize, most: usize) -> (usize, Vec<Row>) {
+        let mut rows = rows_of(&self.lines, linker, width);
+        let cut = rows.len().saturating_sub(most);
+        rows.drain(..cut);
+        (cut, rows)
     }
 }

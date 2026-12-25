@@ -956,6 +956,10 @@ pub struct State {
     whole: HashMap<i64, (String, Box<AskedOf>)>,
     /// The answers the last frame showed ([`gate::Frame`]).
     frame: std::cell::RefCell<Option<gate::Frame>>,
+    /// What of the questions of the decision under the cursor was on screen, by their number.
+    read: std::cell::RefCell<HashMap<(i64, usize), gate::Read>>,
+    /// The paths that were new when the owner looked at a changed decision again, by item.
+    news: HashMap<i64, Vec<String>>,
     /// The clock keys and footers read the time by in tests (a frame is drawn at a fixed time).
     #[cfg(test)]
     pub clock: Option<u64>,
@@ -3906,6 +3910,7 @@ impl App {
         }
         out.keep = block.keep.map(|(from, end)| (from + at, end + at));
         out.head = block.head.map(|(from, end)| (from + at, end + at));
+        out.asked = block.asked.map(|(from, end)| (from + at, end + at));
         let pinned = std::mem::take(&mut block.pinned).into_iter();
         out.pinned = pinned.map(|(from, end)| (from + at, end + at)).collect();
         let must = std::mem::take(&mut block.must).into_iter();
