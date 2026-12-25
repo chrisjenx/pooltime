@@ -102,6 +102,11 @@ impl Text {
     fn new(source: usize, from: String, link: Option<String>, text: &str, comments: bool) -> Text {
         let lined = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut blocks = blocks(&shown(&lined, comments));
+        // What shows nothing at all is no line; a picture is one.
+        let nothing = |t: &str| wordless(t) && !t.contains("![") && !t.contains("<img");
+        blocks.retain(|b| {
+            !matches!(b.kind, Kind::Para | Kind::Item | Kind::Cite) || !nothing(b.body())
+        });
         for b in &mut blocks {
             b.marks = Marks::of(if b.code() { "" } else { b.body() });
         }
@@ -118,6 +123,7 @@ impl Text {
                 }),
                 _ => {
                     let all = sentences(body).into_iter();
+                    let all = all.filter(|r| !nothing(&body[r.clone()]));
                     lines.extend(all.map(|part| Line { block, part }));
                 }
             }
@@ -180,6 +186,17 @@ impl Text {
                 out.extend((from..all.end).map(|l| (l, says(l))));
             }
         }
+        // Those over it that say not to do it stand before the step, too.
+        for h in over(b, n, first).into_iter().filter(|h| h.titles()) {
+            if !self.not_to_do(h).is_empty() {
+                let at = b.iter().position(|o| std::ptr::eq(o, h));
+                out.extend(
+                    at.into_iter()
+                        .flat_map(|h| self.of(h..h + 1))
+                        .map(|l| (l, true)),
+                );
+            }
+        }
         let mut heads = (0..first).rev();
         if let Some(h) = heads.find(|h| b[*h].titles()) {
             for l in self.of(h..h + 1) {
@@ -207,6 +224,23 @@ impl Text {
         out
     }
 
+    /// What `b`, over some steps, says of not doing them, the last first.
+    fn not_to_do(&self, b: &Block) -> Vec<String> {
+        let o = b.read();
+        let mut all: Vec<&str> = sentences(&o).into_iter().map(|r| &o[r]).collect();
+        let last = all.pop().filter(|l| denies(l) && !tells_to_do(l));
+        // Of a paragraph those stand over the steps ([`Text::around`]).
+        let own = b.kind == Kind::Para && !b.titles();
+        let more = all.into_iter().rev().filter(|s| !own && forbids(s));
+        last.into_iter().chain(more).map(str::to_owned).collect()
+    }
+
+    /// Whether the line shows no words.
+    fn wordless(&self, line: usize) -> bool {
+        let code = self.blocks[self.lines[line].block].code();
+        !code && wordless(self.body(line))
+    }
+
     /// The remark over the line of code `n`.
     fn remark_over(&self, n: usize) -> Option<usize> {
         let kind = &self.blocks[n].kind;
@@ -230,19 +264,7 @@ impl Text {
             }
         }
         for b in over(&self.blocks, n, first) {
-            let o = b.read();
-            let mut all: Vec<&str> = sentences(&o).into_iter().map(|r| &o[r]).collect();
-            let last = all.pop().unwrap_or_default();
-            if denies(last) && !tells_to_do(last) {
-                told(last);
-            }
-            // Of a paragraph those stand over the steps ([`Text::around`]).
-            if b.kind != Kind::Para || b.titles() {
-                all.into_iter()
-                    .rev()
-                    .filter(|s| forbids(s))
-                    .for_each(&mut told);
-            }
+            self.not_to_do(b).iter().for_each(|s| told(s));
         }
         (!said.is_empty() && said.chars().count() <= ItemBrief::STEP_MAX).then_some(said)
     }
@@ -438,7 +460,12 @@ pub fn grounded(
     let marked = found.iter().map(|(t, l, _)| (t, l));
     for (t, l) in marked.chain(extra.iter().map(|(t, l)| (t, l))) {
         let next = Some(l.end).filter(|n| *n < texts[*t].lines.len());
-        for n in l.start.checked_sub(1).into_iter().chain(next) {
+        // To the next line with words: a picture says nothing of it.
+        let says = |n: &usize| !texts[*t].wordless(*n);
+        let to_up = (0..l.start).rev().find(says).unwrap_or(l.start);
+        let end = texts[*t].lines.len();
+        let to_down = next.map_or(l.end, |n| (n..end).find(says).map_or(end, |n| n + 1));
+        for n in (to_up..l.start).chain(l.end..to_down) {
             shown[*t].entry(n).or_insert(false);
             beside.insert((*t, n));
         }
@@ -1052,6 +1079,40 @@ fn emphasis(text: &str, skip: &[bool]) -> Vec<(usize, usize, usize)> {
         }
     }
     out
+}
+
+/// Whether `text`, with its markdown, has no words: a mark or a tag alone, a space, a picture. A sign
+/// ("\u{274c}") says something.
+pub fn wordless(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let cut = match c {
+            '!' if rest.starts_with("![") => rest.find("](").and_then(|at| {
+                let end = rest[at..].find(')')?;
+                Some(at + end + 1)
+            }),
+            '<' if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!".contains(c)) => {
+                rest.find('>').map(|n| n + 1)
+            }
+            '&' => {
+                let end = rest.find(';').filter(|n| (2..10).contains(n));
+                end.filter(|n| {
+                    rest[1..*n]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '#')
+                })
+                .map(|n| n + 1)
+            }
+            _ => None,
+        };
+        let shows = c.is_ascii_alphanumeric() || !(c.is_ascii() || c.is_whitespace() || unseen(c));
+        match cut {
+            Some(n) => rest = &rest[n..],
+            None if shows => return false,
+            None => rest = &rest[c.len_utf8()..],
+        }
+    }
+    true
 }
 
 /// `text` without what shows as nothing, or turns the text around it.

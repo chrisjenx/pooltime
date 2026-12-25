@@ -14,6 +14,7 @@ use super::brief::Brief;
 use super::rich::{CardLines, CardLink, Linker, Word};
 use super::{AItem, App};
 use crate::fleet::ask::Missing;
+use crate::fleet::claude::passage;
 use crate::fleet::proto::{ItemBrief, TodoAlso, TodoLine, TodoPassage};
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{AMBER, GREY};
@@ -154,21 +155,28 @@ fn beside(
         true => p.lines.iter().position(is)?,
         false => p.lines.iter().rposition(is)?,
     };
-    let n = p.lines[at].n;
-    let (next, gone) = match before {
-        true => {
-            let next = at.checked_sub(1).map(|at| &p.lines[at]);
-            (next, next.map_or(1, |l| l.n + 1)..n)
+    // A picture has no words: what is behind it counts.
+    let mut at = at;
+    let next = loop {
+        let n = p.lines[at].n;
+        let next = match before {
+            true => at.checked_sub(1),
+            false => Some(at + 1).filter(|at| *at < p.lines.len()),
+        };
+        let l = next.map(|at| &p.lines[at]);
+        let gone = match before {
+            true => l.map_or(1, |l| l.n + 1)..n,
+            false => n + 1..l.map_or(p.of + 1, |l| l.n),
+        };
+        if !gone.is_empty() {
+            let first = gone.start;
+            return Some((Err(gone), first));
         }
-        false => {
-            let next = p.lines.get(at + 1);
-            (next, n + 1..next.map_or(p.of + 1, |l| l.n))
+        match (next, l) {
+            (Some(next), Some(l)) if !l.code && passage::wordless(&l.text) => at = next,
+            _ => break l,
         }
     };
-    if !gone.is_empty() {
-        let first = gone.start;
-        return Some((Err(gone), first));
-    }
     let l = next.filter(|l| l.step.is_none() && !l.extra)?;
     Some((Ok(l), l.n))
 }

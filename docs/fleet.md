@@ -2642,7 +2642,7 @@ there before anything was read:
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
   worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
-  look, and `gone` where it is in neither. One in the session's home starts with `~/`. A label that is or names an address
+  look, and `gone` where it is in neither, or where the session looked from another folder and nobody checked this one. The same path in another repository is another look. One in the session's home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
 
@@ -3290,7 +3290,7 @@ the message counts.
 Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
 written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
-decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say; where such a line had no
+decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say (a picture or a mark alone says nothing: the next line with words is it); where such a line had no
 room in what was kept, `… 1 line left out here` stands in its place. It says
 `→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
