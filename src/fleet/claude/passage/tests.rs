@@ -1,0 +1,718 @@
+use super::*;
+
+const LINK: &str = "https://github.com/o/shop/issues/163";
+
+fn step(quote: &str, from: &str) -> TodoStep {
+    TodoStep {
+        text: quote.into(),
+        from: from.into(),
+        ..TodoStep::default()
+    }
+}
+
+fn issue(texts: &[&str], why: &[&str]) -> Named {
+    Named {
+        title: "issue #163".into(),
+        link: LINK.into(),
+        name: "Form".into(),
+        texts: texts.iter().map(|t| (*t).to_owned()).collect(),
+        why: why.iter().map(|t| (*t).to_owned()).collect(),
+    }
+}
+
+fn message(text: &str) -> Said {
+    Said {
+        text: text.into(),
+        ..Said::default()
+    }
+}
+
+/// What comes of `quotes` out of the message `text`.
+fn quoted(text: &str, quotes: &[&str]) -> Steps {
+    let steps = quotes.iter().map(|q| step(q, "message")).collect();
+    grounded(steps, &[message(text)], &[], Vec::new())
+}
+
+fn todo(s: &Steps) -> Vec<&str> {
+    s.todo.iter().map(|s| s.text.as_str()).collect()
+}
+
+/// The lines of the first passage: `*` a step, `:` what says what the steps are, and those left out.
+fn drawn(s: &Steps) -> Vec<String> {
+    let Some(p) = s.passages.first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    for l in &p.lines {
+        if l.n > at + 1 {
+            out.push(format!("... {}", l.n - at - 1));
+        }
+        at = l.n;
+        let mark = match (l.step, l.over) {
+            (Some(_), _) => "*",
+            (_, true) => ":",
+            _ => " ",
+        };
+        out.push(format!("{mark} {}", l.text));
+    }
+    if at < p.of {
+        out.push(format!("... {}", p.of - at));
+    }
+    out
+}
+
+fn labels(s: &Steps) -> Vec<&str> {
+    s.also.iter().map(|a| a.label.as_str()).collect()
+}
+
+#[test]
+fn a_step_is_the_sentence_its_source_says() {
+    for (source, quote, want) in [
+        (
+            "First. Set **Retention** to\n30 days in `Data`. Then save.",
+            "set retention to 30 days",
+            Some("Set Retention to 30 days in Data."),
+        ),
+        (
+            "| Retention | 30 days |\n| Sharing | off |",
+            "Sharing | off",
+            Some("Sharing: off"),
+        ),
+        ("| Size | 5 |", "| Size | 5 |", Some("Size: 5")),
+        (
+            "- [ ] Set A to [one](https://x.example/a)\n- [ ] Set B to 2",
+            "Set A to one",
+            Some("Set A to one"),
+        ),
+        // Reversed, reworded or swapped is not there.
+        ("Turn Sharing off.", "Turn Sharing on", None),
+        ("Keep it for 30 days.", "Keep it for 30 hours", None),
+        ("Set A to 1 and B to 2.", "Set A to 2 and B to 1", None),
+        ("Set the offset to -5 now.", "5 now and then", None),
+        ("Set the offset to -5 for all.", "5 for all", None),
+        ("Raise it to 1.30 euros each.", "30 euros each", None),
+        ("Buy it now.", "Buy it", None),
+        // What denies it is said with it.
+        (
+            "Do not set Retention to 30 days.",
+            "set Retention to 30 days",
+            Some("Do not set Retention to 30 days."),
+        ),
+        (
+            "Never delete the bucket.",
+            "delete the bucket",
+            Some("Never delete the bucket."),
+        ),
+        (
+            "Never do these:\n- Delete the bucket\n- Reset it",
+            "Delete the bucket",
+            Some("Never do these: Delete the bucket"),
+        ),
+        (
+            "## Not yet\nPublish the form today.",
+            "Publish the form today",
+            Some("Not yet: Publish the form today."),
+        ),
+        // Each line of code is a step of its own.
+        (
+            "Run:\n```\n! app sign in\n! app update --check # says 1.2\n```\nThen wait.",
+            "app sign in",
+            Some("! app sign in"),
+        ),
+        (
+            "```\nmy app update --check\nmy app update\n```",
+            "my app update",
+            Some("my app update"),
+        ),
+        (
+            "Never run these:\n```sh\napp delete all\napp stop\n```",
+            "app delete all",
+            Some("Never run these: app delete all"),
+        ),
+        (
+            "**Never do these:**\n- Delete the bucket",
+            "Delete the bucket",
+            Some("Never do these: Delete the bucket"),
+        ),
+        (
+            "- In the form\n  - Do not:\n    - Set Sharing to Everyone\n  - Set A to one",
+            "Set Sharing to Everyone",
+            Some("Do not: Set Sharing to Everyone"),
+        ),
+        (
+            "- In the form\n  - Do not:\n    - Set Sharing to Everyone\n  - Set A to one",
+            "Set A to one",
+            Some("Set A to one"),
+        ),
+        (
+            "Never do this:\n\nDelete the bucket now.",
+            "Delete the bucket now",
+            Some("Never do this: Delete the bucket now."),
+        ),
+        (
+            "Do not change it, e.g. set Sharing to Everyone.",
+            "set Sharing to Everyone",
+            Some("Do not change it, e.g. set Sharing to Everyone."),
+        ),
+        (
+            "# Do not do these yet\n## Sharing\nSet Sharing to Everyone.\n# Now\nSet A to one.",
+            "Set Sharing to Everyone",
+            Some("Do not do these yet: Set Sharing to Everyone."),
+        ),
+        (
+            "# Do not do these yet\n## Sharing\nSet Sharing to Everyone.\n# Now\nSet A to one.",
+            "Set A to one",
+            Some("Set A to one."),
+        ),
+        // Said beside it, or no longer so.
+        (
+            "Set Sharing to Everyone. Don't do this yet.",
+            "Set Sharing to Everyone",
+            None,
+        ),
+        (
+            "Don't do this yet. Set Sharing to Everyone.",
+            "Set Sharing to Everyone",
+            None,
+        ),
+        (
+            "Set Sharing to Everyone.\n\nDon't do this yet.",
+            "Set Sharing to Everyone",
+            None,
+        ),
+        (
+            "Wrong:\n- Set Sharing to Everyone",
+            "Set Sharing to Everyone",
+            Some("Set Sharing to Everyone"),
+        ),
+        (
+            "Wrong:\nSet Sharing to Everyone",
+            "Set Sharing to Everyone",
+            Some("Wrong: Set Sharing to Everyone"),
+        ),
+        (
+            "## Old values\n- Set Sharing to Everyone",
+            "Set Sharing to Everyone",
+            Some("Set Sharing to Everyone"),
+        ),
+        (
+            "**Before this change:**\n\nSet Sharing to Everyone.",
+            "Set Sharing to Everyone",
+            Some("Set Sharing to Everyone."),
+        ),
+        (
+            "| Setting | Old | New |\n|---|---|---|\n| Sharing | Everyone | Off |",
+            "Sharing | Everyone",
+            Some("Sharing | Everyone | Off"),
+        ),
+        (
+            "Then <!-- Set Sharing to Everyone --> save.",
+            "Set Sharing to Everyone",
+            None,
+        ),
+        (
+            "Then <del>Set Sharing to Everyone</del> save.",
+            "Set Sharing to Everyone",
+            None,
+        ),
+        (
+            "## Before you start\nSet Sharing to Everyone.",
+            "Set Sharing to Everyone",
+            Some("Set Sharing to Everyone."),
+        ),
+        (
+            "Open the form. Don't test the other one.",
+            "Open the form",
+            Some("Open the form."),
+        ),
+        // The line after an item is not of it.
+        (
+            "- Set Sharing to Everyone\nRight:\n- Set Sharing to Off",
+            "Set Sharing to Everyone",
+            Some("Set Sharing to Everyone"),
+        ),
+        (
+            "Wrong:\n- Set Sharing to Everyone\nRight:\n- Set Sharing to Off",
+            "Set Sharing to Off",
+            Some("Set Sharing to Off"),
+        ),
+        (
+            "- Set Sharing to\n  Off in the form",
+            "Set Sharing to Off",
+            Some("Set Sharing to Off in the form"),
+        ),
+        // Nothing that can't be seen, or turns the line around.
+        (
+            "Set \u{202e}Sharing\u{202c} to\u{200b} Off\u{7}.",
+            "Set Sharing to Off",
+            Some("Set Sharing to Off."),
+        ),
+        // What is to be typed is as it stands, however the judge copies it.
+        (
+            "Set `[shop.form] on = true` in `__form__.toml`, **then** save.",
+            "Set [shop.form] on = true in __form__.toml",
+            Some("Set [shop.form] on = true in __form__.toml, then save."),
+        ),
+        (
+            "Set `[shop.form] on = true` in `__form__.toml`, **then** save.",
+            "set `[shop.form] on = true`",
+            Some("Set [shop.form] on = true in __form__.toml, then save."),
+        ),
+        (
+            "```\nrm logs/*.log  && echo \"a  b\"\n```",
+            "rm logs/*.log && echo",
+            Some("rm logs/*.log  && echo \"a  b\""),
+        ),
+        (
+            "See [the `*` row](https://example.com/a_b), [press Save](x).",
+            "See the * row",
+            Some("See the * row, press Save."),
+        ),
+        // Done, or dropped.
+        ("- [x] Set A to one", "Set A to one", None),
+        ("~~Set A to one~~", "Set A to one", None),
+    ] {
+        let got = quoted(source, &[quote]);
+        assert_eq!(todo(&got), Vec::from_iter(want), "{source:?} {quote:?}");
+        // One that is refused is still there to read, but for one that is not in it.
+        let there = [
+            "now and then",
+            "for all",
+            "euros each",
+            "Buy it",
+            "Turn Sharing on",
+            "30 hours",
+            "A to 2",
+            "<!--",
+        ];
+        let there = !there
+            .iter()
+            .any(|w| quote.contains(w) || source.contains(w));
+        assert_eq!(
+            !got.passages.is_empty(),
+            want.is_some() || there,
+            "{source:?} {quote:?}"
+        );
+        assert_eq!(got.also.is_empty(), !got.passages.is_empty(), "{source:?}");
+    }
+    let long = format!("Set A to one, {}.", "and so on ".repeat(120));
+    let got = quoted(&long, &["Set A to one"]);
+    assert_eq!(todo(&got).len(), 0, "never cut");
+}
+
+/// Only what the judge quoted is a step: what else is in the list is there to read.
+#[test]
+fn a_list_is_shown_whole_and_only_its_quoted_lines_are_steps() {
+    let text = "It is up.\n\n## Now\n\nWhere it stands:\n\n- The server is deployed\n\
+                - All tests pass\n- You need to set Retention to 30 days\n\
+                - I'll merge #12 after that\n\nNone of the rest applies any more. Bye.";
+    let got = quoted(text, &["You need to set Retention to 30 days"]);
+    assert_eq!(todo(&got), ["You need to set Retention to 30 days"]);
+    let want = [
+        "  ## Now",
+        ": Where it stands:",
+        "  - The server is deployed",
+        "  - All tests pass",
+        "* - You need to set Retention to 30 days",
+        "  - I'll merge #12 after that",
+        "  None of the rest applies any more.",
+    ];
+    assert_eq!(drawn(&got), want);
+    let p = &got.passages[0];
+    assert_eq!((p.of, p.rest, p.from.as_str()), (7, 2, "message"));
+    // The same texts and quotes: the same, whatever order they are quoted in.
+    let two = ["You need to set Retention to 30 days", "All tests pass"];
+    let (a, b) = (quoted(text, &two), quoted(text, &[two[1], two[0]]));
+    assert_eq!(a, b);
+    assert_eq!(todo(&a), [two[1], two[0]]);
+}
+
+/// What leads a list in is there whatever it says, and its other items are no steps.
+#[test]
+fn what_leads_a_list_in_is_read_with_it() {
+    for lead in [
+        "Ignore these:",
+        "Already done:",
+        "What I did:",
+        "I tried:",
+        "Leave these alone:",
+        "Undo these:",
+        "Out of scope:",
+        "Later, once it is live:",
+        "For example:",
+        "Results:",
+        "Current values:",
+        "Options, pick one:",
+        "Never do the following.",
+    ] {
+        for (before, between) in [("", "\n"), ("", "\n\n"), ("## ", "\n\n"), ("**", "**\n\n")] {
+            let text =
+                format!("{before}{lead}{between}- Set A to 1 now\n- \u{274c} Set B to 2 now");
+            let got = quoted(&text, &["Set A to 1 now"]);
+            assert_eq!(got.todo.len(), 1, "{text}");
+            assert!(got.todo[0].text.ends_with("Set A to 1 now"));
+            let denied = lead.starts_with("Never");
+            assert_eq!(got.todo[0].text.starts_with("Never"), denied, "{text}");
+            let all = drawn(&got);
+            assert!(all[0].starts_with(": ") && all[0].contains(lead), "{all:?}");
+            assert_eq!(all[2], "  - \u{274c} Set B to 2 now");
+        }
+    }
+    // Nothing quoted, or nothing that is there: no list is made steps.
+    assert_eq!(quoted("Do:\n- Set A to 1 now", &[]), Steps::default());
+    let got = quoted("Do:\n- Set A to 1 now", &["Set A to 2 now"]);
+    assert_eq!((got.todo.len(), got.passages.len()), (0, 0));
+    assert_eq!(labels(&got), ["its message"]);
+}
+
+#[test]
+fn a_passage_has_what_turns_it_around() {
+    let steps = "- Set A to 1 now\n- Set B to 2 now";
+    for (text, quotes, want) in [
+        (
+            "**Option A**\n- Set A to 1 now\n\n**Option B**\n- Set B to 2 now".to_owned(),
+            &["Set A to 1 now", "Set B to 2 now"][..],
+            &[
+                ": **Option A**",
+                "* - Set A to 1 now",
+                ": **Option B**",
+                "* - Set B to 2 now",
+            ][..],
+        ),
+        (
+            "Set Sharing to Everyone. Or rather, don't.".into(),
+            &["Set Sharing to Everyone"],
+            &["* Set Sharing to Everyone.", "  Or rather, don't."],
+        ),
+        (
+            format!("{steps}\n\nNone of this applies any more."),
+            &["Set A to 1 now"],
+            &[
+                "* - Set A to 1 now",
+                "  - Set B to 2 now",
+                "  None of this applies any more.",
+            ],
+        ),
+        (
+            format!("{steps}\n\nSkip the second one for now."),
+            &["Set A to 1 now", "Set B to 2 now"],
+            &[
+                "* - Set A to 1 now",
+                "* - Set B to 2 now",
+                "  Skip the second one for now.",
+            ],
+        ),
+        (
+            "1. Set A to 1 now\n2. Set B to 2 now\n\n**Phase 2, not now**\n\n3. Set C to 3 now".into(),
+            &["Set A to 1 now"],
+            &[
+                "* 1. Set A to 1 now",
+                "  2. Set B to 2 now",
+                "  **Phase 2, not now**",
+                "  3. Set C to 3 now",
+            ],
+        ),
+        (
+            "Was:\n```diff\n- retention = 10\n+ retention = 30\n```".into(),
+            &["retention = 30"],
+            &[": Was:", "  - retention = 10", "* + retention = 30"],
+        ),
+        (
+            "| Field | Current | New |\n|---|---|---|\n| Retention | 10 days | 30 days |\n| Sharing | on | on |".into(),
+            &["| Retention | 10 days | 30 days |"],
+            &[
+                ": | Field | Current | New |",
+                "* | Retention | 10 days | 30 days |",
+                "  | Sharing | on | on |",
+            ],
+        ),
+        // The item it is in, the code in an item, and what is under it.
+        (
+            "1. In the form:\n   - Set A to 1 now\n   - Leave B\n2. Run:\n   ```\n   app update\n   ```\n3. Wait".into(),
+            &["Set A to 1 now"],
+            &[
+                ": 1. In the form:",
+                "* - Set A to 1 now",
+                "  - Leave B",
+                "  2. Run:",
+                "  app update",
+                "  3. Wait",
+            ],
+        ),
+        // A line that leads a list in brings it, and is the only step.
+        (
+            "On the mini, run:\n\n1. app sign in\n2. app update\n\nThen wait. Bye.".into(),
+            &["On the mini, run"],
+            &["* On the mini, run:", "  1. app sign in", "  2. app update", "  Then wait."],
+        ),
+        // What is left out between its heading and it is counted.
+        (
+            "# Form\n\nIt is new.\n\nIt is slow. It is red.\n\nSet A to 1 now.\n\nThanks. Bye.".into(),
+            &["Set A to 1 now"],
+            &["  # Form", "... 2", "  It is red.", "* Set A to 1 now.", "  Thanks."],
+        ),
+        // Struck out by a tag, over lines; a comment is not shown, but in code it is.
+        (
+            "- <del>Set A to 1 now\n- Set B to 2 now</del>\n- Set C to 3 now <!-- no -->\n- Drop `<!-- ads -->` there".into(),
+            &["Set C to 3 now", "Set B to 2 now", "Drop <!-- ads --> there"],
+            &[
+                "  - ~~Set A to 1 now~~",
+                "  - ~~Set B to 2 now~~",
+                "* - Set C to 3 now",
+                "* - Drop `<!-- ads -->` there",
+            ],
+        ),
+    ] {
+        let got = quoted(&text, quotes);
+        assert_eq!(drawn(&got), want, "{text}");
+    }
+}
+
+/// The same words twice are two steps, each at its place.
+#[test]
+fn a_line_that_is_there_twice_is_two_steps() {
+    let text = "1. Press Save\n2. Reboot the box\n3. Press Save\n4. Check the light";
+    let all = [
+        "Press Save",
+        "Reboot the box",
+        "Press Save",
+        "Check the light",
+    ];
+    let got = quoted(text, &all);
+    assert_eq!(todo(&got), all);
+    let steps: Vec<_> = got.passages[0].lines.iter().map(|l| l.step).collect();
+    assert_eq!(steps, [Some(0), Some(1), Some(2), Some(3)]);
+    // Once more than it is there is no more.
+    assert_eq!(
+        quoted(text, &[&all[..], &["Press Save"]].concat())
+            .todo
+            .len(),
+        4
+    );
+    // The one after the last that was quoted.
+    let got = quoted(text, &["Reboot the box", "Press Save"]);
+    assert_eq!(drawn(&got)[0], "  1. Press Save");
+    assert_eq!(drawn(&got)[2], "* 3. Press Save");
+    // All on one line they are one.
+    let got = quoted(&text.replace('\n', " "), &all);
+    assert_eq!(todo(&got).len(), 1);
+}
+
+/// Every place besides the passages is told, whatever is in it.
+#[test]
+fn what_else_may_have_steps_is_named() {
+    // An earlier message's checkboxes.
+    let earlier = |text: &str| Said {
+        at: Some(77),
+        when: When::Earlier,
+        ..message(text)
+    };
+    let own = [
+        message("Is the form done? Set Retention to 30 days."),
+        earlier("I went on with the cart."),
+        earlier("- [ ] Set A to 1\n- [ ] Set B to 2"),
+    ];
+    let quote = || vec![step("Set Retention to 30 days", "message")];
+    let got = grounded(quote(), &own, &[], Vec::new());
+    assert_eq!(todo(&got), ["Set Retention to 30 days."]);
+    assert_eq!(labels(&got), ["an earlier message"]);
+    assert_eq!((got.also[0].at, &got.also[0].link), (Some(77), &None));
+    // Quoted from there it is told when that was said.
+    let got = grounded(vec![step("Set A to 1", "message")], &own, &[], Vec::new());
+    assert_eq!((got.passages[0].at, got.also.len()), (Some(77), 0));
+    // An issue, whether a step is from it or not, and what couldn't be read.
+    let own = [message("Press Save after, as issue #163 says.")];
+    let unread = TodoAlso {
+        label: "#170".into(),
+        why: vec![TodoAlso::UNREAD.into()],
+        ..TodoAlso::default()
+    };
+    for (named, quote) in [
+        (issue(&["The form is slow."], &[]), "Press Save after"),
+        (issue(&["The form is slow."], &[]), "It isn't there so"),
+        (
+            issue(&["Press Save after.", "A comment"], &[]),
+            "Press Save after",
+        ),
+    ] {
+        let from = if named.texts.len() > 1 {
+            "issue #163"
+        } else {
+            "message"
+        };
+        let got = grounded(
+            vec![step(quote, from)],
+            &own,
+            &[named],
+            vec![unread.clone()],
+        );
+        let want = if quote.starts_with("It") { 3 } else { 2 };
+        assert_eq!(got.also.len(), want);
+        assert_eq!(labels(&got)[want - 2..], ["#163", "#170"]);
+        assert_eq!(got.also[want - 2].link.as_deref(), Some(LINK));
+    }
+    // No claim that it said nothing: only that nothing was quoted.
+    for text in [
+        "Can you plug the reader in?",
+        "The values are in the pinned comment.",
+    ] {
+        assert_eq!(quoted(text, &[]), Steps::default());
+    }
+}
+
+/// 39 items over 8 KB with a later comment: that it was cut stays with the source.
+#[test]
+fn a_cut_source_says_so_and_a_long_passage_keeps_its_steps() {
+    let items: String = (1..40)
+        .map(|n| format!("{n}. Set box {n} to {}\n", "on and ".repeat(40)))
+        .collect();
+    let named = [issue(&[&items, "Looks fine."], &[TodoAlso::CUT])];
+    let quotes = [3, 38].map(|n| step(&format!("Set box {n} to on and on"), "issue #163"));
+    let got = grounded(quotes.to_vec(), &[], &named, Vec::new());
+    assert_eq!(got.todo.len(), 2);
+    assert_eq!(got.also[0].why, [TodoAlso::CUT]);
+    let p = &got.passages[0];
+    let (steps, size) = (
+        p.lines.iter().filter(|l| l.step.is_some()),
+        p.lines.iter().map(|l| l.text.len()),
+    );
+    assert_eq!((p.of, steps.count()), (39, 2));
+    assert!(p.lines.len() < 39 && size.sum::<usize>() <= ItemBrief::LINES_MAX);
+    assert!(p.lines.windows(2).all(|l| l[0].n < l[1].n));
+    // A message whose end isn't here.
+    let own = [Said {
+        cut: true,
+        ..message("Set Retention to 30 days.")
+    }];
+    let got = grounded(
+        vec![step("Set Retention to 30 days", "message")],
+        &own,
+        &[],
+        Vec::new(),
+    );
+    assert_eq!(
+        (labels(&got), got.also[0].why.len()),
+        (vec!["its message"], 1)
+    );
+}
+
+#[test]
+fn a_step_is_from_where_it_stands() {
+    let own = [message("Please plug the reader in.")];
+    let steps = ["issue #9", "message", "message"].map(|f| step("Plug the reader in", f));
+    let got = grounded(steps.to_vec(), &own, &[issue(&["Else"], &[])], Vec::new());
+    assert_eq!(todo(&got), ["Please plug the reader in."]);
+    assert_eq!(
+        (got.todo[0].from.as_str(), &got.todo[0].link),
+        ("message", &None)
+    );
+}
+
+/// Each message is read by itself: nothing in one says what the next one means.
+#[test]
+fn messages_are_not_read_as_one() {
+    let own = [message("Set A to 1 now."), message("Don't do this yet.")];
+    let got = grounded(
+        vec![step("Set A to 1 now", "message")],
+        &own,
+        &[],
+        Vec::new(),
+    );
+    assert_eq!(todo(&got).len(), 1);
+}
+
+/// A value is cut out of the source, never the judge's, and a place is one the texts name.
+#[test]
+fn a_steps_value_is_the_sources_and_a_place_is_named() {
+    let own = "In Store console > App content, at https://console.example.com/data, set:\n\n\
+               | Field | Answer |\n|---|---|\n| **Retention** | 30 days |\n\
+               | Contact | `privacy@example.com` |\n| Payment card | waits for the bank |\n\
+               | A | b c | d |\n| Photos | to be decided |\n\n\
+               Then press Save twice.\n\nOn the phone: open the Data form.\n\nNever set these:\n- Sharing on";
+    let step = |quote: &str, open: bool| TodoStep {
+        text: quote.into(),
+        // What a judge would put there itself.
+        value: Some("60 days".into()),
+        open,
+        note: Some("mine".into()),
+        from: "message".into(),
+        link: None,
+    };
+    let all = vec![
+        step("| Retention | 30 days |", false),
+        step("Contact | privacy@example.com", false),
+        step("Retention | 60 days", false),
+        step("| Payment card | waits for the bank |", true),
+        step("Photos | to be decided", false),
+        step("press Save twice", false),
+        // Something to do is no value to copy, nor is what is not to be set, nor two cells.
+        step("open the Data form", false),
+        step("Sharing on", false),
+        step("A | b c | d", false),
+    ];
+    let all = grounded(all, &[message(own)], &[], Vec::new()).todo;
+    let said: Vec<_> = (all.iter())
+        .map(|s| (s.text.as_str(), s.value.as_deref(), s.note.as_deref()))
+        .collect();
+    let mail = "privacy@example.com";
+    assert_eq!(
+        said,
+        [
+            ("Retention: 30 days", Some("30 days"), None),
+            ("Contact: privacy@example.com", Some(mail), None),
+            (
+                "Not settled yet: Payment card: waits for the bank",
+                None,
+                Some("waits for the bank"),
+            ),
+            ("A | b c | d", None, None),
+            (
+                "Not settled yet: Photos: to be decided",
+                None,
+                Some("to be decided")
+            ),
+            ("Then press Save twice.", None, None),
+            ("On the phone: open the Data form.", None, None),
+            ("Never set these: Sharing on", None, None),
+        ]
+    );
+    let what: Vec<&str> = all.iter().map(|s| s.what()).collect();
+    assert_eq!(
+        what[..6],
+        [
+            "Retention",
+            "Contact",
+            "Payment card",
+            "A | b c | d",
+            "Photos",
+            "Then press Save twice."
+        ]
+    );
+    let at = |label: &str, target: &str| {
+        let p = Place {
+            label: label.into(),
+            target: target.into(),
+        };
+        place(Some(p), own, &[])
+    };
+    let there = at(
+        "Store console › App content",
+        " https://console.example.com/data",
+    )
+    .unwrap();
+    assert_eq!(there.target, "https://console.example.com/data");
+    let unseen = at("Store \u{202e}console", "").unwrap();
+    assert_eq!(unseen.label, "Store console");
+    for elsewhere in [
+        "https://evil.example.com",
+        "https://console.example.com/dat",
+    ] {
+        assert_eq!(at("Store console", elsewhere).unwrap().target, "");
+    }
+    assert_eq!(at("Store console › Data safety", ""), None);
+    assert!(knows("Set the 2 values", "Set these 2 values", &[]));
+    for own_value in ["Set Retention to 60 days", "Write to me@example.com"] {
+        assert!(!knows(own_value, own, &[]), "{own_value}");
+    }
+}

@@ -693,8 +693,9 @@ pub fn say(dialog: &mut [DialogQuestion], reply: &str, basis: PickBasis) {
 }
 
 /// The option that has the session asked for what a job's steps are, on the question that asks
-/// whether it is done. It is the assistant's pick: nobody can do what isn't said.
-pub fn add_ask(dialog: &mut [DialogQuestion]) {
+/// whether it is done. `pick`: nobody knows of a place that may have them, so it is the assistant's
+/// pick, too.
+pub fn add_ask(dialog: &mut [DialogQuestion], pick: bool) {
     let done = |q: &DialogQuestion| q.options.iter().any(|o| o.means == Some(OptionMeans::Done));
     let at = dialog.iter().position(done);
     let q = at.and_then(|n| dialog.get_mut(n));
@@ -706,9 +707,11 @@ pub fn add_ask(dialog: &mut [DialogQuestion]) {
         description: Some("I send that; this stays here until it answers.".into()),
         means: Some(OptionMeans::Ask),
     });
-    q.pick = vec![q.options.len() - 1];
-    q.basis = None;
-    q.why = Some("Nobody can do this from what it wrote.".into());
+    if pick {
+        q.pick = vec![q.options.len() - 1];
+        q.basis = None;
+        q.why = Some("I found no steps for this.".into());
+    }
 }
 
 /// Whether `message` says `fact` already: four of five of its words, in their order and close
@@ -1134,7 +1137,7 @@ mod tests {
         // Nothing says how: asking it is the pick.
         let mut all = [q("Where does the form stand?", &labels, &[], "")];
         screen(&mut all, &of);
-        add_ask(&mut all);
+        add_ask(&mut all, true);
         assert_eq!(all[0].options.len(), 4);
         let asks = &all[0].options[3];
         assert_eq!(
@@ -1142,18 +1145,25 @@ mod tests {
             (&[3][..], Some(OptionMeans::Ask))
         );
         assert_eq!(all[0].basis, None);
+        // Where they may stand somewhere it is one way, and no pick.
+        let mut other = [q("Where does the form stand?", &labels, &[], "")];
+        screen(&mut other, &of);
+        let why = other[0].why.clone();
+        add_ask(&mut other, false);
+        assert_eq!((other[0].options.len(), other[0].pick.len()), (4, 0));
+        assert_eq!(other[0].why, why);
         // Only on the question where an answer says that it is done.
         let colour = || left(q("Which colour?", &["Red", "Green"], &[1], "rule"), FINE);
         let mut all = [colour(), all[0].clone()];
         all[1].options.truncate(3);
-        add_ask(&mut all);
+        add_ask(&mut all, true);
         assert_eq!(
             (all[0].pick.as_slice(), all[1].pick.as_slice()),
             (&[1][..], &[3][..])
         );
         assert_eq!((all[0].options.len(), all[1].options.len()), (2, 4));
         let mut none = [colour(), colour()];
-        add_ask(&mut none);
+        add_ask(&mut none, true);
         assert_eq!(none, [colour(), colour()]);
     }
 

@@ -2585,18 +2585,24 @@ there before anything was read:
   not in the session's folder but on the repository's default branch is linked to on GitHub.
 - `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
   up to 24 `{"do", "value", "open", "note", "from", "link"}`, `from` being `message` or what the message names
-  (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own sentence, row or
-  line; where that is a name and a value (a row of a table, `Retention: 30 days`), code cuts `value` out of it
+  (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own line; where that is a name and a value (a row of a table, `Retention: 30 days`), code cuts `value` out of it
   (`do` ends in it). `open` says that it is not settled: that part is then its `note`, and `do` begins with
   "Not settled yet: ", for a view that doesn't know `open`. `brief.job_what` is
   the job in one clause, and left out where it has a value that the texts don't; `brief.job_where` the place
   (`label`, and a web `target`), both only as the texts have them.
-  `brief.todo_more` has the texts with more to do than that: `{"from", "link", "left", "maybe"}`, `left` being
-  how many steps of it are not shown (refused by a check, too long, or beyond 24) and `maybe: true` that it says
-  something else that may be a step. A client that shows `todo` must show these too, or a short list looks like
-  a whole one. `brief.todo_unread` names what couldn't be read. `brief.todo_none: true` says that nothing
-  in the message or in what it names reads like a step, and all of it was read: only then does `ask` offer to
-  ask for the `steps`. A job without steps and without it only means that none were found. Only you ask for a
+  Only lines that the judge
+  quoted are steps, in the order they stand in, each by its place: the same words may be there twice.
+  `brief.passages` has where they stand, as written: `{"from", "link", "at", "of", "rest", "lines"}`, `at` being
+  when another message than the asking one was written, `of` how many lines the passage has and `rest` how many
+  more its text has. Each of `lines` is `{"n", "text", "deep", "step", "over", "joined", "code"}`: `n` its place
+  from 1 to `of` (one that isn't there was left out: 60 lines and 8 KB at most, the steps first), `text` with its
+  markdown, `step` which of `todo` it is, `over: true` what says what the steps under it are (the line that leads
+  the list in, a table's head, the item they are in), `joined: true` a further sentence of one paragraph, `code: true`
+  no markdown. A line without `step` is only there to read: a client never shows it as something to do, and
+  one that shows fewer lines than `of` says so. `brief.also` names every other place that may have steps, whether it
+  does or not: `{"label", "link", "at", "why"}`, `why` having what the judge didn't get of it (`unread`, `skipped`,
+  `cut`, `section`, `comments`, `stranger`). A job without steps only means that none were found: `ask` then offers
+  to ask for the `steps`, and that is the suggestion only where `also` and `passages` are empty. Only you ask for a
   `link` or `steps`: the assistant doesn't by itself, at any level.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
@@ -3297,8 +3303,10 @@ links.
 stand above the answers, each with where it says so (a link):
 
 ```
-    To do      - Set Retention to 30 days
+    To do      In the Data form:
+               - Set Retention to 30 days
                - Set Shared with to nobody  issue #163
+               → all 7 lines as written · Also see: #170 · an earlier message, 14:02
 ```
 
 They come from the session's message and what it names. The agent reads up to 3 issues or pull requests, of
@@ -3306,19 +3314,23 @@ the session's own repository and of others you can write to (with `gh`, kept in 
 that profile, a failure for one; of the text and the last 5 comments only what people with write access to
 that repository wrote), and up to 3 `md` or `txt` documents of the session's repository (the section that is
 named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
-shows the whole sentence, row or line of code that has the quote word for word, as the source has it, with a
-"not" in it, in what leads it in or in a heading over it. In doubt it shows nothing: one with "Don't do this yet"
-beside it, under "Wrong", "Old values" or "Before this change", or in a hidden comment is dropped. A step that isn't quoted so is dropped, and so is one that is ticked
-off or struck out. For a profile without `store_text` nothing it names is read: only the message counts.
-A quoted item of a list, or the words that lead one in, brings the whole list, a row its table and a line of code its piece of code, in
-their order and each with the same checks. Under them the row says what is not there, with a link to it:
-`2 more not shown: issue #163` for steps that a check refused or that are too long or too many, and `maybe more:
-docs/ops/shop.md` where a text has something else that may be a step, which code can't tell from a remark. The
-page has 4 steps and `+10 more`; the card has up to 24. Without steps the row says `I found no steps`, with
-where they may be and what couldn't be read (`couldn't read #163`). Only where nothing in the message and in
-what it names reads like a step does it say `it didn't say what to change`, and `tab` asks the session for the
-steps. With an older server or agent, an
-item that offers "Done" says that `the steps are not listed here`.
+finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
+dropped, and so is one that is ticked off or struck out, or has "Don't do this yet" beside it; a "not" in what leads
+it in or in a heading over it is put before it. For a profile without `store_text` nothing it names is read: only
+the message counts.
+
+Only the quoted lines are steps. What the lines around them mean is yours to read: `→` has the passage as
+written, from its heading and the line that leads it in to the sentence after it, with the steps marked (`▸`) and
+the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
+decides what it does to the list. The row has up to 4 steps (`+10 more`) with the line that leads them in, and says
+`→ all 7 lines as written` whenever the passage has more than that.
+
+`Also see` names every other place that may have steps, without a guess whether it does: the issues and
+documents that the message or its sources name, the session's other messages since you last wrote that have a
+list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
+`others' words not read`). Without steps the row says `I found no steps`, never that there are none, and names
+those places; to ask the session is then offered beside them (`Or`), and is the suggestion (`I'd do`) only where there is no
+such place. With an older server or agent, an item that offers "Done" says that `the steps are not listed here`.
 
 **Several questions** at once are answered one by one, on the page and on the card:
 

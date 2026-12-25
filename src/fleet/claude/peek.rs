@@ -25,7 +25,7 @@ pub const DEFAULT_TOOLS: usize = 12;
 pub const MAX_TOOLS: usize = 50;
 /// Messages kept in `said` (the newest).
 pub(crate) const MAX_SAID: usize = 20;
-const MAX_TEXT: usize = 20_000;
+pub(crate) const MAX_TEXT: usize = 20_000;
 /// The most kept of what the owner said, in bytes.
 const MAX_OWNER: usize = 400;
 /// The most of an option's preview that is kept.

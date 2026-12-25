@@ -15,7 +15,7 @@ use super::rich::CardLines;
 use super::sends::{Way, UNCONFIRMED};
 use super::{item_label, AItem, App, State, ViewMode, SENT_KINDS};
 use crate::fleet::ask::{self, Missing, Refusal};
-use crate::fleet::proto::server_capability;
+use crate::fleet::proto::{server_capability, ItemBrief};
 use crate::fleet::retry::Refused;
 use crate::fleet::view::app::Action;
 use crate::fleet::view::model::{age, pad};
@@ -41,6 +41,8 @@ pub(super) struct Owed {
     pub at: Option<u64>,
     /// Why it can't be, where the server says.
     pub why: Option<Refusal>,
+    /// To ask is one way, not what is suggested: what it lacks may stand where nobody looked.
+    pub option: bool,
 }
 
 impl Owed {
@@ -341,6 +343,8 @@ impl App {
             },
             at: ask.at,
             why: ask.why,
+            option: ask.missing == [Missing::Steps]
+                && (i.brief.as_deref()).is_some_and(ItemBrief::steps_elsewhere),
         })
     }
 
@@ -567,6 +571,7 @@ impl App {
         let grey = Style::new().fg(GREY);
         let what = ask::short(&o.missing);
         match o.stage {
+            Stage::Offered if o.option => Span::styled("I found no steps", grey),
             Stage::Offered => Span::styled(format!("I'd ask for {what}"), grey),
             Stage::Waiting => Span::styled(format!("asked for {what}"), grey),
             Stage::Answered => Span::styled("the session answered", Style::new().fg(AMBER)),
@@ -607,10 +612,10 @@ impl App {
                 } else if given && !(asking && shown.waiting) {
                     grey
                 } else {
-                    right = key("tab", "agree");
+                    right = key("tab", if o.option { "ask" } else { "agree" });
                     Style::new()
                 };
-                ("I'd do", text, style)
+                (if o.option { "Or" } else { "I'd do" }, text, style)
             }
             Stage::Waiting => ("Asked", format!("for {list}, {ago} ago"), grey),
             Stage::Answered => {
