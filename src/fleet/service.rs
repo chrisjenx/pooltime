@@ -438,11 +438,12 @@ pub fn install(
         false => (bin, args.to_vec()),
     };
     let args = &args[..];
-    let set_up = || match launched {
-        true => adopt::set_up(paths).context("setting the launcher up"),
+    let path = definition_path(job, &env);
+    // All that can fail comes before the service that runs now is stopped.
+    let set_up = |keep| match launched {
+        true => adopt::set_up(paths, keep).context("setting the launcher up"),
         false => Ok(()),
     };
-    let path = definition_path(job, &env);
     if cfg!(target_os = "macos") {
         let gui_target = format!("gui/{}/{}", env.uid, job.label());
         if opts.headless {
@@ -467,13 +468,14 @@ pub fn install(
                 render_plist(job, &bin, args, paths, Some(&run_as)).as_bytes(),
                 0o644,
             )?;
+            // Its launcher may be loaded, and stay so when sudo is refused.
+            set_up(true)?;
             // The login-session agent would run a second copy while someone is logged in.
             if path.exists() {
                 let _ = run("launchctl", &["bootout", &gui_target]);
                 std::fs::remove_file(&path)
                     .with_context(|| format!("remove {}", path.display()))?;
             }
-            set_up()?;
             let steps = daemon_install_steps(job, &staged);
             if opts.print_only {
                 return Ok(Installed::NeedsRoot {
@@ -495,13 +497,29 @@ pub fn install(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        let _ = run("launchctl", &["bootout", &gui_target]);
-        set_up()?;
+        set_up(false)?;
         atomic_write(
             &path,
             render_plist(job, &bin, args, paths, None).as_bytes(),
             0o644,
         )?;
+        if launched {
+            // In a process of its own: in a `pooltime ssh` shell this one ends with the agent.
+            let exe = crate::fsutil::current_bin()?;
+            let mut args = vec!["agent", "restart", "--here"];
+            if let Some(n) = &job.name {
+                args.extend(["--name", n]);
+            }
+            let (ok, out) = detached(&exe, &args, &paths.logs.join("agent-restart.log"))?;
+            anyhow::ensure!(
+                ok,
+                "{} (no one logged in at this Mac's console? a headless machine needs `service \
+                 install --headless`)",
+                out.trim()
+            );
+            return Ok(Installed::Started(path));
+        }
+        let _ = run("launchctl", &["bootout", &gui_target]);
         let domain = format!("gui/{}", env.uid);
         let out = run(
             "launchctl",
@@ -518,7 +536,7 @@ pub fn install(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        set_up()?;
+        set_up(false)?;
         atomic_write(&path, render_unit(job, &bin, args, paths).as_bytes(), 0o644)?;
         if opts.headless && !opts.print_only {
             enable_linger(opts.yes)?;
@@ -567,6 +585,11 @@ pub fn uninstall(
 ) -> anyhow::Result<(bool, Vec<Vec<String>>)> {
     let env = Env::from_process(paths)?;
     let path = definition_path(job, &env);
+    // Another job's launcher, or one of a service that isn't there, stays.
+    let launcher = slots::launcher_bin(&paths.fleet_dir());
+    let launched = [&path, &daemon_path(job)].into_iter().any(|p| {
+        std::fs::read_to_string(p).is_ok_and(|d| program(&d).as_deref() == Some(&*launcher))
+    });
     let mut had = false;
     let mut pending = Vec::new();
     if cfg!(target_os = "macos") {
@@ -596,7 +619,7 @@ pub fn uninstall(
         Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
     }
     // A daemon whose removal is only printed still runs from there.
-    if job.role == Role::Agent && pending.is_empty() {
+    if launched && pending.is_empty() {
         slots::remove(&paths.fleet_dir());
     }
     Ok((had, pending))

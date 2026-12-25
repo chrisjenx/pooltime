@@ -29,12 +29,12 @@ don't know. Tests use temporary homes, made-up workers and made-up service label
 
 ## Tasks
 
-- [ ] 1. Lines, slots and the state machine, each event tested.
-- [ ] 2. The process layer, tested with made-up workers (shell scripts): exits at once, hangs before
+- [x] 1. Lines, slots and the state machine, each event tested.
+- [x] 2. The process layer, tested with made-up workers (shell scripts): exits at once, hangs before
   ready, never reports, crashes later, server down in the trial, launcher killed.
-- [ ] 3. The worker's side and the update.
-- [ ] 4. Install, move and back, doctor.
-- [ ] 5. Docs; a made-up agent under a made-up launchd label, two versions, one broken.
+- [x] 3. The worker's side and the update.
+- [x] 4. Install, move and back, doctor.
+- [x] 5. Docs; a made-up agent under a made-up launchd label, two versions, one broken.
 - [ ] 6. Fresh review, then ask the owner.
 
 ## Watch for

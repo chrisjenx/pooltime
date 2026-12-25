@@ -85,7 +85,7 @@ async fn the_real_agent_is_heard_through_it() {
     join_and_configure(&server, "mini", &fake, &fleet, repo.path()).await;
     std::fs::create_dir_all(h.join("claude")).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_pooltime"));
-    slots::set_up(&fleet, VERSION, bin, bin).unwrap();
+    slots::set_up(&fleet, VERSION, bin, bin, false).unwrap();
     let mut c = launch(h, Some(&fake));
     tokio::task::block_in_place(|| {
         until("heard", h, || Now::load(&fleet).is_some_and(|n| n.heard));

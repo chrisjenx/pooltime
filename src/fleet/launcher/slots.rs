@@ -4,7 +4,8 @@
 //! launcher/pooltime          what launchd or systemd starts; stays the same across releases
 //! slots/<version>/pooltime   the version that runs, and the one before it
 //! slots/<version>/installed  where that binary was copied from
-//! slots.json                 which is which (written by the launcher alone while it runs)
+//! slots.json                 which is which (written by the launcher alone)
+//! slots.next.json            what an install wants instead; the launcher takes it when it starts
 //! launcher.json              what runs now, for `agent doctor` and the move to the launcher
 //! ```
 
@@ -15,6 +16,10 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::version::Version;
+
+const NEXT: &str = "slots.next.json";
+/// How long a slot nothing names yet is left alone.
+const NEW_FOR: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +75,21 @@ impl Slots {
         read(&fleet.join("slots.json"))
     }
 
+    fn next(fleet: &Path) -> Option<Slots> {
+        read(&fleet.join(NEXT))
+    }
+
+    /// Take over what an install left, when it did.
+    pub fn take_next(fleet: &Path) -> anyhow::Result<()> {
+        if let Some(n) = Slots::next(fleet) {
+            n.save(fleet)?;
+        }
+        match std::fs::remove_file(fleet.join(NEXT)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn save(&self, fleet: &Path) -> anyhow::Result<()> {
         write(&fleet.join("slots.json"), self)
     }
@@ -96,8 +116,9 @@ impl Slots {
         Some(s)
     }
 
-    /// Remove the slots nothing needs.
+    /// Remove the slots nothing needs. One changed in the last minutes may be about to be used.
     pub fn prune(&self, fleet: &Path) {
+        let next = Slots::next(fleet).map(|n| n.current);
         for e in std::fs::read_dir(slots_dir(fleet))
             .into_iter()
             .flatten()
@@ -108,11 +129,15 @@ impl Slots {
                 Some(&self.current),
                 self.previous.as_ref(),
                 self.trial.as_ref(),
+                next.as_ref(),
             ]
             .into_iter()
             .flatten()
             .any(|v| name == v.as_str());
-            if !keep {
+            let old = std::fs::metadata(e.path())
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > NEW_FOR));
+            if !keep && old {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -130,16 +155,16 @@ impl Now {
 }
 
 /// Copy `from` to `to` as a program, in one step: a process that runs what was there keeps it.
-fn copy_program(from: &Path, to: &Path) -> anyhow::Result<()> {
+pub(crate) fn copy_program(from: &Path, to: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = to.parent().context("no folder")?;
-    crate::fsutil::create_private_dir(dir).with_context(|| format!("create {}", dir.display()))?;
     let staged = dir.join(format!(".pooltime.tmp.{}", std::process::id()));
     let r = std::fs::copy(from, &staged)
         .and_then(|_| {
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
             std::fs::File::open(&staged)?.sync_all()?;
-            std::fs::rename(&staged, to)
+            std::fs::rename(&staged, to)?;
+            crate::fsutil::fsync_dir(dir)
         })
         .with_context(|| format!("copy {} to {}", from.display(), to.display()));
     if r.is_err() {
@@ -153,6 +178,7 @@ fn copy_program(from: &Path, to: &Path) -> anyhow::Result<()> {
 pub fn fill(fleet: &Path, version: &str, bin: &Path, installed: &Path) -> anyhow::Result<()> {
     crate::fsutil::create_private_dir(&slots_dir(fleet))?;
     let to = slot_bin(fleet, version);
+    crate::fsutil::create_private_dir(&slots_dir(fleet).join(version))?;
     copy_program(bin, &to)?;
     let from = to.with_file_name("installed");
     crate::fsutil::atomic_write(&from, installed.to_string_lossy().as_bytes(), 0o600)
@@ -160,13 +186,24 @@ pub fn fill(fleet: &Path, version: &str, bin: &Path, installed: &Path) -> anyhow
     Ok(())
 }
 
-/// Make `bin`, of `version`, both the launcher and the version it runs. Only while no launcher
-/// runs here. Versions refused before stay refused, but not this one.
-pub fn set_up(fleet: &Path, version: &str, bin: &Path, installed: &Path) -> anyhow::Result<()> {
+/// Have the launcher run `bin`, of `version`, from its next start on, and put the launcher itself
+/// there. One that runs now is left alone: until it starts again it goes on with what it has.
+///
+/// With `keep_launcher` the launcher that is there stays: launchd may hold a loaded job to it.
+pub fn set_up(
+    fleet: &Path,
+    version: &str,
+    bin: &Path,
+    installed: &Path,
+    keep_launcher: bool,
+) -> anyhow::Result<()> {
     crate::fsutil::create_private_dir(fleet)?;
     fill(fleet, version, bin, installed)?;
-    copy_program(bin, &launcher_bin(fleet))?;
-    let _ = std::fs::remove_file(fleet.join("launcher.json"));
+    let launcher = launcher_bin(fleet);
+    if !(keep_launcher && launcher.is_file()) {
+        crate::fsutil::create_private_dir(&fleet.join("launcher"))?;
+        copy_program(bin, &launcher)?;
+    }
     let mut s = Slots::load(fleet).unwrap_or_default();
     s.refused.remove(version);
     if s.current != version {
@@ -174,16 +211,14 @@ pub fn set_up(fleet: &Path, version: &str, bin: &Path, installed: &Path) -> anyh
         s.previous = Some(before).filter(|b| slot_bin(fleet, b).is_file());
     }
     s.trial = None;
-    s.save(fleet)?;
-    s.prune(fleet);
-    Ok(())
+    write(&fleet.join(NEXT), &s)
 }
 
 /// Remove everything the launcher keeps.
 pub fn remove(fleet: &Path) {
     let _ = std::fs::remove_dir_all(fleet.join("launcher"));
     let _ = std::fs::remove_dir_all(slots_dir(fleet));
-    for f in ["slots.json", "launcher.json"] {
+    for f in ["slots.json", NEXT, "launcher.json"] {
         let _ = std::fs::remove_file(fleet.join(f));
     }
 }
@@ -209,12 +244,22 @@ mod tests {
         p
     }
 
+    /// Every slot was made an hour ago.
+    fn aged(fleet: &Path) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for e in std::fs::read_dir(slots_dir(fleet)).unwrap() {
+            let d = std::fs::File::open(e.unwrap().path()).unwrap();
+            d.set_modified(then).unwrap();
+        }
+    }
+
     #[test]
     fn a_setup_can_be_read_back_and_knows_where_it_came_from() {
         let d = tempfile::tempdir().unwrap();
         let fleet = d.path().join("fleet");
         let keg = Path::new("/opt/homebrew/Cellar/pooltime/1.70.0/bin/pooltime");
-        set_up(&fleet, "1.70.0", &bin(d.path(), "a"), keg).unwrap();
+        set_up(&fleet, "1.70.0", &bin(d.path(), "a"), keg, false).unwrap();
+        Slots::take_next(&fleet).unwrap();
         let s = Slots::found(&fleet).unwrap();
         assert_eq!((s.current.as_str(), &s.previous), ("1.70.0", &None));
         assert!(launcher_bin(&fleet).is_file());
@@ -222,7 +267,14 @@ mod tests {
         assert_eq!(installed_from(&slot).as_deref(), Some(keg));
         assert_eq!(installed_from(keg), None);
         // Set up again by a newer version: the one before is kept to go back to.
-        set_up(&fleet, "1.71.0", &bin(d.path(), "b"), keg).unwrap();
+        set_up(&fleet, "1.71.0", &bin(d.path(), "b"), keg, true).unwrap();
+        // The launcher that runs now doesn't notice, nor does it remove what comes next.
+        let old = Slots::found(&fleet).unwrap();
+        assert_eq!(old.current, "1.70.0");
+        aged(&fleet);
+        old.prune(&fleet);
+        assert_eq!(std::fs::read(launcher_bin(&fleet)).unwrap(), b"a");
+        Slots::take_next(&fleet).unwrap();
         let s = Slots::found(&fleet).unwrap();
         assert_eq!(s.current, "1.71.0");
         assert_eq!(s.previous.as_deref(), Some("1.70.0"));
@@ -253,6 +305,9 @@ mod tests {
             ("1.9.0", None, None)
         );
         s.current = "1.10.0".into();
+        s.prune(fleet);
+        assert!(slot_bin(fleet, "1.8.0").is_file(), "it is new");
+        aged(fleet);
         s.prune(fleet);
         assert!(slot_bin(fleet, "1.9.0").is_file() && slot_bin(fleet, "1.10.0").is_file());
         assert!(!slot_bin(fleet, "1.8.0").exists());

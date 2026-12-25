@@ -63,8 +63,11 @@ pub async fn run(fleet: &Path, command: Option<&Path>, timing: Timing) -> anyhow
     let Some(_lock) = crate::fsutil::FileLock::try_acquire(&fleet.join("launcher.lock"))? else {
         anyhow::bail!("another launcher runs for {}", fleet.display());
     };
+    if let Err(e) = Slots::take_next(fleet) {
+        tracing::warn!("launcher: what was installed last isn't taken: {e:#}");
+    }
     let slots = match Slots::found(fleet) {
-        Some(s) => s,
+        Some(s) => with_command(fleet, s, command),
         None => from_command(fleet, command)?,
     };
     slots.save(fleet)?;
@@ -79,6 +82,13 @@ pub async fn run(fleet: &Path, command: Option<&Path>, timing: Timing) -> anyhow
     loop {
         for d in todo {
             match d {
+                // Gone from under it: started again, the launcher takes what is there.
+                Do::Start(_, v)
+                    if (v == machine.slots.current || Some(&v) == machine.slots.trial.as_ref())
+                        && !slots::slot_bin(fleet, &v).is_file() =>
+                {
+                    anyhow::bail!("the slot of {v} is gone; starting again with what is there");
+                }
                 Do::Start(id, version) => match start(fleet, id, &version, &tx) {
                     Ok(c) => {
                         tracing::info!(%version, pid = c.pid, "launcher: agent started");
@@ -139,6 +149,31 @@ pub async fn run(fleet: &Path, command: Option<&Path>, timing: Timing) -> anyhow
     }
 }
 
+/// A newer version installed by hand (updates may be off) is put on trial, unless it didn't work
+/// here before.
+fn with_command(fleet: &Path, mut s: Slots, command: Option<&Path>) -> Slots {
+    let Some((bin, new)) = command
+        .and_then(|c| c.canonicalize().ok())
+        .and_then(|b| Some((b.clone(), crate::release::probe_version(&b)?)))
+    else {
+        return s;
+    };
+    let v = new.to_string();
+    let runs = s.trial.as_ref().unwrap_or(&s.current);
+    let newer = crate::version::Version::parse(runs).is_some_and(|r| new > r);
+    if !newer || s.refused.contains_key(&v) {
+        return s;
+    }
+    match slots::fill(fleet, &v, &bin, &bin) {
+        Ok(()) => {
+            tracing::info!(version = %v, "launcher: a newer version is installed; trying it");
+            s.trial = Some(v);
+        }
+        Err(e) => tracing::warn!("launcher: {v} is installed, but can't be tried: {e:#}"),
+    }
+    s
+}
+
 /// A slot made from the installed binary.
 fn from_command(fleet: &Path, command: Option<&Path>) -> anyhow::Result<Slots> {
     let bin = command
@@ -153,7 +188,8 @@ fn from_command(fleet: &Path, command: Option<&Path>) -> anyhow::Result<Slots> {
     slots::fill(fleet, &v, &bin, &bin)?;
     Ok(Slots {
         current: v,
-        ..Slots::load(fleet).unwrap_or_default()
+        refused: Slots::load(fleet).unwrap_or_default().refused,
+        ..Default::default()
     })
 }
 
@@ -400,6 +436,44 @@ done
         let s = r.slots(|s| s.refused.contains_key("2.0.0")).await;
         assert_eq!((s.current.as_str(), s.previous), ("1.0.0", None));
         assert_eq!(r.log(5).await.last().unwrap(), "active 1.0.0");
+    }
+
+    #[tokio::test]
+    async fn a_version_installed_by_hand_is_tried_and_a_lost_slot_is_no_dead_end() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |v: &str| {
+            let p = d.path().join(format!("installed-{v}"));
+            let body = format!("#!/bin/sh\necho pooltime {v}\n");
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let mut s = Slots {
+            current: "1.70.0".into(),
+            ..Default::default()
+        };
+        let trial = |s: &Slots, v: &str| with_command(d.path(), s.clone(), Some(&at(v))).trial;
+        assert_eq!(trial(&s, "1.71.0").as_deref(), Some("1.71.0"));
+        assert!(slots::slot_bin(d.path(), "1.71.0").is_file());
+        assert_eq!(trial(&s, "1.70.0"), None);
+        assert_eq!(trial(&s, "1.69.0"), None);
+        s.refused.insert("1.71.0".into(), "it exited".into());
+        assert_eq!(trial(&s, "1.71.0"), None);
+        // The version to go back to is gone: the launcher ends, and starts again with what is
+        // there.
+        let fleet = d.path().join("fleet");
+        Rig::agent(
+            &fleet,
+            "1.0.0",
+            READY,
+            "rm -rf \"$(dirname \"$0\")\"; exit 1",
+        );
+        slots::fill(&fleet, "0.9.0", &at("0.9.0"), &at("0.9.0")).unwrap();
+        s.current = "1.0.0".into();
+        s.save(&fleet).unwrap();
+        let e = run(&fleet, None, Timing::default()).await.unwrap_err();
+        assert!(e.to_string().contains("is gone"), "{e}");
+        assert_eq!(Slots::found(&fleet).unwrap().current, "0.9.0");
     }
 
     #[tokio::test]

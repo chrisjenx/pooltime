@@ -295,7 +295,8 @@ how to finish, unless `--yes` lets it run `sudo -n`, which works only where `sud
 password.) The agent then starts at boot with nobody logged in, restarts when it exits and logs
 to `~/.pooltime/logs/fleet-agent.log`. `sudo launchctl print system/dev.pooltime.fleet-agent`
 shows the job's state, and `pooltime agent doctor` checks the service is installed and running.
-Only one `pooltime agent run` runs per `POOLTIME_HOME` (it holds `fleet/agent.lock`): a second one
+The service starts `pooltime agent launch`, which runs the agent and goes back to the version before
+when a new one doesn't work (docs/fleet.md, "When a new version doesn't work"). Only one agent runs per `POOLTIME_HOME` (it holds `fleet/agent.lock`): a second one
 refuses with the first one's pid, and `agent doctor` warns when it sees more than one.
 
 - The service keeps the `PATH` of the shell that ran the install, so run it from a shell where

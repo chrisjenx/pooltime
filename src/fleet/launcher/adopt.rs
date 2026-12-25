@@ -13,6 +13,7 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
 use super::slots::{self, Now};
+use crate::cli::update::{installed_bin, this_install};
 use crate::config::Paths;
 use crate::fleet::agent::update::Shared;
 use crate::fleet::service::{self, Job, Role, Status};
@@ -114,8 +115,8 @@ fn unquote(s: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Put this binary in place as the launcher and the version it runs.
-pub fn set_up(paths: &Paths) -> anyhow::Result<()> {
+/// Put this binary in place as the launcher and the version it runs ([`slots::set_up`]).
+pub fn set_up(paths: &Paths, keep_launcher: bool) -> anyhow::Result<()> {
     let bin = crate::fsutil::current_bin().context("locating the pooltime binary")?;
     let installed = crate::fsutil::command_bin()?;
     slots::set_up(
@@ -123,6 +124,7 @@ pub fn set_up(paths: &Paths) -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         &bin,
         &installed,
+        keep_launcher,
     )
 }
 
@@ -139,7 +141,8 @@ pub fn adopt(job: &Job, paths: &Paths) -> anyhow::Result<()> {
     let old = std::fs::read_to_string(&at).with_context(|| format!("read {}", at.display()))?;
     let new = definition(&old, &slots::launcher_bin(&fleet))
         .with_context(|| format!("{} is not as pooltime wrote it", at.display()))?;
-    set_up(paths)?;
+    set_up(paths, false)?;
+    let _ = std::fs::remove_file(fleet.join("launcher.json"));
     let load = |text: &str| -> anyhow::Result<()> {
         crate::fsutil::atomic_write(&at, text.as_bytes(), 0o644)
             .with_context(|| format!("write {}", at.display()))?;
@@ -252,7 +255,7 @@ fn help(job: &Job, paths: &Paths) -> anyhow::Result<()> {
 }
 
 /// In an agent its service started without the launcher: once the server has answered it and
-/// nothing would be cut off, move the service onto the launcher. Never ends.
+/// nothing would be cut off (or after 6 hours of waiting for that), move the service onto the launcher. Never ends.
 pub async fn watch(updates: Arc<Shared>, auto_update: bool, pooltime_home: PathBuf) {
     let paths = Paths::under(&pooltime_home);
     let fleet = paths.fleet_dir();
@@ -265,11 +268,27 @@ pub async fn watch(updates: Arc<Shared>, auto_update: bool, pooltime_home: PathB
         return std::future::pending().await;
     };
     tokio::time::sleep(AFTER).await;
+    let (mut since, mut said) = (None, false);
     loop {
         if Failed::load(&fleet).is_some_and(|f| f.version == version) {
             return std::future::pending().await;
         }
-        if let Some(_held) = updates.quiet().await {
+        let quiet = updates.quiet(&mut since).await;
+        if let Err(why) = &quiet {
+            if !said {
+                tracing::info!(
+                    "the agent's service moves onto the launcher once nothing is cut off: {why}"
+                );
+                said = true;
+            }
+        }
+        // An update under way isn't cut short, nor does one start: held until this process ends.
+        let lock = quiet.is_ok().then(|| {
+            let (exe, method) = this_install()?;
+            let bin = installed_bin(&method, &exe);
+            crate::release::try_lock(bin.parent().unwrap_or(Path::new("/")), &fleet)
+        });
+        if let (Ok(_held), Some(Ok(Some(_lock)))) = (&quiet, &lock) {
             tracing::info!("moving the agent's service onto the launcher: it restarts");
             let (j, p) = (job.clone(), paths.clone());
             let r = tokio::task::spawn_blocking(move || help(&j, &p)).await;

@@ -32,7 +32,6 @@ pub enum AgentCmd {
         control_fd: Option<i32>,
     },
     /// Run the agent, and the version before it when a new one fails (what the service starts).
-    #[command(hide = true)]
     Launch {
         /// Where pooltime is installed.
         #[arg(long, value_name = "FILE")]

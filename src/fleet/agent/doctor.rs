@@ -650,7 +650,9 @@ fn check_launcher(
         };
         let why = match (failed, headless) {
             (Some(f), _) => format!("moving to it failed ({})", f.why),
-            (None, true) => "a headless daemon needs root for it".into(),
+            (None, true) => {
+                "a headless daemon needs root for it, and not over `pooltime ssh`".into()
+            }
             (None, false) => "the agent moves to it by itself soon".into(),
         };
         return vec![Check::warn(format!(

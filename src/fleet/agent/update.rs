@@ -9,9 +9,11 @@
 //!   against the release's signed `SHA256SUMS` ([`crate::release::ReleaseKeys`]) and run once before it replaces the old one
 //!   ([`crate::release`]). A binary this user can't write is reported as needing root; nothing
 //!   runs `sudo`. Builds from source never update.
-//! - **Then** a pool service on this machine moves onto the new binary without closing its port
-//!   (`pooltime update --service-only`), and the agent re-executes itself in place (same pid, so
-//!   launchd or systemd see no restart). Sessions keep running: they belong to Claude Code's
+//! - **Then**, run by the launcher ([`crate::fleet::launcher`]), it has the new version started on
+//!   standby and hands over to it; the launcher goes back when it doesn't work. A pool service here
+//!   follows once the new agent is heard. Without the launcher the pool moves first
+//!   (`pooltime update --service-only`, its port stays open) and the agent re-executes itself in
+//!   place (same pid, so launchd or systemd see no restart). Sessions keep running: they belong to Claude Code's
 //!   own background supervisor, not to the agent.
 //! - **When**: a minute after the agent starts, whenever the target changes, and every hour;
 //!   while a session is running a turn, a command that changes sessions is running, or a
@@ -230,14 +232,27 @@ impl Shared {
         held
     }
 
-    /// When a restart would cut nothing off: hold new relayed requests until the answer is dropped.
-    pub(crate) async fn quiet(&self) -> Option<impl Drop + '_> {
-        self.fleet()?;
-        if self.busy(false).is_some() {
-            return None;
+    /// When a restart may go ahead, by the rules of an update ([`hold`]; `since`: when it first had
+    /// to wait): new relayed requests are held until the answer is dropped. Else why it waits.
+    pub(crate) async fn quiet(
+        &self,
+        since: &mut Option<Instant>,
+    ) -> Result<impl Drop + '_, String> {
+        if self.fleet().is_none() {
+            return Err("the server hasn't answered yet".into());
         }
-        let held = self.drain_relay(|| self.busy(false).is_some()).await;
-        self.busy(false).is_none().then_some(held)
+        if let Some(why) = hold(self.busy(false), since) {
+            return Err(why);
+        }
+        // As in an update: a turn that starts during this wait is held in the relay.
+        let busy = || self.busy_with(false, true);
+        let held = self
+            .drain_relay(|| busy().is_some() && !deferred_enough(*since))
+            .await;
+        match hold(busy(), since) {
+            Some(why) => Err(why),
+            None => Ok(held),
+        }
     }
 
     /// Run `f` before restarting onto an older pooltime.
@@ -505,10 +520,18 @@ pub trait UpdateSys: Send + Sync {
         None
     }
     /// With the launcher: have `bin`, of `version`, started beside this agent, and wait until it
-    /// can take over.
-    async fn stand_by(&self, _bin: &Path, _version: &Version, _tried: Tried) -> anyhow::Result<()> {
-        Ok(())
+    /// can take over. `Some`: it doesn't work here, and why. An error says nothing about it (the
+    /// server didn't answer, say).
+    async fn stand_by(
+        &self,
+        _bin: &Path,
+        _version: &Version,
+        _tried: Tried,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
+    /// Put the command back where one that didn't work is still installed.
+    async fn after_refusal(&self, _ctx: &Ctx) {}
     /// Put the `pooltime` command back on `current`, which runs, in place of `bad`.
     async fn put_back(&self, _ctx: &Ctx, _bad: &Version) -> anyhow::Result<()> {
         Ok(())
@@ -598,6 +621,8 @@ pub async fn check(
             return Some(say(status, UpdateState::Blocked, Some(&target), Some(why)));
         }
         if let Some((bad, why)) = sys.refused(&target, shared.nudged()) {
+            // It may have failed on standby while the switch was put off.
+            sys.after_refusal(ctx).await;
             let why = did_not_work(&bad, &why, &ctx.current);
             return Some(say(status, UpdateState::Failed, Some(&target), Some(why)));
         }
@@ -788,12 +813,27 @@ pub async fn check(
             version: now.to_string(),
             nudge: shared.nudged(),
         };
-        if let Err(e) = sys.stand_by(&bin, &now, tried).await {
-            let mut why = format!("{e:#}; still on {}", ctx.current);
-            if let Err(e) = sys.put_back(ctx, &now).await {
-                why.push_str(&format!("; the `pooltime` command stays on {now}: {e:#}"));
+        match sys.stand_by(&bin, &now, tried).await {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                let mut why = did_not_work(&now.to_string(), &why, &ctx.current);
+                if let Err(e) = sys.put_back(ctx, &now).await {
+                    why.push_str(&format!("; the `pooltime` command stays on {now}: {e:#}"));
+                }
+                return failed(status, why);
             }
-            return failed(status, why);
+            Err(e) => {
+                let s = say(
+                    status,
+                    UpdateState::Deferred,
+                    Some(&now),
+                    Some(format!(
+                        "{now} is installed, but can't take over yet: {e:#}"
+                    )),
+                );
+                sys.save(&s);
+                return Some(s);
+            }
         }
     }
     if shared.relayed.count() > 0 {
@@ -1015,22 +1055,33 @@ pub async fn update_loop(
         return std::future::pending().await;
     }
     tokio::time::sleep(FIRST_CHECK).await;
-    // The server has answered, so the trial is passed: the pool follows.
-    if sys.launched() && arrived && shared.fleet().is_some() {
-        let bin = installed_bin(&ctx.method, &ctx.exe);
-        match sys.move_pool(&bin).await {
-            Ok(()) => {
-                if let Some(s) = &status {
-                    sys.save(s);
-                }
-            }
-            Err(e) => tracing::warn!("the pool service stays on its version: {e:#}"),
-        }
-    }
+    // Once the server has answered, the trial is passed: the pool follows.
+    let updated = status.as_ref().and_then(|s| s.result.clone());
+    let mut pool_follows = sys.launched() && arrived;
     let mut since = None;
     let mut claude_tried: Option<Instant> = None;
     let mut claude_said = false;
     loop {
+        if pool_follows && shared.fleet().is_some() {
+            let r = sys.move_pool(&installed_bin(&ctx.method, &ctx.exe)).await;
+            pool_follows = r.is_err();
+            let note = r
+                .err()
+                .map(|e| format!("the pool service was not moved: {e:#}"));
+            if let Some(why) = &note {
+                tracing::warn!("{why}");
+            }
+            if let (Some(s), Some(done)) = (&mut status, &updated) {
+                let done = done.clone();
+                s.result = Some(match note {
+                    Some(why) => format!("{done}; {why}"),
+                    None => done,
+                });
+                if !pool_follows {
+                    sys.save(s);
+                }
+            }
+        }
         if let Some(s) = check(
             &sys,
             &ctx,
@@ -1068,6 +1119,7 @@ pub async fn update_loop(
             Some(UpdateState::Deferred) => DEFER_RECHECK,
             // No answer yet: look again soon.
             None => FIRST_CHECK,
+            _ if pool_follows => DEFER_RECHECK,
             _ => CHECK_EVERY,
         };
         tokio::select! {
@@ -1363,7 +1415,12 @@ impl UpdateSys for RealSys {
         super::launched::refused(&slots, &Tried::load(&self.state_dir), target, nudge)
     }
 
-    async fn stand_by(&self, bin: &Path, version: &Version, tried: Tried) -> anyhow::Result<()> {
+    async fn stand_by(
+        &self,
+        bin: &Path,
+        version: &Version,
+        tried: Tried,
+    ) -> anyhow::Result<Option<String>> {
         let l = self.launched.as_ref().context("no launcher")?;
         tried.save(&self.state_dir)?;
         let (dir, bin, v) = (
@@ -1373,10 +1430,22 @@ impl UpdateSys for RealSys {
         );
         let slot = v.clone();
         tokio::task::spawn_blocking(move || slots::fill(&dir, &slot, &bin, &bin)).await??;
-        l.try_version(&v).await
+        let Err(e) = l.try_version(&v).await else {
+            return Ok(None);
+        };
+        // The launcher notes the ones it blames.
+        let slots = Slots::load(&self.state_dir).unwrap_or_default();
+        slots.refused.get(&v).cloned().map(Some).ok_or(e)
+    }
+
+    async fn after_refusal(&self, ctx: &Ctx) {
+        put_command_back(self, ctx).await;
     }
 
     async fn put_back(&self, ctx: &Ctx, bad: &Version) -> anyhow::Result<()> {
+        if let Some(who) = self.runs_here(&ctx.current) {
+            anyhow::bail!("{who} here runs from it");
+        }
         let bin = installed_bin(&ctx.method, &ctx.exe);
         let (method, current, bad) = (ctx.method.clone(), ctx.current.clone(), bad.clone());
         tokio::task::spawn_blocking(move || match method {
@@ -1385,23 +1454,29 @@ impl UpdateSys for RealSys {
                 crate::brew::go_back(&prefix, &current, &bad)
             }
             // The slot this agent runs from.
-            Method::Script { .. } => replace_program(&crate::fsutil::current_bin()?, &bin),
+            Method::Script { .. } => slots::copy_program(&crate::fsutil::current_bin()?, &bin),
             _ => anyhow::bail!("pooltime doesn't update this install"),
         })
         .await?
     }
 }
 
-/// Copy the program `from` over `to`, in the owner's own folder, in one step.
-fn replace_program(from: &Path, to: &Path) -> anyhow::Result<()> {
-    let dir = to.parent().context("no folder")?;
-    let staged = dir.join(format!(".pooltime.tmp.{}", std::process::id()));
-    std::fs::copy(from, &staged)
-        .and_then(|_| std::fs::rename(&staged, to))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&staged);
-        })
-        .with_context(|| format!("copy {} to {}", from.display(), to.display()))
+impl RealSys {
+    /// What else on this machine starts from the installed command and may be newer than `agent`:
+    /// a pool or a fleet server that has changed its database can't go back.
+    fn runs_here(&self, agent: &Version) -> Option<&'static str> {
+        use crate::fleet::service;
+        let paths = crate::config::Paths::under(self.state_dir.parent()?);
+        let newer = |v: &str| Version::parse(v).is_some_and(|v| v > *agent);
+        if crate::supervisor::proto::read_state(&paths)
+            .is_some_and(|s| newer(&s.version) || s.worker_version.as_deref().is_some_and(newer))
+        {
+            return Some("the pool");
+        }
+        let job = service::Job::new(service::Role::Server);
+        let server = service::status(&job, &paths);
+        (!matches!(server, Ok(service::Status::NotInstalled))).then_some("the fleet server")
+    }
 }
 
 /// The newest release when this binary can and should move to it (views say so in their status
@@ -1630,8 +1705,10 @@ mod tests {
         /// The launcher runs it.
         launched: bool,
         refused: Option<(String, String)>,
-        /// The new version can't stand by.
+        /// The new version doesn't work on standby.
         fail_stand_by: bool,
+        /// Whether it does can't be told.
+        no_verdict: bool,
     }
 
     impl Fake {
@@ -1714,10 +1791,18 @@ mod tests {
         fn refused(&self, _: &Version, _: Option<u64>) -> Option<(String, String)> {
             self.refused.clone()
         }
-        async fn stand_by(&self, _: &Path, v: &Version, tried: Tried) -> anyhow::Result<()> {
+        async fn stand_by(
+            &self,
+            _: &Path,
+            v: &Version,
+            tried: Tried,
+        ) -> anyhow::Result<Option<String>> {
             self.call(format!("stand by {v} for {}", tried.target));
-            anyhow::ensure!(!self.fail_stand_by, "{v} did not start: it exited");
-            Ok(())
+            anyhow::ensure!(!self.no_verdict, "the server doesn't answer");
+            Ok(self.fail_stand_by.then(|| "it exited".to_owned()))
+        }
+        async fn after_refusal(&self, _: &Ctx) {
+            self.call("after refusal");
         }
         async fn put_back(&self, ctx: &Ctx, bad: &Version) -> anyhow::Result<()> {
             self.call(format!("put back {} for {bad}", ctx.current));
@@ -1813,8 +1898,19 @@ mod tests {
         assert_eq!(s.state, UpdateState::Failed);
         assert_eq!(
             s.detail.as_deref(),
-            Some("1.71.0 did not start: it exited; still on 1.70.0")
+            Some("1.71.0 did not work here: it exited; still on 1.70.0")
         );
+        // A server that is down says nothing about the version: it stays installed, and isn't a
+        // failure that would stop the rollout.
+        let sys = Fake {
+            installed: Some(v("1.71.0")),
+            launched: true,
+            no_verdict: true,
+            ..Default::default()
+        };
+        let s = run(&sys, &ctx(script(), "1.70.0"), &told("1.71.0")).await;
+        assert_eq!(sys.calls()[3..], ["stand by 1.71.0 for 1.71.0"]);
+        assert_eq!(s.state, UpdateState::Deferred);
     }
 
     #[tokio::test]
@@ -1825,7 +1921,7 @@ mod tests {
             ..Default::default()
         };
         let s = run(&sys, &ctx(script(), "1.70.0"), &told("1.71.0")).await;
-        assert!(sys.calls().is_empty(), "{:?}", sys.calls());
+        assert_eq!(sys.calls(), ["after refusal"]);
         assert_eq!(s.state, UpdateState::Failed);
         assert_eq!(s.attempt_ms, None);
         let said = "1.71.0 did not work here: it exited; still on 1.70.0";
@@ -1866,6 +1962,21 @@ mod tests {
             after_trial(Some(saved), &BTreeMap::new(), &v("1.70.0")),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_restart_waits_for_turns_but_not_for_ever() {
+        let shared = Shared::default();
+        let mut since = None;
+        assert!(shared.quiet(&mut since).await.is_err(), "no answer yet");
+        shared.heard(None);
+        shared.listed(&[busy_session()]);
+        let why = shared.quiet(&mut since).await.err().unwrap();
+        assert!(why.contains("1 session turn"), "{why}");
+        since = Instant::now().checked_sub(MAX_DEFER);
+        assert!(shared.quiet(&mut since).await.is_ok());
+        shared.listed(&[]);
+        assert!(shared.quiet(&mut None).await.is_ok());
     }
 
     #[tokio::test]

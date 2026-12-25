@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::proto::{FromWorker, ToWorker};
 use super::slots::Slots;
+use crate::version::Version;
 
 pub type Id = u64;
 
@@ -167,7 +168,9 @@ impl Machine {
 
     /// The version waiting to be switched to.
     fn candidate(&self) -> Option<&Worker> {
-        let standby = |w: &&Worker| !w.active && w.ends.is_none();
+        // One of the current version waited to take over again, in a trial that is over.
+        let standby =
+            |w: &&Worker| !w.active && w.ends.is_none() && w.version != self.slots.current;
         if self.slots.trial.is_some() {
             return None;
         }
@@ -373,6 +376,11 @@ impl Machine {
             return;
         };
         tracing::info!(version = %v, "launcher: the server heard it; the trial is passed");
+        // What didn't work before it no longer matters.
+        let new = Version::parse(&v);
+        self.slots
+            .refused
+            .retain(|r, _| Version::parse(r).is_some_and(|r| Some(&r) > new.as_ref()));
         let before = std::mem::replace(&mut self.slots.current, v);
         self.slots.previous = Some(before);
         self.end_standbys(now);
@@ -636,6 +644,29 @@ mod tests {
         assert_eq!(r.wait(10), ["kill 2"]);
         assert_eq!(r.exit(2, false), ["tell 3 active"]);
         assert_eq!(r.m.slots.refused.len(), 1);
+    }
+
+    #[test]
+    fn the_good_version_is_never_refused() {
+        let mut r = on_trial();
+        r.said(3, FromWorker::Ready("1".into()));
+        assert_eq!(r.wait(180), ["term 2", "save"]);
+        // The old one goes while the new one is still ending.
+        assert_eq!(r.exit(3, false), [""; 0]);
+        assert_eq!(r.exit(2, false), ["start 4 1", "tell 4 active"]);
+        assert_eq!(r.m.slots.refused.keys().collect::<Vec<_>>(), ["2"]);
+    }
+
+    #[test]
+    fn a_passed_trial_forgets_older_failures() {
+        let mut slots = at("1.70.0", None);
+        for v in ["1.71.0", "1.73.0"] {
+            slots.refused.insert(v.into(), "x".into());
+        }
+        slots.trial = Some("1.72.0".into());
+        let (mut r, _) = Rig::new(slots);
+        r.said(1, FromWorker::Heard);
+        assert_eq!(r.m.slots.refused.keys().collect::<Vec<_>>(), ["1.73.0"]);
     }
 
     #[test]
