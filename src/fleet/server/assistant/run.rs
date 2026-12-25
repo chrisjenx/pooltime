@@ -10745,6 +10745,8 @@ mod tests {
                 let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
                 let got: Vec<_> = looks.iter().map(|l| l.target.as_str()).collect();
                 assert_eq!(got, [root.as_str(), other.as_str()], "{wont:?}");
+                // Nobody looked for the one here.
+                assert_eq!(looks[0].wont.as_deref(), Some("gone"));
             }
         }
         // Both are given: both are there. And a folder it went into on the way says nothing of a
@@ -10762,7 +10764,25 @@ mod tests {
         )];
         let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
         assert_eq!(looks.len(), 1);
-        assert_eq!(looks[0].target, root);
+        // Nobody looked for it here.
+        assert_eq!(
+            (&looks[0].target, looks[0].wont.as_deref()),
+            (&root, Some("gone"))
+        );
+        // One given by its whole path in a worktree, and only in the checkout by now.
+        for cwd in ["/w", "/w/.claude/worktrees/badges"] {
+            let mut s = s.clone();
+            s.info.cwd = cwd.into();
+            let mut p = the_peek(&[&format!("Drawn: [first.svg]({tree}).")]);
+            (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+            p.shown = vec![shown(&root, "message", None)];
+            let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+            let got: Vec<_> = looks
+                .iter()
+                .map(|l| (&l.target, l.wont.as_deref()))
+                .collect();
+            assert_eq!(got, [(&root, None)], "{cwd}");
+        }
     }
 
     /// All that a dialog says is read for what there is to look at: each question, its options and

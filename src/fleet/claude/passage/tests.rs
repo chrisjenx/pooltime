@@ -579,6 +579,57 @@ fn a_step_stays_with_the_lines_beside_it() {
             "{text}"
         );
     }
+    // One that shows no words is no neighbour: a quote's empty line, a tag, a space, a picture.
+    let share = "Set Sharing to Everyone.";
+    let not = "Don't do this yet.";
+    for bare in [
+        ">",
+        "<br>",
+        "&nbsp;",
+        "</details>",
+        "<p align=\"right\"></p>",
+        "![a shot](https://e.example/a.png)",
+    ] {
+        for text in [
+            format!("{not}\n\n{bare}\n\n{share}"),
+            format!("{share}\n\n{bare}\n\n{not}"),
+        ] {
+            let got = quoted(&text, &[share]);
+            let all = drawn(&got);
+            assert!(all.contains(&format!("  {not}")), "{text}: {all:?}");
+            assert_eq!(
+                all.iter().any(|l| l.contains(bare)),
+                bare.starts_with('!'),
+                "{all:?}"
+            );
+        }
+        assert_eq!(
+            drawn(&quoted(&format!("{share}\n\n{bare}"), &[share])).len(),
+            1 + usize::from(bare.starts_with('!'))
+        );
+    }
+    let all = drawn(&quoted(&format!("> {not}\n>\n> {share}"), &[share]));
+    assert_eq!(all, [format!("  > {not}"), format!("* > {share}")]);
+    // A step in the middle has the line after it too, whatever that is.
+    let text = format!("{share}\n\n## Later\n\nOne. Two. Three. Four. Five.\n\nIt is blue. It is red.\n\nPress Save.");
+    let all = drawn(&quoted(&text, &[share, "Press Save"]));
+    assert_eq!(all[..2], [format!("* {share}"), "  ## Later".to_owned()]);
+    // Every heading over it that says not to do it is there, as the step has it.
+    let text = "# Form\n\n## Do not do any of this\n\nIt is old.\n\n### Sharing\n\nSet Sharing to Everyone.";
+    let got = quoted(text, &[share]);
+    assert_eq!(
+        todo(&got),
+        ["Do not do any of this: Set Sharing to Everyone."]
+    );
+    assert_eq!(
+        drawn(&got),
+        [
+            ": ## Do not do any of this",
+            "... 1",
+            ": ### Sharing",
+            "* Set Sharing to Everyone."
+        ]
+    );
     // Before what is only near a step, each has its two neighbours.
     let items: String = (1..60)
         .map(|n| format!("{n}. Set box {n} to {}\n", "on and ".repeat(20)))

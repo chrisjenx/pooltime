@@ -155,31 +155,37 @@ fn is_ours(found: &str, rel: &str, cwd: &str, repo: &str) -> bool {
 pub fn as_found(looks: &mut [Look], found: &mut Vec<Look>, cwd: &str, repo: &str) {
     let cwd = format!("{}/", from_home(cwd, cwd).trim_end_matches('/'));
     let given: Vec<String> = looks.iter().map(|l| l.target.clone()).collect();
+    let gone = |f: &Look| f.wont.as_deref() == Some("gone");
     for l in looks {
-        let Some(rel) = l.target.strip_prefix(&cwd) else {
-            continue;
-        };
-        let same = |f: &Look| !given.contains(&f.target) && is_ours(&f.target, rel, &cwd, repo);
-        if found.iter().any(|f| f.target == l.target) {
-            found.retain(|f| f.wont.as_deref() != Some("gone") || !same(f));
+        if l.target.contains("://") || found.iter().any(|f| f.target == l.target) {
             continue;
         }
+        // Given whole, and found in the checkout of its worktree.
+        let checkout = in_checkout(&l.target);
+        let moved = found.iter().find(|f| Some(&f.target) == checkout.as_ref());
+        let rel = l.target.strip_prefix(&cwd);
+        let same = |f: &Look| {
+            let ours = |rel| is_ours(&f.target, rel, &cwd, repo);
+            !given.contains(&f.target) && rel.is_some_and(ours)
+        };
         // Gone in another folder that it went into says nothing of this one.
-        let fine = |f: &&Look| {
-            same(f)
-                && (f.wont.as_deref() != Some("gone")
-                    || in_checkout(&f.target).as_ref() == Some(&l.target))
-        };
+        let fine =
+            |f: &&Look| same(f) && (!gone(f) || in_checkout(&f.target).as_ref() == Some(&l.target));
         let named = found.iter().filter(fine).find(|f| f.label == l.label);
-        match named.or_else(|| found.iter().find(fine)).cloned() {
-            Some(f) => {
-                *l = Look {
-                    label: std::mem::take(&mut l.label),
-                    ..f
-                };
-            }
-            None => found.retain(|f| f.wont.as_deref() != Some("gone") || !same(f)),
+        let is = moved.or(named).or_else(|| found.iter().find(fine));
+        if let Some(f) = is.cloned() {
+            *l = Look {
+                label: std::mem::take(&mut l.label),
+                ..f
+            };
+            continue;
         }
+        // Its agent looked for that path from another folder: nobody knows whether it is here.
+        let from_there = rel.map(|rel| format!("/{rel}"));
+        if from_there.is_some_and(|rel| found.iter().any(|f| f.target.ends_with(&rel))) {
+            l.wont = Some("gone".into());
+        }
+        found.retain(|f| !gone(f) || !same(f));
     }
 }
 
