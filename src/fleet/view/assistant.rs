@@ -36,7 +36,6 @@ use crate::fleet::guess;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
 use crate::fleet::server::assistant::own_folder;
 use crate::fleet::server::assistant::stall::waiting_sentence;
-use asks::Asks;
 use block::{Fit, Frame};
 use brief::{Brief, BriefIn, Rec};
 use first::Ended;
@@ -46,7 +45,7 @@ use home::Key;
 use page::{Page, Section};
 use reply::Reply;
 use rich::{CardLines, Linker};
-use sends::{Answered, Returned};
+use sends::{Answered, Note, Returned};
 pub use sends::{ALREADY, UNCONFIRMED};
 
 /// Undo is only for a reply the assistant sent ("that was wrong" and `k` also for a
@@ -737,8 +736,8 @@ impl Picker {
     }
 }
 
-/// An answer that waits for `y`: one the server wanted a second thought about (a 409 that
-/// `force` overrides), or an agreed reply to an always-ask item (the risk named).
+/// An answer the server wanted a second thought about (a 409 that `force` overrides): `y` sends
+/// it past that. Nothing else is asked about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Confirm {
     id: i64,
@@ -746,10 +745,6 @@ struct Confirm {
     label: String,
     text: String,
     reason: String,
-    /// `y` sends with `force` (past the server's 409).
-    force: bool,
-    /// What sending it does, for an agreed reply.
-    asks: Option<Asks>,
 }
 
 #[derive(Default)]
@@ -780,6 +775,12 @@ pub struct State {
     /// The answers that did not go through, by item: kept until sent again or cleared, also
     /// after the page is left.
     returned: BTreeMap<i64, Returned>,
+    /// The words that are queued on a session's machine, oldest first.
+    notes: Vec<Note>,
+    /// How many notes there were: what the next one is told by.
+    note_ids: u64,
+    /// The machine each session was last listed on, by session id.
+    last_on: HashMap<String, String>,
     /// What came of asking a session first, by item, until the lists show it.
     ended: BTreeMap<i64, Ended>,
     /// Answers to ask the server about: nobody confirmed them.
@@ -990,6 +991,9 @@ impl State {
         *self = State {
             answered: std::mem::take(&mut self.answered),
             returned: std::mem::take(&mut self.returned),
+            notes: std::mem::take(&mut self.notes),
+            note_ids: self.note_ids,
+            last_on: std::mem::take(&mut self.last_on),
             replies: std::mem::take(&mut self.replies),
             says: std::mem::take(&mut self.says),
             starts: std::mem::take(&mut self.starts),
@@ -1030,30 +1034,6 @@ impl State {
     /// A confirmation to send anyway is waiting for `y` or `n`.
     pub fn confirming(&self) -> bool {
         self.confirm.is_some()
-    }
-
-    /// The y/n that is asked, in `room` characters: what the answers above it do, or why the
-    /// server wants a second thought.
-    fn asked_line(&self, room: usize) -> String {
-        let Some(c) = &self.confirm else {
-            return String::new();
-        };
-        if let Some(asks) = &c.asks {
-            // The whole reply is right above.
-            let several = self.replies.get(&c.id).filter(|r| r.several());
-            let sends = match several {
-                Some(r) => asks::Sends::Answers(r.answers()),
-                None => asks::Sends::Reply(&c.text),
-            };
-            return asks.line(&sends, room);
-        }
-        // A reason that names the session needs no label before it.
-        let lead = if c.reason.starts_with(&c.label) {
-            String::new()
-        } else {
-            format!("{}: ", c.label)
-        };
-        format!("{lead}{}. Send anyway? y send · n cancel", c.reason)
     }
 
     /// [`picks`] for the open card's item, with the reply its brief `b` recommends
@@ -1231,17 +1211,6 @@ fn item_peek<'a>(i: &AItem, peek: Option<&'a Peek>) -> Option<&'a Peek> {
             && p.last_user_at.is_none_or(|t| t <= i.created_at)
             && (i.stall != "question" || p.question.is_some())
     })
-}
-
-/// Whether `draft` is one of the answers a number puts on the line (the server's or the
-/// session's options), as it was put there: a number may replace it.
-fn is_a_pick(i: &AItem, peek: Option<&Peek>, draft: &str) -> bool {
-    let key = answer_key(draft);
-    i.suggested_answers.iter().any(|a| answer_key(a) == key)
-        || asked(peek)
-            .iter()
-            .flat_map(|q| &q.options)
-            .any(|o| answer_key(&o.label) == key)
 }
 
 /// What a session has left open, as the snapshot shows it now: its open and draft pull requests
@@ -2524,7 +2493,7 @@ impl App {
             self.set_status("the answers changed: enter to send them", false, now);
             return;
         }
-        self.page_hold(item, c.force, now);
+        self.page_hold(item, Some(&c), now);
     }
 
     /// Keys on the first screen.
@@ -2690,6 +2659,10 @@ impl App {
             KeyCode::Char(' ') if !ctrl && !alt => self.card_start_writing(),
             KeyCode::Char('/') if !ctrl && !alt => self.line_open(now),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
+            // What is held goes before a reply of the assistant's, as on the page.
+            KeyCode::Char('u') if !ctrl && !alt && self.assistant_holding() => {
+                return self.page_undo(now);
+            }
             KeyCode::Char(c) if !ctrl && !alt => {
                 if let Some(a) = self.card_command(c, now) {
                     return a;
@@ -3367,7 +3340,7 @@ impl App {
     }
     /// The footer in the mode: the question or writing in hand, else the keys of the card, the
     /// page or the first screen.
-    pub fn assistant_footer(&self, width: usize) -> String {
+    pub fn assistant_footer_at(&self, width: usize, now: Instant) -> String {
         if self.assistant.confirming() {
             // The question is under its answers, with its keys: no other acts.
             return String::new();
@@ -3382,10 +3355,10 @@ impl App {
             return self.writing_footer(width);
         }
         if self.assistant.on_page() {
-            return self.page_footer(width);
+            return self.page_footer(width, now);
         }
         if self.assistant.card_open() {
-            return self.card_footer(width);
+            return self.card_footer(width, now);
         }
         if self.assistant.slash {
             let mut text = "/ starts new work on a project's page".to_owned();
@@ -3425,19 +3398,35 @@ impl App {
         keys.join(" · ")
     }
 
-    /// [`App::assistant_footer`] with its keys in lavender.
-    pub fn assistant_footer_line(&self, width: usize) -> Option<Line<'static>> {
+    #[cfg(test)]
+    pub fn assistant_footer(&self, width: usize) -> String {
+        self.assistant_footer_at(width, Instant::now())
+    }
+
+    /// [`App::assistant_footer_at`] with its keys in lavender, and in amber what `u` takes back.
+    pub fn assistant_footer_line(&self, width: usize, now: Instant) -> Option<Line<'static>> {
         let grey = Style::new().fg(GREY);
-        let text = truncate(&self.assistant_footer(width), width.saturating_sub(2));
+        let text = truncate(
+            &self.assistant_footer_at(width, now),
+            width.saturating_sub(2),
+        );
         let mut spans = vec![Span::raw("  ")];
+        let mut held = false;
         for (n, part) in text.split(" · ").enumerate() {
             if n > 0 {
                 spans.push(Span::styled(" · ", grey));
             }
+            // How long is left goes on with it.
+            if std::mem::take(&mut held) && part.trim_end_matches('s').parse::<u64>().is_ok() {
+                spans.push(Span::styled(part.to_owned(), Style::new().fg(AMBER)));
+                continue;
+            }
             let (key, rest) = part.split_once(' ').unwrap_or((part, ""));
             spans.push(Span::styled(key.to_owned(), Style::new().fg(LAVENDER)));
+            held = part.starts_with(page::TAKE);
             if !rest.is_empty() {
-                spans.push(Span::styled(format!(" {rest}"), grey));
+                let style = if held { Style::new().fg(AMBER) } else { grey };
+                spans.push(Span::styled(format!(" {rest}"), style));
             }
         }
         Some(Line::from(spans))
@@ -3547,10 +3536,6 @@ impl App {
             })
             .into_iter()
             .collect();
-        if self.asks_first(&i, &b, Some(card)) {
-            let sep = if right.is_empty() { "" } else { " · " };
-            right.push(Span::styled(format!("{sep}y/n first"), grey));
-        }
         if self.assistant.replies.get(&i.id).is_some_and(|r| r.changed) {
             right = vec![Span::styled(reply::CHANGED, Style::new().fg(AMBER))];
         }
@@ -3575,6 +3560,8 @@ impl App {
             }
         }
         out.keep = block.keep.map(|(from, end)| (from + at, end + at));
+        let pinned = std::mem::take(&mut block.pinned).into_iter();
+        out.pinned = pinned.map(|(from, end)| (from + at, end + at)).collect();
         out.append(block);
 
         // What it has open: its PRs, and the work still running.

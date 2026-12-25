@@ -5,6 +5,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::asks::NAME_MOST;
 use super::brief::{self, Brief, Rec};
 use super::home::{clip, ends};
 use super::parts::{self, SAY_MOST};
@@ -80,27 +81,6 @@ pub(super) struct Frame {
 }
 
 impl App {
-    /// Whether agreeing with what `b` suggests for item `i` asks y/n before it goes: said on the
-    /// title's row. For several questions, whether the reply built from the suggestions does,
-    /// with what is picked already in their place.
-    pub(super) fn asks_first(&self, i: &AItem, b: &Brief, card: Option<&Card>) -> bool {
-        match b.rec {
-            Rec::Say(_) => b.confirm.is_some(),
-            Rec::Parts => {
-                // The owner's own words are in no suggestion's place.
-                let done = self.shown_of(i, b).reply;
-                let picks: Vec<Option<usize>> = (b.parts.iter().zip(done.asked()))
-                    .map(|(p, g)| if g.any() { g.screened() } else { p.pick })
-                    .collect();
-                picks.iter().any(Option::is_some) && {
-                    let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
-                    brief::confirm_built(i, peek, b, &picks).is_some()
-                }
-            }
-            _ => false,
-        }
-    }
-
     /// The decision `i` with its brief `b`. `right`: what goes at the right of its title.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decision_block(
@@ -242,6 +222,7 @@ impl App {
             // All of what goes out can be read before it does.
             most: if shown.asked { usize::MAX } else { SAY_MOST },
         };
+        let asking = shown.reply.asking().is_some();
         let mut why = brief::why_shown(b, self.assistant_level_of(i))
             .filter(|_| f.fit.why && !several && !shown.asked);
         let owed_at = out.len();
@@ -249,6 +230,7 @@ impl App {
             self.owed_line(&mut out, o, &shown, f, now_ms);
         }
         let owed_at = (owed_at, out.len());
+        let answers_at = out.len();
         if several && shown.reply.several() {
             let whys = if f.fit.why && !shown.waiting {
                 brief::why_of_parts(b)
@@ -257,7 +239,7 @@ impl App {
             };
             let from = out.len();
             parts::part_lines(&mut out, b, &shown, &place, look, &whys);
-            if shown.waiting {
+            if shown.waiting && !asking {
                 self.take_up_line(&mut out, from, f);
             }
         } else {
@@ -271,8 +253,11 @@ impl App {
             let from = out.len();
             self.answer_lines(&mut out, i, b, card, &shown, right, f);
             let r = &shown.reply;
-            if shown.waiting {
-                let lead = label("You said");
+            if shown.waiting && asking {
+                // Its own line has the key.
+            } else if shown.waiting {
+                // One that rests never went; one that came back did.
+                let lead = label(if r.rests() { "Not sent" } else { "You said" });
                 let mut said = Some(lead);
                 for l in answer_wrap(&r.text(), text_w) {
                     let lead = said.take().unwrap_or_else(|| label(""));
@@ -286,7 +271,7 @@ impl App {
                 out.keep = Some((from, out.len()));
             }
         }
-        if shown.reply.asking().is_some() && !shown.writing {
+        if asking && !shown.writing {
             out.keep = Some(owed_at);
         }
         parts::gone_lines(&mut out, &shown.reply, shown.writing, &place);
@@ -295,12 +280,8 @@ impl App {
             parts::note_lines(&mut out, &c.text, &place);
             out.keep = Some((from, out.len()));
         }
-        if shown.asked {
-            let from = out.keep.map_or(out.len(), |(from, _)| from);
-            let reply = out.len();
-            self.asked_lines(&mut out, f.indent, f.edge);
-            out.pinned.push((reply, out.len()));
-            out.keep = Some((from, out.len()));
+        if self.assistant.here() == Some(i.id) {
+            self.sending_lines(&mut out, (f.indent, f.text, f.edge), answers_at);
         }
         if let Some(why) = why.take() {
             why_lines(&mut out, &why, f.indent, f.text, text_w);
@@ -308,13 +289,56 @@ impl App {
         out
     }
 
-    /// The y/n that is asked, under what it is about.
-    pub(super) fn asked_lines(&self, out: &mut CardLines, indent: usize, edge: usize) {
-        let room = edge.saturating_sub(indent).max(8);
-        let amber = Style::new().fg(AMBER);
-        for l in wrap(&self.assistant.asked_line(room), room) {
-            let lead = Span::raw(" ".repeat(indent));
-            out.push(Line::from(vec![lead, Span::styled(l, amber)]));
+    /// Under the answers at the cursor, which start at line `answers`: what sending them does,
+    /// after the key that does it, where that would send now; and "Send anyway?" while that is
+    /// asked. `at`: the column its own lines start at, the one their text does and the right edge.
+    /// Both stay on screen however long the reply is.
+    pub(super) fn sending_lines(
+        &self,
+        out: &mut CardLines,
+        at: (usize, usize, usize),
+        answers: usize,
+    ) {
+        let (indent, text, edge) = at;
+        let st = &self.assistant;
+        let asked = st.confirming();
+        let from = out.len();
+        let asks = self.send_asks().filter(|_| asked || self.enter_sends());
+        let (pieces, own) = match asked {
+            true => self.anyway(asks.as_ref()),
+            false => (
+                asks.map_or(Vec::new(), |a| a.pieces(NAME_MOST, false)),
+                false,
+            ),
+        };
+        if !pieces.is_empty() {
+            let key = if asked { "y" } else { "enter" };
+            let mut lead = vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(pad(key, text - indent), Style::new().fg(LAVENDER)),
+            ];
+            for l in wrap_spans(act_spans(pieces), edge.saturating_sub(text).max(8)) {
+                lead.extend(l);
+                out.push(Line::from(lead));
+                lead = vec![Span::raw(" ".repeat(text))];
+            }
+        }
+        if asked {
+            let room = edge.saturating_sub(indent).max(8);
+            let amber = Style::new().fg(AMBER);
+            for l in self.asked_lines(own).iter().flat_map(|l| wrap(l, room)) {
+                let lead = Span::raw(" ".repeat(indent));
+                out.push(Line::from(vec![lead, Span::styled(l, amber)]));
+            }
+        }
+        if out.len() == from {
+            return;
+        }
+        out.pinned.push((from, out.len()));
+        // What is being written has the screen first.
+        if asked || !st.writing() {
+            let first = out.keep.map_or(answers, |(first, _)| first);
+            out.keep = Some((first, out.len()));
         }
     }
 
@@ -545,6 +569,45 @@ impl App {
             }
         }
     }
+}
+
+/// What an answer does, a dot between the pieces ([`super::asks::Asks::pieces`]): amber what it does
+/// for sure, grey what only comes up.
+pub(super) fn act_spans(pieces: Vec<(String, bool)>) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    for (text, amber) in pieces {
+        if !out.is_empty() {
+            out.push(Span::styled(" · ", Style::new().fg(GREY)));
+        }
+        let color = if amber { AMBER } else { GREY };
+        out.push(Span::styled(text, Style::new().fg(color)));
+    }
+    out
+}
+
+/// `spans` in lines of `width`, broken at spaces: nothing is cut.
+pub(super) fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    let mut left = spans.into_iter().flat_map(|s| {
+        let style = s.style;
+        let all: Vec<char> = s.content.chars().collect();
+        all.into_iter().map(move |c| (c, style))
+    });
+    let style_line = |l: String| {
+        let mut row: Vec<Span<'static>> = Vec::new();
+        for c in l.chars() {
+            // Past the spaces a line was broken at.
+            let Some((_, style)) = left.find(|(had, _)| *had == c) else {
+                break;
+            };
+            match row.last_mut().filter(|s| s.style == style) {
+                Some(s) => s.content.to_mut().push(c),
+                None => row.push(Span::styled(c.to_string(), style)),
+            }
+        }
+        row
+    };
+    wrap(&text, width).into_iter().map(style_line).collect()
 }
 
 /// `why`, after its label (nothing where it is empty).

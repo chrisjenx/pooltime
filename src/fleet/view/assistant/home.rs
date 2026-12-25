@@ -88,6 +88,8 @@ pub(super) struct Has<'a> {
     pub row: Option<&'a ProjectRow>,
     /// Answers that came back and wait on their decision.
     pub not_sent: usize,
+    /// Words of the owner's that were queued and don't go, but for those of an open decision.
+    pub lost: usize,
     /// The sessions the owner just answered.
     pub answered: HashSet<&'a str>,
 }
@@ -106,8 +108,13 @@ pub(super) struct Tally {
 }
 
 impl Has<'_> {
-    /// How many decisions there are to make.
+    /// How much needs the owner: the decisions there are to make, and words that don't go.
     pub fn needs(&self) -> usize {
+        self.decides() + self.lost
+    }
+
+    /// How many decisions there are to make.
+    pub fn decides(&self) -> usize {
         self.decisions.len() - self.leaves - self.asked.len()
     }
 
@@ -261,14 +268,15 @@ impl App {
             .overview
             .iter()
             .flat_map(|ov| self.assistant_items(&ov.needs_you))
-            .filter(|i| self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id))
+            .filter(|i| !self.assistant.taken(i.id) && !self.assistant.is_off(i.id))
     }
 
     /// Whether nothing is needed for item `i`: the assistant would leave it. Not one with an
     /// answer of the owner's that did not go.
     pub(super) fn assistant_leaves(&self, i: &AItem) -> bool {
         let leaves = || self.assistant_brief_of(i, None, self.wall_ms()).rec;
-        !self.assistant.returned.contains_key(&i.id) && matches!(leaves(), Rec::Leave(_))
+        let back = self.assistant.returned.contains_key(&i.id) || self.assistant.note_lost(i.id);
+        !back && matches!(leaves(), Rec::Leave(_))
     }
 
     /// Everything the home screen has a line for, by profile and project.
@@ -291,7 +299,7 @@ impl App {
         }
         if let Some(ov) = &self.assistant.overview {
             for i in self.assistant_items(&ov.to_check) {
-                if self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id) {
+                if !self.assistant.taken(i.id) && !self.assistant.is_off(i.id) {
                     out.entry(key(i)).or_default().to_check.push(i);
                 }
             }
@@ -315,6 +323,19 @@ impl App {
             if let Some(h) = out.get_mut(&key(&a.item)) {
                 h.answered.insert(a.item.session_id.as_str());
                 h.asking += usize::from(a.words.reply.asking().is_some());
+            }
+        }
+        for n in self.assistant.notes.iter().filter(|n| n.lost) {
+            let i = &n.item;
+            if self.assistant_visible(&i.session_id, &i.profile) {
+                let h = out.entry(key(i)).or_default();
+                h.not_sent += 1;
+                h.lost += usize::from(!h.decisions.iter().any(|d| d.id == i.id));
+            }
+        }
+        for n in self.assistant.notes.iter().filter(|n| !n.lost) {
+            if let Some(h) = out.get_mut(&key(&n.item)) {
+                h.answered.insert(n.item.session_id.as_str());
             }
         }
         for r in self.assistant.returned.values() {
@@ -448,7 +469,7 @@ impl App {
         let used = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
         let failing = h.failing();
         let failing = failing.map(|t| Span::styled(t, Style::new().fg(RED)));
-        let mut out = vec![Span::styled(decisions(h.needs()), amber)];
+        let mut out = vec![Span::styled(decisions(h.decides()), amber)];
         let (ready, guesses) = self.assistant_answers(h.decisions.iter().copied(), now_ms);
         let tag = match h.decisions.as_slice() {
             [one] => real_risk(one),
@@ -696,11 +717,12 @@ impl App {
                     .filter(|k| profile.is_none_or(|p| k.0 == **p))
                     .map(|k| &has[k])
             };
-            let n: usize = mine().map(Has::needs).sum();
-            let own = |k: &&Key| profile.is_none_or(|p| k.0 == *p) && has[*k].needs() > 0;
+            let n: usize = mine().map(Has::decides).sum();
+            let lost: usize = mine().map(|h| h.lost).sum();
+            let own = |k: &&Key| profile.is_none_or(|p| k.0 == *p) && has[*k].decides() > 0;
             let projects = keys.iter().filter(own).filter(|k| !k.1.is_empty()).count();
             let none: usize = (keys.iter().filter(own).filter(|k| k.1.is_empty()))
-                .map(|k| has[k].needs())
+                .map(|k| has[k].decides())
                 .sum();
             let mut left = vec![Span::styled(format!(" {name}"), bold)];
             if self.assistant.overview.is_some() {
@@ -717,6 +739,8 @@ impl App {
                         ),
                     };
                     left.push(Span::styled(text, amber));
+                } else if lost > 0 {
+                    left.push(Span::styled(format!("{lost} not sent"), amber));
                 } else {
                     left.push(Span::styled("nothing needs you", grey));
                 }
@@ -905,9 +929,9 @@ impl App {
                 };
                 let after = 1 + not_sent.as_ref().map_or(0, |t| t.len() + 3);
                 let room = end.saturating_sub(name_w + 2 + after);
-                if needs {
+                if h.decides() > 0 {
                     left.extend(self.home_counts(h, wide, room, now_ms));
-                } else {
+                } else if !needs {
                     let quiet = self.home_quiet(k, h);
                     let failing = h.failing();
                     let alone = failing
@@ -922,7 +946,9 @@ impl App {
                     }
                 }
                 if let Some(t) = not_sent {
-                    left.push(Span::styled(" · ", grey));
+                    if h.decides() > 0 || !needs {
+                        left.push(Span::styled(" · ", grey));
+                    }
                     left.push(Span::styled(t, amber));
                 }
                 let t = h.tally();

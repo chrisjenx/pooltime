@@ -6,12 +6,12 @@ use std::time::Instant;
 
 use super::asks::Asks;
 use super::brief::{self, Brief, Rec};
-use super::sends::{Way, Words};
-use super::{
-    answer_key, item_peek, AItem, App, Field, Sel, State, AGREE_AFTER, OWN_MOVE_FOR, REPEAT_GAP,
-};
+#[cfg(test)]
+use super::sends::Way;
+use super::sends::Words;
+use super::{item_peek, AItem, App, Field, Sel, State, AGREE_AFTER, OWN_MOVE_FOR, REPEAT_GAP};
 use crate::fleet::ask::{self, Missing};
-use crate::fleet::proto::BriefPart;
+use crate::fleet::proto::{BriefPart, PrInfo};
 use crate::fleet::view::input::Input;
 
 /// What is said on the title's row, and by an `enter` that is ignored for it.
@@ -54,16 +54,6 @@ impl Given {
         options.iter().position(|o| Some(o) == self.pick.as_ref())
     }
 
-    /// The option that is screened: the one ticked, or the one the owner's own words are to the
-    /// letter.
-    pub fn screened(&self) -> Option<usize> {
-        let Some(t) = self.typed() else {
-            return self.ticked();
-        };
-        let options = &self.q.as_ref()?.options;
-        options.iter().position(|o| answer_key(o) == answer_key(t))
-    }
-
     /// Whether this is question `q` with the same answers, whatever is suggested.
     fn is(&self, q: Option<&BriefPart>) -> bool {
         match (&self.q, q) {
@@ -89,9 +79,11 @@ pub(super) struct Reply {
     /// The question the keys are on: none when all of several have an answer. One that is gone
     /// only while the owner writes there.
     pub at: Option<usize>,
-    /// What sending the answers does, as it was when the owner last changed one: a brief that
-    /// changes before `enter` doesn't drop the question.
+    /// What sending the ticked answers does, as it was when the owner last changed one: a brief
+    /// that changes before `enter` doesn't drop it.
     pub asks: Option<Asks>,
+    /// The cursor came here by itself ([`Reply::rests`]).
+    pub asleep: bool,
     /// What is asked changed since the owner's last key.
     pub changed: bool,
     /// The key that answered last, and until when it is ignored.
@@ -114,10 +106,18 @@ impl Reply {
             ask: None,
             at: Some(0),
             asks: None,
+            asleep: false,
             changed: false,
             key: None,
             shut: None,
         }
+    }
+
+    /// Whether what was given here earlier waits for a key of the owner's: the cursor came here by
+    /// itself, so an `enter` may be meant for what was there. They show as answers that came back
+    /// do, and `tab`, a number, `space` or an arrow away and back takes them up.
+    pub fn rests(&self) -> bool {
+        self.asleep && self.answers() > 0
     }
 
     /// `text` as the owner's own words.
@@ -210,11 +210,6 @@ impl Reply {
     /// Whether something is ticked.
     pub fn has_picks(&self) -> bool {
         self.ask.is_some() || self.of.iter().any(|g| g.pick.is_some())
-    }
-
-    /// Whether some answer goes out as it was ticked.
-    pub fn sends_pick(&self) -> bool {
-        (self.asked().iter()).any(|g| g.pick.is_some() && g.typed().is_none())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -358,14 +353,17 @@ impl Reply {
 /// What of a decision's answers its block shows.
 pub(super) struct Shown {
     pub reply: Reply,
-    /// They came back and the cursor landed here by itself: `tab` takes them up.
+    /// They came back, or were given earlier, and the cursor landed here by itself: `tab` takes
+    /// them up.
     pub waiting: bool,
     /// Words are being typed at the marked question.
     pub writing: bool,
     /// The note of a "that was wrong" is being typed: no number or `tab` answers.
     pub noting: bool,
-    /// The y/n under them, while it is asked.
+    /// "Send anyway?" is under them.
     pub asked: bool,
+    /// What sending them does is under them.
+    pub tells: bool,
 }
 
 impl State {
@@ -380,9 +378,10 @@ impl State {
         }
     }
 
-    /// The answers given where the cursor is.
+    /// The answers given where the cursor is, that the keys act on.
     pub(super) fn reply(&self) -> Option<&Reply> {
-        self.replies.get(&self.here()?).filter(|r| !r.is_empty())
+        let r = self.replies.get(&self.here()?)?;
+        (!r.is_empty() && !r.rests()).then_some(r)
     }
 
     /// The same, when there is something to send.
@@ -437,19 +436,37 @@ impl State {
         self.field == Some(Field::Say(id))
     }
 
-    /// The answers for `id` that came back, while they are not taken up.
+    /// The answers for `id` that came back or that rest ([`Reply::rests`]), while they are not
+    /// taken up.
     pub(super) fn waiting(&self, id: i64) -> Option<&Reply> {
+        if let Some(r) = self.replies.get(&id).filter(|r| r.rests()) {
+            return Some(r);
+        }
         let r = self.returned.get(&id)?;
-        let up = self.replies.get(&id).is_some_and(|r| r.answers() > 0);
-        (!up && !self.says_at(id)).then_some(&r.words.reply)
+        (!self.is_up(id) && !self.says_at(id)).then_some(&r.words.reply)
     }
 
-    /// The decision `id` is off the list with nothing given: words that came back stay, unsent.
+    /// Whether what came back for `id` is taken up again: answers are given there, or its words are
+    /// among those kept, also of a question that is gone.
+    pub(super) fn is_up(&self, id: i64) -> bool {
+        let taken = self.returned.get(&id).is_some_and(|r| r.taken_up);
+        let r = self.replies.get(&id);
+        r.is_some_and(|r| r.answers() > 0 || (taken && r.has_words()))
+    }
+
+    /// The decision `id` is off the list with nothing given: words that came back or rest stay,
+    /// unsent.
     pub(super) fn forget(&mut self, id: i64) {
-        self.replies.remove(&id);
+        if let Some(r) = self.replies.get_mut(&id) {
+            r.drop_picks();
+        }
+        self.replies.retain(|k, r| *k != id || r.has_words());
+        // As it was taken up, or else it is back beside what is kept there.
+        let up = self.is_up(id);
         let back = self.returned.remove(&id).map(|r| r.words.reply);
-        self.replies
-            .extend(back.filter(Reply::has_typed).map(|r| (id, r)));
+        if let Some(r) = back.filter(|r| !up && r.has_typed()) {
+            self.put_back(id, r);
+        }
     }
 
     /// Answers that were on their way are at their questions again, before the words kept there.
@@ -464,6 +481,21 @@ impl State {
             kept.typed().is_some().then_some(kept)
         }));
         self.replies.insert(id, r);
+    }
+
+    /// Put `words` before what is being written.
+    pub(super) fn write_before(&mut self, mut words: Vec<String>) {
+        let Some(Field::Say(id)) = self.field else {
+            return;
+        };
+        let Some(r) = self.replies.get_mut(&id) else {
+            return;
+        };
+        let n = r.at.filter(|_| !r.at_gone()).unwrap_or(r.asked().len() - 1);
+        r.at = Some(n);
+        let g = &mut r.of[n];
+        words.extend(g.typed().map(str::to_owned));
+        g.words.set(&words.join("\n"));
     }
 
     /// Nothing is typed any more. The words stay where they are.
@@ -515,7 +547,10 @@ impl App {
         let Some(id) = st.card.as_ref().map(|c| c.id) else {
             return Vec::new();
         };
-        if st.answer_of(id).is_some() || st.returned.get(&id).is_some_and(|r| r.more) {
+        if st.answer_of(id).is_some()
+            || st.noted(id)
+            || st.returned.get(&id).is_some_and(|r| r.more)
+        {
             return Vec::new();
         }
         match self.card_brief() {
@@ -545,10 +580,30 @@ impl App {
         let Some(r) = st.replies.get_mut(&id) else {
             return;
         };
-        let any = writing || !r.is_empty();
         let moved = r.item.fingerprint != i.fingerprint;
+        let any = writing || !r.is_empty();
+        // The one question it asks, or its answers, are others: a tick was not for that. Where it
+        // has none the owner read how the judge puts it; beside one, that may be reworded.
+        let read = |i: &AItem| {
+            let q = i
+                .question
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty());
+            let b = i.brief.as_deref().filter(|_| q.is_none());
+            let said = b.map(|b| (b.topic.clone(), b.needs.clone()));
+            (q.map(str::to_owned), said)
+        };
+        let others = |a: &AItem, b: &AItem| {
+            let (was, are) = (&a.suggested_answers, &b.suggested_answers);
+            read(a) != read(b) || (!was.is_empty() && !are.is_empty() && was != are)
+        };
+        let other = !r.several() && r.has_picks() && r.ask.is_none() && others(&r.item, &i);
+        if other {
+            r.drop_picks();
+        }
         *r.item = i;
-        if !(r.fit(&parts, writing) || moved) || !any {
+        if !(r.fit(&parts, writing) || moved || other) || !any {
             return;
         }
         r.changed = true;
@@ -564,9 +619,21 @@ impl App {
         }
     }
 
-    /// The answers for `id` that came back are taken up, at its questions as they are asked now.
-    /// Whether there were any.
+    /// The answers for `id` that came back or rest are taken up, at its questions as they are asked
+    /// now. Whether there were any.
     pub(super) fn take_up(&mut self, id: i64, now: Instant) -> bool {
+        // Also with nothing given yet: what the owner writes from here on is live.
+        let kept = self.assistant.replies.get_mut(&id);
+        let rests = kept.is_some_and(|r| {
+            let rests = r.rests();
+            r.asleep = false;
+            rests
+        });
+        if rests {
+            self.asks_fit();
+            self.reply_fit(now);
+            return true;
+        }
         let Some(mut r) = self.assistant.waiting(id).cloned() else {
             return false;
         };
@@ -575,6 +642,9 @@ impl App {
             *r.item = i;
         }
         self.assistant.put_back(id, r);
+        if let Some(r) = self.assistant.returned.get_mut(&id) {
+            r.taken_up = true;
+        }
         self.asks_fit();
         self.reply_fit(now);
         true
@@ -602,34 +672,31 @@ impl App {
         }
     }
 
-    /// What sending the answers `r` would do, when it must be asked first. The owner's own words
-    /// are not screened, only what is ticked.
+    /// The pull requests of the session of `i`, and whether each is open.
+    pub(super) fn prs_of(&self, i: &AItem) -> Vec<(u64, bool)> {
+        let s = self.assistant_session_of(i);
+        let prs = s.map_or(&[][..], |s| &s.info.prs[..]);
+        let open =
+            |p: &PrInfo| !matches!(p.state.to_ascii_lowercase().as_str(), "merged" | "closed");
+        prs.iter().map(|p| (p.number, open(p))).collect()
+    }
+
+    /// What sending the answers `r` does: only of what is ticked, never of the owner's own words.
     fn reply_asks(&self, r: &Reply, b: &Brief) -> Option<Asks> {
         let card = self.assistant.card.as_ref()?;
         let i = self.assistant.card_item()?;
         let peek = item_peek(&i, card.peek.as_ref());
+        let prs = self.prs_of(&i);
         if r.several() {
-            let picks: Vec<Option<usize>> = r.asked().iter().map(Given::screened).collect();
-            // The owner's own words alone never ask.
-            picks.iter().any(Option::is_some).then_some(())?;
-            return brief::confirm_built(&i, peek, b, &picks);
+            let ticked = |g: &Given| g.ticked().filter(|_| g.typed().is_none());
+            let picks: Vec<Option<usize>> = r.asked().iter().map(ticked).collect();
+            return brief::asks_built(&i, peek, b, &picks, r.has_typed(), &prs);
         }
-        let text = r.text();
-        let open = self.assistant_open_of(&i);
-        let offered = |t: &str| {
-            super::is_a_pick(&i, card.peek.as_ref(), t)
-                || (self.assistant.card_picks(&i, open.as_ref(), None).0.iter())
-                    .any(|a| answer_key(a) == answer_key(t))
-        };
-        let ticked = r.typed(0).is_none();
-        if text.is_empty() || !(ticked || offered(&text)) {
-            return None;
-        }
-        let guess = b.guess && matches!(&b.rec, Rec::Say(t) if *t == text);
-        brief::confirm_one(&i, peek, &text, usize::from(guess))
+        let g = r.asked().first().filter(|g| g.typed().is_none())?;
+        brief::asks_one(&i, peek, g.pick.as_deref()?, &prs)
     }
 
-    /// What `enter` asks first: as it was when the answers were given, or as it is.
+    /// What `enter` does besides sending: as it was when the answers were given, or as it is.
     pub(super) fn send_asks(&self) -> Option<Asks> {
         let r = self.assistant.reply()?;
         let (_, b) = self.card_brief()?;
@@ -642,13 +709,16 @@ impl App {
         let waiting = st.waiting(i.id);
         let kept = st.replies.get(&i.id);
         let mut reply = (waiting.or(kept).cloned()).unwrap_or_else(|| Reply::new(i.clone(), &[]));
-        if waiting.is_some() {
+        // What came back has its kept words apart.
+        if waiting.is_some() && !reply.rests() {
             reply
                 .of
                 .extend(kept.into_iter().flat_map(|r| r.kept().iter().cloned()));
         }
         let parts = match b.rec {
-            Rec::Parts if !st.returned.get(&i.id).is_some_and(|r| r.more) => &b.parts[..],
+            Rec::Parts if !st.noted(i.id) && !st.returned.get(&i.id).is_some_and(|r| r.more) => {
+                &b.parts[..]
+            }
             _ => &[],
         };
         let writing = st.here() == Some(i.id) && st.says_at(i.id);
@@ -658,6 +728,7 @@ impl App {
             writing,
             noting: st.compose.as_ref().is_some_and(|c| c.id == i.id),
             asked: st.confirm.as_ref().is_some_and(|c| c.id == i.id),
+            tells: st.here() == Some(i.id) && self.enter_sends() && self.send_asks().is_some(),
             reply,
         }
     }
@@ -759,7 +830,8 @@ impl App {
         let Some(id) = self.assistant.here() else {
             return false;
         };
-        let Some(r) = self.assistant.replies.get_mut(&id) else {
+        let r = self.assistant.replies.get_mut(&id);
+        let Some(r) = r.filter(|r| !r.rests()) else {
             return false;
         };
         if r.has_picks() {
@@ -799,7 +871,7 @@ impl App {
         };
         let st = &mut self.assistant;
         let writing = st.says_at(id);
-        let Some(r) = st.replies.get_mut(&id) else {
+        let Some(r) = st.replies.get_mut(&id).filter(|r| !r.rests()) else {
             return false;
         };
         if !writing && r.asking().is_some() {
@@ -851,7 +923,11 @@ impl App {
             self.assistant.replies.insert(id, rest);
         }
         let text = reply.text();
-        Some(Words { text, reply })
+        Some(Words {
+            text,
+            reply,
+            anyway: None,
+        })
     }
 
     /// Whether the session under the cursor can be written to.
@@ -862,7 +938,7 @@ impl App {
             return false;
         }
         let out = st.here().and_then(|id| st.answer_of(id));
-        out.is_none_or(|a| matches!(a.way, Way::Sent { .. }))
+        out.is_none_or(|a| a.way.there())
     }
 }
 
@@ -882,6 +958,48 @@ impl State {
         Some((a.item.id, a.words.text.clone()))
     }
 
+    /// Every answer that is held, oldest first.
+    pub fn held_all(&self) -> Vec<(i64, String)> {
+        let held = self.answered.iter();
+        let held = held.filter(|a| matches!(a.way, Way::Held { .. }));
+        held.map(|a| (a.item.id, a.words.text.clone())).collect()
+    }
+
+    /// The notes: what each is told by, its session, its machine, its words and whether it is lost.
+    pub fn notes_all(&self) -> Vec<(u64, String, String, String, bool)> {
+        let all = self.notes.iter().map(|n| {
+            let on = n.machine.clone().unwrap_or_default();
+            (n.id, n.item.session_id.clone(), on, n.text.clone(), n.lost)
+        });
+        all.collect()
+    }
+
+    /// [`State::forget`]. (`x` refuses while there are words, so no key gets here with them.)
+    pub fn let_go(&mut self, id: i64) {
+        self.forget(id);
+    }
+
+    /// `text` for item `id` was queued on a machine, and its session has moved since.
+    pub fn lose_note(&mut self, id: i64, text: &str) {
+        let item = self.listed(id).expect("a listed item").clone();
+        self.notes.push(super::sends::Note {
+            id: 0,
+            item: Box::new(item),
+            text: text.to_owned(),
+            machine: Some("laptop".into()),
+            at: 0,
+            idle: true,
+            lost: true,
+            hidden: false,
+        });
+    }
+
+    /// The session that item `id` of the view's own stands for.
+    pub fn session_of_say(&self, id: i64) -> &str {
+        let mut all = self.says.iter();
+        all.find(|(_, say)| **say == id).map_or("", |(sid, _)| sid)
+    }
+
     /// Everything of the owner's that is somewhere: given, held, on its way or back from it.
     pub fn every_word(&self) -> String {
         let mut out: Vec<String> = Vec::new();
@@ -890,6 +1008,7 @@ impl State {
         }
         out.extend(self.answered.iter().map(|a| a.words.text.clone()));
         out.extend(self.returned.values().map(|r| r.words.text.clone()));
+        out.extend(self.notes.iter().map(|n| n.text.clone()));
         out.join("\n")
     }
 }

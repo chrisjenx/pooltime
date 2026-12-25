@@ -288,8 +288,6 @@ fn a_double_enter_on_the_line_only_starts() {
     assert_eq!(key_at(&mut a, KeyCode::Enter, soon), Action::None);
     assert_eq!(a.assistant.reply_text(), kept, "still here, not held");
     key_at(&mut a, KeyCode::Enter, t + Duration::from_secs(4));
-    assert!(a.assistant.confirming(), "as it always asks");
-    ch(&mut a, 'y');
     assert_eq!(held_out(&mut a), [answer(1, &kept)]);
 }
 

@@ -15,7 +15,7 @@ fn merge_and_lid() -> Value {
         "summary": "The lid is drawn.", "needs": "Settle both.", "topic": "Merge and lid",
         "recommend_action": "none",
         "parts": [
-            {"label": "Merge #12", "ask": "Merge #12 now?",
+            {"label": "Merge #12", "ask": "Merge PR #12 now?",
              "options": ["Yes, merge it", "Not yet"], "pick": 0, "basis": "rule"},
             {"label": "Lid colour", "ask": "Which colour for the lid?",
              "options": ["Orange", "Red"]}
@@ -28,11 +28,16 @@ fn foot(a: &App, w: u16) -> String {
     lines_of(a, w, 24).last().unwrap().trim().to_owned()
 }
 
-/// Both answered, and its y/n asked.
+/// Both answered and refused by the server, and "Send anyway?" asked.
 fn at_yn() -> App {
     let mut a = paged(home(vec![merge_and_lid(), ask(2, "two", "B?")]));
     later(&mut a, KeyCode::Tab);
     later(&mut a, KeyCode::Char('1'));
+    let text = a.assistant.reply_text();
+    later(&mut a, KeyCode::Enter);
+    held_out(&mut a);
+    a.assistant_conflict(1, text, "the session has moved on".into(), Instant::now());
+    press(&mut a, KeyCode::Up);
     later(&mut a, KeyCode::Enter);
     assert!(a.assistant.confirming());
     a
@@ -127,7 +132,7 @@ fn the_narrow_footer_keeps_the_keys_that_answer() {
     later(&mut held, KeyCode::Char('2'));
     assert_eq!(
         held.assistant_footer(80),
-        "enter send · 1-2 pick another · space write · u take back · ← back · ?"
+        "enter send · 1-2 pick another · u take back: \"West\" · 5s · ← back · ?"
     );
     let mut a = paged(home(vec![merge_and_lid(), ask(2, "two", "B?")]));
     ch(&mut a, ' ');
@@ -321,7 +326,7 @@ fn small_words_say_what_the_key_does() {
     assert!(row.ends_with(" · u undo"), "{row}");
     assert!(row.contains("sends in"), "{row}");
     // `tab` where there is nothing to agree with names the numbers that work.
-    let mut one = ask(1, "one", "Merge #12 now?");
+    let mut one = ask(1, "one", "Merge PR #12 now?");
     one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
     let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
     later(&mut a, KeyCode::Tab);

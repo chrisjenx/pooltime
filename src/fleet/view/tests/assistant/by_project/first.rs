@@ -240,7 +240,11 @@ fn a_tick_left_halfway_is_there_on_coming_back() {
     press(&mut a, KeyCode::Left);
     assert!(held_out(&mut a).is_empty());
     press(&mut a, KeyCode::Enter);
-    press(&mut a, KeyCode::Up);
+    // The page came to it by itself: it waits for a key of the owner's.
+    assert!(!ticked(&a), "{}", screen(&a, 120, 40));
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.held_text().is_none());
+    later(&mut a, KeyCode::Tab);
     assert!(ticked(&a), "{}", screen(&a, 120, 40));
     // Not given: quitting sends nothing, and has nothing of the owner's to tell of.
     assert!(a.assistant_flush(Instant::now()).is_empty());
@@ -327,14 +331,7 @@ fn once_asked_the_row_is_grey_in_its_place_and_counted_apart() {
 
 #[test]
 fn no_answer_is_marked_while_asking_is_the_suggestion() {
-    let marks = [
-        "My guess",
-        "I'd say",
-        "← my guess",
-        "Why  ",
-        "y/n first",
-        "1 guess",
-    ];
+    let marks = ["My guess", "I'd say", "← my guess", "Why  ", "1 guess"];
     for (state, text, guess) in [
         ("offered", ASK, false),
         ("waiting", "Asked      for a picture, 3m ago", false),
@@ -466,8 +463,6 @@ fn several_questions_are_asked_about_once_or_answered_one_by_one() {
     assert!(status(&a).starts_with("you have an answer here: esc clears it"));
     later(&mut a, KeyCode::Char('1'));
     later(&mut a, KeyCode::Char('1'));
-    later(&mut a, KeyCode::Enter);
-    assert!(a.assistant.confirming(), "a risky answer still asks");
     // None of them was a guess of the assistant's that the owner could see.
     assert!(
         !screen(&a, 120, 40).contains("guess"),

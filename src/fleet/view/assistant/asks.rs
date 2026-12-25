@@ -1,131 +1,122 @@
-//! The question before an answer goes out that the owner must agree to once more: what sending it
-//! does, by the words of the answer and of what it answers, never by the judge's. An act is named as
-//! done ("merges #12") only for a plain yes to a question that asks to do it or an answer that says
-//! only that; anything else that names one says "mentions a merge".
+//! What sending a ticked answer does, said before it goes: by the words of the answer and of what it
+//! answers, never by the judge's. An act is named as done ("merges #12") only for a plain yes to a
+//! question that asks to do it or an answer that says only that; anything else that names one says
+//! "mentions a merge". A decision that is marked with a risk says that too, whatever the answer is:
+//! nothing here ever says that something does not happen.
 
-use super::home::clip;
+use unicode_width::UnicodeWidthStr;
+
 use super::one_line;
 use crate::fleet::guess::{self, act, words_at, CANT_UNDO};
 use crate::fleet::server::assistant::act::first_word;
 use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
+use crate::fleet::view::model::truncate;
 
-/// What is said before `y`.
+/// One thing sending an answer does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Act {
+    pub text: String,
+    /// It does it for sure; else it only comes up ("mentions a merge").
+    pub sure: bool,
+    /// It can't be undone. A merge and a sign-off are said as they are.
+    pub lasts: bool,
+}
+
+/// What sending the ticked answers does, said under them and on the held row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Asks {
-    /// Why the server refused it before, when it is sent all the same.
-    pub refused: Option<String>,
-    /// Whose or what kind of decision it is ("your product call").
-    pub call: Option<String>,
-    /// What it does can't be undone.
-    pub for_good: bool,
-    /// What it does, the first the one that counts most.
-    pub acts: Vec<String>,
-    /// What `y` does besides sending, when that is one thing.
-    pub verb: Option<&'static str>,
-    /// How many of the answers are the assistant's guess.
-    pub guesses: usize,
+    /// What the decision is marked with ("deletes data"), where no act that is named is that one:
+    /// true whatever the answer is.
+    pub marks: Vec<String>,
+    /// What it does, in the order it is said: what can't be undone last.
+    pub acts: Vec<Act>,
 }
 
-/// What is sent: a reply, or this many answers.
-pub(super) enum Sends<'a> {
-    Reply(&'a str),
-    Answers(usize),
-}
+const LASTS: &str = "can't be undone";
+
+/// The least of a name that still tells it, and the most of one that is said.
+pub(super) const NAME_MIN: usize = 8;
+pub(super) const NAME_MOST: usize = 40;
 
 impl Asks {
-    /// The question in `room` characters. What it does is the last to give way.
-    pub(super) fn line(&self, sends: &Sends, room: usize) -> String {
-        let guess = match (self.guesses, sends) {
-            (0, _) => None,
-            (_, Sends::Reply(_)) => Some("my guess".to_owned()),
-            (1, _) => Some("1 guess of mine".to_owned()),
-            (n, _) => Some(format!("{n} guesses of mine")),
-        };
-        let cut = |max: usize| {
-            self.acts.first().map(|a| match self.acts.len() {
-                1 => title_cut(a, max),
-                n => format!("{} +{} more", title_cut(a, max), n - 1),
-            })
-        };
-        let first = cut(usize::MAX);
-        let all = (!self.acts.is_empty()).then(|| self.acts.join(", "));
-        let lead = |refused: bool,
-                    call: bool,
-                    good: bool,
-                    acts: &Option<String>,
-                    guess: &Option<String>| {
-            let mut out: Vec<String> = Vec::new();
-            out.extend(self.refused.clone().filter(|_| refused));
-            // With nothing else to say, whose call it is.
-            let only = acts.is_none() && self.refused.is_none() && !self.for_good;
-            out.extend(self.call.clone().filter(|_| call || only));
-            let good = self.for_good && (good || acts.is_none());
-            out.extend(good.then(|| "can't be undone".to_owned()));
-            out.extend(acts.clone());
-            out.extend(guess.clone());
-            out.join(", ")
-        };
-        // The act stays on the key at every size.
-        let keys = |long: bool| match self.verb {
-            Some(v) if long => format!("? y {v} and send · n cancel"),
-            Some(v) => format!("? y {v} · n cancel"),
-            None => "? y send · n cancel".to_owned(),
-        };
-        let n = |s: &str| s.chars().count();
-        let fits = |lead: String, keys: String| {
-            let what = match sends {
-                Sends::Answers(n) => format!(": send these {n} answers"),
-                Sends::Reply(r) => {
-                    let words = one_line(r);
-                    let left = room.saturating_sub(n(&lead) + n(&keys) + n(": send \"\""));
-                    if left < n(&words).min(12) {
-                        return None;
-                    }
-                    format!(": send \"{}\"", clip(&words, left))
-                }
+    /// What it does, a piece each, with whether it is amber: sure, or never to be undone. Names in
+    /// quotes have `max` characters at most. `short`: the mark in its short form.
+    pub(super) fn pieces(&self, max: usize, short: bool) -> Vec<(String, bool)> {
+        // The warning covers all that follows it.
+        let first = self.acts.iter().position(|a| a.lasts);
+        let piece = |(n, a): (usize, &Act)| {
+            let text = name_cut(&a.text, max);
+            let text = match first == Some(n) {
+                true => format!("{LASTS}: {text}"),
+                false => text,
             };
-            let line = format!("{lead}{what}{keys}");
-            (n(&line) <= room).then_some(line)
+            (text, a.sure || a.lasts)
         };
-        let steps = [
-            (lead(true, true, true, &all, &guess), true),
-            (lead(true, false, true, &all, &guess), true),
-            (lead(true, false, true, &all, &guess), false),
-            (lead(false, false, true, &all, &guess), false),
-            (lead(false, false, true, &all, &None), false),
-        ];
-        // The title is cut before "can't be undone" goes.
-        let shorter = (TITLE_MIN..40).rev();
-        let shorter = shorter.map(|max| (lead(false, false, true, &cut(max), &None), false));
-        let last = [
-            (lead(false, false, false, &all, &None), false),
-            (lead(false, false, false, &first, &None), false),
-        ];
-        for (lead, long) in steps.into_iter().chain(shorter).chain(last) {
-            if let Some(line) = fits(lead, keys(long)) {
-                return line;
-            }
+        let mut out: Vec<(String, bool)> = self.acts.iter().enumerate().map(piece).collect();
+        if let Some(mark) = self.mark(short) {
+            out.insert(first.unwrap_or(out.len()), (mark, true));
         }
-        // Not even what is sent has room: it is on the lines above.
-        let lead = lead(false, false, false, &cut(TITLE_MIN), &None);
-        for keys in [keys(false), "? y · n".to_owned()] {
-            if n(&lead) + n(&keys) <= room {
-                return format!("{lead}{keys}");
+        out
+    }
+
+    /// What the decision is marked with, as it is said.
+    fn mark(&self, short: bool) -> Option<String> {
+        let first = self.marks.first()?;
+        Some(match short {
+            true => format!("{first}?"),
+            false if self.acts.is_empty() => {
+                format!("this decision is marked \"{}\"", self.marks.join(", "))
             }
+            false => format!("marked \"{}\"", self.marks.join(", ")),
+        })
+    }
+
+    /// The same where there is room for one act: the weightiest, how many more there are, and the
+    /// mark. `warns`: with that it can't be undone.
+    pub(super) fn weightiest(&self, max: usize, warns: bool) -> Vec<(String, bool)> {
+        let at = self.acts.iter().position(|a| a.lasts).unwrap_or(0);
+        let mut act = self.acts.get(at).cloned();
+        if let Some(a) = act.as_mut().filter(|_| !warns) {
+            a.lasts = false;
         }
-        lead
+        let mut one = Asks {
+            marks: self.marks.clone(),
+            acts: act.into_iter().collect(),
+        }
+        .pieces(max, true);
+        if let (Some((text, _)), true) = (one.last_mut(), self.acts.len() > 1) {
+            text.push_str(&format!(" +{}", self.acts.len() - 1));
+        }
+        one
+    }
+
+    /// The same in a footer.
+    pub(super) fn briefly(&self, max: usize) -> Option<String> {
+        let sure = || self.acts.iter().find(|a| a.sure);
+        let act = self.acts.iter().find(|a| a.lasts).or_else(sure);
+        let act = act.map(|a| name_cut(&a.text, max));
+        let all: Vec<String> = act.into_iter().chain(self.mark(true)).collect();
+        (!all.is_empty()).then(|| all.join(", "))
     }
 }
 
-/// The least of a title that still tells it.
-const TITLE_MIN: usize = 8;
+/// `text` in at most `max` columns of the screen.
+pub(super) fn cut_cols(text: &str, max: usize) -> String {
+    if text.width() <= max {
+        return text.to_owned();
+    }
+    let cut = (0..=max).rev().map(|n| truncate(text, n));
+    cut.into_iter()
+        .find(|t| t.width() <= max)
+        .unwrap_or_default()
+}
 
-/// `act` with the title it quotes in at most `max` characters.
-fn title_cut(act: &str, max: usize) -> String {
+/// `act` with the name it quotes in at most `max` columns.
+pub(super) fn name_cut(act: &str, max: usize) -> String {
     match (act.find('"'), act.rfind('"')) {
         (Some(from), Some(to)) if from < to => {
-            let title = clip(&act[from + 1..to], max);
-            format!("{}{title}{}", &act[..=from], &act[to..])
+            let name = cut_cols(&act[from + 1..to], max);
+            format!("{}{name}{}", &act[..=from], &act[to..])
         }
         _ => act.to_owned(),
     }
@@ -136,83 +127,161 @@ pub(super) struct Unit<'a> {
     pub label: &'a str,
     pub asked: Vec<&'a str>,
     pub reply: &'a str,
+    /// The session's pull requests, and whether each is open.
+    pub prs: &'a [(u64, bool)],
 }
 
-/// What sending `units` does or names, in code's words.
-#[derive(Default)]
-pub(super) struct Named {
-    /// What it does for sure, then what only comes up ("mentions a merge").
-    pub acts: Vec<String>,
-    /// What `y` does besides sending: the one thing it does, with nothing unclear beside it.
-    pub verb: Option<&'static str>,
-    /// Something it does for sure can't be undone. A merge and a sign-off are said as they are.
-    pub for_good: bool,
-    /// Only a sign-off.
-    pub signs: bool,
-}
-
-/// `soft`: also the words of the keyword screen that can be taken back, where nothing else is
-/// named.
-pub(super) fn named(units: &[Unit], soft: bool) -> Named {
-    let mut found: Vec<(&'static str, String, bool)> = Vec::new();
+/// What sending `units` does or names, in code's words, each with its word. A word that can be taken
+/// back and only comes up is said only where nothing else is.
+fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
+    let mut found: Vec<(&'static str, Act)> = Vec::new();
     for u in units {
-        for word in [u.reply]
-            .iter()
-            .chain(&u.asked)
-            .flat_map(|t| acts(t))
-            .collect::<Vec<_>>()
-        {
-            // A plain no to a question that asks for it: there is nothing to say.
-            if guess::declines(u.reply)
-                && does(
-                    &Unit {
-                        reply: "Yes",
-                        asked: u.asked.clone(),
-                        ..*u
-                    },
-                    word,
-                )
-            {
-                continue;
-            }
+        let asked = u.asked.iter().flat_map(|t| acts(t));
+        for word in acts(u.reply).into_iter().chain(asked).collect::<Vec<_>>() {
             let sure = does(u, word);
             let text = if sure {
                 said(u, word)
+            } else if word == PUSHES {
+                // As often a thing that is talked of: "push notifications".
+                continue;
             } else {
                 format!("mentions {}", mention(word))
             };
-            if !found.iter().any(|(_, t, _)| *t == text) {
-                found.push((word, text, sure));
+            if !found.iter().any(|(_, a)| a.text == text) {
+                let lasts = sure && lasting(word) && !["merge", SIGNS].contains(&word);
+                found.push((word, Act { text, sure, lasts }));
             }
         }
     }
-    let any = found.iter().any(|(w, ..)| lasting(w));
-    found.retain(|(w, ..)| if any { lasting(w) } else { soft });
-    found.sort_by_key(|(.., sure)| !sure);
-    let verb = match found[..] {
-        [(w, _, true)] => verb(w),
-        _ => None,
-    };
-    let for_good = |w: &str| lasting(w) && !["merge", SIGNS].contains(&w);
-    if let [(w, text, true)] = &mut found[..] {
-        let of = units.iter().find(|u| does(u, w)).map(|u| u.label.trim());
-        let of = of.filter(|l| !l.is_empty() && !by_number(w));
-        if let Some(label) = of.filter(|_| verb.is_some() && for_good(w)) {
-            // The key has the verb.
-            *text = format!("\"{label}\"");
-        }
+    // What is sent for sure needs no mention.
+    if found
+        .iter()
+        .any(|(w, a)| a.sure && mention(w) == "a message")
+    {
+        found.retain(|(w, a)| a.sure || mention(w) != "a message");
     }
-    Named {
-        verb,
-        for_good: found.iter().any(|(w, _, sure)| *sure && for_good(w)),
-        signs: !found.is_empty() && found.iter().all(|(w, ..)| *w == SIGNS),
-        acts: found.into_iter().map(|(_, t, _)| t).collect(),
+    let weighs = |w: &str, a: &Act| lasting(w) || a.sure || w == "drop";
+    if found.iter().any(|(w, a)| weighs(w, a)) {
+        found.retain(|(w, a)| weighs(w, a));
+    }
+    found.sort_by_key(|(_, a)| (a.lasts, !a.sure));
+    found
+}
+
+/// What sending the answers `units` does, when that is worth a word: it, or what is asked, names an
+/// act, a sign-off or a word of the keyword screen, or the decision is marked. `around`: every other
+/// wording of what is asked. `held_for`: the word a judge held it for. `mark`: the risk the judge
+/// marked the decision with ("deletes data"), said unless the decision is `alone` in asking one thing
+/// and the answer does that same act and no more.
+/// `for_good`: the judge says that it can't be undone, which is a mark too where no act is named.
+pub(super) fn asks(
+    units: &[Unit],
+    around: Vec<&str>,
+    held_for: Option<&str>,
+    for_good: bool,
+    (mark, alone): (Option<&str>, bool),
+) -> Option<Asks> {
+    if units.is_empty() {
+        return None;
+    }
+    let texts = (units.iter()).flat_map(|u| u.asked.iter().chain([&u.reply]));
+    let word = (texts.chain(&around).copied())
+        .chain(held_for)
+        .find_map(|t| guess::hit(&no_nouns(t)));
+    let mut acts = named(units);
+    if acts.is_empty() {
+        acts = named(&[Unit {
+            label: "",
+            asked: around,
+            reply: "",
+            prs: &[],
+        }]);
+    }
+    if let Some(w) = word.filter(|_| acts.is_empty()) {
+        let text = format!("mentions {}", mention(w));
+        let (sure, lasts) = (false, false);
+        acts.push((w, Act { text, sure, lasts }));
+    }
+    let alone = alone && !units.iter().any(joins);
+    let mark = mark.filter(|m| !(alone && acts.iter().any(|(w, a)| a.sure && is_same(w, m))));
+    if let Some(mark) = mark {
+        // That it only comes up is said by the mark.
+        acts.retain(|(w, a)| a.sure || !is_same(w, mark));
+    }
+    let for_good = for_good && acts.is_empty();
+    let marks = mark.into_iter().chain(for_good.then_some(LASTS));
+    let marks: Vec<String> = marks.map(str::to_owned).collect();
+    let acts: Vec<Act> = acts.into_iter().map(|(_, a)| a).collect();
+    (!marks.is_empty() || !acts.is_empty()).then_some(Asks { marks, acts })
+}
+
+/// What sending `reply` to `question` does, of which only its words are known: the acts those name,
+/// not what only the reply does ("Merge it" to a question about something else).
+pub(super) fn of_question(question: &str, reply: &str, prs: &[(u64, bool)]) -> Vec<Act> {
+    let unit = |reply| Unit {
+        label: "",
+        asked: vec![question],
+        reply,
+        prs,
+    };
+    let own = acts(question);
+    let does = named(&[unit(reply)]);
+    does.into_iter()
+        .filter(|(w, _)| own.contains(w))
+        .map(|(_, a)| a)
+        .collect()
+}
+
+/// Whether what is asked may be about more than one thing: then an act that is named may not be the
+/// one the decision is marked for.
+fn joins(u: &Unit) -> bool {
+    const JOINS: &[&str] = &[
+        "and", "or", "let", "also", "plus", "then", "with", "too", "but", "both", "while",
+    ];
+    // More after the end of a sentence.
+    let sentences = |t: &str| {
+        let ends = t.match_indices(['.', '?', '!', '…']);
+        let mut after = ends.map(|(at, c)| &t[at + c.len()..]);
+        after.any(|t| t.starts_with(char::is_whitespace) && t.contains(char::is_alphanumeric))
+    };
+    let more = |t: &&str| {
+        t.contains([
+            ',', ';', ':', '&', '+', '/', '(', ')', '[', ']', '{', '}', '–', '—',
+        ]) || t.contains(" - ")
+            || t.contains("--")
+            || t.trim().contains('\n')
+            || sentences(t)
+            || words_at(t).iter().any(|(_, w)| JOINS.contains(&w.as_str()))
+    };
+    // "Yes, delete them" is one thing.
+    let reply = words_at(u.reply);
+    u.asked.iter().any(more) || reply.iter().any(|(_, w)| JOINS.contains(&w.as_str()))
+}
+
+/// Whether doing `word` is the very act that `mark` names.
+fn is_same(word: &str, mark: &str) -> bool {
+    match mark {
+        "deletes data" => {
+            let word = word.split(' ').next().unwrap_or(word);
+            let all = ["delete", "purge", "wipe", "erase", "destroy", "rm", "drop"];
+            all.contains(&word) || [TRUNCATES, "clear"].contains(&word)
+        }
+        "spends money" => does_it(word) == mark || matches!(word, "refund" | "subscribe"),
+        "goes public" => word == "publish" || [mark, "goes live"].contains(&does_it(word)),
+        "contacts someone" => ["sends a message", "goes to a client"].contains(&does_it(word)),
+        "risky deploy" => word == "deploy",
+        "secrets" => does_it(word) == "uses a secret",
+        _ => false,
     }
 }
 
 /// How `word` is named where it only comes up.
-pub(super) fn mention(word: &str) -> &'static str {
+fn mention(word: &str) -> &'static str {
     match word {
+        TRUNCATES => "a truncate",
+        CLEARS => "clearing it out",
+        SENDS => "a message",
+        CLIENT => "a client",
         "email" | "message" | "slack" | "tweet" | "post" => "a message",
         "invoice" | "price" => "money",
         "delete" => "a delete",
@@ -223,60 +292,192 @@ pub(super) fn mention(word: &str) -> &'static str {
 /// The pseudo-word of a sign-off, as [`guess::hit`] gives it.
 const SIGNS: &str = "sign off";
 
-fn lasting(word: &str) -> bool {
-    word == SIGNS || !KEYWORD_SCREEN.contains(&word) || CANT_UNDO.contains(&word)
+const TRUNCATES: &str = "truncate";
+const CLEARS: &str = "clear out";
+const SENDS: &str = "send to";
+const PUSHES: &str = "push";
+/// The pseudo-word of a message to one, as [`guess::all_acts`] gives it.
+const CLIENT: &str = "send to a client";
+
+/// Acts that are only named here (they bar no suggestion): the verbs, and what one of them is done to
+/// where the verb alone may mean anything.
+const MORE: &[(&str, &[&str], &[&str])] = &[
+    (TRUNCATES, &["truncate"], &[]),
+    (CLEARS, &["clear"], &["out"]),
+    // The verbs that say it for sure ([`sends_to`]), and "send" with one of these.
+    (SENDS, &["send", "post", "reply", "notify", "tell"], &[]),
+    (PUSHES, &["push"], &[]),
+];
+
+/// Whom a message goes to, those who are clients, and what it is called.
+const PEOPLE: &[&str] = &[
+    "people",
+    "everyone",
+    "subscriber",
+    "subscribers",
+    "user",
+    "users",
+    "customer",
+    "customers",
+    "client",
+    "clients",
+];
+const CLIENTS: &[&str] = &["customer", "customers", "client", "clients"];
+const MAIL: &[&str] = &[
+    "message",
+    "messages",
+    "mail",
+    "email",
+    "emails",
+    "newsletter",
+    "invite",
+    "invites",
+    "announcement",
+];
+
+/// Whether `text` says that a message goes to `whom`: "email the users", "reply to the customer",
+/// "send the invite to all 1,200 people". Not "send the users to the new page", nor "tell me which
+/// users".
+fn sends_to(text: &str, whom: &[&str]) -> bool {
+    const THE: &[&str] = &[
+        "the", "a", "an", "all", "our", "my", "your", "their", "these", "those", "every", "each",
+        "of",
+    ];
+    const AFTER: &[&str] = &[
+        "on", "in", "now", "today", "tonight", "tomorrow", "about", "that", "who", "when", "once",
+        "first", "please",
+    ];
+    let words = words_at(text);
+    let at = |n: Option<usize>| n.map_or("", |n| words[n].1.as_str());
+    let number = |w: &str| w.chars().all(|c| c.is_ascii_digit());
+    (0..words.len()).any(|n| {
+        let rest = text[words[n].0.end..].trim_start();
+        let ends = !rest.starts_with(char::is_alphanumeric);
+        // Not "the users table".
+        if !whom.contains(&at(Some(n))) || !(ends || AFTER.contains(&at(Some(n + 1)))) {
+            return false;
+        }
+        let told = (0..n).rev().find(|k| {
+            let w = at(Some(*k));
+            !THE.contains(&w) && !number(w)
+        });
+        let before = |n: Option<usize>| n.and_then(|n| n.checked_sub(1));
+        match at(told) {
+            // Not "the email users".
+            "email" | "notify" | "tell" => !THE.contains(&at(before(told))),
+            "to" if at(before(told)) == "reply" => true,
+            "to" => {
+                let mail = before(told);
+                let sent = (0..mail.unwrap_or(0)).any(|k| matches!(at(Some(k)), "send" | "post"));
+                sent && MAIL.contains(&at(mail))
+            }
+            _ => false,
+        }
+    })
 }
 
-/// What `y` does besides sending.
-fn verb(word: &str) -> Option<&'static str> {
-    Some(match word {
-        "merge" => "merge",
-        "release" => "release",
-        "deploy" => "deploy",
-        "publish" => "publish",
-        "delete" | "rm -rf" | "rm -fr" | "rm -r" => "delete",
-        "purge" => "purge",
-        "migrate" => "migrate",
-        "force-push" | "force push" | "push --force" | "push -f" => "force-push",
-        "push to main" => "push",
-        "reset --hard" => "reset",
-        "wipe" | "erase" => "wipe",
-        "overwrite" => "overwrite",
-        "revoke" => "revoke",
-        "go live" | "goes live" | "going live" | "went live" | "to production" => "go live",
-        "roll out" | "rollout" => "roll out",
-        "destroy" => "destroy",
-        "land" => "land",
-        "reset" => "reset",
-        "turn off" => "turn off",
-        "remove" => "remove",
-        "refund" => "refund",
-        "pay" | "buy" | "purchase" => "pay",
-        "submit" => "submit",
-        "subscribe" => "subscribe",
-        "drop table" | "drop the table" | "drop database" | "drop the database" => "drop",
-        SIGNS => "sign off",
-        // "cancel" is what `n` does; the rest only send.
-        _ => return None,
-    })
+/// `text` without the nouns that hold the word of an act: "the buyers", "the post".
+fn no_nouns(text: &str) -> String {
+    const THE: &[&str] = &[
+        "the", "a", "an", "this", "that", "these", "those", "our", "my", "your", "each", "every",
+        "blog", "new", "next", "last", "old", "draft",
+    ];
+    let mut out = text.to_owned();
+    let mut last = String::new();
+    for (at, w) in words_at(text) {
+        let before = std::mem::replace(&mut last, w.clone());
+        let post = matches!(w.as_str(), "post" | "posts") && THE.contains(&before.as_str());
+        let w = w.trim_end_matches("'s").trim_end_matches("’s");
+        if matches!(
+            w,
+            "buyer" | "buyers" | "payer" | "payers" | "poster" | "posters"
+        ) || post
+        {
+            let blank = " ".repeat(at.len());
+            out.replace_range(at, &blank);
+        }
+    }
+    out
+}
+
+/// The words `word` is told with where it is a verb.
+fn verbs(word: &'static str) -> Vec<&'static str> {
+    match MORE.iter().find(|(w, ..)| *w == word) {
+        Some((_, verbs, _)) => verbs.to_vec(),
+        None => guess::verbs(word),
+    }
+}
+
+/// What `word` is done to, as an answer that says no more than to do it may have it.
+fn things(word: &str) -> Vec<&'static str> {
+    match word {
+        TRUNCATES => vec!["table", "tables", "rows", "log", "logs", "data"],
+        SENDS => PEOPLE.to_vec(),
+        PUSHES => vec!["branch", "commit", "commits", "changes"],
+        _ => match MORE.iter().find(|(w, ..)| *w == word) {
+            Some((.., things)) => things.to_vec(),
+            None => guess::things(word),
+        },
+    }
+}
+
+/// What doing `word` is.
+fn does_it(word: &str) -> &'static str {
+    match word {
+        TRUNCATES => "truncates it",
+        CLEARS => "clears it out",
+        SENDS => "sends a message",
+        PUSHES => "pushes",
+        _ => act(word).does,
+    }
+}
+
+fn lasting(word: &str) -> bool {
+    if MORE.iter().any(|(w, ..)| *w == word) {
+        return matches!(word, TRUNCATES | CLEARS);
+    }
+    word == SIGNS || !KEYWORD_SCREEN.contains(&word) || CANT_UNDO.contains(&word)
 }
 
 /// Every act `text` names, by its word: those that can't be taken back, a sign-off, and those of
 /// the keyword screen.
 fn acts(text: &str) -> Vec<&'static str> {
+    let text = &no_nouns(text);
     let mut out: Vec<&'static str> = guess::all_acts(text);
     if guess::signs_off(text) {
         out.push(SIGNS);
     }
     let soft = KEYWORD_SCREEN.iter().filter(|w| !CANT_UNDO.contains(w));
     out.extend(soft.filter(|w| first_word(text, &[**w]).is_some()));
+    let more = MORE.iter().filter(|(_, verbs, things)| {
+        let to = things.is_empty() || first_word(text, things).is_some();
+        to && first_word(text, verbs).is_some()
+    });
+    for (w, ..) in more {
+        // Said better already: a push to main, a message to a client.
+        let said = match *w {
+            PUSHES => out.iter().any(|w| w.contains("push")),
+            // To tell is as often no message: "Tell me which users".
+            SENDS => {
+                let of = [PEOPLE, MAIL].concat();
+                let send = first_word(text, &["send"]).is_some();
+                let sends = send && first_word(text, &of).is_some();
+                let said = |w: &&str| mention(w) == "a message" || *w == CLIENT;
+                !(sends || sends_to(text, PEOPLE)) || out.iter().any(said)
+            }
+            _ => false,
+        };
+        if !said {
+            out.push(w);
+        }
+    }
     out
 }
 
 /// `text` from its word `n` on, when that is `word` as one tells someone to do it: what follows it.
 fn after_verb<'a>(text: &'a str, n: usize, word: &'static str) -> Option<&'a str> {
     let text = &text[words_at(text).get(n)?.0.start..];
-    guess::verbs(word).into_iter().find_map(|v| {
+    verbs(word).into_iter().find_map(|v| {
         let rest = text.get(v.len()..)?;
         let ends = !rest.starts_with(char::is_alphanumeric);
         (ends && text[..v.len()].eq_ignore_ascii_case(v)).then_some(rest)
@@ -293,8 +494,10 @@ fn told<'a>(reply: &'a str, word: &'static str) -> Option<&'a str> {
         n += 2;
     }
     let rest = after_verb(reply, n, word)?;
-    let things = guess::things(word);
-    let filler = |w: &str| w == "them" || w == "pr" || things.contains(&w);
+    let things = things(word);
+    let more = MORE.iter().any(|(w, ..)| *w == word);
+    let small = |w: &str| more && matches!(w, "the" | "to" | "a" | "all");
+    let filler = |w: &str| w == "them" || w == "pr" || things.contains(&w) || small(w);
     let more: Vec<&str> = rest
         .split_whitespace()
         .filter(|w| {
@@ -327,6 +530,17 @@ fn does(u: &Unit, word: &'static str) -> bool {
         };
         clear && (word == SIGNS || (0..words.len()).any(told)) && acts(s).contains(&word)
     };
+    let to = |whom| {
+        let mut all = u.asked.iter().chain([&u.reply]);
+        all.any(|t| sends_to(t, whom))
+    };
+    match word {
+        SENDS if !to(PEOPLE) => return false,
+        CLIENT if !to(CLIENTS) => return false,
+        // Anywhere else it may be no message to anyone: "Post it on the wall?"
+        "message" | "slack" | "tweet" | "post" => return false,
+        _ => {}
+    }
     told(u.reply, word).is_some() || (guess::bare_yes(u.reply) && u.asked.iter().any(asks_to))
 }
 
@@ -338,21 +552,19 @@ fn by_number(word: &str) -> bool {
 /// What the answer does, and to what: a pull request by its number, else what the question is
 /// called.
 fn said(u: &Unit, word: &'static str) -> String {
-    let does = act(word).does;
+    let does = does_it(word);
     if by_number(word) {
         // The question's, where the answer has none.
-        let own = numbers([u.reply]);
-        let all = if own.is_empty() {
-            numbers(u.asked.iter().copied())
-        } else {
-            own
+        let all = match u.reply.contains('#') {
+            true => numbers([u.reply], u.prs),
+            false => numbers(u.asked.iter().copied(), u.prs),
         };
         return match all[..] {
             [n] => format!("{does} #{n}"),
             _ => does.to_owned(),
         };
     }
-    let label = u.label.trim();
+    let label = one_line(u.label);
     if label.is_empty() {
         return does.to_owned();
     }
@@ -370,15 +582,31 @@ fn said(u: &Unit, word: &'static str) -> String {
     }
 }
 
-/// The pull requests in `texts`, each once.
-fn numbers<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut out: Vec<&str> = Vec::new();
+/// The pull requests in `texts`, each once: an open one of the session's (`prs`), or a number that
+/// is written "PR #12" and not known to be closed. Any other may be an issue's. One that goes on
+/// from such a number ("PR #12 and #13") counts too, so that not the first alone is named.
+fn numbers<'a>(texts: impl IntoIterator<Item = &'a str>, prs: &[(u64, bool)]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
     for t in texts {
-        for part in t.split('#').skip(1) {
-            let end = part.find(|c: char| !c.is_ascii_digit());
-            let n = &part[..end.unwrap_or(part.len())];
-            if !n.is_empty() && !out.contains(&n) {
-                out.push(n);
+        let mut last = None;
+        for (at, _) in t.match_indices('#') {
+            let digits = t[at + 1..].chars().take_while(char::is_ascii_digit).count();
+            let Ok(n) = t[at + 1..at + 1 + digits].parse::<u64>() else {
+                continue;
+            };
+            let before = t[..at].trim_end_matches(' ');
+            let word = before.rsplit(|c: char| !c.is_alphanumeric()).next();
+            let written = word.is_some_and(|w| w.eq_ignore_ascii_case("pr"));
+            let goes_on = last.is_some_and(|end: usize| {
+                let between = t[end..at].trim_matches([' ', ',']);
+                matches!(between, "" | "and" | "&" | "+" | "or")
+            });
+            let open = prs.iter().find(|(of, _)| *of == n).map(|(_, open)| *open);
+            if open.unwrap_or(written || goes_on) {
+                last = Some(at + 1 + digits);
+                if !out.contains(&n) {
+                    out.push(n);
+                }
             }
         }
     }
@@ -394,13 +622,18 @@ mod tests {
             label,
             asked: asked.to_vec(),
             reply,
+            prs: &[(12, true), (20, true), (21, true), (30, false)],
         };
-        let n = named(&[unit], true);
-        let good = if n.for_good { "for good: " } else { "" };
-        match n.verb {
-            Some(v) => format!("{good}{} / {v}", n.acts.join(", ")),
-            None => format!("{good}{}", n.acts.join(", ")),
-        }
+        let a = Asks {
+            marks: Vec::new(),
+            acts: named(&[unit]).into_iter().map(|(_, a)| a).collect(),
+        };
+        let all: Vec<String> = a
+            .pieces(NAME_MOST, false)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        all.join(" · ")
     }
 
     #[test]
@@ -410,21 +643,145 @@ mod tests {
             (
                 &["Merge #12", "Merge it now?"][..],
                 "Yes, merge it",
-                "merges #12 / merge",
+                "merges #12",
             ),
-            (&["Merge #12?"], "Yes", "merges #12 / merge"),
-            (&["Merge #12?"], "Go ahead", "merges #12 / merge"),
-            (&["Shall I merge #12?"], "Yes please", "merges #12 / merge"),
-            (&["Is #12 OK to merge?"], "OK", "merges #12 / merge"),
-            (&["Merge #12?"], "Squash and merge", "merges #12 / merge"),
-            (&["What now?"], "Merge it", "merges / merge"),
+            (&["Merge #12?"], "Yes", "merges #12"),
+            (&["Merge #12?"], "Go ahead", "merges #12"),
+            (&["Shall I merge #12?"], "Yes please", "merges #12"),
+            // A number that is not told to be a pull request's may be an issue's.
+            (&["Is #41 OK to merge?"], "OK", "merges"),
+            (&["Is #20 OK to merge?"], "OK", "merges #20"),
+            (
+                &["The fix for issue #398 is ready. Merge it?"],
+                "Merge it",
+                "merges",
+            ),
+            (
+                &["#398 is fixed in PR #41. Merge it?"],
+                "Merge it",
+                "merges #41",
+            ),
+            (&["PR #30 is in. Merge #20?"], "Merge it", "merges #20"),
+            (&["Merge #20 on top of #21?"], "Yes", "merges"),
+            (&["Merge the PRs #12, #13?"], "Yes", "merges"),
+            (&["Merge #12?"], "Merge it (fixes #398)", "mentions a merge"),
+            (&["Merge the #398 fix?"], "Yes", "merges"),
+            (&["Merge #398's fix?"], "Yes", "merges"),
+            (&["Merge #398 fix?"], "Yes", "merges"),
+            (&["Merge the PR #41?"], "Yes", "merges #41"),
+            (&["Merge #41 into main?"], "Yes", "merges"),
+            (&["Merge #398, the fix for coupons?"], "Yes", "merges"),
+            (&["Merge #398 (coupon fix)?"], "Yes", "merges"),
+            (&["Merge #398: coupon fix?"], "Yes", "merges"),
+            // Sent to people, or people sent somewhere.
+            (&["Email the users?"], "Yes", "sends a message"),
+            (&["Shall I notify all customers?"], "Yes", "sends a message"),
+            (&["Tell everyone?"], "Yes", "sends a message"),
+            (
+                &["Send users to the new page?"],
+                "Yes",
+                "mentions a message",
+            ),
+            (
+                &["Send the users table to the archive?"],
+                "Yes",
+                "mentions a message",
+            ),
+            (
+                &["Send everyone back to the old version?"],
+                "Yes",
+                "mentions a message",
+            ),
+            (
+                &["Should we send the subscribers list to the backup?"],
+                "Yes",
+                "mentions a message",
+            ),
+            (
+                &["Send customers to the new page?"],
+                "Yes",
+                "mentions a client",
+            ),
+            (&["Can you tell me how many users we have?"], "Yes", ""),
+            (&["Do the buyers hear it?"], "Yes", ""),
+            // An "or" hides nothing.
+            (
+                &["Delete the old rows and email or call the customers?"],
+                "Yes, email them",
+                "sends a message · mentions a delete · mentions a client",
+            ),
+            (
+                &["Merge #12 and drop the old table?"],
+                "Yes",
+                "merges #12 · mentions a drop",
+            ),
+            (
+                &["Send it to all 1,200 people on the list?"],
+                "Yes",
+                "mentions a message",
+            ),
+            (
+                &["Send the invite to all 1,200 people on the list?"],
+                "Yes",
+                "sends a message",
+            ),
+            (
+                &["Send the newsletter to the customers?"],
+                "Yes",
+                "can't be undone: goes to a client",
+            ),
+            (
+                &["Send the order table to the client folder?"],
+                "Yes",
+                "mentions a client",
+            ),
+            (
+                &["Send the email users to the new page?"],
+                "Yes",
+                "mentions a message",
+            ),
+            (&["Email the report?"], "Yes", "sends a message"),
+            (&["Publish the post?"], "Yes", "can't be undone: publishes"),
+            (&["Post it on the wall?"], "Yes", "mentions a message"),
+            (&["PR, #41. Merge it?"], "Merge it", "merges"),
+            (&["Merge PR (#41)?"], "Yes", "merges"),
+            (&["Merge PR/#41?"], "Yes", "merges"),
+            (&["Merge PR#41?"], "Yes", "merges #41"),
+            (&["Merge PR #41 and #42?"], "Yes", "merges"),
+            (
+                &["Merge #12, or drop the branch?"],
+                "Drop the branch",
+                "mentions a drop · mentions a merge",
+            ),
+            (
+                &["The table"],
+                "Truncate it",
+                "can't be undone: truncates it",
+            ),
+            (
+                &["The old rows"],
+                "Clear them out",
+                "can't be undone: clears it out",
+            ),
+            (
+                &["Long names"],
+                "Truncate long names",
+                "mentions a truncate",
+            ),
+            (&["Ready?"], "Send the newsletter", "mentions a message"),
+            (&["What now?"], "Reply to the customer", "sends a message"),
+            (&["The branch"], "Push it", "pushes"),
+            (&["Push the branch?"], "Yes", "pushes"),
+            (&["Which push sound?"], "The short one", ""),
+            (&["Merge #12?"], "Squash and merge", "merges #12"),
+            (&["What now?"], "Merge it", "merges"),
             (&["Merge #12?"], "Merge the other one", "mentions a merge"),
-            (&["Merge #12?"], "Merge PR #12 now", "merges #12 / merge"),
-            (&["Can I merge #12?"], "Yes", "merges #12 / merge"),
+            (&["Merge #12?"], "Merge PR #12 now", "merges #12"),
+            (&["Can I merge #12?"], "Yes", "merges #12"),
             (
                 &["What now?"],
                 "Delete them",
-                "for good: deletes data / delete",
+                "can't be undone: deletes data",
             ),
             // The verb with more after it may be anything.
             (&["Merge #12?"], "Merge later", "mentions a merge"),
@@ -460,19 +817,20 @@ mod tests {
                 "Yes",
                 "mentions a delete",
             ),
-            (&["Want me to merge #12?"], "Yes", "merges #12 / merge"),
-            // A plain no to a question about it leaves nothing to say.
-            (&["Merge #12?"], "No", ""),
-            (&["Merge #12?"], "Merge #13", "merges #13 / merge"),
-            (&["Merge #12 and #13?"], "Yes", "merges / merge"),
+            (&["Want me to merge #12?"], "Yes", "merges #12"),
+            // Nor does a no say that it does not happen.
+            (&["Merge #12?"], "No", "mentions a merge"),
+            (&["Merge #12?"], "Merge #13", "merges"),
+            (&["Merge #12?"], "Merge #20", "merges #20"),
+            (&["Merge #12 and #13?"], "Yes", "merges"),
             (
                 &["The branch"],
                 "Push it to main",
-                "for good: pushes to main / push",
+                "can't be undone: pushes to main",
             ),
             (&["Shall I tag it?"], "Yes, go ahead", "tags a release"),
             // Anything else that names one only mentions it.
-            (&["Merge #12?"], "No, hold it", ""),
+            (&["Merge #12?"], "No, hold it", "mentions a merge"),
             (
                 &["Merge #12?"],
                 "Not yet, merge it later",
@@ -490,13 +848,12 @@ mod tests {
             (&["OK to not merge it?"], "Yes", "mentions a merge"),
             (&["Is the release done?"], "Yes", "mentions a release"),
             (&["What now?"], "Fix the merge conflict", "mentions a merge"),
-            (&["Delete it?"], "No, keep it", ""),
+            (&["Delete it?"], "No, keep it", "mentions a delete"),
             (&["The bill"], "I'll refund it", "mentions a refund"),
-            // Both are said, and the key promises neither.
             (
                 &["What next?"],
                 "Merge it and delete the branch",
-                "mentions a merge, mentions a delete",
+                "mentions a merge · mentions a delete",
             ),
             (&["Which colour?"], "Red", ""),
         ] {
@@ -511,123 +868,52 @@ mod tests {
                 "Old photos",
                 "Delete them for good?",
                 "Yes, delete them",
-                "for good: \"Old photos\" / delete",
+                "can't be undone: deletes \"Old photos\"",
             ),
-            // The label is said whole: the key has the verb.
             (
                 "Delete old photos",
                 "Delete them for good?",
                 "Yes",
-                "for good: \"Delete old photos\" / delete",
+                "can't be undone: deletes \"Delete old photos\"",
             ),
             (
                 "",
                 "Delete them for good?",
                 "Yes",
-                "for good: deletes data / delete",
+                "can't be undone: deletes data",
             ),
             (
                 "Test data",
                 "Wipe it?",
                 "Yes, wipe it",
-                "for good: \"Test data\" / wipe",
+                "can't be undone: wipes \"Test data\"",
             ),
             (
                 "Map drawing",
                 "Is the drawing signed off?",
                 "Yes, signed off",
-                "signs off \"Map drawing\" / sign off",
+                "signs off \"Map drawing\"",
             ),
             (
                 "Map drawing",
                 "Do you sign off the drawing?",
                 "Yes",
-                "signs off \"Map drawing\" / sign off",
+                "signs off \"Map drawing\"",
             ),
             (
                 "Region",
                 "Go live in the north?",
                 "Go live",
-                "for good: \"Region\" / go live",
+                "can't be undone: goes live",
             ),
-            ("Old photos", "Delete them?", "No, keep them", ""),
+            (
+                "Old photos",
+                "Delete them?",
+                "No, keep them",
+                "mentions a delete",
+            ),
         ] {
             assert_eq!(says(label, &[label, ask], reply), want, "{label} {reply}");
-        }
-    }
-
-    #[test]
-    fn what_it_does_is_the_last_to_give_way() {
-        let a = Asks {
-            refused: None,
-            call: Some("your call".into()),
-            for_good: false,
-            acts: vec!["merges #5120".into()],
-            verb: Some("merge"),
-            guesses: 0,
-        };
-        let two = Sends::Answers(2);
-        assert_eq!(
-            a.line(&two, 76),
-            "your call, merges #5120: send these 2 answers? y merge and send · n cancel"
-        );
-        let good = Asks {
-            call: None,
-            for_good: true,
-            acts: vec!["\"Old photos\"".into()],
-            verb: Some("delete"),
-            ..a.clone()
-        };
-        let line = "can't be undone, \"Old photos\": send these 2 answers?";
-        assert_eq!(
-            good.line(&two, 116),
-            format!("{line} y delete and send · n cancel")
-        );
-        // The key is shortened first, and keeps the act.
-        assert_eq!(good.line(&two, 74), format!("{line} y delete · n cancel"));
-        // Then the title is cut, before "can't be undone" goes.
-        let long = Asks {
-            acts: vec!["\"Photos of the old kettle page\"".into()],
-            ..good.clone()
-        };
-        assert_eq!(
-            long.line(&Sends::Reply("Yes, delete them"), 78),
-            "can't be undone, \"Photos of the…\": send \"Yes, delete…\"? y delete · n cancel"
-        );
-        // Whose call it is goes before the key does.
-        let signs = Asks {
-            call: Some("your design call".into()),
-            acts: vec!["signs off \"Map\"".into()],
-            verb: Some("sign off"),
-            guesses: 1,
-            ..a.clone()
-        };
-        assert_eq!(
-            signs.line(&Sends::Answers(3), 78),
-            "signs off \"Map\", 1 guess of mine: send these 3 answers? y sign off · n cancel"
-        );
-        let many = Asks {
-            refused: Some("it has moved on".into()),
-            acts: vec!["merges #5120".into(), "mentions a delete".into()],
-            verb: None,
-            guesses: 1,
-            ..a.clone()
-        };
-        let reply = Sends::Reply("Merge it, and then delete all that is left of the branch");
-        for room in 34..140 {
-            for (asks, act) in [
-                (&a, "merges #5120"),
-                (&many, "merges #5120"),
-                (&good, "\"Old"),
-                (&signs, "signs off \"Map\""),
-            ] {
-                for sends in [&two, &reply] {
-                    let line = asks.line(sends, room);
-                    assert!(line.contains(act), "{room}: {line}");
-                    assert!(line.chars().count() <= room, "{room}: {line}");
-                    assert!(line.contains("? y"), "{room}: {line}");
-                }
-            }
         }
     }
 }
