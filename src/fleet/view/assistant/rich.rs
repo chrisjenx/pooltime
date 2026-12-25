@@ -695,6 +695,31 @@ impl CardLines {
         self.links.retain(|l| !(at..to).contains(&l.line));
     }
 
+    /// Keep the title (the first line) and as many of the others as fit in `rows` with it: those to have
+    /// in sight, else the first ones. For a block without links.
+    pub fn shorten(&mut self, rows: usize) {
+        let rest = rows.saturating_sub(1);
+        if self.len() <= rows || rows == 0 {
+            return;
+        }
+        let (from, end) = self.in_sight(rest).unwrap_or((1, 1));
+        let last = (self.len() - rest).max(1);
+        let from = from
+            .min(end.saturating_sub(1))
+            .max(end.saturating_sub(rest));
+        let from = from.clamp(1, last);
+        self.lines = std::mem::take(&mut self.lines)
+            .into_iter()
+            .enumerate()
+            .filter(|(n, _)| *n == 0 || (from..from + rest).contains(n))
+            .map(|(_, l)| l)
+            .collect();
+        self.cursor = (self.cursor)
+            .filter(|(line, _)| (from..from + rest).contains(line))
+            .map(|(line, col)| (line - from + 1, col));
+        self.keep = None;
+    }
+
     /// The lines to have in sight on a screen of `rows`: those of [`CardLines::keep`], but where
     /// they don't all fit the ones up to the cursor.
     pub fn in_sight(&self, rows: usize) -> Option<(usize, usize)> {

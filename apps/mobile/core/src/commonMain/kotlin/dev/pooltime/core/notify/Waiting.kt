@@ -1,6 +1,8 @@
 package dev.pooltime.core.notify
 
+import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetSession
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.SessionsState
@@ -19,8 +21,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * A session that has just started waiting for an answer. [group] stacks it with the server's pushes
- * for the same profile ([groupOf]); [profile] is the label shown beside it, if any.
+ * A session that has just started waiting for an answer, or raised a flag ([what]). [group] stacks
+ * it with the server's pushes for the same profile ([groupOf]); [profile] is the label shown beside
+ * it, if any.
  */
 data class WaitingAlert(
     val sessionId: String,
@@ -28,7 +31,12 @@ data class WaitingAlert(
     val body: String,
     val group: String = DEFAULT_GROUP,
     val profile: String? = null,
-)
+    /** What its flag asks for, when the alert is about one. */
+    val what: String? = null,
+) {
+    /** The words of the cue over the app's screen. */
+    val cue: String get() = "$title needs you" + what?.let { ": $it" }.orEmpty()
+}
 
 /** The group (Android) / thread (iOS) of notifications not tied to a profile, as the server names it. */
 const val DEFAULT_GROUP = "pooltime"
@@ -70,27 +78,63 @@ interface Notifier {
 
 /**
  * Turns the stream of snapshots into "started waiting" alerts: a session that is blocked now and
- * was not blocked (or not there) in the previous snapshot. The first snapshot after a (re)connect
- * only sets the baseline, so reconnecting never re-alerts sessions that were already waiting, and
- * a session that stops waiting clears its notification. An automated session never alerts (its
- * answer comes from elsewhere), and untagging one that waits is no news.
+ * was not blocked (or not there) in the previous snapshot, or that shows a flag it did not. Both at
+ * once are one alert, the flag's. The first snapshot after a (re)connect only sets the baseline, so
+ * reconnecting never re-alerts sessions that were already waiting, and a session that waits for
+ * neither any more clears its notification. An automated session never alerts (its answer comes
+ * from elsewhere), and untagging one that waits is no news.
  */
 class WaitingWatcher {
-    /** Each session's wait: whether it is blocked, and whether that is the owner's to hear of. */
-    private class Wait(val blocked: Boolean, val alerts: Boolean)
+    /**
+     * Each session's wait: whether it is blocked, the flag it shows, last, after a shell's that the
+     * agent's own covers (that one shows again once the agent's is settled, which is no news), and
+     * whether any of it is the owner's to hear of.
+     */
+    private class Wait(val blocked: Boolean, val flags: List<NeedsYou>, val alerts: Boolean) {
+        val waits get() = alerts && (blocked || flags.isNotEmpty())
+    }
 
     private var known: Map<String, Wait>? = null
 
     /** Alerts for [snap], and the ids whose waiting ended. */
     fun next(snap: Snapshot): Pair<List<WaitingAlert>, List<String>> {
-        val now = snap.sessions.associate { it.sessionId to (it.state == SessionState.Blocked).let { b -> Wait(b, b && it.automated == null) } }
         val before = known
+        val now = HashMap<String, Wait>()
+        val started = mutableListOf<WaitingAlert>()
+        for (s in snap.sessions) {
+            val was = before?.get(s.sessionId)
+            val w = Wait(s.state == SessionState.Blocked, flagsOf(s, was), s.automated == null)
+            now[s.sessionId] = w
+            if (before == null || !w.alerts) continue
+            val flag = w.flags.lastOrNull()?.takeIf { f -> was?.flags.orEmpty().none { sameAsk(it, f) } }
+            if (flag != null || (w.blocked && was?.blocked != true)) started += alertOf(s, snap, flag)
+        }
+        // A flag stands while its session's machine is away; what it asked is not known then.
+        for (s in snap.offlineSessions) {
+            if (s.sessionId !in now) now[s.sessionId] = Wait(false, flagsOf(s, before?.get(s.sessionId)), s.automated == null)
+        }
         known = now
-        if (before == null) return emptyList<WaitingAlert>() to emptyList()
-        val started = snap.sessions.filter { now.getValue(it.sessionId).alerts && before[it.sessionId]?.blocked != true }
-        val ended = before.filter { (id, w) -> w.alerts && now[id]?.alerts != true }.keys.toList()
-        return started.map { alertOf(it, snap) } to ended
+        return started to before.orEmpty().filter { (id, w) -> w.waits && now[id]?.waits != true }.keys.toList()
     }
+
+    /** The sessions of the last snapshot whose notification stays. */
+    val waiting: Set<String> get() = known.orEmpty().filterValues { it.waits }.keys
+
+    private fun flagsOf(s: FleetSession, was: Wait?): List<NeedsYou> {
+        // One dismissed here stands until the server has dropped it, so an undo is no news.
+        val flag = s.needsYou ?: s.dismissed ?: return emptyList()
+        val flags = was?.flags.orEmpty()
+        val i = flags.indexOfFirst { sameAsk(it, flag) }
+        if (i >= 0) return flags.take(i + 1)
+        return flags.filter { it.source == FlagSource.Shell && flag.source != FlagSource.Shell } + flag
+    }
+
+    /**
+     * Whether [a] and [b] are one flag as far as the owner cares (the server's `same_flag` for
+     * pushes): the agent's own keeps its start until it is settled, a script may be started over.
+     */
+    private fun sameAsk(a: NeedsYou, b: NeedsYou): Boolean =
+        a.what == b.what && (a.source == FlagSource.Shell || b.source == FlagSource.Shell || a.since == b.since)
 
     /** Forget the baseline (the stream reconnected; its first snapshot is the new baseline). */
     fun reset() {
@@ -98,7 +142,8 @@ class WaitingWatcher {
     }
 }
 
-fun alertOf(s: FleetSession, snap: Snapshot? = null): WaitingAlert {
+/** The alert for [s]: what its new [flag] asks for (as the server's push says it), else its question. */
+fun alertOf(s: FleetSession, snap: Snapshot? = null, flag: NeedsYou? = null): WaitingAlert {
     val name = s.name.ifBlank { s.project.ifBlank { s.sessionId.take(8) } }
     // `needs` is the question itself; `waiting_for` only says what kind of answer.
     val what = s.needs?.takeIf { it.isNotBlank() } ?: when (s.waitingFor) {
@@ -112,9 +157,14 @@ fun alertOf(s: FleetSession, snap: Snapshot? = null): WaitingAlert {
     return WaitingAlert(
         s.sessionId,
         name,
-        if (line.length > 100) line.take(99).trimEnd() + "…" else line,
+        when {
+            flag != null -> "Needs you: ${flag.what}"
+            line.length > 100 -> line.take(99).trimEnd() + "…"
+            else -> line
+        },
         group = group,
         profile = s.profileLabel.takeIf { group != DEFAULT_GROUP },
+        what = flag?.what,
     )
 }
 
@@ -197,7 +247,7 @@ class WaitingNotifications(
                         val shown = foreground.value
                         if (shown && sweep) {
                             sweep = false
-                            notifier.clearAllBut(snap.sessions.filter { it.state == SessionState.Blocked && it.automated == null }.map { it.sessionId }.toSet())
+                            notifier.clearAllBut(watcher.waiting)
                         }
                         if (!notificationsOn()) return@collect
                         val fresh = started.filter { it.sessionId != viewing }

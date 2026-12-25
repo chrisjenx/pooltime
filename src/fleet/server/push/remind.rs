@@ -16,6 +16,9 @@ pub struct Wait {
     /// The wait was already going when the server first saw the session (after a restart, or
     /// its machine's first report): its real start is unknown, so it gets one reminder at most.
     pub baseline: bool,
+    /// The session works on meanwhile, which a flag lets it: no reminder now, but the clock and
+    /// the count go on.
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -23,18 +26,28 @@ struct Sent {
     since: Instant,
     /// Reminder thresholds (`since + k × interval`) accounted for.
     count: u32,
+    /// The thresholds after `from.1` count from `from.0`: that one came late, after a pause.
+    from: (Instant, u32),
+    /// The wait was paused, and what fell due meanwhile, if anything, was not sent yet.
+    paused: bool,
+    /// Whether one of them reached the device ([`Reminders::reached`]).
+    reached: bool,
 }
 
-/// How long a [`Reminders::restart`] is kept: longer than any wait's reminders take.
-const RESTART_KEEP: std::time::Duration = std::time::Duration::from_secs(86_400);
+/// How long what was sent for a wait that is gone is kept (its machine may be offline), and a
+/// [`Reminders::restart`]: longer than a flag is likely to stand. Forgetting one that still counts
+/// would have its wait reminded of again.
+const KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
 /// Per (device, session): which wait it was and how many reminders it is past.
 #[derive(Default)]
 pub struct Reminders {
     sent: HashMap<(String, String), Sent>,
     /// Sessions whose reminder clock starts over at a later moment than their wait began: the
-    /// owner was at a view, or the push that told of the wait went late ([`Reminders::restart`]).
+    /// owner was at a view ([`Reminders::restart`]).
     restarted: HashMap<String, Instant>,
+    /// The same for one device, `(token, session)`: it was just told ([`Reminders::told`]).
+    told: HashMap<(String, String), Instant>,
 }
 
 /// A reminder that is due: [`Reminders::sent`] counts it once it was handed to the sender.
@@ -45,6 +58,8 @@ pub struct Due {
     since: Instant,
     /// The count once sent.
     count: u32,
+    /// It fell due while the wait was paused: the next is an interval after this moment.
+    late: Option<Instant>,
 }
 
 impl Reminders {
@@ -55,9 +70,11 @@ impl Reminders {
     /// delayed, not lost. When several thresholds have passed since the last one sent (the
     /// interval was shortened, reminders were switched back on, the session came back after its
     /// machine was gone, the reminder was held back) only one reminder is sent and the ones
-    /// missed count as sent: never a burst. A wait with an unknown start ([`Wait::baseline`])
-    /// gets at most one. A session that no longer waits, or waits anew, starts from zero; a
-    /// device without reminders, or with Needs you off, gets none.
+    /// missed count as sent: never a burst. Those that passed while a flag's wait was paused count
+    /// as one, and the next is an interval after that one was sent. A wait with an unknown start
+    /// ([`Wait::baseline`]) gets at most one, a paused one none until it goes on. A session that
+    /// waits anew starts from zero; one whose wait was only out of sight (its machine was gone)
+    /// goes on. A device without reminders, or with Needs you off, gets none.
     pub fn due(&mut self, now: Instant, waiting: &[Wait], devices: &[PushToken]) -> Vec<Due> {
         let mut out = Vec::new();
         let mut live = HashSet::new();
@@ -69,50 +86,80 @@ impl Reminders {
             for d in devices {
                 let key = (d.token.clone(), w.session_id.clone());
                 live.insert(key.clone());
+                let mut w = w.clone();
+                if let Some(at) = self.told.get(&key) {
+                    w.since = w.since.max(*at);
+                }
                 if !d.wants(Category::Reminder) {
                     continue;
                 }
                 let Some(every) = d.prefs.and_then(|p| p.reminder_every()) else {
                     continue;
                 };
-                let s = self.sent.entry(key.clone()).or_insert(Sent {
+                let anew = Sent {
                     since: w.since,
                     count: 0,
-                });
+                    from: (w.since, 0),
+                    paused: false,
+                    reached: false,
+                };
+                let s = self.sent.entry(key.clone()).or_insert(anew);
                 if s.since != w.since {
-                    *s = Sent {
-                        since: w.since,
-                        count: 0,
-                    };
+                    *s = anew;
                 }
                 let cap = if w.baseline { 1 } else { MAX_REMINDERS };
-                if s.count >= cap {
+                s.paused |= w.paused;
+                if w.paused || s.count >= cap {
                     continue;
                 }
-                let passed = (now.saturating_duration_since(w.since).as_secs()
-                    / every.as_secs().max(1))
-                .min(u64::from(MAX_REMINDERS)) as u32;
-                if passed > s.count {
+                let (from, before) = s.from;
+                let passed = now.saturating_duration_since(from).as_secs() / every.as_secs().max(1);
+                let passed = (u64::from(before) + passed).min(u64::from(MAX_REMINDERS)) as u32;
+                if passed <= s.count {
+                    s.paused = false;
+                } else {
+                    let count = if s.paused { s.count + 1 } else { passed };
                     out.push(Due {
                         token: key.0,
                         session_id: key.1,
                         since: w.since,
-                        count: if w.baseline { cap } else { passed },
+                        count: if w.baseline { cap } else { count },
+                        late: s.paused.then_some(now),
                     });
                 }
             }
         }
-        self.sent.retain(|k, _| live.contains(k));
+        self.sent
+            .retain(|k, s| live.contains(k) || now.saturating_duration_since(s.since) < KEEP);
         out
     }
 
-    /// Count session `session_id`'s reminders from `now` on (the owner just saw it, or was just
-    /// told): its next one is an interval away. A wait that begins later counts from its start.
+    /// Count session `session_id`'s reminders from `now` on (the owner just saw it): its next one
+    /// is an interval away. A wait that begins later counts from its start.
     pub fn restart(&mut self, session_id: &str, now: Instant) {
         // A restart older than a wait's start changes nothing: those are only kept for a while.
         self.restarted
-            .retain(|_, at| now.saturating_duration_since(*at) < RESTART_KEEP);
+            .retain(|_, at| now.saturating_duration_since(*at) < KEEP);
         self.restarted.insert(session_id.to_owned(), now);
+    }
+
+    /// [`Reminders::restart`] for device `token` only: a push that went late just told it.
+    /// Not once a reminder of the wait reached it: the count goes on.
+    pub fn told(&mut self, token: &str, session_id: &str, now: Instant) {
+        self.told
+            .retain(|_, at| now.saturating_duration_since(*at) < KEEP);
+        let key = (token.to_owned(), session_id.to_owned());
+        if !self.sent.get(&key).is_some_and(|s| s.reached) {
+            self.told.insert(key, now);
+        }
+    }
+
+    /// `due` reached its device.
+    pub fn reached(&mut self, due: &Due) {
+        let key = (due.token.clone(), due.session_id.clone());
+        if let Some(s) = self.sent.get_mut(&key).filter(|s| s.since == due.since) {
+            s.reached = true;
+        }
     }
 
     /// Count `due` as sent (it was handed to the sender), unless its wait has ended since.
@@ -123,6 +170,10 @@ impl Reminders {
             .filter(|s| s.since == due.since)
         {
             s.count = s.count.max(due.count);
+            if let Some(at) = due.late {
+                s.from = (at, s.count);
+                s.paused = false;
+            }
         }
     }
 }
@@ -157,6 +208,7 @@ mod tests {
             session_id: id.into(),
             since,
             baseline: false,
+            paused: false,
         }
     }
 
@@ -375,7 +427,7 @@ mod tests {
         let later = [wait("s1", t0 + MIN * 10)];
         assert_eq!(at(&run(&mut r, t0, 0, 60, &later, &d)), [25, 40, 55]);
         // Restarts are forgotten after a while.
-        r.restart("s2", t0 + RESTART_KEEP);
+        r.restart("s2", t0 + KEEP);
         assert_eq!(r.restarted.len(), 1);
     }
 }

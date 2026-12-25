@@ -606,6 +606,70 @@
       "automated": {
         "waiting_on": "chat"
       }
+    },
+    {
+      "machine": "mini-1",
+      "session_id": "a1b2000f-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+      "job_id": "a1b2000f",
+      "name": "device tests",
+      "cwd": "/Users/me/src/app",
+      "project_dir": "",
+      "project": "",
+      "kind": "background",
+      "state": "working",
+      "status": "busy",
+      "waiting_for": null,
+      "started_at": 1796067476760,
+      "detail": null,
+      "needs": null,
+      "pr": null,
+      "prs": [],
+      "created_at": 1796067474760,
+      "pinned": false,
+      "pin_order": null,
+      "order": null,
+      "finished_at": null,
+      "color": null,
+      "worktree_branch": null,
+      "degraded": false,
+      "needs_you": {
+        "what": "Plug in your iPhone",
+        "source": "agent",
+        "since": 1796048576760
+      }
+    },
+    {
+      "machine": "mini-1",
+      "session_id": "a1b20010-8b4d-4c7a-9e21-5d0b7a9c3f6c",
+      "job_id": "a1b20010",
+      "name": "mock review",
+      "cwd": "/Users/me/src/app",
+      "project_dir": "",
+      "project": "",
+      "kind": "background",
+      "state": "done",
+      "status": null,
+      "waiting_for": null,
+      "started_at": 1796067056760,
+      "detail": null,
+      "needs": null,
+      "pr": null,
+      "prs": [],
+      "created_at": 1796067054760,
+      "pinned": false,
+      "pin_order": null,
+      "order": null,
+      "finished_at": 1796070776760,
+      "color": null,
+      "worktree_branch": null,
+      "degraded": false,
+      "needs_you": {
+        "what": "Send feedback on the cart mock",
+        "blocked": true,
+        "source": "shell",
+        "shell_id": "b1",
+        "since": 1796071376760
+      }
     }
   ],
   "offline_sessions": [

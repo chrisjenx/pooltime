@@ -7,6 +7,7 @@ use crate::fleet::proto::{
     ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, MoveStep, Moving,
     PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
+use crate::fleet::server::push::watch::flag_blocks;
 
 /// What a respawn's answer says.
 pub fn respawn_words(r: &crate::fleet::proto::CommandResult) -> &'static str {
@@ -156,14 +157,58 @@ pub fn needs_input(info: &SessionInfo) -> bool {
         || (info.state == SessionState::Working && info.status == Some(SessionStatus::Waiting))
 }
 
+/// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
+/// may have while it works.
+pub fn needs_owner(info: &SessionInfo) -> bool {
+    needs_input(info) || info.needs_you.is_some()
+}
+
+/// It has a flag up and goes on with other work meanwhile, by the server's rule for reminders. One
+/// at a question doesn't.
+pub fn still_working(info: &SessionInfo) -> bool {
+    info.needs_you.is_some() && !needs_input(info) && !flag_blocks(info)
+}
+
+/// `text` on one line without control characters: a session's own words never reach the terminal
+/// as a control.
+pub fn plain(text: &str) -> String {
+    let shown = text.replace(char::is_control, " ");
+    shown.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Before what a flag asks for, where no header says it.
+pub const NEEDS_YOU: &str = "needs you: ";
+/// After what a flag asks for, while its session has other work.
+pub const STILL_WORKING: &str = " · still working";
+/// What a flag asks for keeps this many characters, or [`STILL_WORKING`] goes.
+const WHAT_LEAST: usize = 20;
+
+/// `lead` and `what` in `width` characters, and whether [`STILL_WORKING`] goes after them, for
+/// which there is room then.
+pub fn fit_what(lead: &str, what: &str, working: bool, width: usize) -> (String, bool) {
+    let text = format!("{lead}{what}");
+    let room = width.saturating_sub(STILL_WORKING.chars().count());
+    let fits = text.chars().count() <= room || room >= lead.chars().count() + WHAT_LEAST;
+    let tail = working && fits;
+    (truncate(&text, if tail { room } else { width }), tail)
+}
+
 /// Its turn ended (Claude Code says `done`) but work it started, such as subagents, background
 /// shells or MCP tasks, is still running: that is working.
 pub fn done_but_working(info: &SessionInfo) -> bool {
     info.state == SessionState::Done && activity_of(info) == Some(ActivityKind::Background)
 }
 
-/// The group a session's state and activity put it in, pins aside.
+/// The group a session's flag, state and activity put it in, pins aside.
 pub fn state_group(info: &SessionInfo) -> Group {
+    if needs_owner(info) {
+        return Group::NeedsInput;
+    }
+    work_group(info)
+}
+
+/// The same with its flag aside: how its own work stands.
+pub fn work_group(info: &SessionInfo) -> Group {
     if needs_input(info) {
         return Group::NeedsInput;
     }
@@ -500,6 +545,8 @@ impl Filter {
         self.text.is_empty()
             || name.contains(&self.text)
             || summary(s).to_lowercase().contains(&self.text)
+            || (s.info.needs_you.as_ref())
+                .is_some_and(|f| plain(&f.what).to_lowercase().contains(&self.text))
     }
 }
 
@@ -666,7 +713,7 @@ fn common_title(snap: &Snapshot, idx: &[usize]) -> String {
 
 /// Order inside a group: pinned ones follow the pin list; the rest follow Claude Code's
 /// `stateOrder` stamp, highest first with unstamped (new) sessions on top, then newest created.
-fn list_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
+pub(super) fn list_order(a: &SessionInfo, b: &SessionInfo) -> std::cmp::Ordering {
     let by_created = || {
         created(b)
             .cmp(&created(a))
@@ -876,12 +923,14 @@ pub fn process_alive(info: &SessionInfo) -> bool {
 }
 
 /// Glyph for a session: the shape follows the process (`✻` alive, `∙` exited), running ones
-/// cycle with `tick` (one tick per animation frame); idle ones show `◦` and ones waiting on a
-/// wake-up `↻`. Colour, which follows the state, is the caller's.
+/// cycle with `tick` (one tick per animation frame), one that needs its owner too while it still
+/// works; idle ones show `◦` and ones waiting on a wake-up `↻`. Colour, which follows the state,
+/// is the caller's.
 pub fn glyph(info: &SessionInfo, tick: u64) -> char {
     match state_group(info) {
         Group::Scheduled => return '↻',
         Group::Idle if process_alive(info) => return '◦',
+        Group::NeedsInput if still_working(info) => return spinner(tick),
         Group::NeedsInput => return '✻',
         _ => {}
     }
@@ -896,9 +945,16 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
 }
 
 /// The age a row shows: since creation while the session works or waits, since it finished once
-/// done, failed or stopped, since it last did anything while idle or waiting on a wake-up.
+/// done, failed or stopped, since it last did anything while idle or waiting on a wake-up. With a
+/// flag up, since that was raised.
 pub fn row_age(info: &SessionInfo) -> Option<u64> {
-    if matches!(state_group(info), Group::Idle | Group::Scheduled) {
+    let flag = info.needs_you.as_ref().map(|f| f.since);
+    flag.or_else(|| work_age(info))
+}
+
+/// The same with its flag aside.
+pub fn work_age(info: &SessionInfo) -> Option<u64> {
+    if matches!(work_group(info), Group::Idle | Group::Scheduled) {
         if let Some(since) = info.activity.as_ref().and_then(|a| a.since) {
             return Some(since);
         }

@@ -6,10 +6,10 @@ use super::*;
 use crate::fleet::proto::{Activity, ActivityKind};
 use crate::fleet::view::ui::{AMBER, GREY, RED};
 
-const MIN: u64 = 60_000;
+pub(super) const MIN: u64 = 60_000;
 
 /// A session of the shop that stopped `min` minutes ago and said `last`.
-fn over(name: &str, state: SessionState, min: u64, last: &str) -> FleetSession {
+pub(super) fn over(name: &str, state: SessionState, min: u64, last: &str) -> FleetSession {
     let mut s = done_session(&format!("s-{name}"), vec![], None);
     s.info.name = name.into();
     s.info.project = SHOP.into();
@@ -20,18 +20,18 @@ fn over(name: &str, state: SessionState, min: u64, last: &str) -> FleetSession {
     s
 }
 
-fn done(name: &str, min: u64) -> FleetSession {
+pub(super) fn done(name: &str, min: u64) -> FleetSession {
     over(name, SessionState::Done, min, "All of it is done.")
 }
 
-fn busy(name: &str) -> FleetSession {
+pub(super) fn busy(name: &str) -> FleetSession {
     let mut s = done(name, 0);
     s.info.state = SessionState::Working;
     s.info.status = Some(SessionStatus::Busy);
     s
 }
 
-fn asks(name: &str, question: &str) -> FleetSession {
+pub(super) fn asks(name: &str, question: &str) -> FleetSession {
     let mut s = done(name, 0);
     s.info.state = SessionState::Blocked;
     s.info.needs = Some(question.into());
@@ -51,12 +51,12 @@ fn quiet(name: &str, min: u64, kind: ActivityKind, label: &str, last: &str) -> F
 }
 
 /// The page of the shop with one decision and these sessions.
-fn page(sessions: Vec<FleetSession>) -> App {
+pub(super) fn page(sessions: Vec<FleetSession>) -> App {
     paged(open_app(sessions, vec![ask(1, "one", "A?")], vec![]))
 }
 
 /// The cursor on what `row` is part of, with the section it is in open.
-fn go(a: &mut App, row: &str) {
+pub(super) fn go(a: &mut App, row: &str) {
     for _ in 0..60 {
         if at(a, row) {
             return;
@@ -87,13 +87,13 @@ fn at(a: &App, row: &str) -> bool {
     })
 }
 
-fn line(a: &App, w: u16, h: u16, text: &str) -> String {
+pub(super) fn line(a: &App, w: u16, h: u16, text: &str) -> String {
     let lines = lines_of(a, w, h);
     lines[row_with(&lines, text)].clone()
 }
 
 /// The first words of the rows under heading `name`, at 120 columns.
-fn under(a: &App, name: &str) -> Vec<String> {
+pub(super) fn under(a: &App, name: &str) -> Vec<String> {
     let lines = lines_of(a, 120, 60);
     let top = row_with(&lines, name);
     (lines[top + 1..].iter())
@@ -260,7 +260,7 @@ fn the_cursor_never_stays_on_an_older_line_that_went() {
     assert!(at(&a, "Other sessions  8 ▾"), "{}", screen(&a, 120, 60));
 }
 
-fn say_here(a: &mut App, text: &str) {
+pub(super) fn say_here(a: &mut App, text: &str) {
     ch(a, ' ');
     type_text(a, text);
 }
@@ -552,11 +552,12 @@ fn a_page_with_nothing_to_decide_shows_its_sessions() {
     assert_eq!(under(&a, "Other sessions  1 ▾"), ["the-one"]);
 }
 
-const QUEUED: &str = "the reply is queued but the session did not restart (no such job); it is \
+pub(super) const QUEUED: &str =
+    "the reply is queued but the session did not restart (no such job); it is \
                       sent when the session next starts";
 
 /// What the machine said of the words that were sent, as it comes in.
-fn answered(a: &mut App, sent: &[Action], error: &str) {
+pub(super) fn answered(a: &mut App, sent: &[Action], error: &str) {
     use crate::fleet::view::{say_refused, Msg};
     let [Action::AssistantSay { id, text, .. }] = sent else {
         panic!("{sent:?}");

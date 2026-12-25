@@ -59,7 +59,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.pooltime.core.proto.FleetSession
@@ -67,7 +70,11 @@ import dev.pooltime.core.repo.Link
 import dev.pooltime.core.sessions.inside
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.sessions.ViewMode
+import dev.pooltime.core.sessions.FlagLine
 import dev.pooltime.core.sessions.age
+import dev.pooltime.core.sessions.fit
+import dev.pooltime.core.sessions.flagLine
+import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.prsOf
 import dev.pooltime.core.sessions.rowAge
 import dev.pooltime.core.sessions.startDir
@@ -104,6 +111,8 @@ import dev.pooltime.ui.components.bottomContentPadding
 import dev.pooltime.ui.components.scaffoldTopAndSides
 import dev.pooltime.ui.theme.Spacing
 import dev.pooltime.ui.components.CenteredMessage
+import dev.pooltime.ui.components.DismissedFlag
+import dev.pooltime.ui.components.FLAG_TEXT
 import dev.pooltime.ui.components.LinkBanner
 import dev.pooltime.ui.components.SessionColorBarWidth
 import dev.pooltime.ui.components.sessionColor
@@ -140,11 +149,14 @@ fun SessionsScreen(
         }
     }
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
+    val dismissed by vm.dismissed.collectAsStateWithLifecycle()
+    DismissedFlag(dismissed, vm.refusedDismissals, snackbar, onUndo = vm::undoDismiss, onLeave = vm::sendDismissed)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     // A tap on the chip or a swipe on the header switches at once; a haptic and a short snackbar say to what.
     val switched: (ProfileFilter) -> Unit = { f ->
         haptics.tap()
-        scope.launch {
+        // Not in place of an Undo, which has its few seconds only: the chip says it too.
+        if (dismissed == null) scope.launch {
             snackbar.currentSnackbarData?.dismiss()
             snackbar.showSnackbar("Showing ${filterName(f, ui)}")
         }
@@ -515,6 +527,8 @@ private fun SessionRow(
                 val sum = summary(s)
                 val line = if (folderMode) "${stateLabel(s)}${if (sum.isNotEmpty()) " · $sum" else ""}" else sum
                 val blocked = s.state == dev.pooltime.core.proto.SessionState.Blocked
+                // What its flag asks for, in place of what it is doing.
+                val flag = flagLine(s, underNeedsInput = !folderMode && groupOf(s) == Group.NeedsInput)
                 // A move (running, or lately ended) says where it is in place of the summary.
                 val move = s.moving?.let(::moveNote)
                 if (offline != null) {
@@ -534,6 +548,8 @@ private fun SessionRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                } else if (flag != null) {
+                    FlagText(flag, stateColor(s))
                 } else if (line.isNotEmpty()) {
                     // What a waiting session needs gets two lines; anything else one, so rows stay compact.
                     Text(
@@ -566,6 +582,12 @@ private fun SessionRow(
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            s.needsYou?.let { flag ->
+                DropdownMenuItem(text = { Text("Dismiss \"${shortened(flag.what, 28)}\"") }, onClick = {
+                    menu = false
+                    vm.dismissFlag(s)
+                })
+            }
             DropdownMenuItem(text = { Text(if (s.pinned) "Unpin" else "Pin") }, onClick = {
                 menu = false
                 vm.togglePin(s)
@@ -587,6 +609,22 @@ private fun SessionRow(
         }
     }
     HorizontalDivider(Modifier.padding(start = 40.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+}
+
+private fun shortened(text: String, max: Int): String = if (text.length <= max) text else text.take(max - 1).trimEnd() + "…"
+
+/** A flag's words on a row: two lines, as a question gets, of which the end that says it still works is not cut. */
+@Composable
+private fun FlagText(line: FlagLine, color: androidx.compose.ui.graphics.Color) {
+    val style = MaterialTheme.typography.bodyMedium
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints {
+        val room = Constraints(maxWidth = constraints.maxWidth)
+        val text = remember(line, room, style, measurer) {
+            line.fit { !measurer.measure(it, style, maxLines = 2, constraints = room).hasVisualOverflow }
+        }
+        Text(text, Modifier.testTag(FLAG_TEXT), style = style, color = color, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 

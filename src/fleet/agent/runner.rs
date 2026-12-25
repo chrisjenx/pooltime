@@ -112,6 +112,15 @@ impl ClientRefs {
     }
 }
 
+/// Which session folders a model run may be shown files of.
+fn read_guard(cfg: &AgentConfig, profiles: &ProfileSet) -> judge::Guard {
+    judge::Guard::new(
+        crate::config::home_dir(),
+        crate::config::Paths::resolve().home,
+        std::iter::once(state_dir(cfg)).chain(profiles.all().iter().map(|p| p.dir.clone())),
+    )
+}
+
 /// The agent's own folder, beside its pinned certificate.
 pub(crate) fn state_dir(cfg: &AgentConfig) -> PathBuf {
     cfg.cert
@@ -1073,6 +1082,8 @@ async fn report_loop(
     let mut backoff = Backoff::new();
     let mut failing = false;
     let wake = Arc::new(Notify::new());
+    let shell_checks =
+        super::shell_waits::Checker::load(&state_dir(cfg), read_guard(cfg, profiles), wake.clone());
     let mut watches = Vec::new();
     let mut session_watches = Vec::new();
     // A stand-in's sender the server didn't know yet: report now.
@@ -1145,6 +1156,7 @@ async fn report_loop(
                     );
                 }
                 refs.apply(&mut sessions);
+                shell_checks.look(profiles, &mut sessions, complete, crate::util::now_ms());
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
                 }
@@ -1244,7 +1256,10 @@ async fn report_loop(
                     }
                     report.load.usage = Some(used);
                     match post_report(link, &report).await {
-                        Ok((assistant, update, relays)) => {
+                        Ok((assistant, update, relays, automated)) => {
+                            if let Some(ids) = automated {
+                                shell_checks.automated(ids);
+                            }
                             updates.answer(update);
                             if let Some(s) = &relay_switch {
                                 apply_relay(s, relays);
@@ -3063,7 +3078,8 @@ async fn resource_loop(
 
 /// Post the report. The answer's assistant summary, when the server sends one (an older server,
 /// or the assistant being off, answers without a body, and a body that is not a summary counts as
-/// that too), and the fleet's version target (none from an older server).
+/// that too), the fleet's version target (none from an older server), whether the server relays
+/// inference, and the sessions it has tagged automated.
 async fn post_report(
     link: &Link,
     report: &MachineReport,
@@ -3071,6 +3087,7 @@ async fn post_report(
     Option<crate::fleet::proto::MachineAssistant>,
     super::update::Heard,
     Option<super::inference::Heard>,
+    Option<Vec<String>>,
 )> {
     let resp = link
         .send(
@@ -3087,6 +3104,7 @@ async fn post_report(
             None,
             super::update::Heard::Older,
             super::inference::answer_relays(status, &[]),
+            Some(Vec::new()),
         ));
     }
     // The report itself went through: a body that cannot be read is only "no summary", and says
@@ -3098,9 +3116,10 @@ async fn post_report(
                 assistant,
                 heard,
                 super::inference::answer_relays(status, &body),
+                super::shell_waits::answer_automated(&body),
             ))
         }
-        Err(_) => Ok((None, super::update::Heard::Unreadable, None)),
+        Err(_) => Ok((None, super::update::Heard::Unreadable, None, None)),
     }
 }
 
@@ -4346,13 +4365,7 @@ async fn handle(
             input.gh = named.then(|| crate::fleet::claude::named::gh().to_owned());
             // The session's folder is read only when it is not the home folder or a folder
             // holding (or inside) a profile's or this agent's own.
-            let guard = judge::Guard::new(
-                crate::config::home_dir(),
-                crate::config::Paths::resolve().home,
-                std::iter::once(state_dir(cfg))
-                    .chain(profiles.all().iter().map(|p| p.dir.clone()))
-                    .chain(std::iter::once(cli.resolved_config_dir())),
-            );
+            let guard = read_guard(cfg, profiles);
             let verdict = judge::judge(
                 cli,
                 &judge::work_dir(&state_dir(cfg)),

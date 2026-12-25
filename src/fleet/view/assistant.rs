@@ -31,15 +31,15 @@ use serde::Deserialize;
 
 use super::app::{Action, App};
 use super::input::Input;
-use super::model::{age, pad, truncate, ProfileFilter, ViewMode};
+use super::model::{age, pad, still_working, truncate, ProfileFilter, ViewMode, STILL_WORKING};
 use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
 use crate::fleet::guess;
 use crate::fleet::looks::Look;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
-use crate::fleet::server::assistant::own_folder;
 use crate::fleet::server::assistant::stall::waiting_sentence;
 use crate::fleet::server::assistant::store::AskedOf;
+use crate::fleet::server::assistant::{own_folder, repo_project};
 use block::{Fit, Frame};
 use brief::{Brief, BriefIn, Rec};
 use first::Ended;
@@ -49,6 +49,7 @@ use home::Key;
 use page::{Page, Section};
 use reply::Reply;
 use rich::{CardLines, Linker};
+pub(super) use sends::HOLD;
 use sends::{Answered, Note, Returned};
 pub use sends::{ALREADY, UNCONFIRMED};
 
@@ -679,11 +680,13 @@ pub enum Scope {
 // ---- the mode's state ----
 
 /// A row the cursor can rest on, by identity (so a refresh keeps it): on the first screen a
-/// project of a profile; on a project's page a decision, a section or a session.
+/// project of a profile; on a project's page a to-do, a decision, a section or a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sel {
     Project(String, String),
     Item(i64),
+    /// By its number on the open page.
+    Todo(u64),
     Section(Section),
     Session(String),
 }
@@ -1545,7 +1548,7 @@ fn care_sentence(c: Care) -> &'static str {
 
 /// `text` broken into lines of at most `width` characters at spaces (a longer word is cut);
 /// each line break of `text` starts a new line.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for para in text.lines() {
@@ -2687,7 +2690,7 @@ impl App {
             KeyCode::Char('/') if !ctrl && !alt => self.line_open(now),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
             // What is held goes before a reply of the assistant's, as on the page.
-            KeyCode::Char('u') if !ctrl && !alt && self.assistant_holding() => {
+            KeyCode::Char('u') if !ctrl && !alt && self.page_holding() => {
                 return self.page_undo(now);
             }
             KeyCode::Char(c) if !ctrl && !alt => {
@@ -2918,17 +2921,15 @@ impl App {
             return Some((i.session_id.clone(), item_label(&i), i.profile));
         }
         let p = self.assistant.page.as_ref()?;
-        let Some(Sel::Session(id)) = &p.cursor else {
-            return None;
-        };
-        let s = (self.snap.sessions.iter()).find(|s| s.info.session_id == *id)?;
+        let id = p.session_here()?;
+        let s = (self.snap.sessions.iter()).find(|s| s.info.session_id == id)?;
         let name = s.info.name.clone();
         let label = if p.project.is_empty() {
             name
         } else {
             format!("{} · {name}", p.project)
         };
-        Some((id.clone(), label, p.profile.clone()))
+        Some((id.to_owned(), label, p.profile.clone()))
     }
 
     /// `l`: the level of the project under the cursor, or of the open page; `L`: the override
@@ -4252,7 +4253,7 @@ const HOME_HELP: [&str; 12] = [
 ];
 
 /// The shortcuts of a project's page and of a card.
-const PAGE_HELP: [&str; 21] = [
+const PAGE_HELP: [&str; 22] = [
     "tab to agree, 1-9 to pick",
     "enter to send, held 5s",
     "u to take back",
@@ -4273,6 +4274,7 @@ const PAGE_HELP: [&str; 21] = [
     "ctrl+c to clear your words",
     "ctrl+n for the list",
     "/ to start new work here",
+    "x to dismiss a to-do",
     "? to close",
 ];
 
@@ -4302,8 +4304,14 @@ fn no_folders(ov: &mut Overview, projects: Option<&mut Vec<ProjectRow>>) {
     }
 }
 
-/// The report `pooltime view assistant` prints: Needs you, To check and Projects.
-pub fn report(mut ov: Overview, mut projects: Vec<ProjectRow>, now_ms: u64) -> String {
+/// The report `pooltime view assistant` prints: Needs you, with what the flags of the sessions in
+/// `snap` ask for first, To check and Projects.
+pub fn report(
+    mut ov: Overview,
+    mut projects: Vec<ProjectRow>,
+    snap: &Snapshot,
+    now_ms: u64,
+) -> String {
     no_folders(&mut ov, None);
     // One line in each profile for those with no project, after the others.
     for p in &mut projects {
@@ -4324,37 +4332,59 @@ pub fn report(mut ov: Overview, mut projects: Vec<ProjectRow>, now_ms: u64) -> S
     if ov.paused {
         out.push_str("Paused: nothing is sent\n\n");
     }
-    let items = |out: &mut String, title: &str, list: &[AItem], none: &str| {
+    // A line's label, and what follows it.
+    type Row = (String, String);
+    let items = |out: &mut String, title: &str, rows: Vec<Row>, none: &str| {
         out.push_str(&format!("{title}\n"));
-        if list.is_empty() {
+        if rows.is_empty() {
             out.push_str(&format!("  {none}\n"));
         }
-        let w = list
-            .iter()
-            .map(|i| label(i).chars().count())
-            .max()
-            .unwrap_or(0);
-        for i in list {
-            out.push_str(&format!(
-                "  {}  {}  {}  {}\n",
-                pad(&label(i), w),
-                item_text(i),
-                i.level.as_str(),
-                age(now_ms, Some(i.created_at))
-            ));
-            if let Some(line) = ask_words(i, now_ms) {
-                out.push_str(&format!("    {line}\n"));
-            }
+        let w = rows.iter().map(|(l, _)| l.chars().count()).max();
+        for (label, rest) in rows {
+            out.push_str(&format!("  {}  {rest}\n", pad(&label, w.unwrap_or(0))));
         }
         out.push('\n');
     };
+    let row = |i: &AItem| -> Row {
+        let mut rest = format!(
+            "{}  {}  {}",
+            item_text(i),
+            i.level.as_str(),
+            age(now_ms, Some(i.created_at))
+        );
+        if let Some(line) = ask_words(i, now_ms) {
+            rest.push_str(&format!("\n    {line}"));
+        }
+        (label(i), rest)
+    };
+    let todo = |s: &FleetSession| -> Option<Row> {
+        let since = s.info.needs_you.as_ref()?.since;
+        let project = listed_as(repo_project(&s.info.project));
+        let working = if still_working(&s.info) {
+            STILL_WORKING
+        } else {
+            ""
+        };
+        let what = home::todo_what(s);
+        Some((
+            format!("{} · {}", home::project_name(&project), s.info.name),
+            format!("{what}{working}  to do  {}", age(now_ms, Some(since))),
+        ))
+    };
     let left = |i: &AItem| i.brief.as_ref().is_some_and(|b| b.leaves());
     let (leave, needs): (Vec<_>, Vec<_>) = ov.needs_you.drain(..).partition(left);
-    items(&mut out, "Needs you", &needs, "nothing needs you");
+    let mut todos: Vec<&FleetSession> = snap.sessions.iter().collect();
+    todos.retain(|s| home::listed_here(s));
+    todos.sort_by(|a, b| home::todo_order(a, b));
+    let needs = (todos.into_iter().filter_map(todo))
+        .chain(needs.iter().map(row))
+        .collect();
+    items(&mut out, "Needs you", needs, "nothing needs you");
     if !leave.is_empty() {
-        items(&mut out, "To leave", &leave, "");
+        items(&mut out, "To leave", leave.iter().map(row).collect(), "");
     }
-    items(&mut out, "To check", &ov.to_check, "nothing to check");
+    let check = ov.to_check.iter().map(row).collect();
+    items(&mut out, "To check", check, "nothing to check");
     if !ov.handled.is_empty() {
         out.push_str(&format!("Handled: {}\n\n", ov.handled.len()));
     }
@@ -4850,7 +4880,12 @@ mod tests {
             ..Default::default()
         };
         homelab.suggestion = Some(Suggest::Raise(Level::Autopilot));
-        let text = report(ov, vec![homelab], 1_000_000 + 12 * 60_000);
+        let text = report(
+            ov,
+            vec![homelab],
+            &Snapshot::default(),
+            1_000_000 + 12 * 60_000,
+        );
         let at = |s: &str| {
             text.find(s)
                 .unwrap_or_else(|| panic!("{s:?} missing:\n{text}"))
@@ -4892,7 +4927,7 @@ mod tests {
                 needs_you: vec![i],
                 ..serde_json::from_value(json!({})).unwrap()
             };
-            let text = report(ov, vec![], 4 * 60_000);
+            let text = report(ov, vec![], &Snapshot::default(), 4 * 60_000);
             let line = text.lines().find(|l| l.starts_with("    ")).unwrap();
             line.trim().to_owned()
         };
@@ -4968,7 +5003,7 @@ mod tests {
             project("default", "homelab"),
             project("other", &folder(3)),
         ];
-        let text = report(ov, rows, 1_000_000 + 12 * 60_000);
+        let text = report(ov, rows, &Snapshot::default(), 1_000_000 + 12 * 60_000);
         assert!(!text.contains("pooltime-sessions"), "{text}");
         assert!(
             text.contains("No project · sort-the-lids  Which shelf?"),

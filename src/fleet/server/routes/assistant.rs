@@ -2663,6 +2663,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn report_answer_names_the_machines_automated_sessions() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        let here = |id: &str| working(id, "default", "o/homelab");
+        report(
+            &state,
+            "m2",
+            vec![profile("default", true)],
+            vec![here("s3")],
+        );
+        let m = token(&state, Role::Machine, "m1");
+        let r = machine_report(
+            "m1",
+            ALL,
+            vec![profile("default", true)],
+            vec![here("s1"), here("s2")],
+        );
+        let r = serde_json::to_value(&r).unwrap();
+        let post = || send(&state, "POST", "/fleet/v1/report", &m, Some(r.clone()));
+        let (_, v) = post().await;
+        assert_eq!(v.get("automated"), None, "left out when there are none");
+        for id in ["s2", "s3", "gone"] {
+            let tag = Some(crate::fleet::proto::Automated::default());
+            state.registry().set_automated(id, tag);
+        }
+        let (status, v) = post().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["automated"], json!(["s2"]));
+    }
+
+    #[tokio::test]
     async fn lists_needs_you_to_check_and_handled() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());

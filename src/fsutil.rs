@@ -162,7 +162,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 /// **Only for regenerable files** whose loss costs nothing but a regeneration — today
 /// `run/mgmt.key` (a lost key just changes the dashboard URL/cookie; `docs/perf.md` "First boot"),
 /// `run/status-cache.json` and `fleet/assistant-status.json` (both rewritten at least every
-/// minute).
+/// minute), and `fleet/shell-waits.json` (a lost answer is asked for again).
 /// Credentials, the database, config, snapshots and Claude Code files use [`atomic_write`].
 pub fn atomic_write_relaxed(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     write_atomically(path, bytes, mode, Durability::Relaxed)

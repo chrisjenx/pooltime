@@ -76,6 +76,25 @@ import androidx.compose.ui.semantics.stateDescription
 import dev.pooltime.core.sessions.prTone
 import dev.pooltime.core.sessions.doneButWorking
 import dev.pooltime.core.sessions.stateGroup
+import dev.pooltime.core.sessions.flagNote
+import dev.pooltime.core.proto.NeedsYou
+import dev.pooltime.core.repo.Dismissals
+import dev.pooltime.core.util.nowMs
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
+import dev.pooltime.ui.platform.rememberBeingRemade
+import androidx.lifecycle.compose.LifecycleStartEffect
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import dev.pooltime.ui.theme.LocalStatusColors
 import org.koin.compose.koinInject
 import dev.pooltime.core.repo.SettingsRepository
@@ -100,8 +119,9 @@ fun stateColor(s: FleetSession): Color {
 }
 
 /**
- * The state dot: pulses while the session works, hollow once its process has exited. Idle
- * sessions and ones waiting on a scheduled wake-up hold still.
+ * The state dot: pulses while the session works (one that needs its owner too, while it has other
+ * work), hollow once its process has exited. Idle sessions and ones waiting on a scheduled wake-up
+ * hold still.
  */
 @Composable
 fun StateGlyph(s: FleetSession, modifier: Modifier = Modifier, size: Int = 12) {
@@ -252,6 +272,95 @@ fun LinkBanner(link: Link, onRetry: () -> Unit) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 3)
             TextButton(onClick = onRetry) { Text("Retry") }
+        }
+    }
+}
+
+/** Test tags: the bar of a session with a flag, and its text (as a row's in the list). */
+const val NEEDS_YOU_BAR = "needs-you-bar"
+const val FLAG_TEXT = "flag-text"
+
+/**
+ * What the session needs its owner to do, in full, under the title: the words of the push that was
+ * tapped, in the reconnect bar's look. Where a large font leaves few words to a line, the button
+ * goes under the text. Text that would fill the screen scrolls, sooner over an open question's or
+ * plan's card ([overCard]); how long it has waited stays in view.
+ */
+@Composable
+fun NeedsYouBar(flag: NeedsYou, onDismiss: () -> Unit, modifier: Modifier = Modifier, overCard: Boolean = false) {
+    val color = LocalStatusColors.current.needsInput
+    // The age ticks without a new snapshot.
+    var now by remember { mutableStateOf(nowMs()) }
+    LaunchedEffect(flag.since) {
+        while (true) {
+            now = nowMs()
+            delay(15_000)
+        }
+    }
+    // Few lines over a card, as in landscape at a large font: all of it goes on one.
+    val flat = overCard && with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() / fontScale } < 300.dp
+    val most = if (flat) 48.dp else windowShare(if (overCard) 0.17f else 0.4f, max = Dp.Infinity)
+    val said = @Composable { m: Modifier ->
+        Box(m.heightIn(max = most).verticalScroll(rememberScrollState())) {
+            Text("Needs you: ${flag.what}", Modifier.testTag(FLAG_TEXT), style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    val note = @Composable { m: Modifier, lines: Int ->
+        Text(flagNote(flag, now), m, style = MaterialTheme.typography.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+    }
+    val dismiss = @Composable { TextButton(onClick = onDismiss) { Text("Dismiss", maxLines = 1) } }
+    Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth().testTag(NEEDS_YOU_BAR)) {
+        BoxWithConstraints(Modifier.padding(start = Spacing.edge, end = Spacing.xs).padding(vertical = if (flat) 0.dp else Spacing.xs)) {
+            if (flat) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    said(Modifier.weight(3f))
+                    note(Modifier.weight(2f, fill = false).padding(start = Spacing.m), 1)
+                    dismiss()
+                }
+            } else if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
+                Column {
+                    said(Modifier.fillMaxWidth().padding(end = Spacing.m))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        note(Modifier.weight(1f), if (overCard) 2 else Int.MAX_VALUE)
+                        dismiss()
+                    }
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        said(Modifier)
+                        note(Modifier, Int.MAX_VALUE)
+                    }
+                    dismiss()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The snackbars of a flag dismissed on this screen: what it was, with Undo while it is [held], and
+ * why the server [refused] one. Leaving the screen, or the app, sends it at once ([onLeave]); a
+ * screen made again because the phone was turned or folded offers the Undo for the time left.
+ */
+@Composable
+fun DismissedFlag(held: Dismissals.Held?, refused: Flow<String>, snackbar: SnackbarHostState, onUndo: () -> Unit, onLeave: () -> Unit) {
+    LaunchedEffect(held) {
+        held ?: return@LaunchedEffect
+        // Its time runs already: not behind another message.
+        snackbar.currentSnackbarData?.dismiss()
+        // Gone with [held], which has the time.
+        val r = snackbar.showSnackbar("Dismissed: ${held.flag.what}", actionLabel = "Undo", duration = SnackbarDuration.Indefinite)
+        if (r == SnackbarResult.ActionPerformed) onUndo()
+    }
+    val scope = rememberCoroutineScope()
+    val remade = rememberBeingRemade()
+    LifecycleStartEffect(refused) {
+        // Only while on screen: a refusal that comes after is said by the next one.
+        val said = scope.launch { refused.collect { snackbar.showSnackbar(it) } }
+        onStopOrDispose {
+            said.cancel()
+            if (!remade()) onLeave()
         }
     }
 }

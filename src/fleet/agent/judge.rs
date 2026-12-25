@@ -527,7 +527,7 @@ fn said_room(asks: Option<&str>, question: Option<&str>) -> usize {
 }
 
 /// The newest part of `said`, at most `max` bytes, oldest first.
-fn newest(said: &[String], max: usize) -> String {
+pub(super) fn newest(said: &[String], max: usize) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut used = 0;
     let mut cut = false;
