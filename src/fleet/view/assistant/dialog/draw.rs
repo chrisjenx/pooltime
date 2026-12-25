@@ -13,6 +13,7 @@ use super::super::home::{clip, ends};
 use super::super::page::page_frame;
 use super::super::reply::CHANGED;
 use super::super::rich::{CardLines, Linker};
+use super::super::todo::{plain, undashed};
 use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open};
 use super::{rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
@@ -111,8 +112,8 @@ fn context(i: &AItem, f: &Fill) -> (Vec<String>, usize) {
     };
     let mut out: Vec<String> = Vec::new();
     for l in all.into_iter().filter(|l| !l.is_empty() && !linked(l)) {
-        let l = l.replace(['`', '*'], "");
-        let mut text = guess::plain(&one_line(l.trim_start_matches(['#', '-', '*', '>', ' '])));
+        let l = undashed(l.trim_start_matches(['>', ' ']));
+        let mut text = guess::plain(&one_line(&plain(l)));
         if lists.iter().any(|o| text.starts_with(o.as_str())) {
             continue;
         }
@@ -124,6 +125,18 @@ fn context(i: &AItem, f: &Fill) -> (Vec<String>, usize) {
         }
     }
     (out, count)
+}
+
+/// The first `rows` rows of `said`, as one text, cut at its end.
+fn first_rows(said: &[String], width: usize, rows: usize) -> Vec<String> {
+    let mut lines = wrap(&said.join(" "), width);
+    if lines.len() > rows {
+        lines.truncate(rows);
+        if let Some(l) = lines.last_mut() {
+            *l = cut_cols(&format!("{l} …"), width);
+        }
+    }
+    lines
 }
 
 /// The last `rows` rows of `said`, as one text, cut at its start.
@@ -264,9 +277,6 @@ impl App {
             (_, true) => "It asked",
             _ => "It asks",
         };
-        if f.tab == Tab::Job {
-            return;
-        }
         let (said, lines) = context(i, f);
         let asked = i.asked.as_deref();
         let times = asked.filter(|a| a.times > 1).and_then(|a| {
@@ -282,6 +292,8 @@ impl App {
         let rows = fr.fit.said;
         if rows > 0 && !said.is_empty() && !fr.full {
             let all = match lines {
+                // `→` is the question there.
+                _ if f.tab == Tab::Job => "all on the card".to_owned(),
                 0..=3 => "→ all of it".to_owned(),
                 n => format!("→ all {n} lines"),
             };
@@ -295,7 +307,12 @@ impl App {
                 true => text_w,
             };
             let from = out.len();
-            for (n, l) in last_rows(&said, room, rows).into_iter().enumerate() {
+            // A job is read from why it is one.
+            let shown = match super::is_job(i) {
+                true => first_rows(&said, room, rows),
+                false => last_rows(&said, room, rows),
+            };
+            for (n, l) in shown.into_iter().enumerate() {
                 out.push(Line::from(vec![
                     label(if n == 0 { head } else { "" }),
                     Span::styled(l, grey),
@@ -305,6 +322,9 @@ impl App {
                 }
             }
             out.plain_links(from);
+        }
+        if f.tab == Tab::Job {
+            return;
         }
         let job = i.brief.as_deref().filter(|b| b.job == Some(true));
         // What a job names is on its own rows.
@@ -510,7 +530,8 @@ impl App {
         if one.tab == Tab::Job {
             one.tab = Tab::Question(0);
         }
-        let frame = page_frame(width, Fit::LEAST);
+        let said = self.least_said(i, self.page + 1);
+        let frame = page_frame(width, Fit { said, ..Fit::LEAST });
         let b = self.assistant_brief_of(i, None, self.wall_ms());
         let drawn = self.dialog_block(i, "", &b, &one, Vec::new(), &frame, false);
         drawn.len() > rows

@@ -7,6 +7,7 @@
 
 pub(super) mod draw;
 mod job;
+pub(super) use job::is_job;
 mod made;
 
 use std::time::{Duration, Instant};

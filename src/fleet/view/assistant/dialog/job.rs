@@ -27,6 +27,11 @@ pub(super) fn job_of(i: &AItem) -> Option<&ItemBrief> {
     i.brief.as_deref().filter(|b| b.job == Some(true))
 }
 
+/// Whether `i` is a job for the owner.
+pub(in crate::fleet::view::assistant) fn is_job(i: &AItem) -> bool {
+    job_of(i).is_some()
+}
+
 /// `, from #52`: where the steps of a job stand.
 fn from_where(steps: &[TodoStep]) -> String {
     let mut from: Vec<&str> = Vec::new();
@@ -91,7 +96,8 @@ struct Around<'a> {
     has: usize,
 }
 
-fn around(b: &ItemBrief) -> Around<'_> {
+/// `table`: with the head of a table.
+fn around(b: &ItemBrief, table: bool) -> Around<'_> {
     let mut out = Around::default();
     let mut has = std::collections::BTreeSet::new();
     for (n, s) in b.todo.iter().enumerate() {
@@ -101,6 +107,9 @@ fn around(b: &ItemBrief) -> Around<'_> {
                 continue;
             };
             for l in p.lines[..at].iter().filter(|l| l.over && l.step.is_none()) {
+                if !table && cells(l).is_some() {
+                    continue;
+                }
                 if has.insert((k, l.n)) && !said_in(l, &s.text) {
                     out.over.push((n, l));
                 }
@@ -135,7 +144,7 @@ pub(super) fn deciding(i: &AItem) -> Vec<String> {
             part(&s.note)
         )
     };
-    let said = around(b);
+    let said = around(b, true);
     let said = said.over.into_iter().chain(said.after);
     let said = said.map(|(n, l)| format!("{n}\n{}", l.text));
     b.todo.iter().map(step).chain(said).collect()
@@ -214,7 +223,7 @@ impl App {
                 piece.link.clone_from(&p.link);
                 put(out, vec![piece], |_| blank(), self.opens(i), fr);
             }
-            let first = passage(out, p, linker, fr);
+            let first = passage(out, p, &b.todo, linker, fr);
             lead = lead.or(first);
         }
         // A step that stands in none of them.
@@ -254,18 +263,19 @@ impl App {
             true => Says::NotFound,
             false => Says::Steps,
         };
-        let of: usize = b.passages.iter().map(|p| p.of as usize).sum();
+        // What stands further from the steps may still be about them, so it counts.
+        let of = b.passages.iter().map(|p| (p.of + p.rest) as usize);
+        let of: usize = of.sum();
         let has: usize = b.passages.iter().map(|p| p.lines.len()).sum();
-        let hidden = (!fr.full && of > around(b).has).then(|| {
+        let hidden = (!fr.full && of > around(b, fr.fit.table).has).then(|| {
             let lines = match of > has {
-                true => format!("{has} of {of} lines as written"),
-                false => format!("all {of} lines as written"),
+                true => format!("{has} of {of} lines"),
+                false => format!("all {of} lines"),
             };
             match f.tab {
-                // `→` is the question there, and then the card.
-                Tab::Job if f.several() => format!("its card has {lines}"),
-                Tab::Job => format!("→ → {lines}"),
-                _ => format!("→ {lines}"),
+                // `→` is the question there.
+                Tab::Job => format!("{lines} are on the card"),
+                _ => format!("→ {lines} as written"),
             }
         });
         let lead = |_| vec![Span::raw(" ".repeat(fr.text))];
@@ -300,7 +310,7 @@ fn job_steps(
     let most = if text_w < 78 { 20 } else { 26 };
     let widths = b.todo.iter().filter_map(name).map(|n| n.width());
     let col = widths.filter(|w| *w <= most).max().unwrap_or(0) + 2;
-    let has = around(b);
+    let has = around(b, fr.fit.table);
     for (n, s) in b.todo.iter().enumerate().filter(|(n, _)| shows(*n)) {
         let beside = |out: &mut CardLines, lines: &[(usize, &TodoLine)], bare: bool| {
             for (_, l) in lines.iter().filter(|(k, _)| *k == n && !fr.full) {
@@ -367,7 +377,17 @@ fn job_steps(
 
 /// The passage `p` as written: its steps marked, the rest dimmed, and what is left out of it told. The
 /// first line of what leads the steps in.
-fn passage(out: &mut CardLines, p: &TodoPassage, linker: Linker, fr: &Frame) -> Option<usize> {
+fn passage(
+    out: &mut CardLines,
+    p: &TodoPassage,
+    steps: &[TodoStep],
+    linker: Linker,
+    fr: &Frame,
+) -> Option<usize> {
+    let open = |l: &TodoLine| {
+        let step = l.step.and_then(|n| steps.get(n as usize));
+        step.is_some_and(|s| s.open)
+    };
     let grey = Style::new().fg(GREY);
     let text_w = fr.edge.saturating_sub(fr.text + STEP.width()).max(8);
     let blank = || " ".repeat(fr.text + STEP.width());
@@ -393,7 +413,14 @@ fn passage(out: &mut CardLines, p: &TodoPassage, linker: Linker, fr: &Frame) -> 
                 }
                 at = l.n;
                 let (first, last) = lined(row, &columns);
-                line(out, l, (first, last), linker, (text_w, fr.text), &mut lead);
+                line(
+                    out,
+                    (l, open(l)),
+                    (first, last),
+                    linker,
+                    (text_w, fr.text),
+                    &mut lead,
+                );
             }
             n += rows.len();
             continue;
@@ -411,7 +438,7 @@ fn passage(out: &mut CardLines, p: &TodoPassage, linker: Linker, fr: &Frame) -> 
         }
         line(
             out,
-            l,
+            (l, open(l)),
             (String::new(), text),
             linker,
             (text_w, fr.text),
@@ -428,9 +455,10 @@ fn passage(out: &mut CardLines, p: &TodoPassage, linker: Linker, fr: &Frame) -> 
 }
 
 /// The line `l` of a passage, as `(first, text)`: `first` stays before the text where that wraps.
+/// `open`: what it wants is not settled.
 fn line(
     out: &mut CardLines,
-    l: &TodoLine,
+    (l, open): (&TodoLine, bool),
     (first, text): (String, String),
     linker: Linker,
     (text_w, at): (usize, usize),
@@ -448,15 +476,24 @@ fn line(
         out.steps.push(out.len());
     }
     let used = first.width();
-    let row = vec![
+    let mut row = vec![
         Span::raw(" ".repeat(at + deep)),
         Span::styled(mark.to_owned(), Style::new().fg(GREY)),
         Span::styled(first, style),
     ];
     let next = Span::raw(" ".repeat(at + deep + STEP.width() + used));
-    let room = text_w.saturating_sub(deep + used).max(8);
+    let mut room = text_w.saturating_sub(deep + used).max(8);
+    let mut next = vec![next];
+    if open {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        row.push(Span::styled("not settled", bold));
+        row.push(Span::styled(" · ", Style::new().fg(GREY)));
+        let wide = "not settled · ".width();
+        next.push(Span::raw(" ".repeat(wide)));
+        room = room.saturating_sub(wide).max(8);
+    }
     if !l.code {
-        out.wrapped(row, vec![next], &text, linker, room, None, style);
+        out.wrapped(row, next, &text, linker, room, None, style);
         return;
     }
     // Code opens nothing and is read as it is.
@@ -467,7 +504,7 @@ fn line(
         false => wrap(&text, room),
     };
     for t in rows {
-        let mut spans = row.take().unwrap_or_else(|| vec![next.clone()]);
+        let mut spans = row.take().unwrap_or_else(|| next.clone());
         spans.push(Span::styled(t, style));
         out.push(Line::from(spans));
     }

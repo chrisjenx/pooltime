@@ -38,6 +38,8 @@ pub(super) struct Fit {
     /// Of a dialog: the rows of what the session said before it asked, those of what happened
     /// since, and all of what it says of the options the pointer is not on.
     pub said: usize,
+    /// Of a job: the head of the table that its steps are in.
+    pub table: bool,
     pub since: usize,
     pub told: bool,
     /// What the options say of themselves, else only that of the one the pointer is on.
@@ -50,6 +52,7 @@ impl Fit {
         facts: ItemBrief::FACTS,
         why: true,
         said: 2,
+        table: true,
         since: 2,
         told: true,
         about: true,
@@ -84,6 +87,7 @@ impl Fit {
         facts: 0,
         why: false,
         said: 0,
+        table: false,
         since: 1,
         told: false,
         about: true,

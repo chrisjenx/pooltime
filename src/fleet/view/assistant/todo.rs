@@ -138,20 +138,60 @@ pub(super) fn besides(
     out
 }
 
-/// `text` without its markdown, as the rest of the view shows it: no marks of a heading, of bold or
-/// of code, whose own characters stay.
+/// `text` without its markdown, as the rest of the view shows it: no marks of a heading, of bold or of
+/// code. Only marks around whole words go: `**/*.js`, `5*3` and `__init__` are what they are.
 pub(super) fn plain(text: &str) -> String {
     let body = text.trim();
     let rest = body.trim_start_matches('#');
     let head = rest.len() < body.len() && (rest.is_empty() || rest.starts_with(' '));
-    let body = if head { rest.trim_start() } else { body };
-    let parts: Vec<&str> = body.split('`').collect();
-    let last = parts.len() - 1;
-    let read = |(n, p): (usize, &&str)| match n % 2 == 1 && n < last {
-        true => (*p).to_owned(),
-        false => p.replace("**", ""),
+    let mut rest = if head { rest.trim_start() } else { body };
+    let mut out = String::with_capacity(rest.len());
+    while let Some(at) = rest.find(['`', '*']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let mark = if rest.starts_with('`') { "`" } else { "**" };
+        let long = rest.len() - rest.trim_start_matches(&mark[..1]).len();
+        let end = (long == mark.len())
+            .then(|| closes(out.chars().next_back(), &rest[long..], mark))
+            .flatten();
+        match end {
+            Some(end) => {
+                let inner = &rest[long..long + end];
+                // Bold may have code in it.
+                match mark {
+                    "`" => out.push_str(inner),
+                    _ => out.push_str(&plain(inner)),
+                }
+                rest = &rest[long + end + long..];
+            }
+            None => {
+                out.push_str(&rest[..long]);
+                rest = &rest[long..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where what `mark` opened after `before` ends in `rest`.
+fn closes(before: Option<char>, rest: &str, mark: &str) -> Option<usize> {
+    if mark == "`" {
+        return rest.find(mark).filter(|end| *end > 0);
+    }
+    let of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "/_*.\\".contains(c));
+    // A sentence may end right after it.
+    let goes_on = |t: &str| {
+        let next = t.trim_start_matches('.').chars().next();
+        of_word(next)
     };
-    parts.iter().enumerate().map(read).collect()
+    // A path: `**/build/**`.
+    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '/' || c == '*');
+    if of_word(before) || edge(rest.chars().next()) {
+        return None;
+    }
+    let mut ends = rest.match_indices(mark).map(|(at, _)| at);
+    ends.find(|at| !edge(rest[..*at].chars().next_back()) && !goes_on(&rest[at + mark.len()..]))
 }
 
 /// `text`, of the line `l`, as it is read: code keeps its characters, and only a step has its mark.
@@ -462,6 +502,36 @@ pub(super) fn put(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_marks_around_words_go() {
+        for (text, want) in [
+            ("### Under **Policy**:", "Under Policy:"),
+            ("Press **Save** in `Policy`.", "Press Save in Policy."),
+            ("**Set `a**b` to on**.", "Set a**b to on."),
+            ("(**now**), \"**then**\"", "(now), \"then\""),
+            ("`*.js`", "*.js"),
+        ] {
+            assert_eq!(super::plain(text), want);
+        }
+        for text in [
+            "*.example.com",
+            "dist/*.js",
+            "**/*.js and **/*.ts",
+            "**/build/**",
+            "src/** or lib/**",
+            "__init__",
+            "list[0] to 5*3",
+            "2**8 and 2**16",
+            "2 ** 8 ** 2",
+            "a ` alone",
+            "**not closed",
+            "#52 first",
+            "****",
+        ] {
+            assert_eq!(super::plain(text), text);
+        }
+    }
+
     #[test]
     fn an_answer_that_says_done_is_known() {
         for a in [

@@ -46,6 +46,8 @@ pub(super) const LABEL: usize = 11;
 const SHORT: usize = 22;
 /// From this many lines more of what a session said shows above its dialog.
 const TALL: usize = 32;
+/// From this many lines a job has room for a row of what was said beside three of its steps.
+const ASKED: usize = 15;
 /// How much of its project's name a page's heading keeps before the right side gives way.
 const NAME_LEAST: usize = 24;
 
@@ -179,8 +181,9 @@ impl Room {
 /// what a decision is called, what it needs nor its answers ever go. `narrow`: one line a closed
 /// decision from the start; `short` or narrow: the project's own facts go before a decision's.
 /// `given`: there is an answer on the line, so why another was suggested goes before the facts.
-/// `dialog`: the open one is drawn as a dialog, with up to so many rows of what was said above it.
-fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<usize>) -> Vec<Room> {
+/// `dialog`: the open one is drawn as a dialog, with so many rows at most, and at least, of what was
+/// said above it.
+fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>) -> Vec<Room> {
     let mut r = Room {
         between: !narrow,
         around: true,
@@ -188,7 +191,7 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<usize>) -> Vec<R
         head: true,
         standing: 2,
         open: Fit {
-            said: dialog.unwrap_or(0),
+            said: dialog.map_or(0, |(most, _)| most),
             ..Fit::ALL
         },
     };
@@ -211,12 +214,13 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<usize>) -> Vec<R
     if short {
         give(&|r| r.head = false);
     }
-    if dialog.is_some() {
+    if let Some((_, least)) = dialog {
         give(&|r| r.open.said = r.open.said.min(2));
+        give(&|r| r.open.table = false);
         give(&|r| r.open.said = r.open.said.min(1));
         give(&|r| r.open.told = false);
         give(&|r| r.open.since = 1);
-        give(&|r| r.open.said = 0);
+        give(&|r| r.open.said = r.open.said.min(least));
         give(&|r| r.open.facts = 0);
         give(&|r| r.open.why = false);
         // The question and all of its options are worth more than what each says of itself.
@@ -2161,10 +2165,10 @@ impl App {
         let mut scrolls = None;
         let given = self.assistant.reply().is_some();
         // Beside the page all of what it said has a place of its own.
-        let dialog = self.dialog_here().map(|_| match height {
-            _ if beside => 0,
-            TALL.. => 4,
-            _ => 2,
+        let dialog = self.dialog_here().map(|(i, _)| match height {
+            _ if beside => (0, 0),
+            TALL.. => (4, self.least_said(&i, height)),
+            _ => (2, self.least_said(&i, height)),
         });
         for room in rooms(!wide, height < SHORT, given, dialog) {
             d = Drawn::default();
@@ -3518,13 +3522,20 @@ impl App {
         }
     }
 
+    /// How many rows of what the session said always stay above the dialog of `i`: a job is not read
+    /// without it, unless too few of its steps would be left.
+    pub(super) fn least_said(&self, i: &AItem, height: usize) -> usize {
+        let beside = self.width as usize >= SIDE_FROM;
+        usize::from(!beside && height >= ASKED && super::dialog::is_job(i))
+    }
+
     /// How wide the page is and how many lines an open decision can have on it without scrolling,
     /// with the least around it.
     pub(super) fn page_space(&self) -> Option<(usize, usize)> {
         let key = self.page_key_of()?;
         let (width, height) = (page_width(self.width as usize), self.page + 1);
         let all = self.assistant_has();
-        let last = rooms(width < WIDE, height < SHORT, false, Some(0)).pop()?;
+        let last = rooms(width < WIDE, height < SHORT, false, Some((0, 0))).pop()?;
         let mut d = Drawn::default();
         let h = all.get(&key)?;
         self.page_head(&mut d, h, width, (last.form(), 0), self.wall_ms());

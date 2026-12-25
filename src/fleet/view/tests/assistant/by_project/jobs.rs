@@ -88,10 +88,12 @@ fn the_page_has_the_steps_and_says_what_is_around_them() {
             "{text}"
         );
         // On a tab of its own the question is before the card, and this stays with the keys.
-        let more = "→ 7 of 9 lines as written · Also see: #57 (not looked at)";
+        let more = match size == SIZES[0] {
+            true => "→ 7 of 23 lines as written · Also see: #57 (not looked at)",
+            false => "               7 of 23 lines are on the card · Also see: #57 (not looked at)",
+        };
         let more = row_with(&lines, more);
-        assert_eq!(more == at + 5, size == SIZES[0], "{lines:?}");
-        assert_eq!(lines[more].contains("→ → "), size == SIZES[1], "{lines:?}");
+        assert!(more == at + 5 || size != SIZES[0], "{lines:?}");
         assert!(links(&a, size).contains(&(more, "#57".into())));
         assert!(!text.contains("▸ Photos"), "no step: {text}");
         assert!(text.contains("4 named in its other messages"), "{text}");
@@ -180,6 +182,131 @@ fn the_line_after_the_last_step_is_on_the_page() {
     // Any other line is only on the card.
     v["brief"]["passages"][0]["lines"][5]["after"] = json!(false);
     assert!(!screen(&on(v, SIZES[0]), 120, 40).contains("Or rather"));
+}
+
+/// What it asks stays above its job, from its start; the table's head goes first, then the last steps.
+#[test]
+fn what_it_asks_stays_above_the_job() {
+    let asks = "It asks    I can't sign in to the store console, so this";
+    let mut full = page_of(samples("needs_you", &[6, 4, 3]));
+    sized(&mut full, 120, 40);
+    let mut small = page_of(samples("needs_you", &[6, 4, 3]));
+    sized(&mut small, 80, 24);
+    for (a, (w, h), more) in [
+        (&full, SIZES[0], "→ all"),
+        (&small, SIZES[1], "all on the card"),
+    ] {
+        let lines = lines_of(a, w, h);
+        let at = row_with(&lines, asks);
+        assert!(lines[at].trim_end().contains(more), "{}", lines[at]);
+        let text = lines.join("\n");
+        assert!(!text.contains("Field  "), "{text}");
+        assert!(text.contains("▸ Location "), "{text}");
+    }
+    for steps in [10, 24] {
+        let text = screen(&on(long(steps, 2), SIZES[1]), 80, 24);
+        assert!(text.contains(asks) && text.contains("▸ Box 3 "), "{text}");
+        assert!(text.contains(" more steps"), "{text}");
+        assert!(text.contains("lines are on the card"), "{text}");
+    }
+    // Too small for it beside three steps.
+    let text = screen(&on(long(24, 2), (80, 21)), 80, 21);
+    assert!(
+        !text.contains("It asks") && text.contains("▸ Box 3 "),
+        "{text}"
+    );
+    // With room the head is there.
+    row(&on(more(15), SIZES[0]), "  Field             Answer");
+}
+
+/// A step that is not settled says so on the card too, beside the words as written.
+#[test]
+fn the_card_says_what_is_not_settled() {
+    let mut v = more(15);
+    v["brief"]["todo"][1]["open"] = json!(true);
+    let todo = v["brief"]["todo"].as_array_mut().unwrap();
+    todo.push(json!({"do": "Photos", "open": true, "from": "issue #52", "link": ISSUE}));
+    v["brief"]["passages"][0]["lines"][6]["step"] = json!(3);
+    for size in SIZES {
+        let a = card(v.clone(), size);
+        let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        term.draw(|f| drop(render(f, &a, Instant::now(), NOW)))
+            .unwrap();
+        let lines = lines_of(&a, size.0, size.1);
+        for said in [
+            "▸ Name              not settled · Collected · account management",
+            "▸ not settled · Skip the photos until I say so.",
+        ] {
+            let y = row_with(&lines, said);
+            let x = lines[y][..lines[y].find("not settled").unwrap()]
+                .chars()
+                .count();
+            let cell = &term.backend().buffer()[(x as u16, y as u16)];
+            assert!(
+                cell.modifier.contains(ratatui::style::Modifier::BOLD),
+                "{said}"
+            );
+        }
+        assert_eq!(
+            lines.join("\n").matches("not settled").count(),
+            2,
+            "{lines:?}"
+        );
+    }
+}
+
+/// What stands further from the steps is counted: it may be about them.
+#[test]
+fn lines_outside_the_passage_are_counted() {
+    let mut v = more(15);
+    let p = &mut v["brief"]["passages"][0];
+    p["lines"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|l| l["n"].as_u64().unwrap() > 1 && l["n"].as_u64().unwrap() < 7);
+    p["of"] = json!(5);
+    for (n, l) in p["lines"].as_array_mut().unwrap().iter_mut().enumerate() {
+        l["n"] = json!(n + 1);
+    }
+    p["rest"] = json!(2);
+    row(&on(v.clone(), SIZES[0]), "→ 5 of 7 lines as written");
+    row(
+        &card(v.clone(), SIZES[0]),
+        "+2 lines around this, not shown",
+    );
+    v["brief"]["passages"][0]["rest"] = json!(0);
+    assert!(!screen(&on(v, SIZES[0]), 120, 40).contains("as written"));
+}
+
+/// A value is never changed by reading its markdown.
+#[test]
+fn a_value_stays_as_it_is_written() {
+    let values = [
+        "*.example.com",
+        "dist/*.js",
+        "__init__",
+        "list[0] to 5*3",
+        "**/build/**",
+    ];
+    let mut v = more(15);
+    let step = |(n, w): (usize, &&str)| json!({"do": format!("Box {n}: {w}"), "value": w, "from": "message"});
+    v["brief"]["todo"] = values.iter().enumerate().map(step).collect();
+    let line = |(n, w): (usize, &&str)| json!({"n": n + 1, "text": format!("| Box {n} | {w} |"), "step": n});
+    let mut lines: Vec<Value> = values.iter().enumerate().map(line).collect();
+    lines.push(json!({"n": 6, "text": "Not *.test.example, nor `a_*_b`.", "after": true}));
+    v["brief"]["passages"] = json!([{"from": "message", "of": 6, "lines": lines}]);
+    v["asked"]["text"] = json!("*.example.com stays, and dist/*.js too.");
+    for a in [on(v.clone(), SIZES[0]), card(v, SIZES[0])] {
+        let text = screen(&a, 120, 40);
+        for (n, w) in values.iter().enumerate() {
+            assert!(text.contains(&format!("▸ Box {n}  {w}")), "{w}: {text}");
+        }
+        assert!(text.contains("  Not *.test.example, nor a_*_b."), "{text}");
+        assert!(
+            text.contains("*.example.com stays, and dist/*.js too."),
+            "{text}"
+        );
+    }
 }
 
 /// Only a step has its mark, whatever a source writes; code keeps its indent.

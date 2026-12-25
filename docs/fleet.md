@@ -3056,12 +3056,15 @@ and `not settled` for what is still open.
                ▸ Payment card    Not collected
                ▸ Advertising ID  not settled · #52 waits for marketing's answer
                  The rest of the form stays as it is.
-               → all 13 lines as written · Also see: #57 (not looked at)
+               → 13 of 19 lines as written · Also see: #57 (not looked at)
 ```
 
 - `▸` marks a step, and nothing else has it. Dimmed around them are the line that leads them in and the one right after
-  the last, which may turn them around. `→ all 13 lines as written`: the card has the whole passage, its other lines
-  dimmed, with what is left out of it said (`… 2 lines left out here`, `+14 lines around this, not shown`).
+  the last, which may turn them around. `→ 13 of 19 lines as written`: the card has that much of the text, its other
+  lines dimmed, and says what is left out (`… 2 lines left out here`, `+6 lines around this, not shown`). There an
+  unsettled step says `not settled` before its own words.
+- What it asks stays above the job, one line at least, unless fewer than three steps would fit under it. The table's head
+  goes first.
 - `Also see` names the other places that may have steps, as in the `To do` row of [the card](#the-item-card).
 - Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
   question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
