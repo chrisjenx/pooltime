@@ -344,16 +344,13 @@ mod tests {
 
     #[test]
     fn the_home_of_the_session_is_not_named() {
-        let of = |text: &str| looks(text, "/Users/ann/shop")[0].target.clone();
+        let of = |text: &str| looks(text, "/Users/me/shop")[0].target.clone();
         assert_eq!(of("[x](a.png)"), "~/shop/a.png");
-        assert_eq!(of("/Users/ann/b.png"), "~/b.png");
+        assert_eq!(of("/Users/me/b.png"), "~/b.png");
         // Another's would open another file from `~/`.
-        assert_eq!(of("/Users/bob/b.png"), "/Users/bob/b.png");
-        let text = "See `/Users/ann/a` and /w/Users/ann/b.";
-        assert_eq!(
-            from_home(text, "/Users/ann"),
-            "See `~/a` and /w/Users/ann/b."
-        );
+        assert_eq!(of("/Users/user/b.png"), "/Users/user/b.png");
+        let text = "See `/Users/me/a` and /w/Users/me/b.";
+        assert_eq!(from_home(text, "/Users/me"), "See `~/a` and /w/Users/me/b.");
     }
 
     #[test]
