@@ -3310,12 +3310,14 @@ mod assistant {
         press(&mut a, KeyCode::Enter);
         press(&mut a, KeyCode::Down);
         let text = screen(&a, 120, 30);
-        assert!(text.contains("seo-fixes · 12m"), "{text}");
+        assert!(text.contains("❯   · Fix? → "), "{text}");
+        assert!(text.contains("seo-fixes · "), "{text}");
         assert_eq!(ch(&mut a, 'u'), Action::AssistantUndo(9));
         assert_eq!(ch(&mut a, 'w'), Action::None);
         for c in "it was the wrong page".chars() {
             ch(&mut a, c);
         }
+        assert!(screen(&a, 120, 30).contains("it was the wrong page"));
         assert_eq!(
             press(&mut a, KeyCode::Enter),
             Action::AssistantWrong {

@@ -1061,6 +1061,13 @@ impl App {
         self.dialog_put(f);
     }
 
+    /// The job `id` stays put off: nothing went to its session.
+    pub fn assistant_kept(&mut self, id: i64, now: Instant) {
+        self.assistant.answered.retain(|a| a.item.id != id);
+        self.page_sync(now);
+        self.set_status("still under your jobs: nothing was sent", false, now);
+    }
+
     /// The answers to `id` are with its session, in one message.
     pub fn assistant_sent_as_one(&mut self, id: i64, now: Instant) {
         let waited = (self.assistant.answer_of(id)).is_some_and(|a| a.item.hook);

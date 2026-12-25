@@ -190,6 +190,9 @@ pub struct AItem {
     /// The owner put the job off: when and in what words.
     #[serde(default)]
     pub later: Option<crate::fleet::proto::SaidAt>,
+    /// What was answered, by question (a newer server).
+    #[serde(default)]
+    pub answers: Vec<crate::fleet::dialog::DialogAnswer>,
     /// When the owner opened something of what there is to look at, and saw a job's steps.
     #[serde(default)]
     pub looked_at: Option<u64>,
@@ -247,6 +250,7 @@ impl AItem {
             asked_at: None,
             since: None,
             answered: None,
+            answers: Vec::new(),
             later: None,
             looked_at: None,
             job_seen_at: None,

@@ -554,7 +554,7 @@ impl App {
         }
         if !h.handled.is_empty() {
             return format!(
-                "I handled {} since {}",
+                "I answered {} since {}",
                 h.handled.len(),
                 clock(self.assistant.since)
             );
@@ -1008,7 +1008,7 @@ impl App {
                 units.push(plain(Line::raw("")));
                 units.push(plain(Line::styled(
                     format!(
-                        " Since {} I handled {handled} for you",
+                        " Since {} I answered {handled} for you",
                         clock(self.assistant.since)
                     ),
                     grey,

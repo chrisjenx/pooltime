@@ -1044,3 +1044,55 @@ fn a_question_without_its_link_offers_to_ask_for_it() {
     let all = held_out(&mut a);
     assert!(matches!(&all[..], [Action::AssistantAsk(3)]), "{all:?}");
 }
+
+/// What the assistant answered by itself is said as the tool says it: the question and its answer,
+/// with what that rests on.
+#[test]
+fn what_it_answered_is_listed_by_question() {
+    let mut a = page_of(samples("needs_you", &[4]));
+    let mut v = samples("handled", &[13]).remove(0);
+    v["created_at"] = json!(NOW + 1);
+    a.assistant.since = NOW - 60_000;
+    let o = overview(samples("needs_you", &[4]), vec![], vec![v]);
+    load(&mut a, o, vec![]);
+    let head = row(&a, "Answered for you");
+    assert!(head.contains("Answered for you  1 ▸  since "), "{head}");
+    for _ in 0..12 {
+        if screen(&a, 120, 40).contains("❯ Answered for you") {
+            break;
+        }
+        press(&mut a, KeyCode::Down);
+    }
+    press(&mut a, KeyCode::Right);
+    let line = row(&a, "Which pay button?");
+    assert!(line.starts_with("· Which pay button? → Wide"), "{line}");
+    assert!(line.contains("checkout-buttons · "), "{line}");
+    row(
+        &a,
+        "Your rule, word for word: \"Buttons as on the cart page.\"",
+    );
+}
+
+/// "Later" once more to a job that was put off sends nothing, and nothing says it did.
+#[test]
+fn a_job_put_off_again_is_not_said_to_be_sent() {
+    let jobs = samples("jobs", &[11]);
+    let mut a = page_with(samples("needs_you", &[4]), jobs, vec![]);
+    for _ in 0..3 {
+        press(&mut a, KeyCode::Down);
+    }
+    press(&mut a, KeyCode::Right);
+    press(&mut a, KeyCode::Down);
+    ch(&mut a, ' ');
+    type_text(&mut a, "later");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(sent(&mut a)[0].words.as_deref(), Some("later"));
+    a.assistant_kept(11, Instant::now());
+    let s = screen(&a, 120, 40);
+    assert!(s.contains("nothing was sent"), "{s}");
+    assert!(!s.contains("you said \"later\""), "{s}");
+    assert!(
+        s.contains("Is it done now?") || s.contains("Your jobs  1"),
+        "{s}"
+    );
+}

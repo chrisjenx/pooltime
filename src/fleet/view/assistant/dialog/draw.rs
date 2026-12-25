@@ -556,12 +556,9 @@ impl App {
             return;
         }
         // Names and values in two columns, where the names are short.
-        let name = |s: &TodoStep| match &s.value {
-            Some(v) => s.text.strip_suffix(v.as_str()).map(|n| {
-                let n = n.trim_end().trim_end_matches(':');
-                one_line(n)
-            }),
-            None => s.open.then(|| one_line(&s.text)),
+        let name = |s: &TodoStep| {
+            let named = s.value.is_some() || s.open;
+            named.then(|| one_line(s.what()))
         };
         let most = if text_w < 80 { 20 } else { 26 };
         let widths = b.todo.iter().filter_map(name).map(|n| n.width());
@@ -580,7 +577,8 @@ impl App {
                 }
                 (None, _) => {
                     first.push(Span::styled("- ", grey));
-                    (2, one_line(&s.text))
+                    let all = if s.open { s.what() } else { &s.text };
+                    (2, one_line(all))
                 }
             };
             let next = || vec![Span::raw(" ".repeat(fr.text + lead))];

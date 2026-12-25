@@ -98,6 +98,10 @@ enum Msg {
     AssistantSent {
         id: i64,
     },
+    /// It said "later" once more of a job that was put off: that stays, and nothing was sent.
+    AssistantKept {
+        id: i64,
+    },
     /// The same, with its several answers in one message.
     AssistantSentAsOne {
         id: i64,
@@ -988,6 +992,7 @@ fn send_answer(
     Some(match a {
         Action::AssistantAnswer { id, text, force } => rt.spawn(async move {
             let msg = match c.assistant_answer(id, &text, force).await {
+                Ok(v) if v["sent_as"] == "kept" => Msg::AssistantKept { id },
                 Ok(_) => Msg::AssistantSent { id },
                 Err(e) => answer_failed(id, text, force, &e),
             };
@@ -1000,6 +1005,7 @@ fn send_answer(
             force,
         } => rt.spawn(async move {
             let msg = match c.assistant_answers(id, &answers, force).await {
+                Ok(v) if v["sent_as"] == "kept" => Msg::AssistantKept { id },
                 Ok(v) if answers.len() > 1 && v["sent_as"] == "message" => {
                     Msg::AssistantSentAsOne { id }
                 }
@@ -1470,6 +1476,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 app.assistant_setting_failed(&scope, level, care);
             }
             Msg::AssistantSent { id } => app.assistant_sent(id, now),
+            Msg::AssistantKept { id } => app.assistant_kept(id, now),
             Msg::AssistantSentAsOne { id } => app.assistant_sent_as_one(id, now),
             Msg::AssistantAsked { id, end } => app.assistant_asked(id, end, now),
             Msg::AssistantRestore {

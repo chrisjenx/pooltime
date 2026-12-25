@@ -423,6 +423,13 @@ impl App {
         let Some(p) = st.page.as_mut() else {
             return;
         };
+        // A job that was put off has its line under its own heading, but for an answer to it.
+        let jobs: Vec<i64> = (ov.iter().flat_map(|ov| &ov.jobs)).map(|i| i.id).collect();
+        let out = |id: &i64| {
+            let held = st.answered.iter().any(|a| a.item.id == *id);
+            held || st.returned.contains_key(id) || st.notes.iter().any(|n| n.item.id == *id)
+        };
+        p.order.retain(|id| !jobs.contains(id) || out(id));
         let before = p.order.len();
         let p_cursor = p.cursor.clone();
         // A session that was asked first and asks again: its new question has the old one's place.
@@ -2792,11 +2799,14 @@ impl App {
                 Section::Working => "Working".to_owned(),
                 Section::Other | Section::Older => "Other sessions".to_owned(),
                 Section::ToCheck => "To check".to_owned(),
-                Section::Handled => format!("Handled since {}", clock(self.assistant.since)),
+                Section::Handled => "Answered for you".to_owned(),
                 Section::Jobs => "Your jobs".to_owned(),
             };
             let of = rows.len() + older;
-            let text = format!("{name}  {of} {}", if open { "▾" } else { "▸" });
+            let mut text = format!("{name}  {of} {}", if open { "▾" } else { "▸" });
+            if s == Section::Handled {
+                text.push_str(&format!("  since {}", clock(self.assistant.since)));
+            }
             let mut head = if selected {
                 vec![Span::styled("❯ ", lavender), Span::styled(text, lavender)]
             } else {
@@ -2839,7 +2849,13 @@ impl App {
                             continue;
                         };
                         let title = self.assistant_title(&i, now_ms);
-                        if selected {
+                        if s == Section::Handled {
+                            let mut l = self.answered_for_you(&i, selected, edge);
+                            if selected {
+                                self.words_under(&mut l, *id, edge);
+                            }
+                            l
+                        } else if selected {
                             self.page_open_decision(&i, &title, width, fit.open, now_ms, now)
                         } else {
                             self.page_closed_decision(&i, &title, width, 1, now_ms)
@@ -3368,6 +3384,67 @@ impl App {
             hint,
             edge,
         ));
+        out
+    }
+
+    /// What the assistant answered by itself: each question with its answer, as the tool writes them
+    /// down, and what it rests on.
+    fn answered_for_you(&self, i: &AItem, selected: bool, edge: usize) -> CardLines {
+        let grey = Style::new().fg(GREY);
+        let mut rows: Vec<(String, String)> = (i.answers.iter())
+            .map(|a| {
+                let mut said = a.picked.clone();
+                said.extend(a.words.clone());
+                let mut said = one_line(&said.join(", "));
+                if let Some(n) = a.note.as_deref() {
+                    said.push_str(&format!(" · note: {}", one_line(n)));
+                }
+                (one_line(&a.question), said)
+            })
+            .collect();
+        if rows.is_empty() {
+            let asked = i.question.as_deref().map(without_options);
+            let asked = asked.map_or_else(|| i.name.clone(), one_line);
+            let said = i.reply.as_deref().map(one_line);
+            rows.push((asked, said.unwrap_or_else(|| "(not kept)".into())));
+        }
+        let why = |question: &str| {
+            let of = i.brief.iter().flat_map(|b| &b.dialog);
+            let mut of = of.filter(|q| one_line(&q.question) == question);
+            let why = of.find_map(|q| q.why.as_deref()).unwrap_or(&i.reason);
+            match one_line(why) {
+                w if w.is_empty() => w,
+                w => super::sentence(&w),
+            }
+        };
+        let mut out = CardLines::default();
+        let when = clock(i.created_at);
+        let mut right = vec![Span::styled(
+            format!("{} · {when}", clip(&one_line(&i.name), 32)),
+            grey,
+        )];
+        for (n, (question, said)) in rows.iter().enumerate() {
+            let mark = if selected && n == 0 { "❯ " } else { "  " };
+            let right = std::mem::take(&mut right);
+            let taken: usize = right.iter().map(Span::width).sum();
+            let room = edge.saturating_sub(taken + 6 + 2);
+            // The answer has the room first.
+            let said = clip_cols(said, room.saturating_sub(14).max(8));
+            let asked = clip_cols(question, room.saturating_sub(said.width() + 3).max(8));
+            let left = vec![
+                Span::styled(mark, Style::new().fg(LAVENDER)),
+                Span::styled("  · ", grey),
+                Span::raw(asked),
+                Span::styled(" → ", grey),
+                Span::raw(said),
+            ];
+            out.push(ends(left, right, edge));
+            let why = why(question);
+            if !why.is_empty() {
+                let why = clip_cols(&why, edge.saturating_sub(6));
+                out.push(Line::styled(format!("      {why}"), grey));
+            }
+        }
         out
     }
 
