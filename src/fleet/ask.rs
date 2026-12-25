@@ -39,6 +39,12 @@ impl Missing {
         }
     }
 
+    /// Whether a judge says that it is missing, and the assistant may ask for it by itself. The
+    /// others are found by code, and only the owner asks for them.
+    pub fn judged(self) -> bool {
+        !matches!(self, Missing::Link | Missing::Steps)
+    }
+
     /// As it reads after "ask for".
     pub fn words(self) -> &'static str {
         match self {

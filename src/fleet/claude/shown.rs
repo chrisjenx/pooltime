@@ -16,6 +16,8 @@ use crate::fleet::looks::{self, is_file, Look};
 /// The most kept of what messages and dialogs link to, and of what tools made.
 const MAX_LINKED: usize = 48;
 const MAX_MADE: usize = 24;
+/// And of the issues and pull requests it worked with.
+const MAX_USED: usize = 48;
 /// The longest command looked into for files.
 const MAX_COMMAND: usize = 20_000;
 /// Stands for the files of a folder, until [`check`].
@@ -23,8 +25,13 @@ const INSIDE: &str = "*.html";
 /// The most shown of a folder, and the page that shows the rest, where there is one.
 const MAX_INSIDE: usize = 12;
 const FRONT: &[&str] = &["index.html", "screens.html", "show.html", "README.md"];
-/// Tools that only read or look for files.
-const READERS: &[&str] = &["Read", "Glob", "Grep", "LS", "Agent", "Task"];
+/// Tools that write the one file they name, and those that give the owner files.
+const WRITERS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+const SENDERS: &[&str] = &["SendUserFile"];
+/// How much older than its command a file may be that the command made: clocks are read apart.
+const SKEW: u64 = 2_000;
+/// The most kept of the line a link stood in.
+const MAX_SAID: usize = 240;
 
 /// How much of a transcript's end is read: more than a peek does, as a few pictures a tool gave
 /// back can take all of that.
@@ -49,6 +56,7 @@ pub fn read(path: &Path, keep: impl FnMut(&str) -> bool) -> std::io::Result<Vec<
 /// What the transcript lines `rows` show.
 fn shown(rows: impl Iterator<Item = String>, mut keep: impl FnMut(&str) -> bool) -> Vec<Shown> {
     let (mut linked, mut made) = (Vec::new(), Vec::new());
+    let mut used: Vec<u64> = Vec::new();
     let mut cwd = String::new();
     for line in rows {
         // Most rows are what tools gave back.
@@ -82,14 +90,22 @@ fn shown(rows: impl Iterator<Item = String>, mut keep: impl FnMut(&str) -> bool)
                     });
                     add(&mut linked, links(&said, &cwd), at, "dialog");
                 }
-                "tool_use" if !READERS.contains(&of("name")) => {
+                "tool_use" => {
                     let input = c.get("input").unwrap_or(&Value::Null);
-                    let from = if matches!(of("name"), "Bash" | "Write" | "Edit") {
-                        "made"
-                    } else {
-                        "sent"
+                    let (found, from) = match of("name") {
+                        n if WRITERS.contains(&n) => (written(input, &cwd), "made"),
+                        n if SENDERS.contains(&n) => (sent(input, &cwd), "sent"),
+                        "Bash" => {
+                            let command = input.get("command").and_then(Value::as_str);
+                            let command = command.filter(|c| c.len() <= MAX_COMMAND);
+                            let (files, numbers) = ran(command.unwrap_or_default(), &cwd);
+                            used.extend(numbers);
+                            (files, "made")
+                        }
+                        _ => continue,
                     };
-                    add(&mut made, files(input, &cwd), at, from);
+                    let found = found.into_iter().map(|l| (l, String::new())).collect();
+                    add(&mut made, found, at, from);
                 }
                 _ => {}
             }
@@ -99,24 +115,70 @@ fn shown(rows: impl Iterator<Item = String>, mut keep: impl FnMut(&str) -> bool)
     newest(&mut made, MAX_MADE);
     linked.append(&mut made);
     linked.sort_by_key(|s| s.at);
+    used.reverse();
+    let mut seen = std::collections::HashSet::new();
+    used.retain(|n| seen.insert(*n));
+    linked.extend(used.into_iter().take(MAX_USED).map(|n| Shown {
+        target: format!("#{n}"),
+        from: "used".into(),
+        ..Shown::default()
+    }));
     linked
 }
 
-/// The links of a message, and the files it names by a path from the session's folder.
-fn links(text: &str, cwd: &str) -> Vec<Look> {
+/// The links of a message, and the files it names by a path from the session's folder, each with
+/// the line it stands in.
+fn links(text: &str, cwd: &str) -> Vec<(Look, String)> {
     let text = redact(text);
-    let mut out = looks::looks(&text, cwd);
-    for path in paths_in_text(&text) {
-        // A folder is what is in it ([`check`]).
-        if path.ends_with('/') && path.len() > 2 && !text.contains(&format!("]({path}")) {
-            named(&format!("{path}{INSIDE}"), cwd, &mut out);
+    let mut out: Vec<(Look, String)> = Vec::new();
+    let mut code = false;
+    for line in text.lines() {
+        let start = line.trim_start();
+        if start.starts_with("```") || start.starts_with("~~~") {
+            code = !code;
+            continue;
         }
-        let from_here = !path.starts_with(['/', '~']) && path.contains('/') && is_file(&path);
-        // A name in a longer address is no file here.
-        if from_here && !text.contains(&format!("/{path}")) {
-            named(&path, cwd, &mut out);
+        let mut here = if code {
+            Vec::new()
+        } else {
+            looks::looks(line, cwd)
+        };
+        for path in paths_in_text(line) {
+            // A folder is what is in it ([`check`]).
+            if path.ends_with('/') && path.len() > 2 && !line.contains(&format!("]({path}")) {
+                named(&format!("{path}{INSIDE}"), cwd, &mut here);
+            }
+            let from_here = !path.starts_with(['/', '~']) && path.contains('/') && is_file(&path);
+            // A name in a longer address is no file here.
+            if from_here && !line.contains(&format!("/{path}")) {
+                named(&path, cwd, &mut here);
+            }
+        }
+        if here.is_empty() {
+            continue;
+        }
+        let said = without_addresses(line);
+        for l in here {
+            if !out.iter().any(|(o, _)| o.target == l.target) {
+                out.push((l, said.clone()));
+            }
         }
     }
+    out
+}
+
+/// `line` with each markdown link as its label, cut.
+fn without_addresses(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("](") {
+        out.push_str(&rest[..at]);
+        out.push(' ');
+        rest = &rest[at + 2..];
+        rest = rest.find(')').map_or("", |end| &rest[end + 1..]);
+    }
+    out.push_str(rest);
+    out.truncate(out.floor_char_boundary(MAX_SAID));
     out
 }
 
@@ -131,24 +193,177 @@ fn named(path: &str, cwd: &str, out: &mut Vec<Look>) {
     );
 }
 
-/// The files to look at that a tool's `input` names.
-fn files(input: &Value, cwd: &str) -> Vec<Look> {
+/// The file to look at that an editing tool's `input` says it writes.
+fn written(input: &Value, cwd: &str) -> Vec<Look> {
+    let mut out = Vec::new();
+    let path = ["file_path", "notebook_path"]
+        .iter()
+        .find_map(|k| input.get(k)?.as_str());
+    if let Some(p) = path.filter(|p| is_file(p)) {
+        named(&redact(p), cwd, &mut out);
+    }
+    out
+}
+
+/// The files a tool gives the owner.
+fn sent(input: &Value, cwd: &str) -> Vec<Look> {
     let mut out = Vec::new();
     strings(input, &mut |s| {
-        if s.len() > MAX_COMMAND {
-            return;
-        }
-        // Where a command goes first.
-        let dir = s
-            .strip_prefix("cd ")
-            .and_then(|s| s.split([' ', '\n', ';']).next());
-        let dir = dir.filter(|d| d.starts_with('/') || d.starts_with("~/"));
-        for path in paths_in_text(&redact(s)) {
-            if is_file(&path) && !path.contains(['*', '$', '{']) {
-                named(&path, dir.unwrap_or(cwd), &mut out);
-            }
+        if is_file(s) && !s.contains('\n') {
+            named(&redact(s), cwd, &mut out);
         }
     });
+    out
+}
+
+/// The files to look at that the shell `command` writes, as far as it says so (`> a.png`,
+/// `-o a.png`, `--screenshot=a.png`, the last name of a `cp` or `mv`), and the issues and pull
+/// requests of the folder's own repository it names to `gh`.
+fn ran(command: &str, cwd: &str) -> (Vec<Look>, Vec<u64>) {
+    let (mut out, mut used) = (Vec::new(), Vec::new());
+    let mut dir = Some(cwd.to_owned());
+    for words in commands(command) {
+        let mut put = |path: &str| {
+            let whole = path.starts_with(['/', '~']);
+            let fine = is_file(path) && !path.contains(['*', '$', '{', '?']);
+            if let Some(d) = dir.as_deref().or(whole.then_some("")).filter(|_| fine) {
+                named(&redact(path), d, &mut out);
+            }
+        };
+        let word = |n: usize| words.get(n).map(String::as_str);
+        for (n, w) in words.iter().enumerate() {
+            let next = || word(n + 1).filter(|w| !w.starts_with('-'));
+            let to = match w.as_str() {
+                ">" | "-o" | "--output" | "--out" | "--outfile" | "--screenshot" => next(),
+                w => [
+                    "--output=",
+                    "--out=",
+                    "--outfile=",
+                    "--screenshot=",
+                    "--print-to-pdf=",
+                ]
+                .iter()
+                .find_map(|o| w.strip_prefix(o)),
+            };
+            to.into_iter().for_each(&mut put);
+        }
+        let args: Vec<&str> = words[1..]
+            .iter()
+            .take_while(|w| *w != ">")
+            .map(String::as_str)
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        match (words[0].as_str(), args.as_slice()) {
+            ("cp" | "mv", [from @ .., to]) if !from.is_empty() => {
+                put(to);
+                if to.ends_with('/') {
+                    let name = |f: &&str| f.rsplit('/').next().map(|n| format!("{to}{n}"));
+                    from.iter().filter_map(name).for_each(|p| put(&p));
+                }
+            }
+            ("cd", [to]) => {
+                dir = match (to, &dir) {
+                    (to, _) if to.contains(['$', '`', '~']) && !to.starts_with("~/") => None,
+                    (to, _) if to.starts_with(['/', '~']) => Some((*to).to_owned()),
+                    (to, _) if to.contains("..") => None,
+                    (to, Some(d)) => Some(format!("{d}/{to}")),
+                    _ => None,
+                }
+            }
+            // With no folder change the repository is the session's.
+            ("gh", ["issue" | "pr", _, number, ..]) if dir.as_deref() == Some(cwd) => {
+                let elsewhere = words
+                    .iter()
+                    .any(|w| w.starts_with("-R") || w.starts_with("--repo"));
+                used.extend(
+                    number
+                        .trim_start_matches('#')
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|_| !elsewhere),
+                );
+            }
+            _ => {}
+        }
+    }
+    (out, used)
+}
+
+/// The words of each simple command in the shell text `script`, `>` a word of its own; what
+/// stands in a here-document is no command.
+fn commands(script: &str) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = vec![Vec::new()];
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut until: Option<String> = None;
+    for line in script.split_inclusive('\n') {
+        if let Some(end) = &until {
+            if line.trim() == end {
+                until = None;
+            }
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if let Some(q) = quote {
+                match c {
+                    c if c == q => quote = None,
+                    '\\' if q == '"' => word.get_or_insert_default().extend(chars.next()),
+                    c => word.get_or_insert_default().push(c),
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    word.get_or_insert_default();
+                }
+                '\\' if chars.peek() == Some(&'\n') => {
+                    chars.next();
+                }
+                '\\' => word.get_or_insert_default().extend(chars.next()),
+                '<' if chars.peek() == Some(&'<') && until.is_none() => {
+                    let rest: String = chars.clone().skip(1).collect();
+                    // `<<<` is a word, not a document.
+                    if !rest.starts_with('<') {
+                        let end = rest.trim_start_matches(['-', ' ']);
+                        let end = end.split([' ', '\n', ';', '|', '&', ')', '>']).next();
+                        until = end.map(|e| e.trim_matches(['\'', '"', '\\']).to_owned());
+                        until = until.filter(|e| !e.is_empty());
+                    }
+                    chars.next();
+                }
+                '>' => {
+                    // `2>` and `>&2` go to no file of the owner's.
+                    let mark = word.take();
+                    let errors = mark.as_deref() == Some("2");
+                    if let Some(w) = mark.filter(|w| !matches!(w.as_str(), "1" | "2" | "&")) {
+                        out.last_mut().expect("one").push(w);
+                    }
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                    }
+                    let mark = if errors { "2>" } else { ">" };
+                    out.last_mut().expect("one").push(mark.into());
+                }
+                ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' => {
+                    out.last_mut().expect("one").extend(word.take());
+                    if !matches!(c, ' ' | '\t') {
+                        out.push(Vec::new());
+                    }
+                }
+                '#' if word.is_none() => break,
+                c => word.get_or_insert_default().push(c),
+            }
+        }
+        // A comment took the line's end with it.
+        if quote.is_none() && !line.ends_with("\\\n") {
+            out.last_mut().expect("one").extend(word.take());
+            out.push(Vec::new());
+        }
+    }
+    out.last_mut().expect("one").extend(word);
+    out.retain(|w| !w.is_empty());
     out
 }
 
@@ -161,13 +376,14 @@ fn strings(v: &Value, f: &mut impl FnMut(&str)) {
     }
 }
 
-fn add(to: &mut Vec<Shown>, found: Vec<Look>, at: Option<u64>, from: &str) {
-    to.extend(found.into_iter().map(|l| Shown {
+fn add(to: &mut Vec<Shown>, found: Vec<(Look, String)>, at: Option<u64>, from: &str) {
+    to.extend(found.into_iter().map(|(l, said)| Shown {
         label: l.label,
         target: l.target,
         at,
         from: from.to_owned(),
-        wont: None,
+        said,
+        ..Shown::default()
     }));
 }
 
@@ -200,30 +416,108 @@ pub fn wont(path: &Path, refused: &str) -> &'static str {
     }
 }
 
+/// Whether something on the way to `path` is in a folder macOS guards: opening it may make the
+/// machine ask whoever sits there, and wait. Found without going into such a folder.
+pub fn guarded(path: &Path, home: Option<&Path>) -> bool {
+    use crate::fleet::agent::files::privacy_folder;
+    let mut path = path.to_path_buf();
+    for _ in 0..16 {
+        if privacy_folder(&path, home).is_some() {
+            return true;
+        }
+        // The first link on the way, followed by hand.
+        let mut at = std::path::PathBuf::new();
+        let mut parts = path.components();
+        let mut next = None;
+        while let Some(c) = parts.next() {
+            at.push(c);
+            if let Ok(to) = std::fs::read_link(&at) {
+                at.pop();
+                next = Some(at.join(to).join(parts.as_path()));
+                break;
+            }
+        }
+        let Some(to) = next else {
+            return false;
+        };
+        path = plain_path(&to);
+    }
+    true
+}
+
+/// `path` without `.` and `..`.
+fn plain_path(path: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Look for each of `shown` where `read` opens files (it fails with the reason): one that doesn't
-/// open says why, and a made one that doesn't is left out.
+/// open says why, and a made one that doesn't, or that is older than what is said to have made it,
+/// is left out. What is in a folder macOS guards is not touched ([`Shown::unchecked`]).
 pub fn check(
     shown: &mut Vec<Shown>,
     home: Option<&Path>,
     mut read: impl FnMut(&str) -> Result<(), String>,
 ) {
+    use crate::fleet::agent::files::{expand_tilde, GUARDED};
     let mut out = Vec::with_capacity(shown.len());
-    for s in shown.drain(..) {
-        match s.target.strip_suffix(INSIDE) {
-            Some(dir) => out.extend(inside(dir, &s, home)),
+    for mut s in shown.drain(..) {
+        let dir = s.target.strip_suffix(INSIDE).map(str::to_owned);
+        let file = !s.target.contains("://") && s.from != "used";
+        let path = expand_tilde(dir.as_deref().unwrap_or(&s.target), home);
+        s.unchecked = file && guarded(&path, home);
+        match dir {
+            Some(_) if s.unchecked => {}
+            Some(dir) => out.extend(inside(&dir, &s, home)),
             None => out.push(s),
         }
     }
     *shown = out;
     let mut seen: std::collections::HashMap<String, Option<String>> = Default::default();
-    for s in shown.iter_mut().filter(|s| !s.target.contains("://")) {
+    let files = |s: &&mut Shown| !s.target.contains("://") && s.from != "used" && !s.unchecked;
+    for s in shown.iter_mut().filter(files) {
         let found = seen.entry(s.target.clone()).or_insert_with(|| {
-            let path = crate::fleet::agent::files::expand_tilde(&s.target, home);
-            read(&s.target).err().map(|e| wont(&path, &e).to_owned())
+            let path = expand_tilde(&s.target, home);
+            let why = read(&s.target).err()?;
+            Some(match why.as_str() {
+                GUARDED => why,
+                _ => wont(&path, &why).to_owned(),
+            })
         });
-        s.wont.clone_from(found);
+        s.unchecked = found.as_deref() == Some(GUARDED);
+        s.wont = found.clone().filter(|_| !s.unchecked);
     }
-    shown.retain(|s| s.wont.is_none() || matches!(s.from.as_str(), "message" | "dialog"));
+    shown.retain(|s| match s.from.as_str() {
+        "made" => {
+            let path = expand_tilde(&s.target, home);
+            let time = || std::fs::metadata(&path).ok()?.modified().ok();
+            let new = || {
+                let at = time()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                Some(at.as_millis() as u64 + SKEW >= s.at?)
+            };
+            s.wont.is_none() && !s.unchecked && new() == Some(true)
+        }
+        "sent" => s.wont.is_none(),
+        _ => true,
+    });
+}
+
+/// `shown` where nobody looked whether it opens: without the folders, which only looking lists.
+pub fn not_looked_at(mut shown: Vec<Shown>) -> Vec<Shown> {
+    shown.retain(|s| !s.target.ends_with(INSIDE) && s.from != "made");
+    for s in &mut shown {
+        s.unchecked = !s.target.contains("://") && s.from != "used";
+    }
+    shown
 }
 
 /// A file of the session's folder `cwd` that isn't there, but on the default branch of its `repo`,
@@ -238,6 +532,9 @@ pub fn else_on_github(shown: &mut [Shown], cwd: &Path, repo: &str) {
         let Ok(rel) = path.strip_prefix(cwd) else {
             continue;
         };
+        if guarded(cwd, home.as_deref()) {
+            return;
+        }
         if let Some((link, _)) = super::named::on_github(cwd, rel, repo) {
             (s.target, s.wont) = (link, None);
         }
@@ -248,9 +545,6 @@ pub fn else_on_github(shown: &mut [Shown], cwd: &Path, repo: &str) {
 /// each by its name.
 fn inside(dir: &str, s: &Shown, home: Option<&Path>) -> Vec<Shown> {
     let path = crate::fleet::agent::files::expand_tilde(dir, home);
-    if crate::fleet::agent::files::privacy_folder(&path, home).is_some() {
-        return Vec::new();
-    }
     let names = std::fs::read_dir(&path).into_iter().flatten().flatten();
     let names = names
         .take(1000)
@@ -381,6 +675,139 @@ mod tests {
     }
 
     #[test]
+    fn only_what_a_tool_wrote_is_made() {
+        let bash = |c: &str| {
+            let rows = [uses("2026-12-01T10:00:00Z", "Bash", json!({"command": c}))];
+            let got = shown(rows.into_iter(), |_| true);
+            got.iter().map(|s| s.target.clone()).collect::<Vec<_>>()
+        };
+        for no in [
+            "grep -n fill logo.svg",
+            "cat docs/x.md",
+            "git log -- docs/x.md",
+            "echo 'see > a.png'",
+            "cat > run.sh <<'E'\ndraw > a.png\nE",
+            "draw a.png 2> log.txt",
+            "cd $X && draw > a.png",
+            "python3 - <<'E'\nopen('a.png')\nE",
+            "# draw > a.png",
+        ] {
+            assert_eq!(bash(no), Vec::<String>::new(), "{no}");
+        }
+        for (yes, want) in [
+            ("draw > a.png", "/w/app/a.png"),
+            ("draw >a.png", "/w/app/a.png"),
+            (
+                "chrome --headless --screenshot=/w/s.png https://example.com",
+                "/w/s.png",
+            ),
+            ("cd shots; convert x.png -o b.png", "/w/app/shots/b.png"),
+            (
+                "cp /tmp/x.png .scratch/c.png && ls",
+                "/w/app/.scratch/c.png",
+            ),
+            ("mv /tmp/d.png /w/out/", "/w/out/d.png"),
+            ("cat > plan.md <<EOF\nx > y.png\nEOF", "/w/app/plan.md"),
+        ] {
+            assert_eq!(bash(yes), [want], "{yes}");
+        }
+        // What is in a file, and a message to another agent, is none either.
+        let rows = [
+            uses(
+                "2026-12-01T10:00:00Z",
+                "Write",
+                json!({"file_path": "/w/a.txt", "content": "/w/b.png"}),
+            ),
+            uses(
+                "2026-12-01T10:00:00Z",
+                "SendMessage",
+                json!({"to": "x", "message": "/w/c.png"}),
+            ),
+            uses(
+                "2026-12-01T10:00:00Z",
+                "mcp__x__upload",
+                json!({"path": "/w/d.png"}),
+            ),
+        ];
+        assert_eq!(shown(rows.into_iter(), |_| true), []);
+    }
+
+    #[test]
+    fn the_numbers_it_worked_with_are_its_repositorys() {
+        let c = "gh pr view 88 && gh issue view '#12' --json body; gh pr merge 5 -R o/other; \
+                 gh pr list; cd /x && gh pr view 6";
+        let rows = [uses("2026-12-01T10:00:00Z", "Bash", json!({"command": c}))];
+        let got = shown(rows.into_iter(), |_| true);
+        let got: Vec<_> = got.iter().map(told).collect();
+        assert_eq!(got, [("#12", "used"), ("#88", "used")]);
+    }
+
+    #[test]
+    fn a_file_older_than_what_made_it_was_only_read() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.png").to_string_lossy().into_owned();
+        std::fs::write(&path, "x").unwrap();
+        let now = crate::util::now_ms();
+        for (at, stays) in [(now - 60_000, true), (now + 60_000, false)] {
+            let mut all = vec![Shown {
+                target: path.clone(),
+                from: "made".into(),
+                at: Some(at),
+                ..Shown::default()
+            }];
+            check(&mut all, None, |_| Ok(()));
+            assert_eq!(all.len(), usize::from(stays));
+        }
+    }
+
+    /// A folder macOS guards is not gone into: opening it may leave the machine asking someone.
+    #[test]
+    fn a_guarded_folder_is_never_touched() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join("Desktop/shots")).unwrap();
+        std::fs::create_dir(home.join("app")).unwrap();
+        std::os::unix::fs::symlink("../Desktop/shots", home.join("app/shots")).unwrap();
+        let of = |target: &str| Shown {
+            target: target.into(),
+            from: "message".into(),
+            at: Some(1),
+            ..Shown::default()
+        };
+        let mut all = vec![
+            of("~/Desktop/a.png"),
+            of("~/app/shots/b.png"),
+            of("~/Desktop/shots/*.html"),
+            of("~/app/c.png"),
+        ];
+        let mut asked = Vec::new();
+        check(&mut all, Some(&home), |p| {
+            asked.push(p.to_owned());
+            Err("no".into())
+        });
+        assert_eq!(asked, ["~/app/c.png"]);
+        let got: Vec<_> = all
+            .iter()
+            .map(|s| (&*s.target, s.unchecked, s.wont.is_some()))
+            .collect();
+        let want = [
+            ("~/Desktop/a.png", true, false),
+            ("~/app/shots/b.png", true, false),
+            ("~/app/c.png", false, true),
+        ];
+        assert_eq!(got, want);
+        // One the session wrote elsewhere, in such a folder: known only by looking.
+        let mut all = vec![of("~/app/c.png")];
+        check(&mut all, Some(&home), |_| {
+            Err(crate::fleet::agent::files::GUARDED.into())
+        });
+        assert!(all[0].unchecked && all[0].wont.is_none());
+        // With no time to look, no name that stands for a folder is left.
+        let left = not_looked_at(vec![of("~/x/*.html"), of("~/x/a.png")]);
+        assert_eq!(left.len(), 1);
+    }
+
+    #[test]
     fn a_file_made_again_is_there_once_and_the_newest_stay() {
         let at = |n: usize| format!("2026-12-01T10:{n:02}:00Z");
         let mut rows: Vec<String> = (0..40)
@@ -411,6 +838,7 @@ mod tests {
             of(p("dir.md"), "message"),
             of(p("no.png"), "message"),
             of(p("gone.png"), "made"),
+            of("#12".into(), "used"),
             of("https://example.com".into(), "message"),
         ];
         check(&mut all, None, |t| match t.ends_with("a.png") {
@@ -418,7 +846,14 @@ mod tests {
             false => Err("no".into()),
         });
         let got: Vec<_> = all.iter().map(|s| s.wont.as_deref()).collect();
-        let want = [None, Some("gone"), Some("folder"), Some("refused"), None];
+        let want = [
+            None,
+            Some("gone"),
+            Some("folder"),
+            Some("refused"),
+            None,
+            None,
+        ];
         assert_eq!(got, want);
     }
 }

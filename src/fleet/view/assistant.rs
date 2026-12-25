@@ -3548,6 +3548,7 @@ impl App {
             target: target.as_ref(),
             prs: &o.prs,
             repo: crate::fleet::looks::repo_of(&i.project),
+            looks: &i.looks,
         };
         let text_w = cw.saturating_sub(LABEL_W + 1).max(8);
         let label = |l: &str| Span::styled(format!(" {}", pad(l, LABEL_W - 1)), grey);

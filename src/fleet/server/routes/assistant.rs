@@ -583,7 +583,8 @@ async fn item_get(
             item.asked = asked_of(&s, &peek, item.stall);
             let said = item.question.as_deref().into_iter();
             let (brief, asked) = (item.brief.as_ref(), item.asked.as_ref());
-            name_numbers(&mut item.looks, &s.info.project, said, brief, asked);
+            let known = run::known_numbers(&s, Some(&peek));
+            name_numbers(&mut item.looks, &s.info.project, &known, said, brief, asked);
         }
     }
     Ok(Json(item))

@@ -1872,6 +1872,10 @@ pub struct ItemBrief {
         deserialize_with = "steps_or_none"
     )]
     pub todo: Vec<TodoStep>,
+    /// What it names and the agent couldn't read (`issue #163`): the steps may stand there. Set by
+    /// the agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_unread: Vec<String>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -1901,8 +1905,9 @@ fn steps_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<TodoStep>
 /// One thing the owner is to do.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoStep {
-    /// The action, with its value and where.
-    #[serde(rename = "do")]
+    /// The action, with its value and where, as the text it comes from says it. A judge gives the
+    /// words it quotes.
+    #[serde(rename = "do", alias = "quote")]
     pub text: String,
     /// Where that stands: `message`, `issue #163`, `docs/ops/shop.md`.
     #[serde(default)]
@@ -2071,7 +2076,7 @@ impl ItemBrief {
     /// The most facts that are kept.
     pub const FACTS: usize = 4;
     /// The longest step of what the owner is to do, and the most of them.
-    pub const STEP_MAX: usize = 200;
+    pub const STEP_MAX: usize = 280;
     pub const STEPS: usize = 8;
 
     /// Whether it says nothing at all.
@@ -2374,6 +2379,13 @@ impl ItemBrief {
             parts,
             look_first: look,
             job: job.filter(|j| *j),
+            todo_unread: match todo.is_empty() && job == Some(true) {
+                true => (self.todo_unread.into_iter())
+                    .take(4)
+                    .map(|t| cut(one_line(&t), 60))
+                    .collect(),
+                false => Vec::new(),
+            },
             todo,
             irreversible: false,
         };

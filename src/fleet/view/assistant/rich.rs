@@ -16,6 +16,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::super::links::{self, Target};
 use super::super::ui::{safe_url, tone_color};
+use crate::fleet::looks::{self, Look, Numbered};
 use crate::fleet::proto::PrInfo;
 
 /// Where a run of text links to, and the colour it keeps (a PR number keeps its PR's).
@@ -58,6 +59,8 @@ pub struct Linker<'a> {
     pub prs: &'a [PrInfo],
     /// Its repository, `owner/repo`, for the issues it names by number; empty for none.
     pub repo: &'a str,
+    /// Its issues and pull requests the server knows ([`crate::fleet::looks::numbered`]).
+    pub looks: &'a [Look],
 }
 
 impl Linker<'_> {
@@ -65,6 +68,7 @@ impl Linker<'_> {
     /// their labels, linked to their address where it may be opened; bare web addresses, file
     /// paths and the session's PR numbers are linked.
     pub fn words(&self, text: &str) -> Vec<Word> {
+        let own = self.own_numbers(text);
         let mut words: Vec<Word> = Vec::new();
         let mut cur: Word = Vec::new();
         // Whether `cur` holds only text outside any markdown link (it is then looked at for
@@ -77,7 +81,7 @@ impl Linker<'_> {
             let word = std::mem::take(cur);
             if *bare {
                 let text: String = word.iter().map(|p| p.text.as_str()).collect();
-                words.push(self.bare(&text));
+                words.push(self.bare(&text, &own));
             } else {
                 words.push(word);
             }
@@ -118,6 +122,25 @@ impl Linker<'_> {
         words
     }
 
+    /// The numbers written bare in `text` (`#12`) that are its repository's.
+    fn own_numbers(&self, text: &str) -> Vec<u64> {
+        if !text.contains('#') {
+            return Vec::new();
+        }
+        let prs = self.prs.iter().filter_map(|p| Numbered::at(&p.url));
+        let looks = self.looks.iter().filter_map(|l| Numbered::at(&l.target));
+        let known: Vec<Numbered> = prs.chain(looks).collect();
+        // A session in no repository's folder may still have pull requests in one.
+        let repo = match (self.repo, known.first()) {
+            ("", Some(k)) => k.of.clone(),
+            (repo, _) => repo.to_owned(),
+        };
+        let own = |k: &&Numbered| k.of.eq_ignore_ascii_case(&repo);
+        let known: Vec<u64> = known.iter().filter(own).map(|k| k.n).collect();
+        let all = looks::numbered(text, &repo, &known, false);
+        all.iter().filter(own).map(|k| k.n).collect()
+    }
+
     /// A markdown link's address, opened from the view: a plain web link as it is, a file
     /// through the session's target; with what it names (the address, or the file's path).
     fn address(&self, addr: &str) -> Option<(To, String)> {
@@ -139,7 +162,7 @@ impl Linker<'_> {
 
     /// A word outside any markdown link: a web address, one of the session's PR numbers, or
     /// the file paths it holds, linked; the rest plain.
-    fn bare(&self, word: &str) -> Word {
+    fn bare(&self, word: &str, own: &[u64]) -> Word {
         // A `file://` address shows as the path it names (and links as that path).
         let word = &no_file_scheme(word);
         let lead_len = word
@@ -171,7 +194,8 @@ impl Linker<'_> {
                 }),
             });
         }
-        if let Some(n) = core.strip_prefix('#').and_then(|n| n.parse::<u64>().ok()) {
+        let number = core.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
+        if let Some(n) = number.filter(|n| own.contains(n)) {
             if let Some(p) = self.prs.iter().find(|p| p.number == n && safe_url(&p.url)) {
                 return around(Piece {
                     text: core.to_owned(),
@@ -182,10 +206,16 @@ impl Linker<'_> {
                 });
             }
         }
-        if let Some((url, len)) = crate::fleet::looks::number_link(core, self.repo) {
+        let found = looks::number_at(core, self.repo);
+        // A bare one may be another project's, or no issue at all.
+        let found = found.filter(|(f, _)| !core.starts_with('#') || own.contains(&f.n));
+        if let Some((found, len)) = found {
             let mut w = around(Piece {
                 text: core[..len].to_owned(),
-                to: Some(To { url, fg: None }),
+                to: Some(To {
+                    url: found.url(),
+                    fg: None,
+                }),
             });
             if len < core.len() {
                 let at = w.len() - usize::from(!tail.is_empty());
@@ -807,6 +837,7 @@ mod tests {
             target: Some(&target),
             prs: &[],
             repo: "",
+            looks: &[],
         };
         let words = l.words(
             "see [the shot](file:///home/u/repo/a%20b.png) and [docs](https://example.com/x).",
@@ -832,6 +863,7 @@ mod tests {
             target: Some(&target),
             prs: &[],
             repo: "",
+            looks: &[],
         };
         let words = l.words("[shot.png](file:///home/u/repo/shot.png) and src/app.rs:12");
         let urls: Vec<String> = words
@@ -933,6 +965,7 @@ mod tests {
             target: Some(&target),
             prs: &[],
             repo: "",
+            looks: &[],
         };
         let words = l.words("see file:///home/u/a.txt now");
         assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
@@ -996,6 +1029,7 @@ mod tests {
             target: None,
             prs: &prs,
             repo: "",
+            looks: &[],
         };
         let words = l.words("(see https://example.com/a), #412. #9");
         let t: Vec<_> = words.iter().flat_map(|w| texts(w)).collect();

@@ -42,9 +42,33 @@ pub struct Look {
     /// Why it does not open ([`Shown::wont`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wont: Option<String>,
+    /// Nobody looked whether it is there: opening it may make its machine ask someone there first
+    /// ([`Shown::unchecked`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+    /// It may be what the question means, no more: only its kind fits, or it is from long before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub maybe: bool,
 }
 
 impl Look {
+    /// Whether it may be the `what` a judge says to look at. An issue or a pull request only
+    /// where that names it, or one of its sort.
+    pub fn may_be(&self, what: &str) -> bool {
+        if let Some(n) = Numbered::at(&self.target) {
+            let said = words(what);
+            let sort = if self.target.contains("/pull/") {
+                &["pr", "pull"][..]
+            } else {
+                &["issue", "pr", "pull"][..]
+            };
+            return said
+                .iter()
+                .any(|w| sort.contains(&w.as_str()) || *w == n.n.to_string());
+        }
+        Wants::of(what).fits(&self.label, &self.target)
+    }
+
     pub fn new(label: String, target: String) -> Look {
         Look {
             label,
@@ -60,6 +84,8 @@ impl Look {
             at: s.at,
             from: if is_made(s) { "made" } else { "" }.into(),
             wont: s.wont.clone(),
+            unchecked: s.unchecked,
+            maybe: false,
         }
     }
 }
@@ -112,6 +138,11 @@ fn in_line(line: &str, cwd: &str, room: &mut usize, out: &mut Vec<Look>) {
         let label = match tidy(label) {
             l if l.is_empty() => tidy(name_of(&target)),
             l if names_an_address(&l) => tidy(host_of(&target).unwrap_or(name_of(&target))),
+            // It reads as a file, and opens a web page.
+            l if is_file(&l) || is_text(&l) => match host_of(&target) {
+                Some(host) => tidy(&format!("{l} ({host})")),
+                None => l,
+            },
             l => l,
         };
         out.push(Look::new(label, target));
@@ -370,11 +401,308 @@ fn number<'a>(word: &'a str, repo: &'a str) -> Option<(&'a str, u64, usize)> {
         .then(|| Some((of, word[at + 1..end].parse().ok()?, end)))?
 }
 
-/// Where `#12` or `owner/repo#12` at the start of `word` leads on GitHub, and how long it is.
-/// `repo`: the session's own, as `owner/repo`. An issue's address leads to a pull request too.
-pub fn number_link(word: &str, repo: &str) -> Option<(String, usize)> {
+/// An issue or pull request that a text names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Numbered {
+    /// Its repository, `owner/repo`.
+    pub of: String,
+    pub n: u64,
+}
+
+impl Numbered {
+    /// `#12` in the session's own `repo`, else `owner/repo#12`.
+    pub fn label(&self, repo: &str) -> String {
+        if self.of.eq_ignore_ascii_case(repo) {
+            format!("#{}", self.n)
+        } else {
+            format!("{}#{}", self.of, self.n)
+        }
+    }
+
+    /// An issue's address leads to a pull request too.
+    pub fn url(&self) -> String {
+        format!("https://github.com/{}/issues/{}", self.of, self.n)
+    }
+
+    /// The one that `url` leads to.
+    pub fn at(url: &str) -> Option<Numbered> {
+        let mut p = url
+            .strip_prefix("https://github.com/")?
+            .split(['/', '#', '?']);
+        let (o, r, kind, n) = (p.next()?, p.next()?, p.next()?, p.next()?);
+        ["issues", "pull"].contains(&kind).then_some(())?;
+        let of = format!("{o}/{r}");
+        Some(Numbered {
+            of,
+            n: n.parse().ok()?,
+        })
+    }
+}
+
+/// The `#12` or `owner/repo#12` that `word` starts with, and how long that is.
+pub fn number_at(word: &str, repo: &str) -> Option<(Numbered, usize)> {
     let (of, n, len) = number(word, repo)?;
-    Some((format!("https://github.com/{of}/issues/{n}"), len))
+    let of = of.to_owned();
+    Some((Numbered { of, n }, len))
+}
+
+/// Words that may stand before `#12`, or before "PR #12", and name no other project. After any
+/// other word it is taken for that one's ("infra #36", "option #2").
+const PLAIN_BEFORE: &[&str] = &[
+    "a",
+    "about",
+    "after",
+    "against",
+    "also",
+    "an",
+    "and",
+    "approve",
+    "are",
+    "as",
+    "at",
+    "because",
+    "before",
+    "behind",
+    "block",
+    "blocked",
+    "blocks",
+    "both",
+    "build",
+    "but",
+    "by",
+    "can",
+    "check",
+    "close",
+    "closed",
+    "closes",
+    "closing",
+    "did",
+    "does",
+    "draft",
+    "every",
+    "existing",
+    "file",
+    "filed",
+    "fix",
+    "fixed",
+    "fixes",
+    "follow-up",
+    "for",
+    "from",
+    "github",
+    "has",
+    "how",
+    "if",
+    "in",
+    "into",
+    "is",
+    "it",
+    "its",
+    "land",
+    "landed",
+    "lands",
+    "last",
+    "linked",
+    "merge",
+    "merged",
+    "merges",
+    "merging",
+    "my",
+    "new",
+    "next",
+    "not",
+    "now",
+    "of",
+    "old",
+    "on",
+    "once",
+    "only",
+    "open",
+    "opened",
+    "or",
+    "our",
+    "over",
+    "per",
+    "publish",
+    "push",
+    "rebase",
+    "related",
+    "release",
+    "reopen",
+    "revert",
+    "review",
+    "reviewed",
+    "same",
+    "see",
+    "separate",
+    "ship",
+    "since",
+    "so",
+    "than",
+    "that",
+    "the",
+    "their",
+    "then",
+    "these",
+    "this",
+    "those",
+    "to",
+    "tracking",
+    "under",
+    "until",
+    "update",
+    "updated",
+    "via",
+    "vs",
+    "waits",
+    "was",
+    "when",
+    "whether",
+    "while",
+    "with",
+    "without",
+    "yes",
+    "your",
+];
+/// Words that say what `#12` is.
+const NUMBERED: &[&str] = &["issue", "issues", "pr", "prs"];
+
+/// The issues and pull requests that `text` names, each once. A bare `#12` is `repo`'s only where
+/// the text says that it is an issue or a pull request and names no other project beside it, or
+/// where it is among the `known` numbers of that repository; with one doubtful mention of a number
+/// none of its bare ones counts. `linked`: also those that a link or an address leads to.
+pub fn numbered(text: &str, repo: &str, known: &[u64], linked: bool) -> Vec<Numbered> {
+    let mut out: Vec<Numbered> = Vec::new();
+    let mut doubt: Vec<u64> = Vec::new();
+    let own_name = repo.rsplit('/').next().unwrap_or_default().to_lowercase();
+    let own = |of: &str| !repo.is_empty() && of.eq_ignore_ascii_case(repo);
+    let mut room = MAX_SCAN;
+    for line in text.lines() {
+        // The words before this one in its sentence; none where a bracket or a stop is between.
+        let mut before: Vec<String> = Vec::new();
+        // The number just before: whose it is taken for.
+        let mut last: Option<bool> = None;
+        // Another repository was named in this sentence.
+        let mut abroad = false;
+        let mut rest = line.trim_start();
+        while !rest.is_empty() {
+            if let Some((label, target, after)) = link(rest, &mut room) {
+                let to = Numbered::at(target);
+                let away = to.as_ref().is_none_or(|t| !own(&t.of));
+                abroad |= away && to.is_some();
+                if away {
+                    // The same number further on is the linked one's.
+                    let named = label
+                        .split(['#', ' ', '(', ')'])
+                        .filter_map(|w| w.parse::<u64>().ok());
+                    doubt.extend(named.filter(|_| label.contains('#')));
+                }
+                if linked {
+                    out.extend(to);
+                }
+                rest = after.trim_start();
+                before = vec!["(link)".into()];
+                last = None;
+                continue;
+            }
+            // A link may start inside a word.
+            let ends = |(_, c): &(usize, char)| c.is_whitespace() || *c == '[';
+            let end = rest.char_indices().skip(1).find(ends);
+            let (word, after) = rest.split_at(end.map_or(rest.len(), |(at, _)| at));
+            rest = after.trim_start();
+            if word.starts_with("https://") {
+                let to = Numbered::at(word.trim_end_matches(['.', ',', ')', ':', ';']));
+                abroad |= to.as_ref().is_some_and(|t| !own(&t.of));
+                out.extend(to.filter(|_| linked));
+                before = vec!["(link)".into()];
+                if word.ends_with([',', ';', '.', ')']) {
+                    before.clear();
+                }
+                last = None;
+                continue;
+            }
+            let edge = |c: char| "()[]<>{}`'\"|,;:*".contains(c);
+            for part in word.split_inclusive(edge) {
+                let stop = part.ends_with(|c: char| "([<{|,;".contains(c));
+                let part = part.strip_suffix(edge).unwrap_or(part);
+                let bare = part.trim_matches(['.', '!', '?', '&', '-', '–', '—', '…']);
+                let bare = bare.trim_end_matches('/');
+                for part in bare
+                    .split('/')
+                    .filter(|_| bare.starts_with('#'))
+                    .chain(std::iter::once(bare).filter(|_| !bare.starts_with('#')))
+                {
+                    let Some((of, n, _)) = number(part, repo) else {
+                        // `#12` of a session in no repository, or no number at all.
+                        if part.is_empty() {
+                            continue;
+                        }
+                        if !matches!(part, "and" | "or" | "to") {
+                            last = None;
+                        }
+                        before.push(part.to_lowercase());
+                        continue;
+                    };
+                    if !part.starts_with('#') {
+                        abroad |= !own(of);
+                        out.push(Numbered {
+                            of: of.to_owned(),
+                            n,
+                        });
+                        last = Some(own(of));
+                        continue;
+                    }
+                    let mut words = before.iter().rev().map(String::as_str);
+                    let mut w = words.next();
+                    let mut said = w.is_some_and(|w| NUMBERED.contains(&w));
+                    if said {
+                        w = words.next();
+                    } else if matches!(w, Some("request" | "requests")) {
+                        w = words.next().filter(|w| *w != "pull").or_else(|| {
+                            said = true;
+                            words.next()
+                        });
+                    }
+                    let joined = matches!(w, None | Some("and" | "or" | "to")) && !said;
+                    let ours = match last.filter(|_| joined) {
+                        Some(as_last) => as_last,
+                        None => {
+                            let named = w.is_some_and(|w| w == own_name || own(w));
+                            let plain = w.is_none_or(|w| PLAIN_BEFORE.contains(&w));
+                            let sure = named || (said && plain && !abroad);
+                            sure || (plain && !abroad && known.contains(&n))
+                        }
+                    };
+                    last = Some(ours);
+                    before.clear();
+                    match ours {
+                        true => out.push(Numbered {
+                            of: repo.to_owned(),
+                            n,
+                        }),
+                        false => doubt.push(n),
+                    }
+                }
+                if stop {
+                    before.clear();
+                }
+            }
+            if word.ends_with(['.', '!', '?']) {
+                before.clear();
+                (last, abroad) = (None, false);
+            }
+        }
+    }
+    // One that stands as another's somewhere may be that one everywhere.
+    let mut have: Vec<(String, u64)> = Vec::new();
+    out.retain(|r| {
+        let id = (r.of.to_lowercase(), r.n);
+        let fine = !(own(&r.of) && doubt.contains(&r.n));
+        let new = !have.contains(&id);
+        have.push(id);
+        fine && new
+    });
+    out
 }
 
 /// The GitHub repository a session's `project` (`owner/repo[/folder]`) is in; empty for a folder.
@@ -390,45 +718,30 @@ pub fn repo_of(project: &str) -> &str {
     }
 }
 
-/// The issues and pull requests `text` names by number, each once and none that `looks` has.
-pub fn numbers(text: &str, repo: &str, looks: &mut Vec<Look>) {
-    let key = |url: &str| {
-        let rest = url.strip_prefix("https://github.com/")?;
-        let mut p = rest.split(['/', '#', '?']);
-        let (o, r, kind, n) = (p.next()?, p.next()?, p.next()?, p.next()?);
-        ["issues", "pull"]
-            .contains(&kind)
-            .then(|| format!("{o}/{r}#{n}"))
-    };
-    let mut have: Vec<String> = looks.iter().filter_map(|l| key(&l.target)).collect();
-    let edge = |c: char| c.is_whitespace() || "()[]<>{}`'\"|,;:*".contains(c);
-    for word in text.split(edge) {
-        let Some((of, n, _)) = number(word, repo) else {
-            continue;
-        };
-        let id = format!("{of}#{n}");
-        if have.len() >= MAX_NUMBERS || have.contains(&id) {
-            continue;
+/// Add the issues and pull requests that `text` names ([`numbered`]) and `looks` doesn't have.
+pub fn numbers(text: &str, repo: &str, known: &[u64], looks: &mut Vec<Look>) {
+    let mut have: Vec<Numbered> = looks
+        .iter()
+        .filter_map(|l| Numbered::at(&l.target))
+        .collect();
+    for r in numbered(text, repo, known, false) {
+        if have.len() < MAX_NUMBERS && !have.contains(&r) {
+            looks.push(Look::new(r.label(repo), r.url()));
+            have.push(r);
         }
-        let label = if of == repo {
-            format!("#{n}")
-        } else {
-            id.clone()
-        };
-        let target = format!("https://github.com/{of}/issues/{n}");
-        looks.push(Look::new(label, target));
-        have.push(id);
     }
 }
 
 /// Whether one of `looks` may be the `what` a judge says to look at, and opens as far as anyone
 /// looked.
 pub fn shows(looks: &[Look], what: &str) -> bool {
-    let wants = Wants::of(what);
-    let named = |l: &Look| l.label.starts_with('#') && what.contains(&l.label);
-    let open = looks.iter().filter(|l| l.wont.is_none());
-    open.into_iter()
-        .any(|l| named(l) || wants.fits(&l.label, &l.target))
+    looks.iter().any(|l| l.wont.is_none() && l.may_be(what))
+}
+
+/// Whether the `what` a judge says to look at is nowhere: not among `looks`. `pull`: the session
+/// has a pull request, which may be what it means unless it says a kind ("the drawings").
+pub fn owes(looks: &[Look], what: &str, pull: bool) -> bool {
+    !shows(looks, what) && !(pull && kinds(what).is_empty())
 }
 
 /// What words ask the owner to look at.
@@ -486,7 +799,10 @@ impl Wants {
         let words = words(text);
         let has = |of: &[&str]| words.iter().any(|w| of.contains(&w.as_str()));
         Wants {
-            picture: has(PICTURES),
+            // "The design doc" is a doc.
+            picture: words.iter().any(|w| {
+                PICTURES.contains(&w.as_str()) && !(w == "design" && has(&SAID_KINDS[..6]))
+            }),
             paper: has(PAPERS),
             pull: has(&["pr", "pull"]),
         }
@@ -520,7 +836,7 @@ impl Wants {
 /// How far before a question what is linked to or made is taken for what it means.
 const LINKED_BEFORE: u64 = 24 * 3600 * 1000;
 const MADE_BEFORE: u64 = 2 * 3600 * 1000;
-/// Links this long before it are surely what it speaks of.
+/// Links this long before it may be what it speaks of by their kind alone.
 const NEAR: u64 = 3600 * 1000;
 /// And how many messages with something to open back.
 const MESSAGES_BACK: usize = 12;
@@ -538,9 +854,55 @@ pub struct Meant<'a> {
     pub judged: bool,
 }
 
+/// The things that `text` calls by their kind ("the drawings", "the plan").
+fn kinds(text: &str) -> Vec<String> {
+    let mut w = words(text);
+    w.retain(|w| KINDS.contains(&w.as_str()) || SAID_KINDS.contains(&w.as_str()));
+    w
+}
+
+/// Pictures by any name; and papers, which have to be called the same.
+const KINDS: &[&str] = &[
+    "picture",
+    "drawing",
+    "screenshot",
+    "mock",
+    "mockup",
+    "image",
+    "render",
+    "sketch",
+    "diagram",
+    "photo",
+    "prototype",
+    "gallery",
+    "video",
+    "layout",
+];
+const SAID_KINDS: &[&str] = &[
+    "spec", "doc", "document", "plan", "report", "writeup", "design", "pdf",
+];
+
+/// Whether `s` is of one of `kinds`.
+fn of_kind(s: &Shown, kinds: &[String]) -> bool {
+    let picture = Wants {
+        picture: true,
+        ..Wants::default()
+    };
+    let called = words(&format!("{} {}", s.label, name_of(&s.target)));
+    let low = s.target.to_ascii_lowercase();
+    kinds.iter().any(|k| match k.as_str() {
+        k if KINDS.contains(&k) => picture.fits(&s.label, &s.target),
+        "doc" | "document" => low.ends_with(".md") || low.ends_with(".pdf"),
+        "pdf" => low.ends_with(".pdf"),
+        k => called.iter().any(|c| c == k),
+    })
+}
+
 /// The question's own `asking` looks with what its agent found of them in `shown`, and where
-/// something is `meant` and none of them is that, what
-/// came before it: linked to in a message, else made. `at`: when the question was put.
+/// something is `meant` and none of them is that, what came before it: linked to in a message,
+/// else made. `at`: when the question was put. Nothing is better than the wrong thing: what came
+/// before is taken only where it shares a telling word with the question, or where the question
+/// says its kind and it is the last of that kind; and it is a `maybe` where only that much fits.
 pub fn find(
     asking: Vec<Look>,
     shown: &[Shown],
@@ -549,8 +911,9 @@ pub fn find(
 ) -> Vec<Look> {
     let mut own = asking;
     for l in &mut own {
-        let seen = shown.iter().rfind(|s| s.target == l.target);
-        l.wont = seen.and_then(|s| s.wont.clone());
+        if let Some(s) = shown.iter().rfind(|s| s.target == l.target) {
+            (l.wont, l.unchecked) = (s.wont.clone(), s.unchecked);
+        }
     }
     let Some(meant) = meant else {
         own.truncate(MAX_LOOKS);
@@ -559,17 +922,22 @@ pub fn find(
     let wants = Wants::of(meant.what);
     let opens = |l: &Look| l.wont.is_none() && wants.fits(&l.label, &l.target);
     if own.iter().any(opens) {
+        // What is meant first.
+        own.sort_by_key(|l| !l.may_be(meant.what));
         own.truncate(MAX_LOOKS);
         return own;
     }
-    let before = |s: &&Shown, most: u64| match (s.at, at) {
+    let ago = |s: &Shown| Some(at?.saturating_sub(s.at?));
+    let before = |s: &Shown, most: u64| match (s.at, at) {
         (Some(s), Some(at)) => s <= at && at - s <= most,
-        _ => true,
+        // Nothing says that it came before.
+        _ => false,
     };
-    let fits = |s: &&Shown| wants.fits(&s.label, &s.target);
-    let linked = |s: &&Shown| !is_made(s) && before(s, LINKED_BEFORE) && fits(s);
-    let linked: Vec<&Shown> = shown.iter().filter(linked).collect();
-    // The message nearest to the question whose links are called what it calls them.
+    let linked: Vec<&Shown> = shown
+        .iter()
+        .filter(|s| ["message", "dialog"].contains(&s.from.as_str()) && before(s, LINKED_BEFORE))
+        .collect();
+    // By message, the nearest first.
     let mut messages: Vec<Vec<&Shown>> = Vec::new();
     for s in linked.iter().rev() {
         let full = messages.len() == MESSAGES_BACK;
@@ -579,48 +947,133 @@ pub fn find(
             _ => messages.push(vec![s]),
         }
     }
-    let named = distinct(&format!("{} {}", meant.what, meant.question));
-    let score = |m: &[&Shown]| {
-        let of: String = m
-            .iter()
-            .map(|s| format!("{} {} ", s.label, name_of(&s.target)))
-            .collect();
-        let of = distinct(&of);
-        named.iter().filter(|w| of.contains(w)).count()
-    };
-    let near = |m: &[&Shown]| match (m[0].at, at) {
-        (Some(s), Some(at)) => at.saturating_sub(s) <= NEAR,
-        _ => true,
-    };
-    // Links from long before count only when they are called what a judge says is to be seen: any
-    // others would show the owner the wrong thing.
-    let may = |m: &[&Shown]| near(m) || (meant.judged && score(m) > 1);
-    let alive = |m: &[&Shown]| m.iter().any(|s| s.wont.is_none());
-    let alive: Vec<&Vec<&Shown>> = messages.iter().filter(|m| alive(m) && may(m)).collect();
-    // The nearest that is called so at all, else the nearest.
-    let best = (alive.iter().find(|m| score(m) > 0)).or(alive.first());
-    // A note is written for many a reason: only one the question names.
-    let tools = made(shown, |s| {
-        let picture = wants.picture && !s.target.to_ascii_lowercase().ends_with(".md");
-        is_made(s) && before(s, MADE_BEFORE) && fits(s) && (picture || score(&[s]) > 0)
+    let called = |s: &Shown| distinct(&format!("{} {} {}", s.label, name_of(&s.target), s.said));
+    // A word that many messages have tells nothing.
+    let mut telling = distinct(&format!("{} {}", meant.what, meant.question));
+    telling.retain(|w| {
+        // Its kind is asked for apart.
+        if PICTURES.contains(&w.as_str()) || PAPERS.contains(&w.as_str()) {
+            return false;
+        }
+        let has = |m: &&Vec<&Shown>| m.iter().any(|s| called(s).contains(w));
+        messages.iter().filter(has).count() <= 2
     });
-    let mut found: Vec<Look> = match best {
-        Some(m) => m.iter().map(|s| Look::of(s)).collect(),
-        None => tools,
+    let shares = |s: &Shown| called(s).iter().filter(|w| telling.contains(w)).count();
+    let kinds = kinds(meant.what);
+    let fits = |s: &Shown| {
+        if kinds.is_empty() {
+            wants.fits(&s.label, &s.target)
+        } else {
+            of_kind(s, &kinds)
+        }
     };
-    if found.is_empty() && own.is_empty() {
-        // Nothing opens: what it meant, as gone.
-        let last = messages.first().filter(|m| may(m)).into_iter().flatten();
-        found = last.map(|s| Look::of(s)).collect();
+    let near = |s: &Shown| ago(s).is_some_and(|a| a <= NEAR);
+
+    // Called what the question calls it: by one word nearby, by two from long before. Certain only
+    // nearby, by two words or by the one there is.
+    let sole = telling.iter().filter(|w| distinct(meant.what).contains(w));
+    let sole = sole.count() == 1;
+    let named = |alive: bool| {
+        messages.iter().find_map(|m| {
+            let is = |s: &&&Shown| {
+                let words = shares(s);
+                (s.wont.is_none() == alive) && fits(s) && (words > 1 || (words == 1 && near(s)))
+            };
+            let look = |s: &&Shown| Look {
+                maybe: !near(s) || !(sole || shares(s) > 1),
+                ..Look::of(s)
+            };
+            let set: Vec<Look> = m.iter().filter(is).map(look).collect();
+            (!set.is_empty()).then_some(set)
+        })
+    };
+    // Else the last of the kind that it says.
+    let last_of_kind = |alive: bool| {
+        let of = |s: &&&Shown| (s.wont.is_none() == alive) && fits(s);
+        let m = messages.iter().find(|m| m.iter().any(|s| of(&s)))?;
+        (near(m[0]) && (!kinds.is_empty() || meant.judged)).then_some(())?;
+        let doubt = kinds.is_empty() || !says_kind(meant.question, &kinds);
+        let look = |s: &&Shown| Look {
+            maybe: doubt,
+            ..Look::of(s)
+        };
+        Some(m.iter().filter(of).map(look).collect::<Vec<_>>())
+    };
+    let tools = || {
+        let mut found = made(shown, |s| {
+            is_made(s) && before(s, MADE_BEFORE) && fits(s) && shares(s) > 0
+        });
+        if found.is_empty() && kinds.iter().any(|k| KINDS.contains(&k.as_str())) {
+            found = made(shown, |s| is_made(s) && before(s, NEAR) && fits(s));
+            found.iter_mut().for_each(|l| l.maybe = true);
+        }
+        (!found.is_empty()).then_some(found)
+    };
+    let (called, last) = (named(true), last_of_kind(true));
+    let sure = |l: &Option<Vec<Look>>| l.iter().flatten().next().is_some_and(|l| !l.maybe);
+    let first = if !sure(&called) && sure(&last) {
+        last.or(called)
+    } else {
+        called.or(last)
+    };
+    let mut found = first.or_else(tools);
+    // "The five pictures", and there are three: not all of them, or others.
+    let few = |l: &Vec<Look>| l.len() < how_many(&format!("{}\n{}", meant.what, meant.question));
+    if let Some(l) = found.as_mut().filter(|l| few(l)) {
+        l.iter_mut().for_each(|l| l.maybe = true);
     }
+    // Nothing opens: what it meant, as gone.
+    let gone = || {
+        named(false)
+            .or_else(|| last_of_kind(false))
+            .filter(|_| own.is_empty())
+    };
+    let mut found = found.or_else(gone).unwrap_or_default();
     found.retain(|f| !own.iter().any(|o| o.target == f.target));
     found.extend(own);
     found.truncate(MAX_LOOKS);
     found
 }
 
+/// How many of one kind `text` speaks of ("the five new pictures", "pictures 1 to 4"); 0 where it
+/// doesn't say.
+fn how_many(text: &str) -> usize {
+    const NAMES: &[&str] = &[
+        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ];
+    let words = words(text);
+    let number = |w: &String| {
+        let named = NAMES.iter().position(|n| n == w).map(|n| n + 2);
+        named.or_else(|| w.parse().ok()).filter(|n| *n <= MAX_LOOKS)
+    };
+    let at = |n: usize| words.get(n).and_then(number);
+    let kinds = words.iter().enumerate();
+    let kinds = kinds.filter(|(_, w)| KINDS.contains(&w.as_str()));
+    let of = |n: usize| {
+        let to = words.get(n + 2).is_some_and(|w| w == "to" || w == "and");
+        let last = at(n + 3).filter(|_| to && at(n + 1).is_some());
+        last.or_else(|| (1..=3).find_map(|b| at(n.checked_sub(b)?)))
+    };
+    kinds.filter_map(|(n, _)| of(n)).max().unwrap_or(0)
+}
+
+/// Words that may follow "the drawing" and don't make it part of another thing's name.
+const AFTER_KIND: &[&str] = &[
+    "a", "above", "again", "all", "an", "and", "are", "as", "at", "attached", "before", "below",
+    "but", "by", "can", "correct", "cover", "do", "does", "enough", "fine", "fit", "for", "from",
+    "good", "great", "has", "have", "here", "i", "if", "in", "into", "is", "it", "linked", "look",
+    "make", "match", "need", "now", "of", "ok", "okay", "on", "or", "read", "ready", "right",
+    "say", "show", "so", "stand", "still", "that", "then", "this", "to", "up", "want", "was",
+    "were", "when", "with", "work", "yet", "you", "your",
+];
+
+/// Whether `question` itself speaks of one of `kinds` as shown.
+fn says_kind(question: &str, kinds: &[String]) -> bool {
+    speaks_of(question).is_some_and(|s| words(&s).iter().any(|w| kinds.contains(w)))
+}
+
 /// The files tools wrote last, together, that are still there.
-fn made(shown: &[Shown], wanted: impl Fn(&&Shown) -> bool) -> Vec<Look> {
+fn made(shown: &[Shown], wanted: impl Fn(&Shown) -> bool) -> Vec<Look> {
     let files: Vec<&Shown> = shown
         .iter()
         .filter(|s| wanted(s) && s.wont.is_none())
@@ -638,17 +1091,143 @@ fn made(shown: &[Shown], wanted: impl Fn(&&Shown) -> bool) -> Vec<Look> {
 
 /// Words any two messages share.
 const COMMON: &[&str] = &[
-    "with", "from", "this", "that", "your", "when", "what", "which", "once", "same", "after",
-    "before", "first", "question", "answer", "answered", "session", "small", "https", "http",
-    "the", "and", "for", "are", "you", "was", "not", "all", "new", "old", "see", "one", "two",
-    "can", "may", "its", "has", "but", "any", "how", "why", "png", "jpg", "html", "should",
+    "with",
+    "from",
+    "this",
+    "that",
+    "your",
+    "when",
+    "what",
+    "which",
+    "once",
+    "same",
+    "after",
+    "before",
+    "first",
+    "question",
+    "answer",
+    "answered",
+    "session",
+    "small",
+    "https",
+    "http",
+    "the",
+    "and",
+    "for",
+    "are",
+    "you",
+    "was",
+    "not",
+    "all",
+    "new",
+    "old",
+    "see",
+    "one",
+    "two",
+    "can",
+    "may",
+    "its",
+    "has",
+    "but",
+    "any",
+    "how",
+    "why",
+    "png",
+    "jpg",
+    "html",
+    "should",
+    "want",
+    "have",
+    "will",
+    "would",
+    "could",
+    "does",
+    "done",
+    "make",
+    "made",
+    "build",
+    "built",
+    "ready",
+    "good",
+    "okay",
+    "right",
+    "here",
+    "there",
+    "them",
+    "they",
+    "then",
+    "than",
+    "into",
+    "over",
+    "only",
+    "just",
+    "like",
+    "need",
+    "each",
+    "both",
+    "three",
+    "four",
+    "five",
+    "more",
+    "most",
+    "next",
+    "last",
+    "work",
+    "working",
+    "change",
+    "changed",
+    "current",
+    "version",
+    "github",
+    "issue",
+    "merge",
+    "merged",
+    "main",
+    "branch",
+    "open",
+    "start",
+    "user",
+    "also",
+    "still",
+    "while",
+    "shown",
+    "show",
+    "tell",
+    "says",
+    "said",
+    "look",
+    "file",
+    "folder",
+    "readme",
+    "index",
+    "docs",
+    "with",
+    "without",
+    "about",
+    "because",
+    "been",
+    "were",
+    "where",
+    "keep",
+    "approve",
+    "happy",
+    "anything",
+    "something",
+    "nothing",
+    "write",
+    "phase",
+    "step",
+    "final",
+    "recommended",
+    "option",
 ];
 
 /// The words that tell one thing from another.
 fn distinct(text: &str) -> Vec<String> {
     let mut w = words(text);
     let plain = |w: &String| {
-        w.chars().count() > 2
+        w.chars().count() > 3
+            && !w.bytes().all(|b| b.is_ascii_digit())
             && !PICTURES.contains(&w.as_str())
             && !PAPERS.contains(&w.as_str())
             && !COMMON.contains(&w.as_str())
@@ -662,16 +1241,39 @@ fn distinct(text: &str) -> Vec<String> {
 /// What `question` speaks of as shown already ("the seven drawings", "pictures 1 to 5"), in its
 /// words; none where it only offers to make some.
 pub fn speaks_of(question: &str) -> Option<String> {
+    // Whether `w` stands there as one, not several.
+    let one_word = |low: &str, w: &str| !low.contains(&format!("{w}s"));
     const POINTS: &[&str] = &[
         "the", "these", "those", "this", "both", "two", "three", "four", "five", "six", "seven",
         "eight", "nine", "new", "redone", "my", "attached", "linked", "a", "an",
     ];
     const OFFERS: &[&str] = &[
-        "make", "draw", "take", "create", "produce", "write", "capture",
+        "make", "draw", "take", "create", "produce", "write", "capture", "send", "sent", "redo",
+    ];
+    /// What says of a sentence that asks nothing that the owner is to look.
+    const WAITS: &[&str] = &[
+        "above",
+        "linked",
+        "attached",
+        "your ok",
+        "your answer",
+        "your approval",
+        "your sign-off",
+        "your pick",
+        "your call",
+        "for you to",
+        "you've looked",
+        "you've read",
+        "had a look",
+        "ready for",
     ];
     let sentences = question.split_inclusive(['.', '?', '!', '\n', ';']);
     sentences
         .filter(|s| {
+            let low = s.to_lowercase().replace('\u{2019}', "'");
+            if !s.contains('?') && !WAITS.iter().any(|w| low.contains(w)) {
+                return false;
+            }
             let words = words(s);
             words.iter().enumerate().any(|(n, w)| {
                 let shown = |w: &str| {
@@ -682,7 +1284,11 @@ pub fn speaks_of(question: &str) -> Option<String> {
                 let before = &words[from..n];
                 let has = |of: &[&str]| before.iter().any(|w| of.contains(&w.as_str()));
                 let counted = words.get(n + 1).is_some_and(|w| w.parse::<u8>().is_ok());
-                shown(w) && (counted || (has(POINTS) && !has(OFFERS)))
+                // "The photo check" is a check.
+                let of_another = words.get(n + 1).is_some_and(|next| {
+                    one_word(&low, w) && !shown(next) && !AFTER_KIND.contains(&next.as_str())
+                });
+                shown(w) && !of_another && (counted || (has(POINTS) && !has(OFFERS)))
             })
         })
         .map(str::trim)
@@ -768,7 +1374,7 @@ mod tests {
             ("bank.example.org", "example.com"),
             ("Pay at bank.example.org now", "example.com"),
             ("The cart page", "The cart page"),
-            ("cart.html", "cart.html"),
+            ("cart.html", "cart.html (example.com)"),
         ] {
             let got = found(&format!("[{label}](https://example.com/a)"));
             assert_eq!(got[0].0, want, "{label}");
@@ -824,7 +1430,7 @@ mod tests {
             target: target.into(),
             at: Some(at),
             from: from.into(),
-            wont: None,
+            ..Shown::default()
         }
     }
 
@@ -845,7 +1451,7 @@ mod tests {
     #[test]
     fn what_is_meant_is_found_in_an_earlier_message() {
         let all = [
-            shown("The old map", "/w/map.png", 10 * MIN, "message"),
+            shown("The old garden", "/w/map.png", 10 * MIN, "message"),
             shown("The cart", "/w/cart.png", 50 * MIN, "message"),
             shown("The list", "/w/list.png", 50 * MIN, "message"),
             shown("notes.md", "/w/notes.md", 55 * MIN, "message"),
@@ -862,7 +1468,12 @@ mod tests {
         assert_eq!(targets(&got), ["/w/cart.png", "/w/list.png", "/w/log.md"]);
         assert_eq!(got[0].at, Some(50 * MIN));
         // The one it names, though another is nearer.
-        let got = find(vec![], &all, at, judged("the map drawing", "Is it good?"));
+        let got = find(
+            vec![],
+            &all,
+            at,
+            judged("the garden drawing", "Is it good?"),
+        );
         assert_eq!(targets(&got), ["/w/map.png"]);
         // Its own message has it, or nothing is meant: nothing else is looked for.
         let mine = looks("[cart](/w/new.png)", "/w");
@@ -923,6 +1534,23 @@ mod tests {
             ("Should I make the mocks now?", false),
             ("May I merge it?", false),
             ("Which colour should the badge have?", false),
+            (
+                "The five new pictures still wait for your OK. Shall I go on?",
+                true,
+            ),
+            ("It's in the two mocks linked above. Shall I go on?", true),
+            ("The photo check works on 99 photos. Shall I go on?", false),
+            (
+                "You approved those pictures yesterday. Shall I go on?",
+                false,
+            ),
+            (
+                "Later I'll send two more pictures for your OK. Go on?",
+                false,
+            ),
+            ("Is that why you sent the photo?", false),
+            ("Shall I raise the photo check limit to 200?", false),
+            ("Does the plan cover what you want?", true),
         ] {
             assert_eq!(speaks_of(text).is_some(), is, "{text}");
         }
@@ -931,8 +1559,8 @@ mod tests {
     #[test]
     fn numbers_lead_to_their_issue() {
         let mut l = looks("[the PR](https://github.com/o/shop/pull/88)", "/w");
-        let text = "Did #163 land, (o/other#7), PR #88 and #163? Not a#1, #12ab, /x/y#3 or ##.";
-        numbers(text, "o/shop", &mut l);
+        let text = "Did #163 land, PR #88 and #163? As (o/other#7). Not a#1, #12ab, /x/y#3 or ##.";
+        numbers(text, "o/shop", &[163], &mut l);
         let got: Vec<_> = l.iter().map(|l| (&*l.label, &*l.target)).collect();
         assert_eq!(
             got[1..],
@@ -943,10 +1571,178 @@ mod tests {
         );
         // No repository of its own.
         let mut l = vec![];
-        numbers("#163", repo_of("~/notes"), &mut l);
+        numbers("issue #163", repo_of("~/notes"), &[163], &mut l);
         assert_eq!(l, []);
         assert_eq!(repo_of("o/shop/web/app"), "o/shop");
         assert_eq!(repo_of("shop"), "");
+    }
+
+    #[test]
+    fn a_bare_number_is_only_the_sessions_where_the_text_says_so() {
+        let of = |text: &str, known: &[u64]| -> Vec<String> {
+            let all = numbered(text, "o/shop", known, false);
+            all.iter().map(|r| r.label("o/shop")).collect()
+        };
+        for (text, known, want) in [
+            ("I filed [infra #36](https://github.com/o/infra/issues/36). It waits on tools #307.", &[][..], &[][..]),
+            ("I filed [infra #36](https://github.com/o/infra/issues/36). Issue #36 waits.", &[], &[]),
+            ("Header #333 or #444?", &[], &[]),
+            ("option #1 or #2", &[1, 2], &[]),
+            ("It waits on tools PR #307 and #308", &[307, 308], &[]),
+            ("o/tools PR #307", &[], &[]),
+            ("As o/tools#7 says, PR #8 is next", &[], &["o/tools#7"]),
+            ("Is #12 fine?", &[], &[]),
+            ("Is #12 fine?", &[12], &["#12"]),
+            ("Merge #12, #13 and #14?", &[12, 13], &["#12", "#13", "#14"]),
+            ("Merge PR #12 now", &[], &["#12"]),
+            ("The open pull request #12 (issue #9)", &[], &["#12", "#9"]),
+            ("Issues #1, #2 and #3", &[], &["#1", "#2", "#3"]),
+            ("shop #4 and o/shop#5", &[], &["#4", "#5"]),
+            ("PRs: #12/#13", &[], &["#12", "#13"]),
+            ("The filters (#12) are in", &[12], &["#12"]),
+            ("Ünï #12 é#1, issue #7…", &[], &["#7"]),
+            ("tools — issue #7", &[7], &[]),
+            ("As https://example.com/a), #412.", &[412], &["#412"]),
+        ] {
+            assert_eq!(of(text, known), want, "{text} {known:?}");
+        }
+        let linked =
+            "[the form](https://github.com/o/shop/issues/5), https://github.com/o/x/pull/6.";
+        let all = numbered(linked, "o/shop", &[], true);
+        let all: Vec<_> = all.iter().map(|r| r.label("o/shop")).collect();
+        assert_eq!(all, ["#5", "o/x#6"]);
+        assert_eq!(numbered(&"[#1 ".repeat(100_000), "o/shop", &[], true), []);
+    }
+
+    /// An earlier link is offered only for what the question says of it.
+    #[test]
+    fn an_unrelated_earlier_link_is_not_offered() {
+        let said = |label: &str, target: &str, at: u64, said: &str| Shown {
+            said: said.into(),
+            ..shown(label, target, at, "message")
+        };
+        let all = [
+            said(
+                "The log",
+                "/w/log.png",
+                10 * MIN,
+                "The log of the nightly run",
+            ),
+            said(
+                "On a phone",
+                "/w/a.png",
+                40 * MIN,
+                "- the checkout, on a phone",
+            ),
+            said("notes.md", "/w/notes.md", 50 * MIN, "notes.md"),
+        ];
+        let ask = |question: &str, all: &[Shown], at: u64| {
+            let what = speaks_of(question);
+            let meant = what.as_deref().map(|what| Meant {
+                what,
+                question,
+                judged: false,
+            });
+            let got = find(vec![], all, Some(at), meant);
+            got.iter()
+                .map(|l| (l.target.clone(), l.maybe))
+                .collect::<Vec<_>>()
+        };
+        let at = 60 * MIN;
+        for no in [
+            "Should I go ahead with the plan?",
+            "Is the spec fine as it stands?",
+            "Which of the two do you want?",
+        ] {
+            assert_eq!(ask(no, &all, at), [], "{no}");
+        }
+        let phone = [("/w/a.png".to_owned(), false)];
+        // The last of the kind it says; or by a word of the line it stood in, before nearer ones.
+        assert_eq!(ask("Are the drawings good?", &all, at), phone);
+        let more = [
+            &all[..],
+            &[shown("The map", "/w/map.png", 55 * MIN, "message")],
+        ]
+        .concat();
+        assert_eq!(ask("Is the checkout picture good?", &more, at), phone);
+        // Hours back one word or the kind is not enough; two words are.
+        let later = 5 * 60 * MIN;
+        assert_eq!(ask("Are the drawings good?", &all, later), []);
+        assert_eq!(ask("Is the checkout picture good?", &all, later), []);
+        assert_eq!(
+            ask("Is the checkout picture on the phone good?", &all, later),
+            [("/w/a.png".to_owned(), true)]
+        );
+        // A plan that is called one.
+        let plan = [shown("The plan", "/w/x.md", 50 * MIN, "message")];
+        assert_eq!(ask("Should I go ahead with the plan?", &plan, at).len(), 1);
+        // A word that is everywhere tells nothing.
+        let every: Vec<Shown> = (1..6)
+            .map(|n| said("x", &format!("/w/{n}.html"), n * MIN, "the checkout"))
+            .collect();
+        assert_eq!(ask("Is the checkout document done?", &every, 6 * MIN), []);
+    }
+
+    /// A pull request, or a link to something else, is not the drawings.
+    #[test]
+    fn what_is_no_drawing_does_not_stand_for_the_drawings() {
+        let issue = Look::new("#7".into(), "https://github.com/o/shop/issues/7".into());
+        let notes = Look::new("notes".into(), "/w/notes.md".into());
+        let cart = Look::new("The cart".into(), "/w/cart.png".into());
+        let what = "the drawings";
+        for pull in [true, false] {
+            assert!(owes(&[], what, pull));
+            assert!(owes(&[issue.clone(), notes.clone()], what, pull));
+            assert!(!owes(std::slice::from_ref(&cart), what, pull));
+        }
+        assert!(owes(&[], "the change", false) && !owes(&[], "the change", true));
+        assert!(!issue.may_be("the figures") && issue.may_be("issue #7") && issue.may_be("PR 7"));
+        assert!(notes.may_be("the figures"));
+    }
+
+    #[test]
+    fn a_weak_match_is_a_maybe() {
+        let all = [shown("On a phone", "/w/a.png", 50 * MIN, "message")];
+        let at = Some(60 * MIN);
+        let of = |what, question, all: &[Shown]| {
+            let got = find(vec![], all, at, judged(what, question));
+            got.iter().map(|l| l.maybe).collect::<Vec<_>>()
+        };
+        assert_eq!(of("the drawings", "Are the drawings good?", &all), [false]);
+        assert_eq!(of("the drawings", "Shall I go on?", &all), [true]);
+        assert_eq!(of("the phone", "Shall I go on?", &all), [false]);
+        // Made by a tool, and only of the kind.
+        let made = [shown("x1.png", "/w/x1.png", 50 * MIN, "made")];
+        assert_eq!(of("the drawings", "Are the drawings good?", &made), [true]);
+        let used = [shown("", "#12", 50 * MIN, "used")];
+        assert_eq!(
+            of("the drawings", "Are the drawings good?", &used),
+            Vec::<bool>::new()
+        );
+    }
+
+    #[test]
+    fn fewer_than_the_question_counts_are_a_maybe() {
+        for (text, n) in [
+            ("The five new pictures wait for your OK.", 5),
+            ("Are pictures 1 to 4 fine?", 4),
+            ("Are the drawings good, in 3 days?", 0),
+            ("Is picture 2 good?", 0),
+            ("In 2026 the mock", 0),
+        ] {
+            assert_eq!(how_many(text), n, "{text}");
+        }
+        let all = [shown("On a phone", "/w/a.png", 50 * MIN, "message")];
+        let q = "Are the two drawings good?";
+        let got = find(vec![], &all, Some(60 * MIN), judged("the drawings", q));
+        assert!(got[0].maybe);
+    }
+
+    #[test]
+    fn a_label_like_a_file_says_what_host_it_opens() {
+        let got = found("[notes.md](https://evil.example/x) [run.sh](https://evil.example/y)");
+        let got: Vec<_> = got.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(got, ["notes.md (evil.example)", "evil.example"]);
     }
 
     #[test]

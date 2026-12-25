@@ -2546,28 +2546,41 @@ there before anything was read:
   not say (an older agent); `created_at` is when it was listed.
 - `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog and the message
   link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`),
-  any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then every
-  issue and pull request the question, the brief, the answers and the message name by number (`#12` in the
-  session's own repository, `owner/repo#12`). A relative path is put
+  any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then the
+  issues and pull requests that the question, the brief, the answers and the message name: `owner/repo#12`,
+  and `#12` where the text calls it an issue or a pull request, or the session worked with that number
+  itself, and names no other project beside it ("infra #36" is nobody's). A label that looks like a file on
+  a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
   after the session's folder, and one in its home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens. Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
 
-  Where the judge names something to look at first, or the question speaks of something shown ("the seven
-  drawings"), and none of these is that, code looks further, in the last 48 MB of the transcript: the links
-  of the session's messages before the question, the nearest first (up to an hour back, or a day where
-  they are called what the judge says), then the files its tools wrote or sent in the two hours before.
-  Such a one has `at`, when it was written (Unix ms), and `from: "made"` for a file. A folder a message
-  names stands for its `index.html`, or for the files in it. The judge never gives a target.
+  Where the judge names something to look at first, or the question asks about something shown ("Are the
+  seven drawings good?"), and none of these is that, code looks further, in the last 48 MB of the
+  transcript, and takes only what the question says of it: a link of an earlier message where its label, file
+  name or line shares a telling word with the question (two of them beyond an hour, up to a day), or the
+  links of the last message within the hour that has any of the kind the question names; else files that the
+  session's tools wrote or sent. Nothing else is taken: no link is better than another one. `maybe: true`
+  says that the match is weak: only the kind fits and the question doesn't name it, one word of several
+  fits, it is more than an hour old, or there are fewer than the question counts. Such a one has `at`, when
+  it was written (Unix ms), and `from: "made"` for a file: one that `Write` or `Edit` wrote or a command's
+  output names (`-o`, `>`, the target of `cp` and `mv`) and that is newer than that command, never one that
+  was only read. A folder a message names stands for its `index.html`, or for the files in it. The judge
+  never gives a target.
 
   The session's machine looks whether each file opens, by the rules it [opens files by](#files-from-remote-sessions),
-  when the item is made: `wont` says why one doesn't (`gone`, `folder`, `big`, `refused`). An older agent
-  says none of this; the messages since you last wrote are then all that is searched. With nothing to open
-  and no pull request, the item's `ask` offers to ask the session for the `link`. A document that is
+  when the item is made: `wont` says why one doesn't (`gone`, `folder`, `big`, `refused`). It never
+  goes into a folder that macOS guards (Desktop, Documents, Downloads, …), as that may ask someone who isn't
+  there: such a file has `unchecked: true`, and is opened only when you do. An older agent says
+  none of this; the messages since you last wrote are then all that is searched. With nothing to
+  open of what the judge says to look at, the item's `ask` offers to ask the session for the `link` (a pull
+  request counts only where it may be meant: it is not "the drawings"). A document that is
   not in the session's folder but on the repository's default branch is linked to on GitHub.
 - `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
   up to 8 `{"do", "from", "link"}`, `from` being `message` or what the message names (`issue #163`,
-  `docs/ops/shop.md`), and `link` where that opens. Without any on a job, `ask` offers to ask for the `steps`.
+  `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own sentence. `brief.todo_unread`
+  names what couldn't be read. Without any on a job, `ask` offers to ask for the `steps`. Only you ask for a
+  `link` or `steps`: the assistant doesn't by itself, at any level.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
@@ -3128,8 +3141,11 @@ several on one page with each under its name. It works from any machine: each fi
 session's machine first and then comes [as the links in a session do](#files-from-remote-sessions). The row
 says `opening…`, then `opened 15:01`, or under it why one did not: `couldn't open "The page on a phone": the
 file is gone` (or too big, a folder, not shared, or the machine is offline). What was linked to in an earlier
-message says so (`from 14:08`), and so does a file that was only made (`made 14:08`). Something that is gone
-is no link, and says `(gone)`. The closed row says `look first · 3 to see`. Where the session gave nothing to
+message says so (`from 14:08`), and so does a file that was only made (`made 14:08`). Where the match is weak
+the row reads `Maybe` in place of `Look first`. What else the message links to comes after `also`. Something
+that is gone is no link, and says `(gone)`; one in a folder that macOS guards says `(not checked)`. A session
+on this machine opens the kinds that are only shown: never a script, a program or a file without an ending. The
+closed row says `look first · 3 to see`. Where the session gave nothing to
 open, the row says `it gave no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
 links.
 
@@ -3141,13 +3157,16 @@ stand above the answers, each with where it says so (a link):
                - Set Shared with to nobody  issue #163
 ```
 
-They come from the session's message and what it names. The agent reads up to 3 issues or pull requests (with
-`gh`, one call each, kept in memory for 30 minutes; of the text and the last 5 comments only what the owner,
-members and collaborators of the repository wrote) and up to 3 `md` or `txt` documents of the session's
-repository (the section that is named, else the start), 8 KB of each at most, and gives them to the judge as
-data. Code then drops every step whose values and words don't stand in the text it is said to come from. For
-a profile without `store_text` nothing it names is read: only the message counts. Where no step is left the row says
-`it didn't say what to change`, and `tab` asks the session for the steps. With an older server or agent, an
+They come from the session's message and what it names. The agent reads up to 3 issues or pull requests, of
+the session's own repository and of others you can write to (with `gh`, kept in memory for 30 minutes for
+that profile, a failure for one; of the text and the last 5 comments only what people with write access to
+that repository wrote), and up to 3 `md` or `txt` documents of the session's repository (the section that is
+named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
+shows the whole sentence, row or line of code that has the quote word for word, as the source has it, with a
+"not" in it or in the line above its list; a step that isn't quoted so is dropped, and so is one that is ticked
+off or struck out. For a profile without `store_text` nothing it names is read: only the message counts. Where
+no step is left the row says `it didn't say what to change`, or `couldn't read #163` where that is why, and
+`tab` asks the session for the steps. With an older server or agent, an
 item that offers "Done" says that `the steps are not listed here`.
 
 **Several questions** at once are answered one by one, on the page and on the card:

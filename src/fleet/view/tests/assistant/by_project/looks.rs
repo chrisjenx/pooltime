@@ -243,7 +243,8 @@ fn the_card_has_all_it_asked_with_its_links() {
     let mut v = item(both(), Some("the drawings"));
     let mut a = app(v.clone());
     let long: String = (0..12).map(|n| format!("Step {n} is done.\n\n")).collect();
-    let text = format!("[First](/w/first.png)\n\n{long}See #163 and o/other#7. Is it good?");
+    let text =
+        format!("[First](/w/first.png)\n\n{long}See #163, issue #164 and o/other#7. Is it good?");
     v["asked"] = json!({"at": NOW - 9 * MIN, "text": text});
     v["asked_at"] = json!(NOW - 9 * MIN);
     press(&mut a, KeyCode::Right);
@@ -261,7 +262,9 @@ fn the_card_has_all_it_asked_with_its_links() {
     let hit = hits(&a, 80);
     let has = |t: &str, end: &str| (hit.links.iter()).any(|l| l.text == t && l.url.ends_with(end));
     assert!(has("First", "/w/first.png"));
-    assert!(has("#163", "/acme/shop-app/issues/163"));
+    assert!(has("#164", "/acme/shop-app/issues/164"));
+    // It may be another project's, or no issue at all.
+    assert!(!hit.links.iter().any(|l| l.text == "#163"));
     assert!(has("o/other#7", "/o/other/issues/7"));
 }
 
@@ -330,4 +333,106 @@ fn done_is_not_offered_without_saying_that_the_steps_are_missing() {
     assert!(text.contains("the steps are not listed here"), "{text}");
     v["suggested_answers"] = json!(["Red", "Green"]);
     assert!(!screen(&app(v), 80, 24).contains("To do"));
+}
+
+/// What else its message links to is told apart, and comes after.
+#[test]
+fn another_link_is_not_what_it_is_told_to_look_at() {
+    let mut looks = both();
+    let all = looks.as_array_mut().unwrap();
+    all[1]["label"] = json!("The page on a desktop with a long name");
+    all.push(look("PR #88", "https://github.com/o/shop/pull/88"));
+    let a = app(item(looks, Some("the drawings")));
+    assert!(screen(&a, 120, 40).contains("name · also PR #88"));
+    assert!(screen(&a, 80, 24).contains("           also PR #88"));
+}
+
+/// Only its kind fits what the question says: it is not told as what is meant.
+#[test]
+fn a_weak_match_is_a_maybe_with_where_it_is_from() {
+    let mut looks = both();
+    for l in looks.as_array_mut().unwrap() {
+        (l["at"], l["maybe"]) = (json!(NOW - 40 * MIN), json!(true));
+    }
+    let when = crate::fleet::view::assistant::clock(NOW - 40 * MIN);
+    let a = app(item(looks, Some("the drawings")));
+    for (w, h) in [(120, 40), (80, 24)] {
+        let row = row_of(&a, w, h, "Maybe");
+        assert!(row.contains("On a phone · On a desktop"), "{row}");
+        assert!(row.contains(&format!("from {when}")), "{row}");
+        assert!(!screen(&a, w, h).contains("Look first"));
+    }
+}
+
+#[test]
+fn what_nobody_looked_at_says_so_and_opens() {
+    let mut looks = both();
+    looks[0]["unchecked"] = json!(true);
+    let mut a = app(item(looks, Some("the drawings")));
+    let row = row_of(&a, 120, 40, "Look first");
+    assert!(row.contains("On a phone (not checked) · On a"), "{row}");
+    assert_eq!(press_v(&mut a).all.len(), 2);
+}
+
+/// The session's pull request, or what else it linked to, doesn't stand for the drawings.
+#[test]
+fn something_else_does_not_hide_that_it_gave_no_link() {
+    let pull = look("#7", "https://github.com/o/shop/pull/7");
+    let with_pr = |v: Value| {
+        let mut a = app(v);
+        let mut sessions = a.snap.sessions.iter_mut();
+        let s = sessions.find(|s| s.info.session_id == "s-one").unwrap();
+        s.info.prs = vec![crate::fleet::proto::PrInfo {
+            number: 7,
+            url: "https://github.com/o/shop/pull/7".into(),
+            state: "open".into(),
+            ..Default::default()
+        }];
+        a
+    };
+    let a = with_pr(missing(item(json!([]), Some("the drawings"))));
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("the drawings: it gave no link"), "{text}");
+    let a = with_pr(missing(item(json!([pull]), Some("the drawings"))));
+    for (w, h) in [(120, 40), (80, 24)] {
+        let lines = lines_of(&a, w, h);
+        let at = row_with(&lines, "Look first");
+        assert!(lines[at].contains("it gave no link"), "{lines:?}");
+        assert!(lines[at + 1].contains("Look at    #7"), "{lines:?}");
+    }
+    // A pull request may be the change.
+    let a = with_pr(item(json!([]), Some("the change")));
+    assert!(!screen(&a, 120, 40).contains("it gave no link"));
+}
+
+#[test]
+fn an_issue_that_could_not_be_read_is_named() {
+    let mut v = job(json!([]));
+    v["brief"]["todo_unread"] = json!(["issue #163"]);
+    v["ask"] = json!({"missing": ["steps"], "state": "offered"});
+    let text = screen(&app(v), 80, 24);
+    assert!(text.contains("couldn't read #163"), "{text}");
+    assert!(!text.contains("it didn't say what to change"), "{text}");
+}
+
+/// On this machine a file is given to the system, which would run a script.
+#[test]
+fn a_local_script_is_never_opened() {
+    let all = [
+        "/w/a.png",
+        "/w/run.command",
+        "/w/x.sh",
+        "/w/tool",
+        "/w/y.py",
+    ];
+    let l: Vec<Value> = all.iter().map(|p| look(p, p)).collect();
+    let mut a = app(item(json!(l), Some("the drawings")));
+    let here = a.local_machine().unwrap().to_owned();
+    let mut sessions = a.snap.sessions.iter_mut();
+    let s = sessions.find(|s| s.info.session_id == "s-one").unwrap();
+    s.machine = here;
+    let o = press_v(&mut a);
+    assert!(o.local);
+    let paths: Vec<_> = o.all.iter().map(|l| l.target.as_str()).collect();
+    assert_eq!(paths, ["/w/a.png"]);
 }
