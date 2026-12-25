@@ -118,7 +118,9 @@ struct Seen {
     /// The flag it shows, last, after a shell's that the agent's own covers: that one shows again
     /// once the agent's is settled. Empty without a flag.
     flags: Vec<Known>,
-    /// Since when the flag blocks it, and whether it already did when first seen.
+    /// When the flag it shows first blocked it, and whether it already did when first seen. Kept
+    /// while that flag stands, though the session may work now and then: a poll that is started
+    /// over is one wait.
     blocks: Option<(Instant, bool)>,
     at: Instant,
 }
@@ -170,23 +172,25 @@ impl Detector {
                 _ => s.info.turn_origin.as_deref() == Some("peer"),
             };
             let mut flags = Vec::new();
-            let mut new_flag = false;
+            // Another flag than it showed before.
+            let mut other_flag = false;
             // It shows a flag the owner was not told of, and did not show it before.
             let mut news = false;
             if let Some(f) = &s.info.needs_you {
                 flags = before.map(|b| b.flags.clone()).unwrap_or_default();
                 let mut k = match flags.iter().position(|k| same_flag(&k.flag, f)) {
                     Some(i) => {
-                        let covered = i + 1 < flags.len();
+                        // Back from behind the agent's.
+                        other_flag = i + 1 < flags.len();
                         flags.truncate(i + 1);
                         let k = flags.remove(i);
                         Known {
-                            given: k.given && !covered,
+                            given: k.given && !other_flag,
                             ..k
                         }
                     }
                     None => {
-                        new_flag = true;
+                        other_flag = true;
                         flags.retain(|k| {
                             k.flag.source == FlagSource::Shell && f.source != FlagSource::Shell
                         });
@@ -206,14 +210,13 @@ impl Detector {
                 k.given = (k.given || news) && !f.ended;
                 flags.push(k);
             }
-            // Counted afresh for a new flag, and after a question: its own reminders ran
+            // Counted afresh for another flag, and after a question: its own reminders ran
             // meanwhile, and the flag's would all be overdue at once.
-            let blocks = flag_blocks(&s.info).then(|| {
-                before
-                    .and_then(|b| b.blocks)
-                    .filter(|_| !new_flag && !(waited && !waiting))
-                    .unwrap_or((now, !known_machine && !news))
-            });
+            let blocks_now = flag_blocks(&s.info);
+            let blocks = before
+                .and_then(|b| b.blocks)
+                .filter(|_| s.info.needs_you.is_some() && !other_flag && !(waited && !waiting))
+                .or_else(|| blocks_now.then_some((now, !known_machine && !news)));
             let seen = Seen {
                 waiting,
                 since,
@@ -235,6 +238,7 @@ impl Detector {
                         session_id: s.info.session_id.clone(),
                         since,
                         baseline,
+                        paused: false,
                     },
                     transition(s, PushEvent::Reminder),
                 ));
@@ -245,6 +249,7 @@ impl Detector {
                         session_id: s.info.session_id.clone(),
                         since,
                         baseline,
+                        paused: !blocks_now,
                     },
                     flag_transition(s, PushEvent::Reminder),
                 ));
@@ -292,8 +297,8 @@ impl Detector {
 
 impl Detector {
     /// What the sessions of the last snapshot need their owner for, each with its reminder
-    /// transition: a question, and a flag that blocks. A session with both has the question's
-    /// first.
+    /// transition: a question, and a flag that blocks, or did ([`Wait::paused`]). A session with
+    /// both has the question's first.
     pub fn waits(&self) -> &[(Wait, Transition)] {
         &self.waits
     }
@@ -1185,10 +1190,20 @@ mod tests {
         let other = blocked(flagged(working(), "Add the API key", 2));
         d.next(&snap(vec![other]), at(60));
         assert_eq!(since(&d)[0].0, at(60));
-        // At work again: none.
+        // At work again: none, but its clock runs on.
         let busy = flagged(working(), "Add the API key", 2);
-        d.next(&snap(vec![busy]), at(70));
-        assert!(d.waits().is_empty());
+        d.next(&snap(vec![busy.clone()]), at(70));
+        assert!(d.waits()[0].0.paused);
+        d.next(&snap(vec![blocked(busy)]), at(80));
+        let (w, _) = &d.waits()[0];
+        assert_eq!((w.since, w.paused), (at(60), false));
+        // A shell's flag that comes back from behind the agent's counts afresh.
+        let shell = || snap(vec![blocked(shell_flagged(working(), PHONE, "b1"))]);
+        d.next(&shell(), at(90));
+        let agents = blocked(flagged(working(), "Add the API key", 3));
+        d.next(&snap(vec![agents]), at(100));
+        d.next(&shell(), at(110));
+        assert_eq!(since(&d)[0].0, at(110));
     }
 
     #[test]

@@ -16,6 +16,9 @@ pub struct Wait {
     /// The wait was already going when the server first saw the session (after a restart, or
     /// its machine's first report): its real start is unknown, so it gets one reminder at most.
     pub baseline: bool,
+    /// The session works on meanwhile, which a flag lets it: no reminder now, but the clock and
+    /// the count go on.
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27,8 +30,10 @@ struct Sent {
     reached: bool,
 }
 
-/// How long a [`Reminders::restart`] is kept: longer than any wait's reminders take.
-const RESTART_KEEP: std::time::Duration = std::time::Duration::from_secs(86_400);
+/// How long what was sent for a wait that is gone is kept (its machine may be offline), and a
+/// [`Reminders::restart`]: longer than a flag is likely to stand. Forgetting one that still counts
+/// would have its wait reminded of again.
+const KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
 /// Per (device, session): which wait it was and how many reminders it is past.
 #[derive(Default)]
@@ -60,8 +65,9 @@ impl Reminders {
     /// interval was shortened, reminders were switched back on, the session came back after its
     /// machine was gone, the reminder was held back) only one reminder is sent and the ones
     /// missed count as sent: never a burst. A wait with an unknown start ([`Wait::baseline`])
-    /// gets at most one. A session that no longer waits, or waits anew, starts from zero; a
-    /// device without reminders, or with Needs you off, gets none.
+    /// gets at most one, a paused one none until it goes on. A session that waits anew starts from
+    /// zero; one whose wait was only out of sight (its machine was gone) goes on. A device
+    /// without reminders, or with Needs you off, gets none.
     pub fn due(&mut self, now: Instant, waiting: &[Wait], devices: &[PushToken]) -> Vec<Due> {
         let mut out = Vec::new();
         let mut live = HashSet::new();
@@ -93,7 +99,7 @@ impl Reminders {
                     *s = anew;
                 }
                 let cap = if w.baseline { 1 } else { MAX_REMINDERS };
-                if s.count >= cap {
+                if w.paused || s.count >= cap {
                     continue;
                 }
                 let passed = (now.saturating_duration_since(w.since).as_secs()
@@ -109,7 +115,8 @@ impl Reminders {
                 }
             }
         }
-        self.sent.retain(|k, _| live.contains(k));
+        self.sent
+            .retain(|k, s| live.contains(k) || now.saturating_duration_since(s.since) < KEEP);
         out
     }
 
@@ -118,7 +125,7 @@ impl Reminders {
     pub fn restart(&mut self, session_id: &str, now: Instant) {
         // A restart older than a wait's start changes nothing: those are only kept for a while.
         self.restarted
-            .retain(|_, at| now.saturating_duration_since(*at) < RESTART_KEEP);
+            .retain(|_, at| now.saturating_duration_since(*at) < KEEP);
         self.restarted.insert(session_id.to_owned(), now);
     }
 
@@ -126,7 +133,7 @@ impl Reminders {
     /// Not once a reminder of the wait reached it: the count goes on.
     pub fn told(&mut self, token: &str, session_id: &str, now: Instant) {
         self.told
-            .retain(|_, at| now.saturating_duration_since(*at) < RESTART_KEEP);
+            .retain(|_, at| now.saturating_duration_since(*at) < KEEP);
         let key = (token.to_owned(), session_id.to_owned());
         if !self.sent.get(&key).is_some_and(|s| s.reached) {
             self.told.insert(key, now);
@@ -183,6 +190,7 @@ mod tests {
             session_id: id.into(),
             since,
             baseline: false,
+            paused: false,
         }
     }
 
@@ -401,7 +409,7 @@ mod tests {
         let later = [wait("s1", t0 + MIN * 10)];
         assert_eq!(at(&run(&mut r, t0, 0, 60, &later, &d)), [25, 40, 55]);
         // Restarts are forgotten after a while.
-        r.restart("s2", t0 + RESTART_KEEP);
+        r.restart("s2", t0 + KEEP);
         assert_eq!(r.restarted.len(), 1);
     }
 }

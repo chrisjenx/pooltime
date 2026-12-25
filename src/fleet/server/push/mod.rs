@@ -3267,6 +3267,7 @@ mod tests {
                     session_id: id.into(),
                     since,
                     baseline: false,
+                    paused: false,
                 },
                 Transition {
                     session_id: id.into(),
@@ -3326,6 +3327,7 @@ mod tests {
                 session_id: "s1".into(),
                 since: t0,
                 baseline: false,
+                paused: false,
             },
             transition(PushEvent::Reminder, "fix-login"),
         );
@@ -3557,6 +3559,7 @@ mod tests {
                 session_id: "s1".into(),
                 since: t0,
                 baseline: false,
+                paused: false,
             },
             transition(PushEvent::Reminder, "fix-login"),
         );
@@ -4660,7 +4663,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_wait_in_two_wordings_pushes_once() {
-        for (dismissed, over) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = async |dismissed: bool, over: bool| {
             let fake = fake::fake_fcm().await;
             let d = tempfile::tempdir().unwrap();
             let state = flag_fleet(d.path(), &fake, false).await;
@@ -4689,7 +4692,13 @@ mod tests {
                 ["Needs you: Plug in your iPhone"],
                 "{dismissed} {over}"
             );
-        }
+        };
+        tokio::join!(
+            case(false, true),
+            case(false, false),
+            case(true, true),
+            case(true, false)
+        );
     }
 
     #[tokio::test]
@@ -4881,6 +4890,7 @@ mod tests {
             session_id: "s0".into(),
             since,
             baseline: false,
+            paused: false,
         };
         let t = Transition {
             what: what.map(str::to_owned),
@@ -4984,6 +4994,7 @@ mod tests {
             session_id: "s0".into(),
             since,
             baseline: false,
+            paused: false,
         };
         let mut more = Vec::new();
         for m in 0..=180 {
@@ -5096,6 +5107,7 @@ mod tests {
             session_id: "s0".into(),
             since: t0,
             baseline: false,
+            paused: false,
         };
         let mut reminded: Vec<(u64, String)> = Vec::new();
         for m in 0..=180 {
@@ -5316,6 +5328,106 @@ mod tests {
         assert_eq!(crowded, ["both"]);
     }
 
+    /// What "s0", with the flag [`PLUG`] up, is doing at a moment.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Doing {
+        /// Nothing but its poll.
+        Polling,
+        Work,
+        Asking,
+        /// Its machine is offline.
+        Away,
+        /// It works while the owner is at a view.
+        Seen,
+    }
+
+    /// The minutes at which the owner is reminded of "s0" in `hours`, by what it is `doing` at
+    /// each second.
+    fn reminded(hours: u64, doing: impl Fn(u64) -> Doing) -> Vec<u64> {
+        let t0 = Instant::now();
+        let mut detector = Detector::default();
+        let mut reminders = Reminders::default();
+        let mut memo = HashMap::new();
+        detector.next(
+            &snap_of(vec![info("s0", SessionState::Working, "p", "P")]),
+            t0,
+        );
+        let mut out = Vec::new();
+        for s in (0..hours * 3600).step_by(10) {
+            let now = t0 + Duration::from_secs(s);
+            let doing = doing(s);
+            let state = match doing {
+                Doing::Asking => SessionState::Blocked,
+                _ => SessionState::Working,
+            };
+            let mut one = info("s0", state, "p", "P");
+            one.needs_you = Some(crate::fleet::proto::NeedsYou {
+                what: PLUG.into(),
+                blocked: doing == Doing::Polling,
+                source: crate::fleet::proto::FlagSource::Agent,
+                since: 1,
+                ..Default::default()
+            });
+            let listed = (doing != Doing::Away).then_some(one);
+            detector.next(&snap_of(listed.into_iter().collect()), now);
+            let waits = unclaimed_waits(detector.waits(), |_| false, &mut memo, now);
+            let waits = quiet_reminders(doing == Doing::Seen, waits, &mut reminders, now);
+            let waits: Vec<Wait> = waits.into_iter().map(|(w, _)| w).collect();
+            for due in reminders.due(now, &waits, &[current("phone")]) {
+                reminders.sent(&due);
+                reminders.reached(&due);
+                out.push(s / 60);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_poll_started_over_and_over_is_reminded_of_three_times() {
+        // Ten minutes each, and a short turn to start the next.
+        let poll = |s| match s % 620 {
+            0..600 => Doing::Polling,
+            _ => Doing::Work,
+        };
+        assert_eq!(reminded(7, poll), [15, 30, 45]);
+        // Woken every half hour, for a minute.
+        let woken = |s| match s % 1800 {
+            0..1740 => Doing::Polling,
+            _ => Doing::Work,
+        };
+        assert_eq!(reminded(7, woken), [15, 30, 45]);
+        // And at work when one is due: it goes once the flag blocks again.
+        let late = |s| match s / 60 {
+            10..20 | 25..100 => Doing::Work,
+            _ => Doing::Polling,
+        };
+        assert_eq!(reminded(7, late), [20, 100]);
+    }
+
+    #[test]
+    fn what_a_flag_s_reminders_count_from() {
+        // Its machine was away: no more than three all the same.
+        let away = |s| match s / 60 {
+            20..25 | 50..60 | 90..95 => Doing::Away,
+            _ => Doing::Polling,
+        };
+        assert_eq!(reminded(3, away), [15, 30, 45]);
+        // The owner was at a view until minute 60, while it worked: not at once when it blocks.
+        let seen = |s| match s / 60 {
+            0..2 => Doing::Polling,
+            2..60 => Doing::Seen,
+            60..65 => Doing::Work,
+            _ => Doing::Polling,
+        };
+        assert_eq!(reminded(5, seen), [74, 89, 104]);
+        // A question answered: afresh, as the question had reminders of its own.
+        let asked = |s| match s / 60 {
+            20..40 => Doing::Asking,
+            _ => Doing::Polling,
+        };
+        assert_eq!(reminded(3, asked), [15, 35, 55, 70, 85]);
+    }
+
     #[test]
     fn a_claimed_question_leaves_the_flag_s_reminders() {
         let t0 = Instant::now();
@@ -5326,6 +5438,7 @@ mod tests {
                     session_id: "s0".into(),
                     since,
                     baseline: false,
+                    paused: false,
                 },
                 Transition {
                     session_id: "s0".into(),

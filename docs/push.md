@@ -153,16 +153,24 @@ Two pushes come from sessions that go on working. Both follow the **Needs you** 
 needs you"). The session's agent raises it, or a script of its that waits for you does
 ([fleet.md](fleet.md#sessions-that-need-you-while-they-work)).
 
-- It is pushed once. While the session has other work there are no reminders. Once it has none (about 90
-  seconds after its last output), or says it is blocked, they start to count: "Still needs you: Plug in
-  your iPhone" ("A session still needs you"). A script's flag gets them while that script is all that runs.
+- It is pushed once, and after a restart of the fleet server if it had not gone by then. While the session has
+  other work there are no reminders.
+- Reminders ("Still needs you: Plug in your iPhone", or "A session still needs you") come once the session can
+  only wait for you. With its agent's flag that is when it says it is blocked, when its turn is over and nothing
+  runs, when one background shell is all that runs (whatever that does), or when it stopped mid-turn and has
+  been silent for 90 seconds. With a script's flag it is when nothing runs but scripts that wait for you.
+- There are at most three per flag, counted from when it first came to that. If the session works now and then
+  (to start its script over, say), the count goes on and one that falls due meanwhile comes after. Several due at
+  once are one. After a question you answered, they count afresh.
 - `min_interval`, a device's limit and an FCM backoff delay it and never drop it. A send that fails is
   tried again after a minute, then at longer and longer intervals, up to 15 minutes, while the flag stands.
 - A flag that is settled or dismissed takes its notification with it, and one gone before its push went is
   not pushed. If the session also asks a question, that notification stays.
 - A session that already waits for you when it raises a flag pushes no second time, once you were told of
   the question.
-- No "finished" comes from a session while its flag stands.
+- An agent and its script often ask for the same thing in other words. Once you were told of the agent's flag,
+  the script's behind it is not pushed when the agent settles its own, and goes with it when you dismiss that.
+- No "finished" comes from a session while its flag stands. A script's that has ended keeps none back.
 
 **News** is what an agent tells you with Claude Code's `PushNotification` tool: "The build is on the test
 phone" (without `include_names`: "A session has news for you"). It raises no flag and gets no reminders. The

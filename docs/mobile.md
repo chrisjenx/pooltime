@@ -398,7 +398,7 @@ and the fleet server keeps the choice with the phone's push registration, so it 
   sound, no banner, in the notification shade only.
 - **Reminders**: while a session still waits, a reminder every Off / 5 / 10 / 15 (default) / 30 /
   60 minutes, at most three per wait; answering stops them. A session that needs you but still has other work
-  gets none until it has nothing else to do. The server sends them, so they come
+  gets none until it has nothing else to do, and no more than three though it works now and then. The server sends them, so they come
   with the app closed. They remind of what Needs you announces, so the row is off while Needs you
   is.
 - **Sound & priority…** opens the system's notification settings for the app, where each category

@@ -47,10 +47,15 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
 - One per source and session: a newer one from the same source replaces it. The agent's shows first.
 - It ends when the agent settles it, its shell ends, the owner dismisses it, or the session is
   removed. A dismissed shell flag does not come back for that shell.
-- A shell's flag stays up to 2 minutes after its shell ended: polls are often given a time limit and
-  started again, and the same command started within that time is the same wait. Without this each
-  restart would push again.
-- It moves with the session and outlasts a server restart, without a second push.
+- A shell's flag that shows stays up to 2 minutes after its shell ended: polls are often given a time
+  limit and started again, and the same command started within that time is the same wait. Without
+  this each restart would push again. Meanwhile it pushes nothing, keeps no "finished" back, and one
+  that did not show does not come up.
+- An agent's flag covers the shells' behind it, which often say the same in other words. Settled after
+  the owner was told of it, a shell's that still runs is listed but not pushed. Dismissed, it takes them
+  along.
+- It moves with the session and outlasts a server restart, without a second push. Which flags the owner
+  was told of is kept too, so one not pushed yet goes after the restart.
 
 ### Raising it
 
@@ -70,10 +75,12 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
 ### Telling the owner
 
 - A new flag pushes once, under the quiet rules in `docs/push.md`.
-- While the session has other work there are no reminders. Once it is blocked (it said so, or
-  nothing else runs) the usual reminders start.
+- While the session has other work there are no reminders. Once it is blocked (it said so, nothing
+  runs, or only a shell does: for a shell's flag, only shells that wait on the owner) the usual
+  reminders start. Their clock and their count (three) are the flag's: they go on when the session
+  works in between, but none is sent then.
 - A flag is delayed by `min_interval`, a device's limit or a failed send, never lost to one. A session
-  with a flag up pushes no "finished".
+  with a flag up pushes no "finished", unless it is of a shell that has ended.
 - `PushNotification` calls go out as one push with the call's message, and raise no flag. A plugin
   `PostToolUse` hook catches them, only in sessions the fleet lists (not `claude -p` or a terminal's).
 - News takes the place of the session's notification, and a finish within 10 minutes is left out

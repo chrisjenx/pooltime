@@ -708,13 +708,15 @@ asks, and works while its machine is offline. The
 [phone app](mobile.md#sessions-that-need-you) has the same flags, and on the Assistant's pages they are
 [to-dos](#in-pooltime-view).
 
-The phone gets one push for a new flag, and reminders only once the session has nothing else to do
+The phone gets one push for a new flag, and up to three reminders, only while the session has nothing else to do
 ([push.md](push.md#flags-and-news)).
 
 A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
-dismissed flag again. A shell's stays away for that shell. An agent's flag follows a session that moves. The fleet server
-keeps the agents' flags, and which shells you dismissed, in `fleet.db`, so a restart loses neither
-and pushes nothing twice.
+dismissed flag again. A shell's stays away for that shell. Dismissing the agent's dismisses those of the shells that
+wait behind it too, as they often say the same. When the agent settles its own, such a shell's shows if it still
+runs, without a push. An agent's flag follows a session that moves. The fleet server
+keeps the agents' flags, which shells you dismissed and which flags you were told of in `fleet.db`, so a restart
+loses none of them and pushes each flag once.
 
 **Raised by the agent.** Sessions have a tool for it, on the `pooltime-fleet` MCP server
 ([the others](#starting-and-ending-sessions-fleet_start-fleet_machines-fleet_stop-fleet_remove)):
@@ -748,8 +750,8 @@ deploy, a server, a tunnel, a timer or another session is a no.
   or Downloads.
 - **Logs** say only that a check ran and what came of it. The answers are kept in `~/.pooltime/fleet/shell-waits.json`,
   without the commands.
-- **When the shell ends**, its flag stays up to 2 minutes. The same command started again in that time is
-  the same wait: no second check, no second push, and no flag if you dismissed it.
+- **When the shell ends**, a flag of its that showed stays up to 2 minutes, and pushes nothing. The same command
+  started again in that time is the same wait: no second check, no second push, and no flag if you dismissed it.
 
 **API:** each session in the snapshot has `needs_you`: `{what, blocked, source, shell_id, since}`, with `source`
 `agent` or `shell` and `since` in Unix milliseconds. `POST /fleet/v1/sessions/{id}/needs-you` with
@@ -2291,7 +2293,8 @@ the reminder interval (5, 10, 15, 30 or 60 minutes; other values move up to the 
 device with Needs you and Reminders on gets a reminder ("fix-login still needs your input", or "A session still
 needs your input") at `interval`, `2 × interval` and `3 × interval` after the wait started, then
 no more; answering stops them, and a new wait starts over. A flag gets none while its session has other work; once
-it has none they start ("Still needs you: Plug in your iPhone", or "A session still needs you"). A changed interval applies from the
+it has none they start ("Still needs you: Plug in your iPhone", or "A session still needs you"), and work now and then
+doesn't start them over ([push.md](push.md#flags-and-news)). A changed interval applies from the
 next check (about every second); when it makes several reminders due at once, one is sent.
 Reminders follow `needs_input` in `events`. What has been sent is kept in memory: a session
 already waiting when the server (re)starts gets at most one reminder, never a burst. Reminders
