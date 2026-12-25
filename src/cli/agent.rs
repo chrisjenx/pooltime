@@ -27,6 +27,16 @@ pub enum AgentCmd {
     },
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
+    /// Restart the agent's service, also after an update or when launchd refuses to start it
+    /// (`EX_CONFIG`). Works over `pooltime ssh` too: it finishes although the connection ends.
+    Restart {
+        /// The suffix the service was installed with.
+        #[arg(long, value_name = "NAME", value_parser = service::parse_name)]
+        name: Option<String>,
+        /// Do it in this process (what the command starts for itself).
+        #[arg(long, hide = true)]
+        here: bool,
+    },
     /// Share Claude Code's own files (settings, CLAUDE.md, skills, rules, hooks, project memory,
     /// user and repo MCP servers, the status line and its scripts, and each repo's .local files)
     /// with the other machines, through the fleet server (--server) or a mounted shared folder
@@ -2565,6 +2575,28 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
                 }
             }
             Ok(0)
+        }
+        AgentCmd::Restart { name, here } => {
+            let job = service::Job::named(service::Role::Agent, name.clone());
+            if here {
+                if !service::restart(&job, paths)? {
+                    bail!("no agent service is installed: pooltime agent service install");
+                }
+                println!("the agent runs again");
+                return Ok(0);
+            }
+            println!(
+                "restarting the agent: `pooltime ssh` connections and port tunnels to this machine end"
+            );
+            let bin = service::own_bin(paths)?;
+            let mut args = vec!["agent", "restart", "--here"];
+            if let Some(n) = &name {
+                args.extend(["--name", n]);
+            }
+            let log = paths.logs.join("agent-restart.log");
+            let (ok, out) = service::detached(&bin, &args, &log)?;
+            print!("{out}");
+            Ok(i32::from(!ok))
         }
         AgentCmd::Service(ServiceCmd::Uninstall { name, print, yes }) => {
             let job = service::Job::named(service::Role::Agent, name);
