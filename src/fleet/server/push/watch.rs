@@ -460,6 +460,11 @@ impl Limiter {
         self.retries.insert(key, (now + wait, wait));
     }
 
+    /// The next push of `session`'s flag need not wait: a question goes with it now.
+    pub fn retry_now(&mut self, session: &str) {
+        self.retries.retain(|k, _| k.1 != session);
+    }
+
     /// A push reached `device`.
     pub fn reached(&mut self, device: &str) {
         self.retries.retain(|k, _| k.0 != device);
@@ -1180,6 +1185,22 @@ mod tests {
         assert_eq!(display_name(&s), "example/app");
         s.info.project.clear();
         assert_eq!(display_name(&s), "01234567");
+    }
+
+    #[test]
+    fn a_question_ends_its_session_s_retry_wait_once() {
+        let mut l = Limiter::new(Duration::ZERO);
+        let t0 = Instant::now();
+        for id in ["s1", "s2"] {
+            l.flag_failed("dev", id, t0);
+        }
+        l.retry_now("s1");
+        assert!(!l.retry_waits("dev", "s1", t0));
+        assert!(l.retry_waits("dev", "s2", t0), "another session's stays");
+        // Still refused: it waits as before.
+        l.flag_failed("dev", "s1", t0);
+        assert!(l.retry_waits("dev", "s1", t0 + RETRY_MIN - Duration::from_secs(1)));
+        assert!(!l.retry_waits("dev", "s1", t0 + RETRY_MIN));
     }
 
     #[test]

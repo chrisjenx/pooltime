@@ -23,6 +23,8 @@ struct Sent {
     since: Instant,
     /// Reminder thresholds (`since + k × interval`) accounted for.
     count: u32,
+    /// Whether one of them reached the device ([`Reminders::reached`]).
+    reached: bool,
 }
 
 /// How long a [`Reminders::restart`] is kept: longer than any wait's reminders take.
@@ -81,15 +83,14 @@ impl Reminders {
                 let Some(every) = d.prefs.and_then(|p| p.reminder_every()) else {
                     continue;
                 };
-                let s = self.sent.entry(key.clone()).or_insert(Sent {
+                let anew = Sent {
                     since: w.since,
                     count: 0,
-                });
+                    reached: false,
+                };
+                let s = self.sent.entry(key.clone()).or_insert(anew);
                 if s.since != w.since {
-                    *s = Sent {
-                        since: w.since,
-                        count: 0,
-                    };
+                    *s = anew;
                 }
                 let cap = if w.baseline { 1 } else { MAX_REMINDERS };
                 if s.count >= cap {
@@ -122,11 +123,22 @@ impl Reminders {
     }
 
     /// [`Reminders::restart`] for device `token` only: a push that went late just told it.
+    /// Not once a reminder of the wait reached it: the count goes on.
     pub fn told(&mut self, token: &str, session_id: &str, now: Instant) {
         self.told
             .retain(|_, at| now.saturating_duration_since(*at) < RESTART_KEEP);
-        self.told
-            .insert((token.to_owned(), session_id.to_owned()), now);
+        let key = (token.to_owned(), session_id.to_owned());
+        if !self.sent.get(&key).is_some_and(|s| s.reached) {
+            self.told.insert(key, now);
+        }
+    }
+
+    /// `due` reached its device.
+    pub fn reached(&mut self, due: &Due) {
+        let key = (due.token.clone(), due.session_id.clone());
+        if let Some(s) = self.sent.get_mut(&key).filter(|s| s.since == due.since) {
+            s.reached = true;
+        }
     }
 
     /// Count `due` as sent (it was handed to the sender), unless its wait has ended since.
