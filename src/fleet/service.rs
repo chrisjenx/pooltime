@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 
 use crate::config::Paths;
+use crate::fleet::launcher::{adopt, slots};
 use crate::fsutil::atomic_write;
 use crate::service::{stable_bin, Env};
 
@@ -126,6 +127,13 @@ pub(crate) fn xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+pub(crate) fn unxml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
 /// The launchd plist: a user agent, or with `run_as` a daemon running as that user.
 ///
 /// `ProcessType` is `Interactive`: launchd runs a job without one (`Standard`) at a lower
@@ -195,8 +203,12 @@ pub fn render_plist(
     )
 }
 
+/// A word of a unit file, in quotes.
+pub(crate) fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 pub fn render_unit(job: &Job, bin: &Path, args: &[String], paths: &Paths) -> String {
-    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let exec: Vec<String> = std::iter::once(bin.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
         .map(|a| quote(&a))
@@ -408,7 +420,8 @@ fn current_user() -> anyhow::Result<String> {
     Ok(name)
 }
 
-/// Install (or replace) and start the service running `args`.
+/// Install (or replace) and start the service running `args`; the agent's runs the launcher,
+/// which runs the agent.
 pub fn install(
     job: &Job,
     args: &[String],
@@ -419,7 +432,18 @@ pub fn install(
     let bin = stable_bin(&env.bin);
     startable(Some(&bin), &crate::brew::relink_now).context("not installed")?;
     private_logs(paths).context("create the log directory")?;
+    let launched = job.role == Role::Agent;
+    let (bin, args) = match launched {
+        true => (slots::launcher_bin(&paths.fleet_dir()), adopt::args(&bin)),
+        false => (bin, args.to_vec()),
+    };
+    let args = &args[..];
     let path = definition_path(job, &env);
+    // All that can fail comes before the service that runs now is stopped.
+    let set_up = |keep| match launched {
+        true => adopt::set_up(paths, keep).context("setting the launcher up"),
+        false => Ok(()),
+    };
     if cfg!(target_os = "macos") {
         let gui_target = format!("gui/{}/{}", env.uid, job.label());
         if opts.headless {
@@ -444,6 +468,8 @@ pub fn install(
                 render_plist(job, &bin, args, paths, Some(&run_as)).as_bytes(),
                 0o644,
             )?;
+            // Its launcher may be loaded, and stay so when sudo is refused.
+            set_up(true)?;
             // The login-session agent would run a second copy while someone is logged in.
             if path.exists() {
                 let _ = run("launchctl", &["bootout", &gui_target]);
@@ -471,12 +497,29 @@ pub fn install(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        let _ = run("launchctl", &["bootout", &gui_target]);
+        set_up(false)?;
         atomic_write(
             &path,
             render_plist(job, &bin, args, paths, None).as_bytes(),
             0o644,
         )?;
+        if launched {
+            // In a process of its own: in a `pooltime ssh` shell this one ends with the agent.
+            let exe = crate::fsutil::current_bin()?;
+            let mut args = vec!["agent", "restart", "--here"];
+            if let Some(n) = &job.name {
+                args.extend(["--name", n]);
+            }
+            let (ok, out) = detached(&exe, &args, &paths.logs.join("agent-restart.log"))?;
+            anyhow::ensure!(
+                ok,
+                "{} (no one logged in at this Mac's console? a headless machine needs `service \
+                 install --headless`)",
+                out.trim()
+            );
+            return Ok(Installed::Started(path));
+        }
+        let _ = run("launchctl", &["bootout", &gui_target]);
         let domain = format!("gui/{}", env.uid);
         let out = run(
             "launchctl",
@@ -493,6 +536,7 @@ pub fn install(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
+        set_up(false)?;
         atomic_write(&path, render_unit(job, &bin, args, paths).as_bytes(), 0o644)?;
         if opts.headless && !opts.print_only {
             enable_linger(opts.yes)?;
@@ -541,6 +585,11 @@ pub fn uninstall(
 ) -> anyhow::Result<(bool, Vec<Vec<String>>)> {
     let env = Env::from_process(paths)?;
     let path = definition_path(job, &env);
+    // Another job's launcher, or one of a service that isn't there, stays.
+    let launcher = slots::launcher_bin(&paths.fleet_dir());
+    let launched = [&path, &daemon_path(job)].into_iter().any(|p| {
+        std::fs::read_to_string(p).is_ok_and(|d| program(&d).as_deref() == Some(&*launcher))
+    });
     let mut had = false;
     let mut pending = Vec::new();
     if cfg!(target_os = "macos") {
@@ -569,7 +618,25 @@ pub fn uninstall(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
     }
+    // A daemon whose removal is only printed still runs from there.
+    // Nor while another service runs from it, or this one can't be stopped.
+    if launched && pending.is_empty() && launcher_gone(&paths.fleet_dir()) {
+        slots::remove(&paths.fleet_dir());
+    }
     Ok((had, pending))
+}
+
+/// Wait until no launcher runs in `fleet`; whether none does.
+fn launcher_gone(fleet: &Path) -> bool {
+    let lock = fleet.join("launcher.lock");
+    for _ in 0..GONE_WITHIN.as_secs() {
+        match crate::fsutil::FileLock::try_acquire(&lock) {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(Duration::from_secs(1)),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// How long a booted-out service may take to go (launchd kills it after its `ExitTimeOut`).
@@ -656,12 +723,7 @@ fn program(definition: &str) -> Option<PathBuf> {
         .and_then(|(_, r)| r.split_once("<string>"))
         .or_else(|| definition.split_once("ExecStart=\""))?;
     let end = after.find(['<', '"'])?;
-    let plain = after[..end]
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&");
-    Some(PathBuf::from(plain))
+    Some(PathBuf::from(unxml(&after[..end])))
 }
 
 /// Make sure the service can start again before it is stopped. Homebrew takes the command away
@@ -735,6 +797,7 @@ pub fn restart(job: &Job, paths: &Paths) -> anyhow::Result<bool> {
         .with_context(|| format!("restarting the {kind}"))?;
         return Ok(true);
     }
+    run("systemctl", &["--user", "daemon-reload"])?;
     let out = run("systemctl", &["--user", "restart", &job.unit()])?;
     if !out.status.success() {
         bail!(

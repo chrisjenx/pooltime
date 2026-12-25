@@ -220,6 +220,25 @@ pub fn relink(
     Ok(Relinked::To(version))
 }
 
+/// Link `to` again in place of the newer `drop`, which didn't work here, and remove `drop`: brew
+/// then sees an old version again, and brings the new one when it is asked to.
+pub fn go_back(prefix: &Path, to: &Version, drop: &Version) -> anyhow::Result<()> {
+    let keg = |v: &Version| prefix.join(format!("Cellar/pooltime/{v}"));
+    anyhow::ensure!(
+        keg(to).join("bin/pooltime").is_file(),
+        "{to} is no longer in {}",
+        prefix.join("Cellar/pooltime").display()
+    );
+    link_version(prefix, to)?;
+    if drop != to {
+        let bad = keg(drop);
+        if let Err(e) = std::fs::remove_dir_all(&bad) {
+            tracing::warn!("could not remove {}: {e}", bad.display());
+        }
+    }
+    Ok(())
+}
+
 /// Link `version`, as `brew link` does.
 fn link_version(prefix: &Path, version: &Version) -> anyhow::Result<()> {
     // The command, the `opt` link services use, and brew's own record.
@@ -424,6 +443,19 @@ mod tests {
     fn probe(bin: &Path) -> Option<Version> {
         let real = bin.canonicalize().ok()?;
         Version::parse(real.parent()?.parent()?.file_name()?.to_str()?)
+    }
+
+    #[test]
+    fn going_back_links_the_old_version_and_drops_the_new_one() {
+        let d = prefix(&["1.70.0", "1.71.0"]);
+        let bin = d.path().join("bin/pooltime");
+        link_version(d.path(), &v("1.71.0")).unwrap();
+        go_back(d.path(), &v("1.70.0"), &v("1.71.0")).unwrap();
+        assert_eq!(probe(&bin), Some(v("1.70.0")));
+        assert!(!d.path().join("Cellar/pooltime/1.71.0").exists());
+        // Nothing to go back to: what works stays.
+        assert!(go_back(d.path(), &v("1.69.0"), &v("1.70.0")).is_err());
+        assert_eq!(probe(&bin), Some(v("1.70.0")));
     }
 
     fn v(s: &str) -> Version {
