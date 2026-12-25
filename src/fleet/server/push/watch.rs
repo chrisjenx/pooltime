@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use super::remind::Wait;
 use crate::config::PushEvent;
 use crate::fleet::proto::{
-    ActivityKind, FlagSource, FleetSession, NeedsYou, SessionState, SessionStatus, Snapshot,
+    ActivityKind, FlagSource, FleetSession, NeedsYou, SessionInfo, SessionState, SessionStatus,
+    Snapshot,
 };
 
 /// A session that has just started needing its owner (a question or a flag), or just finished.
@@ -45,18 +46,18 @@ pub fn needs_owner(s: &FleetSession) -> bool {
 
 /// Whether the session has nothing else to do until its owner does what its flag says. A shell's
 /// flag says so itself; with the agent's, the session may also just have come to rest.
-pub fn flag_blocks(s: &FleetSession) -> bool {
-    let Some(flag) = &s.info.needs_you else {
+pub fn flag_blocks(s: &SessionInfo) -> bool {
+    let Some(flag) = &s.needs_you else {
         return false;
     };
     if flag.blocked || flag.source == FlagSource::Shell {
         return flag.blocked;
     }
-    match s.info.activity.as_ref().map(|a| a.kind) {
+    match s.activity.as_ref().map(|a| a.kind) {
         Some(ActivityKind::Idle | ActivityKind::Scheduled) => true,
         Some(ActivityKind::Active | ActivityKind::Background | ActivityKind::Stalled) => false,
         Some(ActivityKind::Unknown) | None => matches!(
-            s.info.state,
+            s.state,
             SessionState::Done | SessionState::Stopped | SessionState::Failed
         ),
     }
@@ -193,7 +194,7 @@ impl Detector {
             }
             // Counted afresh for a new flag, and after a question: its own reminders ran
             // meanwhile, and the flag's would all be overdue at once.
-            let blocks = flag_blocks(s).then(|| {
+            let blocks = flag_blocks(&s.info).then(|| {
                 before
                     .and_then(|b| b.blocks)
                     .filter(|_| !new_flag && !(waited && !waiting))
@@ -1036,6 +1037,7 @@ mod tests {
     fn a_flag_blocks_when_nothing_else_goes_on() {
         use SessionState::{Done, Failed, Stopped, Working};
         let agent = |state| flagged(sess("a", state), PHONE, 1);
+        let flag_blocks = |s: &FleetSession| flag_blocks(&s.info);
         assert!(!flag_blocks(&working()), "no flag");
         assert!(!flag_blocks(&agent(Working)));
         assert!(flag_blocks(&blocked(agent(Working))), "it says so");

@@ -17,7 +17,7 @@ use super::{
 use crate::config::{Care, Level};
 use crate::fleet::proto::FleetSession;
 use crate::fleet::server::assistant::repo_project;
-use crate::fleet::view::model::{age, needs_input, pad, state_group, Group};
+use crate::fleet::view::model::{age, list_order, needs_input, pad, plain, state_group, Group};
 use crate::fleet::view::ui::{AMBER, GREY, LAVENDER, RED};
 
 /// A project in a profile: never one without the other.
@@ -85,6 +85,8 @@ pub(super) struct Has<'a> {
     pub to_check: Vec<&'a AItem>,
     pub handled: Vec<&'a AItem>,
     pub sessions: Vec<&'a FleetSession>,
+    /// Those of them with a flag up that the owner has not dismissed: a to-do each.
+    pub todos: Vec<&'a FleetSession>,
     pub row: Option<&'a ProjectRow>,
     /// Answers that came back and wait on their decision.
     pub not_sent: usize,
@@ -92,7 +94,8 @@ pub(super) struct Has<'a> {
     pub answered: HashSet<&'a str>,
 }
 
-/// How a project's sessions stand: each counted once, one with an open decision as waiting.
+/// How a project's sessions stand: each counted once, one with an open decision or a flag up as
+/// waiting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Tally {
     pub total: usize,
@@ -111,6 +114,16 @@ impl Has<'_> {
         self.decisions.len() - self.leaves - self.asked.len()
     }
 
+    /// How many things need the owner: decisions and to-dos.
+    pub fn wants(&self) -> usize {
+        self.needs() + self.todos.len()
+    }
+
+    /// `2 decisions · 3 to do`, without what there is none of.
+    fn wanted(&self, sep: &str) -> String {
+        wanted(self.needs(), self.todos.len(), sep)
+    }
+
     /// How many wait for their session, not for the owner.
     pub fn asks(&self) -> usize {
         self.asked.len() + self.asking
@@ -124,15 +137,15 @@ impl Has<'_> {
                 .decisions
                 .iter()
                 .any(|i| i.session_id == s.info.session_id && !self.asked.contains(&i.id));
-            if !asks && needs_input(&s.info) && self.answered.contains(s.info.session_id.as_str()) {
+            // A flag stands whatever was answered.
+            let picks_up = !asks && s.info.needs_you.is_none() && needs_input(&s.info);
+            if picks_up && self.answered.contains(s.info.session_id.as_str()) {
                 t.unpicked += 1;
                 continue;
             }
-            if asks || needs_input(&s.info) {
-                t.waits += 1;
-                continue;
-            }
             match state_group(&s.info) {
+                _ if asks => t.waits += 1,
+                Group::NeedsInput => t.waits += 1,
                 Group::Working => t.working += 1,
                 Group::Idle => t.idle += 1,
                 Group::Scheduled => t.scheduled += 1,
@@ -175,7 +188,10 @@ impl Has<'_> {
     }
 
     pub fn oldest(&self) -> Option<u64> {
-        self.decisions.iter().map(|i| i.created_at).min()
+        let flags = self.todos.iter().filter_map(|s| s.info.needs_you.as_ref());
+        (self.decisions.iter().map(|i| i.created_at))
+            .chain(flags.map(|f| f.since))
+            .min()
     }
 }
 
@@ -226,6 +242,34 @@ pub(super) fn decisions(n: usize) -> String {
     } else {
         format!("{n} decisions")
     }
+}
+
+/// `n` decisions and `todos` to do, `sep` between them; nothing of what there is none of.
+pub(super) fn wanted(n: usize, todos: usize, sep: &str) -> String {
+    let n = (n > 0).then(|| decisions(n));
+    let todos = (todos > 0).then(|| format!("{todos} to do"));
+    let both: Vec<String> = n.into_iter().chain(todos).collect();
+    both.join(sep)
+}
+
+/// What the flag `s` has up asks for.
+pub(super) fn todo_what(s: &FleetSession) -> String {
+    let f = s.info.needs_you.as_ref();
+    f.map(|f| plain(&f.what)).unwrap_or_default()
+}
+
+/// To-dos in the order the session list has their sessions in.
+pub(super) fn todo_order(a: &FleetSession, b: &FleetSession) -> std::cmp::Ordering {
+    let pinned = b.info.pinned.cmp(&a.info.pinned);
+    pinned.then_with(|| list_order(&a.info, &b.info))
+}
+
+/// Whether the Assistant lists `s` with its project: not one of an offline machine, an automated
+/// one or, with nothing up, one of no project.
+pub(super) fn listed_here(s: &FleetSession) -> bool {
+    let i = &s.info;
+    let of_project = !i.project.is_empty() || i.needs_you.is_some();
+    s.offline_since.is_none() && i.automated.is_none() && of_project
 }
 
 /// `left` and `right` on a line `width` wide (at least two spaces between them).
@@ -299,17 +343,20 @@ impl App {
         for i in self.assistant_handled() {
             out.entry(key(i)).or_default().handled.push(i);
         }
-        for s in self.snap.sessions.iter().filter(|s| {
-            s.offline_since.is_none()
-                && s.info.automated.is_none()
-                && !s.info.project.is_empty()
-                && self.profile.matches(&s.info)
-        }) {
+        let sessions = self.snap.sessions.iter();
+        for s in sessions.filter(|s| listed_here(s) && self.profile.matches(&s.info)) {
             let k = (
                 profile_of(self, s).to_owned(),
                 super::listed_as(repo_project(&s.info.project)),
             );
-            out.entry(k).or_default().sessions.push(s);
+            let h = out.entry(k).or_default();
+            h.sessions.push(s);
+            if s.info.needs_you.is_some() && self.dismissed(s).is_none() {
+                h.todos.push(s);
+            }
+        }
+        for h in out.values_mut() {
+            h.todos.sort_by(|a, b| todo_order(a, b));
         }
         for a in &self.assistant.answered {
             if let Some(h) = out.get_mut(&key(&a.item)) {
@@ -332,7 +379,7 @@ impl App {
         let mut keys: Vec<&Key> = has.keys().collect();
         keys.sort_by(|a, b| {
             let (x, y) = (&has[*a], &has[*b]);
-            (y.needs().cmp(&x.needs()))
+            (y.wants().cmp(&x.wants()))
                 .then_with(|| {
                     x.oldest()
                         .unwrap_or(u64::MAX)
@@ -361,7 +408,7 @@ impl App {
         }
         all.retain(|k| has.contains_key(k));
         // Each profile's together, needs-you first; a stable sort keeps the order within.
-        all.sort_by_key(|k| (k.0.clone(), has[k].needs() == 0));
+        all.sort_by_key(|k| (k.0.clone(), has[k].wants() == 0));
         all
     }
 
@@ -379,7 +426,7 @@ impl App {
         let keys: Vec<Key> = self
             .home_keys(&has)
             .into_iter()
-            .filter(|k| k.0 == key.0 && (k == key || has[k].needs() > 0))
+            .filter(|k| k.0 == key.0 && (k == key || has[k].wants() > 0))
             .collect();
         let at = keys.iter().position(|k| k == key);
         let (before, after) = match at {
@@ -448,7 +495,7 @@ impl App {
         let used = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
         let failing = h.failing();
         let failing = failing.map(|t| Span::styled(t, Style::new().fg(RED)));
-        let mut out = vec![Span::styled(decisions(h.needs()), amber)];
+        let mut out = vec![Span::styled(h.wanted(" · "), amber)];
         let (ready, guesses) = self.assistant_answers(h.decisions.iter().copied(), now_ms);
         let tag = match h.decisions.as_slice() {
             [one] => real_risk(one),
@@ -560,14 +607,21 @@ impl App {
         let grey = Style::new().fg(GREY);
         let order = self.assistant_page_order(h, now_ms);
         let mut lines: Vec<Line<'static>> = Vec::new();
-        let shown = || order.iter().take(PREVIEWS);
+        // The to-dos first, as on the page.
+        let todos = || h.todos.iter().take(PREVIEWS);
+        let left = PREVIEWS - todos().count();
+        let shown = || order.iter().take(left);
         // What is said to each has a column; the titles have the room left of it.
         let room = width.saturating_sub(4 + PREVIEW_TITLE + 2);
-        let hints: Vec<_> = shown().map(|i| self.page_hint(i, room, now_ms)).collect();
+        let hints: Vec<_> = todos()
+            .map(|_| vec![Span::styled("to do", grey)])
+            .chain(shown().map(|i| self.page_hint(i, room, now_ms)))
+            .collect();
         let w = |s: &Vec<Span>| s.iter().map(Span::width).sum::<usize>();
         let hint_w = hints.iter().map(w).max().unwrap_or(0);
         let most = width.saturating_sub(4 + 2 + hint_w).max(PREVIEW_TITLE);
         let titles = shown().map(|i| self.assistant_whole_title(i, now_ms));
+        let titles = todos().map(|s| todo_what(s)).chain(titles);
         let titles: Vec<String> = titles.map(|t| clip(&t, most)).collect();
         let longest = titles.iter().map(|t| t.chars().count()).max();
         let title_w = longest.unwrap_or(0).max(PREVIEW_TITLE);
@@ -577,8 +631,9 @@ impl App {
             spans.extend(hint);
             lines.push(Line::from(spans));
         }
-        if order.len() > PREVIEWS {
-            let more = format!("    {} more", order.len() - PREVIEWS);
+        let all = h.todos.len() + order.len();
+        if all > PREVIEWS {
+            let more = format!("    {} more", all - PREVIEWS);
             lines.push(Line::styled(more, grey));
         }
         lines
@@ -596,6 +651,12 @@ impl App {
             n => format!(" · {n} more"),
         };
         let room = width.saturating_sub(4);
+        if let Some(s) = h.todos.first() {
+            let end = more(h.todos.len() + order.len() - 1);
+            let after = " · to do".chars().count() + end.chars().count();
+            let what = clip(&todo_what(s), room.saturating_sub(after));
+            return Some(Line::styled(format!("    {what} · to do{end}"), grey));
+        }
         let first = room.saturating_sub(more(order.len().saturating_sub(1)).chars().count());
         let mut spans = self.home_said(order.first()?, first, now_ms);
         // With no reply ready, what the first one is about to say.
@@ -697,23 +758,24 @@ impl App {
                     .map(|k| &has[k])
             };
             let n: usize = mine().map(Has::needs).sum();
-            let own = |k: &&Key| profile.is_none_or(|p| k.0 == *p) && has[*k].needs() > 0;
+            let todos: usize = mine().map(|h| h.todos.len()).sum();
+            let own = |k: &&Key| profile.is_none_or(|p| k.0 == *p) && has[*k].wants() > 0;
             let projects = keys.iter().filter(own).filter(|k| !k.1.is_empty()).count();
             let none: usize = (keys.iter().filter(own).filter(|k| k.1.is_empty()))
-                .map(|k| has[k].needs())
+                .map(|k| has[k].wants())
                 .sum();
             let mut left = vec![Span::styled(format!(" {name}"), bold)];
             if self.assistant.overview.is_some() {
                 left.push(Span::styled(" · ", grey));
-                if n > 0 {
+                if n + todos > 0 {
                     let s = if projects == 1 { "" } else { "s" };
+                    let all = wanted(n, todos, " and ");
                     let text = match (projects, none) {
-                        (0, _) => decisions(n),
-                        (_, 0) => format!("{} in {projects} project{s}", decisions(n)),
+                        (0, _) => all,
+                        (_, 0) => format!("{all} in {projects} project{s}"),
                         _ => format!(
-                            "{}: {} in {projects} project{s}, {none} with no project",
-                            decisions(n),
-                            n - none
+                            "{all}: {} in {projects} project{s}, {none} with no project",
+                            n + todos - none
                         ),
                     };
                     left.push(Span::styled(text, amber));
@@ -844,7 +906,7 @@ impl App {
                 units.push(plain(Line::raw("")));
             }
             let (need, quiet): (Vec<&Key>, Vec<&Key>) =
-                mine.iter().partition(|k| has[**k].needs() > 0);
+                mine.iter().partition(|k| has[**k].wants() > 0);
             if wide && !need.is_empty() {
                 units.push(plain(columns(
                     vec![Span::styled(" Needs you", bold)],
@@ -855,7 +917,7 @@ impl App {
             }
             for (n, k) in need.iter().chain(&quiet).enumerate() {
                 let h = &has[*k];
-                let needs = h.needs() > 0;
+                let needs = h.wants() > 0;
                 if n == need.len() && (wide || !need.is_empty()) {
                     if !need.is_empty() {
                         units.push(Unit {
@@ -1052,7 +1114,7 @@ impl App {
         };
         let all = self.assistant_has();
         let h = all.get(&(p.clone(), n.clone()))?;
-        if h.decisions.is_empty() {
+        if h.decisions.is_empty() && h.todos.is_empty() {
             return None;
         }
         let bold = Style::new().add_modifier(Modifier::BOLD);
@@ -1063,21 +1125,30 @@ impl App {
             format!(" {}", clip(&project_name(n), room)),
             bold,
         ));
-        let list = self.assistant_page_order(h, now_ms);
+        // A title, and what is said to it: the to-dos first, as on the page.
+        let todos = h.todos.iter().map(|s| {
+            let said = vec![Span::raw(" "), Span::styled("to do", grey)];
+            let since = s.info.needs_you.as_ref().map(|f| f.since);
+            (todo_what(s), said, age(now_ms, since))
+        });
+        let list = self.assistant_page_order(h, now_ms).into_iter().map(|i| {
+            let when = age(now_ms, Some(i.created_at));
+            let hint = room.saturating_sub(when.len() + " · ".len());
+            let mut said = vec![Span::raw(" ")];
+            said.extend(self.page_hint(i, hint, now_ms));
+            (self.assistant_title(i, now_ms), said, when)
+        });
+        let list: Vec<_> = todos.chain(list).collect();
         let total = list.len();
-        for (at, i) in list.into_iter().enumerate() {
+        for (at, (title, mut spans, when)) in list.into_iter().enumerate() {
             // A blank line and two of its own; the last row says how many are left.
             if out.len() + 3 + usize::from(at + 1 < total) > height {
                 out.push(Line::styled(format!(" ↓ {} more", total - at), grey));
                 break;
             }
             out.push(Line::raw(""));
-            let title = clip(&self.assistant_title(i, now_ms), room);
-            out.push(Line::raw(format!(" {title}")));
-            let when = format!(" · {}", age(now_ms, Some(i.created_at)));
-            let mut spans = vec![Span::raw(" ")];
-            spans.extend(self.page_hint(i, room.saturating_sub(when.len()), now_ms));
-            spans.push(Span::styled(when, grey));
+            out.push(Line::raw(format!(" {}", clip(&title, room))));
+            spans.push(Span::styled(format!(" · {when}"), grey));
             out.push(Line::from(spans));
         }
         out.lines.truncate(height);

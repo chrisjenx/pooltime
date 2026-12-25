@@ -6,8 +6,8 @@ use ratatui::text::{Line, Span};
 
 use super::home::{clip, ends, first_sentence, Has, Key};
 use super::sends::Way;
-use super::{as_of, one_line, App};
-use crate::fleet::view::model::pad;
+use super::{as_of, App};
+use crate::fleet::view::model::{pad, plain};
 use crate::fleet::view::ui::GREY;
 
 /// Lines that no longer hold are shown, dated, for this long.
@@ -21,14 +21,6 @@ pub(super) struct Standing {
     pub moving: Option<String>,
     /// `as of 13:40`, where it is stale or not of the last hours. It is grey then.
     pub dated: Option<String>,
-}
-
-fn plain(text: &str) -> String {
-    let shown: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    one_line(&shown)
 }
 
 /// `text` in at most `max` characters: whole, or its sentences that fit, or cut at a word.
@@ -52,8 +44,8 @@ fn fit(text: &str, max: usize) -> String {
 
 impl App {
     /// Where the project `key` stands, when that was written and is not too old to say. The
-    /// server says when something changed; what the owner answered here, or a decision filed
-    /// since, does too. With nothing left to decide, what is stale says less than the facts.
+    /// server says when something changed; what the owner answered here, a decision filed since
+    /// or a flag raised since does too. With nothing left to decide, what is stale says less than the facts.
     pub(super) fn standing_of(&self, key: &Key, h: &Has, now_ms: u64) -> Option<Standing> {
         let row = h.row?;
         let overall = plain(row.overall.as_deref()?);
@@ -68,10 +60,12 @@ impl App {
                     _ => true,
                 }
         });
-        let filed = h.decisions.iter().any(|i| i.created_at > at);
+        let raised = h.todos.iter().filter_map(|s| s.info.needs_you.as_ref());
+        let filed = h.decisions.iter().any(|i| i.created_at > at)
+            || raised.into_iter().any(|f| f.since > at);
         let stale = row.summary_stale || answered || filed;
         let age = now_ms.saturating_sub(at);
-        if stale && (age > OLD_MS || h.decisions.is_empty()) {
+        if stale && (age > OLD_MS || (h.decisions.is_empty() && h.todos.is_empty())) {
             return None;
         }
         Some(Standing {
