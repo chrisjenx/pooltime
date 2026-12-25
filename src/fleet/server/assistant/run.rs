@@ -1447,11 +1447,13 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
         return;
     }
     // The assistant's own reply shows there as the owner's, and so does any other session's.
-    let (sid, at, lines) = (
-        item.session_id.clone(),
-        said.at,
-        crate::fleet::grounds::line_keys(&said.text),
-    );
+    let (sid, at) = (item.session_id.clone(), said.at);
+    // Of all it says, not of what is shown of it. An older agent tells that only where it is short.
+    let lines = match said.lines.is_empty() {
+        true if said.text.ends_with('\u{2026}') => return,
+        true => crate::fleet::grounds::line_keys(&said.text),
+        false => said.lines,
+    };
     let a2 = a.clone();
     let typed = tokio::task::spawn_blocking(move || a2.typed_there(&sid, at, &lines)).await;
     if !matches!(typed, Ok(Ok(true))) {
@@ -2622,6 +2624,9 @@ impl Recorder<'_> {
             let said = self.asked.as_ref().map_or("", |a| a.text.as_str());
             b.facts.retain(|f| !decision::says(said, &f.text));
             b.dialog = dialog;
+            if held {
+                decision::agree(b);
+            }
         }
         tidied
     }
@@ -3437,8 +3442,9 @@ impl Recorder<'_> {
         self.state.bump();
     }
 
-    /// The jobs the owner put off that `item` asks of again: this session's, with the same question
-    /// or the same thing to do. Any other stays put off.
+    /// The jobs the owner put off that `item` asks of again: this session's, with the same thing to
+    /// do, or the same question where one of them doesn't say what that is ("Is it done?" fits any
+    /// job). Any other stays put off: one that is listed twice can be taken off, a lost one is gone.
     async fn asked_anew(&self, item: &Item) -> Vec<i64> {
         if item.brief.as_ref().is_none_or(|b| b.job != Some(true)) {
             return Vec::new();
@@ -3455,7 +3461,10 @@ impl Recorder<'_> {
         jobs.into_iter()
             .filter(|old| old.session_id == item.session_id)
             .map(|old| self.a.with_text(old))
-            .filter(|old| same(&old.question, &item.question) || same(&what(old), &what(item)))
+            .filter(|old| match (what(old), what(item)) {
+                (Some(a), Some(b)) => same(&Some(a), &Some(b)),
+                _ => same(&old.question, &item.question),
+            })
             .map(|old| old.id)
             .collect()
     }
@@ -3504,6 +3513,7 @@ impl Recorder<'_> {
         let brief = whole.brief.map(|mut b| {
             b.parts = dialog_parts(peek, stall);
             b.dialog = dialogs::opened(asked_of(s, peek, stall).as_ref(), &b.dialog);
+            decision::agree(&mut b);
             b
         });
         // Were it left unanswered, the question in the text would be listed again. An older agent
@@ -5240,6 +5250,107 @@ mod tests {
         assert_eq!(q.why.as_deref(), Some("It sells more."));
     }
 
+    /// A guess at what lasts, where only the description says what an option does: nowhere, for a
+    /// view of any age, nor what argued for it.
+    #[tokio::test]
+    async fn a_guess_on_what_a_description_does_is_in_no_field() {
+        const LABELS: [&str; 2] = ["Yes, go ahead", "Not yet"];
+        const WHY: &str = "It is the quickest way.";
+        let ask = |q: &str, header: &str, does: &str| {
+            let mut one = asks(q, header, &LABELS);
+            one.options[0].description = Some(does.into());
+            one
+        };
+        let gone = "Drops the old table.";
+        // From an agent that knows no dialogs, and from one that does.
+        for old in [true, false] {
+            let mut v = verdict(Verdict::Hold, Confidence::High, None);
+            v.suggested_answers = LABELS.map(String::from).to_vec();
+            v.brief.recommend_action = Some("guess".into());
+            v.brief.recommend_reply = Some(LABELS[0].into());
+            v.brief.recommend_basis = Some("guess".into());
+            v.brief.recommend_why = Some(WHY.into());
+            if !old {
+                let mut q = decides("Go on with it?", &LABELS, 0, "guess");
+                q.why = Some(WHY.into());
+                v.brief.dialog = vec![q];
+            }
+            for (does, stays) in [(gone, false), ("Goes on with the badge.", true)] {
+                let q = vec![ask("Go on with it?", "Go on", does)];
+                let needs = "answer: Go on with it?";
+                let b = dialog_item(needs, q, Some(v.clone())).await.brief.unwrap();
+                let one = &b.dialog[0];
+                assert_eq!(
+                    (one.lasting, one.pick.is_empty()),
+                    (!stays, !stays),
+                    "{old}"
+                );
+                assert_eq!(
+                    one.why.as_deref() == Some(WHY),
+                    stays,
+                    "{old} {:?}",
+                    one.why
+                );
+                assert_eq!(b.recommend_reply.is_some(), stays, "{old} {b:?}");
+                assert_eq!(
+                    b.recommend_why.as_deref() == Some(WHY),
+                    stays,
+                    "{old} {b:?}"
+                );
+                assert_eq!(b.recommend_basis.is_some(), stays, "{old}");
+                assert_eq!(
+                    b.recommend_action.as_deref() == Some("none"),
+                    !stays,
+                    "{old}"
+                );
+            }
+            // Of several questions only that one's.
+            let part = |ask: &str, label: &str| BriefPart {
+                label: label.into(),
+                ask: ask.into(),
+                options: LABELS.map(String::from).to_vec(),
+                pick: Some(0),
+                basis: Some("guess".into()),
+                sign_off: Some(false),
+                left_out: 0,
+            };
+            let mut v = v.clone();
+            v.brief.recommend_action = Some("none".into());
+            (v.brief.recommend_reply, v.brief.recommend_basis) = (None, None);
+            v.brief.recommend_why = Some("Table: it is old. Badge: it is out.".into());
+            v.brief.parts = vec![
+                part("Go on with it?", "Table"),
+                part("And with this?", "Badge"),
+            ];
+            if !old {
+                v.brief.dialog = vec![
+                    decides("Go on with it?", &LABELS, 0, "guess"),
+                    decides("And with this?", &LABELS, 0, "guess"),
+                ];
+            }
+            let q = vec![
+                ask("Go on with it?", "Table", gone),
+                ask("And with this?", "Badge", "Goes on with the badge."),
+            ];
+            let b = dialog_item("answer: Go on with it?", q, Some(v))
+                .await
+                .brief
+                .unwrap();
+            let picks: Vec<_> = b.dialog.iter().map(|q| q.pick.len()).collect();
+            assert_eq!(picks, [0, 1], "{old}");
+            let parts: Vec<_> = b
+                .parts
+                .iter()
+                .map(|p| (p.pick, p.basis.is_some()))
+                .collect();
+            assert_eq!(parts, [(None, false), (Some(0), true)], "{old}");
+            assert!(
+                !b.recommend_why.unwrap_or_default().contains("old"),
+                "{old}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_question_in_text_becomes_a_dialog_in_its_words_where_they_are_there() {
         let of = |q: DialogQuestion| {
@@ -5393,27 +5504,37 @@ mod tests {
     /// tells what they said there.
     #[tokio::test]
     async fn an_item_answered_in_the_session_says_with_what() {
-        const SAID: &str = "under 20 only, please";
-        // Whether its agent tells, whether pooltime sent it, and when it stands there.
-        for (tells, sent, late) in [
-            (true, false, 0),
-            (false, false, 0),
+        let long = format!("under 20 only, {}please", "and so on, ".repeat(60));
+        let short = "under 20 only, please".to_owned();
+        // What it says, whether its agent tells, whether pooltime sent it, and when it stands there.
+        for (said, tells, sent, late) in [
+            (&short, true, false, 0),
+            (&short, false, false, 0),
             // The assistant's own reply shows there as the owner's.
-            (true, true, 0),
+            (&short, true, true, 0),
+            // Long ones by all they say, not by what is shown of them.
+            (&long, true, true, 0),
+            (&long, true, false, 0),
             // Before the question, or since it closed.
-            (true, false, -60_000),
-            (true, false, 60_000),
+            (&short, true, false, -60_000),
+            (&short, true, false, 60_000),
         ] {
+            let row = serde_json::json!({"type": "user", "origin": {"kind": "human"},
+                "timestamp": "2026-12-01T10:00:00Z", "message": {"content": said}});
+            let words = crate::fleet::claude::peek::parse(&row.to_string(), 1).owner_said;
+            let words = words.unwrap();
+            let shown = words.text.clone();
             let mut t = Asking::new(Level::Shadow);
             t.run().await;
             let (item, _) = t.item();
             if sent {
-                a(&t.state).note_delivery("s1", SAID);
+                // Long before: nothing near it in time says whose it is.
+                a(&t.state).store().note_delivery("s1", said, 1).unwrap();
             }
             let mut p = the_peek(&["On it."]);
             p.owner_said = Some(pooltime_plugin::OwnerWords {
-                text: SAID.into(),
                 at: now_ms().saturating_add_signed(late),
+                ..words
             });
             t.shows(p);
             let mut caps = vec![capability::PEEK, capability::JUDGE, capability::JUDGE_FACTS];
@@ -5438,9 +5559,11 @@ mod tests {
             }
             let closed = now();
             assert_eq!(closed.resolution, Some(Resolution::ResolvedWithoutYou));
-            let said = closed.answered.map(|a| a.text);
+            let answered = closed.answered.map(|a| a.text);
             let shows = tells && !sent && late == 0;
-            assert_eq!(said.as_deref(), shows.then_some(SAID), "{sent} {late}");
+            let start = answered.as_deref().map(|t| t.trim_end_matches('\u{2026}'));
+            assert_eq!(start.is_some(), shows, "{sent} {late} {}", said.len());
+            assert!(start.is_none_or(|t| shown.starts_with(t)));
         }
     }
 
@@ -5448,22 +5571,30 @@ mod tests {
     #[tokio::test]
     async fn another_job_leaves_the_one_put_off() {
         for (question, what, stays) in [
-            ("Is the form set?", "Fill the form in", false),
-            ("Did you set the form?", "Set the form", false),
-            ("Is the reader plugged in?", "Plug the reader in", true),
+            // "Is it set?" fits any job: what it is counts.
+            ("Is the form set?", Some("Fill the other form in"), true),
+            ("Did you set the form?", Some("Set the form"), false),
+            ("Is the form set?", None, false),
+            ("Is the form set?", Some("set the  form"), false),
+            (
+                "Is the reader plugged in?",
+                Some("Plug the reader in"),
+                true,
+            ),
+            ("Is the reader plugged in?", None, true),
         ] {
             let mut t = Asking::new(Level::Shadow);
-            let ask = |t: &mut Asking, question: &str, what: &str| {
+            let ask = |t: &mut Asking, question: &str, what: Option<&str>| {
                 let said = format!("Something is yours to do. {question}");
                 t.shows(the_peek(&[&said]));
                 let mut v = verdict(Verdict::Hold, Confidence::High, None);
                 v.ask_type = AskType::Physical;
                 v.owner_question = Some(question.into());
                 v.brief.job = Some(true);
-                v.brief.job_what = Some(what.into());
+                v.brief.job_what = what.map(str::to_owned);
                 t.desk.lock().unwrap().verdict = v;
             };
-            ask(&mut t, "Is the form set?", "Set the form");
+            ask(&mut t, "Is the form set?", Some("Set the form"));
             t.run().await;
             let (first, _) = t.item();
             let state = t.state.clone();
@@ -5483,7 +5614,11 @@ mod tests {
             let new = open(&t.state);
             assert_eq!(new.len(), 1, "{question}");
             let jobs: Vec<i64> = st.jobs().unwrap().iter().map(|j| j.id).collect();
-            assert_eq!(jobs, if stays { vec![first.id] } else { vec![] }, "{what}");
+            assert_eq!(
+                jobs,
+                if stays { vec![first.id] } else { vec![] },
+                "{what:?}"
+            );
         }
     }
 

@@ -7007,6 +7007,43 @@ mod tests {
         }
     }
 
+    /// A picture says something, also beside a bare "Later".
+    #[tokio::test]
+    async fn later_with_a_picture_goes_to_the_session() {
+        for picture in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            report_default(&state, vec![working("s1", "default", "o/homelab")]);
+            let (job, _) = a_job();
+            let id = insert(&state, &job);
+            let st = a(&state).store();
+            st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+            let later = SaidAt {
+                at: now_ms(),
+                text: "Later".into(),
+            };
+            st.set_later(id, Some(&later)).unwrap();
+            let f = fake(&state, "m1", agent(true));
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let mut body = json!({"text": "Later"});
+            if picture {
+                body["images"] = json!([{"id": 1, "ext": "png", "data": "AAAA"}]);
+            }
+            let (got, v) = send(&state, "POST", &path, &view, Some(body)).await;
+            assert_eq!(got, StatusCode::OK, "{v}");
+            assert_eq!(v["sent_as"] == json!(KEPT), !picture, "{v}");
+            let images = f.commands().into_iter().filter_map(|c| match c {
+                Command::Reply { images, .. } => Some(images.len()),
+                _ => None,
+            });
+            assert_eq!(
+                images.collect::<Vec<_>>(),
+                if picture { vec![1] } else { vec![] }
+            );
+        }
+    }
+
     /// An answer to a job put off says of what it is, and only the session's words are its own.
     #[tokio::test]
     async fn an_answer_to_an_old_job_never_goes_bare() {

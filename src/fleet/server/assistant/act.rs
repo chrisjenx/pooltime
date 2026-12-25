@@ -38,7 +38,7 @@ fn final_text(reply: &str) -> Option<String> {
 /// Only high confidence is ever sent, at every level and care, and it is high only with a proof
 /// under it and nothing the session still owes the owner ([`JudgeVerdict::missing`]).
 ///
-/// The keyword screen ([`KEYWORD_SCREEN`] in the question, the judge's question or the reply)
+/// The keyword screen ([`guess::lasting`] in the question, the judge's question or the reply)
 /// holds at every level. It gives way in one case: at `autopilot` (and so at `shadow`), when the
 /// care is `relaxed` and the reply rests on a standing rule that is in the profile's file. For
 /// the words of [`OWNERS_ACTS`] it never does.
@@ -73,14 +73,13 @@ pub fn decide(
     }
     let ruled = proof == Proof::Rule && v.rule_cited;
     let yields = ruled && level != Level::Safe && care == Care::Relaxed;
-    let words = if yields { OWNERS_ACTS } else { KEYWORD_SCREEN };
+    let named = |t: &str| match yields {
+        true => first_word(t, OWNERS_ACTS),
+        false => guess::lasting(t),
+    };
     // Decided on as the judge wrote it, whatever is left out of what goes.
     let said = [asked, v.owner_question.as_deref(), Some(said)];
-    if let Some(word) = said
-        .into_iter()
-        .flatten()
-        .find_map(|t| first_word(t, words))
-    {
+    if let Some(word) = said.into_iter().flatten().find_map(named) {
         return held(&format!("keyword screen: {word}"), level);
     }
     // Shadow mirrors autopilot at that care.
@@ -990,6 +989,36 @@ mod tests {
                 assert!(!safe_would_send(&x, Care::Relaxed, None));
             }
         }
+    }
+
+    /// What lasts by [`guess::lasting`] is not guessed at and not sent: one list for both.
+    #[test]
+    fn what_no_guess_is_made_on_is_not_sent_either() {
+        for act in [
+            "Truncates the orders table",
+            "Squashes the branch",
+            "Closes the account",
+            "Empties the bucket",
+            "Charges the card",
+            "Drops the old table",
+            "Makes it public",
+            "Removes the rows",
+            "Posts it to the channel",
+        ] {
+            assert!(guess::lasting(act).is_some(), "{act}");
+            for (level, care) in [
+                (Level::Safe, Care::Normal),
+                (Level::Autopilot, Care::Normal),
+                (Level::Shadow, Care::Strict),
+            ] {
+                let action = decide(&screened(act), level, care).0;
+                let Action::Hold { reason } = action else {
+                    panic!("{act} at {level:?}");
+                };
+                assert!(reason.starts_with("keyword screen: "), "{act}: {reason}");
+            }
+        }
+        assert_eq!(guess::lasting("Use the wide layout."), None);
     }
 
     #[test]

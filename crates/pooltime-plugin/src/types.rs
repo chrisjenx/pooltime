@@ -385,6 +385,10 @@ pub struct OwnerWords {
     pub text: String,
     /// When (Unix milliseconds).
     pub at: u64,
+    /// Each line of all of it that says something, as a short hash: whether it is a message that
+    /// was sent there is told by these. Empty from an older agent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 /// A message in which a session asks its owner something.
@@ -850,6 +854,7 @@ mod tests {
             owner_said: Some(OwnerWords {
                 text: "go on".into(),
                 at: 1,
+                lines: vec!["0a1b2c3d4e5f6071".into()],
             }),
             asked_in_dialog: Vec::new(),
             asked_at: None,

@@ -2376,7 +2376,9 @@ simple endings such as "merged", "keys", "deployment", "migration" or "publicati
 is held with the reason "keyword screen: WORD": merge, release, tag, deploy, publish, public,
 force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
 paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
-credential, key. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
+credential, key. The same goes for an act that can't be taken back in other words, whatever its form and with
+words between: remove, squash, truncate, charge or discard something, close an account, empty a bucket, notify
+your customers. One list decides this and what is [never guessed at](#the-decision-as-a-dialog). At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
 unless the care is `relaxed` and the reply rests on one of your standing rules that is in the
 profile's file (a new profile's starting file has none, so nothing gets past the screen there until
 you add one). Merge, release, tag, deploy and publish hold even then: those are yours.
@@ -2659,8 +2661,9 @@ are the ones it read.
   ("It recommends 1; I have nothing of yours on this.").
 - `lasting`: an answer does something that can't simply be taken back. It has a pick only from a rule, or from
   your own words on this very thing (a merge also from your answer to a like one), and a view shows that without
-  choosing it for you. The words of the question, the options and their descriptions decide (a merge, a release,
-  a delete …) as well as the judge; where the judge says it can't be undone and not of which question, all
+  choosing it for you. The words of the question, the options and their descriptions decide, by the list that also
+  holds back what the assistant would send (the keyword screen: also "message", "key" or "price"), as well as
+  the judge. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
   of them last. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
@@ -2682,7 +2685,8 @@ with nothing else said, is only noted (`sent_as: "kept"`). Anything else goes to
 `You asked: "…"` in front where those are its words, else with what the job is, and takes the job off unless it
 puts it off once more. That is refused with `409` while a dialog or permission prompt is open there
 (`code: "dialog"`), and where nothing says any more what the job was. `dismiss` takes it off too, and so does
-the session when it asks for the same job again: the same question or the same `job_what`.
+the session when it asks for the same job again: the same `job_what`, or the same question where one of the two
+has no `job_what`. Two that differ in it stay both ("Is it done?" fits any job).
 
 **Answered in the session.** When an item closed because you wrote to its session yourself, or answered its dialog
 there, it is listed under `answered` with `answered` (`at`, and the start of your `text`); never with what
@@ -3257,7 +3261,8 @@ haven't opened. The judge is told so, and the server checks what it can itself: 
 the judge named and whether it can be undone, and by the words of the question, of what it needs and of
 the answer (for a bare "yes", of everything said around it too: every fact, the summary, why, the
 judge's reason and the other answers, before any of it is cut): an act that can't be taken back, an
-approval, a step only you can take. A softer word of the keyword screen ("message", "key") bars nothing. A question about direction may name a payment ("Who pays the late
+approval, a step only you can take. In a decision with a `dialog` any word of the keyword screen bars it, too;
+without one (an older agent) a softer word ("message", "key") bars nothing, and a question about direction may name a payment ("Who pays the late
 fee?"), but not ask to make one ("Pay the invoice now?"). A
 guess that hits one becomes `No pick`, with why; the view checks the same again, for a server from
 before this. A guess changes nothing the assistant does by itself: the judge settles its verdict, reply
