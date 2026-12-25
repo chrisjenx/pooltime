@@ -40,6 +40,8 @@ pub(super) struct Fit {
     pub said: usize,
     pub since: usize,
     pub told: bool,
+    /// What the options say of themselves, else only that of the one the pointer is on.
+    pub about: bool,
 }
 
 impl Fit {
@@ -50,6 +52,7 @@ impl Fit {
         said: 2,
         since: 2,
         told: true,
+        about: true,
     };
 
     /// What of a decision goes on its card, in the order it gives way there, as on the page: never
@@ -83,6 +86,7 @@ impl Fit {
         said: 0,
         since: 1,
         told: false,
+        about: true,
     };
 
     /// The same of a dialog.

@@ -1692,7 +1692,7 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
         suggestions_at = completions_at(app, area, &areas, assist.as_ref(), suggestions.len());
         let under = |y: u16| (suggestions_at.y..suggestions_at.bottom()).contains(&y);
         // Nothing under it can be clicked.
-        (hit.links).retain(|l| !under(l.y) || l.x + (l.text.width() as u16) <= suggestions_at.x);
+        hit.links.retain(|l| !under(l.y));
         for (n, row) in hit.assistant.0.iter_mut().enumerate() {
             if under(areas.list.y + n as u16) {
                 *row = None;
@@ -1870,7 +1870,13 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     }
     if m.over && !m.suggestions.is_empty() {
         let at = m.suggestions_at;
-        frame.render_widget(ratatui::widgets::Clear, at);
+        // Whole rows: what is left of the ones under it would read as part of it.
+        let rows = Rect {
+            x: area.x,
+            width: area.width,
+            ..at
+        };
+        frame.render_widget(ratatui::widgets::Clear, rows);
         // An empty row between them and what goes on: after them, or before those over the line.
         let above = app.assistant.on_line();
         let list = Rect {

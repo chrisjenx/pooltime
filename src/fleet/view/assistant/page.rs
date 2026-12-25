@@ -214,6 +214,8 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<usize>) -> Vec<R
         give(&|r| r.open.said = 0);
         give(&|r| r.open.facts = 0);
         give(&|r| r.open.why = false);
+        // The question and all of its options are worth more than what each says of itself.
+        give(&|r| r.open.about = false);
         return out;
     }
     if given {

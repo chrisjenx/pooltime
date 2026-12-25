@@ -4057,7 +4057,9 @@ fn ask_in(said: &[Said], i: &AItem) -> Option<usize> {
 /// `text` with a closing full stop, unless it already ends a sentence.
 fn sentence(text: &str) -> String {
     let t = text.trim_end();
-    if t.ends_with(['.', '!', '?', '…']) {
+    // A quote ends with its own.
+    let inside = t.trim_end_matches(['"', '\'', '”', '’', ')']);
+    if t.ends_with(['.', '!', '?', '…']) || inside.ends_with(['.', '!', '?', '…']) {
         t.to_owned()
     } else {
         format!("{t}.")

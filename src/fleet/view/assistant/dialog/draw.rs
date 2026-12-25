@@ -696,7 +696,8 @@ impl App {
             let (row, style) = start(n, ticked);
             out.wrapped(row, next(), &one_line(&o.label), linker, room, None, style);
             let on = s.at == Some(n);
-            if let Some(d) = o.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            let about = o.description.as_deref().filter(|_| on || fr.fit.about);
+            if let Some(d) = about.filter(|d| !d.trim().is_empty()) {
                 let most = (!on && !fr.fit.told && !fr.full).then_some(1);
                 out.wrapped(next(), next(), &one_line(d), linker, room, most, grey);
             }
@@ -741,13 +742,21 @@ impl App {
             why.push_str(" This one is yours to pick.");
         }
         if s.q.multi_select && !s.marked().is_empty() {
-            why.push_str(&box_changes(s));
+            let changes = box_changes(s);
+            match fr.fit.why || changes.is_empty() {
+                true => why.push_str(&changes),
+                false => why = changes.trim_start().to_owned(),
+            }
         }
         let used: usize = lead.iter().map(Span::width).sum();
         lead.push(Span::styled(" · ", grey));
         let next = vec![Span::raw(" ".repeat(fr.indent + 2))];
         let room = fr.edge.saturating_sub(used + 3).max(8);
-        let most = (!fr.full).then_some(2);
+        let most = match (fr.full, fr.fit.why) {
+            (true, _) => None,
+            (_, true) => Some(2),
+            _ => Some(1),
+        };
         out.wrapped(lead, next, &why, linker, room, most, Style::new());
     }
 

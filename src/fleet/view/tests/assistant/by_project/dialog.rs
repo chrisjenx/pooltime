@@ -754,6 +754,31 @@ fn what_never_goes_where_rows_are_short() {
     }
 }
 
+/// A long list of boxes gives up its reasons, then what the options say, before its question.
+#[test]
+fn the_question_stays_over_its_options() {
+    let mut a = page_of(samples("needs_you", &[4, 5, 3, 1]));
+    go(&mut a, 1);
+    press(&mut a, KeyCode::Tab);
+    ch(&mut a, '2');
+    ch(&mut a, '1');
+    ch(&mut a, '3');
+    for h in [24, 22] {
+        let s = screen(&a, 80, h);
+        for text in [
+            "Ask  Guests ✔   Extras ✔",
+            "Which extras show under the price?",
+            "✦ 1. [ ] Gift wrap",
+            "Adds €9 and two working days.",
+            "5. [ ] Type something else",
+            "✦ My guess · You unticked 1 and added 3.",
+            "to toggle",
+        ] {
+            assert!(s.contains(text), "{text:?} at {h}:\n{s}");
+        }
+    }
+}
+
 /// The server says why an answer was not used, short enough for its row; the words stay.
 #[test]
 fn each_refusal_of_an_answer_is_said() {
