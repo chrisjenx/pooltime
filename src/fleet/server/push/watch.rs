@@ -89,6 +89,15 @@ fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
     a.what == b.what && (shell || a.since == b.since)
 }
 
+/// A flag a session has up.
+#[derive(Clone)]
+struct Known {
+    flag: NeedsYou,
+    /// The owner was told of it: a push with it reached a device ([`Detector::told`]), or it
+    /// needs none (in a machine's first report, or on an automated session).
+    told: bool,
+}
+
 #[derive(Clone)]
 struct Seen {
     waiting: bool,
@@ -100,9 +109,9 @@ struct Seen {
     /// session goes busy and kept while it stays busy or waits for input, so a peer message
     /// landing mid-turn does not change whose turn it is.
     peer_turn: bool,
-    /// The flag it shows, and a shell's that showed before the agent raised its own: that one
-    /// shows again once the agent's is settled, and is no news then. Empty without a flag.
-    flags: Vec<NeedsYou>,
+    /// The flag it shows, last, after a shell's that the agent's own covers: that one shows again
+    /// once the agent's is settled. Empty without a flag.
+    flags: Vec<Known>,
     /// Since when the flag blocks it, and whether it already did when first seen.
     blocks: Option<(Instant, bool)>,
     at: Instant,
@@ -155,13 +164,29 @@ impl Detector {
             };
             let mut flags = Vec::new();
             let mut new_flag = false;
+            // It shows a flag the owner was not told of, and did not show it before.
+            let mut news = false;
             if let Some(f) = &s.info.needs_you {
                 flags = before.map(|b| b.flags.clone()).unwrap_or_default();
-                new_flag = !flags.iter().any(|k| same_flag(k, f));
-                if new_flag {
-                    flags
-                        .retain(|k| k.source == FlagSource::Shell && f.source != FlagSource::Shell);
-                    flags.push(f.clone());
+                match flags.iter().position(|k| same_flag(&k.flag, f)) {
+                    Some(i) => {
+                        news = i + 1 < flags.len() && !flags[i].told;
+                        flags.truncate(i + 1);
+                    }
+                    None => {
+                        new_flag = true;
+                        news = true;
+                        flags.retain(|k| {
+                            k.flag.source == FlagSource::Shell && f.source != FlagSource::Shell
+                        });
+                        flags.push(Known {
+                            flag: f.clone(),
+                            told: false,
+                        });
+                    }
+                }
+                if !known_machine || s.info.automated.is_some() {
+                    flags.iter_mut().for_each(|k| k.told = true);
                 }
             }
             // Counted afresh for a new flag, and after a question: its own reminders ran
@@ -211,10 +236,10 @@ impl Detector {
                 continue;
             }
             let asks = waiting && !waited;
-            if new_flag && waiting && waited {
+            if news && waiting && waited {
                 self.late_flags
                     .push(flag_transition(s, PushEvent::NeedsInput));
-            } else if new_flag {
+            } else if news {
                 out.push(Transition {
                     asks,
                     ..flag_transition(s, PushEvent::NeedsInput)
@@ -253,7 +278,16 @@ impl Detector {
         &self.waits
     }
 
-    /// The flags raised since the snapshot before on sessions that were waiting for input
+    /// The owner was told of the flag `what` of session `session`, or needs no telling.
+    pub fn told(&mut self, session: &str, what: &str) {
+        if let Some(seen) = self.known.get_mut(session) {
+            for k in seen.flags.iter_mut().filter(|k| k.flag.what == what) {
+                k.told = true;
+            }
+        }
+    }
+
+    /// The flags that came up since the snapshot before on sessions that were waiting for input
     /// already. One gets no push of its own if the owner was told of that wait.
     pub fn late_flags(&self) -> &[Transition] {
         &self.late_flags
@@ -268,6 +302,13 @@ fn transition(s: &FleetSession, event: PushEvent) -> Transition {
         profile_label: profile_label_of(s),
         what: None,
         asks: event == PushEvent::NeedsInput,
+    }
+}
+
+impl Transition {
+    /// Whether it tells of a flag and nothing else.
+    pub fn flag_alone(&self) -> bool {
+        self.what.is_some() && !self.asks && self.event != PushEvent::Held
     }
 }
 
@@ -901,19 +942,28 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_s_flag_back_from_behind_the_agent_s_is_no_news() {
+    fn a_shell_s_flag_back_from_behind_the_agent_s_is_news_until_told() {
+        const MOCK: &str = "Review the mock";
         let now = Instant::now();
+        let shell = |id| snap(vec![shell_flagged(working(), MOCK, id)]);
+        let agent = |what, since| snap(vec![flagged(working(), what, since)]);
         let mut d = watching(now);
-        let shell = |id| snap(vec![shell_flagged(working(), "Review the mock", id)]);
         assert_eq!(d.next(&shell("b1"), now).len(), 1);
-        // The agent's flag shows first; the shell's is still there behind it.
-        assert_eq!(
-            d.next(&snap(vec![flagged(working(), PHONE, 1)]), now).len(),
-            1
-        );
+        // The agent's flags show first; the shell's is still there behind them.
+        assert_eq!(d.next(&agent(PHONE, 1), now).len(), 1);
+        assert_eq!(d.next(&agent("Add the API key", 2), now).len(), 1);
+        assert_eq!(tells(&d.next(&shell("b1"), now)), [(Some(MOCK), false)]);
+        assert!(d.next(&shell("b1"), now).is_empty(), "once");
+        // Told: no news any more, nor is a restarted wait for the same thing.
+        d.told("a", MOCK);
+        assert_eq!(d.next(&agent(PHONE, 3), now).len(), 1);
         assert!(d.next(&shell("b1"), now).is_empty());
-        // A restarted wait for the same thing isn't either.
         assert!(d.next(&shell("b2"), now).is_empty());
+        // Nor what a machine's first report showed.
+        let mut d = Detector::default();
+        d.next(&shell("b1"), now);
+        assert_eq!(d.next(&agent(PHONE, 1), now).len(), 1);
+        assert!(d.next(&shell("b1"), now).is_empty());
     }
 
     #[test]

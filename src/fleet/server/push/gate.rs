@@ -20,9 +20,6 @@ struct Item {
     /// Its `what` is a flag the owner has not been told of, also when a question or an
     /// assistant item came on top of it.
     transition: Transition,
-    /// The flag the owner had not been told of when another took its place in `transition`: it
-    /// may show again once that one is settled (a shell's, behind the agent's).
-    behind: Option<String>,
     /// When it happened: a view's input after this means the owner saw it.
     at: Instant,
     /// The devices it has reached in a catch-up that the cap cut short.
@@ -87,26 +84,20 @@ impl Held {
         if let Some(i) = self.items.get_mut(&t.session_id) {
             let on_top = i.transition.asks || i.transition.event == PushEvent::Held;
             if on_top && t.what.is_some() && !t.asks {
-                i.behind = std::mem::replace(&mut i.transition.what, t.what);
+                i.transition.what = t.what;
                 // A device the question reached has not heard of the flag.
                 i.reached.clear();
                 return None;
             }
         }
-        let mut behind = None;
-        if let Some(old) = self.items.remove(&t.session_id) {
-            if t.what.is_some() {
-                behind = old.transition.what;
-            } else if waits(t.event) {
-                t.what = old.transition.what;
-                behind = old.behind;
-            }
+        let old = self.items.remove(&t.session_id);
+        if t.what.is_none() && waits(t.event) {
+            t.what = old.and_then(|i| i.transition.what);
         }
         self.items.insert(
             t.session_id.clone(),
             Item {
                 transition: t,
-                behind,
                 at: now,
                 reached: HashSet::new(),
                 unknown_since: None,
@@ -144,8 +135,8 @@ impl Held {
     }
 
     /// The held pushes still worth sending now that the owner is away, in the order they happened;
-    /// what is no longer is forgotten. A wait (needs input, held item) goes while `still` (given
-    /// the flag `behind` its own; it may bring the push up to date) says it [`Still::Waits`], is
+    /// what is no longer is forgotten. A wait (needs input, held item) goes while `still` (which
+    /// may bring the push up to date) says it [`Still::Waits`], is
     /// kept unsent while that is [`Still::Unknown`] (for at most [`FORGET_AFTER`]); a finish while
     /// its session `still_finished` (it did not start a new turn) and no view saw input after it
     /// (`seen_after`). What it returns stays held until [`Held::sent`] (a catch-up the cap cut
@@ -153,7 +144,7 @@ impl Held {
     pub fn release(
         &mut self,
         now: Instant,
-        still: impl Fn(&mut Transition, Option<&str>) -> Still,
+        still: impl Fn(&mut Transition) -> Still,
         still_finished: impl Fn(&str) -> bool,
         seen_after: impl Fn(Instant) -> bool,
     ) -> Vec<Transition> {
@@ -161,7 +152,7 @@ impl Held {
             if !waits(item.transition.event) {
                 return still_finished(id) && !seen_after(item.at);
             }
-            match still(&mut item.transition, item.behind.as_deref()) {
+            match still(&mut item.transition) {
                 Still::Waits => {
                     item.unknown_since = None;
                     true
@@ -237,11 +228,11 @@ mod tests {
         }
     }
 
-    fn yes(_: &mut Transition, _: Option<&str>) -> Still {
+    fn yes(_: &mut Transition) -> Still {
         Still::Waits
     }
 
-    fn done(_: &mut Transition, _: Option<&str>) -> Still {
+    fn done(_: &mut Transition) -> Still {
         Still::Done
     }
 
@@ -286,7 +277,7 @@ mod tests {
         // Input after them does not matter: a wait is sent while it waits.
         let due = h.release(
             t0,
-            |t, _| {
+            |t| {
                 if t.session_id == "answered" {
                     Still::Done
                 } else {
@@ -439,7 +430,7 @@ mod tests {
         let mut h = Held::default();
         let t0 = Instant::now();
         h.hold(t("s1", PushEvent::NeedsInput), t0);
-        let unknown = |_: &mut Transition, _: Option<&str>| Still::Unknown;
+        let unknown = |_: &mut Transition| Still::Unknown;
         // Its machine is offline at the first idle tick: kept, not sent.
         assert!(h.release(t0, unknown, |_| false, |_| false).is_empty());
         assert_eq!(h.len(), 1);
