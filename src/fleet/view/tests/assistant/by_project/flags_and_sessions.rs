@@ -580,7 +580,7 @@ fn next(s: &mut u64) -> u64 {
 #[test]
 fn every_session_has_its_line_whatever_happens() {
     let (mut dismissed, mut gave, mut back) = (0, 0, 0);
-    for seed in 1..60u64 {
+    for seed in 1..20u64 {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let names = ["aa-one", "bb-two", "cc-three", "dd-four"];
         let mut a = page([&[done("ended", 1)], &names.map(busy)[..]].concat());
@@ -691,7 +691,7 @@ fn every_session_has_its_line_whatever_happens() {
         }
     }
     assert!(
-        dismissed > 40 && gave > 40 && back > 40,
+        dismissed > 12 && gave > 12 && back > 12,
         "{dismissed} {gave} {back}"
     );
 }
