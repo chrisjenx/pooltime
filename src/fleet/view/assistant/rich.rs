@@ -18,7 +18,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::super::links::{self, Target};
 use super::super::ui::{safe_url, tone_color};
-use super::todo::{as_written, is_coded};
+use super::todo::{as_written, commands, is_coded};
 use crate::fleet::claude::passage::spans as code_spans;
 use crate::fleet::looks::{self, Look, Numbered};
 use crate::fleet::proto::PrInfo;
@@ -38,7 +38,7 @@ pub struct Piece {
 }
 
 impl Piece {
-    fn plain(text: impl Into<String>) -> Piece {
+    pub fn plain(text: impl Into<String>) -> Piece {
         Piece {
             text: text.into(),
             to: None,
@@ -65,14 +65,105 @@ pub struct Linker<'a> {
     pub repo: &'a str,
     /// Its issues and pull requests the server knows ([`crate::fleet::looks::numbered`]).
     pub looks: &'a [Look],
+    /// A path or an address shows as its name among these; none: as it is written.
+    pub names: Option<&'a Names>,
+}
+
+/// The paths and addresses of a text, for the shortest name that tells each from the others.
+#[derive(Debug, Default)]
+pub struct Names(Vec<String>);
+
+impl Names {
+    pub fn of<'a>(texts: impl Iterator<Item = &'a str>) -> Names {
+        let marks = [
+            '(', ')', '<', '>', '"', '\'', '`', ',', ';', ':', '!', '?', '.', '[', ']',
+        ];
+        let words =
+            texts.flat_map(|t| t.split(|c: char| c.is_whitespace() || "()<>[]".contains(c)));
+        let words = words.map(|w| {
+            w.trim_end_matches(marks)
+                .trim_start_matches(['(', '<', '"', '\'', '`'])
+        });
+        let mut all: Vec<String> = (words.filter(|w| w.contains('/')))
+            .map(|w| Names::parts(w).join("/"))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        Names(all)
+    }
+
+    /// The parts of path or address `at`, without what stands around them.
+    fn parts(at: &str) -> Vec<&str> {
+        let web = at.split_once("://").map(|(_, rest)| rest);
+        let path = web.map_or(at, |r| r.split(['?', '#']).next().unwrap_or(r));
+        path.split('/')
+            .filter(|p| !p.is_empty() && *p != "~")
+            .collect()
+    }
+
+    /// `at` by its last parts, as few as tell it apart. A folder keeps its slash.
+    fn name(&self, at: &str) -> String {
+        // It is many files, not one.
+        if at.contains('*') {
+            return at.to_owned();
+        }
+        let parts = Names::parts(at);
+        let whole = parts.join("/");
+        // Its line in the file is no other file.
+        let file = |p: &str| match p.rsplit_once(':') {
+            Some((f, n)) if n.bytes().all(|b| b.is_ascii_digit()) => f.to_owned(),
+            _ => p.to_owned(),
+        };
+        let own = file(&whole);
+        let end = |all: &str, n: usize| {
+            let all: Vec<&str> = all.split('/').collect();
+            all[all.len().saturating_sub(n)..].join("/")
+        };
+        let alone = |n: &usize| {
+            let mut others = self.0.iter().map(|o| file(o)).filter(|o| *o != own);
+            !others.any(|o| end(&o, *n) == end(&own, *n))
+        };
+        let slash = if at.ends_with('/') && !at.contains("://") {
+            "/"
+        } else {
+            ""
+        };
+        match (1..parts.len()).find(alone) {
+            Some(n) => end(&whole, n) + slash,
+            None => at.to_owned(),
+        }
+    }
 }
 
 impl Linker<'_> {
+    /// How the path or address `at` shows.
+    fn named(&self, at: &str) -> String {
+        match (self.names, Numbered::at(at)) {
+            (None, _) => at.to_owned(),
+            (Some(_), Some(n)) => n.label(self.repo),
+            (Some(names), None) => names.name(at),
+        }
+    }
+
+    /// `text` as [`Linker::words`] has it, without its links.
+    pub fn shown(&self, text: &str) -> String {
+        let words = self.words(text).into_iter();
+        let words = words.map(|w| w.into_iter().map(|p| p.text).collect::<String>());
+        words.collect::<Vec<_>>().join(" ")
+    }
+
     /// `text` (one line of it: line breaks count as spaces) as words: markdown links become
     /// their labels, linked to their address where it may be opened; bare web addresses, file
     /// paths and the session's PR numbers are linked.
     pub fn words(&self, text: &str) -> Vec<Word> {
-        self.linked(text, segments(text))
+        match self.names {
+            // A command keeps what it names.
+            Some(_) => {
+                let text = &commands(text);
+                self.linked(text, segments(text))
+            }
+            None => self.linked(text, segments(text)),
+        }
     }
 
     /// The same for text without markdown, such as code: what looks like a link stays as it is.
@@ -116,6 +207,10 @@ impl Linker<'_> {
             };
             // A `file://` address is never shown as it is, only the path it names.
             let shown = no_file_scheme(&shown);
+            let shown = match link.is_some() && looks_like_address(&shown) {
+                true => self.named(&shown),
+                false => shown,
+            };
             let to = to.map(|(to, _)| to);
             for (n, part) in shown.split(char::is_whitespace).enumerate() {
                 if n > 0 {
@@ -200,7 +295,7 @@ impl Linker<'_> {
         };
         if (core.starts_with("https://") || core.starts_with("http://")) && safe_url(core) {
             return around(Piece {
-                text: core.to_owned(),
+                text: self.named(core),
                 to: Some(To {
                     url: core.to_owned(),
                     fg: None,
@@ -236,18 +331,37 @@ impl Linker<'_> {
             }
             return w;
         }
-        let Some(target) = self.target else {
-            return vec![Piece::plain(word)];
-        };
+        // A folder has nothing but its place to be known by.
+        if self.names.is_some()
+            && links::starts_abs(core.as_bytes())
+            && links::refs(core, &Target::local("/")).is_empty()
+        {
+            let to = self.address(core).map(|(to, _)| to);
+            let text = self.named(core);
+            return around(Piece { text, to });
+        }
+        let found = self.target.map_or(Vec::new(), |t| links::refs(word, t));
+        let mut found: Vec<_> = (found.into_iter())
+            .map(|(n, l, url)| (n, l, Some(url)))
+            .collect();
+        // A name is shorter also where nothing opens it.
+        if self.names.is_some() {
+            for (start, len, _) in links::refs(word, &Target::local("/")) {
+                if !found.iter().any(|(at, ..)| *at == start) {
+                    found.push((start, len, None));
+                }
+            }
+            found.sort_unstable_by_key(|(at, ..)| *at);
+        }
         let mut out = Vec::new();
         let mut at = 0;
-        for (start, len, url) in links::refs(word, target) {
+        for (start, len, url) in found {
             if start > at {
                 out.push(Piece::plain(&word[at..start]));
             }
             out.push(Piece {
-                text: word[start..start + len].to_owned(),
-                to: Some(To { url, fg: None }),
+                text: self.named(&word[start..start + len]),
+                to: url.map(|url| To { url, fg: None }),
             });
             at = start + len;
         }
@@ -645,6 +759,8 @@ pub struct CardLines {
     pub pinned: Vec<(usize, usize)>,
     /// The lines of the question that is answered: with the title, over the rest.
     pub head: Option<(usize, usize)>,
+    /// How many rows it has of what its question is about.
+    pub about: usize,
     /// The first line of each step of a job.
     pub steps: Vec<usize>,
     /// Where the card opens when it is longer than the screen.
@@ -1033,6 +1149,7 @@ mod tests {
             prs: &[],
             repo: "",
             looks: &[],
+            names: None,
         };
         let words = l.words(
             "see [the shot](file:///home/u/repo/a%20b.png) and [docs](https://example.com/x).",
@@ -1059,6 +1176,7 @@ mod tests {
             prs: &[],
             repo: "",
             looks: &[],
+            names: None,
         };
         let words = l.words("[shot.png](file:///home/u/repo/shot.png) and src/app.rs:12");
         let urls: Vec<String> = words
@@ -1161,6 +1279,7 @@ mod tests {
             prs: &[],
             repo: "",
             looks: &[],
+            names: None,
         };
         let words = l.words("see file:///home/u/a.txt now");
         assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
@@ -1225,6 +1344,7 @@ mod tests {
             prs: &prs,
             repo: "",
             looks: &[],
+            names: None,
         };
         let words = l.words("(see https://example.com/a), #412. #9");
         let t: Vec<_> = words.iter().flat_map(|w| texts(w)).collect();
@@ -1293,5 +1413,33 @@ mod tests {
             "one two…"
         );
         assert_eq!(text(wrap(&l.words("abcdefgh ijk"), 8, Some(1))), "abcdefg…");
+    }
+
+    /// A path or an address is known by its last part, or by as many as tell it from the others.
+    #[test]
+    fn a_name_is_as_short_as_tells_it_apart() {
+        let text = "Is ~/shop/docs/old/plan.md (or /tmp/x/new/plan.md:12) like \
+                    https://shop.example/a/b.html?x=1#y, https://shop.example/, ~/shop/art/ and \
+                    https://github.com/acme/shop/issues/7, or dist/*.js, `cat ~/shop/a.md` and either/or?";
+        let names = Names::of([text].into_iter());
+        let l = Linker {
+            names: Some(&names),
+            repo: "acme/shop",
+            ..Linker::default()
+        };
+        let shown =
+            "Is old/plan.md (or new/plan.md:12) like b.html, https://shop.example/, art/ and \
+                     #7, or dist/*.js, `cat ~/shop/a.md` and either/or?";
+        assert_eq!(as_written(&l.shown(text)), shown);
+        // Where nothing opens a file it is no link.
+        let links = l
+            .words(text)
+            .into_iter()
+            .flatten()
+            .filter(|p| p.to.is_some());
+        assert_eq!(links.count(), 3);
+        // The same file twice, and a line of it, are one.
+        let names = Names::of(["~/a/b.md and ~/a/b.md:3, a.b"].into_iter());
+        assert_eq!(names.name("~/a/b.md:3"), "b.md:3");
     }
 }

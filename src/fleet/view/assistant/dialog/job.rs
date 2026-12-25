@@ -142,8 +142,18 @@ struct Around<'a> {
     has: usize,
 }
 
-/// `table`: with the head of a table.
-fn around(b: &ItemBrief, table: bool) -> Around<'_> {
+/// How many lines before what leads the first step in the page has, of the message that asks.
+const LED: usize = 3;
+
+/// Whether the steps of `i` stand in the message that asks, so that the page has it only here.
+fn asks_here(i: &AItem, b: &ItemBrief) -> bool {
+    let text = i.asked.as_deref().map_or("", |a| a.text.as_str());
+    in_message(b, text).is_some()
+}
+
+/// `table`: with the head of a table. `led`: with what stands before the steps in the session's own
+/// message.
+fn around(b: &ItemBrief, table: bool, led: bool) -> Around<'_> {
     let mut out = Around::default();
     let mut has = std::collections::BTreeSet::new();
     for (n, s) in b.todo.iter().enumerate() {
@@ -152,7 +162,12 @@ fn around(b: &ItemBrief, table: bool) -> Around<'_> {
             let Some(at) = p.lines.iter().position(is) else {
                 continue;
             };
-            for l in p.lines[..at].iter().filter(|l| l.over && l.step.is_none()) {
+            let own = led && p.link.is_none() && p.at.is_none();
+            let first = own && !p.lines[..at].iter().any(is_step);
+            let mut far = p.lines[..at].iter().rev().filter(|l| !l.over);
+            let far = far.nth(LED).map_or(0, |l| l.n);
+            let leads = |l: &&TodoLine| l.step.is_none() && (l.over || (first && l.n > far));
+            for l in p.lines[..at].iter().filter(leads) {
                 if !table && cells(l).is_some() {
                     continue;
                 }
@@ -217,7 +232,8 @@ pub(super) fn deciding(i: &AItem) -> Vec<String> {
     };
     let place = b.job_where.as_ref().map(|w| format!("{w:?}"));
     let job = b.job_what.iter().cloned().chain(place);
-    let said = around(b, true);
+    // What its message has before the steps changes with that.
+    let said = around(b, true, false);
     let between = (said.between.iter()).map(|(n, b)| {
         let lines: Vec<&str> = b.lines.iter().map(|l| l.text.as_str()).collect();
         format!("{n}\n{}\n{}", b.left, lines.join("\n"))
@@ -303,8 +319,9 @@ impl App {
             let row = vec![label("Where", grey), Span::styled(text, style)];
             out.push(Line::from(row));
         }
+        let of = (b, fr.fit.said > 0 && asks_here(i, b));
         if !fr.full || b.passages.is_empty() {
-            job_steps(out, b, |_| true, linker, fr);
+            job_steps(out, of, |_| true, linker, fr);
             return;
         }
         let mut lead = None;
@@ -326,7 +343,7 @@ impl App {
             let mut all = b.passages.iter().flat_map(|p| &p.lines);
             all.any(|l| l.step == Some(n as u32))
         };
-        job_steps(out, b, |n| !stands(n), linker, fr);
+        job_steps(out, of, |n| !stands(n), linker, fr);
         if above.is_none() {
             opens_at(out, from, lead);
         }
@@ -364,7 +381,8 @@ impl App {
         // What stands further from the steps may still be about them, so it counts.
         let all = |p: &TodoPassage| (p.of + p.rest) as usize;
         let of: usize = b.passages.iter().map(all).sum();
-        let more = of > around(b, fr.fit.table).has;
+        let led = fr.fit.said > 0 && asks_here(i, b);
+        let more = of > around(b, fr.fit.table, led).has;
         // The message that asks is on the card whole, and counted as it is above.
         let text = i.asked.as_deref().map_or("", |a| a.text.as_str());
         let own = in_message(b, text).map(|(k, ..)| k);
@@ -409,10 +427,10 @@ pub(super) fn opens_at(out: &mut CardLines, from: usize, lead: Option<usize>) {
     };
 }
 
-/// The steps of `b` that `shows`, under what leads them in, names and values in two columns.
+/// The steps of `b` that `shows`, `led` by their message ([`around`]), under what leads them in, names and values in two columns.
 fn job_steps(
     out: &mut CardLines,
-    b: &ItemBrief,
+    (b, led): (&ItemBrief, bool),
     shows: impl Fn(usize) -> bool,
     linker: Linker,
     fr: &Frame,
@@ -430,17 +448,24 @@ fn job_steps(
     let most = if text_w < 78 { 20 } else { 26 };
     let widths = b.todo.iter().filter_map(name).map(|n| n.width());
     let col = widths.filter(|w| *w <= most).max().unwrap_or(0) + 2;
-    let has = around(b, fr.fit.table);
+    let has = around(b, fr.fit.table, led);
     for (n, s) in b.todo.iter().enumerate().filter(|(n, _)| shows(*n)) {
         let beside = |out: &mut CardLines, lines: &[(usize, &TodoLine)], bare: bool| {
-            for (_, l) in lines.iter().filter(|(k, _)| *k == n && !fr.full) {
-                let text = match cells(l) {
+            let mut lines = lines.iter().filter(|(k, _)| *k == n && !fr.full).peekable();
+            while let Some((_, l)) = lines.next() {
+                let mut at = l.n;
+                let mut text = match cells(l) {
                     Some(row) if row.len() > 1 => table::lined(&row, &vec![col - 2; row.len() - 1]),
                     Some(row) => (String::new(), row.concat()),
                     // Only a step looks like one.
                     None if bare => (String::new(), read(l, undashed(&l.text))),
                     None => (String::new(), read(l, &l.text)),
                 };
+                // The rest of its paragraph runs on.
+                while let Some((_, more)) = lines.next_if(|(_, m)| m.joined && m.n == at + 1) {
+                    text.1 = format!("{} {}", text.1, plain(&more.text));
+                    at = more.n;
+                }
                 let first = vec![Span::raw(blank()), Span::styled(text.0.clone(), grey)];
                 let next = vec![Span::raw(blank() + &" ".repeat(text.0.width()))];
                 let room = text_w.saturating_sub(text.0.width()).max(8);

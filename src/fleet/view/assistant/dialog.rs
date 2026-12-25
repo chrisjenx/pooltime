@@ -5,6 +5,7 @@
 //!
 //! [`ItemBrief::dialog`]: crate::fleet::proto::ItemBrief::dialog
 
+mod about;
 pub(super) mod draw;
 mod job;
 pub(super) use job::is_job;
@@ -17,7 +18,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::asks::{Asks, Unit};
 use super::first::Stage;
 use super::reply::Reply;
+use super::rich::{Linker, Names};
 use super::sends::Words;
+use super::todo::as_written;
 use super::{brief, clock, item_peek, AItem, App, Field, Reads, State, SENT_KINDS};
 use crate::fleet::ask;
 use crate::fleet::dialog::{as_text, DialogAnswer};
@@ -812,8 +815,8 @@ impl App {
                 prs: &prs,
             })
             .collect();
-        let own = f.of.iter().any(|s| s.own_words().is_some());
-        let asks = brief::asks_of(i, peek, &units, (!own, !f.several()));
+        // Neither its brief nor the options that don't go say what this does.
+        let asks = brief::asks_of(i, peek, &units, (false, !f.several()));
         // One that lasts, whose act has no name here, is said all the same.
         let lasts = said.iter().zip(&units).filter(|((s, _), u)| {
             let kept = [OptionMeans::Ask, OptionMeans::Later].map(Some);
@@ -826,6 +829,21 @@ impl App {
             Some(sure) => Some(asks.unwrap_or_default().lasting(sure)),
             None => asks,
         }
+    }
+
+    /// What the assistant would answer to the one question of `f`, with paths by their names, and whether
+    /// it guesses.
+    pub(super) fn dialog_pick(f: &Fill) -> Option<(bool, String)> {
+        let [s] = &f.of[..] else {
+            return None;
+        };
+        let label = &s.q.options.get(*s.marked().first()?)?.label;
+        let names = Names::of(std::iter::once(label.as_str()));
+        let linker = Linker {
+            names: Some(&names),
+            ..Linker::default()
+        };
+        Some((is_guess(&s.q), as_written(&linker.shown(label))))
     }
 
     /// What a decision the cursor is not on says of its dialog; `None` where the answer it is

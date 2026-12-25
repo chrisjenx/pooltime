@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod asking;
 mod asks;
 mod block;
 mod brief;
@@ -3857,6 +3858,7 @@ impl App {
             prs: &o.prs,
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
+            names: None,
         };
         let text_w = cw.saturating_sub(LABEL_W + 1).max(8);
         let label = |l: &str| Span::styled(format!(" {}", pad(l, LABEL_W - 1)), grey);
@@ -4433,13 +4435,20 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-/// The lines of `text` that something is written on; a table's rule and a fence are none.
+/// The lines of `text`, each sentence of prose as one; a table's rule and a fence are none.
 fn message_len(text: &str) -> usize {
-    let written = |l: &&str| {
-        let l = l.trim();
-        !l.is_empty() && !l.starts_with("```") && !table::is_rule(l)
-    };
-    text.lines().filter(written).count()
+    let mut code = false;
+    let lines = text.lines().map(str::trim).map(|l| {
+        if l.starts_with("```") {
+            code = !code;
+            return 0;
+        }
+        match code || list_mark(l) > 0 || l.starts_with('#') || table::cells(l).is_some() {
+            true => usize::from(!l.is_empty() && (code || !table::is_rule(l))),
+            false => asking::sentences(l).len(),
+        }
+    });
+    lines.sum()
 }
 
 /// A line of code in rows of `room`, as it is written.

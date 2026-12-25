@@ -159,6 +159,26 @@ pub(super) fn as_code(text: &str) -> String {
 
 /// `text` with what stands between backticks [`as_code`].
 pub(super) fn coded(text: &str) -> String {
+    in_code(text, as_code)
+}
+
+/// `text`, a line of code, [`as_code`] and with no path in it.
+pub(super) fn command(text: &str) -> String {
+    as_code(text).replace('/', &SLASH.to_string())
+}
+
+/// `text` with no path in the commands that stand between backticks.
+pub(super) fn commands(text: &str) -> String {
+    in_code(text, |code| {
+        match code.trim().contains(char::is_whitespace) {
+            true => code.replace('/', &SLASH.to_string()),
+            false => code.to_owned(),
+        }
+    })
+}
+
+/// `text` with `of` what stands between backticks.
+fn in_code(text: &str, of: impl Fn(&str) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('`') {
@@ -175,7 +195,7 @@ pub(super) fn coded(text: &str) -> String {
         });
         rest = match end {
             Some(end) => {
-                out.push_str(&as_code(&inner[..end]));
+                out.push_str(&of(&inner[..end]));
                 out.push_str(mark);
                 &inner[end + marks..]
             }
@@ -188,17 +208,20 @@ pub(super) fn coded(text: &str) -> String {
 
 /// What [`as_code`] was given.
 pub(super) fn as_written(text: &str) -> String {
-    text.replace(SPACE, " ").replace(OPEN, "[")
+    let text = text.replace(SPACE, " ").replace(OPEN, "[");
+    text.replace(SLASH, "/")
 }
 
 /// Whether [`as_written`] changes `text`.
 pub(super) fn is_coded(text: &str) -> bool {
-    text.contains([SPACE, OPEN])
+    text.contains([SPACE, OPEN, SLASH])
 }
 
-// Characters of no script: a space of code that stays beside another, and its bracket, which opens no link.
+// Characters of no script: a space of code that stays beside another, its bracket, which opens no link, and
+// the slash of a command, which names no file.
 const SPACE: char = '\u{e002}';
 const OPEN: char = '\u{e003}';
+const SLASH: char = '\u{e004}';
 
 /// `text` without its markdown, as the rest of the view shows it: no marks of a heading, of emphasis or
 /// of code ([`passage::plain`]). Its links stay, to be opened, and so does what is struck out.

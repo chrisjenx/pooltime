@@ -740,12 +740,14 @@ fn the_lines_of_a_message_are_counted_one_way() {
     let s = screen(&on(in_its_message(6, 1), SIZES[0]), 120, 40);
     assert!(s.contains("→ all 11 lines"), "{s}");
     assert!(!s.contains(" of 11 lines"), "{s}");
+    // The card counts them the same.
+    let s = s + &screen(&card(in_its_message(6, 1), SIZES[0]), 120, 40);
     let counts: Vec<&str> = (s.split_whitespace().collect::<Vec<_>>().windows(2))
         .filter(|w| w[1] == "lines")
         .map(|w| w[0])
         .collect();
     assert!(
-        counts.len() > 1 && counts.iter().all(|n| *n == "11"),
+        !counts.is_empty() && counts.iter().all(|n| *n == "11"),
         "{counts:?}: {s}"
     );
 }

@@ -425,7 +425,14 @@ fn a_note_goes_with_the_answer() {
 #[test]
 fn several_questions_are_tabs() {
     let mut a = sample(1);
-    let tabs = |a: &App| shape(a, 120, 40)[0].trim().to_owned();
+    // What it wrote before them is on the card.
+    let tabs = |a: &App| {
+        let row = shape(a, 120, 40)[0].trim().to_owned();
+        let (tabs, all) = row.split_once("  →").unwrap_or((&row, ""));
+        let on = !shape(a, 120, 40).concat().contains("Submit answers");
+        assert_eq!(all, if on { " all of it" } else { "" });
+        tabs.trim().to_owned()
+    };
     assert_eq!(tabs(&a), "Ask  Guests ✔   Extras   Button   Submit");
     row(&a, "Which extras show under the price?");
     later(&mut a, KeyCode::Enter);
@@ -505,8 +512,7 @@ fn whose_words_it_is_in() {
     }
 }
 
-/// What it said is above, with its question last where the dialog words it otherwise and left out
-/// where the dialog has it; and what happened since.
+/// What it said before it asked is above, without its question; and what happened since.
 #[test]
 fn the_context_is_above() {
     let rows = |id: i64| {
@@ -520,7 +526,11 @@ fn the_context_is_above() {
     };
     let own = rows(4);
     assert!(own.starts_with("It asks    Stacking two coupons"), "{own}");
-    assert!(own.contains("Shall I turn it off for those?"), "{own}");
+    assert!(own.contains("no stacked order lost money."), "{own}");
+    assert!(
+        !own.contains("Shall I turn it off"),
+        "its question is below: {own}"
+    );
     let its = rows(3);
     assert!(
         its.starts_with("It asked   The three product page"),

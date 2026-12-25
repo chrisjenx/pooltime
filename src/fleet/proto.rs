@@ -2534,8 +2534,8 @@ impl ItemBrief {
     pub const OPTION_MAX: usize = 120;
     /// The longest recommended reply that is kept: the same, never cut.
     pub const REPLY_MAX: usize = 2000;
-    /// The longest topic, and fact, that is kept whole.
-    pub const TOPIC_MAX: usize = 28;
+    /// The longest topic, and fact, that is kept whole; a topic is cut on screen, where its row is full.
+    pub const TOPIC_MAX: usize = 60;
     pub const FACT_MAX: usize = 72;
     /// The most facts that are kept.
     pub const FACTS: usize = 4;
@@ -4750,14 +4750,17 @@ mod tests {
     #[test]
     fn tidy_cuts_the_new_fields() {
         let b = ItemBrief {
-            topic: Some("The badge in the header of the page".into()),
+            topic: Some("The badge in the header of the page, as the third drawing has it".into()),
             look_first: Some("the third drawing of the badge in the design folder".into()),
             needs: Some("See ~/work/badge/notes.md for the colours.".into()),
             parts: two_parts("Which colour is it?", "rule"),
             ..ItemBrief::default()
         };
         let t = b.clone().tidy(&held(&[], &[])).unwrap();
-        assert_eq!(t.topic.as_deref(), Some("The badge in the header of…"));
+        assert_eq!(
+            t.topic.as_deref(),
+            Some("The badge in the header of the page, as the third drawing…")
+        );
         let look = t.look_first.unwrap();
         assert!(look.chars().count() <= 40 && look.ends_with('…'), "{look}");
         assert_eq!(t.needs.as_deref(), Some("See notes.md for the colours."));

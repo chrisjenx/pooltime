@@ -3051,7 +3051,8 @@ pull requests (`Sessions  12: 4 wait on you · 5 working · 3 done`, `Open  #88 
 
 A decision is called by its topic when the judge wrote one, else by the first clause of what it needs
 of you (all of it up to 48 characters). It has the same name open or not; on a line that is not open the rest of
-that sentence follows in grey, where all of it fits.
+that sentence follows in grey, where all of it fits. A topic has up to 60 characters and is cut only where its row is
+full: the name of the session goes first.
 
 The decision under the cursor is open: what the session said, and [the question dialog](#the-question-dialog); one that has
 no dialog (a permission prompt, a nudge, anything from an older fleet server) shows the card's brief (below) and its answers, each in full. Once `enter` would send, a line under its answers says
@@ -3102,6 +3103,16 @@ and is never on what only the session recommends (`(Recommended)`). The title sa
 my options`, `my wording of its question`, `it asked nothing; my question and options`. The row under the options says
 why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
 
+- **A long question is split.** Over 160 characters, or on several lines, the last sentence that ends in `?` is the
+  question, three rows at most. What stands before it is above, under `It asks`, with its own lines and lists; without
+  such a sentence nothing is split. All of it shows where there is room. Else its end does, from the start of a sentence,
+  and `→ all 8 lines` says that the card has the rest. What the options say of themselves gives way before its last two
+  rows do; the options, the row to type on, the reason and the keys always stay.
+- Of a message in prose the part before the question is above it; what follows it is counted. What a session wrote
+  before it opened a dialog is mostly where it stands, so only the card has that.
+- **A path or an address is its file name**, as a link (`table.md`; `sale/plan.md` where another `plan.md` is named, too).
+  What is sent is the text as the session wrote it. A command in backticks, a pattern (`dist/*.js`) and the steps of a
+  job stay as written.
 - **`enter` sends what the pointer (`❯`) is on**, and the row above the footer says so. The pointer starts on the
   assistant's pick when that rests on a rule or an answer of yours. A guess and an answer that does something lasting
   are only marked: `tab` or the number picks it, then `enter` sends. With something to look at first, a job, or a
@@ -3153,10 +3164,11 @@ and `not settled` for what is still open.
   lines dimmed, and says what is left out (`… 2 lines left out here`, `+6 lines around this, not shown`). There an
   unsettled step says `not settled` before its own words.
 - Steps that stand in the message that asks are marked in it on the card, and `Your job` says `as marked above`. Lines are
-  counted as written, without blank ones, the marks around code and the rule under a table's head.
+  counted as written, each sentence as one, without blank ones, the marks around code and the rule under a table's head.
 - A job says `a job for you`; that a step is physical is no other mark on it.
-- What it asks stays above the job, one line at least, unless fewer than three steps would fit under it. The table's head
-  goes first.
+- A message that asks and has the steps in it is there once: the steps, with up to three more lines before what leads them
+  in. Else what it asks stays above the job, one line at least, unless fewer than three steps would fit under it. The
+  table's head goes first.
 - `Also see` names the other places that may have steps, as in the `Steps` row of [the card](#the-item-card).
 - Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
   question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
@@ -3427,7 +3439,7 @@ announcement) to them, and it `goes to a client` when those are customers or cli
 `mentions a message`. What the line says is settled when `tab` ticks
 the answer, so a brief that changes before `enter` doesn't drop it. Only what
 was asked and the reply count,
-never the rest of what the session said. A reply the judge read itself may be suggested even for an act that
+never the rest of what the session said, nor, in a dialog, the options that are not picked. A reply the judge read itself may be suggested even for an act that
 can't be taken back. A permission prompt always leads
 to opening the session, and an item you always decide gets no suggestion from a rule of thumb. At `shadow` and above the judge writes the brief in the
 same run that judges the item (no extra cost): what is going on (two to four separate facts, each done,

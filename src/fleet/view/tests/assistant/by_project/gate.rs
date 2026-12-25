@@ -873,8 +873,8 @@ fn a_table_in_what_it_asks_has_no_pipes() {
     let mut v = samples("needs_you", &[4]).remove(0);
     v["asked"]["text"] = json!("Two are left:\n\n| Rule | Cost |\n|---|:--|\n| *.a.example | 4 |");
     let s = draw(&by_hand(page_of(vec![v]), WIDE), WIDE);
-    assert!(
-        s.contains("Two are left: Rule · Cost *.a.example · 4"),
-        "{s}"
-    );
+    let lines: Vec<&str> = s.lines().map(str::trim).collect();
+    let at = lines.iter().position(|l| l.ends_with("Two are left:"));
+    let at = at.unwrap_or_else(|| panic!("{s}"));
+    assert_eq!(lines[at + 1..at + 3], ["Rule · Cost", "*.a.example · 4"]);
 }

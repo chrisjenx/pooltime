@@ -6364,6 +6364,7 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        mod asked;
         mod dialog;
         mod first;
         mod flags_and_sessions;

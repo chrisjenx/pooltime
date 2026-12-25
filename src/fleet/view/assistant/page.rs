@@ -51,6 +51,8 @@ pub(super) const LABEL: usize = 11;
 const SHORT: usize = 22;
 /// From this many lines more of what a session said shows above its dialog.
 const TALL: usize = 32;
+/// All that a question is about, whatever that takes.
+const ALL: usize = usize::MAX;
 /// From this many lines a job has room for a row of what was said beside three of its steps.
 const ASKED: usize = 15;
 /// On fewer rows than this the to-dos are one line while the cursor is on something else.
@@ -221,7 +223,7 @@ impl Room {
 /// decision from the start; `short` or narrow: the project's own facts go before a decision's.
 /// `given`: there is an answer on the line, so why another was suggested goes before the facts.
 /// `dialog`: the open one is drawn as a dialog, with so many rows at most, and at least, of what was
-/// said above it.
+/// said above it where not all of that fits.
 fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>) -> Vec<Room> {
     let mut r = Room {
         between: !narrow,
@@ -230,7 +232,7 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>)
         head: true,
         standing: 2,
         open: Fit {
-            said: dialog.map_or(0, |(most, _)| most),
+            said: dialog.map_or(0, |(most, _)| if most > 0 { ALL } else { 0 }),
             ..Fit::ALL
         },
     };
@@ -241,6 +243,9 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>)
             out.push(r);
         }
     };
+    if let Some((most, _)) = dialog {
+        give(&|r| r.open.said = most);
+    }
     if narrow {
         give(&|r| r.head = false);
     }
@@ -252,6 +257,20 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>)
     give(&|r| r.standing = 0);
     if short {
         give(&|r| r.head = false);
+    }
+    if let Some((_, least)) = dialog.filter(|(most, _)| *most == ALL) {
+        // What each option says of itself is worth less than two rows of what it is about.
+        for n in [12, 8, 6, 5, 4, 3, 2] {
+            give(&|r| r.open.said = n);
+        }
+        give(&|r| r.open.told = false);
+        give(&|r| r.open.since = 1);
+        give(&|r| r.open.facts = 0);
+        give(&|r| r.open.why = false);
+        give(&|r| r.open.about = false);
+        give(&|r| r.open.said = 1);
+        give(&|r| r.open.said = least);
+        return out;
     }
     if let Some((_, least)) = dialog {
         give(&|r| r.open.said = r.open.said.min(2));
@@ -2442,6 +2461,7 @@ impl App {
         // Beside the page all of what it said has a place of its own.
         let dialog = (self.dialog_here().map(|(i, _)| i)).or_else(|| self.past_here());
         let dialog = dialog.map(|i| match height {
+            _ if !super::dialog::is_job(&i) => (ALL, 0),
             _ if beside => (0, 0),
             TALL.. => (4, self.least_said(&i, height)),
             _ => (2, self.least_said(&i, height)),
@@ -2468,7 +2488,20 @@ impl App {
             if scrolls.as_ref().is_some_and(more) {
                 break;
             }
+            // What a question is about has all the rows that are left.
+            let grown = |left: usize| {
+                let mut room = room;
+                if matches!(dialog, Some((ALL, _))) && room.open.said < ALL {
+                    let has = blocks.iter().map(|b| b.out.about).sum::<usize>();
+                    room.open.said = has + left;
+                }
+                room
+            };
             if d.out.len() + tall <= height {
+                let more = grown(height - d.out.len() - tall);
+                if more != room {
+                    blocks = self.page_blocks(width, more, now_ms, now);
+                }
                 for (n, b) in blocks.into_iter().enumerate() {
                     if b.gap && n > 0 {
                         d.line(Line::raw(""), None);
@@ -2483,10 +2516,10 @@ impl App {
                 room.standing == 0 && !room.around && (!room.head || (wide && height >= SHORT));
             let open = (blocks.iter()).position(|b| b.sel.is_some() && b.sel == p.cursor);
             // A row for what is below, and one for what is above.
-            let fits =
-                |at: usize| d.out.len() + blocks[at].out.len() + 1 + usize::from(at > 0) <= height;
-            if settled && open.is_none_or(fits) {
-                scrolls.get_or_insert((room, d));
+            let used = |at: usize| d.out.len() + blocks[at].out.len() + 1 + usize::from(at > 0);
+            if settled && open.is_none_or(|at| used(at) <= height) {
+                let left = open.map_or(0, |at| height - used(at));
+                scrolls.get_or_insert((grown(left), d));
                 // A dialog has the room: the others are counted.
                 if dialog.is_some() {
                     break;
@@ -3060,7 +3093,7 @@ impl App {
             .map(|t| t.width())
             .max()
             .unwrap_or(0)
-            .min(if width >= WIDE { 26 } else { 24 });
+            .min(if width >= WIDE { edge / 2 } else { 24 });
         let undo = self.undo_works();
         let mut single = true;
         for id in &p.order {
@@ -3802,13 +3835,33 @@ impl App {
             let h = self.owed_hint(&o);
             return vec![Span::styled(clip(&h.content, max), h.style)];
         }
-        if let Some(h) = fill.and_then(|f| self.dialog_closed(i, &f)) {
+        if let Some(h) = fill.as_ref().and_then(|f| self.dialog_closed(i, f)) {
             return one(h);
         }
         let b = self.assistant_brief_of(i, card, now_ms);
         if let Some(o) = &b.owed {
             let h = self.owed_hint(o);
             return vec![Span::styled(clip(&h.content, max), h.style)];
+        }
+        let quoted = |lead: &str, words: &str| {
+            let words = clip(words, max.saturating_sub(lead.len() + 3).max(8));
+            vec![
+                Span::styled(format!("{lead} \""), grey),
+                Span::raw(words),
+                Span::styled("\"", grey),
+            ]
+        };
+        // A brief may lack what its dialog has.
+        let lacks = matches!(b.rec, Rec::NoLean(_) | Rec::Ask(_)) && b.look_first.is_none();
+        let pick = fill.as_ref().filter(|_| lacks).and_then(App::dialog_pick);
+        if let Some((guess, words)) = pick {
+            return match guess {
+                true => one(format!(
+                    "guess \"{}\"",
+                    clip(&words, max.saturating_sub(8).max(8))
+                )),
+                false => quoted("I'd say", &words),
+            };
         }
         match &b.rec {
             Rec::Say(t) if b.guess => {
@@ -3819,12 +3872,7 @@ impl App {
             Rec::Parts => one(parts::parts_hint(&b)),
             Rec::Say(t) => {
                 let words = first_sentence(&option_label(t)).0;
-                let words = clip(&words, max.saturating_sub("I'd say \"\"".len()).max(8));
-                vec![
-                    Span::styled("I'd say \"", grey),
-                    Span::raw(words),
-                    Span::styled("\"", grey),
-                ]
+                quoted("I'd say", &words)
             }
             Rec::Open => one("answer in the session".into()),
             Rec::TakeOff => one("I'd take it off the list".into()),
@@ -3938,7 +3986,13 @@ impl App {
         }
         let right = match back.or(not_asked.map(str::to_owned)) {
             Some(t) => vec![Span::styled(clip(&t, edge / 2), amber)],
-            None => self.page_meta(i, true, now_ms),
+            None => {
+                let long = self.page_meta(i, true, now_ms);
+                match title.width() + w(&long) + 4 <= edge {
+                    true => long,
+                    false => self.page_meta(i, false, now_ms),
+                }
+            }
         };
         let drawn = clip(title, edge.saturating_sub(w(&right) + 4));
         out.push(row(title, right));
@@ -4089,14 +4143,22 @@ impl App {
                     vec![Span::styled(said, Style::new().fg(AMBER))]
                 }
                 None => {
-                    let mut meta = self.page_meta(i, wide, now_ms);
-                    let job = i.brief.as_deref().is_some_and(|b| b.job == Some(true));
-                    if job && !self.dialog_of(i).is_empty() {
-                        let amber = Style::new().fg(AMBER);
-                        meta.insert(0, Span::styled(" · ", Style::new().fg(GREY)));
-                        meta.insert(0, Span::styled("a job for you", amber));
+                    let meta = |named: bool| {
+                        let mut meta = self.page_meta(i, named, now_ms);
+                        if super::dialog::is_job(i) && !self.dialog_of(i).is_empty() {
+                            let amber = Style::new().fg(AMBER);
+                            meta.insert(0, Span::styled(" · ", Style::new().fg(GREY)));
+                            meta.insert(0, Span::styled("a job for you", amber));
+                        }
+                        meta
+                    };
+                    let long = meta(wide);
+                    // What it is called has the room before the name of its session.
+                    let used: usize = long.iter().map(Span::width).sum();
+                    match title.width() + used + 4 <= edge {
+                        true => long,
+                        false => meta(false),
                     }
-                    meta
                 }
             },
         };
@@ -4125,6 +4187,7 @@ impl App {
             prs: &open.prs,
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
+            names: None,
         };
         let mut recent = CardLines::default();
         self.card_recent(&mut recent, card, &i, width, linker, true);
