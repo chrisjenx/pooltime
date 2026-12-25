@@ -258,6 +258,25 @@ pub(super) fn asks_one(
     asks_of(i, peek, &[unit], (true, true))
 }
 
+/// Whether `open`, the question that is open in the session of item `i` in the words of its machine,
+/// is in the words of the item's own.
+pub(super) fn is_its_question(i: &AItem, peek: Option<&Peek>, open: &str) -> bool {
+    let labels: Vec<&str> = match asked(peek) {
+        [q] => q.options.iter().map(|o| o.label.as_str()).collect(),
+        _ => i.suggested_answers.iter().map(String::as_str).collect(),
+    };
+    let open = guess::plain(&strip_question(open, &labels));
+    let parts = i
+        .brief
+        .iter()
+        .flat_map(|b| b.parts.iter().map(|p| p.ask.as_str()));
+    let peeked = asked(peek).iter().map(|q| q.question.as_str());
+    question_text(i, peek).is_some_and(|q| q == open)
+        || parts
+            .chain(peeked)
+            .any(|q| guess::plain(&one_line(q)) == open)
+}
+
 /// `whole`: what the decision as a whole names is about `units`. `alone`: it asks one thing.
 fn asks_of(
     i: &AItem,

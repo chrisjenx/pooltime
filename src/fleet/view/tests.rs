@@ -2870,11 +2870,12 @@ mod assistant {
         let lines = lines_of(&a, 140, 30);
         assert_eq!(
             foot_of(&lines).trim(),
-            "checkout-v2 has moved on. Send anyway, to what it asks now? y send · n cancel"
+            "checkout-v2 has moved on. Send anyway? y send · n cancel"
         );
         let at = row_with(&lines, "You say    go ahead");
         assert!(
-            lines[at + 1].contains("It asks now: ") && lines[at + 2].contains("Send anyway, "),
+            lines[at + 1].contains("y          answers \"Do you approve the design?")
+                && foot_of(&lines).contains("Send anyway?"),
             "under the words: {lines:#?}"
         );
         assert!(screen(&a, 140, 30).ends_with("─\n"), "no other key acts");
@@ -4689,7 +4690,8 @@ mod assistant {
         later(&mut a, KeyCode::Enter);
         let lines = lines_of(&a, 160, 34);
         let text = lines.join("").replace("exp", "");
-        assert_eq!(text.matches('x').count(), 300, "{text}");
+        // And its start on the line of `y`, cut.
+        assert_eq!(text.matches('x').count(), 300 + 29, "{text}");
         assert!(foot_of(&lines).contains("y send · n cancel"));
     }
 
@@ -7393,9 +7395,11 @@ mod assistant {
             assert!(matches!(act, Action::None), "{act:?}");
             assert!(a.assistant.confirming());
             let lines = lines_of(&a, 120, 40);
-            let at = row_with(&lines, "    y          merges #12");
-            let asked =
-                "no answer from the machine. Send anyway, to what it asks now? y send · n cancel";
+            let at = row_with(
+                &lines,
+                "    y          sends \"Yes, merge it\" to whatever it asks now",
+            );
+            let asked = "no answer from the machine. Send anyway? y send · n cancel";
             assert!(lines[at + 1].contains(asked), "{lines:#?}");
             assert_eq!(act_line(&a, 120, 40), "", "`enter` does nothing now");
         }
@@ -9879,7 +9883,7 @@ mod assistant {
                 a.assistant_conflict(1, text.into(), "it moved on".into(), Instant::now());
                 press(&mut a, KeyCode::Up);
                 later(&mut a, KeyCode::Enter);
-                let text = screen(&a, 80, 15);
+                let text = screen(&a, 80, 16);
                 assert!(
                     text.contains("Photo: the red kettle.") && text.contains("Caption: no."),
                     "{text}"

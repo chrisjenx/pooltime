@@ -500,10 +500,13 @@ fn only_a_refused_answer_is_asked_about() {
     assert_eq!(act_line(&a, 120, 40), "merges #12");
     later(&mut a, KeyCode::Enter);
     let lines = lines_of(&a, 120, 40);
-    let at = row_with(&lines, "    y          merges #12");
+    let at = row_with(
+        &lines,
+        "    y          sends \"Merge it\" to whatever it asks now",
+    );
     assert_eq!(
         lines[at + 1],
-        "    s1 has moved on. Send anyway, to what it asks now? y send · n cancel"
+        "    s1 has moved on. Send anyway? y send · n cancel"
     );
     for key in [
         KeyCode::Enter,

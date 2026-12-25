@@ -215,6 +215,23 @@ pub(super) fn asks(
     (!marks.is_empty() || !acts.is_empty()).then_some(Asks { marks, acts })
 }
 
+/// What sending `reply` to `question` does, of which only its words are known: the acts those name,
+/// not what only the reply does ("Merge it" to a question about something else).
+pub(super) fn of_question(question: &str, reply: &str, prs: &[(u64, bool)]) -> Vec<Act> {
+    let unit = |reply| Unit {
+        label: "",
+        asked: vec![question],
+        reply,
+        prs,
+    };
+    let own = acts(question);
+    let does = named(&[unit(reply)]);
+    does.into_iter()
+        .filter(|(w, _)| own.contains(w))
+        .map(|(_, a)| a)
+        .collect()
+}
+
 /// Whether what is asked may be about more than one thing: then an act that is named may not be the
 /// one the decision is marked for.
 fn joins(u: &Unit) -> bool {

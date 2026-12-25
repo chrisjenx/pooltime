@@ -304,14 +304,20 @@ impl App {
         let asked = st.confirming();
         let from = out.len();
         let asks = self.send_asks().filter(|_| asked || self.enter_sends());
-        if let Some(asks) = asks {
+        let (pieces, own) = match asked {
+            true => self.anyway(asks.as_ref()),
+            false => (
+                asks.map_or(Vec::new(), |a| a.pieces(NAME_MOST, false)),
+                false,
+            ),
+        };
+        if !pieces.is_empty() {
             let key = if asked { "y" } else { "enter" };
             let mut lead = vec![
                 Span::raw(" ".repeat(indent)),
                 Span::styled(pad(key, text - indent), Style::new().fg(LAVENDER)),
             ];
-            let pieces = act_spans(asks.pieces(NAME_MOST, false));
-            for l in wrap_spans(pieces, edge.saturating_sub(text).max(8)) {
+            for l in wrap_spans(act_spans(pieces), edge.saturating_sub(text).max(8)) {
                 lead.extend(l);
                 out.push(Line::from(lead));
                 lead = vec![Span::raw(" ".repeat(text))];
@@ -320,7 +326,7 @@ impl App {
         if asked {
             let room = edge.saturating_sub(indent).max(8);
             let amber = Style::new().fg(AMBER);
-            for l in self.asked_lines().iter().flat_map(|l| wrap(l, room)) {
+            for l in self.asked_lines(own).iter().flat_map(|l| wrap(l, room)) {
                 let lead = Span::raw(" ".repeat(indent));
                 out.push(Line::from(vec![lead, Span::styled(l, amber)]));
             }

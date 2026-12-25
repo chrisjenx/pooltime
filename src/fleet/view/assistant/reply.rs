@@ -672,16 +672,21 @@ impl App {
         }
     }
 
+    /// The pull requests of the session of `i`, and whether each is open.
+    pub(super) fn prs_of(&self, i: &AItem) -> Vec<(u64, bool)> {
+        let s = self.assistant_session_of(i);
+        let prs = s.map_or(&[][..], |s| &s.info.prs[..]);
+        let open =
+            |p: &PrInfo| !matches!(p.state.to_ascii_lowercase().as_str(), "merged" | "closed");
+        prs.iter().map(|p| (p.number, open(p))).collect()
+    }
+
     /// What sending the answers `r` does: only of what is ticked, never of the owner's own words.
     fn reply_asks(&self, r: &Reply, b: &Brief) -> Option<Asks> {
         let card = self.assistant.card.as_ref()?;
         let i = self.assistant.card_item()?;
         let peek = item_peek(&i, card.peek.as_ref());
-        let s = self.assistant_session_of(&i);
-        let prs = s.map_or(&[][..], |s| &s.info.prs[..]);
-        let open =
-            |p: &PrInfo| !matches!(p.state.to_ascii_lowercase().as_str(), "merged" | "closed");
-        let prs: Vec<(u64, bool)> = prs.iter().map(|p| (p.number, open(p))).collect();
+        let prs = self.prs_of(&i);
         if r.several() {
             let ticked = |g: &Given| g.ticked().filter(|_| g.typed().is_none());
             let picks: Vec<Option<usize>> = r.asked().iter().map(ticked).collect();

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::asks::cut_cols;
+use super::asks::{self, cut_cols, Act, Asks, NAME_MOST};
 use super::reply::Reply;
 use super::{clock, item_label, AItem, App, State, ViewMode, AGREE_AFTER};
 use crate::fleet::proto::FleetSession;
@@ -739,10 +739,53 @@ impl App {
         }
     }
 
-    /// The y/n that is asked: why the server wants a second thought, and where the words go then.
-    /// Sent past the refusal they are for no question in particular, so another one that is open
-    /// there takes them.
-    pub(super) fn asked_lines(&self) -> Vec<String> {
+    /// The question that is open in the session the y/n is about, where the view knows it. Sent past
+    /// the refusal, the words answer that one, whatever they were given to.
+    fn open_question(&self) -> Option<String> {
+        let c = self.assistant.confirm.as_ref()?;
+        let s = self.assistant_session_of(&self.assistant.returned.get(&c.id)?.item)?;
+        let needs = s.info.needs.as_deref().filter(|_| needs_input(&s.info))?;
+        let q = super::one_line(needs.strip_prefix("answer: ").unwrap_or(needs));
+        (!q.is_empty()).then_some(q)
+    }
+
+    /// What `y` does, and whether that is what the answer does for its own question (`asks`).
+    pub(super) fn anyway(&self, asks: Option<&Asks>) -> (Vec<(String, bool)>, bool) {
+        let Some(c) = &self.assistant.confirm else {
+            return (Vec::new(), false);
+        };
+        // They are whole above.
+        let words = cut_cols(&super::one_line(&c.text), 30);
+        let Some(open) = self.open_question() else {
+            let text = format!("sends \"{words}\" to whatever it asks now");
+            return (vec![(text, true)], false);
+        };
+        let item = self.assistant.card_item();
+        let prs = item.as_ref().map(|i| self.prs_of(i)).unwrap_or_default();
+        // Allowing a command is no sign-off.
+        let about = open.strip_prefix("approve ").unwrap_or(&open);
+        let does = asks::of_question(about, &c.text, &prs);
+        let own = item.is_some_and(|i| {
+            let peek = self.assistant.card.as_ref().and_then(|c| c.peek.as_ref());
+            super::brief::is_its_question(&i, super::item_peek(&i, peek), &open)
+        });
+        // The same words ("Continue?") may be asked about something else: what is done for sure has
+        // to be in them.
+        let sure = |all: &[Act]| all.iter().any(|a| a.sure);
+        let plain = asks.map_or(&[][..], |a| &a.acts);
+        if own && (sure(&does) || !sure(plain)) {
+            let all = asks.map(|a| a.pieces(NAME_MOST, false));
+            return (all.unwrap_or_default(), true);
+        }
+        let text = format!("answers \"{}\" with \"{words}\"", cut_cols(&open, 100));
+        let marks = Vec::new();
+        let risk = Asks { marks, acts: does }.pieces(NAME_MOST, false);
+        ([(text, true)].into_iter().chain(risk).collect(), false)
+    }
+
+    /// The y/n that is asked: why the server wants a second thought. `own`: the question that is open
+    /// is the one it was for, which the line above does not say.
+    pub(super) fn asked_lines(&self, own: bool) -> Vec<String> {
         let Some(c) = &self.assistant.confirm else {
             return Vec::new();
         };
@@ -752,18 +795,10 @@ impl App {
         } else {
             format!("{}: ", c.label)
         };
-        let item = self.assistant.returned.get(&c.id).map(|r| &r.item);
-        let asks = item
-            .and_then(|i| self.assistant_session_of(i))
-            .filter(|s| needs_input(&s.info))
-            .and_then(|s| s.info.needs.as_deref())
-            .map(|n| super::one_line(n.strip_prefix("answer: ").unwrap_or(n)));
-        let asks = asks.map(|q| format!("It asks now: \"{}\"", cut_cols(&q, 100)));
-        let send = format!(
-            "{lead}{}. Send anyway, to what it asks now? y send · n cancel",
-            c.reason
-        );
-        asks.into_iter().chain([send]).collect()
+        let open = self.open_question().filter(|_| own);
+        let open = open.map(|q| format!("It asks now: \"{}\"", cut_cols(&q, 100)));
+        let send = format!("{lead}{}. Send anyway? y send · n cancel", c.reason);
+        open.into_iter().chain([send]).collect()
     }
 
     /// Say that the answer to `id` came back: on its own line of its page, which takes neither

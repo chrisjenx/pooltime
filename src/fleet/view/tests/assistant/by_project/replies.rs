@@ -311,8 +311,11 @@ fn what_goes_without_a_question_says_so_while_yn_is_asked() {
     let lines = lines_of(&a, 120, 40);
     let row = &lines[row_with(&lines, "3 of 3   Which box?")];
     assert!(row.ends_with("goes without an answer"), "{row}");
-    row_with(&lines, "    y          merges #12");
-    assert!(foot_of(&lines).contains("Send anyway, to what it asks now? y send · n cancel"));
+    row_with(
+        &lines,
+        "    y          sends \"Merge #12: yes, merge it. Lid…\" to whatever it asks now",
+    );
+    assert!(foot_of(&lines).contains("Send anyway? y send · n cancel"));
 }
 
 #[test]
@@ -483,12 +486,15 @@ fn a_returned_answer_is_at_its_questions() {
         "{}",
         footer(&a)
     );
-    // It asks: what it does, and that the session moved on.
+    // It asks: where the words go, and that the session moved on.
     later(&mut a, KeyCode::Enter);
-    row_with(&lines_of(&a, 120, 40), "    y          merges #12");
+    row_with(
+        &lines_of(&a, 120, 40),
+        "    y          sends \"Merge #12: yes, merge it. Lid…\" to whatever it asks now",
+    );
     assert_eq!(
         footer(&a),
-        "one has moved on. Send anyway, to what it asks now? y send · n cancel"
+        "one has moved on. Send anyway? y send · n cancel"
     );
     ch(&mut a, 'y');
     assert_eq!(

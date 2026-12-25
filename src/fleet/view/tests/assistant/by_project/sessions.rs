@@ -1013,8 +1013,8 @@ fn a_refusal_for_another_dialog_says_where_the_words_would_go() {
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             line.contains(
-                "It asks now: \"Drop the database? (Yes / No)\" one has moved on. Send anyway, \
-                 to what it asks now? y send · n cancel"
+                "y answers \"Drop the database? (Yes / No)\" with \"yes\" · drops data · can't be \
+                 undone: drops a database one has moved on. Send anyway? y send · n cancel"
             ),
             "{text}"
         );
@@ -1023,6 +1023,92 @@ fn a_refusal_for_another_dialog_says_where_the_words_would_go() {
     later(&mut a, KeyCode::Char('n'));
     assert_eq!(held_out(&mut a), []);
     assert_eq!(a.assistant.reply_text(), "yes");
+}
+
+/// What `y` does is said of the question that is open now: what the answer did for its own is said
+/// only where that is still the one.
+#[test]
+fn sending_anyway_says_what_gets_the_words() {
+    let merge = "Merge PR #12 now?";
+    let own = format!("answer: {merge} (Merge it / Not yet)");
+    let sends = "y sends \"Merge it\" to whatever it asks now one has";
+    for (question, topic, reply, open, says) in [
+        (
+            merge,
+            "Cart",
+            "Merge it",
+            Some(own.as_str()),
+            "y merges #12 It asks now: \"Merge PR",
+        ),
+        (merge, "Cart", "Merge it", None, sends),
+        (
+            merge,
+            "Cart",
+            "Merge it",
+            Some("answer: Which colour? (Red / Blue)"),
+            "y answers \"Which colour? (Red / Blue)\" with \"Merge it\" one has",
+        ),
+        (
+            merge,
+            "Cart",
+            "Merge it",
+            Some("answer: Shall I drop the old table?"),
+            "y answers \"Shall I drop the old table?\" with \"Merge it\" · mentions a drop one has",
+        ),
+        (
+            merge,
+            "Cart",
+            "Yes",
+            Some("answer: Shall I delete the old table?"),
+            "y answers \"Shall I delete the old table?\" with \"Yes\" · can't be undone: deletes",
+        ),
+        (
+            merge,
+            "Cart",
+            "Yes",
+            Some("approve Bash: rm -rf build"),
+            "y answers \"approve Bash: rm -rf build\" with \"Yes\" · mentions",
+        ),
+        // The same words may be another question's: what they are about is not in them.
+        (
+            "Continue?",
+            "Merge PR #12",
+            "Yes",
+            Some("answer: Continue?"),
+            "y answers \"Continue?\" with \"Yes\" one has",
+        ),
+    ] {
+        let mut v = ask(1, "one", question);
+        v["suggested_answers"] = json!([reply, "Not yet"]);
+        v["brief"] = json!({"topic": topic, "needs": "Say whether.", "recommend_action": "none"});
+        let mut a = paged(open_app(vec![done("two", 9)], vec![v.clone()], vec![]));
+        later(&mut a, KeyCode::Char('1'));
+        later(&mut a, KeyCode::Enter);
+        assert_eq!(held_out(&mut a).len(), 1);
+        let why = "the session has moved on".to_owned();
+        a.assistant_conflict(1, reply.into(), why, Instant::now());
+        let sid = v["session_id"].as_str().unwrap();
+        let mut snap = a.snap.clone();
+        snap.sessions.retain(|s| s.info.session_id != sid);
+        let mut one = open.map_or_else(|| done("one", 1), |q| asks("one", q));
+        one.info.session_id = sid.into();
+        snap.sessions.push(one);
+        a.set_snapshot(snap);
+        press(&mut a, KeyCode::Home);
+        later(&mut a, KeyCode::Tab);
+        later(&mut a, KeyCode::Enter);
+        assert!(a.assistant.confirming());
+        for (w, h) in [(120, 40), (80, 24)] {
+            let text = screen(&a, w, h);
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(line.contains(says), "{says}: {text}");
+            assert_eq!(
+                line.contains("y merges"),
+                says.contains("y merges"),
+                "{text}"
+            );
+        }
+    }
 }
 
 /// One that no judge has read has its question and takes an answer.
