@@ -449,7 +449,10 @@ impl Supervisor {
             }
             self.tracked.insert(sid.clone());
             let replied = self.a.owner_replied_at(sid);
-            let stands = |i: &Item| asked_stands(i, s, replied);
+            let stands = |i: &Item| {
+                let replied = self.a.owner_replied_on(sid, &i.fingerprint);
+                asked_stands(i, s, replied)
+            };
             match stall::suspect(s) {
                 Some(kind) => {
                     let key = stall_key(s, kind);
@@ -1562,9 +1565,19 @@ async fn look(
         stall::with_listed(&job.session, &peek, &prints)
     };
     // The item its session was asked for something about, while the owner hasn't written since.
-    let asked = rec.asked().await.filter(|i| {
-        asked_stands(i, &job.session, replied) && i.asked_at().is_some_and(|at| !wrote_since(at))
-    });
+    let asked = match rec.asked().await {
+        Some(i) => {
+            let replied = a.owner_replied_on(job.sid(), &i.fingerprint);
+            // Another dialog opened since: what was answered there is not this.
+            let mark = apart_mark(&i.fingerprint);
+            let apart = matches!(db(&a, move |st| st.seen(&mark)).await, Ok(true));
+            let answered = peek.answered_at.filter(|_| !apart);
+            let wrote = typed.max(replied).max(answered);
+            let still = i.asked_at().is_some_and(|at| wrote.is_none_or(|t| t <= at));
+            Some(i).filter(|i| still && asked_stands(i, &job.session, replied))
+        }
+        None => None,
+    };
     let state_of = |i: &Item| i.ask.as_ref().map(|k| k.state);
     let waits = |i: &Item| state_of(i) == Some(AskState::Waiting);
     // A dialog it opened since is what it says, also without a word beside it.
@@ -1617,7 +1630,18 @@ async fn look(
     }
     // Where it stood before is over, whatever comes of this look.
     let kept = asked.as_ref().map(|i| i.id);
-    let beside = (job.behind.clone()).or_else(|| stall::beside(&job.session, &peek));
+    let mut beside = (job.behind.clone()).or_else(|| stall::beside(&job.session, &peek));
+    if let Some(i) = asked.as_ref().filter(|i| i.fingerprint != fp) {
+        // Nobody answered it: a dialog about something else doesn't take its place.
+        if stall::open_dialog(&peek).is_some_and(|q| !stall::is_about(&a.asks_of(i), &q.questions))
+        {
+            beside = Some(i.fingerprint.clone());
+            let mark = apart_mark(&i.fingerprint);
+            if let Err(e) = db(&a, move |st| st.mark_seen(&mark, now_ms())).await {
+                tracing::warn!(error = %e, "assistant: fingerprint store failed");
+            }
+        }
+    }
     let here = [Some(fp.clone()), Some(place.clone()), beside.clone()];
     rec.moved_on_from(here.into_iter().flatten().collect(), kept)
         .await;
@@ -1814,6 +1838,11 @@ async fn look(
         Decided::Send(to) => rec.send(*to, started).await,
         Decided::Done(end) => end,
     }
+}
+
+/// The mark of an asked question whose session opened a dialog about something else since.
+fn apart_mark(fp: &str) -> String {
+    format!("apart:{fp}")
 }
 
 /// The mark of all a session had said when its item was filed (`exact`): only for telling that one
@@ -2516,7 +2545,8 @@ struct Recorder<'a> {
     in_text: bool,
     /// An answer to it was cut short on its way ([`sending_mark`]): no other is sent.
     cut_short: bool,
-    /// The question in its text that waits beside a dialog about something else.
+    /// The question that waits beside a dialog about something else: in its text, or one its session
+    /// was asked for something about.
     beside: Option<String>,
     /// The question in its text that its dialog asks too.
     joined: Option<String>,
@@ -9203,6 +9233,73 @@ mod tests {
             assert_eq!(item.fingerprint, stall::dialog_of("s1", "t2"));
             assert_eq!(t.fake.judges().len(), 2, "{l:?}: it is judged");
             assert_eq!(t.fake.replies().len(), 1, "{l:?}: asked once");
+        }
+    }
+
+    /// A dialog about something else is no answer to the ask and none of the owner's to the question:
+    /// both are listed, also once that dialog is answered.
+    #[tokio::test]
+    async fn a_dialog_about_something_else_leaves_the_asked_question_listed() {
+        for l in [Level::Safe, Level::Autopilot] {
+            let mut t = Asking::new(l);
+            t.run().await;
+            let (first, ask) = t.item();
+            assert_eq!(ask, Some(AskState::Waiting));
+            t.working();
+            t.run().await;
+            const Q: &str = "Who is told about the release?";
+            t.shows(Peek {
+                said: Vec::new(),
+                said_ats: Vec::new(),
+                last_text: None,
+                question: Some(pooltime_plugin::OpenQuestion {
+                    tool_use_id: "t2".into(),
+                    questions: vec![asks(Q, "Told", &["All", "Nobody"])],
+                    ..Default::default()
+                }),
+                ..the_peek(REGION)
+            });
+            t.desk.lock().unwrap().verdict.missing = Vec::new();
+            let needs = format!("answer: {Q} (All \u{b7} Nobody)");
+            t.now(blocked("s1", "default", "o/shop", &needs));
+            for _ in 0..3 {
+                t.run().await;
+            }
+            let dialog = stall::dialog_of("s1", "t2");
+            let mut is: Vec<_> = open(&t.state)
+                .into_iter()
+                .map(|i| (i.id, i.fingerprint))
+                .collect();
+            is.sort();
+            assert_eq!(is.len(), 2, "{l:?}: {is:?}");
+            assert_eq!((is[0].0, &is[1].1), (first.id, &dialog));
+            assert_eq!(t.fake.replies().len(), 1, "{l:?}: asked once");
+            // The owner answers the dialog, from a view.
+            let at = now_ms() + 1;
+            a(&t.state).owner_answered("s1", at, &dialog);
+            t.shows(Peek {
+                said: Vec::new(),
+                said_ats: Vec::new(),
+                last_text: None,
+                answered_at: Some(at),
+                ..the_peek(REGION)
+            });
+            t.working();
+            t.run().await;
+            assert_eq!(t.item().0.id, first.id, "{l:?}: nobody answered that one");
+            t.shows(Peek {
+                answered_at: Some(at),
+                ..the_peek(&["All of them are told."])
+            });
+            t.now(done("s1", "o/shop"));
+            t.run().await;
+            t.run().await;
+            assert_eq!(t.item().0.id, first.id, "{l:?}");
+            // What they write there themselves is about it.
+            a(&t.state).owner_replied("s1", at + 1);
+            t.working();
+            t.run().await;
+            assert!(open(&t.state).is_empty(), "{l:?}");
         }
     }
 

@@ -2952,14 +2952,16 @@ impl ItemBrief {
             let asks: Vec<String> = (of.asked.iter().copied())
                 .chain(whole.iter().map(String::as_str))
                 .chain([needs.as_str()])
-                .map(|t| asking(t).ask)
+                .map(super::decision::tells_what)
                 .collect();
+            let bare = (of.asked.iter()).any(|t| guess::bare_ask(&asking(t).ask))
+                || guess::bare_ask(&asking(&needs).ask);
             let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
             let answers: Vec<&str> = of.suggested.iter().map(String::as_str).collect();
             let named = || {
                 guess::barred(&guess::Asked {
                     asked: &asks,
-                    around: &answers,
+                    around: if bare { &around } else { &answers },
                     ..asked
                 })
             };
@@ -4735,6 +4737,9 @@ mod tests {
             t.recommend_why.as_deref(),
             Some("this deploys, and that can't be undone.")
         );
+        let t = of("The old table is deleted then. Shall I go ahead?");
+        assert_eq!(t.needs.as_deref(), Some("Shall I go ahead?"));
+        assert!(t.recommend_why.unwrap().contains("can't be undone"));
         // Of several, too, and a sentence is not cut before its end.
         let ask = "Which of the three changes for the spring sale should go first, so that the \
                    other two can be built on what is there by the end of this very week?";

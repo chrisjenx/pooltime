@@ -1096,7 +1096,10 @@ async fn deliver_answer(
     // Marked before sending, so the loop's check before its own send sees the owner's reply
     // while it is in flight. A failed send only holds the assistant back for a while.
     let (before, at) = (a.owner_replied_at(&item.session_id), now_ms());
-    a.owner_replied(&item.session_id, at);
+    match item.asked.as_ref().is_some_and(|k| !k.dialog.is_empty()) {
+        true => a.owner_answered(&item.session_id, at, &item.fingerprint),
+        false => a.owner_replied(&item.session_id, at),
+    }
     // Before it goes: a look at the session meanwhile, or after it, doesn't list it once more.
     let fp = item.fingerprint.clone();
     let seen = db(&a, move |st| {

@@ -86,6 +86,8 @@ struct Shared {
     judging: BTreeMap<String, Level>,
     /// When the owner last replied to a session from a view (Unix ms).
     owner_replied: HashMap<String, u64>,
+    /// Which of those was the answer to a dialog: when, and the dialog's fingerprint.
+    owner_answered: HashMap<String, (u64, String)>,
     /// When the assistant last sent a reply to a session (Unix ms).
     sent: HashMap<String, u64>,
     texts: HashMap<i64, ItemText>,
@@ -466,6 +468,39 @@ impl Assistant {
             .insert(session_id.to_string(), at_ms);
     }
 
+    /// [`Assistant::owner_replied`], as the answer to the dialog with this fingerprint.
+    pub fn owner_answered(&self, session_id: &str, at_ms: u64, dialog: &str) {
+        self.owner_replied(session_id, at_ms);
+        let answer = (at_ms, dialog.to_string());
+        self.shared()
+            .owner_answered
+            .insert(session_id.to_string(), answer);
+    }
+
+    /// When the owner last replied to the session, but for an answer to another dialog than the
+    /// question `about`: that says nothing of it.
+    pub(crate) fn owner_replied_on(&self, session_id: &str, about: &str) -> Option<u64> {
+        let sh = self.shared();
+        let at = sh.owner_replied.get(session_id).copied();
+        let other = sh.owner_answered.get(session_id);
+        at.filter(|at| !other.is_some_and(|(when, dialog)| when == at && dialog != about))
+    }
+
+    /// What the open item `i` asks, in the words there are for it.
+    pub(crate) fn asks_of(&self, i: &store::Item) -> Vec<String> {
+        let i = self.with_text(i.clone());
+        let its = i.asked.as_ref();
+        let text = its.and_then(|k| stall::question_of(&k.text));
+        let dialog = its.into_iter().flat_map(|k| &k.dialog);
+        let dialog = dialog.map(|q| q.question.clone());
+        i.question
+            .clone()
+            .into_iter()
+            .chain(text)
+            .chain(dialog)
+            .collect()
+    }
+
     /// The reply noted at `at_ms` was refused before it went anywhere: as it was `before`.
     pub(crate) fn take_back_reply(&self, session_id: &str, at_ms: u64, before: Option<u64>) {
         let mut sh = self.shared();
@@ -839,6 +874,7 @@ impl Assistant {
     pub(crate) fn retain_sessions(&self, present: &BTreeSet<String>) {
         let mut sh = self.shared();
         sh.owner_replied.retain(|k, _| present.contains(k));
+        sh.owner_answered.retain(|k, _| present.contains(k));
         sh.sent.retain(|k, _| present.contains(k));
         sh.push_claims.retain(present);
     }

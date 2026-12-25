@@ -2491,7 +2491,8 @@ those missing from a stall it holds for you, the assistant can ask the session f
   any other refusal it still is.
 
 The item stays under Needs you meanwhile. When the session asks again, in words or with nothing but a
-new dialog, its new question takes the item's place. At
+new dialog, its new question takes the item's place. A dialog about something else doesn't: nobody has answered the
+first question then, so both are listed, and the answer to that dialog closes only its own. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
 answer, or when the session stops without asking anything more, or on the same words.
 
@@ -2768,7 +2769,8 @@ are the ones it read.
   the judge: "Post it to the channel" or "Drop the old column" lasts, a word that is only the topic ("What colour
   for the price?", "Shows an error message") doesn't. What the assistant would send is held on either. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
   of them last. `why` names an act only where the sentence that asks, the header or an option does: where only
-  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. Your own words count only where code found them in the session, typed by you.
+  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. A sentence that says nothing by
+  itself ("Shall I go ahead?") is about what stands before it, and `why` is, too. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
 - On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and

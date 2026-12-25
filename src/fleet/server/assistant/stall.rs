@@ -595,6 +595,18 @@ fn same_question(a: &str, b: &str) -> bool {
     is_question(raw) && says >= ENOUGH && format!(" {long} ").contains(&format!(" {short} "))
 }
 
+/// Whether a dialog with these questions asks again what one of `asked` did: in the same words, or
+/// with at least half of the words that say what the shorter of the two is about. In doubt it does
+/// not: a question listed twice is better than one that is lost.
+pub fn is_about(asked: &[String], dialog: &[pooltime_plugin::Question]) -> bool {
+    let again = |q: &String, d: &str| {
+        let (a, b) = (telling(q), telling(d));
+        let both = a.iter().filter(|w| b.contains(w)).count();
+        same_question(q, d) || (both > 0 && both * 2 >= a.len().min(b.len()))
+    };
+    (dialog.iter()).any(|d| asked.iter().any(|q| again(q, &d.question)))
+}
+
 /// The dialog the session waits on: not one the owner wrote after (a session that was stopped and
 /// went on without it).
 pub fn open_dialog(peek: &Peek) -> Option<&OpenQuestion> {
@@ -1026,12 +1038,12 @@ pub fn is_dialog(needs: &str) -> bool {
 }
 
 /// Whether what the session `needs` is an answer to its open dialog `q`, and not to a prompt of
-/// another call.
+/// another call, which may quote the dialog.
 fn waits_on(needs: &str, q: &OpenQuestion) -> bool {
     let said = words(needs);
     let asks = |q: &pooltime_plugin::Question| {
         let asked = words(&q.question);
-        !asked.trim().is_empty() && said.contains(asked.trim())
+        !asked.trim().is_empty() && said.trim() == asked.trim()
     };
     needs.trim().is_empty() || is_dialog(needs) || q.questions.iter().any(asks)
 }
@@ -1366,8 +1378,13 @@ mod tests {
         assert_eq!(confirm(&s, &own), Some(StallKind::Question));
         assert!(prompts(dialog) && prompts(approve));
         // Another call of the same turn waits for approval.
-        let s = sess(Blocked, Some("approve Bash: rm -rf build"));
-        assert_eq!(confirm(&s, &open), Some(StallKind::Permission));
+        for needs in [
+            "approve Bash: rm -rf build",
+            "approve Bash: echo Do the new badges look right?",
+        ] {
+            let s = sess(Blocked, Some(needs));
+            assert_eq!(confirm(&s, &open), Some(StallKind::Permission), "{needs}");
+        }
         // Its dialog's words with no dialog there are a prompt's.
         let mut none = open.clone();
         none.question = None;
@@ -1375,6 +1392,38 @@ mod tests {
             confirm(&sess(Blocked, Some(approve)), &none),
             Some(StallKind::Permission)
         );
+    }
+
+    #[test]
+    fn a_dialog_is_about_a_question_where_they_share_what_they_say() {
+        let of = |asked: &str, dialog: &str| {
+            let q = pooltime_plugin::Question {
+                question: dialog.into(),
+                ..Default::default()
+            };
+            is_about(&[asked.into()], &[q])
+        };
+        for (asked, dialog) in [
+            ("Which region?", "Which region now?"),
+            (
+                "Do you sign off the first sale badge?",
+                "Is the sale badge approved?",
+            ),
+            ("Shall I go ahead?", "Shall I go ahead?"),
+        ] {
+            assert!(of(asked, dialog), "{asked} {dialog}");
+        }
+        for (asked, dialog) in [
+            ("Which region?", "Who is told about the release?"),
+            (
+                "Do you sign off the first sale badge?",
+                "Which shop branch is the first to go?",
+            ),
+            // Nothing says that it is the same.
+            ("Which region?", "Which one do you prefer?"),
+        ] {
+            assert!(!of(asked, dialog), "{asked} {dialog}");
+        }
     }
 
     #[test]

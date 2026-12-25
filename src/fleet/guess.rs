@@ -1031,6 +1031,18 @@ pub(crate) fn bare_yes(reply: &str) -> bool {
         })
 }
 
+/// Whether the question `ask` says nothing of what it is about: only whether to go on ("Shall I go
+/// ahead?", "Is that okay?").
+pub(crate) fn bare_ask(ask: &str) -> bool {
+    const ASKS: &[&str] = &[
+        "shall", "should", "can", "could", "may", "will", "would", "do", "does", "is", "are", "i",
+        "we", "you", "me", "want", "like", "be", "then",
+    ];
+    let all = words_at(ask).into_iter().map(|(_, w)| w);
+    let left: Vec<String> = all.filter(|w| !ASKS.contains(&w.as_str())).collect();
+    ask.contains('?') && (left.is_empty() || bare_yes(&format!("do {}", left.join(" "))))
+}
+
 /// Whether `text` reads as approving what was shown, or as asking to.
 pub(crate) fn approves(text: &str) -> bool {
     first_word(text, APPROVES).is_some() || first_word(text, SIGN_OFF).is_some() || bare_yes(text)

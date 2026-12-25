@@ -315,6 +315,38 @@ mod tests {
         opened(Some(&asked), &[old]).remove(0)
     }
 
+    /// The judge says that nothing is asked: not of what stands there, nor of a job.
+    #[test]
+    fn what_is_asked_is_never_told_as_nothing() {
+        let of = |question: &str, job: bool| {
+            let b = ItemBrief {
+                job: Some(job),
+                dialog: vec![DialogQuestion {
+                    whose: Whose::NothingAsked,
+                    ..before(question, &["Done", "Later"], 1, PickBasis::Guess)
+                }],
+                ..ItemBrief::default()
+            };
+            let v: JudgeVerdict = serde_json::from_value(serde_json::json!({
+                "stall": "question", "verdict": "hold", "ask_type": "none", "reason": "",
+                "rule_cited": false, "confidence": "low", "decision_key": "k",
+                "reversible": true, "private": true,
+            }))
+            .unwrap();
+            let all = made(&Of {
+                stall: StallKind::Question,
+                asked: None,
+                message: "Please run `node --version`. What is in the way?",
+                judged: Some((&v, &b)),
+                tidied: Some(&b),
+            });
+            all[0].whose
+        };
+        assert_eq!(of("What is in the way?", false), Whose::MyOptions);
+        assert_eq!(of("Did you run it?", true), Whose::MyWording);
+        assert_eq!(of("Did you run it?", false), Whose::NothingAsked);
+    }
+
     #[test]
     fn a_pick_goes_with_its_question_and_option_into_the_dialog_that_opens() {
         const Q: &str = "Which colour?";
