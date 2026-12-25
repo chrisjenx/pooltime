@@ -120,11 +120,11 @@ impl Text {
         let mut out: BTreeMap<usize, bool> = self.of(first..last + 1).map(|l| (l, false)).collect();
         if let Some(over) = first.checked_sub(1) {
             let all = self.of(over..over + 1);
-            // Of a paragraph above another only the end; all of one that leads a list in.
+            // All of one that leads in; of another paragraph above one only the end.
             let lead = !single || b[over].titles() || b[over].leads();
             let end = all.end.saturating_sub(1);
             if b[over].titles() || b[over].kind == Kind::Para {
-                let from = if single { end } else { all.start };
+                let from = if lead { all.start } else { end };
                 out.extend((from..all.end).map(|l| (l, lead && l == end)));
             }
         }
@@ -535,11 +535,16 @@ fn places(
         out.extend(said.first().map(|_| its(&Said::default(), Vec::new())));
     }
     let mut others = Vec::new();
+    let any = shown.iter().any(|s| !s.is_empty());
     for (n, s) in said.iter().enumerate() {
         let cut = s.cut.then(|| TodoAlso::CUT.to_owned());
         let used = !shown[n].is_empty();
         if s.when == When::Asks {
-            out.extend(cut.map(|c| its(s, vec![c])));
+            // Its steps may be others than those found elsewhere.
+            let other = !used && any && lists(&texts[n]);
+            if other || cut.is_some() {
+                out.push(its(s, cut.into_iter().collect()));
+            }
         } else if if used { s.cut } else { lists(&texts[n]) } {
             others.push(its(s, cut.into_iter().collect()));
         }
