@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use pooltime::fleet::proto::{
-    capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FleetSession,
-    Load, MachineInfo, MachineRole, ModelInfo, PendingModel, Placement, PrBadge, PrInfo,
-    ProfileInfo, Repo, Resources, SessionInfo, SessionState, SessionStatus, Snapshot, WorktreeInfo,
+    capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FlagSource,
+    FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, PendingModel, Placement,
+    PrBadge, PrInfo, ProfileInfo, Repo, Resources, SessionInfo, SessionState, SessionStatus,
+    Snapshot, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -414,6 +415,25 @@ fn snapshot() -> Snapshot {
         waiting_on: Some("chat".into()),
         ..Default::default()
     });
+    // They need their owner to do something: one works on, the other's script waits.
+    let mut flagged = session("mini-1", 15, "device tests", app, SessionState::Working);
+    flagged.info.status = Some(SessionStatus::Busy);
+    flagged.info.needs_you = Some(NeedsYou {
+        what: "Plug in your iPhone".into(),
+        source: FlagSource::Agent,
+        since: T - 7 * 60 * MIN,
+        ..NeedsYou::default()
+    });
+    let mut script = session("mini-1", 16, "mock review", app, SessionState::Done);
+    script.info.finished_at = Some(T - 50 * MIN);
+    script.info.needs_you = Some(NeedsYou {
+        what: "Send feedback on the cart mock".into(),
+        blocked: true,
+        source: FlagSource::Shell,
+        shell_id: Some("b1".into()),
+        since: T - 40 * MIN,
+    });
+
     let mut offline = session(
         "mini-2",
         40,
@@ -426,7 +446,7 @@ fn snapshot() -> Snapshot {
         machines: vec![mini1, mini2],
         sessions: vec![
             working, blocked, done, failed, stopped, pinned, ordered, remote, degraded, future,
-            scheduled, background, idle, automated,
+            scheduled, background, idle, automated, flagged, script,
         ],
         // As an older server sends it: the fixture predates server capabilities.
         server_capabilities: vec![],

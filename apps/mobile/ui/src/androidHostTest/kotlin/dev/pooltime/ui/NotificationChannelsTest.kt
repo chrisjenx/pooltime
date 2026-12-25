@@ -137,6 +137,19 @@ class NotificationChannelsTest {
     }
 
     @Test
+    fun an_agents_news_shows_its_text_under_needs_you_and_opens_its_session() {
+        val n = AndroidNotifier(app)
+        n.remote(push("s1", "news", "device tests", "body" to "All 40 tests passed"))
+        val shown = manager.activeNotifications.single()
+        assertEquals("s1", shown.tag)
+        assertEquals(NotifyCategory.NeedsInput.channel, shown.notification.channelId)
+        assertEquals("device tests", shown.notification.extras.getString("android.title"))
+        assertEquals("All 40 tests passed", shown.notification.extras.getString("android.text"))
+        val opens = org.robolectric.Shadows.shadowOf(shown.notification.contentIntent).savedIntent
+        assertEquals("pooltime://session/s1", opens.dataString)
+    }
+
+    @Test
     fun local_and_remote_share_one_entry_per_session_and_one_group() {
         val n = AndroidNotifier(app)
         n.waiting(WaitingAlert("s1", "fix-login", "Which database?"))

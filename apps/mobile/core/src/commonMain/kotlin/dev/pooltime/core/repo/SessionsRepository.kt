@@ -13,11 +13,13 @@ import dev.pooltime.core.proto.MoveRecord
 import dev.pooltime.core.proto.MoveStarted
 import dev.pooltime.core.proto.MoveStep
 import dev.pooltime.core.proto.Moving
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.sessions.MovePhase
 import dev.pooltime.core.sessions.movePhase
+import dev.pooltime.core.sessions.sameFlag
 import dev.pooltime.core.store.FileCache
 import dev.pooltime.core.util.nowMs
 import kotlinx.coroutines.CancellationException
@@ -86,7 +88,8 @@ class SessionsRepository(
     private val _state = MutableStateFlow(loadCached())
     val state: StateFlow<SessionsState> = _state.asStateFlow()
     private var job: Job? = null
-    private var server: Snapshot? = null
+    /** The snapshot without the [pending] changes: the server's last, or the device's copy until then. */
+    private var server: Snapshot? = _state.value.snapshot
     private val pending = mutableListOf<Pending>()
 
     /** Guards [server] and [pending]: the stream and actions touch them from different coroutines. */
@@ -164,11 +167,10 @@ class SessionsRepository(
     private fun applyPending(snap: Snapshot, now: Long): Snapshot {
         pending.removeAll { p -> p.until?.let { it < now } == true }
         if (pending.isEmpty()) return snap
-        return snap.copy(
-            sessions = snap.sessions.mapNotNull { s ->
-                pending.filter { it.sessionId == s.sessionId }.fold(s as FleetSession?) { acc, p -> acc?.let(p.change) }
-            },
-        )
+        fun changed(rows: List<FleetSession>) = rows.mapNotNull { s ->
+            pending.filter { it.sessionId == s.sessionId }.fold(s as FleetSession?) { acc, p -> acc?.let(p.change) }
+        }
+        return snap.copy(sessions = changed(snap.sessions), offlineSessions = changed(snap.offlineSessions))
     }
 
     private suspend fun republish() = lock.withLock {
@@ -215,6 +217,23 @@ class SessionsRepository(
     suspend fun setAutomated(id: String, automated: Boolean) =
         optimistic(id, { it.copy(automated = if (automated) it.automated ?: Automated() else null) }) { it.setAutomated(id, automated) }
     suspend fun rename(id: String, name: String) = optimistic(id, { it.copy(name = name.trim()) }) { it.rename(id, name) }
+
+    /** The flags dismissed on this device. */
+    val dismissals = Dismissals(this, scope)
+
+    /**
+     * Dismiss [flag] of session [id]: off the list at once, and sent once [goes] says so; back
+     * without a word when it says no. Another flag that shows up meanwhile stays.
+     */
+    internal suspend fun dismissFlag(id: String, flag: NeedsYou, goes: suspend () -> Boolean) {
+        class TakenBack : Exception()
+        try {
+            optimistic(id, { s -> if (s.needsYou?.let { sameFlag(it, flag) } == true) s.copy(needsYou = null, dismissed = s.needsYou) else s }) {
+                if (goes()) it.dismissFlag(id) else throw TakenBack()
+            }
+        } catch (_: TakenBack) {
+        }
+    }
 
     /** A reply moves a waiting session back to work at once (what Claude Code does with it). */
     suspend fun reply(id: String, text: String, images: List<PastedImage> = emptyList()) =

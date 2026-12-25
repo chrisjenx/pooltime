@@ -267,6 +267,10 @@ class FleetApi(
     suspend fun setAutomated(sessionId: String, automated: Boolean): CommandOutcome =
         command("/sessions/${seg(sessionId)}/automated", buildJsonObject { put("automated", automated) }.toString())
 
+    /** Dismiss the flag the session shows ([dev.pooltime.core.proto.NeedsYou]). */
+    suspend fun dismissFlag(sessionId: String): CommandOutcome =
+        command("/sessions/${seg(sessionId)}/needs-you", buildJsonObject { put("dismiss", true) }.toString())
+
     suspend fun rename(sessionId: String, name: String): CommandOutcome {
         require(name.isNotBlank()) { "a session name cannot be empty" }
         return command("/sessions/${seg(sessionId)}/rename", buildJsonObject { put("name", name.trim()) }.toString())
