@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pooltime_plugin::{
-    AskingMessage, OpenQuestion, Peek, Question, QuestionOption, ToolCall, ToolStatus,
+    AskingMessage, OpenQuestion, OwnerWords, Peek, Question, QuestionOption, ToolCall, ToolStatus,
 };
 use serde_json::Value;
 
 use super::ClaudeCli;
+use crate::fleet::ask::{is_ask, is_pooltimes};
 use crate::fleet::server::assistant::stall::{asks_apart, owner_questions, prompts, reads_as};
 
 /// How much of the transcript's end is read.
@@ -25,6 +26,8 @@ pub const MAX_TOOLS: usize = 50;
 /// Messages kept in `said` (the newest).
 pub(crate) const MAX_SAID: usize = 20;
 const MAX_TEXT: usize = 20_000;
+/// The most kept of what the owner said, in bytes.
+const MAX_OWNER: usize = 400;
 /// The most of an option's preview that is kept.
 const MAX_PREVIEW: usize = 2_000;
 const MAX_IMAGES: usize = 8;
@@ -517,6 +520,17 @@ impl Dialog {
     }
 }
 
+/// What a dialog was answered with, by the result in the transcript's `row`.
+fn answer_words(row: &Value) -> Vec<&str> {
+    let given = row.pointer("/toolUseResult/answers");
+    let given = given.and_then(Value::as_object).into_iter().flatten();
+    let each = given.flat_map(|(_, v)| match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        v => v.as_str().into_iter().collect::<Vec<_>>(),
+    });
+    each.collect()
+}
+
 /// When a row was written (Unix ms).
 pub(super) fn written_at(row: &Value) -> Option<u64> {
     super::state::parse_iso_ms(row.get("timestamp")?.as_str()?)
@@ -548,6 +562,12 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut last_user_at: Option<u64> = None;
     let mut asked_at: Option<u64> = None;
     let mut answered_at: Option<u64> = None;
+    let mut owner_said: Option<OwnerWords> = None;
+    let owner = |text: &str, row: &Value| {
+        let at = written_at(row).filter(|_| !is_pooltimes(text) && !text.trim().is_empty())?;
+        let text = cut(&redact(text.trim()), MAX_OWNER);
+        Some(OwnerWords { text, at })
+    };
     // How many of `said` came before that answer.
     let mut settled = 0;
     // The message just written, with nothing after it yet, and those that led into a dialog
@@ -571,7 +591,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             && row.pointer("/origin/kind").and_then(Value::as_str) == Some("human")
         {
             // The assistant asking for something is not the owner typing.
-            let last = if crate::fleet::ask::is_ask(first_text(&row)) {
+            owner_said = owner(first_text(&row), &row).or(owner_said);
+            let last = if is_ask(first_text(&row)) {
                 &mut asked_at
             } else {
                 &mut last_user_at
@@ -635,7 +656,15 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     answered.insert(id.to_owned());
                     let failed = c.get("is_error").and_then(Value::as_bool) == Some(true);
                     if let Some(d) = pending.iter().find(|d| d.id == id) {
-                        let given = d.answered(&row, c);
+                        let mut given = d.answered(&row, c);
+                        let words = answer_words(&row);
+                        if words.iter().any(|w| is_ask(w)) {
+                            // The assistant asking for something, through the dialog: no answer.
+                            asked_at = asked_at.max(written_at(&row));
+                            given.clear();
+                        } else if !given.is_empty() {
+                            owner_said = owner(&words.join(", "), &row).or(owner_said);
+                        }
                         // Unless the text still asks something that was not answered there.
                         if !given.is_empty() && !asks_apart(&said[settled..], asks.as_ref(), &given)
                         {
@@ -691,6 +720,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         last_user_at,
         asked_at,
         answered_at,
+        owner_said,
         asked_in_dialog,
         ..Peek::default()
     }
@@ -1165,5 +1195,40 @@ mod tests {
         assert_eq!(p.suggested_reply.as_deref(), Some("Yes"));
         assert!(p.question.is_some());
         assert!(!p.attached);
+    }
+
+    /// What the owner said last, typed or in a dialog; what pooltime wrote is none of it, and its
+    /// own asking through a dialog answers nothing.
+    #[test]
+    fn the_owners_last_words_are_theirs() {
+        let ask = json!({"type": "assistant", "timestamp": "2026-12-01T10:01:00Z", "message": {
+            "content": [{"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {
+                "questions": [{"question": "Ship it?", "options": [{"label": "Yes"}]}]}}]}})
+        .to_string();
+        let ends = |said: &str| {
+            json!({"type": "user", "timestamp": "2026-12-01T10:02:00Z",
+                "toolUseResult": {"answers": {"Ship it?": said}},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "q1",
+                    "content": "The user answered: x"}]}})
+            .to_string()
+        };
+        let typed = |t: &str| human(t, "2026-12-01T10:00:00Z");
+        let of = |rows: &[String]| parse(&rows.join("\n"), 12);
+        let p = of(&[typed("go")]);
+        assert_eq!(p.owner_said.unwrap().text, "go");
+        let p = of(&[typed("go"), ask.clone(), ends("Yes, token=FAKE123")]);
+        let said = p.owner_said.unwrap();
+        assert_eq!(said.text, "Yes, token=•••");
+        assert_eq!(Some(said.at), p.answered_at);
+        let asks = crate::fleet::ask::message(&[crate::fleet::ask::Missing::Steps]).unwrap();
+        let p = of(&[typed("go"), ask, ends(&asks)]);
+        assert_eq!(p.owner_said.unwrap().text, "go");
+        assert_eq!((p.answered_at, p.question), (None, None));
+        assert!(p.asked_at.is_some());
+        let p = of(&[
+            typed("go"),
+            typed("[pooltime] This session moved from a to b."),
+        ]);
+        assert_eq!(p.owner_said.unwrap().text, "go");
     }
 }

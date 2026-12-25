@@ -6,6 +6,7 @@ pub mod act;
 pub mod budget;
 pub mod claims;
 pub mod closing;
+pub mod dialogs;
 pub mod grounds;
 pub mod levels;
 pub mod rules;
@@ -52,6 +53,8 @@ pub struct ItemText {
     pub brief: Option<crate::fleet::proto::ItemBrief>,
     pub looks: Vec<crate::fleet::looks::Look>,
     pub asked: Option<store::AskedOf>,
+    /// The session's newest message since ([`SinceAsked::newest`](crate::fleet::proto::SinceAsked)).
+    pub newest: Option<String>,
     /// Unix milliseconds the item was made (texts go with the retention).
     pub created_at: u64,
 }
@@ -86,6 +89,9 @@ struct Shared {
     /// When the assistant last sent a reply to a session (Unix ms).
     sent: HashMap<String, u64>,
     texts: HashMap<i64, ItemText>,
+    /// Items that closed because their session went on, and what the owner said there is to be read
+    /// ([`Assistant::went_on`]).
+    went_on: Vec<i64>,
     /// By profile and project.
     standings: BTreeMap<(String, String), Standing>,
     /// Items an owner action is sending a reply for now ([`Assistant::claim`]).
@@ -731,6 +737,9 @@ impl Assistant {
             item.brief = t.brief;
             item.looks = t.looks;
             item.asked = t.asked;
+            if let Some(since) = &mut item.since {
+                since.newest = t.newest;
+            }
         }
         item
     }
@@ -760,6 +769,17 @@ impl Assistant {
             sh.version = sh.version.wrapping_add(1);
         }
         changed
+    }
+
+    /// These items closed, their sessions having gone on: the loop reads whether the owner answered
+    /// them there.
+    pub(crate) fn went_on(&self, ids: impl IntoIterator<Item = i64>) {
+        self.shared().went_on.extend(ids);
+    }
+
+    /// Those noted since the last time.
+    pub(crate) fn take_went_on(&self) -> Vec<i64> {
+        std::mem::take(&mut self.shared().went_on)
     }
 
     pub(crate) fn keep_text(&self, id: i64, text: ItemText) {
@@ -966,6 +986,7 @@ impl Assistant {
                 server_capability::ASSISTANT_LOOKS,
                 server_capability::ASSISTANT_IMAGES,
                 server_capability::ASSISTANT_ANSWERS,
+                server_capability::ASSISTANT_DIALOG,
             ]
             .map(String::from),
         );

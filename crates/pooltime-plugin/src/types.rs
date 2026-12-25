@@ -326,6 +326,10 @@ pub struct Peek {
     /// then: a question from before that is answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<u64>,
+    /// What the owner last said to it there: typed, or as the answer to a dialog. Never a message
+    /// pooltime wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_said: Option<OwnerWords>,
     /// When its messages were written that went straight into a dialog, with nothing between, which
     /// is open or had every question answered, and whose question reads as that dialog's own (Unix
     /// milliseconds).
@@ -363,6 +367,16 @@ pub struct Shown {
     /// nobody looked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wont: Option<String>,
+}
+
+/// Something the owner said to a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnerWords {
+    /// The start of it (redacted).
+    pub text: String,
+    /// When (Unix milliseconds).
+    pub at: u64,
 }
 
 /// A message in which a session asks its owner something.
@@ -823,6 +837,10 @@ mod tests {
             images: vec!["/tmp/a.png".into()],
             last_user_at: Some(1),
             answered_at: None,
+            owner_said: Some(OwnerWords {
+                text: "go on".into(),
+                at: 1,
+            }),
             asked_in_dialog: Vec::new(),
             asked_at: None,
             attached: true,

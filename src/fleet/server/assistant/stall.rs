@@ -426,6 +426,48 @@ pub fn questions(peek: &Peek) -> Vec<Asked<'_>> {
     waits.into_iter().collect()
 }
 
+/// How a question that was put more than once was asked: when first, how often, and what the
+/// session asked before that.
+#[derive(Debug, Default, PartialEq)]
+pub struct Again {
+    pub first_at: Option<u64>,
+    pub times: usize,
+    /// The other questions, oldest first, with when each was put.
+    pub earlier: Vec<(u64, String)>,
+}
+
+/// What the session asked, since the owner last wrote, before the question of `message`.
+pub fn asked_again(peek: &Peek, message: &str) -> Again {
+    /// The most other questions that are told.
+    const EARLIER: usize = 3;
+    let Some(now) = question_of(message) else {
+        return Again::default();
+    };
+    let all = questions(peek);
+    let Some(last) = all.iter().rposition(|a| a.text == message) else {
+        return Again::default();
+    };
+    let mut again = Again::default();
+    for a in &all[..=last] {
+        let Some(q) = question_of(a.text) else {
+            continue;
+        };
+        if same_question(&q, &now) {
+            again.times += 1;
+            again.first_at = again.first_at.or(a.at);
+        } else if let Some(at) = a.at.filter(|_| !owner_asks(a.text).is_empty()) {
+            again.earlier.retain(|(_, e)| !same_question(e, &q));
+            again.earlier.push((at, q));
+        }
+    }
+    if again.times < 2 {
+        (again.times, again.first_at) = (0, None);
+    }
+    let old = again.earlier.len().saturating_sub(EARLIER);
+    again.earlier.drain(..old);
+    again
+}
+
 /// Whether the session's agent says when each message was written.
 pub fn timed(peek: &Peek) -> bool {
     peek.said_ats.len() == peek.said.len() && !peek.said.is_empty()
@@ -2330,5 +2372,28 @@ mod tests {
         assert!(!g.owner_quiet(None, Some(now - 1), now));
         // A timestamp from the future (clock skew) counts as just now, never underflows.
         assert!(!g.owner_quiet(Some(now + 5_000), None, now));
+    }
+
+    #[test]
+    fn a_question_put_again_knows_when_it_was_first_and_what_came_before() {
+        let all = [
+            "Which name do you want for the export? I can't tell.",
+            "Should I also backfill the old rows?",
+            "Rows are read.",
+            "All done. Should I also backfill the old rows?",
+        ];
+        let p = Peek {
+            said_ats: (1..=4).map(|n| Some(n * 10)).collect(),
+            said_at: Some(40),
+            ..peek(&all)
+        };
+        let again = asked_again(&p, all[3]);
+        assert_eq!((again.times, again.first_at), (2, Some(20)));
+        let earlier = "Which name do you want for the export?".to_owned();
+        assert_eq!(again.earlier, [(10, earlier)]);
+        // Once: nothing is said of it.
+        let once = asked_again(&p, all[1]);
+        assert_eq!((once.times, once.first_at), (0, None));
+        assert_eq!(asked_again(&p, "Rows are read."), Again::default());
     }
 }

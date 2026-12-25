@@ -591,7 +591,8 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask, looks, question_at, in_text, unread, place, asked, queued, answers";
+    judged_at, ask, looks, question_at, in_text, unread, place, asked, queued, answers, \
+    since, answered, later, looked_at, job_seen_at";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
@@ -649,6 +650,29 @@ fn col_vec(row: &Row<'_>, idx: usize) -> rusqlite::Result<Vec<String>> {
         Some(s) => serde_json::from_str(&s).map_err(|e| conversion(idx, e)),
         None => Ok(Vec::new()),
     }
+}
+
+/// A column of JSON; one this version can't read is none.
+fn col_json<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<T>> {
+    let text = row.get::<_, Option<String>>(idx)?;
+    Ok(text.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+/// `said` as it is kept: when, and the words only with an item whose text is stored.
+fn kept_said(said: &SaidAt, keep: bool) -> anyhow::Result<String> {
+    let text = if keep { said.text.as_str() } else { "" };
+    let said = SaidAt {
+        at: said.at,
+        text: text.to_owned(),
+    };
+    Ok(serde_json::to_string(&said)?)
+}
+
+/// `since` as it is kept: counts and times, and the words only with an item whose text is stored.
+fn kept_since(since: &SinceAsked, keep: bool) -> anyhow::Result<String> {
+    let mut since = since.clone();
+    since.newest = since.newest.filter(|_| keep);
+    Ok(serde_json::to_string(&since)?)
 }
 
 fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
@@ -710,11 +734,11 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
         hook: false,
-        since: None,
-        answered: None,
-        later: None,
-        looked_at: None,
-        job_seen_at: None,
+        since: col_json(row, 41)?,
+        answered: col_json(row, 42)?,
+        later: col_json(row, 43)?,
+        looked_at: row.get::<_, Option<i64>>(44)?.map(|v| v as u64),
+        job_seen_at: row.get::<_, Option<i64>>(45)?.map(|v| v as u64),
     })
 }
 
@@ -901,6 +925,11 @@ impl AssistantStore {
             ("asked", "TEXT"),
             ("queued", "INTEGER NOT NULL DEFAULT 0"),
             ("answers", "TEXT"),
+            ("since", "TEXT"),
+            ("answered", "TEXT"),
+            ("later", "TEXT"),
+            ("looked_at", "INTEGER"),
+            ("job_seen_at", "INTEGER"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -996,7 +1025,7 @@ impl AssistantStore {
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -1055,6 +1084,17 @@ impl AssistantStore {
                 (keep && !item.answers.is_empty())
                     .then(|| serde_json::to_string(&item.answers))
                     .transpose()?,
+                (item.since.as_ref())
+                    .map(|s| kept_since(s, keep))
+                    .transpose()?,
+                (item.answered.as_ref())
+                    .map(|s| kept_said(s, keep))
+                    .transpose()?,
+                (item.later.as_ref())
+                    .map(|s| kept_said(s, keep))
+                    .transpose()?,
+                item.looked_at.map(|v| v as i64),
+                item.job_seen_at.map(|v| v as i64),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1581,6 +1621,96 @@ impl AssistantStore {
             params![id, serde_json::to_string(answers)?],
         )?;
         Ok(())
+    }
+
+    /// What its session did since it asked open item `id`. Returns whether that is news.
+    pub fn set_since(&self, id: i64, since: Option<&SinceAsked>) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let Some(item) = get_item(&conn, id)?.filter(|i| i.resolution.is_none()) else {
+            return Ok(false);
+        };
+        let since = since.map(|s| kept_since(s, item.text_stored)).transpose()?;
+        let n = conn.execute(
+            "UPDATE assistant_items SET since = ?2 WHERE id = ?1 AND since IS NOT ?2",
+            params![id, since],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The judge's line of that, on open item `id`: only where its brief is stored.
+    pub fn set_since_said(&self, id: i64, line: &str) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let item = get_item(&conn, id)?.filter(|i| i.resolution.is_none() && i.text_stored);
+        let Some(mut b) = item.and_then(|i| i.brief) else {
+            return Ok(false);
+        };
+        b.since = Some(line.to_owned());
+        conn.execute(
+            "UPDATE assistant_items SET brief = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&b)?],
+        )?;
+        Ok(true)
+    }
+
+    /// The owner answered item `id`, which closed without them, in its session with `said`.
+    pub fn set_answered(&self, id: i64, said: &SaidAt) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let item =
+            get_item(&conn, id)?.filter(|i| i.resolution == Some(Resolution::ResolvedWithoutYou));
+        let Some(item) = item else { return Ok(false) };
+        let n = conn.execute(
+            "UPDATE assistant_items SET answered = ?2 WHERE id = ?1 AND answered IS NULL",
+            params![id, kept_said(said, item.text_stored)?],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The owner put off the job of the answered item `id` with `said`: it stays listed. `None`:
+    /// it is done, or taken off. Returns whether that is news.
+    pub fn set_later(&self, id: i64, said: Option<&SaidAt>) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let Some(item) = get_item(&conn, id)? else {
+            return Ok(false);
+        };
+        let said = said.map(|s| kept_said(s, item.text_stored)).transpose()?;
+        let n = conn.execute(
+            "UPDATE assistant_items SET later = ?2 WHERE id = ?1 AND later IS NOT ?2",
+            params![id, said],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Items the owner answered in the session itself since `since_ms`, the last answered first.
+    pub fn answered_since(&self, since_ms: u64) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items \
+             WHERE answered IS NOT NULL AND resolved_at >= ?1 ORDER BY resolved_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([since_ms as i64], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The jobs the owner put off, the newest first.
+    pub fn jobs(&self) -> anyhow::Result<Vec<Item>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM assistant_items WHERE later IS NOT NULL \
+             ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map([], item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The owner opened what there is to look at on item `id`, or saw its job's steps (`job`), at
+    /// `at`. The first time counts. Returns whether this was it.
+    pub fn set_looked(&self, id: i64, job: bool, at: u64) -> anyhow::Result<bool> {
+        let col = if job { "job_seen_at" } else { "looked_at" };
+        let n = self.conn().execute(
+            &format!("UPDATE assistant_items SET {col} = ?2 WHERE id = ?1 AND {col} IS NULL"),
+            params![id, at as i64],
+        )?;
+        Ok(n == 1)
     }
 
     /// The owner's answer to item `id` waits there until its session starts.

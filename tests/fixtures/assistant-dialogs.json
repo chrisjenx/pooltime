@@ -1245,7 +1245,7 @@
    "job_seen_at": 1798118400000
   }
  ],
- "handled": [
+ "answered": [
   {
    "id": 12,
    "profile": "claude-personal",
@@ -1323,7 +1323,9 @@
     "at": 1798119600000,
     "text": "under €20 only"
    }
-  },
+  }
+ ],
+ "handled": [
   {
    "id": 13,
    "profile": "claude-personal",

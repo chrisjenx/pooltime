@@ -57,8 +57,9 @@ pub fn of_session(asked: &[Question], judged: &[DialogQuestion]) -> Vec<DialogQu
 /// The dialog the judge made of what the session wrote (`message`). What it says are the session's
 /// words is only that where they stand there; its options are cut down to what can be sent.
 pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion> {
-    let there = flat(message);
-    let stands = |t: &str| !t.trim().is_empty() && there.contains(&flat(t));
+    // Also as it was made to be shown: this runs where the session is, and on the server again.
+    let there = [flat(message), flat(&guess::no_home_paths(message))];
+    let stands = |t: &str| !t.trim().is_empty() && there.iter().any(|m| m.contains(&flat(t)));
     let of = |mut q: DialogQuestion| {
         let mut options: Vec<DialogOption> = Vec::new();
         let mut pick = Vec::new();

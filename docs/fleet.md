@@ -2397,7 +2397,9 @@ those missing from a stall it holds for you, the assistant can ask the session f
   it would ask for, and `pooltime view assistant ask ID` has it sent. From `safe` up it is sent by itself, for what the latest look at the
   question named; what only an earlier look found missing still holds the item, and is yours to ask for.
 - Once per question: not again until you have written in that session yourself, by the command neither.
-- Never into an open question dialog or a permission prompt (it would count as the answer), never in a session you
+- Never into an open question dialog or a permission prompt (it would count as the answer). One exception, only when
+  you ask for it: a dialog with one question whose [hook](#each-question-of-a-dialog-its-own-answer) waits takes
+  the message as words of its own, which say that they are no answer. Never in a session you
   are driving or have open in a terminal, and never when the session has moved on or is working again. The command is
   refused there too. An item refused for a dialog, or because the session was asked before, is no longer offered; after
   any other refusal it still is.
@@ -2569,8 +2571,11 @@ there before anything was read:
   and no pull request, the item's `ask` offers to ask the session for the `link`. A document that is
   not in the session's folder but on the repository's default branch is linked to on GitHub.
 - `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
-  up to 8 `{"do", "from", "link"}`, `from` being `message` or what the message names (`issue #163`,
-  `docs/ops/shop.md`), and `link` where that opens. Without any on a job, `ask` offers to ask for the `steps`.
+  up to 24 `{"do", "value", "open", "note", "from", "link"}`: `value` is the exact value to set, copied word
+  for word (`do` ends in it); `open` says that it is not settled, and `note` what it waits for; `from` is
+  `message` or what the message names (`issue #163`, `docs/ops/shop.md`), and `link` where that opens.
+  `brief.job_what` is the job in one clause and `brief.job_where` the place (`label`, and a web `target` only
+  where the texts have it). Without any step on a job, `ask` offers to ask for the `steps`.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
@@ -2580,7 +2585,12 @@ there before anything was read:
   only the short parts (`short: true`: no `text`, descriptions or previews, and 200 characters of each
   question, header and label); `…/items/{id}` has it all. A label is sent as it stands: one with
   `cut: true` goes on, so never send that (a dialog with a label over 200 characters has no
-  ready-made answers either).
+  ready-made answers either, and a label with a masked part, `•••`, is none of them). For a question in
+  text, `quote` is the question as it stands in `text`; when it was asked more than once, `first_at` and
+  `times` say since when and how often, and `earlier` (`at`, `text`; 3 at most) what else it asked before.
+- `since`: what the session did after it asked, where it went on: `messages` (with `at_least` when older ones
+  are no longer read), `newest` (the first sentence of the last one) and `stopped_at`. `brief.since` is the
+  judge's one line on it. Counted anew at each look at the session.
 - `unread`: `{"why", "next_at", "final"}` while no judge has read it (and nothing at `watch`, where
   none does). On an item with a verdict it says that nobody could tell whether its question still
   stands after the session stopped on other words; the item keeps its own `reason` and brief. `next_at` (Unix ms) is left out where the time is not known; `final` means it is not
@@ -2599,6 +2609,61 @@ there before anything was read:
 
 Only what was seen before a machine went away is listed: a session that stops while its machine is
 offline shows once that is back. The item's `reason` says the same in words ("couldn't judge: daily run cap reached").
+
+#### The decision as a dialog
+
+With `assistant_dialog` in `server_capabilities`, `brief.dialog` has the decision in the shape of Claude
+Code's own question dialog, a question each:
+
+```json
+{"header": "Empty page", "question": "Which of these should the empty page open with?", "whose": "its_list",
+ "options": [{"label": "A) the last five searches", "description": "It keeps them in the browser."},
+             {"label": "B) the best sellers"}],
+ "pick": [1], "basis": "answer", "why": "You wanted the best sellers first on the home page too."}
+```
+
+| `whose` | The question | Its options |
+|---|---|---|
+| `its` | the session's open dialog, word for word | the same |
+| `its_list` | a sentence of the session's, word for word | what it lists, word for word |
+| `my_options` | a sentence of the session's, word for word | the assistant's |
+| `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
+| `nothing_asked` | the assistant's: the session asked nothing | the assistant's |
+
+The server compares the words with what the session wrote, and says `my_options` or `my_wording` where the judge
+claimed more. An open dialog is never the judge's to word: only the picks are, and those only while the options
+are the ones it read.
+
+- `pick`: the options (from 0) the assistant would take, several only with `multi_select`; `basis`: what that
+  rests on, `rule`, `answer` (of yours, or your own words) or `guess`; `why`: one sentence, also on why there is
+  no pick. A pick that names no option is dropped. What the session itself recommends is no basis
+  ("It recommends 1; I have nothing of yours on this.").
+- `lasting`: an answer does something that can't simply be taken back. It has a pick only from a rule, or from
+  your own words on this very thing (a merge also from your answer to a like one), and a view shows that without
+  choosing it for you. The words decide (a merge, a release, a delete …) as well as the judge.
+- With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
+  before you opened something.
+- On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and
+  the session can be asked, the last option is the assistant's own (`means: "ask"`): it is no answer (the
+  answer route refuses it) but the `ask` route.
+- It is left out where no judge read a question in text, for a permission prompt, and by an older server or agent.
+  `needs`, `parts`, `suggested_answers` and `recommend_*` still say the same as far as they can. Several
+  picks to one question are only in `dialog`.
+- It stays on an answered item, with `answers` (also for what the assistant sent) saying what was answered.
+
+`POST …/items/{id}/looked` says that you opened something of what there is to look at (`looked_at`), or with
+`{"job": true}` that you saw what a job asks of you (`job_seen_at`). The first time counts, for every view.
+
+**A job you put off.** An answer to a job that says it is not done yet (an option that `means` `later`, or words
+such as "Later" and "Not yet") goes to the session and closes the item, which is then listed under `jobs` with
+`later` (`at`, `text`) and waits on nobody. The `answer` route takes another answer to it: "later" again only
+notes that, anything else goes to the session as `You asked: "…"` and your answer, and takes the job off.
+That is refused with `409` (`code: "dialog"`) while a dialog or permission prompt is open there. `dismiss` takes
+it off too, and so does the session when it asks you to do a job again.
+
+**Answered in the session.** When an item closed because you wrote to its session yourself, or answered its dialog
+there, it is listed under `answered` with `answered` (`at`, and the start of your `text`). It needs an agent that
+says `judge_dialog`.
 
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
@@ -3142,8 +3207,9 @@ the transcript, the session's own recommendation, or a guess; Notes says so, wit
 For an act that can't be taken back or a sign-off, only a rule of yours or your own words on that very thing give a
 suggestion, never an answer to a like question; a merge may rest on one, whatever else the question names. Where the judge says that the
 answer can't be undone, the same goes for every answer that names no merge.
-It also names the decision in a few words (its topic), takes several questions apart, and says what
-you should look at first.
+It also names the decision in a few words (its topic), writes it as [a dialog](#the-decision-as-a-dialog) with a pick
+and a reason for each question, and says what you should look at first. A fact that the session's message says already is
+left out (four of five of its words, in order).
 The server tidies it before keeping it (one line each, cut to length at a word; a reply or an answer
 is never cut, one that is too long is left out; on a held item a reply to
 agree to must be one of its suggested answers, and on a shadow reply it is that reply, word for

@@ -48,7 +48,8 @@ pub fn earned(v: &JudgeVerdict, proof: Proof) -> JudgeVerdict {
             _ => "guess",
         };
         let bases = v.brief.parts.iter_mut().map(|p| &mut p.basis);
-        for basis in bases.chain([&mut v.brief.recommend_basis]) {
+        let picks = v.brief.dialog.iter_mut().map(|q| &mut q.rests);
+        for basis in bases.chain(picks).chain([&mut v.brief.recommend_basis]) {
             if is_rule(basis) {
                 *basis = Some(real.into());
             }
@@ -75,7 +76,8 @@ impl Unfound {
             return Unfound::default();
         }
         let rule = v.grounds.as_ref().filter(|g| g.kind == Kind::Rule);
-        let mut bases = v.brief.parts.iter().map(|p| &p.basis);
+        let bases = v.brief.parts.iter().map(|p| &p.basis);
+        let mut bases = bases.chain(v.brief.dialog.iter().map(|q| &q.rests));
         Unfound {
             leans: rule.is_some()
                 || v.rule_cited

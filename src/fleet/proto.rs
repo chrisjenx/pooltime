@@ -1240,8 +1240,8 @@ pub mod server_capability {
     pub const ASSISTANT_ANSWERS: &str = "assistant_answers";
     /// Gives a decision as a question dialog (an item's `brief.dialog`), with what happened `since`
     /// it was asked, how it was asked before (`asked.quote`, `first_at`, `times`, `earlier`) and how
-    /// it was `answered` in its session; keeps a job the owner put off (`later`, listed under
-    /// `jobs`); takes `POST /fleet/v1/assistant/items/{id}/looked`.
+    /// it was `answered` in its session (listed under `answered`); keeps a job the owner put off
+    /// (`later`, listed under `jobs`); takes `POST /fleet/v1/assistant/items/{id}/looked`.
     pub const ASSISTANT_DIALOG: &str = "assistant_dialog";
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
@@ -2349,7 +2349,12 @@ impl ItemBrief {
         let reply = self.recommend_reply.is_some()
             && Self::grounded(self.recommend_basis.as_deref())
             && !self.is_guess();
-        reply || self.parts.iter().any(|p| p.pick.is_some() && !p.guessed())
+        let theirs = |q: &DialogQuestion| {
+            !q.pick.is_empty() && matches!(q.basis, Some(PickBasis::Rule | PickBasis::Answer))
+        };
+        reply
+            || self.parts.iter().any(|p| p.pick.is_some() && !p.guessed())
+            || self.dialog.iter().any(theirs)
     }
 
     /// Say what is going on as `new` does, and keep what this one asks and suggests.
@@ -2359,6 +2364,10 @@ impl ItemBrief {
             self.summary = new.summary;
         }
         self.topic = self.topic.take().or(new.topic);
+        self.since = new.since.or(self.since.take());
+        if self.dialog.is_empty() {
+            self.dialog = new.dialog;
+        }
     }
 
     /// Whether it says to leave the item as it is: nothing is needed of the owner.
@@ -4236,7 +4245,7 @@ mod tests {
         let all: Value = serde_json::from_str(text).unwrap();
         let mut whose = std::collections::BTreeSet::new();
         let mut seen = 0;
-        for i in ["needs_you", "jobs", "handled"]
+        for i in ["needs_you", "jobs", "answered", "handled"]
             .iter()
             .flat_map(|l| all[l].as_array().unwrap())
         {
