@@ -459,14 +459,14 @@ pub fn grounded(steps: Vec<TodoStep>, own: &[String], named: &[Named]) -> Steps 
             parts = vec![(n, Some(at), Some((n, n)))];
             // "Set these:" means what it leads in.
             let next = (n + 1..blocks.len()).find(|i| !blocks[*i].text.is_empty());
-            let led = blocks[n].leads() && at.1 == plain(blocks[n].said()).len();
+            let led = blocks[n].leads() && at.1 == blocks[n].plain().len();
             let next = next.filter(|_| led).map(|i| group(blocks, i));
             parts.extend(whole(next.unwrap_or_default()));
         }
         for (n, at, ends) in parts {
             let ends = ends.unwrap_or((n, n));
             let block = &blocks[n];
-            let raw = plain(block.said());
+            let raw = block.plain();
             let (from, to) = at.unwrap_or((0, raw.len()));
             let raw = raw[from..to].trim().to_lowercase();
             if raw.is_empty() || block.dropped() || block.remark() || seen.contains(&raw) {
@@ -531,7 +531,7 @@ fn may_say_more(text: &str, blocks: &[Block], seen: &[String], strict: bool) -> 
     let reads = |(n, b): (usize, &Block)| {
         let row = b.text.starts_with('|') && b.code == 0;
         let head = row && !group(blocks, n).contains(&n);
-        let said = plain(b.said());
+        let said = b.plain();
         if head || b.dropped() || b.remark() || b.heading().is_some() || b.rule() || known(&said) {
             return false;
         }
@@ -550,7 +550,7 @@ fn may_say_more(text: &str, blocks: &[Block], seen: &[String], strict: bool) -> 
             let parts: Vec<&str> = s.split([',', ';']).collect();
             let first = parts[..parts.len() - 1].iter().any(|p| instructs(p));
             let also = first || [" and ", " then "].iter().any(|w| s.contains(w));
-            s.ends_with(':') && !also && next.is_some_and(|b| known(&plain(b.said())))
+            s.ends_with(':') && !also && next.is_some_and(|b| known(&b.plain()))
         };
         let does = |s: &str| match strict {
             true => for_you(s),
@@ -633,26 +633,64 @@ fn for_you(text: &str) -> bool {
     YOU.iter().any(|y| said.contains(&format!(" {y} ")))
 }
 
-/// `text` on one line, without markdown's marks and links' addresses.
+/// `text` on one line, without markdown's marks and links' addresses; what it has as code stays as
+/// it is, but for the marks around it.
 fn plain(text: &str) -> String {
+    let text = seen_only(text);
+    let parts: Vec<&str> = text.split('`').collect();
     let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("](") {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + 2..];
-        rest = rest.find(')').map_or("", |end| &rest[end + 1..]);
+    let mut address = false;
+    for (n, part) in parts.iter().enumerate() {
+        // An odd mark is none.
+        if n % 2 == 1 && n + 1 < parts.len() {
+            if !address {
+                out.push_str(part);
+            }
+            continue;
+        }
+        let mut rest = *part;
+        let mut bare = String::new();
+        loop {
+            if address {
+                let Some(end) = rest.find(')') else { break };
+                (rest, address) = (&rest[end + 1..], false);
+            }
+            let Some(at) = rest.find("](") else {
+                bare.push_str(rest);
+                break;
+            };
+            bare.push_str(&rest[..at]);
+            (rest, address) = (&rest[at + 2..], true);
+        }
+        let bare = bare.replace(['*', '[', ']'], "").replace("__", "");
+        out.push_str(&bare.replace(['“', '”'], "\"").replace('’', "'"));
     }
-    out.push_str(rest);
-    // What shows as nothing, or turns the text around it.
-    let unseen = |c: char| {
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` without what shows as nothing, or turns the text around it.
+fn seen_only(text: &str) -> String {
+    let unseen = |c: &char| {
         (c.is_control() && !c.is_whitespace())
             || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
     };
-    out.retain(|c| !unseen(c));
-    let out = out.replace(['*', '`', '[', ']'], "").replace("__", "");
-    let out = out.replace(['“', '”'], "\"").replace('’', "'");
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.chars().filter(|c| !unseen(c)).collect()
+}
+
+/// `text` to find it in another, in lower case and without the marks that a quote may have or not,
+/// with where in `text` each byte of it is.
+fn loose(text: &str) -> (String, Vec<usize>) {
+    let (mut out, mut at) = (String::new(), Vec::new());
+    for (n, c) in text.char_indices() {
+        let mark = matches!(c, '*' | '`' | '[' | ']' | '_');
+        if !mark && !(c.is_whitespace() && out.ends_with([' ', '\t'])) {
+            out.push(c.to_ascii_lowercase());
+            at.resize(out.len(), n);
+        }
+    }
+    at.push(text.len());
+    (out, at)
 }
 
 /// Whether `text` says that something is not so, or not to be done.
@@ -850,6 +888,14 @@ impl Block {
     fn said(&self) -> &str {
         let body = self.body();
         body.strip_prefix("[ ]").unwrap_or(body)
+    }
+
+    /// What it says to a reader; a line of code as it is.
+    fn plain(&self) -> String {
+        match self.code > 0 {
+            true => seen_only(self.said()).trim().to_owned(),
+            false => plain(self.said()),
+        }
     }
 
     /// Done, or struck out.
@@ -1064,7 +1110,9 @@ fn group(blocks: &[Block], n: usize) -> Vec<usize> {
 /// Where `quote` stands word for word: which of `texts`, which block, and the sentences of its plain
 /// text that have it. Not where that is struck out or ticked off.
 fn find(quote: &str, texts: &[(&str, Vec<Block>)]) -> Option<(usize, usize, (usize, usize))> {
-    let quote = plain(quote.trim_start_matches(['-', '>', '#', ' '])).to_ascii_lowercase();
+    let quote = plain(quote.trim_start_matches(['-', '>', '#', ' ']));
+    let (quote, _) = loose(quote.trim());
+    let quote = quote.trim();
     // Less than that stands anywhere.
     if quote.split(' ').count() < 2 || quote.chars().count() < 8 {
         return None;
@@ -1076,11 +1124,11 @@ fn find(quote: &str, texts: &[(&str, Vec<Block>)]) -> Option<(usize, usize, (usi
     // The line that is just that, before one that only has it ("update", "update --check").
     for whole in [true, false] {
         for (t, n, block) in &all {
-            let text = plain(block.said());
-            let low = text.to_ascii_lowercase();
-            let found = low.match_indices(&quote).find(|(at, _)| {
-                let after = text[at + quote.len()..].chars().next();
-                let before = text[..*at].chars().next_back();
+            let text = block.plain();
+            let (low, places) = loose(&text);
+            let found = low.match_indices(quote).find(|(at, _)| {
+                let after = low[at + quote.len()..].chars().next();
+                let before = low[..*at].chars().next_back();
                 // `-5` is no `5`, and `30.5` no `30`.
                 let part = |c: Option<char>| c.is_some_and(|c| "-−+.,$€£".contains(c));
                 let number = quote.starts_with(|c: char| c.is_ascii_digit());
@@ -1088,12 +1136,13 @@ fn find(quote: &str, texts: &[(&str, Vec<Block>)]) -> Option<(usize, usize, (usi
                 edge(before) && !(number && part(before)) && edge(after) && (just || !whole)
             });
             let Some((at, _)) = found else { continue };
+            let (at, end) = (places[at], places[at + quote.len()]);
             let stops = match block.code > 0 {
                 true => Vec::new(),
                 false => ends(&text),
             };
             let from = stops.iter().rfind(|e| **e <= at).map_or(0, |e| *e);
-            let to = stops.iter().find(|e| **e >= at + quote.len());
+            let to = stops.iter().find(|e| **e >= end);
             return Some((*t, *n, (from, to.map_or(text.len(), |e| *e))));
         }
     }
@@ -1111,7 +1160,7 @@ fn stands(
     (first, last): (usize, usize),
 ) -> Option<String> {
     let block = &blocks[n];
-    let text = plain(block.said());
+    let text = block.plain();
     let mut said = text[from..to].trim().trim_matches('|').trim().to_owned();
 
     // The sentences beside it, those of the paragraphs around it too.
@@ -1587,6 +1636,27 @@ mod tests {
                 "Set \u{202e}Sharing\u{202c} to\u{200b} Off\u{7}.",
                 "Set Sharing to Off",
                 Some("Set Sharing to Off."),
+            ),
+            // What is to be typed is as it stands, however the judge copies it.
+            (
+                "Set `[shop.form] on = true` in `__form__.toml`, **then** save.",
+                "Set [shop.form] on = true in __form__.toml",
+                Some("Set [shop.form] on = true in __form__.toml, then save."),
+            ),
+            (
+                "Set `[shop.form] on = true` in `__form__.toml`, **then** save.",
+                "set `[shop.form] on = true`",
+                Some("Set [shop.form] on = true in __form__.toml, then save."),
+            ),
+            (
+                "```\nrm logs/*.log  && echo \"a  b\"\n```",
+                "rm logs/*.log && echo",
+                Some("rm logs/*.log  && echo \"a  b\""),
+            ),
+            (
+                "See [the `*` row](https://example.com/a_b), [press Save](x).",
+                "See the * row",
+                Some("See the * row, press Save."),
             ),
             // Done, or dropped.
             ("- [x] Set A to one", "Set A to one", None),
