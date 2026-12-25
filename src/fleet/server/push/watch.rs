@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use super::remind::Wait;
 use crate::config::PushEvent;
-use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, SessionStatus, Snapshot};
+use crate::fleet::proto::{
+    ActivityKind, FlagSource, FleetSession, NeedsYou, SessionState, SessionStatus, Snapshot,
+};
 
-/// A session that has just started needing input, or just finished.
+/// A session that has just started needing its owner (a question or a flag), or just finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transition {
     pub session_id: String,
@@ -16,6 +18,10 @@ pub struct Transition {
     pub event: PushEvent,
     /// The session's profile label ("Work"), else its profile id; `None` from an old agent.
     pub profile_label: Option<String>,
+    /// The flag it tells of ([`crate::fleet::proto::NeedsYou::what`]).
+    pub what: Option<String>,
+    /// It tells of a question, which the assistant may answer: not of a flag alone.
+    pub asks: bool,
 }
 
 /// A session that has vanished (its machine went offline, say) is remembered this long, so it
@@ -27,6 +33,33 @@ pub(crate) const FORGET_AFTER: Duration = Duration::from_secs(3600);
 pub fn needs_input(s: &FleetSession) -> bool {
     s.info.state == SessionState::Blocked
         || (s.info.state == SessionState::Working && s.info.status == Some(SessionStatus::Waiting))
+}
+
+/// Waiting for its owner: for an answer, or with a flag up ([`SessionInfo::needs_you`]), which it
+/// may have while it works.
+///
+/// [`SessionInfo::needs_you`]: crate::fleet::proto::SessionInfo::needs_you
+pub fn needs_owner(s: &FleetSession) -> bool {
+    needs_input(s) || s.info.needs_you.is_some()
+}
+
+/// Whether the session has nothing else to do until its owner does what its flag says. A shell's
+/// flag says so itself; with the agent's, the session may also just have come to rest.
+pub fn flag_blocks(s: &FleetSession) -> bool {
+    let Some(flag) = &s.info.needs_you else {
+        return false;
+    };
+    if flag.blocked || flag.source == FlagSource::Shell {
+        return flag.blocked;
+    }
+    match s.info.activity.as_ref().map(|a| a.kind) {
+        Some(ActivityKind::Idle | ActivityKind::Scheduled) => true,
+        Some(ActivityKind::Active | ActivityKind::Background | ActivityKind::Stalled) => false,
+        Some(ActivityKind::Unknown) | None => matches!(
+            s.info.state,
+            SessionState::Done | SessionState::Stopped | SessionState::Failed
+        ),
+    }
 }
 
 /// Working, or its turn ended while work it started (subagents, shells, MCP tasks) still runs:
@@ -48,7 +81,15 @@ fn wakes_again(s: &FleetSession) -> bool {
         .is_some_and(|a| a.kind == ActivityKind::Scheduled)
 }
 
-#[derive(Clone, Copy)]
+/// Whether `a` and `b` are one flag, as far as the owner cares: they ask for the same thing. The
+/// agent's own flag keeps its start until it is settled, so another start means it was raised
+/// again.
+fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
+    let shell = a.source == FlagSource::Shell || b.source == FlagSource::Shell;
+    a.what == b.what && (shell || a.since == b.since)
+}
+
+#[derive(Clone)]
 struct Seen {
     waiting: bool,
     /// While `waiting`: since when, and whether it was already waiting when first seen.
@@ -59,7 +100,11 @@ struct Seen {
     /// session goes busy and kept while it stays busy or waits for input, so a peer message
     /// landing mid-turn does not change whose turn it is.
     peer_turn: bool,
-    state: SessionState,
+    /// The flag it shows, and a shell's that showed before the agent raised its own: that one
+    /// shows again once the agent's is settled, and is no news then. Empty without a flag.
+    flags: Vec<NeedsYou>,
+    /// Since when the flag blocks it, and whether it already did when first seen.
+    blocks: Option<(Instant, bool)>,
     at: Instant,
 }
 
@@ -72,8 +117,10 @@ pub struct Detector {
     known: HashMap<String, Seen>,
     /// Machines whose reports have been seen, and when last.
     machines: HashMap<String, Instant>,
-    /// The sessions of the last snapshot that need input.
+    /// The waits of the last snapshot to remind of.
     waits: Vec<(Wait, Transition)>,
+    /// [`Detector::late_flags`].
+    late_flags: Vec<Transition>,
 }
 
 impl Detector {
@@ -87,10 +134,13 @@ impl Detector {
             .collect();
         let mut out = Vec::new();
         self.waits.clear();
+        self.late_flags.clear();
         for s in &snap.sessions {
             let known_machine = self.machines.contains_key(&s.machine);
             let waiting = needs_input(s);
-            let before = self.known.get(&s.info.session_id).copied();
+            let before = self.known.get(&s.info.session_id).cloned();
+            let before = before.as_ref();
+            let waited = before.is_some_and(|b| b.waiting);
             // A wait goes on from where it started; one already going in a machine's first
             // report started when, nobody knows.
             let (since, baseline) = match before {
@@ -103,13 +153,33 @@ impl Detector {
                 Some(b) if (b.busy || b.waiting) && (busy || waiting) => b.peer_turn,
                 _ => s.info.turn_origin.as_deref() == Some("peer"),
             };
+            let mut flags = Vec::new();
+            let mut new_flag = false;
+            if let Some(f) = &s.info.needs_you {
+                flags = before.map(|b| b.flags.clone()).unwrap_or_default();
+                new_flag = !flags.iter().any(|k| same_flag(k, f));
+                if new_flag {
+                    flags
+                        .retain(|k| k.source == FlagSource::Shell && f.source != FlagSource::Shell);
+                    flags.push(f.clone());
+                }
+            }
+            // Counted afresh for a new flag, and after a question: its own reminders ran
+            // meanwhile, and the flag's would all be overdue at once.
+            let blocks = flag_blocks(s).then(|| {
+                before
+                    .and_then(|b| b.blocks)
+                    .filter(|_| !new_flag && !(waited && !waiting))
+                    .unwrap_or((now, !known_machine))
+            });
             let seen = Seen {
                 waiting,
                 since,
                 baseline,
                 busy,
                 peer_turn,
-                state: s.info.state,
+                flags,
+                blocks,
                 at: now,
             };
             self.known.insert(s.info.session_id.clone(), seen);
@@ -127,25 +197,41 @@ impl Detector {
                     transition(s, PushEvent::Reminder),
                 ));
             }
+            if let Some((since, baseline)) = blocks {
+                self.waits.push((
+                    Wait {
+                        session_id: s.info.session_id.clone(),
+                        since,
+                        baseline,
+                    },
+                    flag_transition(s, PushEvent::Reminder),
+                ));
+            }
             if !known_machine {
                 continue;
             }
-            let event = if seen.waiting && !before.is_some_and(|b| b.waiting) {
-                Some(PushEvent::NeedsInput)
-            } else if matches!(seen.state, SessionState::Done | SessionState::Failed)
-                && !seen.busy
+            let asks = waiting && !waited;
+            if new_flag && waiting && waited {
+                self.late_flags
+                    .push(flag_transition(s, PushEvent::NeedsInput));
+            } else if new_flag {
+                out.push(Transition {
+                    asks,
+                    ..flag_transition(s, PushEvent::NeedsInput)
+                });
+            } else if asks {
+                out.push(transition(s, PushEvent::NeedsInput));
+            } else if matches!(s.info.state, SessionState::Done | SessionState::Failed)
+                && !busy
                 && before.is_some_and(|b| b.busy)
                 && !wakes_again(s)
+                // It would take the place of the flag's push on the phone.
+                && s.info.needs_you.is_none()
                 // Sessions chatting would buzz the phone each exchange; only a turn a peer
                 // started stays quiet.
                 && !before.is_some_and(|b| b.peer_turn)
             {
-                Some(PushEvent::Finished)
-            } else {
-                None
-            };
-            if let Some(event) = event {
-                out.push(transition(s, event));
+                out.push(transition(s, PushEvent::Finished));
             }
         }
         for m in present {
@@ -160,9 +246,18 @@ impl Detector {
 }
 
 impl Detector {
-    /// The sessions of the last snapshot that need input, each with its reminder transition.
+    /// What the sessions of the last snapshot need their owner for, each with its reminder
+    /// transition: a question, and a flag that blocks. A session with both has the question's
+    /// first.
     pub fn waits(&self) -> &[(Wait, Transition)] {
         &self.waits
+    }
+
+    /// The flags raised since the snapshot before on sessions that were waiting for input
+    /// already. The owner was told of that wait, so they get no push of their own, unless its
+    /// push is still held ([`super::gate::Held::join`]).
+    pub fn late_flags(&self) -> &[Transition] {
+        &self.late_flags
     }
 }
 
@@ -172,6 +267,17 @@ fn transition(s: &FleetSession, event: PushEvent) -> Transition {
         name: display_name(s),
         event,
         profile_label: profile_label_of(s),
+        what: None,
+        asks: event == PushEvent::NeedsInput,
+    }
+}
+
+/// [`transition`] telling of the session's flag, and of no question.
+fn flag_transition(s: &FleetSession, event: PushEvent) -> Transition {
+    Transition {
+        what: s.info.needs_you.as_ref().map(|f| f.what.clone()),
+        asks: false,
+        ..transition(s, event)
     }
 }
 
@@ -655,6 +761,277 @@ mod tests {
         assert!(w(&d).is_empty());
         d.next(&snap(vec![sess("a", SessionState::Blocked)]), t2);
         assert_eq!(w(&d), [("a".into(), Duration::from_secs(120), false)]);
+    }
+
+    const PHONE: &str = "Plug in your iPhone";
+
+    /// `s` with its agent's flag `what`, raised at `since`.
+    fn flagged(mut s: FleetSession, what: &str, since: u64) -> FleetSession {
+        s.info.needs_you = Some(NeedsYou {
+            what: what.into(),
+            source: FlagSource::Agent,
+            since,
+            ..NeedsYou::default()
+        });
+        s
+    }
+
+    /// `s` with the flag `what` of its background shell `id`.
+    fn shell_flagged(mut s: FleetSession, what: &str, id: &str) -> FleetSession {
+        s.info.needs_you = Some(NeedsYou {
+            what: what.into(),
+            source: FlagSource::Shell,
+            shell_id: Some(id.into()),
+            ..NeedsYou::default()
+        });
+        s
+    }
+
+    fn blocked(mut s: FleetSession) -> FleetSession {
+        s.info.needs_you.as_mut().unwrap().blocked = true;
+        s
+    }
+
+    fn doing(mut s: FleetSession, kind: ActivityKind) -> FleetSession {
+        s.info.activity = Some(crate::fleet::proto::Activity {
+            kind,
+            ..Default::default()
+        });
+        s
+    }
+
+    fn working() -> FleetSession {
+        sess("a", SessionState::Working)
+    }
+
+    /// What each push of `t` tells of: its flag, and whether it asks a question.
+    fn tells(t: &[Transition]) -> Vec<(Option<&str>, bool)> {
+        t.iter()
+            .map(|t| {
+                assert_eq!(t.event, PushEvent::NeedsInput);
+                (t.what.as_deref(), t.asks)
+            })
+            .collect()
+    }
+
+    /// A detector that has seen "a" at work.
+    fn watching(now: Instant) -> Detector {
+        let mut d = Detector::default();
+        d.next(&snap(vec![working()]), now);
+        d
+    }
+
+    #[test]
+    fn a_new_flag_pushes_once() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        let up = snap(vec![flagged(working(), PHONE, 1)]);
+        assert_eq!(tells(&d.next(&up, now)), [(Some(PHONE), false)]);
+        assert!(d.next(&up, now).is_empty());
+        // That it blocks now is no news of its own.
+        let stuck = snap(vec![blocked(flagged(working(), PHONE, 1))]);
+        assert!(d.next(&stuck, now).is_empty());
+        // Settled, then raised again.
+        assert!(d.next(&snap(vec![working()]), now).is_empty());
+        assert_eq!(tells(&d.next(&up, now)), [(Some(PHONE), false)]);
+        // The same, with no look at the fleet in between.
+        let again = snap(vec![flagged(working(), PHONE, 2)]);
+        assert_eq!(tells(&d.next(&again, now)), [(Some(PHONE), false)]);
+    }
+
+    #[test]
+    fn a_flag_in_a_machine_s_first_report_is_no_news() {
+        let mut d = Detector::default();
+        let now = Instant::now();
+        let up = snap(vec![blocked(flagged(working(), PHONE, 1))]);
+        assert!(d.next(&up, now).is_empty());
+        assert!(d.next(&up, now).is_empty());
+        let (w, _) = &d.waits()[0];
+        assert!(w.baseline, "nobody knows since when it blocks");
+    }
+
+    #[test]
+    fn the_same_flag_after_an_offline_spell_is_no_news() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        let up = snap(vec![flagged(working(), PHONE, 1)]);
+        assert_eq!(d.next(&up, now).len(), 1);
+        assert!(d.next(&snap(vec![]), now).is_empty());
+        assert!(d.next(&up, now + Duration::from_secs(600)).is_empty());
+        // Raised while its machine was away: news.
+        assert!(d.next(&snap(vec![]), now).is_empty());
+        let other = snap(vec![flagged(working(), "Add the API key", 2)]);
+        assert_eq!(
+            tells(&d.next(&other, now)),
+            [(Some("Add the API key"), false)]
+        );
+    }
+
+    #[test]
+    fn another_what_pushes_again() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        d.next(&snap(vec![flagged(working(), PHONE, 1)]), now);
+        let other = snap(vec![flagged(working(), "Add the API key", 2)]);
+        assert_eq!(
+            tells(&d.next(&other, now)),
+            [(Some("Add the API key"), false)]
+        );
+        assert!(d.next(&other, now).is_empty());
+    }
+
+    #[test]
+    fn a_shell_s_flag_back_from_behind_the_agent_s_is_no_news() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        let shell = |id| snap(vec![shell_flagged(working(), "Review the mock", id)]);
+        assert_eq!(d.next(&shell("b1"), now).len(), 1);
+        // The agent's flag shows first; the shell's is still there behind it.
+        assert_eq!(
+            d.next(&snap(vec![flagged(working(), PHONE, 1)]), now).len(),
+            1
+        );
+        assert!(d.next(&shell("b1"), now).is_empty());
+        // A restarted wait for the same thing isn't either.
+        assert!(d.next(&shell("b2"), now).is_empty());
+    }
+
+    #[test]
+    fn a_flag_blocks_when_nothing_else_goes_on() {
+        use SessionState::{Done, Failed, Stopped, Working};
+        let agent = |state| flagged(sess("a", state), PHONE, 1);
+        assert!(!flag_blocks(&working()), "no flag");
+        assert!(!flag_blocks(&agent(Working)));
+        assert!(flag_blocks(&blocked(agent(Working))), "it says so");
+        for state in [Done, Stopped, Failed] {
+            assert!(flag_blocks(&agent(state)), "{state:?}");
+            assert!(!flag_blocks(&doing(agent(state), ActivityKind::Background)));
+        }
+        for (kind, blocks) in [
+            (ActivityKind::Active, false),
+            (ActivityKind::Background, false),
+            (ActivityKind::Stalled, false),
+            (ActivityKind::Unknown, false),
+            (ActivityKind::Idle, true),
+            (ActivityKind::Scheduled, true),
+        ] {
+            assert_eq!(
+                flag_blocks(&doing(agent(Working), kind)),
+                blocks,
+                "{kind:?}"
+            );
+        }
+        // A shell's flag says itself whether anything else is pending.
+        let shell = |state| shell_flagged(sess("a", state), PHONE, "b1");
+        assert!(!flag_blocks(&shell(Done)));
+        assert!(!flag_blocks(&doing(shell(Working), ActivityKind::Idle)));
+        let shell = blocked(shell(Done));
+        assert!(flag_blocks(&doing(shell, ActivityKind::Background)));
+    }
+
+    #[test]
+    fn a_flag_on_a_working_session_gets_no_reminder() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        let up = flagged(working(), PHONE, 1);
+        d.next(&snap(vec![up.clone()]), now);
+        assert!(d.waits().is_empty());
+        d.next(&snap(vec![doing(up, ActivityKind::Background)]), now);
+        assert!(d.waits().is_empty());
+    }
+
+    #[test]
+    fn reminders_start_once_the_flag_blocks() {
+        let t0 = Instant::now();
+        let at = |m: u64| t0 + Duration::from_secs(60 * m);
+        let mut d = watching(t0);
+        let up = |state| flagged(sess("a", state), PHONE, 1);
+        let since = |d: &Detector| -> Vec<(Instant, bool, Option<String>)> {
+            d.waits()
+                .iter()
+                .map(|(w, t)| {
+                    assert_eq!((t.event, w.baseline), (PushEvent::Reminder, false));
+                    (w.since, t.asks, t.what.clone())
+                })
+                .collect()
+        };
+        let phone = Some(PHONE.to_string());
+        d.next(&snap(vec![up(SessionState::Working)]), at(1));
+        d.next(&snap(vec![up(SessionState::Done)]), at(20));
+        d.next(&snap(vec![up(SessionState::Done)]), at(30));
+        assert_eq!(since(&d), [(at(20), false, phone.clone())]);
+        // It asks something too: the question's own wait, beside the flag's.
+        d.next(&snap(vec![blocked(up(SessionState::Blocked))]), at(40));
+        let waits: Vec<_> = since(&d).into_iter().map(|(s, _, w)| (s, w)).collect();
+        assert_eq!(waits, [(at(40), None), (at(20), phone.clone())]);
+        // Answered: the flag's clock starts over, so nothing is overdue at once.
+        d.next(&snap(vec![blocked(up(SessionState::Working))]), at(50));
+        assert_eq!(since(&d), [(at(50), false, phone)]);
+        // Another flag counts from its own start.
+        let other = blocked(flagged(working(), "Add the API key", 2));
+        d.next(&snap(vec![other]), at(60));
+        assert_eq!(since(&d)[0].0, at(60));
+        // At work again: none.
+        let busy = flagged(working(), "Add the API key", 2);
+        d.next(&snap(vec![busy]), at(70));
+        assert!(d.waits().is_empty());
+    }
+
+    #[test]
+    fn a_flag_on_an_automated_session_pushes_nothing() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        let mut auto = blocked(flagged(working(), PHONE, 1));
+        auto.info.automated = Some(Default::default());
+        assert!(d.next(&snap(vec![auto.clone()]), now).is_empty());
+        assert!(d.waits().is_empty(), "no reminders either");
+        // Untagged with the flag still up: no news.
+        auto.info.automated = None;
+        assert!(d.next(&snap(vec![auto]), now).is_empty());
+    }
+
+    #[test]
+    fn a_session_that_already_waits_pushes_no_second_time_for_a_flag() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        let asks = sess("a", SessionState::Blocked);
+        assert_eq!(
+            tells(&d.next(&snap(vec![asks.clone()]), now)),
+            [(None, true)]
+        );
+        assert!(d.late_flags().is_empty());
+        let both = snap(vec![flagged(asks.clone(), PHONE, 1)]);
+        assert!(d.next(&both, now).is_empty());
+        assert_eq!(d.late_flags()[0].what.as_deref(), Some(PHONE));
+        assert!(d.next(&both, now).is_empty());
+        assert!(d.late_flags().is_empty());
+        // Answered while the flag stands: the owner was told.
+        let up = snap(vec![flagged(working(), PHONE, 1)]);
+        assert!(d.next(&up, now).is_empty());
+        // Both at once: one push that tells of both.
+        d.next(&snap(vec![working()]), now);
+        let both = snap(vec![flagged(asks.clone(), PHONE, 2)]);
+        assert_eq!(tells(&d.next(&both, now)), [(Some(PHONE), true)]);
+        // Answered and flagged in one step: it waits no more, so the flag is news.
+        let mut d = watching(now);
+        d.next(&snap(vec![asks]), now);
+        assert_eq!(tells(&d.next(&up, now)), [(Some(PHONE), false)]);
+    }
+
+    #[test]
+    fn a_finish_does_not_replace_a_standing_flag() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        d.next(&snap(vec![flagged(working(), PHONE, 1)]), now);
+        let done = sess("a", SessionState::Done);
+        let up = snap(vec![flagged(done.clone(), PHONE, 1)]);
+        assert!(d.next(&up, now).is_empty());
+        // Settled in the step it finishes in: nothing stands, so it is told.
+        d.next(&snap(vec![flagged(working(), PHONE, 1)]), now);
+        assert_eq!(
+            events(&d.next(&snap(vec![done]), now)),
+            [("a", PushEvent::Finished)]
+        );
     }
 
     #[test]

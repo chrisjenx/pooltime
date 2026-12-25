@@ -287,6 +287,46 @@ async fn a_session_that_blocks_pushes_once_to_registered_devices() {
 }
 
 #[tokio::test]
+async fn a_flag_on_a_working_session_pushes_once_and_never_its_words() {
+    let fake = fake().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sa = service_account(dir.path(), &fake);
+    let f = start(Settings {
+        push: push_cfg(&sa, &fake),
+        ..Settings::default()
+    })
+    .await;
+    f.auth.start_push();
+    let m = f.join(Role::Machine, "mini-1").await;
+    let v = f.join(Role::View, "phone").await;
+    let device = json!({"token": "live-token", "platform": "android"});
+    let r = f
+        .req("POST", "/fleet/v1/push/register", Some(&v), Some(device))
+        .await;
+    assert_eq!(r.status(), 200);
+    let report = machine("mini-1", &["app"], 1);
+    f.report(&m, &report).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let id = "mini-1-s0";
+    f.auth.raise_flag(id, "Plug in your iPhone", false).unwrap();
+    eventually("one push", async || !fake.fcm().is_empty()).await;
+    f.report(&m, &report).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let sent = fake.fcm();
+    assert_eq!(sent.len(), 1);
+    let body = &sent[0].2;
+    let message = &body["message"];
+    assert_eq!(message["notification"]["title"], "pooltime");
+    assert_eq!(message["notification"]["body"], "A session needs you");
+    assert_eq!(
+        message["data"],
+        json!({"event": "needs_input", "session": id, "url": format!("pooltime://session/{id}")})
+    );
+    assert!(!body.to_string().contains("iPhone"));
+}
+
+#[tokio::test]
 async fn push_off_still_stores_tokens_and_serves_android_ids() {
     let f = start(Settings {
         push: PushCfg {

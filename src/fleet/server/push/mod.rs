@@ -1,7 +1,7 @@
-//! Remote push notifications (`[fleet.push]`): when a session starts needing input or finishes,
-//! the fleet server sends a Firebase Cloud Messaging push to every device views registered.
-//! Each owner uses their own Firebase project (`docs/push.md`). Logs carry counts and outcomes
-//! only: never device tokens, access tokens or the service account.
+//! Remote push notifications (`[fleet.push]`): when a session starts needing its owner or finishes,
+//! the fleet server sends a Firebase Cloud Messaging push to every device views registered. Each
+//! owner uses their own Firebase project (`docs/push.md`). Logs carry counts and outcomes only:
+//! never device tokens, access tokens or the service account.
 
 pub mod fcm;
 pub mod gate;
@@ -123,7 +123,7 @@ pub fn load(cfg: &PushCfg) -> anyhow::Result<Fcm> {
 /// interruption level. Session pushes of every kind stack together ([`Notice::group`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Category {
-    /// "Needs you": a session asks a question or waits for approval.
+    /// "Needs you": a session asks a question, waits for approval or has a flag up.
     NeedsInput,
     /// A session still waits some minutes later.
     Reminder,
@@ -306,29 +306,33 @@ fn cut_name(name: &str) -> String {
 
 impl Notice {
     /// The notice for `t`: generic wording unless `include_names`, never transcript text (the
-    /// session's name is the only text of a session it carries). With names the title is the
-    /// session's name and the body what happened, and, when the fleet's sessions span
-    /// `profiles` ≥ 2 profiles, it carries the session's profile label (a subtitle, a group).
+    /// session's name and what its flag says are the only text of a session it carries). With
+    /// names the title is the session's name and the body what happened, and, when the fleet's
+    /// sessions span `profiles` ≥ 2 profiles, it carries the session's profile label (a
+    /// subtitle, a group).
     pub fn of(t: &Transition, include_names: bool, profiles: usize) -> Notice {
         let (title, body, name, profile) = if include_names {
-            let body = match t.event {
-                PushEvent::NeedsInput => "Needs your input",
-                PushEvent::Finished => "Finished",
-                PushEvent::Held => "Needs you",
-                PushEvent::Reminder => "Still needs your input",
+            let body = match (t.event, &t.what) {
+                (PushEvent::NeedsInput, Some(what)) => format!("Needs you: {what}"),
+                (PushEvent::NeedsInput, None) => "Needs your input".into(),
+                (PushEvent::Finished, _) => "Finished".into(),
+                (PushEvent::Held, _) => "Needs you".into(),
+                (PushEvent::Reminder, Some(what)) => format!("Still needs you: {what}"),
+                (PushEvent::Reminder, None) => "Still needs your input".into(),
             };
             let name = cut_name(&t.name);
             let profile = t
                 .profile_label
                 .clone()
                 .filter(|l| profiles >= 2 && !l.trim().is_empty());
-            (name.clone(), body.to_string(), Some(name), profile)
+            (name.clone(), body, Some(name), profile)
         } else {
-            let body = match t.event {
-                PushEvent::NeedsInput => "A session needs your input",
-                PushEvent::Finished => "A session finished",
-                PushEvent::Held => "A session needs you",
-                PushEvent::Reminder => "A session still needs your input",
+            let body = match (t.event, t.what.is_some()) {
+                (PushEvent::NeedsInput, false) => "A session needs your input",
+                (PushEvent::Finished, _) => "A session finished",
+                (PushEvent::Held, _) | (PushEvent::NeedsInput, true) => "A session needs you",
+                (PushEvent::Reminder, true) => "A session still needs you",
+                (PushEvent::Reminder, false) => "A session still needs your input",
             };
             ("pooltime".to_string(), body.to_string(), None, None)
         };
@@ -590,7 +594,7 @@ const CLEAR_TRIES: u32 = 5;
 /// The kind of a session's notification on a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// Needs input or a reminder: removed once the session no longer waits.
+    /// Needs input, a flag or a reminder: removed once the session no longer needs its owner.
     Waiting,
     /// The assistant's held item ("Needs you"): removed once the item closes or the session is
     /// gone, whether or not the session waits for input (a finished session's stall).
@@ -806,14 +810,14 @@ pub fn deferred(transitions: Vec<Transition>, defers: impl Fn(&str) -> bool) -> 
 }
 
 /// What goes now, and what the assistant claims (the generic needs-input pushes of sessions it
-/// may answer), in order.
+/// may answer), in order. A flag's push is never claimed: what it asks for only the owner can do.
 pub fn held_back(
     transitions: Vec<Transition>,
     defers: impl Fn(&str) -> bool,
 ) -> (Vec<Transition>, Vec<Transition>) {
     transitions
         .into_iter()
-        .partition(|t| !(t.event == PushEvent::NeedsInput && defers(&t.session_id)))
+        .partition(|t| !(t.event == PushEvent::NeedsInput && t.asks && defers(&t.session_id)))
 }
 
 /// Generic pushes the assistant held back, by session, until its claim ends. At most this many
@@ -859,12 +863,12 @@ fn stash_put(
     None
 }
 
-/// This tick's transitions, as far as `events` says they go at all: what goes now, and the
-/// sessions whose generic push goes now because the stash had no room (the assistant is told,
-/// so a held item for them does not push again). A generic needs-input push the assistant
-/// claims is stashed; one `events` leaves out is neither stashed nor sent, so a held item is
-/// still the push for it. `stamps` are when it is taken and when the push path last saw the
-/// sessions not waiting (its previous read), in Unix ms.
+/// This tick's transitions, as far as `events` says they go at all: what goes now, and the sessions
+/// whose generic push goes now because the stash had no room (the assistant is told, so a held item
+/// for them does not push again). A generic needs-input push the assistant claims is stashed (a
+/// flag raised in the same step goes now); one `events` leaves out is neither stashed nor sent, so
+/// a held item is still the push for it. `stamps` are when it is taken and when the push path last
+/// saw the sessions not waiting (its previous read), in Unix ms.
 fn intake(
     all: Vec<Transition>,
     events: &[PushEvent],
@@ -880,9 +884,15 @@ fn intake(
     let (mut go, claimed) = held_back(wanted, defers);
     let mut crowded = Vec::new();
     for t in claimed {
-        if let Some(t) = stash_put(stash, t, stamps, now) {
+        let question = Transition {
+            what: None,
+            ..t.clone()
+        };
+        if stash_put(stash, question, stamps, now).is_some() {
             crowded.push(t.session_id.clone());
             go.push(t);
+        } else if t.what.is_some() {
+            go.push(Transition { asks: false, ..t });
         }
     }
     (go, crowded)
@@ -944,7 +954,8 @@ struct Claimed {
 /// so there is nothing to remind of. Once the claim ends (the held or late generic push is what
 /// tells the owner), its reminders count from then, not from when the wait began, so the first
 /// one never lands right after that push. `memo` keeps, per session, the wait it last saw
-/// claimed; it is cleared when that wait ends.
+/// claimed; it is cleared when that wait ends. A flag's wait is the owner's, claim or not; it
+/// gives way to a question's of the same session, so each session is reminded of once.
 fn unclaimed_waits(
     waits: &[(Wait, Transition)],
     claimed: impl Fn(&str) -> bool,
@@ -953,6 +964,14 @@ fn unclaimed_waits(
 ) -> Vec<(Wait, Transition)> {
     let mut out = Vec::new();
     for (w, t) in waits {
+        if t.what.is_some() {
+            // The question's, if any, is right before it ([`Detector::waits`]).
+            let asked = |(q, _): &(Wait, Transition)| q.session_id == w.session_id;
+            if !out.last().is_some_and(asked) {
+                out.push((w.clone(), t.clone()));
+            }
+            continue;
+        }
         if claimed(&w.session_id) {
             memo.insert(
                 w.session_id.clone(),
@@ -1022,7 +1041,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                 if let Some(a) = state.assistant.as_ref() {
                     let now_going = transitions
                         .iter()
-                        .filter(|t| t.event == PushEvent::NeedsInput)
+                        .filter(|t| t.event == PushEvent::NeedsInput && t.asks)
                         .map(|t| &t.session_id);
                     for id in crowded.iter().chain(now_going) {
                         a.note_pushed(id);
@@ -1041,11 +1060,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                 // The presence gate: while the owner is at a view nothing goes, and what still
                 // matters goes once they have been away `idle_after`.
                 let active = state.presence.active(now, cfg.idle_after);
-                let waiting: HashSet<&str> = detector
-                    .waits()
-                    .iter()
-                    .map(|(w, _)| w.session_id.as_str())
-                    .collect();
+                let needs = Needs::of(&snap);
                 {
                     let mut sender = sender.lock().await;
                     let Sender {
@@ -1053,10 +1068,15 @@ pub fn spawn(state: &Arc<FleetState>) {
                         dispatcher,
                         held,
                     } = &mut *sender;
-                    if active {
-                        transitions.retain(|t| {
-                            held.hold(t.clone(), now).is_some() // full: it goes now
-                        });
+                    // A flag's goes through `held` either way: it is not to be lost to a limit.
+                    transitions.retain(|t| {
+                        let hold = active || t.what.is_some();
+                        !hold || held.hold(t.clone(), now).is_some() // full: it goes now
+                    });
+                    if cfg.events.contains(&PushEvent::NeedsInput) {
+                        for t in detector.late_flags() {
+                            held.join(t);
+                        }
                     }
                     if !transitions.is_empty() {
                         let tally = deliver(
@@ -1097,7 +1117,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                         }
                         let due = held.release(
                             now,
-                            |t| still_waits(t, &waiting, &live, item_open),
+                            |t, behind| still_waits(t, behind, &needs, &live, item_open),
                             |id| finished_now(&snap, id),
                             seen,
                         );
@@ -1126,13 +1146,13 @@ pub fn spawn(state: &Arc<FleetState>) {
                                 dropped = tally.dropped,
                                 failed = tally.failed,
                                 skipped = tally.skipped,
-                                "fleet push: caught up after the owner left"
+                                "fleet push: sent what was held"
                             );
                         }
                     }
                     // Remove from the phones what no longer matters: a wait that ended, a held
-                    // item that closed, a session that is gone, and the finishes once the owner
-                    // is at a view.
+                    // item that closed (with no flag up: it took the place of that push), a
+                    // session that is gone, and the finishes once the owner is at a view.
                     let known = |id: &str| {
                         live.contains(id)
                             || snap
@@ -1141,10 +1161,10 @@ pub fn spawn(state: &Arc<FleetState>) {
                                 .any(|s| s.info.session_id == id)
                     };
                     let gone = dispatcher.stale(
-                        |id| waiting.contains(id),
+                        |id| needs.owner.contains(id),
                         |id| live.contains(id),
                         known,
-                        item_open,
+                        |id| item_open(id) || needs.flags.contains_key(id),
                     );
                     if active && !was_active {
                         dispatcher.owe_finished(clear_devices(&state.auth));
@@ -1163,9 +1183,9 @@ pub fn spawn(state: &Arc<FleetState>) {
                     }
                 }
                 was_active = active;
-                // Reminders follow `needs_input`: without it there is nothing to remind of.
-                // None for a session the assistant is handling (its owner was not told yet),
-                // nor while the owner is at a view.
+                // Reminders follow the `needs_input` event: without it there is nothing to
+                // remind of. None for a question the assistant is handling (its owner was not
+                // told yet), nor while the owner is at a view.
                 let waits = quiet_reminders(
                     active,
                     unclaimed_waits(
@@ -1246,6 +1266,8 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
         name: name.to_string(),
         event: PushEvent::Held,
         profile_label,
+        what: None,
+        asks: false,
     };
     let mut sender = sender.lock().await;
     let Sender {
@@ -1480,30 +1502,78 @@ fn open_item(state: &FleetState, id: &str) -> bool {
         .is_some_and(|a| a.has_open_item(id))
 }
 
+/// What the sessions of a snapshot need their owner for, but for automated ones, which never
+/// notify.
+#[derive(Default)]
+struct Needs<'a> {
+    /// The live sessions that wait for input.
+    input: HashSet<&'a str>,
+    /// Those that need their owner at all ([`watch::needs_owner`]).
+    owner: HashSet<&'a str>,
+    /// What each flag says, by session: offline ones too.
+    flags: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> Needs<'a> {
+    fn of(snap: &'a Snapshot) -> Needs<'a> {
+        let mut needs = Needs::default();
+        for s in snap.sessions.iter().chain(&snap.offline_sessions) {
+            if s.info.automated.is_some() {
+                continue;
+            }
+            if let Some(f) = &s.info.needs_you {
+                needs.flags.insert(&s.info.session_id, &f.what);
+            }
+        }
+        for s in &snap.sessions {
+            if s.info.automated.is_some() || !watch::needs_owner(s) {
+                continue;
+            }
+            needs.owner.insert(&s.info.session_id);
+            if watch::needs_input(s) {
+                needs.input.insert(&s.info.session_id);
+            }
+        }
+        needs
+    }
+}
+
 /// Whether held wait `t` still waits on the owner: a held item while the assistant's item is
 /// open (its session may have finished: a stall), a needs-input while its session waits. A
 /// session that is offline or missing from the snapshot (its machine may come back) is unknown.
+/// One that also tells of a flag goes on as the flag's push when only that still stands, and
+/// tells of the flag no more once it is settled; it tells of the one `behind` it if that shows.
 fn still_waits(
-    t: &Transition,
-    waiting: &HashSet<&str>,
+    t: &mut Transition,
+    behind: Option<&str>,
+    needs: &Needs<'_>,
     live: &HashSet<&str>,
     item_open: impl Fn(&str) -> bool,
 ) -> Still {
     let id = t.session_id.as_str();
-    if t.event == PushEvent::Held {
-        return if item_open(id) {
-            Still::Waits
-        } else {
+    let item = t.event == PushEvent::Held;
+    if item && item_open(id) {
+        return Still::Waits;
+    }
+    if !live.contains(id) {
+        return if item && t.what.is_none() {
             Still::Done
+        } else {
+            Still::Unknown
         };
     }
-    if waiting.contains(id) {
-        Still::Waits
-    } else if live.contains(id) {
-        Still::Done
-    } else {
-        Still::Unknown
+    let flag = needs.flags.get(id).copied();
+    if t.what.as_deref() != flag {
+        t.what = behind.filter(|b| Some(*b) == flag).map(str::to_owned);
     }
+    if !item && needs.input.contains(id) {
+        return Still::Waits;
+    }
+    if t.what.is_none() {
+        return Still::Done;
+    }
+    t.event = PushEvent::NeedsInput;
+    Still::Waits
 }
 
 /// The devices whose app takes clears.
@@ -1777,6 +1847,8 @@ mod tests {
             name: name.into(),
             event,
             profile_label: None,
+            what: None,
+            asks: event == PushEvent::NeedsInput,
         }
     }
 
@@ -2970,7 +3042,7 @@ mod tests {
         for id in ids {
             assert!(held.hold(needs(id), now).is_none());
         }
-        let due = held.release(now, |_| Still::Waits, |_| false, |_| false);
+        let due = held.release(now, |_, _| Still::Waits, |_| false, |_| false);
         let mut reminders = Reminders::default();
         catch_up(
             &state.auth,
@@ -3412,14 +3484,17 @@ mod tests {
 
     #[test]
     fn a_held_wait_still_waits_by_its_kind() {
-        let waiting: HashSet<&str> = ["waits"].into();
+        let needs = Needs {
+            input: ["waits"].into(),
+            ..Needs::default()
+        };
         let live: HashSet<&str> = ["waits", "answered", "done"].into();
         let of = |id: &str, event| Transition {
             session_id: id.into(),
             ..transition(event, "fix-login")
         };
         let open = |id: &str| id == "done" || id == "away";
-        let still = |id, event| still_waits(&of(id, event), &waiting, &live, open);
+        let still = |id, event| still_waits(&mut of(id, event), None, &needs, &live, open);
         assert_eq!(still("waits", PushEvent::NeedsInput), Still::Waits);
         assert_eq!(still("answered", PushEvent::NeedsInput), Still::Done);
         // Offline or missing: nobody knows yet.
@@ -3428,6 +3503,54 @@ mod tests {
         assert_eq!(still("done", PushEvent::Held), Still::Waits);
         assert_eq!(still("away", PushEvent::Held), Still::Waits);
         assert_eq!(still("waits", PushEvent::Held), Still::Done);
+    }
+
+    #[test]
+    fn a_held_push_tells_of_the_flag_that_still_stands() {
+        use PushEvent::{Held, NeedsInput};
+        let needs = Needs {
+            input: ["asks", "both"].into(),
+            flags: [("both", PLUG), ("flag", PLUG), ("away", PLUG)].into(),
+            ..Needs::default()
+        };
+        let live: HashSet<&str> = ["asks", "both", "flag", "none"].into();
+        // The verdict on a held push of `event` that tells of flag `what`, and what it is then.
+        let after = |id: &str, event, what: Option<&str>| {
+            let mut t = Transition {
+                session_id: id.into(),
+                what: what.map(str::to_owned),
+                ..transition(event, "fix-login")
+            };
+            let still = still_waits(&mut t, None, &needs, &live, |_| false);
+            (still, t.event, t.what)
+        };
+        let plug = Some(PLUG.to_string());
+        assert_eq!(
+            after("flag", NeedsInput, Some(PLUG)),
+            (Still::Waits, NeedsInput, plug.clone())
+        );
+        assert_eq!(
+            after("both", NeedsInput, Some(PLUG)),
+            (Still::Waits, NeedsInput, plug.clone())
+        );
+        // Settled, or another flag took its place (which had its own push).
+        assert_eq!(after("none", NeedsInput, Some(PLUG)).0, Still::Done);
+        assert_eq!(after("flag", NeedsInput, Some(KEY)).0, Still::Done);
+        // Settled while the question stands: only the question is left.
+        assert_eq!(
+            after("asks", NeedsInput, Some(PLUG)),
+            (Still::Waits, NeedsInput, None)
+        );
+        // Answered, and the flag that stands had its push before: nothing is left to tell.
+        assert_eq!(after("flag", NeedsInput, None).0, Still::Done);
+        // The assistant's item closed, the flag it came on top of still stands.
+        assert_eq!(
+            after("flag", Held, Some(PLUG)),
+            (Still::Waits, NeedsInput, plug)
+        );
+        assert_eq!(after("flag", Held, None).0, Still::Done);
+        // Its machine is away: it goes once that is back.
+        assert_eq!(after("away", NeedsInput, Some(PLUG)).0, Still::Unknown);
     }
 
     #[tokio::test]
@@ -3594,5 +3717,351 @@ mod tests {
         assert!(dispatcher.shown.is_empty());
         assert!(dispatcher.owed_finished.is_empty());
         assert!(dispatcher.clear_failures.is_empty());
+    }
+
+    const PLUG: &str = "Plug in your iPhone";
+    const KEY: &str = "Add the API key";
+
+    /// A fleet with one phone that draws and takes clears, a 2 s cool-off and "s0" at work, its
+    /// push loop past the baseline.
+    async fn flag_fleet(
+        dir: &std::path::Path,
+        fake: &fake::FakeFcm,
+        assistant: bool,
+    ) -> Arc<FleetState> {
+        let prefs = PushPrefs {
+            draws: true,
+            clears: true,
+            ..PushPrefs::default()
+        };
+        let state = fleet_with(dir, fake, assistant, Some(prefs), |p| {
+            p.idle_after = Duration::from_secs(2);
+            p.include_names = true;
+        });
+        s0(&state, SessionState::Working);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        state
+    }
+
+    fn s0(state: &FleetState, s: SessionState) {
+        report(state, vec![info("s0", s, "claude-work", "Work")]);
+    }
+
+    /// Longer than the push loop takes to act on a change.
+    async fn a_tick() {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+
+    /// The body of each push so far; `clear` for a session's clear. Those of the finished, which
+    /// go whenever the owner comes to a view, are left out.
+    fn bodies(fake: &fake::FakeFcm) -> Vec<String> {
+        fake.messages()
+            .iter()
+            .filter(|m| m["data"]["scope"] != "finished")
+            .map(|m| m["data"]["body"].as_str().unwrap_or("clear").to_string())
+            .collect()
+    }
+
+    /// Waits until there are `n` [`bodies`].
+    async fn told(fake: &fake::FakeFcm, n: usize) {
+        for _ in 0..1000 {
+            if bodies(fake).len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected {n}, got {:?}", bodies(fake));
+    }
+
+    #[tokio::test]
+    async fn each_flag_goes_at_once_within_the_interval_too() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 1).await;
+        assert_eq!(
+            fake.events(),
+            [("needs_input".to_string(), "s0".to_string())]
+        );
+        // `min_interval` is a minute: a flag lost to it would never be told, as a working
+        // session gets no reminders.
+        state.raise_flag("s0", KEY, false).unwrap();
+        told(&fake, 2).await;
+        // Nor does a flag's push take the place of a question's.
+        s0(&state, SessionState::Blocked);
+        told(&fake, 3).await;
+        a_tick().await;
+        assert_eq!(
+            bodies(&fake),
+            [
+                "Needs you: Plug in your iPhone",
+                "Needs you: Add the API key",
+                "Needs your input"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flag_past_the_cap_goes_later() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        let full = |state: &Arc<FleetState>| {
+            let state = state.clone();
+            async move {
+                let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+                while sender.limiter.allow_catch_up("live-token", Instant::now()) {}
+            }
+        };
+        full(&state).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        a_tick().await;
+        assert!(fake.messages().is_empty());
+        state
+            .push
+            .sender
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await
+            .limiter
+            .forget("live-token");
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone"]);
+    }
+
+    #[tokio::test]
+    async fn a_flag_raised_at_a_view_goes_after_idle_after() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        state.raise_flag("s0", PLUG, false).unwrap();
+        a_tick().await;
+        assert!(bodies(&fake).is_empty(), "held: {:?}", bodies(&fake));
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone"]);
+        // Settled while still at the view: nothing goes.
+        state.settle_flag("s0").unwrap();
+        told(&fake, 2).await;
+        typing(&state);
+        state.raise_flag("s0", KEY, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        state.settle_flag("s0").unwrap();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(bodies(&fake).len(), 2, "{:?}", bodies(&fake));
+    }
+
+    #[tokio::test]
+    async fn a_flag_outlives_a_question_answered_at_the_view() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        s0(&state, SessionState::Blocked);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        // The question's push is held, so nobody was told of the wait this flag joins.
+        state.raise_flag("s0", PLUG, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        s0(&state, SessionState::Working);
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone"]);
+        // Told now. Another question, answered at the view, does not repeat it.
+        typing(&state);
+        s0(&state, SessionState::Blocked);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        s0(&state, SessionState::Working);
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(bodies(&fake).len(), 1, "{:?}", bodies(&fake));
+    }
+
+    #[tokio::test]
+    async fn a_shell_s_flag_nobody_was_told_of_goes_once_the_agent_s_is_settled() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        let mut s = info("s0", SessionState::Working, "claude-work", "Work");
+        s.shell_waits = vec![crate::fleet::proto::ShellWait {
+            shell_id: "b1".into(),
+            what: "Review the mock".into(),
+            ..Default::default()
+        }];
+        report(&state, vec![s]);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        state.settle_flag("s0").unwrap();
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Review the mock"]);
+    }
+
+    #[tokio::test]
+    async fn a_settled_flag_clears_the_phone() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(fake.messages().len(), 1, "it stays while the flag stands");
+        state.settle_flag("s0").unwrap();
+        told(&fake, 2).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone", "clear"]);
+    }
+
+    #[tokio::test]
+    async fn an_answered_question_leaves_the_flag_s_notification() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        s0(&state, SessionState::Blocked);
+        told(&fake, 1).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        a_tick().await;
+        s0(&state, SessionState::Working);
+        a_tick().await;
+        s0(&state, SessionState::Done);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs your input"], "no clear, no repeat");
+        state.settle_flag("s0").unwrap();
+        told(&fake, 2).await;
+        assert_eq!(bodies(&fake)[1], "clear");
+    }
+
+    #[tokio::test]
+    async fn a_closed_item_leaves_the_flag_s_notification() {
+        use crate::fleet::server::assistant::store::{tests::held as an_item, Resolution};
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, true).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 1).await;
+        assert_eq!(
+            state.assistant.as_ref().unwrap().push_claim("s0"),
+            None,
+            "no question was pushed"
+        );
+        let store = state.assistant.as_ref().unwrap().store();
+        let id = store.insert_item(&an_item("s0", "fp")).unwrap();
+        held(&state, "s0", "fix-login").await;
+        told(&fake, 2).await;
+        store.resolve(id, Resolution::Answered, 1).unwrap();
+        state.bump();
+        a_tick().await;
+        assert_eq!(
+            bodies(&fake),
+            ["Needs you: Plug in your iPhone", "Needs you"]
+        );
+        state.settle_flag("s0").unwrap();
+        told(&fake, 3).await;
+        assert_eq!(bodies(&fake)[2], "clear");
+    }
+
+    #[test]
+    fn what_shows_only_with_include_names() {
+        for (event, named, generic) in [
+            (
+                PushEvent::NeedsInput,
+                "Needs you: Plug in your iPhone",
+                "A session needs you",
+            ),
+            (
+                PushEvent::Reminder,
+                "Still needs you: Plug in your iPhone",
+                "A session still needs you",
+            ),
+        ] {
+            let t = Transition {
+                what: Some(PLUG.into()),
+                ..labelled(event, "fix-login", "Work")
+            };
+            let n = Notice::of(&t, true, 2);
+            assert_eq!((n.title.as_str(), n.body.as_str()), ("fix-login", named));
+            assert_eq!(n.event, event.as_str(), "old apps know the event");
+            let n = Notice::of(&t, false, 2);
+            assert_eq!((n.title.as_str(), n.body.as_str()), ("pooltime", generic));
+            for device in [legacy("t"), current("t"), drawing("t"), iphone("t")] {
+                let m = n.message(&device).to_string();
+                assert!(!m.contains("iPhone"), "{m}");
+            }
+        }
+        let t = Transition {
+            what: Some(PLUG.into()),
+            ..transition(PushEvent::NeedsInput, "fix-login")
+        };
+        assert_eq!(
+            Notice::of(&t, true, 1).classic_body(),
+            "fix-login needs you: Plug in your iPhone"
+        );
+    }
+
+    #[test]
+    fn a_flag_bypasses_the_assistant_s_claim() {
+        let now = Instant::now();
+        let events = [PushEvent::NeedsInput];
+        let t = |id: &str, what: Option<&str>, asks| Transition {
+            session_id: id.into(),
+            what: what.map(str::to_owned),
+            asks,
+            ..transition(PushEvent::NeedsInput, "fix-login")
+        };
+        let mut stash = HashMap::new();
+        // A flag alone, and one raised in the step that asks: the question waits for the
+        // assistant, the flag goes, and says nothing of the question.
+        let all = vec![t("flag", Some(PLUG), false), t("both", Some(PLUG), true)];
+        let (go, crowded) = intake(all.clone(), &events, |_| true, &mut stash, (2, 0), now);
+        assert_eq!(
+            go,
+            [t("flag", Some(PLUG), false), t("both", Some(PLUG), false)]
+        );
+        assert!(crowded.is_empty());
+        assert_eq!(stash.len(), 1);
+        assert_eq!(stash["both"].transition, t("both", None, true));
+        // Not claimed: one push tells of both.
+        let (go, _) = intake(all.clone(), &events, |_| false, &mut stash, (2, 0), now);
+        assert_eq!(go, all);
+        // Nor does a full stash make it two.
+        let mut stash = HashMap::new();
+        for i in 0..STASH_MAX {
+            stash_put(&mut stash, t(&format!("s{i}"), None, true), (1, 0), now);
+        }
+        let (go, crowded) = intake(all.clone(), &events, |_| true, &mut stash, (2, 0), now);
+        assert_eq!(go, all);
+        assert_eq!(crowded, ["both"]);
+    }
+
+    #[test]
+    fn a_claimed_question_leaves_the_flag_s_reminders() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let w = |since, what: Option<&str>| {
+            (
+                Wait {
+                    session_id: "s0".into(),
+                    since,
+                    baseline: false,
+                },
+                Transition {
+                    session_id: "s0".into(),
+                    what: what.map(str::to_owned),
+                    ..transition(PushEvent::Reminder, "fix-login")
+                },
+            )
+        };
+        let waits = [w(at(60), None), w(at(10), Some(PLUG))];
+        let mut memo = HashMap::new();
+        let out = unclaimed_waits(&waits, |_| true, &mut memo, at(90));
+        assert_eq!(out, [w(at(10), Some(PLUG))]);
+        // Not claimed: one wait per session, the question's.
+        let out = unclaimed_waits(&waits, |_| false, &mut memo, at(91));
+        assert_eq!(out, [w(at(90), None)]);
     }
 }

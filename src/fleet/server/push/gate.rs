@@ -1,6 +1,8 @@
 //! Pushes held while the owner is at a pooltime view ([`super::presence`]), and what of them is
 //! still worth sending once they have been away for `idle_after`: each session that still needs
 //! input (never dropped, only delayed), and each finish or move nobody saw at a view since.
+//! A flag's push goes through here even when they are away, so that one past a device's limit
+//! is sent later: a session that works on gets no reminder to make up for it.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -15,7 +17,12 @@ pub const HELD_MAX: usize = 256;
 /// One held push of a session.
 #[derive(Clone, Debug)]
 struct Item {
+    /// Its `what` is a flag the owner has not been told of, also when a question or an
+    /// assistant item came on top of it.
     transition: Transition,
+    /// The flag the owner had not been told of when another took its place in `transition`: it
+    /// may show again once that one is settled (a shell's, behind the agent's).
+    behind: Option<String>,
     /// When it happened: a view's input after this means the owner saw it.
     at: Instant,
     /// The devices it has reached in a catch-up that the cap cut short.
@@ -64,7 +71,7 @@ fn waits(event: PushEvent) -> bool {
 
 impl Held {
     /// Hold `t`, or give it back when the store is full (it is then sent at once).
-    pub fn hold(&mut self, t: Transition, now: Instant) -> Option<Transition> {
+    pub fn hold(&mut self, mut t: Transition, now: Instant) -> Option<Transition> {
         if self.len() >= HELD_MAX && !self.items.contains_key(&t.session_id) {
             return Some(t);
         }
@@ -76,16 +83,38 @@ impl Held {
         {
             self.moves.remove(&t.session_id);
         }
+        let mut behind = None;
+        if let Some(old) = self.items.remove(&t.session_id) {
+            if t.what.is_some() {
+                behind = old.transition.what;
+            } else if waits(t.event) {
+                t.what = old.transition.what;
+                behind = old.behind;
+            }
+        }
         self.items.insert(
             t.session_id.clone(),
             Item {
                 transition: t,
+                behind,
                 at: now,
                 reached: HashSet::new(),
                 unknown_since: None,
             },
         );
         None
+    }
+
+    /// The flag `t` was raised on a session that already waited: when the push of that wait is
+    /// still held, it tells of the flag too.
+    pub fn join(&mut self, t: &Transition) {
+        if let Some(i) = self
+            .items
+            .get_mut(&t.session_id)
+            .filter(|i| waits(i.transition.event))
+        {
+            i.behind = std::mem::replace(&mut i.transition.what, t.what.clone());
+        }
     }
 
     /// Hold the move push `n` (it has a session), or give it back when the store is full.
@@ -116,16 +145,17 @@ impl Held {
         self.len() == 0
     }
 
-    /// The held pushes still worth sending now that the owner is away, in the order they
-    /// happened; what is no longer is forgotten. A wait (needs input, held item) goes while
-    /// `still` says it [`Still::Waits`], is kept unsent while that is [`Still::Unknown`] (for at
-    /// most [`FORGET_AFTER`]); a finish while its session `still_finished` (it did not start a
-    /// new turn) and no view saw input after it (`seen_after`). What it returns stays held until
-    /// [`Held::sent`] (a catch-up the cap cut short is retried).
+    /// The held pushes still worth sending now that the owner is away, in the order they happened;
+    /// what is no longer is forgotten. A wait (needs input, held item) goes while `still` (given
+    /// the flag `behind` its own; it may bring the push up to date) says it [`Still::Waits`], is
+    /// kept unsent while that is [`Still::Unknown`] (for at most [`FORGET_AFTER`]); a finish while
+    /// its session `still_finished` (it did not start a new turn) and no view saw input after it
+    /// (`seen_after`). What it returns stays held until [`Held::sent`] (a catch-up the cap cut
+    /// short is retried).
     pub fn release(
         &mut self,
         now: Instant,
-        still: impl Fn(&Transition) -> Still,
+        still: impl Fn(&mut Transition, Option<&str>) -> Still,
         still_finished: impl Fn(&str) -> bool,
         seen_after: impl Fn(Instant) -> bool,
     ) -> Vec<Transition> {
@@ -133,7 +163,7 @@ impl Held {
             if !waits(item.transition.event) {
                 return still_finished(id) && !seen_after(item.at);
             }
-            match still(&item.transition) {
+            match still(&mut item.transition, item.behind.as_deref()) {
                 Still::Waits => {
                     item.unknown_since = None;
                     true
@@ -204,14 +234,16 @@ mod tests {
             name: "fix-login".into(),
             event,
             profile_label: None,
+            what: None,
+            asks: event == PushEvent::NeedsInput,
         }
     }
 
-    fn yes(_: &Transition) -> Still {
+    fn yes(_: &mut Transition, _: Option<&str>) -> Still {
         Still::Waits
     }
 
-    fn done(_: &Transition) -> Still {
+    fn done(_: &mut Transition, _: Option<&str>) -> Still {
         Still::Done
     }
 
@@ -256,7 +288,7 @@ mod tests {
         // Input after them does not matter: a wait is sent while it waits.
         let due = h.release(
             t0,
-            |t| {
+            |t, _| {
                 if t.session_id == "answered" {
                     Still::Done
                 } else {
@@ -308,6 +340,37 @@ mod tests {
         // `sent` for an older event leaves a newer one held.
         h.sent("s1", PushEvent::NeedsInput);
         assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn a_held_flag_is_kept_by_what_comes_on_top_of_it() {
+        let flag = |id: &str, what: &str| Transition {
+            what: Some(what.into()),
+            asks: false,
+            ..t(id, PushEvent::NeedsInput)
+        };
+        let t0 = Instant::now();
+        let what = |h: &mut Held| -> Option<String> {
+            let due = h.release(t0, yes, |_| true, |_| false);
+            assert_eq!(due.len(), 1);
+            due[0].what.clone()
+        };
+        for event in [PushEvent::NeedsInput, PushEvent::Held] {
+            let mut h = Held::default();
+            h.hold(flag("s1", "Plug in your iPhone"), t0);
+            h.hold(t("s1", event), t0);
+            assert_eq!(what(&mut h).as_deref(), Some("Plug in your iPhone"));
+            // A later flag takes its place.
+            h.join(&flag("s1", "Add the API key"));
+            assert_eq!(what(&mut h).as_deref(), Some("Add the API key"));
+        }
+        // A finish tells of no flag, and with nothing held there is nothing to join.
+        let mut h = Held::default();
+        h.hold(flag("s1", "Plug in your iPhone"), t0);
+        h.hold(t("s1", PushEvent::Finished), t0);
+        h.join(&flag("s1", "Add the API key"));
+        h.join(&flag("s2", "Add the API key"));
+        assert_eq!(what(&mut h), None);
     }
 
     #[test]
@@ -373,7 +436,7 @@ mod tests {
         let mut h = Held::default();
         let t0 = Instant::now();
         h.hold(t("s1", PushEvent::NeedsInput), t0);
-        let unknown = |_: &Transition| Still::Unknown;
+        let unknown = |_: &mut Transition, _: Option<&str>| Still::Unknown;
         // Its machine is offline at the first idle tick: kept, not sent.
         assert!(h.release(t0, unknown, |_| false, |_| false).is_empty());
         assert_eq!(h.len(), 1);
