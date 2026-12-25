@@ -3000,14 +3000,22 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   question that was not read, there is no pick.
 - `↑` `↓` move the pointer and at the ends leave the decision; `1`-`9` pick; none of them ever sends. `tab` goes back to the
   assistant's pick, `esc` to how the decision opened. The words you wrote stay.
+- **`enter` sends only what you saw.** When the question, an option or what it says, their order, the pick, or whether an
+  answer lasts changed since the decision was in front of you, the first `enter` says `what it asks changed: look again`
+  and sends nothing; so does `y` at `Send anyway?`. In a window too small for the question and the row that says what
+  `enter` does, it sends nothing either, and says so.
 - **Your own words** go on the last row, `Type something else`: its number, or `space` with nothing picked, writes there.
-  `space` on an option adds a note to it (`Note: …`), and `backspace` at its start makes it your own answer. Other
-  letters are commands, never an answer.
+  `space` on an option adds a note to it (`Note: …`), and `backspace` at its start makes it your own answer. Picking an
+  option after you wrote your own words makes them its note, as in Claude Code. `r` is `space`. Other letters are
+  commands, never an answer.
+- **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
+  `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
+  words: yours stay here.
 - **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You unticked 1 and added 3.`).
 - **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
   question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every answer with why,
   and which are yours. `enter` sends them all from any tab once each question has one. Without
-  [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as one message, and `Submit` says so.
+  [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as one message, and every tab `enter` sends from says so.
 - `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
 
 **A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,
@@ -3099,7 +3107,8 @@ Where the judge marked the decision with a risk (deletes data, spends money, goe
 deploy, secrets, a physical step), the line always says so, whatever you ticked: `this decision is marked "deletes
 data"`, or beside other acts `merges #12 · marked "deletes data"`. It goes without only where the decision asks one
 thing, and the answer is named as doing that same act and no more (`deletes "Old backups"`). "Keep them" has it too: the line never says that something will not happen, as a
-"No" may be what lets it. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
+"No" may be what lets it. Where a question has an answer that lasts and the act has no name here, it says `does something
+that lasts` for the assistant's pick and `may do something that lasts` for another. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
 Where there is little room a mark is `deletes data?`. Words you type yourself have none. With nothing ticked, nothing marks
 a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
 answers are longer than the screen, on the page and on the card.
@@ -3151,7 +3160,7 @@ An answer is never dropped quietly:
   `sends "Merge it" to whatever it asks now` where the view doesn't know it. Only where the same question is
   still open does it say what the answer does (`merges #12`), and `It asks now: "Merge #12 now?"` under it.
 - One the server took but never answered for reads `not confirmed: no answer from the fleet server`,
-  and the view asks the server what became of it. A profile that keeps no text has no words to compare,
+  and the view asks the server what became of it. Its dialog says `it may have arrived: o opens the session`: look there before you send it again. A profile that keeps no text has no words to compare,
   so there it stays "not confirmed", and the view stops asking.
 - A held answer whose item was resolved or changed meanwhile is not sent: it comes back the same way.
 - An answer to a session that is moving to another machine waits for the move, or goes at once when
