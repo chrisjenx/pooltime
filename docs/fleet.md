@@ -2485,18 +2485,28 @@ and a push of its own. What ends one:
 | What happens | When its item closes |
 |---|---|
 | you write in the session, from anywhere | at the next look (from a view: at once) |
-| you answer or turn down a dialog that asks the same | when the dialog goes |
+| you answer a dialog that asks the same | when the dialog goes. Turned down, cancelled or left until it timed out, that is no answer: the question in the text is listed again, without a second push |
 | the session puts a newer question to you in its text | at the next look, which lists that one |
-| it stops on other words (finished, or asleep until a wake-up) | after one more read, which is told the question: it closes unless the judge says that it still waits for you. At `watch`, and when that read fails twice, it closes without one |
+| it stops on other words (finished, or asleep until a wake-up) | after one more read, which is told the question, and only when the judge says that it is settled. When nobody can say (that read fails twice, the judge doesn't say, or the machine's pooltime is too old to be asked) it stays, marked `unread`. At `watch` nothing is read and it stays |
+| the session fails, is stopped or is removed | at the next look |
 | it only talks on while it works | not; it is looked at again when it stops |
 | a dialog about something else opens | not; it waits beside the dialog's item |
 
-At most three such reads are made for one question that keeps standing. A question in a dialog goes as
-soon as the dialog does.
+After three such reads of one question that keeps standing, it is read again once an hour at most, and
+only when the session has stopped on something new since.
+
+A dialog is known by its call, so the next one is another item, also in the very same words. The item
+of a question in the text becomes the dialog's (its words, options and ready-made answers) only when
+the dialog asks that one question and nothing else: in the same words but for case, spaces,
+punctuation and markdown, or with the whole of the shorter question in the longer one, where that has
+at least four telling words. In doubt they are two items. A dialog goes as soon as it is over, and
+answering one does not hold back what the session asks next.
 
 An answer from an item goes only to the question it is for: when the session has said something else
 since it was last looked at, or asks something newer, the answer is refused ("moved on") unless you
-force it.
+force it. With a dialog open, that is any answer but one to that dialog's own item. The session's
+machine looks once more right before it hands the words over, each time it tries, and refuses the same
+way when another dialog is open by then; one with an older pooltime does not.
 
 **A finished session that asks you something** is a question like any other, whatever its form: a
 question in the last paragraph of its last message, also with a sentence after it ("Are these screens
@@ -2527,10 +2537,15 @@ there before anything was read:
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
   cut at its start, never the question); `dialog`: each question of an `AskUserQuestion` call with
-  `header`, `question`, `multi_select` and `options` (`label`, `description`, `preview`). The lists have
-  only the short parts (`short: true`: no `text`, descriptions or previews); `…/items/{id}` has it all.
+  `header`, `question`, `multi_select` and `options` (`label`, `description`, `preview`), 2 KB at most
+  each, 8 questions and 8 options at most (`more`: how many are left out). The lists have
+  only the short parts (`short: true`: no `text`, descriptions or previews, and 200 characters of each
+  question, header and label); `…/items/{id}` has it all. A label is sent as it stands: one with
+  `cut: true` goes on, so never send that (a dialog with a label over 200 characters has no
+  ready-made answers either).
 - `unread`: `{"why", "next_at", "final"}` while no judge has read it (and nothing at `watch`, where
-  none does). `next_at` (Unix ms) is left out where the time is not known; `final` means it is not
+  none does). On an item with a verdict it says that nobody could tell whether its question still
+  stands after the session stopped on other words; the item keeps its own `reason` and brief. `next_at` (Unix ms) is left out where the time is not known; `final` means it is not
   tried again. `failures` counts failed reads, when there were any.
 
 | `why` | What it is | Read again |
@@ -2550,7 +2565,11 @@ offline shows once that is back. The item's `reason` says the same in words ("co
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
 `server_capabilities`). An item is answered once: a repeated request is refused with `409` and sends
-nothing. With a dialog open, `text` becomes the answer to its first question, whatever it says, and the
+nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open. A `502` with
+`code: "queued"` ("the reply is queued ...") means that the session's machine has the words and could
+not start the session: they go when it next starts, and the item is answered (`queued: true`), so do not
+send them again. Moving such a session does not take the waiting words along unless it is asked to wrap up
+first. With a dialog open, `text` becomes the answer to its first question, whatever it says, and the
 dialog closes with the others unanswered. So for one question send the option's label, several labels
 with `, ` between them, your own words, or both in one text; for several questions send one text with a
 line to each (`Header: answer`).
