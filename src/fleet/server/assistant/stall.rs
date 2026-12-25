@@ -460,46 +460,72 @@ const PLAIN: &[&str] = &[
 
 /// Whether a dialog with these questions asks all that `message` does.
 fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
-    let there = |q: &String| dialog.iter().any(|d| same_question(q, &d.question));
+    let there =
+        |(q, _): &(String, Range<usize>)| dialog.iter().any(|d| same_question(q, &d.question));
     let asks = all_asks(message);
     !asks.is_empty() && asks.iter().all(there)
 }
 
 /// Whether all that a message asks which led straight into a dialog reads as that dialog's own
-/// question: each is the same question ([`same_question`]) or a [`bare_choice`]. In doubt it does
-/// not: a question listed twice is better than one that is lost.
+/// question: each is the same question ([`same_question`]), or a [`bare_choice`] that the message
+/// says nothing else around, or that comes right after a sentence with a telling word of the
+/// dialog's question. In doubt it does not: a question listed twice is better than one that is lost.
 pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
-    let own = |q: &String| bare_choice(q) || dialog.iter().any(|d| same_question(q, &d.question));
+    let there: Vec<String> = dialog.iter().flat_map(|d| telling(&d.question)).collect();
+    let about = |at: &Range<usize>| {
+        let (before, after) = (&message[..at.start], &message[at.end..]);
+        if telling(before).is_empty() && telling(after).is_empty() {
+            return true;
+        }
+        let leads = paragraphs(before).into_iter().flatten().next_back();
+        leads.is_some_and(|l| telling(l).iter().any(|w| there.contains(w)))
+    };
+    let own = |(q, at): &(String, Range<usize>)| {
+        dialog.iter().any(|d| same_question(q, &d.question)) || (bare_choice(q) && about(at))
+    };
     let asks = all_asks(message);
     !asks.is_empty() && asks.iter().all(own)
+}
+
+/// What a question for a choice begins with.
+const CHOOSES: &[&str] = &["which", "what", "who", "where", "when", "how"];
+
+/// The words of `text` that say what it is about, a plural as its singular.
+fn telling(text: &str) -> Vec<String> {
+    let bare = words(&text.replace(':', " "));
+    let tells =
+        |w: &&str| !w.is_empty() && !PLAIN.contains(w) && !CHOOSES.contains(w) && *w != "think";
+    let one = |w: &str| match w.strip_suffix('s') {
+        Some(o) if o.len() > 2 && !o.ends_with('s') => o.to_owned(),
+        _ => w.to_owned(),
+    };
+    bare.split(' ').filter(tells).map(one).collect()
 }
 
 /// Whether a question asks for a choice with no word of what it is about ("Which one do you
 /// prefer?", "What do you think?"), and not whether to do something ("Can I go on?").
 fn bare_choice(question: &str) -> bool {
-    const CHOOSES: &[&str] = &["which", "what", "who", "where", "when", "how"];
     // What a yes-or-no question begins with.
     const WHETHER: &[&str] = &[
         "am", "are", "can", "could", "do", "does", "is", "may", "shall", "should", "will", "would",
     ];
     let bare = words(&question.replace(':', " "));
     let first = |of: &[&str]| bare.split(' ').position(|w| of.contains(&w));
-    let plain = |w: &str| PLAIN.contains(&w) || CHOOSES.contains(&w) || w == "think";
     let whether = first(WHETHER).unwrap_or(usize::MAX);
-    first(CHOOSES).is_some_and(|c| c < whether) && bare.split(' ').all(plain)
+    first(CHOOSES).is_some_and(|c| c < whether) && telling(question).is_empty()
 }
 
-/// All that a message asks the owner, with what it closes on.
-fn all_asks(message: &str) -> Vec<String> {
-    let mut asks = owner_asks(message);
-    let closing = closing_ask(message);
-    if let Some(c) = closing.as_deref() {
+/// All that a message asks the owner, with what it closes on, and where each stands in it.
+fn all_asks(message: &str) -> Vec<(String, Range<usize>)> {
+    let asks = owner_asks(message).into_iter();
+    let mut asks: Vec<_> = asks.map(|q| (q.to_owned(), span_in(message, q))).collect();
+    if let (Some(c), Some(at)) = (closing_ask(message), closing_span(message)) {
         // More than a question it closes on ("Reply yes to merge it." after one about a table).
-        if !asks.iter().any(|q| c.contains(q)) {
-            asks.push(c);
+        if !asks.iter().any(|(q, _)| c.contains(q)) {
+            asks.push((c, at));
         }
     }
-    asks.into_iter().map(str::to_owned).collect()
+    asks
 }
 
 /// Whether two questions are one: in the same words but for case, spaces, punctuation and
@@ -2025,7 +2051,49 @@ mod tests {
             ("Which one do you prefer?", CART, true),
             ("What do you think?", CART, true),
             ("Which would you like?", CART, true),
-            ("Two are drawn. So, which one do you want?", CART, true),
+            (
+                "Two layouts are drawn. So, which one do you want?",
+                CART,
+                true,
+            ),
+            ("Ok, so what do you think?", CART, true),
+            ("What do you think? Which one do you prefer?", CART, true),
+            // By the sentence right before it, a plural as its singular.
+            (
+                "Staging is broken. I drew each cart page. Which one do you want?",
+                CART,
+                true,
+            ),
+            (
+                "The **layouts** are drawn:\n\nWhich one do you want?",
+                CART,
+                true,
+            ),
+            // One about something else, or that may be.
+            (
+                "Two backups are left. Which one should I use?",
+                "Dark or light?",
+                false,
+            ),
+            (
+                "Staging is broken. How should I go on?",
+                "Dark or light?",
+                false,
+            ),
+            ("Two are drawn. Which one do you want?", CART, false),
+            (
+                "The layouts are drawn. Two backups are left. Which one should I use?",
+                CART,
+                false,
+            ),
+            ("Which one should I use? Two backups are left.", CART, false),
+            (
+                "Which one should I use? The layouts are drawn.",
+                CART,
+                false,
+            ),
+            // The header does not count.
+            ("The region is down. How should I go on?", CART, false),
             // No choice, or one with any word of its own.
             ("Should I go on?", CART, false),
             ("Can I do it when you like?", CART, false),

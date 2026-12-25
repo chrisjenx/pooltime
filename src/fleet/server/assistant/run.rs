@@ -3635,11 +3635,16 @@ impl Recorder<'_> {
             if news {
                 st.mark_seen(&mark, now)?;
             }
-            // One push for it and the dialog it waits behind, when this very look told of that.
+            // One push for it and the dialog it waits behind, when this very look told of that and
+            // the owner still finds it open.
             let told = match &behind {
-                Some(dialog) => st
-                    .seen_at(&push_mark(dialog))?
-                    .is_some_and(|at| at >= started),
+                Some(dialog) => {
+                    let open = st.open_items_for_session(&item.session_id)?;
+                    open.iter().any(|i| i.fingerprint == *dialog)
+                        && st
+                            .seen_at(&push_mark(dialog))?
+                            .is_some_and(|at| at >= started)
+                }
                 None => false,
             };
             let tells = news && !told;
@@ -11382,7 +11387,7 @@ mod tests {
     /// of it answered, the text is no new question. One that is listed already stays.
     #[tokio::test]
     async fn a_text_that_leads_into_an_answered_dialog_is_not_asked_again() {
-        const TEXT: &str = "Two are drawn. Which one do you prefer?";
+        const TEXT: &str = "Two layouts are drawn. Which one do you prefer?";
         const DIALOG: &str = "Which layout should I use for the cart?";
         const OLDER: &str = "Should I delete the old orders table?";
         for watch in [false, true] {
@@ -11467,8 +11472,22 @@ mod tests {
                 ("Which one gets merged?", CART, true),
                 ("PR #12 is up. Can I merge it for you?", CART, true),
                 ("Two are drawn. Which layout do you want?", CART, true),
-                ("Two are drawn. Which one do you prefer?", CART, false),
-                ("Two are drawn. What do you think?", CART, false),
+                (
+                    "Two layouts are drawn. Which one do you prefer?",
+                    CART,
+                    false,
+                ),
+                ("What do you think?", CART, false),
+                (
+                    "Two backups are left. Which one should I use?",
+                    "Dark or light?",
+                    true,
+                ),
+                (
+                    "Staging is broken. How should I go on?",
+                    "Dark or light?",
+                    true,
+                ),
                 (
                     "Should I drop the orders table? Which one do you want?",
                     CART,
@@ -11532,6 +11551,51 @@ mod tests {
             t.told.answered(&["Dark or light?"]).says("Going on.");
             t.goes(SessionState::Working, None).await;
             assert_eq!((open(&t.state).len(), t.pushes().await), (1, 1), "{l:?}");
+        }
+    }
+
+    /// Not when that dialog was answered while the text was read: what is still open is news.
+    #[tokio::test]
+    async fn a_text_pushes_by_itself_once_its_dialog_was_answered() {
+        for answered in [false, true] {
+            let (dir, fcm) = (tempfile::tempdir().unwrap(), fake_fcm().await);
+            let (state, mut sup) = pushing_fleet_with(dir.path(), &fcm, on(), &[SAFE], |s| {
+                s.push.min_interval = Duration::ZERO;
+            })
+            .await;
+            let mut told = Told::default();
+            told.says("Which region should I use?")
+                .asks(&["Dark or light?"]);
+            let (peek, a2, runs) = (told.peek(), a(&state).clone(), AtomicUsize::new(0));
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => CommandResult {
+                    ok: true,
+                    peek: Some(peek.clone()),
+                    ..CommandResult::default()
+                },
+                Command::Judge { .. } => {
+                    if runs.fetch_add(1, Ordering::SeqCst) == 1 && answered {
+                        // The text is read, and the owner answers the dialog from their phone.
+                        let st = a2.store();
+                        let dialog = st.open_items_for_session("s-safe").unwrap().remove(0);
+                        assert!(!dialog.in_text);
+                        st.resolve_open(dialog.id, Resolution::Dismissed, now_ms())
+                            .unwrap();
+                    }
+                    judged(hold_it())
+                }
+                _ => ok(),
+            });
+            let needs = Some("answer: Dark or light? (A / B)");
+            let s = session("s-safe", "default", "o/shop", SessionState::Blocked, needs);
+            report(&state, "m1", ALL, vec![profile("default", true)], vec![s]);
+            run(&mut sup, &state).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(f.judges().len(), 2);
+            assert_eq!(open(&state).len(), 2 - usize::from(answered));
+            let sent = fcm.events();
+            let pushes = sent.iter().filter(|e| e.0 != "finished").count();
+            assert_eq!(pushes, 1 + usize::from(answered), "{sent:?}");
         }
     }
 

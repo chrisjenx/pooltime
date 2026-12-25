@@ -2505,13 +2505,15 @@ answer count as answered: one you skipped stays open where the text asks it too.
 
 A message that leads straight into a dialog, with nothing between, is taken for that dialog's
 question when each question in it is the same by the rule above, or asks only which, what, who, where,
-when or how without a word of what it is about ("Which one do you prefer?", "What do you think?").
+when or how without a word of what it is about ("Which one do you prefer?", "What do you think?"), and
+the message says nothing else, or the sentence right before it shares a telling word with the dialog's
+question ("Two layouts are drawn. Which one do you prefer?" before "Which layout should I use?").
 While the dialog is open, and once all of it was answered, such a message is not listed by
 itself; an item that is listed already stays. Any other question in the text is an item of its own,
 while the dialog is open and after it: only its own answer, your writing in the session or a look at
 it closes it. So one question can be there twice, in two wordings. The dialog's item comes first, and
 the assistant sends no answer to the other while a dialog is open there. Both found in one look are
-one push.
+one push, unless the dialog's item is closed by the time the other is listed.
 
 Stopped (a crash, a restart) while an answer of the assistant's goes out, it can't tell whether that
 arrived: it reads the question again after the start and holds it for you, and sends nothing for it.
