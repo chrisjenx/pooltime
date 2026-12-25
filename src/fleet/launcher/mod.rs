@@ -70,7 +70,10 @@ pub async fn run(fleet: &Path, command: Option<&Path>, timing: Timing) -> anyhow
         Some(s) => with_command(fleet, s, command),
         None => from_command(fleet, command)?,
     };
-    slots.save(fleet)?;
+    // A full disk is no reason to run nothing.
+    if let Err(e) = slots.save(fleet) {
+        tracing::error!("launcher: {e:#}");
+    }
     tracing::info!(
         current = %slots.current, previous = slots.previous.as_deref().unwrap_or("none"),
         trial = slots.trial.as_deref().unwrap_or("none"), "launcher: started"

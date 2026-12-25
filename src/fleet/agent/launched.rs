@@ -40,6 +40,19 @@ struct Orders {
     tried: BTreeMap<String, Result<(), String>>,
 }
 
+/// What came of a version started beside this agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StandBy {
+    /// It can take over.
+    Ready,
+    /// It doesn't work here, and why.
+    Bad(String),
+    /// It ended, which says nothing about it.
+    Ended(String),
+    /// The server didn't answer all this time.
+    NoAnswer,
+}
+
 /// This agent's line to the launcher that started it.
 pub struct Launched {
     line: UnixStream,
@@ -157,19 +170,23 @@ impl Launched {
     }
 
     /// Have `version` started from its slot, and wait until it can take over.
-    pub async fn try_version(&self, version: &str) -> anyhow::Result<()> {
+    pub async fn try_version(&self, version: &str, fleet_dir: &Path) -> StandBy {
         self.orders.send_modify(|o| {
             o.tried.remove(version);
         });
         self.say(&FromWorker::Try(version.to_owned()));
         let wait = self.until(|o| o.gone || o.tried.contains_key(version));
-        let o = tokio::time::timeout(READY_WITHIN, wait)
-            .await
-            .map_err(|_| anyhow::anyhow!("{version} was not ready in time"))?;
+        let Ok(o) = tokio::time::timeout(READY_WITHIN, wait).await else {
+            return StandBy::NoAnswer;
+        };
         match o.tried.get(version) {
-            Some(Ok(())) => Ok(()),
-            Some(Err(why)) => bail!("{version} did not start: {why}"),
-            None => bail!("the launcher is gone"),
+            Some(Ok(())) => StandBy::Ready,
+            // The launcher notes the ones it blames.
+            Some(Err(why)) => match Slots::load(fleet_dir) {
+                Some(s) if s.refused.contains_key(version) => StandBy::Bad(why.clone()),
+                _ => StandBy::Ended(why.clone()),
+            },
+            None => StandBy::Ended("the launcher is gone".into()),
         }
     }
 
@@ -303,7 +320,13 @@ mod tests {
         let l = Launched::on(ours).unwrap();
         let w = {
             let l = l.clone();
-            tokio::spawn(async move { (l.try_version("2").await, l.try_version("3").await) })
+            tokio::spawn(async move {
+                let none = Path::new("/nonexistent");
+                (
+                    l.try_version("2", none).await,
+                    l.try_version("3", none).await,
+                )
+            })
         };
         for line in ["ready 2\n", "failed 3 it exited\n"] {
             // It asks before it is answered.
@@ -311,8 +334,8 @@ mod tests {
             (&theirs).write_all(line.as_bytes()).unwrap();
         }
         let (two, three) = w.await.unwrap();
-        two.unwrap();
-        assert!(three.unwrap_err().to_string().contains("it exited"));
+        assert_eq!(two, StandBy::Ready);
+        assert_eq!(three, StandBy::Ended("it exited".into()));
         assert!(!l.active_already().await);
         drop(theirs);
         l.gone().await;

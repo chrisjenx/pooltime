@@ -619,10 +619,24 @@ pub fn uninstall(
         Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
     }
     // A daemon whose removal is only printed still runs from there.
-    if launched && pending.is_empty() {
+    // Nor while another service runs from it, or this one can't be stopped.
+    if launched && pending.is_empty() && launcher_gone(&paths.fleet_dir()) {
         slots::remove(&paths.fleet_dir());
     }
     Ok((had, pending))
+}
+
+/// Wait until no launcher runs in `fleet`; whether none does.
+fn launcher_gone(fleet: &Path) -> bool {
+    let lock = fleet.join("launcher.lock");
+    for _ in 0..GONE_WITHIN.as_secs() {
+        match crate::fsutil::FileLock::try_acquire(&lock) {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(Duration::from_secs(1)),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// How long a booted-out service may take to go (launchd kills it after its `ExitTimeOut`).

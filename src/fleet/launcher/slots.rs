@@ -75,14 +75,33 @@ impl Slots {
         read(&fleet.join("slots.json"))
     }
 
-    fn next(fleet: &Path) -> Option<Slots> {
+    /// The version an install wants, unless the launcher has changed its slots since: it went on
+    /// without starting again (an install whose root steps never ran), and this is out of date.
+    fn next(fleet: &Path) -> Option<String> {
+        let at = |f: &str| std::fs::metadata(fleet.join(f)).and_then(|m| m.modified());
+        let asked = at(NEXT).ok()?;
+        if at("slots.json").is_ok_and(|t| t > asked) {
+            return None;
+        }
         read(&fleet.join(NEXT))
+    }
+
+    /// Run `version` from now on.
+    fn install(&mut self, fleet: &Path, version: &str) {
+        self.refused.remove(version);
+        if self.current != version {
+            let before = std::mem::replace(&mut self.current, version.to_owned());
+            self.previous = Some(before).filter(|b| slot_bin(fleet, b).is_file());
+        }
+        self.trial = None;
     }
 
     /// Take over what an install left, when it did.
     pub fn take_next(fleet: &Path) -> anyhow::Result<()> {
-        if let Some(n) = Slots::next(fleet) {
-            n.save(fleet)?;
+        if let Some(v) = Slots::next(fleet).filter(|v| slot_bin(fleet, v).is_file()) {
+            let mut s = Slots::load(fleet).unwrap_or_default();
+            s.install(fleet, &v);
+            s.save(fleet)?;
         }
         match std::fs::remove_file(fleet.join(NEXT)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -118,7 +137,7 @@ impl Slots {
 
     /// Remove the slots nothing needs. One changed in the last minutes may be about to be used.
     pub fn prune(&self, fleet: &Path) {
-        let next = Slots::next(fleet).map(|n| n.current);
+        let next = Slots::next(fleet);
         for e in std::fs::read_dir(slots_dir(fleet))
             .into_iter()
             .flatten()
@@ -204,14 +223,7 @@ pub fn set_up(
         crate::fsutil::create_private_dir(&fleet.join("launcher"))?;
         copy_program(bin, &launcher)?;
     }
-    let mut s = Slots::load(fleet).unwrap_or_default();
-    s.refused.remove(version);
-    if s.current != version {
-        let before = std::mem::replace(&mut s.current, version.to_owned());
-        s.previous = Some(before).filter(|b| slot_bin(fleet, b).is_file());
-    }
-    s.trial = None;
-    write(&fleet.join(NEXT), &s)
+    write(&fleet.join(NEXT), &version)
 }
 
 /// Remove everything the launcher keeps.
@@ -278,6 +290,18 @@ mod tests {
         let s = Slots::found(&fleet).unwrap();
         assert_eq!(s.current, "1.71.0");
         assert_eq!(s.previous.as_deref(), Some("1.70.0"));
+        // An install that was never finished, and updates since: those count.
+        set_up(&fleet, "1.70.0", &bin(d.path(), "a"), keg, true).unwrap();
+        std::fs::File::options()
+            .append(true)
+            .open(fleet.join(NEXT))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(9))
+            .unwrap();
+        s.save(&fleet).unwrap();
+        Slots::take_next(&fleet).unwrap();
+        assert_eq!(Slots::load(&fleet).unwrap(), s);
+        assert!(!fleet.join(NEXT).exists());
         remove(&fleet);
         assert_eq!(Slots::found(&fleet), None);
     }

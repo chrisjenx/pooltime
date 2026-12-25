@@ -273,36 +273,38 @@ pub async fn watch(updates: Arc<Shared>, auto_update: bool, pooltime_home: PathB
         if Failed::load(&fleet).is_some_and(|f| f.version == version) {
             return std::future::pending().await;
         }
-        let quiet = updates.quiet(&mut since).await;
-        if let Err(why) = &quiet {
-            if !said {
-                tracing::info!(
-                    "the agent's service moves onto the launcher once nothing is cut off: {why}"
-                );
-                said = true;
-            }
-        }
         // An update under way isn't cut short, nor does one start: held until this process ends.
-        let lock = quiet.is_ok().then(|| {
-            let (exe, method) = this_install()?;
+        // First, so that no request waits for that update, and let go of before the next look.
+        let lock = this_install().and_then(|(exe, method)| {
             let bin = installed_bin(&method, &exe);
             crate::release::try_lock(bin.parent().unwrap_or(Path::new("/")), &fleet)
         });
-        if let (Ok(_held), Some(Ok(Some(_lock)))) = (&quiet, &lock) {
-            tracing::info!("moving the agent's service onto the launcher: it restarts");
-            let (j, p) = (job.clone(), paths.clone());
-            let r = tokio::task::spawn_blocking(move || help(&j, &p)).await;
-            let why = match r {
-                Ok(Ok(())) => "it did not restart this agent".to_owned(),
-                Ok(Err(e)) => format!("{e:#}"),
-                Err(e) => e.to_string(),
-            };
-            tracing::warn!("the agent's service stays without the launcher: {why}");
-            Failed {
-                version: version.into(),
-                why,
+        if let Ok(Some(_lock)) = lock {
+            match updates.quiet(&mut since).await {
+                Ok(_held) => {
+                    tracing::info!("moving the agent's service onto the launcher: it restarts");
+                    let (j, p) = (job.clone(), paths.clone());
+                    let r = tokio::task::spawn_blocking(move || help(&j, &p)).await;
+                    let why = match r {
+                        Ok(Ok(())) => "it did not restart this agent".to_owned(),
+                        Ok(Err(e)) => format!("{e:#}"),
+                        Err(e) => e.to_string(),
+                    };
+                    tracing::warn!("the agent's service stays without the launcher: {why}");
+                    Failed {
+                        version: version.into(),
+                        why,
+                    }
+                    .save(&fleet);
+                }
+                Err(why) if !said => {
+                    tracing::info!(
+                        "the agent's service moves onto the launcher once nothing is cut off: {why}"
+                    );
+                    said = true;
+                }
+                Err(_) => {}
             }
-            .save(&fleet);
         }
         tokio::time::sleep(LOOK_EVERY).await;
     }

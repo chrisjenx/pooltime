@@ -51,7 +51,7 @@ use crate::fleet::server::InFlight;
 use crate::fleet::ssh::host::Shells;
 use crate::version::Version;
 
-use super::launched::{Launched, Tried};
+use super::launched::{Launched, StandBy, Tried};
 
 /// The first release with fleet mode: an older release (a hotfix of an earlier line) would replace
 /// the agent with a binary that has no `agent` command.
@@ -520,15 +520,14 @@ pub trait UpdateSys: Send + Sync {
         None
     }
     /// With the launcher: have `bin`, of `version`, started beside this agent, and wait until it
-    /// can take over. `Some`: it doesn't work here, and why. An error says nothing about it (the
-    /// server didn't answer, say).
+    /// can take over. An error: it couldn't even be started (a full disk, say).
     async fn stand_by(
         &self,
         _bin: &Path,
         _version: &Version,
         _tried: Tried,
-    ) -> anyhow::Result<Option<String>> {
-        Ok(None)
+    ) -> anyhow::Result<StandBy> {
+        Ok(StandBy::Ready)
     }
     /// Put the command back where one that didn't work is still installed.
     async fn after_refusal(&self, _ctx: &Ctx) {}
@@ -813,27 +812,33 @@ pub async fn check(
             version: now.to_string(),
             nudge: shared.nudged(),
         };
-        match sys.stand_by(&bin, &now, tried).await {
-            Ok(None) => {}
-            Ok(Some(why)) => {
+        let unclear = format!("{now} is installed, but can't take over yet");
+        let before = status.detail.as_deref().unwrap_or_default();
+        let again = status.state == UpdateState::Deferred && before.starts_with(&unclear);
+        let why = match sys.stand_by(&bin, &now, tried).await {
+            Ok(StandBy::Ready) => None,
+            Ok(StandBy::Bad(why)) => {
                 let mut why = did_not_work(&now.to_string(), &why, &ctx.current);
                 if let Err(e) = sys.put_back(ctx, &now).await {
                     why.push_str(&format!("; the `pooltime` command stays on {now}: {e:#}"));
                 }
                 return failed(status, why);
             }
-            Err(e) => {
-                let s = say(
-                    status,
-                    UpdateState::Deferred,
-                    Some(&now),
-                    Some(format!(
-                        "{now} is installed, but can't take over yet: {e:#}"
-                    )),
-                );
-                sys.save(&s);
-                return Some(s);
-            }
+            // Once may be the machine shutting down. The others wait for this one, so not for ever.
+            Ok(StandBy::Ended(why)) if again => return failed(status, format!("{unclear}: {why}")),
+            Ok(StandBy::Ended(why)) => Some(why),
+            Ok(StandBy::NoAnswer) => Some("the fleet server doesn't answer".into()),
+            Err(e) => return failed(status, format!("starting {now}: {e:#}")),
+        };
+        if let Some(why) = why {
+            let s = say(
+                status,
+                UpdateState::Deferred,
+                Some(&now),
+                Some(format!("{unclear}: {why}")),
+            );
+            sys.save(&s);
+            return Some(s);
         }
     }
     if shared.relayed.count() > 0 {
@@ -892,9 +897,14 @@ fn hold(busy: Option<String>, since: &mut Option<Instant>) -> Option<String> {
 /// reported as current with that update as the last result.
 fn after_restart(prev: Option<MachineUpdate>, current: &Version) -> Option<MachineUpdate> {
     let mut s = prev?;
-    if s.state == UpdateState::Updated
+    // Deferred: it was installed, and a restart for another reason brought it.
+    if matches!(s.state, UpdateState::Updated | UpdateState::Deferred)
         && s.target.as_deref().and_then(Version::parse).as_ref() == Some(current)
     {
+        if s.state == UpdateState::Deferred {
+            s.result = Some(format!("updated to {current}"));
+            s.detail = None;
+        }
         s.state = UpdateState::Current;
         s.target = None;
     }
@@ -1025,7 +1035,8 @@ pub async fn update_loop(
     };
     let saved = load(&state_dir);
     let arrived = saved.as_ref().is_some_and(|s| {
-        s.state == UpdateState::Updated && s.target.as_deref() == Some(&current.to_string())
+        matches!(s.state, UpdateState::Updated | UpdateState::Deferred)
+            && s.target.as_deref() == Some(&current.to_string())
     });
     let mut status = after_restart(saved.clone(), &current);
     if sys.launched() {
@@ -1055,7 +1066,8 @@ pub async fn update_loop(
         return std::future::pending().await;
     }
     tokio::time::sleep(FIRST_CHECK).await;
-    // Once the server has answered, the trial is passed: the pool follows.
+    // Once the server has answered, the trial is passed: the pool follows. Tried once, since a
+    // pool that can't would change its workers each time.
     let updated = status.as_ref().and_then(|s| s.result.clone());
     let mut pool_follows = sys.launched() && arrived;
     let mut since = None;
@@ -1064,7 +1076,7 @@ pub async fn update_loop(
     loop {
         if pool_follows && shared.fleet().is_some() {
             let r = sys.move_pool(&installed_bin(&ctx.method, &ctx.exe)).await;
-            pool_follows = r.is_err();
+            pool_follows = false;
             let note = r
                 .err()
                 .map(|e| format!("the pool service was not moved: {e:#}"));
@@ -1077,9 +1089,7 @@ pub async fn update_loop(
                     Some(why) => format!("{done}; {why}"),
                     None => done,
                 });
-                if !pool_follows {
-                    sys.save(s);
-                }
+                sys.save(s);
             }
         }
         if let Some(s) = check(
@@ -1119,7 +1129,6 @@ pub async fn update_loop(
             Some(UpdateState::Deferred) => DEFER_RECHECK,
             // No answer yet: look again soon.
             None => FIRST_CHECK,
-            _ if pool_follows => DEFER_RECHECK,
             _ => CHECK_EVERY,
         };
         tokio::select! {
@@ -1420,7 +1429,7 @@ impl UpdateSys for RealSys {
         bin: &Path,
         version: &Version,
         tried: Tried,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<StandBy> {
         let l = self.launched.as_ref().context("no launcher")?;
         tried.save(&self.state_dir)?;
         let (dir, bin, v) = (
@@ -1430,12 +1439,7 @@ impl UpdateSys for RealSys {
         );
         let slot = v.clone();
         tokio::task::spawn_blocking(move || slots::fill(&dir, &slot, &bin, &bin)).await??;
-        let Err(e) = l.try_version(&v).await else {
-            return Ok(None);
-        };
-        // The launcher notes the ones it blames.
-        let slots = Slots::load(&self.state_dir).unwrap_or_default();
-        slots.refused.get(&v).cloned().map(Some).ok_or(e)
+        Ok(l.try_version(&v, &self.state_dir).await)
     }
 
     async fn after_refusal(&self, ctx: &Ctx) {
@@ -1708,7 +1712,9 @@ mod tests {
         /// The new version doesn't work on standby.
         fail_stand_by: bool,
         /// Whether it does can't be told.
-        no_verdict: bool,
+        no_verdict: Option<StandBy>,
+        /// It can't be started at all.
+        no_slot: bool,
     }
 
     impl Fake {
@@ -1791,15 +1797,13 @@ mod tests {
         fn refused(&self, _: &Version, _: Option<u64>) -> Option<(String, String)> {
             self.refused.clone()
         }
-        async fn stand_by(
-            &self,
-            _: &Path,
-            v: &Version,
-            tried: Tried,
-        ) -> anyhow::Result<Option<String>> {
+        async fn stand_by(&self, _: &Path, v: &Version, tried: Tried) -> anyhow::Result<StandBy> {
             self.call(format!("stand by {v} for {}", tried.target));
-            anyhow::ensure!(!self.no_verdict, "the server doesn't answer");
-            Ok(self.fail_stand_by.then(|| "it exited".to_owned()))
+            anyhow::ensure!(!self.no_slot, "no space left");
+            Ok(match self.fail_stand_by {
+                true => StandBy::Bad("it exited".into()),
+                false => self.no_verdict.clone().unwrap_or(StandBy::Ready),
+            })
         }
         async fn after_refusal(&self, _: &Ctx) {
             self.call("after refusal");
@@ -1902,15 +1906,35 @@ mod tests {
         );
         // A server that is down says nothing about the version: it stays installed, and isn't a
         // failure that would stop the rollout.
+        // Nor is one that just ended, the first time; then the other machines have waited enough.
+        let last = |s: &Fake| s.calls().last().cloned();
+        for (verdict, second) in [
+            (StandBy::NoAnswer, UpdateState::Deferred),
+            (StandBy::Ended("exit 0".into()), UpdateState::Failed),
+        ] {
+            let sys = Fake {
+                installed: Some(v("1.71.0")),
+                launched: true,
+                no_verdict: Some(verdict),
+                ..Default::default()
+            };
+            let (c, told) = (ctx(script(), "1.70.0"), told("1.71.0"));
+            let s = run(&sys, &c, &told).await;
+            assert_eq!(s.state, UpdateState::Deferred);
+            let s = check(&sys, &c, &told, Some(s), &mut None, 2_000).await;
+            assert_eq!(s.unwrap().state, second);
+            let stood = "stand by 1.71.0 for 1.71.0";
+            assert_eq!(last(&sys).as_deref(), Some(stood), "nothing put back");
+        }
+        // It couldn't be started: a failure of this machine, told at once.
         let sys = Fake {
             installed: Some(v("1.71.0")),
             launched: true,
-            no_verdict: true,
+            no_slot: true,
             ..Default::default()
         };
         let s = run(&sys, &ctx(script(), "1.70.0"), &told("1.71.0")).await;
-        assert_eq!(sys.calls()[3..], ["stand by 1.71.0 for 1.71.0"]);
-        assert_eq!(s.state, UpdateState::Deferred);
+        assert_eq!(s.state, UpdateState::Failed);
     }
 
     #[tokio::test]
@@ -1953,6 +1977,13 @@ mod tests {
         let said = "1.71.0 did not work here: it exited; still on 1.70.0";
         assert_eq!(s.detail.as_deref(), Some(said));
         assert_eq!(s.result, Some(format!("failed: {said}")));
+        // One brought by a restart while it waited to switch.
+        let waited = MachineUpdate {
+            state: UpdateState::Deferred,
+            ..saved.clone()
+        };
+        let now = after_restart(Some(waited), &v("1.71.0")).unwrap();
+        assert_eq!(now.state, UpdateState::Current);
         // The new one itself, or one that wasn't refused.
         assert_eq!(
             after_trial(Some(saved.clone()), &refused, &v("1.71.0")),
