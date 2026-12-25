@@ -39,8 +39,8 @@ pub struct Look {
     /// When the session wrote or made it, where that isn't in the question's own message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
-    /// `made` for a file only a tool wrote or sent, `built` for an issue whose address the session
-    /// never gave ([`BUILT`]); empty for one it linked to.
+    /// `made` for a file only a tool wrote or sent; for an issue whose address the session never gave
+    /// `built` ([`BUILT`]), [`TRACKER_ISSUE`] or [`TRACKER_OWNER`]; empty for what it linked to.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
     /// Why it does not open ([`Shown::wont`]).
@@ -1019,10 +1019,8 @@ pub const BUILT: &str = "built";
 /// [`Shown::from`] of where a tracker's issues are, by its own tools or the owner: the label is their
 /// key ("ABC"), the target what comes before an issue's id.
 pub const TRACKER: &str = "tracker";
-/// The same, only by a text in the tracker (a description, a comment), which may be anyone's: it
-/// overrules nothing.
-pub const TRACKER_TEXT: &str = "tracker_text";
-/// And of an issue's address that the owner typed.
+/// And of an issue's own address, by the tracker, or typed by the owner.
+pub const TRACKER_ISSUE: &str = "tracker_issue";
 pub const TRACKER_OWNER: &str = "tracker_owner";
 
 /// An issue's page on a known tracker.
@@ -1091,19 +1089,10 @@ fn tracker_base(rest: &str) -> Option<usize> {
     Some(rest.len() - site.strip_prefix(".atlassian.net/browse/")?.len())
 }
 
-/// Where the issues of `key` are by the sources we trust, each place once; by texts in the tracker
-/// only where nothing better says so.
+/// Where the issues of `key` are by the sources we trust, each place once.
 fn places<'a>(shown: &'a [Shown], key: &str) -> Vec<&'a str> {
-    let sure = places_by(shown, key, TRACKER);
-    if sure.is_empty() {
-        return places_by(shown, key, TRACKER_TEXT);
-    }
-    sure
-}
-
-fn places_by<'a>(shown: &'a [Shown], key: &str, from: &str) -> Vec<&'a str> {
     let mut out: Vec<&str> = Vec::new();
-    for s in shown.iter().filter(|s| s.from == from && s.label == key) {
+    for s in shown.iter().filter(|s| s.from == TRACKER && s.label == key) {
         let base = s.target.strip_prefix("https://");
         let whole = base.is_some_and(|b| tracker_base(b) == Some(b.len()));
         if whole && !out.iter().any(|o| o.eq_ignore_ascii_case(&s.target)) {
@@ -1123,66 +1112,76 @@ pub fn workspace(target: &str) -> Option<String> {
     base.map(str::to_owned)
 }
 
-/// The address of the issue `id` that the owner typed last.
-fn owners<'a>(shown: &'a [Shown], id: &str) -> Option<&'a str> {
-    let mut typed = shown.iter().filter(|s| s.from == TRACKER_OWNER);
-    let page = typed.rfind(|s| tracker_pages(&s.target).iter().any(|p| p.id == id));
-    page.map(|s| s.target.as_str())
+/// The addresses of the issue `id` that `from` gave ([`TRACKER_ISSUE`], [`TRACKER_OWNER`]).
+fn own_of<'a>(
+    shown: &'a [Shown],
+    id: &'a str,
+    from: &'a str,
+) -> impl DoubleEndedIterator<Item = TrackerPage> + 'a {
+    let of = shown.iter().filter(move |s| s.from == from);
+    of.filter_map(|s| tracker_pages(&s.target).pop())
+        .filter(move |p| p.id == id)
 }
 
-/// The issue whose page `target` is, where the sources we trust have its tracker in another place, or
-/// in several others.
-fn misplaced(target: &str, shown: &[Shown]) -> Option<TrackerPage> {
-    let page = tracker_pages(target).pop()?;
-    let known = places(shown, &page.key);
-    let there = known.iter().any(|b| b.eq_ignore_ascii_case(&page.base));
-    (!there && !known.is_empty()).then_some(page)
-}
-
-/// The issue `id` where the owner said it is, else where a source we trust has the others of its key:
-/// `None` where none does, or they name more than one place. `given`: it takes the place of an address
-/// the session gave, so a text in the tracker is not enough.
-fn placed(id: &str, shown: &[Shown], given: bool) -> Option<Look> {
-    if let Some(page) = owners(shown, id) {
-        return Some(Look::new(id.to_owned(), page.to_owned()));
-    }
-    let key = id.split('-').next()?;
-    let places = match given {
-        true => places_by(shown, key, TRACKER),
-        false => places(shown, key),
-    };
-    match places.as_slice() {
-        [one] => Some(built(one, id)),
-        _ => None,
-    }
-}
-
-fn built(base: &str, id: &str) -> Look {
+/// The issue `id` at `base`, as `from` has it.
+fn issue_at(base: &str, id: &str, from: &str) -> Look {
     Look {
-        from: BUILT.into(),
+        from: from.into(),
+        maybe: from == BUILT,
         ..Look::new(id.to_owned(), format!("{base}{id}"))
     }
 }
 
-/// Put right each of `looks` that is an issue's page in another workspace than the sources we trust
-/// name (`shown`): a session may guess that. Where they name several, or only a text says so, it is a
-/// `maybe`.
-pub fn right_workspace(looks: &mut Vec<Look>, shown: &[Shown]) {
-    for l in looks.iter_mut() {
-        let Some(page) = misplaced(&l.target, shown) else {
-            continue;
-        };
-        let Some(right) = placed(&page.id, shown, true) else {
-            l.maybe = l.wont.is_none();
-            continue;
-        };
-        // A name that is the wrong address goes with it.
-        if names_an_address(&l.label) {
-            l.label = right.label;
+/// The issue `id` at `base`: built, and no more than a `maybe`, unless the tracker gave this very
+/// address.
+fn placed(base: &str, id: &str, shown: &[Shown]) -> Look {
+    let is = |p: TrackerPage| p.base.eq_ignore_ascii_case(base);
+    let gave = own_of(shown, id, TRACKER_ISSUE).any(is);
+    issue_at(base, id, if gave { TRACKER_ISSUE } else { BUILT })
+}
+
+/// Where a source we trust (`shown`) has the tracker of an issue that `looks` link to in another
+/// workspace: both, each a `maybe`. What the session or the owner gave stays, and comes first; then the
+/// one other place there is.
+pub fn both_workspaces(looks: &mut Vec<Look>, shown: &[Shown]) {
+    let page = |l: &Look| tracker_pages(&l.target).pop();
+    let found = |l: &Look| [BUILT, TRACKER_ISSUE].contains(&l.from.as_str());
+    let mut given: Vec<TrackerPage> = Vec::new();
+    for p in looks.iter().filter(|l| !found(l)).filter_map(page) {
+        if !given.iter().any(|g| g.id == p.id) {
+            given.push(p);
         }
-        (l.target, l.from, l.wont) = (right.target, right.from, right.wont);
     }
-    once(looks);
+    // Looked up again, to stand behind what is given.
+    looks.retain(|l| !found(l) || !page(l).is_some_and(|p| given.iter().any(|g| g.id == p.id)));
+    for TrackerPage { id, key, base, .. } in given {
+        let of = |l: &Look| page(l).filter(|p| p.id == id).map(|p| p.base);
+        let has = |all: &[Look], base: &str| {
+            let mut all = all.iter().filter_map(of);
+            all.any(|b| b.eq_ignore_ascii_case(base))
+        };
+        let add = |l: Look, looks: &mut Vec<Look>| {
+            let last = looks.iter().rposition(|l| of(l).is_some());
+            looks.insert(last.map_or(0, |n| n + 1), l);
+        };
+        for p in own_of(shown, &id, TRACKER_OWNER) {
+            if !has(looks, &p.base) {
+                add(issue_at(&p.base, &id, TRACKER_OWNER), looks);
+            }
+        }
+        let known = places(shown, &key);
+        let others: Vec<_> = known.iter().filter(|b| !has(looks, b)).collect();
+        if let [one] = others[..] {
+            add(placed(one, &id, shown), looks);
+        }
+        let here = looks.iter().filter_map(of);
+        let mut all = here.chain(known.iter().map(|b| (*b).to_owned()));
+        if !known.is_empty() && !all.all(|b| b.eq_ignore_ascii_case(&base)) {
+            for l in looks.iter_mut().filter(|l| of(l).is_some()) {
+                l.maybe = l.wont.is_none();
+            }
+        }
+    }
 }
 
 /// Whether the web address `target` is the page of the issue `id`. A branch of that name on a code
@@ -1196,9 +1195,9 @@ fn is_page_of(target: &str, id: &str) -> bool {
 }
 
 /// Add the issues of a tracker that `text` names and `looks` doesn't have: with the address that the
-/// owner typed of them, or the session gave, in `looks` or `shown`, else one built from where the
-/// others of their key are. With none they are only named, where the words of the `judge` name them,
-/// or name something to look at and a source we trust knows their key ([`TRACKER`]).
+/// session gave, in `looks` or `shown`, or the owner typed, else where the others of their key are, if
+/// that is one place ([`TRACKER`]). With none they are only named, where the words of the `judge` name
+/// them, or name something to look at and a source we trust knows their key.
 pub fn trackers(text: &str, shown: &[Shown], judge: Option<&str>, looks: &mut Vec<Look>) {
     let ids = tracker_ids(text).into_iter();
     let has =
@@ -1211,16 +1210,16 @@ pub fn trackers(text: &str, shown: &[Shown], judge: Option<&str>, looks: &mut Ve
         let said = |s: &&Shown| ["message", "dialog"].contains(&s.from.as_str());
         let mut given = shown.iter().filter(said);
         let given = given.rfind(|s| is_page_of(&s.target, &id));
-        let page = given.map(|s| Look {
-            maybe: misplaced(&s.target, shown).is_some(),
-            ..Look::new(id.clone(), s.target.clone())
-        });
-        let look = match page {
-            Some(l) if !l.maybe => Some(l),
-            page => placed(&id, shown, page.is_some()).or(page),
+        let given = given.map(|s| Look::new(id.clone(), s.target.clone()));
+        let typed = || own_of(shown, &id, TRACKER_OWNER).next_back();
+        let given = given.or_else(|| typed().map(|p| issue_at(&p.base, &id, TRACKER_OWNER)));
+        let known = places(shown, id.split('-').next().unwrap_or_default());
+        let look = match (given, &known[..]) {
+            (Some(l), _) => Some(l),
+            (None, [one]) => Some(placed(one, &id, shown)),
+            _ => None,
         };
-        let key = id.split('-').next().unwrap_or_default();
-        let named = |what: &str| tracker_ids(what).contains(&id) || !places(shown, key).is_empty();
+        let named = |what: &str| tracker_ids(what).contains(&id) || !known.is_empty();
         match look {
             Some(l) => looks.push(l),
             None if judge.is_some_and(named) => looks.push(Look::unaddressed(id)),
@@ -2196,122 +2195,112 @@ mod tests {
         assert_eq!(of(&[shown("ABC", linear, 0, "message")], "ABC-1710?"), []);
     }
 
-    /// Only what a tracker's own tools gave back, or the owner typed, says which workspace it is; and
-    /// what the owner typed is never replaced.
+    /// What the session or the owner gave is never replaced: where a trusted source has the tracker in
+    /// another workspace both are there, the given one first, and neither is certain.
     #[test]
-    fn a_trusted_source_is_right_about_the_workspace() {
+    fn a_given_address_stays_beside_another_workspaces() {
         let base = |ws: &str| format!("https://linear.app/{ws}/issue/");
-        let trusted = |ws: &str| shown("ABC", &base(ws), 0, "tracker");
-        let text = |ws: &str| shown("ABC", &base(ws), 0, "tracker_text");
         let page = |ws: &str| format!("{}ABC-1710/the-form", base(ws));
         let short = |ws: &str| format!("{}ABC-1710", base(ws));
+        let place = |ws: &str| shown("ABC", &base(ws), 0, "tracker");
         let given = |ws: &str| shown("form", &page(ws), 5, "message");
+        let gave = |ws: &str| shown("ABC", &short(ws), 0, "tracker_issue");
         let typed = |ws: &str| shown("ABC", &short(ws), 0, "tracker_owner");
-        let none = Some(NO_ADDRESS);
-        for (known, want, maybe) in [
+        let (sure, maybe) = (false, true);
+        let built = |ws: &str| (short(ws), BUILT, maybe);
+        let is = |target: String, maybe: bool| (target, "", maybe);
+        let tracker = |ws: &str, maybe: bool| (short(ws), TRACKER_ISSUE, maybe);
+        let owner = |ws: &str, maybe: bool| (short(ws), TRACKER_OWNER, maybe);
+        for (known, want) in [
             // Nothing is given of this issue.
-            (
-                vec![trusted("right")],
-                (&*short("right"), BUILT, None),
-                false,
-            ),
-            (vec![], ("ABC-1710", "", none), false),
-            (
-                vec![trusted("right"), trusted("other")],
-                ("ABC-1710", "", none),
-                false,
-            ),
+            (vec![place("a")], vec![built("a")]),
+            (vec![place("a"), gave("a")], vec![tracker("a", sure)]),
+            (vec![], vec![]),
+            (vec![place("a"), place("b")], vec![]),
+            (vec![place("a"), gave("a"), place("b")], vec![]),
+            (vec![shown("ABC", &base("a"), 0, "tracker_text")], vec![]),
             // The session gave an address.
-            (vec![given("wrong")], (&page("wrong"), "", None), false),
+            (vec![given("a")], vec![is(page("a"), sure)]),
+            (vec![place("A"), given("a")], vec![is(page("a"), sure)]),
             (
-                vec![trusted("right"), given("wrong")],
-                (&short("right"), BUILT, None),
-                false,
+                vec![place("b"), given("a")],
+                vec![is(page("a"), maybe), built("b")],
             ),
             (
-                vec![trusted("right"), given("Right")],
-                (&page("Right"), "", None),
-                false,
+                vec![place("b"), gave("b"), given("a")],
+                vec![is(page("a"), maybe), tracker("b", maybe)],
             ),
             (
-                vec![trusted("right"), trusted("other"), given("other")],
-                (&page("other"), "", None),
-                false,
+                vec![place("a"), place("b"), given("a")],
+                vec![is(page("a"), maybe), built("b")],
             ),
             (
-                vec![trusted("right"), trusted("other"), given("wrong")],
-                (&page("wrong"), "", None),
-                true,
+                vec![place("b"), place("c"), given("a")],
+                vec![is(page("a"), maybe)],
             ),
-            // Only a text in the tracker has another issue's: enough to build on, not to overrule.
-            (vec![text("right")], (&short("right"), BUILT, None), false),
+            // The owner typed one: "Not <that>, that is the old one", or a log with it.
+            (vec![place("a"), typed("a")], vec![owner("a", sure)]),
             (
-                vec![text("right"), given("wrong")],
-                (&page("wrong"), "", None),
-                true,
+                vec![place("b"), typed("b"), given("a")],
+                vec![is(page("a"), maybe), owner("b", maybe)],
             ),
             (
-                vec![text("right"), given("right")],
-                (&page("right"), "", None),
-                false,
-            ),
-            (
-                vec![text("right"), text("other")],
-                ("ABC-1710", "", none),
-                false,
-            ),
-            (
-                vec![text("other"), trusted("right")],
-                (&short("right"), BUILT, None),
-                false,
-            ),
-            (
-                vec![text("wrong"), trusted("right"), given("wrong")],
-                (&short("right"), BUILT, None),
-                false,
-            ),
-            // The owner typed it.
-            (
-                vec![trusted("mine"), typed("mine")],
-                (&short("mine"), "", None),
-                false,
+                vec![place("a"), typed("a"), place("b")],
+                vec![owner("a", maybe), built("b")],
             ),
             (
                 vec![
-                    trusted("mine"),
-                    typed("mine"),
-                    trusted("right"),
-                    given("wrong"),
+                    place("a"),
+                    typed("a"),
+                    place("b"),
+                    typed("b"),
+                    place("c"),
+                    given("c"),
                 ],
-                (&short("mine"), "", None),
-                false,
+                vec![is(page("c"), maybe), owner("a", maybe), owner("b", maybe)],
             ),
         ] {
+            let told = |all: &[Look]| {
+                let of = |l: &Look| (l.target.clone(), l.from.clone(), l.maybe);
+                all.iter().map(of).collect::<Vec<_>>()
+            };
+            let want: Vec<_> = (want.into_iter())
+                .map(|(t, from, maybe)| (t, from.to_owned(), maybe))
+                .collect();
             let mut got = Vec::new();
-            trackers("ABC-1710?", &known, Some("ABC-1710"), &mut got);
-            let l = &got[0];
-            let is = (&*l.target, &*l.from, l.wont.as_deref());
-            assert_eq!((got.len(), is, l.maybe), (1, want, maybe), "{known:?}");
-            // The same where the question itself has the address.
-            if let Some(g) = known.iter().find(|s| s.from == "message") {
-                let mut own = looks(&format!("[the form]({0}) or {0}", g.target), "/w");
-                right_workspace(&mut own, &known);
-                let is = (&*own[0].target, &*own[0].from, own[0].wont.as_deref());
-                assert_eq!((own.len(), is, own[0].maybe), (1, want, maybe), "{known:?}");
-                assert_eq!(own[0].label, "the form");
-                // Its name is no address that it doesn't open.
-                let mut own = looks(&g.target, "/w");
-                right_workspace(&mut own, &known);
-                assert_eq!(
-                    own[0].label.contains("wrong"),
-                    own[0].target.contains("wrong")
-                );
+            trackers("ABC-1710?", &known, None, &mut got);
+            for _ in 0..2 {
+                both_workspaces(&mut got, &known);
+                assert_eq!(told(&got), want, "{known:?}");
             }
+            let Some(g) = known.iter().find(|s| s.from == "message") else {
+                continue;
+            };
+            // The same where the question itself has the address, or the brief after the others.
+            let own = looks(&format!("[the form]({0}) or {0} /w/a.png", g.target), "/w");
+            let mut late = own.clone();
+            both_workspaces(&mut late, &known);
+            assert_eq!(late[0].label, "the form");
+            assert_eq!(late.pop().unwrap().target, "/w/a.png");
+            assert_eq!(told(&late), want, "{known:?}");
+            let sources: Vec<Shown> = known
+                .iter()
+                .filter(|s| s.from != "message")
+                .cloned()
+                .collect();
+            let mut late = Vec::new();
+            trackers("ABC-1710?", &sources, None, &mut late);
+            late.push(own[0].clone());
+            both_workspaces(&mut late, &sources);
+            // What the owner typed is given too.
+            let first = late.iter().find(|l| l.from != TRACKER_OWNER).unwrap();
+            assert_eq!(first.target, g.target, "{known:?}");
+            assert_eq!(late.len(), want.len(), "{known:?}");
         }
         // Other links are left alone.
         let mut own = looks("https://example.com/ABC-1710 /w/a.png", "/w");
         let was = own.clone();
-        right_workspace(&mut own, &[trusted("right"), trusted("other")]);
+        both_workspaces(&mut own, &[place("a"), place("b")]);
         assert_eq!(own, was);
         let jira = "https://acme.atlassian.net/browse/ABC-1";
         assert_eq!(workspace(jira).as_deref(), Some("acme.atlassian.net"));

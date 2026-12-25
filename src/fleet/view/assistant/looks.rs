@@ -283,10 +283,14 @@ impl App {
                 .or(failed.then(|| " (not opened)".to_owned()))
                 .or(l.unchecked.then(|| " (not checked)".to_owned()))
                 // The session never linked it.
-                .or((l.from == looks::BUILT).then(|| {
-                    let of = looks::workspace(&l.target);
-                    format!(" (built{})", of.map_or(String::new(), |w| format!(", {w}")))
-                }))
+                .or_else(|| {
+                    let built = match l.from.as_str() {
+                        looks::BUILT => "built, ",
+                        looks::TRACKER_ISSUE | looks::TRACKER_OWNER => "",
+                        _ => return None,
+                    };
+                    looks::workspace(&l.target).map(|w| format!(" ({built}{w})"))
+                })
         };
         let origin = |l: &Look| {
             let how = if l.from == "made" { "made" } else { "from" };

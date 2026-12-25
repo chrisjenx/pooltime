@@ -448,11 +448,12 @@ fn a_built_address_is_told_and_opens() {
     let url = "https://linear.app/shop/issue/ABC-1710";
     let mut id = look("ABC-1710", url);
     id["from"] = json!("built");
+    id["maybe"] = json!(true);
     let mut a = app(item(json!([id]), Some("the mocks in ABC-1710")));
     for (w, h) in [(120, 40), (80, 24)] {
-        let row = row_of(&a, w, h, "Look first");
+        let row = row_of(&a, w, h, "Maybe");
         assert!(
-            row.contains("Look first ABC-1710 (built, linear.app/shop)"),
+            row.contains("Maybe      ABC-1710 (built, linear.app/shop)"),
             "{row}"
         );
     }
@@ -461,6 +462,28 @@ fn a_built_address_is_told_and_opens() {
     assert_eq!(all.len(), 1);
     // The browser opens it: nothing is asked for before.
     assert!(all[0].path.is_none() && all[0].url == url);
+}
+
+/// The session's own link stays first beside the tracker's, which says its workspace.
+#[test]
+fn two_workspaces_of_an_issue_are_both_there() {
+    let page = |ws: &str| format!("https://linear.app/{ws}/issue/ABC-1710");
+    let mut given = look("the form", &page("a"));
+    given["maybe"] = json!(true);
+    for (from, told) in [
+        ("built", "ABC-1710 (built, linear.app/b)"),
+        ("tracker_issue", "ABC-1710 (linear.app/b)"),
+        ("tracker_owner", "ABC-1710 (linear.app/b)"),
+    ] {
+        let mut other = look("ABC-1710", &page("b"));
+        (other["maybe"], other["from"]) = (json!(true), json!(from));
+        let a = app(item(json!([given, other]), Some("the mocks in ABC-1710")));
+        for (w, h) in [(120, 40), (80, 24)] {
+            let row = row_of(&a, w, h, "Maybe");
+            let (own, its) = (row.find("the form"), row.find(told));
+            assert!(own.is_some() && own < its, "{row}");
+        }
+    }
 }
 
 const ISSUE: &str = "https://github.com/o/shop/issues/163";
