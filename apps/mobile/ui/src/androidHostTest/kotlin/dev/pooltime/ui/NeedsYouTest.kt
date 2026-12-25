@@ -1,6 +1,7 @@
 package dev.pooltime.ui
 
 import android.view.View
+import androidx.activity.compose.setContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
@@ -54,6 +55,7 @@ import dev.pooltime.core.repo.ThemeMode
 import dev.pooltime.ui.components.COMPOSER_FIELD
 import dev.pooltime.ui.components.FLAG_TEXT
 import dev.pooltime.ui.components.NEEDS_YOU_BAR
+import dev.pooltime.ui.screens.PROFILE_CHIP
 import dev.pooltime.ui.screens.transcript.QUESTION_CARD
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -155,12 +157,19 @@ class NeedsYouTest {
 
     private fun show(theme: ThemeMode = ThemeMode.Light, open: String? = null) {
         koin = koinApplication { modules(server.modules(theme)) }
-        rule.setContent {
-            view = LocalView.current
-            KoinIsolatedContext(koin) { PooltimeApp() }
-        }
-        until("the list") { rule.onAllNodesWithTag(FLAG_TEXT, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() || server.snapshot.sessions.none { s -> s.needsYou != null && s.automated == null } }
+        compose()
+        until("the list") { rule.onAllNodesWithText("Live · 3/3 machines").fetchSemanticsNodes().isNotEmpty() }
         if (open != null) open(open)
+    }
+
+    /** As the app's activity does when it is made, again after a rotation. */
+    private fun compose() {
+        rule.activityRule.scenario.onActivity {
+            it.setContent {
+                view = LocalView.current
+                KoinIsolatedContext(koin) { PooltimeApp() }
+            }
+        }
     }
 
     /** As a tapped notification does. */
@@ -339,8 +348,14 @@ class NeedsYouTest {
     }
 
     @Test
+    @Config(qualifiers = "w800dp-h360dp-land-xxhdpi", fontScale = 2.0f)
+    fun theBarAndTheQuestionFitInLandscapeAtFontScale2() = barOverAQuestion("question-long-landscape-fs2")
+
+    @Test
     @Config(qualifiers = "w360dp-h640dp-xxhdpi", fontScale = 2.0f)
-    fun theBarAndTheQuestionFitAtFontScale2() {
+    fun theBarAndTheQuestionFitAtFontScale2() = barOverAQuestion("question-long-fs2")
+
+    private fun barOverAQuestion(name: String) {
         server.snapshot = fleet.copy(sessions = fleet.sessions.map { if (it.sessionId == "push") it.copy(needsYou = mock.copy(what = long)) else it })
         show(open = "push")
         until("the card") { rule.onAllNodesWithTag(QUESTION_CARD).fetchSemanticsNodes().isNotEmpty() }
@@ -350,8 +365,12 @@ class NeedsYouTest {
         assertEquals("the button's word is whole", 1, dismiss.lineCount)
         val bar = rule.onNodeWithTag(NEEDS_YOU_BAR).fetchSemanticsNode().boundsInRoot
         val card = rule.onNodeWithTag(QUESTION_CARD).fetchSemanticsNode().boundsInRoot
-        shot("question-long-fs2")
+        shot(name)
         assertTrue("the bar $bar ends above the card $card", bar.bottom <= card.top)
+        val note = rule.onNodeWithText("for 40m", substring = true).fetchSemanticsNode()
+        assertEquals("the age is in view, whole", note.size.height.toFloat(), note.boundsInRoot.height, 1f)
+        assertTrue(note.boundsInRoot.bottom <= bar.bottom)
+        assertTrue("a line of the text is in view", rule.onNodeWithTag(FLAG_TEXT).fetchSemanticsNode().boundsInRoot.height >= said.getLineBottom(0) - 1)
     }
 
     @Test
@@ -381,7 +400,7 @@ class NeedsYouTest {
         assertEquals(emptyList<String>(), server.sent.toList())
     }
 
-    private val call = "/sessions/tests/needs-you {\"dismiss\":true}"
+    private val call = "/sessions/tests/needs-you {\"dismiss\":true,\"since\":${phone.since}}"
 
     @Test
     fun leavingTheScreenSendsItAndARefusalIsSaidWhereTheOwnerIs() {
@@ -410,6 +429,55 @@ class NeedsYouTest {
         rule.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
         while (server.sent.isEmpty() && System.currentTimeMillis() - at < 4_000) Thread.sleep(20)
         assertEquals(listOf(call), server.sent.toList())
+    }
+
+    /** Dismisses the flag of device tests from the list. */
+    private fun dismissInTheList() {
+        rule.onNodeWithText("device tests").performTouchInput { longClick() }
+        shown("Dismiss \"Plug in your iPhone\"")
+        rule.onNodeWithText("Dismiss \"Plug in your iPhone\"").performClick()
+        shown("Dismissed: Plug in your iPhone")
+    }
+
+    @Test
+    fun turningThePhoneKeepsTheUndo() {
+        show()
+        dismissInTheList()
+        rule.activityRule.scenario.recreate()
+        compose()
+        shown("Dismissed: Plug in your iPhone")
+        assertEquals(emptyList<String>(), server.sent.toList())
+        rule.onNodeWithText("Undo").performClick()
+        shown("Plug in your iPhone · still working")
+        assertEquals(emptyList<String>(), server.sent.toList())
+    }
+
+    @Test
+    fun switchingTheProfileKeepsTheUndo() {
+        server.snapshot = fleet.copy(sessions = fleet.sessions.mapIndexed { i, s -> if (i % 2 == 0) s.copy(profile = "personal", profileLabel = "Personal") else s.copy(profile = "work", profileLabel = "Work") })
+        show()
+        dismissInTheList()
+        rule.onNodeWithTag(PROFILE_CHIP).performClick()
+        until("another profile") { rule.onAllNodesWithText("checkout-copy").fetchSemanticsNodes().isEmpty() || rule.onAllNodesWithText("release notes").fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithText("Undo").assertIsDisplayed().performClick()
+        gone("Dismissed: Plug in your iPhone")
+        // With nothing held a switch is said as before.
+        rule.onNodeWithTag(PROFILE_CHIP).performClick()
+        until("said") { rule.onAllNodesWithText("Showing", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(emptyList<String>(), server.sent.toList())
+    }
+
+    @Test
+    fun withAnOldAgentThePageAndTheTitleSayTheSameState() {
+        server.noTranscripts = true
+        show()
+        DeepLinks.handle("pooltime://session/mock")
+        shown("Update pooltime on laptop to read this session's conversation here.")
+        rule.onNodeWithText("Needs input · laptop · ~/git/shop-app").assertIsDisplayed()
+        rule.onNodeWithText("Needs input").assertIsDisplayed()
+        // The bar has the flag; no card says it again.
+        rule.onNodeWithText("Send feedback on the cart mock").assertDoesNotExist()
+        rule.onNodeWithText("Needs you: Send feedback on the cart mock").assertIsDisplayed()
     }
 
     @Test

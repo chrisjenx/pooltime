@@ -229,7 +229,7 @@ class SessionsRepository(
         class TakenBack : Exception()
         try {
             optimistic(id, { s -> if (s.needsYou?.let { sameFlag(it, flag) } == true) s.copy(needsYou = null, dismissed = s.needsYou) else s }) {
-                if (goes()) it.dismissFlag(id) else throw TakenBack()
+                if (goes()) it.dismissFlag(id, flag.since) else throw TakenBack()
             }
         } catch (_: TakenBack) {
         }

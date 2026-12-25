@@ -88,7 +88,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
+import dev.pooltime.ui.platform.rememberBeingRemade
 import androidx.lifecycle.compose.LifecycleStartEffect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -282,7 +284,7 @@ const val FLAG_TEXT = "flag-text"
  * What the session needs its owner to do, in full, under the title: the words of the push that was
  * tapped, in the reconnect bar's look. Where a large font leaves few words to a line, the button
  * goes under the text. Text that would fill the screen scrolls, sooner over an open question's or
- * plan's card ([overCard]).
+ * plan's card ([overCard]); how long it has waited stays in view.
  */
 @Composable
 fun NeedsYouBar(flag: NeedsYou, onDismiss: () -> Unit, modifier: Modifier = Modifier, overCard: Boolean = false) {
@@ -295,23 +297,40 @@ fun NeedsYouBar(flag: NeedsYou, onDismiss: () -> Unit, modifier: Modifier = Modi
             delay(15_000)
         }
     }
+    // Few lines over a card, as in landscape at a large font: all of it goes on one.
+    val flat = overCard && with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() / fontScale } < 300.dp
+    val most = if (flat) 48.dp else windowShare(if (overCard) 0.17f else 0.4f, max = Dp.Infinity)
     val said = @Composable { m: Modifier ->
-        Column(m.heightIn(max = windowShare(if (overCard) 0.17f else 0.4f, max = Dp.Infinity)).verticalScroll(rememberScrollState())) {
+        Box(m.heightIn(max = most).verticalScroll(rememberScrollState())) {
             Text("Needs you: ${flag.what}", Modifier.testTag(FLAG_TEXT), style = MaterialTheme.typography.bodyMedium)
-            Text(flagNote(flag, now), style = MaterialTheme.typography.labelMedium)
         }
+    }
+    val note = @Composable { m: Modifier, lines: Int ->
+        Text(flagNote(flag, now), m, style = MaterialTheme.typography.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
     }
     val dismiss = @Composable { TextButton(onClick = onDismiss) { Text("Dismiss", maxLines = 1) } }
     Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth().testTag(NEEDS_YOU_BAR)) {
-        BoxWithConstraints(Modifier.padding(start = Spacing.edge, end = Spacing.xs, top = Spacing.xs, bottom = Spacing.xs)) {
-            if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
-                Column(horizontalAlignment = Alignment.End) {
-                    said(Modifier.fillMaxWidth().padding(end = Spacing.m))
+        BoxWithConstraints(Modifier.padding(start = Spacing.edge, end = Spacing.xs).padding(vertical = if (flat) 0.dp else Spacing.xs)) {
+            if (flat) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    said(Modifier.weight(3f))
+                    note(Modifier.weight(2f, fill = false).padding(start = Spacing.m), 1)
                     dismiss()
+                }
+            } else if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
+                Column {
+                    said(Modifier.fillMaxWidth().padding(end = Spacing.m))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        note(Modifier.weight(1f), if (overCard) 2 else Int.MAX_VALUE)
+                        dismiss()
+                    }
                 }
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    said(Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        said(Modifier)
+                        note(Modifier, Int.MAX_VALUE)
+                    }
                     dismiss()
                 }
             }
@@ -321,7 +340,8 @@ fun NeedsYouBar(flag: NeedsYou, onDismiss: () -> Unit, modifier: Modifier = Modi
 
 /**
  * The snackbars of a flag dismissed on this screen: what it was, with Undo while it is [held], and
- * why the server [refused] one. Leaving the screen, or the app, sends it at once ([onLeave]).
+ * why the server [refused] one. Leaving the screen, or the app, sends it at once ([onLeave]); a
+ * screen made again because the phone was turned or folded offers the Undo for the time left.
  */
 @Composable
 fun DismissedFlag(held: Dismissals.Held?, refused: Flow<String>, snackbar: SnackbarHostState, onUndo: () -> Unit, onLeave: () -> Unit) {
@@ -334,12 +354,13 @@ fun DismissedFlag(held: Dismissals.Held?, refused: Flow<String>, snackbar: Snack
         if (r == SnackbarResult.ActionPerformed) onUndo()
     }
     val scope = rememberCoroutineScope()
+    val remade = rememberBeingRemade()
     LifecycleStartEffect(refused) {
         // Only while on screen: a refusal that comes after is said by the next one.
         val said = scope.launch { refused.collect { snackbar.showSnackbar(it) } }
         onStopOrDispose {
             said.cancel()
-            onLeave()
+            if (!remade()) onLeave()
         }
     }
 }

@@ -461,7 +461,7 @@ fun SessionDetailScreen(
             // An agent without transcripts: the peek, as before.
             Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
                 // The bar above has the flag.
-                SessionInfo(s.copy(needsYou = null), ui)
+                SessionInfo(s, ui, flagCard = false)
                 Gap(12)
                 Text("Update pooltime on ${s.machine} to read this session's conversation here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -576,9 +576,9 @@ fun SessionDetailScreen(
 
 /** The peek: state, the question it waits on, what it does, PRs, and where it runs. */
 @Composable
-private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
+private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean = true) {
     Header(s)
-    s.needsYou?.let { WaitCard("Needs you", it.what, stateColor(s)) }
+    if (flagCard) s.needsYou?.let { WaitCard("Needs you", it.what, stateColor(s)) }
     if (s.state == SessionState.Blocked) WaitCard("Waiting for you", s.needs ?: s.waitingFor ?: "This session needs input.", stateColor(s))
     s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
         Gap(20)

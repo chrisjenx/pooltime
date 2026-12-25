@@ -38,6 +38,7 @@ class NotificationChannelsTest {
         assertEquals(NotificationManager.IMPORTANCE_HIGH, channels.getValue("reminders").importance)
         assertEquals(NotificationManager.IMPORTANCE_LOW, channels.getValue("finished").importance)
         assertEquals(NotificationManager.IMPORTANCE_DEFAULT, channels.getValue("system").importance)
+        assertEquals("A Claude Code session asks a question, waits for approval or needs something from you", channels.getValue("waiting").description)
     }
 
     @Test

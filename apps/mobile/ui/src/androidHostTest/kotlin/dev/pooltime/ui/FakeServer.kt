@@ -43,6 +43,10 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
     /** Set to refuse every command with this message. */
     @Volatile
     var refusal: String? = null
+
+    /** As with an old agent: no session has a transcript. */
+    @Volatile
+    var noTranscripts = false
     private val streams = CopyOnWriteArrayList<ByteChannel>()
 
     /** Send every open stream [next], as the server does when the fleet changed. */
@@ -64,7 +68,7 @@ class FakeServer(@Volatile var snapshot: Snapshot, private val transcripts: Map<
         val stream = headersOf(HttpHeaders.ContentType, "text/event-stream")
         when {
             path.endsWith("/events") -> respond(ByteChannel().also { streams += it; it.event("snapshot", snapshot.json()) }, HttpStatusCode.OK, stream)
-            path.endsWith("/transcript") -> {
+            path.endsWith("/transcript") && !noTranscripts -> {
                 val page = TranscriptPage(transcripts[path.split('/').let { it[it.size - 2] }].orEmpty(), after = 1)
                 respond(ByteChannel().also { it.event("history", FleetJson.encodeToString(TranscriptPage.serializer(), page)) }, HttpStatusCode.OK, stream)
             }

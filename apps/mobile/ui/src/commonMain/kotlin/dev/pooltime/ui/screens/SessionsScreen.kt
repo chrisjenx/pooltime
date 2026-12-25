@@ -155,7 +155,8 @@ fun SessionsScreen(
     // A tap on the chip or a swipe on the header switches at once; a haptic and a short snackbar say to what.
     val switched: (ProfileFilter) -> Unit = { f ->
         haptics.tap()
-        scope.launch {
+        // Not in place of an Undo, which has its few seconds only: the chip says it too.
+        if (dismissed == null) scope.launch {
             snackbar.currentSnackbarData?.dismiss()
             snackbar.showSnackbar("Showing ${filterName(f, ui)}")
         }

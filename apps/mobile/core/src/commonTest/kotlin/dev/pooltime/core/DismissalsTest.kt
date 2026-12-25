@@ -97,7 +97,7 @@ class DismissalsTest {
         fun list() = SessionsViewModel(repo, ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(null))).also { scope.runCurrent() }
     }
 
-    private val call = """/fleet/v1/sessions/s1/needs-you {"dismiss":true}"""
+    private val call = """/fleet/v1/sessions/s1/needs-you {"dismiss":true,"since":5}"""
 
     @Test
     fun dismissCallsTheServer() = runTest {
