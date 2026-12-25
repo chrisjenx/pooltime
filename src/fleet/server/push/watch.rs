@@ -346,6 +346,10 @@ pub(crate) fn display_name(s: &FleetSession) -> String {
 pub const GLOBAL_CAP: usize = 20;
 pub const GLOBAL_WINDOW: Duration = Duration::from_secs(600);
 
+/// A session's finish is not told to a device that got news of that session this recently: it would
+/// take the news's place there, which is what the owner should read.
+const NEWS_FRESH: Duration = Duration::from_secs(600);
+
 /// The wait after a flag's push that failed ([`Limiter::flag_failed`]): the first, at least, and
 /// the longest it doubles to.
 const RETRY_MIN: Duration = Duration::from_secs(60);
@@ -358,7 +362,8 @@ pub struct Limiter {
     last: HashMap<(String, String, PushEvent), Instant>,
     /// The last push that told a device of a session's flag.
     flags: HashMap<(String, String), Instant>,
-    /// The last push that told a device of a session's news.
+    /// The last push that told a device of a session's news, kept for `min_interval` and at least
+    /// [`NEWS_FRESH`].
     news: HashMap<(String, String), Instant>,
     /// (device, session) whose flag's push failed: when it may be tried again, and the wait that
     /// made.
@@ -428,9 +433,16 @@ impl Limiter {
             .is_some_and(|t| now.saturating_duration_since(*t) < self.min_interval)
     }
 
+    /// Whether `device` got news of `session` less than [`NEWS_FRESH`] ago.
+    pub fn news_fresh(&self, device: &str, session: &str, now: Instant) -> bool {
+        self.news
+            .get(&(device.to_owned(), session.to_owned()))
+            .is_some_and(|t| now.saturating_duration_since(*t) < NEWS_FRESH)
+    }
+
     /// `device` was told of news of `session`.
     pub fn news_sent(&mut self, device: &str, session: &str, now: Instant) {
-        let keep = self.min_interval;
+        let keep = self.min_interval.max(NEWS_FRESH);
         self.news
             .retain(|_, t| now.saturating_duration_since(*t) < keep);
         self.news

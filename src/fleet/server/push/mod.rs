@@ -583,7 +583,7 @@ pub struct Tally {
     /// Tokens FCM called unregistered or invalid, now forgotten.
     pub dropped: usize,
     pub failed: usize,
-    /// Not sent: rate limited, or FCM asked to back off.
+    /// Not sent: rate limited, FCM asked to back off, or a finish right after news.
     pub skipped: usize,
 }
 
@@ -1978,6 +1978,12 @@ async fn catch_up(
             if held.reached(&t.session_id, &device.token) {
                 continue;
             }
+            if t.event == PushEvent::Finished
+                && limiter.news_fresh(&device.token, &t.session_id, now)
+            {
+                tally.skipped += 1;
+                continue;
+            }
             let too_soon = (t.what.is_some()
                 && limiter.retry_waits(&device.token, &t.session_id, now))
                 || (t.flag_alone() && limiter.flag_waits(&device.token, &t.session_id, now));
@@ -2098,6 +2104,12 @@ async fn deliver(
         let mut gone = Vec::new();
         for (i, device) in devices.iter().enumerate() {
             if !device.wants(notice.category) {
+                continue;
+            }
+            if t.event == PushEvent::Finished
+                && limiter.news_fresh(&device.token, &t.session_id, Instant::now())
+            {
+                tally.skipped += 1;
                 continue;
             }
             if dispatcher.backing_off()
@@ -5303,6 +5315,60 @@ mod tests {
         told(&fake, 3).await;
         a_tick().await;
         assert_eq!(bodies(&fake)[2..], ["two"]);
+    }
+
+    #[tokio::test]
+    async fn a_finish_does_not_replace_recent_news() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        let of = |id: &str, s| info(id, s, "claude-work", "Work");
+        let (working, done) = (SessionState::Working, SessionState::Done);
+        report(&state, vec![of("s0", working), of("s1", working)]);
+        a_tick().await;
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
+        // A phone the news did not reach, and a session without any, get the finish.
+        add_device(
+            &state,
+            "other",
+            Platform::Android,
+            Some(PushPrefs::default()),
+        );
+        report(&state, vec![of("s0", done), of("s1", done)]);
+        fake.wait_for(4).await;
+        a_tick().await;
+        let got = |token: &str| -> Vec<(Value, Value)> {
+            to(&fake, token)
+                .iter()
+                .map(|m| (m["data"]["event"].clone(), m["data"]["session"].clone()))
+                .filter(|(e, _)| e != "clear")
+                .collect()
+        };
+        let finished = |id: &str| (json!("finished"), json!(id));
+        let first = [(json!("news"), json!("s0")), finished("s1")];
+        assert_eq!(got("live-token"), first);
+        assert_eq!(got("other"), [finished("s0"), finished("s1")]);
+        // Nor does a finish held while the owner is at a view.
+        report(&state, vec![of("s0", working), of("s1", done)]);
+        a_tick().await;
+        typing(&state);
+        report(&state, vec![of("s0", done), of("s1", done)]);
+        a_look().await;
+        assert_eq!(got("other").len(), 2, "held");
+        nothing_held(&state).await;
+        assert_eq!(got("live-token"), first);
+        assert_eq!(got("other").len(), 3);
+        // One that comes later goes.
+        report(&state, vec![of("s0", working), of("s1", done)]);
+        a_tick().await;
+        let long_ago = Instant::now() - Duration::from_secs(600);
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        sender.limiter.news_sent("live-token", "s0", long_ago);
+        drop(sender);
+        let before = fake.messages().len();
+        report(&state, vec![of("s0", done), of("s1", done)]);
+        fake.wait_for(before + 2).await;
+        assert_eq!(got("live-token")[2..], [finished("s0")]);
     }
 
     #[tokio::test]
