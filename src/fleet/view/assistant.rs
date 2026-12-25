@@ -14,6 +14,7 @@ mod brief;
 mod dialog;
 mod first;
 mod home;
+mod images;
 mod line;
 pub mod looks;
 mod page;
@@ -47,6 +48,8 @@ use first::Ended;
 pub use first::{ask_failed, AskEnd};
 pub use home::Drawn;
 use home::Key;
+pub(in crate::fleet::view) use images::{after as images_after, tag_spans};
+pub use images::{unread_image, Images};
 use page::{Page, Section};
 use reply::Reply;
 use rich::{CardLines, Linker};
@@ -884,6 +887,10 @@ pub struct State {
     arrived: Option<Instant>,
     /// What the owner saw of a decision (`true`: its job's steps), to tell the server.
     saw: Vec<(i64, bool)>,
+    /// The images in what the owner writes to an item, by the numbers of their tags; and those on
+    /// a project's line.
+    images: HashMap<i64, Images>,
+    start_images: HashMap<home::Key, Images>,
     /// The jobs whose steps were seen here, and when.
     jobs_seen: HashMap<i64, u64>,
     /// The item that stands for each session the owner wrote to that asked nothing.
@@ -902,6 +909,8 @@ pub struct State {
     /// `enter` just went on to the next question, or started new work: another is dropped until
     /// then, and says this.
     enter_after: Option<(Instant, &'static str)>,
+    /// Until when an `enter` is the second press of one that took a completion.
+    took: Option<Instant>,
     confirm: Option<Confirm>,
     /// Until when keys that act at once are ignored ([`DISPLACED_FOR`]).
     guard_until: Option<Instant>,
@@ -1091,6 +1100,8 @@ impl State {
             fills: std::mem::take(&mut self.fills),
             saw: std::mem::take(&mut self.saw),
             jobs_seen: std::mem::take(&mut self.jobs_seen),
+            images: std::mem::take(&mut self.images),
+            start_images: std::mem::take(&mut self.start_images),
             says: std::mem::take(&mut self.says),
             starts: std::mem::take(&mut self.starts),
             tally: std::mem::take(&mut self.tally),
@@ -2528,6 +2539,9 @@ impl App {
         if key.code != KeyCode::Esc {
             self.assistant.leaving = false;
         }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() && self.took_just_now(now) {
+            return Action::None;
+        }
         if let Some(c) = self.assistant.confirm.clone() {
             // Only `y` sends: an Enter meant for something else never does.
             return match key.code {
@@ -2747,6 +2761,8 @@ impl App {
             return self.say_key(key, now);
         }
         match key.code {
+            // An image where nothing is written yet starts that.
+            KeyCode::Char('v') if ctrl => return Action::PasteImage,
             KeyCode::Esc if self.help => self.help = false,
             KeyCode::Esc if self.reply_esc(now) => {}
             KeyCode::Esc => self.card_close(),
@@ -3459,6 +3475,9 @@ impl App {
         }
         if self.assistant.compose.is_some() {
             return "enter mark it wrong · esc drop it".into();
+        }
+        if !self.suggestions().is_empty() {
+            return "tab/enter take it · ↑↓ pick · esc close the list".into();
         }
         if self.assistant.on_line() {
             return self.line_footer(width);

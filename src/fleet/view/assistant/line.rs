@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::home::Key;
 use super::page::fit_keys;
-use super::{App, Field, State, ViewMode, OWN_MOVE_FOR};
+use super::{App, Field, Images, State, ViewMode, OWN_MOVE_FOR};
 use crate::fleet::view::app::{Action, ANY_MACHINE};
 use crate::fleet::view::input::Input;
 use crate::fleet::view::model::truncate;
@@ -95,12 +95,15 @@ impl App {
     }
 
     /// A start that failed: its words are back on their line, before what was typed since.
-    pub(in crate::fleet::view) fn line_back(&mut self, key: Key, text: &str) {
+    pub(in crate::fleet::view) fn line_back(&mut self, key: Key, text: String, images: Images) {
         let project = key.1.clone();
+        let there = self.assistant.start_images.entry(key.clone()).or_default();
+        let (text, images) = super::images_after(text, images, there);
+        there.extend(images);
         let line = self.assistant.starts.entry(key).or_default();
         let typed = std::mem::take(&mut line.text);
         if typed.is_empty() {
-            line.set(text);
+            line.set(&text);
         } else {
             line.set(&format!("{text}\n{typed}"));
         }

@@ -6359,6 +6359,7 @@ mod assistant {
         mod replies;
         mod sessions;
         mod two_keys;
+        mod writing;
 
         const SHOP: &str = "acme/shop-app";
 

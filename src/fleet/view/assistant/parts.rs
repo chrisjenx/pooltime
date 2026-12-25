@@ -436,10 +436,9 @@ pub(super) fn typed_lines(
     ));
     let mut row = |out: &mut CardLines, text: String, style: Style| {
         let lead = lead.take().unwrap_or_else(|| " ".repeat(place.text));
-        out.push(Line::from(vec![
-            Span::styled(lead, grey),
-            Span::styled(text, style),
-        ]));
+        let mut spans = vec![Span::styled(lead, grey)];
+        spans.extend(super::tag_spans(&text, style));
+        out.push(Line::from(spans));
     };
     if let Some(hint) = writing.filter(|_| text.is_empty()) {
         out.cursor = Some((out.len(), place.text));

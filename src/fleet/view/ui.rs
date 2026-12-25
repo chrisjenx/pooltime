@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Pointer};
 use super::model::{
@@ -51,6 +51,8 @@ const INPUT_MAX_LINES: usize = 6;
 const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
 const SUGGESTIONS_SHOWN: usize = 12;
+/// The same, over what is written in the Assistant mode.
+const COMPLETIONS_SHOWN: usize = 8;
 /// Narrowest the name column gets; it widens to the longest name shown, up to half the width.
 const SUGGESTION_LABEL: usize = 16;
 
@@ -1037,8 +1039,8 @@ fn page_line(app: &App, width: u16) -> Option<(Vec<Line<'static>>, (usize, usize
             ));
         }
         None if on => {
-            let hint = format!("what to do in {project}, as a new session");
-            spans.push(Span::styled(truncate(&hint, room), grey()));
+            let hint = "the task, or / for a skill or command, @ for a machine";
+            spans.push(Span::styled(truncate(hint, room), grey()));
         }
         None => {
             spans.push(Span::styled("/", Style::new().fg(LAVENDER)));
@@ -1072,10 +1074,10 @@ fn wrapped(
             } else {
                 Span::raw("  ")
             };
-            Line::from(vec![
-                lead,
-                Span::raw(chars[*a..*b].iter().collect::<String>()),
-            ])
+            let text: String = chars[*a..*b].iter().collect();
+            let mut spans = vec![lead];
+            spans.extend(super::assistant::tag_spans(&text, Style::new()));
+            Line::from(spans)
         })
         .collect();
     (lines, (cur_line, cur_col))
@@ -1236,6 +1238,80 @@ fn fit_suggestions(n: usize, room: u16) -> (usize, u16) {
     }
 }
 
+/// How many of `n` completions show over what is written in at most `room` rows, and their rows.
+fn fit_completions(n: usize, room: u16) -> (usize, u16) {
+    let shown = n.min(COMPLETIONS_SHOWN);
+    let rows = (shown + usize::from(n > shown)) as u16;
+    match rows <= room {
+        true => (shown, rows),
+        false => ((room.max(2) - 1) as usize, room),
+    }
+}
+
+/// Where `n` completions go in the Assistant mode, with an empty row: over the line of a page, else
+/// under the row being written on, at the column of its words. No row moves for them.
+fn completions_at(app: &App, area: Rect, areas: &Areas, assist: Option<&Assist>, n: usize) -> Rect {
+    let over = |bottom: u16, x: u16| {
+        let (_, rows) = fit_completions(n, (bottom - areas.list.y).saturating_sub(1));
+        let height = (rows + 1).min(bottom - areas.list.y);
+        Rect::new(x, bottom - height, area.right() - x, height)
+    };
+    if app.assistant.on_line() {
+        return over(areas.rule1.y, area.x);
+    }
+    let (line, row, col) = match assist {
+        Some(Assist::Card {
+            lines,
+            cursor: Some((line, col)),
+            body,
+            offset,
+            ..
+        }) => (
+            lines.get(*line),
+            body.y + line.saturating_sub(*offset) as u16,
+            *col,
+        ),
+        Some(Assist::Screen {
+            lines,
+            cursor: Some((line, col)),
+            ..
+        }) => (lines.get(*line), areas.list.y + *line as u16, *col),
+        _ => return over(areas.rule1.y, area.x),
+    };
+    let words = line.map_or(0, |l| words_from(app, &l.to_string(), col));
+    // `❯` stands before the names, as before the options.
+    let x = area.x + (words.saturating_sub(4) as u16).min(area.width / 2);
+    let below = areas.foot.y.saturating_sub(row + 1);
+    // Too little under it to choose from: over it.
+    if below < 3 && row > areas.list.y + below {
+        return over(row, x);
+    }
+    let (_, rows) = fit_completions(n, below.saturating_sub(1));
+    Rect::new(x, row + 1, area.right() - x, (rows + 1).min(below))
+}
+
+/// The column the owner's words start at on the drawn row `line`, whose cursor is at `col`.
+fn words_from(app: &App, line: &str, col: usize) -> usize {
+    let indent = line.width() - line.trim_start().width();
+    let Some(input) = app.typed_to_session() else {
+        return indent;
+    };
+    let mut before = String::new();
+    let mut at = 0;
+    for c in line.chars() {
+        let w = c.width().unwrap_or(0);
+        if at + w > col {
+            break;
+        }
+        at += w;
+        before.push(c);
+    }
+    let typed: Vec<char> = input.text.chars().take(input.cursor).collect();
+    let same = (before.chars().rev().zip(typed.iter().rev())).take_while(|(a, b)| a == *b);
+    let same: usize = same.map(|(c, _)| c.width().unwrap_or(0)).sum();
+    col.saturating_sub(same).max(indent)
+}
+
 /// The peek box's tallest height in `area` (see [`layout`]).
 fn peek_room(area: Rect, help: u16) -> u16 {
     let foot = help.max(1);
@@ -1374,6 +1450,9 @@ fn card_links(
 struct Model {
     areas: Areas,
     assist: Option<Assist>,
+    /// Where they go, and whether that is over what is drawn there.
+    suggestions_at: Rect,
+    over: bool,
     suggestions: Vec<super::model::Suggestion>,
     /// The one picked.
     picked: usize,
@@ -1462,12 +1541,14 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let wanted = peek_parts
         .as_ref()
         .map(|(body, reply)| (body.len() + reply.0.len()) as u16 + reply_rows + 3);
+    // What the Assistant mode's words can be completed with goes over the rows beside them.
+    let over = app.mode == ViewMode::Assistant && choices.is_none();
     let areas = layout(
         area,
         foot_rows(app, area.width as usize),
         wanted,
         input.0.len(),
-        suggestions.len(),
+        if over { 0 } else { suggestions.len() },
     );
     let mut hit = Hit {
         list: areas.list,
@@ -1606,7 +1687,21 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
             }
         }
     });
+    let mut suggestions_at = areas.suggestions;
+    if over && !suggestions.is_empty() {
+        suggestions_at = completions_at(app, area, &areas, assist.as_ref(), suggestions.len());
+        let under = |y: u16| (suggestions_at.y..suggestions_at.bottom()).contains(&y);
+        // Nothing under it can be clicked.
+        (hit.links).retain(|l| !under(l.y) || l.x + (l.text.width() as u16) <= suggestions_at.x);
+        for (n, row) in hit.assistant.0.iter_mut().enumerate() {
+            if under(areas.list.y + n as u16) {
+                *row = None;
+            }
+        }
+    }
     let model = Model {
+        suggestions_at,
+        over,
         areas,
         assist,
         suggestions,
@@ -1641,7 +1736,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
 
     draw_header(frame, app, a.head);
 
-    if !m.suggestions.is_empty() {
+    if !m.suggestions.is_empty() && !m.over {
         frame.render_widget(
             Paragraph::new(suggestion_lines(
                 &m.suggestions,
@@ -1772,6 +1867,21 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
             }
             frame.render_widget(Paragraph::new(rule(area.width)), a.rule2);
         }
+    }
+    if m.over && !m.suggestions.is_empty() {
+        let at = m.suggestions_at;
+        frame.render_widget(ratatui::widgets::Clear, at);
+        // An empty row between them and what goes on: after them, or before those over the line.
+        let above = app.assistant.on_line();
+        let list = Rect {
+            y: at.y + u16::from(above && at.height > 1),
+            height: at.height.saturating_sub(1).max(1),
+            ..at
+        };
+        let (window, _) = fit_completions(m.suggestions.len(), list.height);
+        let width = at.width as usize;
+        let lines = suggestion_lines(&m.suggestions, m.picked, window, width);
+        frame.render_widget(Paragraph::new(lines), list);
     }
     if app.help {
         let mut lines = help_lines(app, width);

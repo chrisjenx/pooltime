@@ -459,7 +459,7 @@ fn ui_loop(
         .collect();
     sends.append(&mut answers);
     for a in app.assistant_flush(now) {
-        sends.extend(send_answer(&rt, &client, &tx, a));
+        sends.extend(send_answer(&rt, &client, &tx, with_images(&app, a)));
     }
     if !sends.is_empty() {
         let _ = rt.block_on(async {
@@ -763,7 +763,7 @@ fn ui_turns(
             | Action::AssistantAsk(_)
             | Action::AssistantSay { .. }
             | Action::AssistantSettle { .. }) => {
-                answers.extend(send_answer(rt, client, tx, a));
+                answers.extend(send_answer(rt, client, tx, with_images(app, a)));
             }
             Action::AssistantSetting { scope, level, care } => {
                 let (c, tx) = (client.clone(), tx.clone());
@@ -939,7 +939,7 @@ fn ui_turns(
             app.assistant_tick(now)
         };
         for a in due {
-            answers.extend(send_answer(rt, client, tx, a));
+            answers.extend(send_answer(rt, client, tx, with_images(app, a)));
         }
         answers.retain(|h| !h.is_finished());
         if let Some(s) = attach {
@@ -980,18 +980,41 @@ struct End {
     unsent: Vec<String>,
 }
 
+/// `a` with the images its words name.
+fn with_images(app: &App, a: Action) -> (Action, assistant::Images) {
+    let images = app.images_with(&a);
+    (a, images)
+}
+
+/// An image of answer `id` could not be read: its words come back, as nothing goes without it.
+fn unread(id: i64, text: String, e: &anyhow::Error) -> Msg {
+    Msg::AssistantRestore {
+        id,
+        text,
+        reason: assistant::unread_image(e),
+        unconfirmed: false,
+    }
+}
+
 /// Send one of the owner's answers (or more words for an answered session), or ask what became
 /// of one; what comes of it is a message. `None` for any other action.
 fn send_answer(
     rt: &tokio::runtime::Handle,
     client: &Client,
     tx: &Sender<Msg>,
-    a: Action,
+    (a, images): (Action, assistant::Images),
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (c, tx) = (client.clone(), tx.clone());
     Some(match a {
         Action::AssistantAnswer { id, text, force } => rt.spawn(async move {
-            let msg = match c.assistant_answer(id, &text, force).await {
+            let images = match clipboard::load(&images) {
+                Ok(images) => images,
+                Err(e) => {
+                    let _ = tx.send(unread(id, text, &e));
+                    return;
+                }
+            };
+            let msg = match c.assistant_answer(id, &text, &images, force).await {
                 Ok(v) if v["sent_as"] == "kept" => Msg::AssistantKept { id },
                 Ok(_) => Msg::AssistantSent { id },
                 Err(e) => answer_failed(id, text, force, &e),
@@ -1004,7 +1027,14 @@ fn send_answer(
             text,
             force,
         } => rt.spawn(async move {
-            let msg = match c.assistant_answers(id, &answers, force).await {
+            let images = match clipboard::load(&images) {
+                Ok(images) => images,
+                Err(e) => {
+                    let _ = tx.send(unread(id, text, &e));
+                    return;
+                }
+            };
+            let msg = match c.assistant_answers(id, &answers, &images, force).await {
                 Ok(v) if v["sent_as"] == "kept" => Msg::AssistantKept { id },
                 Ok(v) if answers.len() > 1 && v["sent_as"] == "message" => {
                     Msg::AssistantSentAsOne { id }
@@ -1019,7 +1049,14 @@ fn send_answer(
             session_id,
             text,
         } => rt.spawn(async move {
-            let msg = match c.reply(&session_id, &text, &[]).await {
+            let images = match clipboard::load(&images) {
+                Ok(images) => images,
+                Err(e) => {
+                    let _ = tx.send(unread(id, text, &e));
+                    return;
+                }
+            };
+            let msg = match c.reply(&session_id, &text, &images).await {
                 Ok((_, r)) if r.ok => Msg::AssistantSent { id },
                 Ok((m, r)) => say_refused(id, text, &m, r.error),
                 Err(e) => answer_failed(id, text, true, &e),

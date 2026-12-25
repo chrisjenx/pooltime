@@ -236,6 +236,7 @@ impl App {
             None if f.tab == Tab::Job => out.keep = Some((0, 1)),
             None => self.dialog_submit(&mut out, i, f, fr),
         }
+        self.image_links(&mut out, from, i.id);
         let first = out.keep.map_or(from, |(at, _)| at);
         if fr.fit.gap {
             out.push(Line::raw(""));
@@ -1196,7 +1197,7 @@ fn typed(
         }
         let text: String = chars[*a..*b].iter().collect();
         let more = (k + from + 1 == to && to < rows.len()).then_some(" …");
-        spans.push(Span::styled(text, style));
+        spans.extend(super::super::tag_spans(&text, style));
         spans.extend(more.map(Span::raw));
         out.push(Line::from(spans));
     }

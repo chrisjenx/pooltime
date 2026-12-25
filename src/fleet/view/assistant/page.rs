@@ -17,6 +17,7 @@ use super::first::{asking_words, Stage};
 use super::home::{
     clip, decisions, ends, first_sentence, project_name, real_risk, Drawn, Has, Key, WIDE,
 };
+use super::images::hidden_images;
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
 use super::rich::{CardLines, Linker};
@@ -1175,6 +1176,8 @@ impl App {
             KeyCode::Tab => return self.page_agree(now),
             KeyCode::Enter => return self.page_send(now),
             KeyCode::Char(c) if !ctrl && !alt => return self.page_letter(c, now),
+            // An image where nothing is written yet starts that.
+            KeyCode::Char('v') if ctrl => return Action::PasteImage,
             _ => {}
         }
         Action::None
@@ -2012,6 +2015,12 @@ impl App {
             _ => {}
         }
         keys.push(("shift+enter new line".into(), 1));
+        if self.takes_images(id) {
+            keys.push(("ctrl+v image".into(), 3));
+        }
+        if self.lists_files() {
+            keys.push(("@ file".into(), 4));
+        }
         if does != Enter::Close {
             keys.push(("esc stop writing".into(), 0));
             keys.push(("ctrl+c clear".into(), 0));
@@ -2624,12 +2633,18 @@ impl App {
                                 + kept.width()
                                 + if back { key.width() } else { 0 };
                             let max = room.saturating_sub(after + "you said \"\"".len()).max(4);
-                            let words = clip_cols(&whole, max);
+                            let mut words = clip_cols(&whole, max);
+                            let mut images = hidden_images(&whole, &words);
+                            if !images.is_empty() {
+                                let max = max.saturating_sub(images.width()).max(4);
+                                words = clip_cols(&whole, max);
+                                images = hidden_images(&whole, &words);
+                            }
                             let cut = words != whole;
                             let mut rest = vec![
                                 Span::styled("you said \"", grey),
                                 Span::raw(words),
-                                Span::styled(format!("\" · {tail}"), grey),
+                                Span::styled(format!("\"{images} · {tail}"), grey),
                             ];
                             if back {
                                 rest.extend(undo_key(key));
@@ -2951,6 +2966,7 @@ impl App {
         if let Some(c) = st.compose.as_ref().filter(|c| c.id == id) {
             parts::note_lines(out, &c.text, &place);
         }
+        self.image_links(out, from, id);
         if st.here() == Some(id) {
             self.sending_lines(out, (INDENT, INDENT + LABEL, edge), from);
         }
@@ -3678,7 +3694,8 @@ impl HeldRow<'_> {
                 if let Some(words) = words {
                     out.push(Span::styled("you said \"", grey));
                     out.push(Span::raw(words.to_owned()));
-                    out.push(Span::styled("\" · ", grey));
+                    let images = hidden_images(self.words, words);
+                    out.push(Span::styled(format!("\"{images} · "), grey));
                 }
                 out.extend(act_spans(acts));
                 out.push(Span::styled(format!(" · {tail}"), grey));
@@ -3708,6 +3725,8 @@ impl HeldRow<'_> {
             }
             let after = format!("{short}{undo}{kept}");
             let left = room.saturating_sub(said + wide(&brief, &after));
+            let images = hidden_images(self.words, &cut_cols(self.words, left)).width();
+            let left = left.saturating_sub(images);
             if left >= NAME_MIN {
                 let words = cut_cols(self.words, left);
                 return (

@@ -260,6 +260,13 @@ pub struct FilePart {
     pub size: Option<u64>,
 }
 
+/// `images` in `body`, where there are any: an older server knows none.
+fn with_images(body: &mut Value, images: &[PastedImage]) {
+    if !images.is_empty() {
+        body["images"] = json!(images);
+    }
+}
+
 impl Client {
     pub fn new(cfg: &ViewConfig) -> anyhow::Result<Client> {
         Ok(Client {
@@ -936,12 +943,15 @@ impl Client {
         &self,
         id: i64,
         text: &str,
+        images: &[PastedImage],
         force: bool,
     ) -> anyhow::Result<Value> {
+        let mut body = json!({ "text": text, "force": force });
+        with_images(&mut body, images);
         self.assistant_write(
             reqwest::Method::POST,
             &format!("/assistant/items/{id}/answer"),
-            Some(json!({ "text": text, "force": force })),
+            Some(body),
         )
         .await
     }
@@ -952,12 +962,15 @@ impl Client {
         &self,
         id: i64,
         answers: &[crate::fleet::dialog::DialogAnswer],
+        images: &[PastedImage],
         force: bool,
     ) -> anyhow::Result<Value> {
+        let mut body = json!({ "answers": answers, "force": force });
+        with_images(&mut body, images);
         self.assistant_write(
             reqwest::Method::POST,
             &format!("/assistant/items/{id}/answer"),
-            Some(json!({ "answers": answers, "force": force })),
+            Some(body),
         )
         .await
     }
@@ -1446,7 +1459,21 @@ pub(super) mod tests {
             .await
             .unwrap();
         c.assistant_projects(None).await.unwrap();
-        c.assistant_answer(3, "use B", true).await.unwrap();
+        c.assistant_answer(3, "use B", &[], true).await.unwrap();
+        let image = PastedImage {
+            id: 1,
+            ext: "png".into(),
+            data: "AA==".into(),
+        };
+        let answers = [Default::default()];
+        c.assistant_answers(4, &answers, &[image], false)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&seen.lock().unwrap().pop().unwrap().2).unwrap();
+        assert_eq!(
+            body["images"],
+            json!([{"id": 1, "ext": "png", "data": "AA=="}])
+        );
         c.assistant_set(
             &Scope::Project {
                 profile: "default".into(),
@@ -1497,7 +1524,7 @@ pub(super) mod tests {
     async fn a_conflict_carries_the_servers_words_and_status() {
         let msg = "the session has moved on: send with \"force\": true to answer anyway";
         let (c, _) = echo(409, json!({ "error": msg })).await;
-        let e = c.assistant_answer(1, "x", false).await.unwrap_err();
+        let e = c.assistant_answer(1, "x", &[], false).await.unwrap_err();
         let refused = e.downcast_ref::<crate::fleet::retry::Refused>().unwrap();
         assert_eq!(refused.status, reqwest::StatusCode::CONFLICT);
         assert_eq!(refused.message, msg);

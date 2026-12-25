@@ -8,7 +8,7 @@ use super::asks::{self, cut_cols, Act, Asks, NAME_MOST};
 use super::reply::Reply;
 use super::{clock, item_label, AItem, App, Confirm, State, ViewMode, AGREE_AFTER};
 use crate::fleet::proto::FleetSession;
-use crate::fleet::view::app::Action;
+use crate::fleet::view::app::{referenced, Action};
 use crate::fleet::view::model::{move_under_way, needs_input, state_group, Group};
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back.
@@ -451,6 +451,7 @@ impl App {
                 item.name.as_str()
             };
             let words = super::one_line(text);
+            let files = st.image_files(item.id, text);
             let l = match why {
                 Some(why) => {
                     let mut l = format!("pooltime: not sent to {name}: \"{words}\" ({why}).");
@@ -465,7 +466,10 @@ impl App {
                 ),
             };
             // Session text: nothing in it may reach the terminal as a control.
-            l.chars().filter(|c| !c.is_control()).collect::<String>()
+            format!("{l}{files}")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
         };
         // As they are now, where they were taken up again.
         let up = |id: &i64| (st.replies.get(id)).filter(|r| r.answers() > 0);
@@ -492,9 +496,12 @@ impl App {
             .chain(
                 (st.starts.iter())
                     .filter(|(_, i)| !i.text.trim().is_empty())
-                    .map(|((_, project), i)| {
+                    .map(|(key, i)| {
                         let words = super::one_line(&i.text);
-                        let l = format!("pooltime: not started in {project}: \"{words}\".");
+                        let images = st.start_images.get(key).cloned().unwrap_or_default();
+                        let files = super::images::files_of(&referenced(&i.text, images));
+                        let project = &key.1;
+                        let l = format!("pooltime: not started in {project}: \"{words}\".{files}");
                         l.chars().filter(|c| !c.is_control()).collect()
                     }),
             )
@@ -536,6 +543,9 @@ impl App {
         let st = &mut self.assistant;
         // The line shows on the page it was given on; elsewhere the footer says it.
         let shown = self.mode == ViewMode::Assistant && st.page_has(id) && !st.card_open();
+        if !st.has_words(id) {
+            st.images.remove(&id);
+        }
         let mut name = None;
         if let Some(a) = st.answered.iter_mut().find(|a| a.item.id == id) {
             a.way = Way::Sent { at, asked };
