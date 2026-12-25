@@ -144,6 +144,8 @@ pub enum Action {
         text: String,
         force: bool,
     },
+    /// Fetch what there is to look at for an item, and open it.
+    AssistantLook(Box<super::assistant::looks::LookOpen>),
     /// Have the session of an item asked for what its question lacks, before it is answered.
     AssistantAsk(i64),
     /// Set (not clear) a level or a care of a project or session.

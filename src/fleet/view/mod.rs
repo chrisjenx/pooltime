@@ -127,6 +127,12 @@ enum Msg {
     },
     /// What an open item card asked for.
     AssistantCard(Box<assistant::CardFetched>),
+    /// What came of opening what an item has to look at.
+    AssistantLooked {
+        id: i64,
+        failed: std::collections::HashMap<String, String>,
+        opened: bool,
+    },
     /// The tail of an open card's conversation (`None`: it couldn't be read).
     AssistantTranscript {
         id: i64,
@@ -866,6 +872,18 @@ fn ui_turns(
                     Ok("marked wrong".to_owned())
                 });
             }
+            Action::AssistantLook(o) => {
+                let (c, tx, links) = (client.clone(), tx.clone(), app.links.clone());
+                rt.spawn(async move {
+                    let browser = |url: &str| crate::cli::client::open_browser(url);
+                    let (failed, opened) = assistant::looks::open(&c, links, &o, browser).await;
+                    let _ = tx.send(Msg::AssistantLooked {
+                        id: o.id,
+                        failed,
+                        opened,
+                    });
+                });
+            }
             Action::OpenUrl(url) => {
                 if !crate::cli::client::open_browser(&url) {
                     app.set_status(format!("could not open {url}"), true, now);
@@ -1402,6 +1420,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::Assistant(Ok(fetched)) => app.assistant_loaded(fetched),
             Msg::Assistant(Err(text)) => app.assistant_failed(text, now),
             Msg::AssistantCard(fetched) => app.assistant_card_loaded(*fetched),
+            Msg::AssistantLooked { id, failed, opened } => app.assistant_looked(id, failed, opened),
             Msg::AssistantTranscript { id, said } => app.assistant_card_transcript(id, said),
             Msg::AssistantPeek { id, peek } => app.assistant_card_peek(id, peek.map(|p| *p)),
             Msg::AssistantSettingStored {

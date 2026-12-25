@@ -115,6 +115,7 @@ impl App {
         let linker = Linker {
             target: target.as_ref(),
             prs: open.as_ref().map_or(&[], Open::prs),
+            repo: crate::fleet::looks::repo_of(&i.project),
         };
         let text_w = f.edge.saturating_sub(f.text).max(8);
         let label = |l: &str| {
@@ -170,7 +171,10 @@ impl App {
         }
         let several = matches!(b.rec, Rec::Parts);
         let look = self.page_pr(i, b);
-        if let (true, Some(l), None) = (several, &b.look_first, &look) {
+        let rowed = !i.looks.is_empty() || self.gave_no_link(i, b);
+        // The row has its own key.
+        let look = look.filter(|_| !rowed);
+        if let (true, Some(l), None, false) = (several, &b.look_first, &look, rowed) {
             // With no pull request to name on its key, what to look at has its own line.
             out.push(Line::from(vec![
                 label("Look first"),
@@ -179,6 +183,7 @@ impl App {
         }
         // Colour is for what needs the owner: a pull request's number is only underlined.
         out.plain_links(from);
+        self.look_row(&mut out, i, b, f);
 
         // A reply the assistant sent: on the card, what it was asked; and what it said.
         let sent = SENT_KINDS.contains(&i.kind.as_str());
@@ -426,7 +431,10 @@ impl App {
                     } else {
                         words
                     };
-                    (b.looks().unwrap_or(head), words, style)
+                    let old = b
+                        .looks()
+                        .filter(|_| i.looks.is_empty() && !self.gave_no_link(i, b));
+                    (old.unwrap_or(head), words, style)
                 }
             };
             for (n, l) in wrap_even(&words, beside).into_iter().enumerate() {

@@ -3439,6 +3439,10 @@ pub enum Command {
         /// Recent tool calls wanted (default 12).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<u32>,
+        /// Also what it showed lately, and whether each opens ([`pooltime_plugin::Peek::shown`]).
+        /// Older agents send none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown: bool,
     },
     /// A page of the session's transcript ([`crate::fleet::transcript`]): the newest entries
     /// before `before` (default: the end), or the ones from `after` on. `agent_id` reads that
@@ -5799,6 +5803,7 @@ mod tests {
         let cmd = Command::Peek {
             session_id: "s".into(),
             tools: Some(3),
+            shown: true,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["kind"], "peek");

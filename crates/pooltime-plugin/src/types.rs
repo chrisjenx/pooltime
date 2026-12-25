@@ -340,6 +340,29 @@ pub struct Peek {
     pub suggested_reply: Option<String>,
     /// The transcript was read; `false` = older agent or no transcript, only `needs` is known.
     pub transcript: bool,
+    /// What it showed or made lately that its owner could open, oldest first, also from before
+    /// the owner's last message; only where that was asked for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<Shown>,
+}
+
+/// Something a session linked to, named or made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shown {
+    /// What it was called.
+    pub label: String,
+    /// An `https://` address, or a path on the session's machine (from `/` or `~/`).
+    pub target: String,
+    /// When it was written or made (Unix milliseconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// `message` (in the session's text), `dialog` (in a question), `made` (by a tool) or `sent`.
+    pub from: String,
+    /// Why it does not open: `gone`, `folder`, `big` or `refused`. None where it does, or where
+    /// nobody looked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wont: Option<String>,
 }
 
 /// A message in which a session asks its owner something.
@@ -780,6 +803,13 @@ mod tests {
             said: vec!["hi".into()],
             said_at: Some(2),
             said_ats: vec![Some(2)],
+            shown: vec![Shown {
+                label: "the cart".into(),
+                target: "~/cart.png".into(),
+                at: Some(1),
+                from: "message".into(),
+                wont: Some("gone".into()),
+            }],
             asks: Some(AskingMessage {
                 text: "ok?".into(),
                 at: Some(1),

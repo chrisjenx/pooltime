@@ -56,6 +56,8 @@ type Word = Vec<Piece>;
 pub struct Linker<'a> {
     pub target: Option<&'a Target>,
     pub prs: &'a [PrInfo],
+    /// Its repository, `owner/repo`, for the issues it names by number; empty for none.
+    pub repo: &'a str,
 }
 
 impl Linker<'_> {
@@ -179,6 +181,17 @@ impl Linker<'_> {
                     }),
                 });
             }
+        }
+        if let Some((url, len)) = crate::fleet::looks::number_link(core, self.repo) {
+            let mut w = around(Piece {
+                text: core[..len].to_owned(),
+                to: Some(To { url, fg: None }),
+            });
+            if len < core.len() {
+                let at = w.len() - usize::from(!tail.is_empty());
+                w.insert(at, Piece::plain(&core[len..]));
+            }
+            return w;
         }
         let Some(target) = self.target else {
             return vec![Piece::plain(word)];
@@ -793,6 +806,7 @@ mod tests {
         let l = Linker {
             target: Some(&target),
             prs: &[],
+            repo: "",
         };
         let words = l.words(
             "see [the shot](file:///home/u/repo/a%20b.png) and [docs](https://example.com/x).",
@@ -817,6 +831,7 @@ mod tests {
         let l = Linker {
             target: Some(&target),
             prs: &[],
+            repo: "",
         };
         let words = l.words("[shot.png](file:///home/u/repo/shot.png) and src/app.rs:12");
         let urls: Vec<String> = words
@@ -917,6 +932,7 @@ mod tests {
         let l = Linker {
             target: Some(&target),
             prs: &[],
+            repo: "",
         };
         let words = l.words("see file:///home/u/a.txt now");
         assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
@@ -979,6 +995,7 @@ mod tests {
         let l = Linker {
             target: None,
             prs: &prs,
+            repo: "",
         };
         let words = l.words("(see https://example.com/a), #412. #9");
         let t: Vec<_> = words.iter().flat_map(|w| texts(w)).collect();

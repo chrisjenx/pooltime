@@ -2010,6 +2010,7 @@ mod tests {
         let peek = Command::Peek {
             session_id: "s1".into(),
             tools: None,
+            shown: false,
         };
         let (r, _) = tokio::join!(
             state.call("m1", peek, Duration::from_secs(5)),
@@ -2064,6 +2065,7 @@ mod tests {
         let peek = Command::Peek {
             session_id: "s1".into(),
             tools: None,
+            shown: false,
         };
         let (r, _) = tokio::join!(
             state.call_quietly("m1", peek, Duration::from_secs(5)),
@@ -2081,6 +2083,7 @@ mod tests {
         let peek = || Command::Peek {
             session_id: "s1".into(),
             tools: None,
+            shown: false,
         };
         let r = state.call("m1", peek(), Duration::from_millis(20)).await;
         assert_eq!(r, Err(CallError::Timeout));

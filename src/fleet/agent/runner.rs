@@ -1353,6 +1353,104 @@ async fn file_scope(
     }
 }
 
+/// Opens files as a view reading a session may, on a thread that may block.
+struct Reader {
+    scope: FileScope,
+    with_session: bool,
+    repos: Vec<PathBuf>,
+    shared: Vec<PathBuf>,
+    machine: String,
+}
+
+type ReadLocated<'a> =
+    &'a dyn Fn(&str, Option<super::files::Span>) -> Result<super::files::Located, String>;
+
+impl Reader {
+    fn new(cfg: &AgentConfig, scope: FileScope, with_session: bool) -> Reader {
+        Reader {
+            scope,
+            with_session,
+            repos: super::files::repo_roots(cfg),
+            shared: super::files::share_hidden(cfg),
+            machine: cfg.machine.clone(),
+        }
+    }
+
+    fn with<T>(self, f: impl FnOnce(ReadLocated) -> T) -> T {
+        let FileScope {
+            mut roots,
+            folders,
+            session_folders,
+            protected,
+            transcript,
+        } = self.scope;
+        let home = crate::config::home_dir();
+        roots.extend(super::files::session_roots(
+            folders.iter().map(String::as_str),
+            home.as_deref(),
+            &self.repos,
+            &self.shared,
+            &protected,
+            super::files::git_toplevel,
+        ));
+        let refs = self.with_session.then(|| match &transcript {
+            Some(t) => {
+                crate::fleet::claude::refs::SessionRefs::of(t, &session_folders, home.as_deref())
+            }
+            None => crate::fleet::claude::refs::SessionRefs::none(),
+        });
+        let session = refs.as_ref().map(|refs| super::files::SessionFiles {
+            refs,
+            protected: &protected,
+            shared: &self.shared,
+            machine: &self.machine,
+        });
+        // A path in the session's folder that isn't there may be one the session wrote
+        // elsewhere (see `files::read_located`).
+        let lookup = super::files::Lookup {
+            folders: &session_folders,
+            transcript: transcript.as_deref(),
+        };
+        f(&|path, span| {
+            super::files::read_located(
+                &roots,
+                path,
+                session.as_ref(),
+                self.with_session.then_some(&lookup),
+                span,
+            )
+        })
+    }
+}
+
+/// How long a peek waits to know whether what the session showed opens.
+const SHOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// `shown` with why each doesn't open, by the rules a view opens it with; as it is when that
+/// takes too long.
+async fn checked(
+    cfg: &AgentConfig,
+    profiles: &ProfileSet,
+    p: &super::profiles::ProfileCli,
+    session_id: &str,
+    shown: Vec<pooltime_plugin::Shown>,
+) -> Vec<pooltime_plugin::Shown> {
+    let scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    let reader = Reader::new(cfg, scope, true);
+    let mut found = shown.clone();
+    let done = read_bounded(SHOWN_WAIT, move || {
+        let home = crate::config::home_dir();
+        reader.with(|read| {
+            crate::fleet::claude::shown::check(&mut found, home.as_deref(), |path| {
+                let one = super::files::Span { offset: 0, len: 1 };
+                read(path, Some(one)).map(|_| ())
+            });
+        });
+        found
+    });
+    done.await.unwrap_or(shown)
+}
+
 /// One watcher per profile's `jobs/` folder, each waking `wake`; started for the profiles that
 /// have none yet (their folder may appear later).
 fn start_watches(
@@ -4060,17 +4158,8 @@ async fn handle(
         } => {
             // The session the view reads: its folders (for relative references) and transcript.
             let session_id = session_id.as_deref().filter(|s| !s.is_empty());
-            let FileScope {
-                mut roots,
-                folders,
-                session_folders,
-                protected,
-                transcript,
-            } = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
-            let with_session = session_id.is_some();
-            let repos = super::files::repo_roots(cfg);
-            let shared = super::files::share_hidden(cfg);
-            let machine = cfg.machine.clone();
+            let scope = file_scope(cfg, profiles, routed.unwrap_or(default), session_id).await;
+            let reader = Reader::new(cfg, scope, session_id.is_some());
             let asked = path.clone();
             let path = path.clone();
             // A part of the file (a video or picture a browser shows), when asked.
@@ -4079,42 +4168,7 @@ async fn handle(
                 len: len.unwrap_or(super::files::MAX_SPAN),
             });
             let found = read_bounded(FILE_READ_WAIT, move || {
-                let home = crate::config::home_dir();
-                roots.extend(super::files::session_roots(
-                    folders.iter().map(String::as_str),
-                    home.as_deref(),
-                    &repos,
-                    &shared,
-                    &protected,
-                    super::files::git_toplevel,
-                ));
-                let refs = with_session.then(|| match &transcript {
-                    Some(t) => crate::fleet::claude::refs::SessionRefs::of(
-                        t,
-                        &session_folders,
-                        home.as_deref(),
-                    ),
-                    None => crate::fleet::claude::refs::SessionRefs::none(),
-                });
-                let session = refs.as_ref().map(|refs| super::files::SessionFiles {
-                    refs,
-                    protected: &protected,
-                    shared: &shared,
-                    machine: &machine,
-                });
-                // A path in the session's folder that isn't there may be one the session
-                // wrote elsewhere (see `files::read_located`).
-                let lookup = super::files::Lookup {
-                    folders: &session_folders,
-                    transcript: transcript.as_deref(),
-                };
-                super::files::read_located(
-                    &roots,
-                    &path,
-                    session.as_ref(),
-                    with_session.then_some(&lookup),
-                    span,
-                )
+                reader.with(|read| read(&path, span))
             })
             .await
             .ok_or_else(|| {
@@ -4140,9 +4194,17 @@ async fn handle(
                 ..Default::default()
             })
         }
-        Command::Peek { session_id, tools } => {
+        Command::Peek {
+            session_id,
+            tools,
+            shown,
+        } => {
             let tools = tools.map_or(crate::fleet::claude::peek::DEFAULT_TOOLS, |t| t as usize);
-            let mut peek = cli.peek(session_id, tools).await?;
+            let mut peek = cli.peek_with(session_id, tools, *shown).await?;
+            if !peek.shown.is_empty() {
+                let p = routed.unwrap_or(default);
+                peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
+            }
             peek.machine = cfg.machine.clone();
             Ok(CommandResult {
                 ok: true,
@@ -5726,6 +5788,7 @@ esac
                 Command::Peek {
                     session_id: sid(),
                     tools: None,
+                    shown: false,
                 },
                 Command::Transcript {
                     session_id: sid(),

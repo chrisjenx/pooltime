@@ -319,7 +319,10 @@ impl App {
     pub(super) fn owed(&self, i: &AItem) -> Option<Owed> {
         let ask = i.ask.as_deref().filter(|a| !a.missing.is_empty())?;
         let look = i.brief.as_deref().and_then(|b| b.look_first.as_deref());
-        if SENT_KINDS.contains(&i.kind.as_str()) || look.is_some_and(|l| !l.trim().is_empty()) {
+        // Unless there is nothing to look at: then that is what it owes.
+        let link = ask.missing.contains(&Missing::Link);
+        let look = look.is_some_and(|l| !l.trim().is_empty()) && !link;
+        if SENT_KINDS.contains(&i.kind.as_str()) || look {
             return None;
         }
         let can = || {

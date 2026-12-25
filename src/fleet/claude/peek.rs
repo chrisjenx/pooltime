@@ -32,6 +32,12 @@ const MAX_IMAGES: usize = 8;
 impl ClaudeCli {
     /// Peek at the session `session_id` on this machine, with up to `tools` recent tool calls.
     pub async fn peek(&self, session_id: &str, tools: usize) -> Result<Peek> {
+        self.peek_with(session_id, tools, false).await
+    }
+
+    /// [`Self::peek`], with what the session showed lately ([`super::shown`]; nobody looked yet
+    /// whether it opens) when `shown`.
+    pub async fn peek_with(&self, session_id: &str, tools: usize, shown: bool) -> Result<Peek> {
         let dir = self.resolved_config_dir();
         let sid = session_id.to_owned();
         let found = tokio::task::spawn_blocking(move || job_for_session(&dir, &sid)).await?;
@@ -55,6 +61,12 @@ impl ClaudeCli {
                     let mut p = parse_live(&text, tools, |uuid| {
                         live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
                     });
+                    if shown {
+                        p.shown = super::shown::read(path, |uuid| {
+                            live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
+                        })
+                        .unwrap_or_default();
+                    }
                     p.transcript = true;
                     p
                 }
@@ -408,7 +420,7 @@ impl Dialog {
 }
 
 /// When a row was written (Unix ms).
-fn written_at(row: &Value) -> Option<u64> {
+pub(super) fn written_at(row: &Value) -> Option<u64> {
     super::state::parse_iso_ms(row.get("timestamp")?.as_str()?)
 }
 

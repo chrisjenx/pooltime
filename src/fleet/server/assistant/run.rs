@@ -29,7 +29,7 @@ use super::store::{
 use super::summary::Summaries;
 use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
-use crate::fleet::ask::{self, Askable, Refusal};
+use crate::fleet::ask::{self, Askable, Missing, Refusal};
 use crate::fleet::claude::actions::REPLY_QUEUED;
 use crate::fleet::claude::peek::MAX_SAID;
 use crate::fleet::guess;
@@ -1378,6 +1378,7 @@ async fn peek(state: &FleetState, job: &Job) -> Option<Peek> {
     let command = Command::Peek {
         session_id: job.sid().to_string(),
         tools: None,
+        shown: true,
     };
     match state
         .call_quietly(job.machine(), command, state.settings.command_wait)
@@ -1456,6 +1457,7 @@ async fn look(
         answers: Vec::new(),
         parts: Vec::new(),
         looks: Vec::new(),
+        peek: None,
         question_at: None,
         examples: false,
         own_words: false,
@@ -1607,9 +1609,10 @@ async fn look(
         Ok(at) => at.is_some_and(|at| wrote.is_none_or(|t| t <= at)),
         Err(_) => true,
     };
-    let (looks, question_at) = looks_of(&job.session, &peek, stall);
+    let (looks, question_at) = looks_of(&job.session, &peek, stall, None);
     let rec = Recorder {
         looks,
+        peek: Some(&peek),
         question_at,
         wrote: typed.max(replied),
         askable: match before {
@@ -2002,16 +2005,118 @@ pub(crate) fn shown_question(s: &FleetSession, peek: &Peek, stall: StallKind) ->
     Some(guess::no_home_paths(&guess::plain(&text)))
 }
 
-/// What the message the stall is about links to, and when it was written.
+/// What there is to look at for the stall ([`looks::find`]), and when its message was written:
+/// what its dialog and its message link to and name; else, where the judge names something to
+/// `look_first` at or the question speaks of something shown, what came before.
 pub(crate) fn looks_of(
     s: &FleetSession,
     peek: &Peek,
     stall: StallKind,
+    look_first: Option<&str>,
 ) -> (Vec<Look>, Option<u64>) {
+    let cwd = &s.info.cwd;
     let message = stall::asking_message(Some(s), peek, stall);
-    message.map_or((Vec::new(), None), |(text, at)| {
-        (looks::looks(text, &s.info.cwd), at)
+    let (text, at) = message.unwrap_or_default();
+    let asks = dialog(peek, stall);
+    let mut asked = String::new();
+    for q in asks {
+        let options = q.options.iter();
+        let of = options.flat_map(|o| [Some(&o.label), o.description.as_ref(), o.preview.as_ref()]);
+        for t in [Some(&q.question)].into_iter().chain(of).flatten() {
+            asked.push_str(t);
+            asked.push('\n');
+        }
+    }
+    let opened = (!asks.is_empty()).then(|| peek.question.as_ref()?.at);
+    let put = opened.flatten().or(at);
+    let mut own = looks::looks(&asked, cwd);
+    // What its agent found in the same words, files named by a path from its folder too.
+    let there = |from: &'static str, when: Option<u64>| {
+        let when = when.filter(|_| !peek.shown.is_empty());
+        let of =
+            move |x: &&pooltime_plugin::Shown| x.from == from && when.is_some() && x.at == when;
+        peek.shown.iter().filter(of).map(looks::plain)
+    };
+    own.extend(there("dialog", opened.flatten()));
+    own.extend(looks::looks(text, cwd));
+    own.extend(there("message", at));
+    looks::once(&mut own);
+    let before = said_before(peek, cwd, at);
+    let shown = if peek.shown.is_empty() {
+        &before
+    } else {
+        &peek.shown
+    };
+    let question = if asks.is_empty() {
+        near_question(text)
+    } else {
+        &asked
+    };
+    let what = look_first.map(str::to_owned);
+    let what = what.or_else(|| looks::speaks_of(question));
+    let meant = what.as_deref().map(|what| looks::Meant {
+        what,
+        question,
+        judged: look_first.is_some(),
+    });
+    (looks::find(own, shown, put, meant), at)
+}
+
+/// Add every issue and pull request an item names to its `looks`: first those the owner reads of on
+/// its card (`said`, the brief), then those of what it `asked`.
+pub(crate) fn name_numbers<'a>(
+    looks: &mut Vec<Look>,
+    project: &str,
+    said: impl Iterator<Item = &'a str>,
+    brief: Option<&'a ItemBrief>,
+    asked: Option<&'a AskedOf>,
+) {
+    let mut all: Vec<&str> = said.collect();
+    if let Some(b) = brief {
+        all.extend(
+            [&b.needs, &b.look_first]
+                .into_iter()
+                .flatten()
+                .map(|s| s.as_str()),
+        );
+        all.extend(b.facts.iter().map(|f| f.text.as_str()));
+        for p in &b.parts {
+            all.push(&p.ask);
+            all.extend(p.options.iter().map(String::as_str));
+        }
+    }
+    all.extend(asked.map(|a| a.text.as_str()));
+    looks::numbers(&all.join("\n"), looks::repo_of(project), looks);
+}
+
+/// Where `text` asks, with what stands right around that.
+fn near_question(text: &str) -> &str {
+    const BEFORE: usize = 700;
+    const AFTER: usize = 200;
+    let asks = stall::question_span(text).unwrap_or(text.len()..text.len());
+    let start = text.floor_char_boundary(asks.start.saturating_sub(BEFORE));
+    let end = text.ceil_char_boundary((asks.end + AFTER).min(text.len()));
+    &text[start..end]
+}
+
+/// What an older agent sends of the messages before the one written `at`.
+fn said_before(peek: &Peek, cwd: &str, at: Option<u64>) -> Vec<pooltime_plugin::Shown> {
+    if !peek.shown.is_empty() || !stall::timed(peek) {
+        return Vec::new();
+    }
+    let said = peek.said.iter().zip(&peek.said_ats);
+    let said = said.filter(|(_, t)| **t != at);
+    said.flat_map(|(text, t)| {
+        let found = looks::looks(text, cwd).into_iter();
+        found.map(|l| pooltime_plugin::Shown {
+            label: l.label,
+            target: l.target,
+            at: *t,
+            from: "message".into(),
+            wont: None,
+        })
     })
+    .collect()
 }
 
 /// The most kept of a message that asks, and of each text in a dialog.
@@ -2210,6 +2315,8 @@ struct Recorder<'a> {
     parts: Vec<BriefPart>,
     /// What the message it is about links to, and when that was written ([`looks_of`]).
     looks: Vec<Look>,
+    /// What that was found in.
+    peek: Option<&'a Peek>,
     question_at: Option<u64>,
     /// The judge was shown the owner's past answers: its verdict may lean on them, so it is
     /// never acted on at a level that sends.
@@ -3509,6 +3616,31 @@ impl Recorder<'_> {
             && self.stall == StallKind::LooseEnds
             && d.question.as_deref().is_none_or(|q| q.trim().is_empty())
             && d.brief.as_ref().is_none_or(|b| b.parts.is_empty());
+        let first = d.brief.as_ref().and_then(|b| b.look_first.as_deref());
+        let first = first.filter(|l| !l.trim().is_empty());
+        let mut looks = match (self.peek, first) {
+            (Some(p), Some(_)) => looks_of(&self.job.session, p, self.stall, first).0,
+            _ => self.looks.clone(),
+        };
+        // Told to look, with nothing to open: the session is to say where it is.
+        let blind = first.is_some()
+            && matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
+            && !first.is_some_and(|l| looks::shows(&looks, l))
+            && s.info.prs.is_empty();
+        let said = [d.question.as_deref()].into_iter().flatten();
+        let said = said.chain(d.suggested_answers.iter().map(String::as_str));
+        let project = &s.info.project;
+        name_numbers(
+            &mut looks,
+            project,
+            said,
+            d.brief.as_ref(),
+            self.asked.as_ref(),
+        );
+        let ask = match d.ask {
+            None if blind => Some(SessionAsk::owed(vec![Missing::Link], self.askable)),
+            ask => ask,
+        };
         let item = Item {
             id: 0,
             profile: self.job.policy.profile.clone(),
@@ -3543,9 +3675,9 @@ impl Recorder<'_> {
             brief: d.brief,
             judged_at: Some(now),
             // What waits on nobody owes nothing.
-            ask: d.ask.filter(|a| !to_check || a.at.is_some()),
+            ask: ask.filter(|a| !to_check || a.at.is_some()),
             unread: d.unread,
-            looks: self.looks.clone(),
+            looks,
             question_at: self.question_at,
             in_text: self.in_text,
             place: Some(self.place.clone()),
@@ -3726,7 +3858,6 @@ mod tests {
     use pooltime_plugin::Peek;
 
     use crate::config::{AssistantCfg, Care, Level, ProfileCfg};
-    use crate::fleet::ask::Missing;
     use crate::fleet::grounds::{self, Grounds};
     use crate::fleet::proto::{
         capability, Activity, ActivityKind, AskType, BriefFact, Command, CommandResult, Confidence,
@@ -9279,6 +9410,7 @@ mod tests {
         let look = |label: &str, target: &str| Look {
             label: label.into(),
             target: target.into(),
+            ..Look::default()
         };
         let screens = vec![
             look("Voice search while you drive", "/w/voice.png"),
@@ -9316,8 +9448,53 @@ mod tests {
             offline_since: None,
             placement: None,
         };
-        let (looks, _) = looks_of(&s, &p, StallKind::Question);
+        let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
         assert_eq!(looks, [look("the log", "/w/log.md")]);
+    }
+
+    /// The judge says to look at the drawings, which an earlier message links to; or nothing does.
+    #[tokio::test]
+    async fn what_a_judge_says_to_look_at_is_found_or_owed() {
+        const ASKS: &str = "The page is drawn, it has all of #163. Is it good to build?";
+        let shown = |target: &str, wont: Option<&str>| pooltime_plugin::Shown {
+            label: "The page".into(),
+            target: target.into(),
+            at: Some(70),
+            from: "message".into(),
+            wont: wont.map(str::to_owned),
+        };
+        let there = shown("/w/page.png", None);
+        let gone = shown("/w/page.png", Some("gone"));
+        for (shown, opens) in [(vec![there], true), (vec![gone], false), (vec![], false)] {
+            for (project, link) in [("o/shop", true), ("~/notes", false)] {
+                let d = tempfile::tempdir().unwrap();
+                let state = fleet_in(d.path(), on());
+                level(&state, "default", project, Level::Shadow, Care::Normal);
+                report_default(&state, vec![done("s1", project)]);
+                let mut p = the_peek(&[ASKS]);
+                (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+                p.shown.clone_from(&shown);
+                let mut v = verdict(Verdict::Hold, Confidence::High, None);
+                v.brief.look_first = Some("the drawings".into());
+                let f = fake(&state, "m1", answers_peek(p, judged(v)));
+                let mut sup = Supervisor::new(a(&state).clone());
+                run(&mut sup, &state).await;
+                let peeks = f.commands();
+                assert!(peeks
+                    .iter()
+                    .any(|c| matches!(c, Command::Peek { shown: true, .. })));
+                let item = open(&state).remove(0);
+                let files = item.looks.iter().filter(|l| l.target.starts_with('/'));
+                let files: Vec<_> = files.map(|l| (l.at, l.wont.is_none())).collect();
+                let want: Vec<_> = shown.iter().map(|_| (Some(70), opens)).collect();
+                assert_eq!(files, want);
+                let owed = item.ask.map(|a| (a.missing, a.state));
+                let want = (!opens).then(|| (vec![Missing::Link], AskState::Offered));
+                assert_eq!(owed, want, "{shown:?}");
+                let issue = "https://github.com/o/shop/issues/163";
+                assert_eq!(item.looks.iter().any(|l| l.target == issue), link);
+            }
+        }
     }
 
     const ASK: &str = "Step one is done. Should I also backfill the old rows?";

@@ -6351,6 +6351,7 @@ mod assistant {
         mod first;
         mod footer;
         mod line;
+        mod looks;
         mod random;
         mod replies;
         mod sessions;
@@ -7624,6 +7625,27 @@ mod assistant {
 
         fn at(mins: u64) -> String {
             crate::fleet::view::assistant::as_of(NOW - mins * 60_000, NOW)
+        }
+
+        #[test]
+        fn nothing_waits_is_not_said_over_a_decision() {
+            let says = |needs: Vec<Value>| {
+                let mut a = stands(needs, 5, false);
+                let ov = a.assistant.overview.clone().unwrap();
+                let mut rows = a.assistant.projects.clone();
+                let one = rows.iter_mut().find(|p| p.project == SHOP).unwrap();
+                one.overall = Some("Nothing waits on you. Checkout is built.".into());
+                one.moving = Some("Nothing waits on you.".into());
+                load(&mut a, ov, rows);
+                let first = screen(&a, 120, 40);
+                (first, screen(&paged(a), 120, 40))
+            };
+            let (first, page) = says(two());
+            for s in [&first, &page] {
+                assert!(s.contains("Checkout is built."), "{s}");
+                // (The first screen has a list of that name.)
+                assert!(!s.contains("Nothing waits on you"), "{s}");
+            }
         }
 
         /// `stands` with the cursor on the other project.

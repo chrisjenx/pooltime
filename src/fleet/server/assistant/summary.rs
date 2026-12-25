@@ -798,7 +798,7 @@ fn denies(sentence: &str) -> bool {
 
 /// `s` without the sentences that say nothing waits on the owner, where something does
 /// (`waits`): a decision may be there only to be waved through, and still is one.
-fn no_denial(s: ProjectSummary, waits: bool) -> ProjectSummary {
+pub(crate) fn no_denial(s: ProjectSummary, waits: bool) -> ProjectSummary {
     if !waits {
         return s;
     }
