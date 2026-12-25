@@ -2241,7 +2241,14 @@ impl AssistantStore {
     /// Whether the message of these `lines` that shows in session `sid` at `at` was typed there:
     /// nothing went to the session around then, none of its lines was in anything delivered (to
     /// any session: one may go on under another id), and deliveries were recorded all along.
-    pub fn was_typed(&self, sid: &str, at: u64, lines: &[String]) -> anyhow::Result<bool> {
+    /// `salt`: the lines are hashed with it.
+    pub fn was_typed(
+        &self,
+        sid: &str,
+        at: u64,
+        lines: &[String],
+        salt: Option<&str>,
+    ) -> anyhow::Result<bool> {
         let from = self.note(DELIVERIES)?.and_then(|t| t.parse::<u64>().ok());
         if lines.is_empty() || from.is_none_or(|from| at < from) {
             return Ok(false);
@@ -2259,6 +2266,13 @@ impl AssistantStore {
         )?;
         if near {
             return Ok(false);
+        }
+        if let Some(salt) = salt {
+            let mut all = conn.prepare("SELECT DISTINCT line FROM assistant_delivered")?;
+            let all = all.query_map([], |r| r.get::<_, String>(0))?;
+            let all = all.collect::<Result<Vec<String>, _>>()?;
+            let sent = grounds::salted(&all, salt);
+            return Ok(!sent.iter().any(|s| lines.contains(s)));
         }
         let mut same =
             conn.prepare("SELECT EXISTS (SELECT 1 FROM assistant_delivered WHERE line = ?1)")?;
@@ -2819,7 +2833,11 @@ pub(crate) mod tests {
         let (s, d) = store();
         let key = grounds::line_keys;
         let typed = |s: &AssistantStore, sid: &str, at, text: &str| {
-            s.was_typed(sid, at, &key(text)).unwrap()
+            let known = s.was_typed(sid, at, &key(text), None).unwrap();
+            // The same under a salt of its own.
+            let salted = grounds::salted(&key(text), "x");
+            assert_eq!(s.was_typed(sid, at, &salted, Some("x")).unwrap(), known);
+            known
         };
         let at = 100 * MIN;
         assert!(!typed(&s, "s1", at, "Use region B."), "not known yet");
@@ -2827,7 +2845,10 @@ pub(crate) mod tests {
         s.deliveries_from(99 * MIN).unwrap();
         assert!(typed(&s, "s1", at, "Use region B."));
         assert!(!typed(&s, "s1", 49 * MIN, "Use region B."), "before that");
-        assert!(!s.was_typed("s1", at, &[]).unwrap(), "no lines to look for");
+        assert!(
+            !s.was_typed("s1", at, &[], None).unwrap(),
+            "no lines to look for"
+        );
         s.note_delivery("s1", "Use region B.\n\nAnd rest", at)
             .unwrap();
         s.note_delivery("s3", "\u{1F44D}", at).unwrap();

@@ -2381,6 +2381,7 @@ async fn peek_routes_to_the_holder_needs_the_capability_and_returns_the_peek() {
             session_id: "new-s0".into(),
             tools: Some(50),
             shown: false,
+            salt: None,
         }
     );
     let path = format!("/fleet/v1/commands/{}/result", cmds[0].id);

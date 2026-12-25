@@ -1392,6 +1392,7 @@ async fn peek(state: &FleetState, job: &Job) -> Option<Peek> {
         session_id: job.sid().to_string(),
         tools: None,
         shown: true,
+        salt: None,
     };
     match state
         .call_quietly(job.machine(), command, state.settings.command_wait)
@@ -1428,10 +1429,17 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
     if !matches!(level, Ok(l) if l != Level::Off) {
         return;
     }
+    // Made for this one question, and kept nowhere.
+    let salt = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
     let command = Command::Peek {
         session_id: item.session_id.clone(),
         tools: None,
         shown: false,
+        salt: Some(salt.clone()),
     };
     let wait = state.settings.command_wait;
     let Ok(r) = state.call_quietly(&s.machine, command, wait).await else {
@@ -1451,11 +1459,16 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
     // Of all it says, not of what is shown of it. An older agent tells that only where it is short.
     let lines = match said.lines.is_empty() {
         true if said.text.ends_with('\u{2026}') => return,
-        true => crate::fleet::grounds::line_keys(&said.text),
+        true => {
+            let keys = crate::fleet::grounds::line_keys(&said.text);
+            crate::fleet::grounds::salted(&keys, &salt)
+        }
         false => said.lines,
     };
     let a2 = a.clone();
-    let typed = tokio::task::spawn_blocking(move || a2.typed_there(&sid, at, &lines)).await;
+    let typed = move || a2.typed_there(&sid, at, &lines, Some(&salt));
+    let typed = tokio::task::spawn_blocking(typed);
+    let typed = typed.await;
     if !matches!(typed, Ok(Ok(true))) {
         return;
     }
@@ -3443,8 +3456,8 @@ impl Recorder<'_> {
     }
 
     /// The jobs the owner put off that `item` asks of again: this session's, with the same thing to
-    /// do, or the same question where one of them doesn't say what that is ("Is it done?" fits any
-    /// job). Any other stays put off: one that is listed twice can be taken off, a lost one is gone.
+    /// do, or the same question about it in other words, or the same question in the same message where
+    /// one of them doesn't say what that is ("Is it done?" fits any job). Any other stays put off: one that is listed twice can be taken off, a lost one is gone.
     async fn asked_anew(&self, item: &Item) -> Vec<i64> {
         if item.brief.as_ref().is_none_or(|b| b.job != Some(true)) {
             return Vec::new();
@@ -3457,13 +3470,20 @@ impl Recorder<'_> {
             !words(a).is_empty() && words(a) == words(b)
         };
         let what = |i: &Item| i.brief.as_ref().and_then(|b| b.job_what.clone());
+        let message = |i: &Item| i.asked.as_ref().map(|a| a.text.clone());
         let jobs = db(self.a, move |st| st.jobs()).await.unwrap_or_default();
         jobs.into_iter()
             .filter(|old| old.session_id == item.session_id)
             .map(|old| self.a.with_text(old))
-            .filter(|old| match (what(old), what(item)) {
-                (Some(a), Some(b)) => same(&Some(a), &Some(b)),
-                _ => same(&old.question, &item.question),
+            .filter(|old| {
+                let asks = same(&old.question, &item.question);
+                match (what(old), what(item)) {
+                    (Some(a), Some(b)) => {
+                        let one = asks && decision::one_job(&a, &b);
+                        one || same(&Some(a), &Some(b))
+                    }
+                    _ => asks && same(&message(old), &message(item)),
+                }
             })
             .map(|old| old.id)
             .collect()
@@ -3513,7 +3533,7 @@ impl Recorder<'_> {
         let brief = whole.brief.map(|mut b| {
             b.parts = dialog_parts(peek, stall);
             b.dialog = dialogs::opened(asked_of(s, peek, stall).as_ref(), &b.dialog);
-            decision::agree(&mut b);
+            decision::reopened(&mut b);
             b
         });
         // Were it left unanswered, the question in the text would be listed again. An older agent
@@ -5519,6 +5539,9 @@ mod tests {
         for (said, tells, sent, late) in [
             (&short, true, false, 0),
             (&short, false, false, 0),
+            // Cut, by one that doesn't tell the rest: it may be the assistant's own.
+            (&long, false, true, 0),
+            (&long, false, false, 0),
             // The assistant's own reply shows there as the owner's.
             (&short, true, true, 0),
             // Long ones by all they say, not by what is shown of them.
@@ -5531,7 +5554,10 @@ mod tests {
             let row = serde_json::json!({"type": "user", "origin": {"kind": "human"},
                 "timestamp": "2026-12-01T10:00:00Z", "message": {"content": said}});
             let words = crate::fleet::claude::peek::parse(&row.to_string(), 1).owner_said;
-            let words = words.unwrap();
+            let mut words = words.unwrap();
+            if !tells {
+                words.lines.clear();
+            }
             let shown = words.text.clone();
             let mut t = Asking::new(Level::Shadow);
             t.run().await;
@@ -5580,6 +5606,11 @@ mod tests {
     #[tokio::test]
     async fn another_job_leaves_the_one_put_off() {
         for (question, what, stays) in [
+            // The same in the judge's other words.
+            ("Is the form set?", Some("Fill in the shop's form"), false),
+            ("Did you set the form?", Some("Fill in the form"), true),
+            // Without a name, in another message.
+            ("Else: is the form set?", None, true),
             // "Is it set?" fits any job: what it is counts.
             ("Is the form set?", Some("Fill the other form in"), true),
             ("Did you set the form?", Some("Set the form"), false),
@@ -5594,7 +5625,13 @@ mod tests {
         ] {
             let mut t = Asking::new(Level::Shadow);
             let ask = |t: &mut Asking, question: &str, what: Option<&str>| {
-                let said = format!("Something is yours to do. {question}");
+                let said = match question.strip_prefix("Else: ") {
+                    Some(q) => format!("The reader waits for you. {q}"),
+                    None => format!("Something is yours to do. {question}"),
+                };
+                let question = question
+                    .strip_prefix("Else: ")
+                    .map_or(question, |_| "Is the form set?");
                 t.shows(the_peek(&[&said]));
                 let mut v = verdict(Verdict::Hold, Confidence::High, None);
                 v.ask_type = AskType::Physical;
@@ -8745,11 +8782,17 @@ mod tests {
             let fake = fake(&state, "m1", move |c| {
                 let k = dk.lock().unwrap();
                 match c {
-                    Command::Peek { .. } => CommandResult {
-                        ok: true,
-                        peek: Some(k.peek.clone()),
-                        ..CommandResult::default()
-                    },
+                    Command::Peek { salt, .. } => {
+                        let mut peek = k.peek.clone();
+                        if let (Some(said), Some(salt)) = (&mut peek.owner_said, salt) {
+                            said.lines = grounds::salted(&said.lines, salt);
+                        }
+                        CommandResult {
+                            ok: true,
+                            peek: Some(peek),
+                            ..CommandResult::default()
+                        }
+                    }
                     Command::Judge { .. } => judged(k.verdict.clone()),
                     Command::Reply { .. } => k.takes.clone(),
                     _ => ok(),
@@ -12402,6 +12445,12 @@ mod tests {
     async fn a_dialog_that_asks_the_listed_question_takes_its_item() {
         let mut t = Story::new().await;
         t.told.says("Two are drawn. Which layout do you want?");
+        let mut v = hold_it();
+        v.brief.recommend_action = Some("reply".into());
+        v.brief.recommend_reply = Some("Region B".into());
+        v.brief.recommend_basis = Some("rule".into());
+        v.brief.recommend_why = Some("Your rule says B.".into());
+        *t.judge.lock().unwrap() = judged(v);
         t.goes(SessionState::Working, None).await;
         let first = open(&t.state).remove(0);
         assert_eq!(first.suggested_answers, ["Region A", "Region B"]);
@@ -12424,6 +12473,11 @@ mod tests {
         assert_eq!(item.asked.as_ref().unwrap().dialog[0].options.len(), 2);
         assert!(!item.in_text && item.fingerprint != first.fingerprint);
         assert!(stands_in(&t, item.id));
+        // What an older view reads suggests nothing that the dialog doesn't have.
+        assert!(first.brief.unwrap().recommend_reply.is_some());
+        let b = item.brief.unwrap();
+        assert_eq!((b.recommend_reply, b.recommend_basis), (None, None));
+        assert_eq!(b.recommend_action.as_deref(), Some("none"));
     }
 
     /// Turned down, or left until it timed out: that is no answer, and the question in the text is

@@ -2378,7 +2378,8 @@ force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, m
 paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
 credential, key. The same goes for an act that can't be taken back in other words, whatever its form and with
 words between: remove, squash, truncate, charge or discard something, close an account, empty a bucket, notify
-your customers. One list decides this and what is [never guessed at](#the-decision-as-a-dialog). At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
+your customers. What does such a thing is [never guessed at](#the-decision-as-a-dialog) either; a word that only names it
+is held here alone. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
 unless the care is `relaxed` and the reply rests on one of your standing rules that is in the
 profile's file (a new profile's starting file has none, so nothing gets past the screen there until
 you add one). Merge, release, tag, deploy and publish hold even then: those are yours.
@@ -2653,7 +2654,7 @@ Code's own question dialog, a question each:
 | `whose` | The question | Its options |
 |---|---|---|
 | `its` | the session's open dialog, word for word | the same |
-| `its_list` | a whole sentence of the session's, word for word | its list: every item, whole and in its order |
+| `its_list` | a whole sentence of the session's, word for word | its list: every item, whole and in its order; what an item goes on with is in `description` |
 | `my_options` | a sentence of the session's, word for word | the assistant's |
 | `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
 | `nothing_asked` | the assistant's: the session asked nothing | the assistant's |
@@ -2667,9 +2668,9 @@ are the ones it read.
   ("It recommends 1; I have nothing of yours on this.").
 - `lasting`: an answer does something that can't simply be taken back. It has a pick only from a rule, or from
   your own words on this very thing (a merge also from your answer to a like one), and a view shows that without
-  choosing it for you. The words of the question, the options and their descriptions decide, by the list that also
-  holds back what the assistant would send (the keyword screen: also "message", "key" or "price"), as well as
-  the judge. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
+  choosing it for you. The words of the question, the options and their descriptions decide, by what they do, as well as
+  the judge: "Post it to the channel" or "Drop the old column" lasts, a word that is only the topic ("What colour
+  for the price?", "Shows an error message") doesn't. What the assistant would send is held on either. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
   of them last. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
@@ -2691,12 +2692,15 @@ with nothing else said, is only noted (`sent_as: "kept"`). Anything else goes to
 `You asked: "…"` in front where those are its words, else with what the job is, and takes the job off unless it
 puts it off once more. That is refused with `409` while a dialog or permission prompt is open there
 (`code: "dialog"`), and where nothing says any more what the job was. `dismiss` takes it off too, and so does
-the session when it asks for the same job again: the same `job_what`, or the same question where one of the two
-has no `job_what`. Two that differ in it stay both ("Is it done?" fits any job).
+the session when it asks for the same job again: the same `job_what`, the same question about it in other words ("Set the data form", "Fill in the
+store's data form"), or, where one of the two has no `job_what`, the same question in the same message. In doubt
+both stay ("Is it done?" fits any job).
 
 **Answered in the session.** When an item closed because you wrote to its session yourself, or answered its dialog
 there, it is listed under `answered` with `answered` (`at`, and the start of your `text`); never with what
-pooltime or the assistant sent there. It needs an agent that says `judge_dialog`.
+pooltime or the assistant sent there. It needs an agent that says `judge_dialog`. The server knows its own by the
+lines it delivered: the agent gives those of your message as hashes under a salt that the server makes for that one
+question, so no view, log or file has a hash that a short line could be guessed from.
 
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
@@ -3267,8 +3271,8 @@ haven't opened. The judge is told so, and the server checks what it can itself: 
 the judge named and whether it can be undone, and by the words of the question, of what it needs and of
 the answer (for a bare "yes", of everything said around it too: every fact, the summary, why, the
 judge's reason and the other answers, before any of it is cut): an act that can't be taken back, an
-approval, a step only you can take. In a decision with a `dialog` any word of the keyword screen bars it, too;
-without one (an older agent) a softer word ("message", "key") bars nothing, and a question about direction may name a payment ("Who pays the late
+approval, a step only you can take. In a decision with a `dialog` more acts in ordinary words bar it, too ("get rid of the old rows"). A word
+of the keyword screen that is only the topic ("message", "key") bars nothing, and a question about direction may name a payment ("Who pays the late
 fee?"), but not ask to make one ("Pay the invoice now?"). A
 guess that hits one becomes `No pick`, with why; the view checks the same again, for a server from
 before this. A guess changes nothing the assistant does by itself: the judge settles its verdict, reply

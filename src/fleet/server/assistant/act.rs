@@ -38,7 +38,7 @@ fn final_text(reply: &str) -> Option<String> {
 /// Only high confidence is ever sent, at every level and care, and it is high only with a proof
 /// under it and nothing the session still owes the owner ([`JudgeVerdict::missing`]).
 ///
-/// The keyword screen ([`guess::lasting`] in the question, the judge's question or the reply)
+/// The keyword screen ([`guess::held_on`] in the question, the judge's question or the reply)
 /// holds at every level. It gives way in one case: at `autopilot` (and so at `shadow`), when the
 /// care is `relaxed` and the reply rests on a standing rule that is in the profile's file. For
 /// the words of [`OWNERS_ACTS`] it never does.
@@ -75,7 +75,7 @@ pub fn decide(
     let yields = ruled && level != Level::Safe && care == Care::Relaxed;
     let named = |t: &str| match yields {
         true => first_word(t, OWNERS_ACTS),
-        false => guess::lasting(t),
+        false => guess::held_on(t),
     };
     // Decided on as the judge wrote it, whatever is left out of what goes.
     let said = [asked, v.owner_question.as_deref(), Some(said)];
@@ -991,7 +991,7 @@ mod tests {
         }
     }
 
-    /// What lasts by [`guess::lasting`] is not guessed at and not sent: one list for both.
+    /// What lasts by [`guess::lasting`] is not guessed at and not sent.
     #[test]
     fn what_no_guess_is_made_on_is_not_sent_either() {
         for act in [

@@ -3899,6 +3899,11 @@ pub enum Command {
         /// Older agents send none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown: bool,
+        /// Also the lines of what the owner said last ([`pooltime_plugin::OwnerWords::lines`]), each
+        /// hashed with this. It is made anew for each time and goes nowhere else, as a short line
+        /// can be guessed from its hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        salt: Option<String>,
     },
     /// A page of the session's transcript ([`crate::fleet::transcript`]): the newest entries
     /// before `before` (default: the end), or the ones from `after` on. `agent_id` reads that
@@ -6359,6 +6364,7 @@ mod tests {
             session_id: "s".into(),
             tools: Some(3),
             shown: true,
+            salt: None,
         };
         let v = serde_json::to_value(&cmd).unwrap();
         assert_eq!(v["kind"], "peek");
