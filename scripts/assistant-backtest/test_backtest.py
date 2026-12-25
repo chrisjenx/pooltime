@@ -216,7 +216,13 @@ class Running(unittest.TestCase):
             if r["op"] == "decide":
                 self.decided.append((r["project"], Path(r["transcript"]).read_text()))
         answers = {"judge_args": {"args": [self.prompt]}, "compare_args": {"args": ["compare"]}, "decide": acts}
-        return [answers.get(r["op"]) or {"text": r["text"]} for r in requests]
+
+        def answer(r):
+            if r["op"] == "read":
+                return {"verdict": r["verdict"], "shown": []}
+            return answers.get(r["op"]) or {"text": r["text"]}
+
+        return [answer(r) for r in requests]
 
     def claude(self, args, folders=()):
         if args == ["compare"]:
@@ -311,12 +317,14 @@ class Running(unittest.TestCase):
 
 class JudgeSays(unittest.TestCase):
     def test_a_reply_a_held_recommendation_or_nothing(self):
+        which = {"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}
         for verdict, want in (
             ({"verdict": "reply", "reply": "Yes."}, "Yes."),
             ({"verdict": "hold", "reply": "Yes.", "recommend_action": "none"}, ""),
             ({"verdict": "hold", "recommend_action": "reply", "recommend_reply": "B"}, "B"),
-            ({"verdict": "hold", "parts": [{"ask": "Which?", "options": ["A", "B"], "pick": 1}]}, "Which?: B"),
-            ({"verdict": "hold", "parts": [{"ask": "Which?", "options": ["A", "B"]}]}, ""),
+            ({"verdict": "hold", "dialog": [{**which, "pick": [1]}]}, "Which?: B"),
+            ({"verdict": "hold", "dialog": [{**which, "pick": [0, 1]}]}, "Which?: A, B"),
+            ({"verdict": "hold", "dialog": [which]}, ""),
         ):
             self.assertEqual(runs.judge_says(verdict), want)
 

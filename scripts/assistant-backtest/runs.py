@@ -82,15 +82,13 @@ def judge_says(v):
     if v.get("verdict") != "hold" and reply:
         return reply
     picks = []
-    for p in v.get("parts") or []:
-        options, pick = p.get("options") or [], p.get("pick")
-        if isinstance(pick, int) and 0 <= pick < len(options):
-            picks.append(f"{p.get('ask')}: {options[pick]}")
-        else:
-            picks.append(f"{p.get('ask')}: (no lean)")
+    for q in v.get("dialog") or []:
+        options = [o.get("label") for o in q.get("options") or []]
+        labels = [options[n] for n in q.get("pick") or [] if 0 <= n < len(options)]
+        picks.append(f"{q.get('question')}: {', '.join(labels) or '(no lean)'}")
     if any(not p.endswith("(no lean)") for p in picks):
         return "\n".join(picks)
-    if v.get("recommend_action") == "reply":
+    if v.get("recommend_action") in ("reply", "guess"):
         return (v.get("recommend_reply") or "").strip()
     return ""
 
@@ -225,6 +223,7 @@ class Run:
                 with transcript.open("wb") as t:
                     shutil.copyfileobj(f, t)
             told = {k: case[k] for k in ("name", "project", "state", "needs", "stall", "said", "question")}
+            told["dialog"] = case.get("dialog") or []
             request = {**told, "op": "judge_args", "transcript": str(transcript)}
             request.update(rules_dir=self.rules, model=model)
             made = ask(self.helper, [request])[0]
@@ -236,6 +235,10 @@ class Run:
                     break
             if not verdict:
                 return failed
+            read = ask(self.helper, [{**request, "op": "read", "verdict": verdict}])[0]
+            if "error" in read:
+                return "the verdict could not be read"
+            verdict, shown = read["verdict"], read["shown"]
             # While the transcript is still there: the judge's quotes are looked up in it.
             request = {"op": "decide", "verdict": verdict, "stall": case["stall"]}
             request.update(asked=case["own_question"], rules_dir=self.rules)
@@ -245,7 +248,7 @@ class Run:
             shutil.rmtree(folder, ignore_errors=True)
         if "error" in acts:
             return "the verdict could not be read"
-        self.append("verdicts.jsonl", [{"id": case["id"], "verdict": verdict, "acts": acts, "looks": len(looks)}])
+        self.append("verdicts.jsonl", [{"id": case["id"], "verdict": verdict, "shown": shown, "acts": acts, "looks": len(looks)}])
         return None
 
     def judge(self, cases, model, workers):

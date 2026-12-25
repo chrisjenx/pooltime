@@ -1185,15 +1185,22 @@ pub async fn judge(
     input.read_named(&cli.resolved_config_dir()).await;
     let schema = serde_json::to_string(&verdict_schema())?;
     let args = judge_args(&schema, model, &dirs, &judge_prompt(&input));
-    let mut answer: Value = run_claude(cli, work_dir, &args, timeout).await?;
-    decision::from_judge(&mut answer);
-    let mut verdict: JudgeVerdict =
-        serde_json::from_value(answer).context("the judge's answer is not as asked")?;
+    let answer: Value = run_claude(cli, work_dir, &args, timeout).await?;
+    let mut verdict = settled(answer, &input)?;
     // What it quotes of the owner's is looked up here, where the transcript is.
     let (said, transcript) = (verdict.grounds.take(), input.transcript_path.clone());
     verdict.grounds =
         tokio::task::spawn_blocking(move || super::grounds::check(said, transcript.as_deref()))
             .await?;
+    Ok(verdict)
+}
+
+/// What the judge answered about `input`, held against the session's own words, and with the fields
+/// that older servers go by.
+pub fn settled(mut answer: Value, input: &JudgeInput) -> Result<JudgeVerdict> {
+    decision::from_judge(&mut answer);
+    let mut verdict: JudgeVerdict =
+        serde_json::from_value(answer).context("the judge's answer is not as asked")?;
     // Only steps that stand in what it was given.
     let todo = std::mem::take(&mut verdict.brief.todo);
     let own = input.own_words();
