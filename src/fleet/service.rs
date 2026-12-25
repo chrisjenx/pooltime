@@ -417,6 +417,7 @@ pub fn install(
 ) -> anyhow::Result<Installed> {
     let env = Env::from_process(paths)?;
     let bin = stable_bin(&env.bin);
+    startable(Some(&bin), &crate::brew::relink_now).context("not installed")?;
     private_logs(paths).context("create the log directory")?;
     let path = definition_path(job, &env);
     if cfg!(target_os = "macos") {
@@ -674,7 +675,7 @@ fn startable(
     };
     let homebrew = crate::brew::prefix_of(p).is_some_and(|x| x.join("Cellar/pooltime").is_dir());
     if homebrew && relink(p)? == crate::brew::Relinked::Busy {
-        bail!("a Homebrew upgrade of pooltime is running; try again when it is done");
+        bail!("Homebrew is upgrading or installing; try again when it is done");
     }
     anyhow::ensure!(p.exists(), "{} is missing: reinstall pooltime", p.display());
     Ok(())
@@ -690,8 +691,8 @@ pub fn restart(job: &Job, paths: &Paths) -> anyhow::Result<bool> {
         return Ok(false);
     };
     let env = Env::from_process(paths)?;
-    let definition =
-        std::fs::read_to_string(&at).with_context(|| format!("reading {}", at.display()))?;
+    // One that isn't text (a binary plist) can't be checked, which is no reason to refuse.
+    let definition = std::fs::read_to_string(&at).unwrap_or_default();
     startable(program(&definition).as_deref(), &crate::brew::relink_now)
         .context("not restarted, so that what runs now goes on")?;
     if cfg!(target_os = "macos") {
@@ -1024,7 +1025,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("Cellar/pooltime")).unwrap();
         std::fs::create_dir_all(d.path().join("bin")).unwrap();
         let e = startable(Some(&bin), &|_| Ok(Relinked::Busy)).unwrap_err();
-        assert!(e.to_string().contains("is running"), "{e}");
+        assert!(e.to_string().contains("try again"), "{e}");
         assert!(startable(Some(&bin), &|_| anyhow::bail!("none runs")).is_err());
         startable(Some(&bin), &|b| {
             std::fs::write(b, "")?;

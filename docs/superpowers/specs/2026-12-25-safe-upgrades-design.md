@@ -23,9 +23,13 @@ An upgrade that goes wrong must leave a machine online on the version it had, by
 - **An in-place re-execution hides this**: launchd is not asked, so the agent runs, but its next
   crash or restart may be refused.
 - **The Homebrew hang, reproduced in a separate Homebrew** by making `build.rb` sleep: today's
-  formula loses its command and stays stuck. A formula with a bottle doesn't run `build.rb`. It is
-  unpacked by another sandboxed child (`sandbox_operation.rb`), which could hang too, but before
-  the old version is unlinked: made to hang, the command kept working, and the next try succeeded.
+  formula loses its command and stays stuck. A formula with a bottle doesn't run `build.rb`, but
+  two other sandboxed children (`sandbox_operation.rb`), which could hang the same way. Made to
+  hang while unpacking, before the old version is unlinked, the command kept working. Made to hang
+  in the short `relocate` step after it, the command was gone. So a bottle makes this rarer and
+  shorter; the time limit and the link-back are what a machine relies on.
+- **An upgrade that finds the old version unlinked doesn't link the new one.** With the old one
+  linked back first (also in brew's own record), the next upgrade links as it should.
 - **Ending brew's process group is not enough** (as #407 proposed): the stuck child is in a process
   group of its own and survived it. The whole process tree has to be ended.
 - **Every agent moves at once** because each follows the version the server names, whether or not
