@@ -14,7 +14,7 @@ use super::peek::redact;
 use super::refs::paths_in_text;
 use crate::fleet::git::git_out;
 use crate::fleet::looks;
-use crate::fleet::proto::TodoStep;
+use crate::fleet::proto::{Place, TodoStep};
 use crate::secrets::Secret;
 
 /// The most issues and documents read for one question.
@@ -275,14 +275,57 @@ pub fn grounded(steps: Vec<TodoStep>, own: &str, named: &[Named]) -> Vec<TodoSte
             None if from.eq_ignore_ascii_case("message") => own,
             None => return None,
         };
-        stands(&s.text, text).then(|| TodoStep {
-            text: s.text,
+        let value = s.value.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let value = value.filter(|_| !s.open).map(str::to_owned);
+        // A value is copied, never put together.
+        let copied = |v: &String| whole(&flat(text), &flat(v));
+        if !value.as_ref().is_none_or(copied) || !stands(&s.text, text) {
+            return None;
+        }
+        Some(TodoStep {
+            text: match &value {
+                Some(v) => format!("{}: {v}", s.text.trim().trim_end_matches(':')),
+                None => s.text,
+            },
+            note: s.note.filter(|n| s.open && stands(n, text)),
+            value,
             from: found.map_or_else(|| "message".to_owned(), |n| n.title.clone()),
             link: found.map(|n| n.link.clone()),
             ..s
         })
     };
     steps.into_iter().filter_map(of).collect()
+}
+
+/// Where the judge says a job is done, as far as the texts it was given say it: an address only
+/// where it stands there.
+pub fn place(p: Option<Place>, own: &str, named: &[Named]) -> Option<Place> {
+    let mut p = p?;
+    let texts = || {
+        [own]
+            .into_iter()
+            .chain(named.iter().map(|n| n.text.as_str()))
+    };
+    p.target = p.target.trim().to_owned();
+    let web = p.target.starts_with("https://");
+    if !(web && texts().any(|t| t.contains(&p.target))) {
+        p.target.clear();
+    }
+    (!p.label.trim().is_empty() && texts().any(|t| stands(&p.label, t))).then_some(p)
+}
+
+/// `text` on one line and without the marks of its markdown.
+fn flat(text: &str) -> String {
+    let text = text.replace(['*', '`', '|'], " ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `value` stands in `text`, not as a part of a longer word or number.
+fn whole(text: &str, value: &str) -> bool {
+    let cuts = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(value).any(|(n, _)| {
+        cuts(text[..n].chars().next_back()) && cuts(text[n + value.len()..].chars().next())
+    })
 }
 
 /// Whether `step` says what `source` does: every value in it is there word for word, and most of
@@ -465,5 +508,61 @@ mod tests {
             Some("https://github.com/o/shop/issues/163")
         );
         assert_eq!((got[2].from.as_str(), &got[2].link), ("message", &None));
+    }
+
+    /// A value is the owner's to type as it stands there, and a place is one the texts name.
+    #[test]
+    fn a_steps_value_is_copied_and_a_place_is_named() {
+        let own = "In Store console > App content set **Retention** to `30 days` and Contact to \
+                   privacy@example.com at https://console.example.com/data. The payment card \
+                   waits for the bank.";
+        let step = |text: &str, value: Option<&str>, open: bool| TodoStep {
+            text: text.into(),
+            value: value.map(str::to_owned),
+            open,
+            note: Some("waits for the bank".into()),
+            from: "message".into(),
+            ..TodoStep::default()
+        };
+        let all = vec![
+            step("Retention", Some("30 days"), false),
+            step("Contact:", Some("privacy@example.com"), false),
+            // Another value than the one that stands there, or a part of it.
+            step("Retention", Some("60 days"), false),
+            step("Retention", Some("0 days"), false),
+            step("Payment card", Some("30 days"), true),
+        ];
+        let all = grounded(all, own, &[]);
+        let said: Vec<_> = (all.iter())
+            .map(|s| (s.text.as_str(), s.value.as_deref(), s.note.is_some()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("Retention: 30 days", Some("30 days"), false),
+                (
+                    "Contact: privacy@example.com",
+                    Some("privacy@example.com"),
+                    false
+                ),
+                ("Payment card", None, true),
+            ]
+        );
+        let at = |label: &str, target: &str| {
+            let p = Place {
+                label: label.into(),
+                target: target.into(),
+            };
+            place(Some(p), own, &[])
+        };
+        let there = at(
+            "Store console › App content",
+            " https://console.example.com/data",
+        )
+        .unwrap();
+        assert_eq!(there.target, "https://console.example.com/data");
+        let elsewhere = at("Store console", "https://evil.example.com").unwrap();
+        assert_eq!(elsewhere.target, "");
+        assert_eq!(at("The bank's settings page", ""), None);
     }
 }

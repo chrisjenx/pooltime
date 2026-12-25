@@ -1977,6 +1977,12 @@ pub struct DialogQuestion {
     /// never chosen for the owner before they do.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lasting: bool,
+    /// From an agent to its server only, which goes by them and drops them: what the pick rests on
+    /// in the judge's own word ([`ItemBrief::BASES`]), and whether the question asks for a sign-off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rests: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_off: Option<bool>,
 }
 
 /// One option of a [`DialogQuestion`].
@@ -2286,7 +2292,7 @@ impl ItemBrief {
     pub const FACTS: usize = 4;
     /// The longest step of what the owner is to do, and the most of them.
     pub const STEP_MAX: usize = 200;
-    pub const STEPS: usize = 8;
+    pub const STEPS: usize = 24;
 
     /// Whether it says nothing at all.
     pub fn is_empty(&self) -> bool {
@@ -2444,7 +2450,10 @@ impl ItemBrief {
                     text,
                     from,
                     link: s.link,
-                    ..TodoStep::default()
+                    // Copied word for word: whole, or not apart at all.
+                    value: s.value.filter(|v| v.chars().count() <= Self::STEP_MAX),
+                    open: s.open,
+                    note: line(s.note, 90),
                 });
             }
         }
@@ -2590,8 +2599,16 @@ impl ItemBrief {
             look_first: look,
             job: job.filter(|j| *j),
             todo,
+            job_what: line(self.job_what, 60).filter(|_| job == Some(true)),
+            job_where: self.job_where.filter(|_| job == Some(true)).map(|p| Place {
+                label: cut(one_line(&p.label), 90),
+                target: p.target,
+            }),
+            // Decided on by the server, which knows the session's own words.
+            dialog: Vec::new(),
+            since: line(self.since, 100),
+            yours_about: line(self.yours_about, 60),
             irreversible: false,
-            ..ItemBrief::default()
         };
         if !of.held && b.recommend_action.as_deref() == Some(Self::GUESS) {
             // What it would send by itself is what it says.
@@ -2746,7 +2763,7 @@ fn why_named(parts: &[BriefPart], why: &str) -> String {
 }
 
 /// `s` as one paragraph of one line, with no control character and no home folder in it.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     let para = s.trim().split("\n\n").next().unwrap_or("");
     let one: String = para
         .split_whitespace()
@@ -2759,7 +2776,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// Cut at a word, where there is one to cut at.
-fn cut(one: String, max: usize) -> String {
+pub(crate) fn cut(one: String, max: usize) -> String {
     if one.chars().count() <= max {
         return one;
     }
@@ -2773,7 +2790,7 @@ fn cut(one: String, max: usize) -> String {
 }
 
 /// [`one_line`], [`cut`]; `None` when nothing is left.
-fn line(s: Option<String>, max: usize) -> Option<String> {
+pub(crate) fn line(s: Option<String>, max: usize) -> Option<String> {
     let one = one_line(&s?);
     (!one.is_empty()).then(|| cut(one, max))
 }

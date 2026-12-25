@@ -5,6 +5,7 @@ pub mod agent;
 pub mod ask;
 pub mod attach;
 pub mod claude;
+pub mod decision;
 pub mod dialog;
 pub mod git;
 pub mod grounds;

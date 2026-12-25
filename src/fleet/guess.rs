@@ -216,6 +216,11 @@ fn act_in(text: &str, policy: bool) -> Option<&'static str> {
     act_but(text, policy, "")
 }
 
+/// Whether one of `texts` names an act that can't be taken back.
+pub(crate) fn names_act(texts: &[&str], policy: bool) -> bool {
+    texts.iter().any(|t| act_in(t, policy).is_some())
+}
+
 /// [`act_in`], for any act but `skip`.
 fn act_but(text: &str, policy: bool, skip: &str) -> Option<&'static str> {
     let policy = policy && !pays_now(text);
