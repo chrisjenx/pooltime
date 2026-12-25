@@ -4091,6 +4091,50 @@ fn the_dialog_hook_says_nothing_where_pooltime_is_missing_old_or_has_no_agent() 
     quiet("no agent");
 }
 
+/// Claude Code went away without a word to the hook, which waits on an agent that says nothing: it
+/// is not left behind.
+#[test]
+fn a_dialog_hook_ends_when_its_parent_is_gone() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("fleet")).unwrap();
+    let listener = UnixListener::bind(d.path().join("fleet/hook.sock")).unwrap();
+    let input = d.path().join("input");
+    std::fs::write(&input, "{}").unwrap();
+    // The parent: it starts the hook and stays until its own input closes.
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", "\"$0\" agent dialog-hook < \"$1\" & read -r x"])
+        .arg(env!("CARGO_BIN_EXE_pooltime"))
+        .arg(&input)
+        .env("HOME", d.path())
+        .env("POOLTIME_HOME", d.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut parent = procs::spawn(&mut c);
+    listener.set_nonblocking(true).unwrap();
+    let end = Instant::now() + E2E_WAIT;
+    let mut hook = loop {
+        match listener.accept() {
+            Ok((c, _)) => break c,
+            Err(_) => assert!(Instant::now() < end, "the hook never came"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    hook.set_nonblocking(false).unwrap();
+    hook.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut said = [0; 256];
+    assert!(hook.read(&mut said).unwrap() > 0, "it says what it is for");
+    let _ = parent.stdin.take().unwrap().write_all(b"\n");
+    parent.wait().unwrap();
+    // An error here is the time limit: the hook is still there. (It ends with this connection.)
+    assert_eq!(hook.read(&mut said).expect("the hook ends"), 0);
+}
+
 /// Claude Code 2.1.358 writes an open dialog's row to the transcript only where a `PreToolUse` hook
 /// matches the tool; without the row neither the agent nor the assistant sees the dialog.
 #[test]

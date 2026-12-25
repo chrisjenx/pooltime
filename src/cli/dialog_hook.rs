@@ -5,25 +5,29 @@
 //! Whatever goes wrong, it ends with no output and no error: the dialog is then as it is without
 //! pooltime. (An error would show in the session's row, and some exit codes refuse the dialog.)
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::fleet::agent::dialogs::{socket, Hello, MAX_LINE};
 use crate::fleet::dialog::{self, Given};
 
-/// How often a waiting hook looks whether Claude Code is still there. It is started through a
-/// shell, and a signal to that may not reach it.
+/// How often it looks whether Claude Code is still there. It is started through a shell, and a
+/// signal to that may not reach it.
 const LOOK: Duration = Duration::from_secs(1);
+/// How long it may take to read its input and hand it to the agent.
+const REACH: Duration = Duration::from_secs(10);
 
 /// The hook. Always succeeds.
 pub fn run(home: &Path) -> i32 {
-    let parent = parent();
-    let input = std::io::stdin().lock();
-    if let Some(out) = answer(input, &socket(&home.join("fleet")), || {
-        parent != self::parent()
-    }) {
+    let (parent, socket) = (parent(), socket(&home.join("fleet")));
+    let left = move || parent != self::parent();
+    let ask = move |there: &AtomicBool| answer(std::io::stdin().lock(), &socket, there);
+    if let Some(out) = watched(ask, left, LOOK, REACH) {
         let mut to = std::io::stdout().lock();
         let _ = to.write_all(out.as_bytes()).and_then(|()| to.flush());
     }
@@ -35,9 +39,35 @@ fn parent() -> i32 {
     unsafe { libc::getppid() }
 }
 
+/// What `ask` comes back with. `None` once what called this is gone (`left`), or when `ask` hasn't
+/// said within `reach` that the agent is `there`. It is on a thread of its own, which ends with this
+/// process: reading the input and connecting can each block for good.
+fn watched(
+    ask: impl FnOnce(&AtomicBool) -> Option<String> + Send + 'static,
+    left: impl Fn() -> bool,
+    look: Duration,
+    reach: Duration,
+) -> Option<String> {
+    let (end, there) = (Instant::now() + reach, Arc::new(AtomicBool::new(false)));
+    let (say, said) = mpsc::channel();
+    let at = there.clone();
+    let asking = std::thread::Builder::new().spawn(move || say.send(ask(&at)));
+    asking.ok()?;
+    loop {
+        match said.recv_timeout(look) {
+            Ok(out) => return out,
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if left() || (!there.load(Ordering::Relaxed) && Instant::now() >= end) {
+            return None;
+        }
+    }
+}
+
 /// What to print: the dialog's answer, once the agent at `socket` has one. `None` when there is
-/// none to be had, or what called this is gone (`left`).
-fn answer(input: impl Read, socket: &Path, left: impl Fn() -> bool) -> Option<String> {
+/// none to be had. Says when the agent is `there` and has the input.
+fn answer(input: impl Read, socket: &Path, there: &AtomicBool) -> Option<String> {
     // No agent, or one that doesn't listen: nothing to read the input for.
     let mut conn = UnixStream::connect(socket).ok()?;
     let mut text = String::new();
@@ -45,27 +75,10 @@ fn answer(input: impl Read, socket: &Path, left: impl Fn() -> bool) -> Option<St
     let hook: serde_json::Value = serde_json::from_str(&text).ok()?;
     let mut line = serde_json::to_vec(&Hello { hook: hook.clone() }).ok()?;
     line.push(b'\n');
-    conn.set_write_timeout(Some(LOOK)).ok()?;
     conn.write_all(&line).ok()?;
-    conn.set_read_timeout(Some(LOOK)).ok()?;
+    there.store(true, Ordering::Relaxed);
     let mut said = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match conn.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => said.extend_from_slice(&buf[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if left() {
-                    return None;
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-        if said.len() as u64 > MAX_LINE {
-            return None;
-        }
-    }
+    conn.take(MAX_LINE).read_to_end(&mut said).ok()?;
     // Whole, or not at all.
     let line = said.strip_suffix(b"\n")?;
     let given: Given = serde_json::from_slice(line).ok()?;
@@ -99,7 +112,7 @@ mod tests {
             let _ = c.write_all(reply.as_bytes());
             serde_json::from_str(&line).ok()
         });
-        let out = answer(input.as_bytes(), &path, || false);
+        let out = answer(input.as_bytes(), &path, &AtomicBool::default());
         (out, agent.join().unwrap())
     }
 
@@ -135,18 +148,59 @@ mod tests {
         // No agent there.
         let d = tempfile::tempdir().unwrap();
         assert_eq!(
-            answer(input().as_bytes(), &d.path().join("none"), || false),
+            answer(
+                input().as_bytes(),
+                &d.path().join("none"),
+                &AtomicBool::default()
+            ),
             None
         );
     }
 
+    /// [`watched`] over `ask`, or "still there" long after it should have ended.
+    fn watching(
+        ask: impl FnOnce(&AtomicBool) -> Option<String> + Send + 'static,
+        left: bool,
+        reach: Duration,
+    ) -> Result<Option<String>, &'static str> {
+        let (say, said) = mpsc::channel();
+        std::thread::spawn(move || {
+            let look = Duration::from_millis(10);
+            say.send(watched(ask, || left, look, reach))
+        });
+        said.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "still there")
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_millis(100);
+
     #[test]
-    fn it_ends_when_what_called_it_is_gone() {
+    fn it_ends_when_what_called_it_is_gone_or_nothing_is_reached() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("s");
+        // Takes connections and says nothing.
         let _l = UnixListener::bind(&path).unwrap();
-        let at = std::time::Instant::now();
-        assert_eq!(answer(input().as_bytes(), &path, || true), None);
-        assert!(at.elapsed() < Duration::from_secs(5));
+        let waits = {
+            let path = path.clone();
+            move |there: &AtomicBool| answer(input().as_bytes(), &path, there)
+        };
+        assert_eq!(watching(waits, true, LONG), Ok(None), "gone");
+        // The input never ends.
+        let (stdin, _open) = UnixStream::pair().unwrap();
+        let reads = {
+            let (stdin, path) = (stdin.try_clone().unwrap(), path.clone());
+            move |there: &AtomicBool| answer(stdin, &path, there)
+        };
+        assert_eq!(watching(reads, false, SHORT), Ok(None), "no input");
+        let reads = move |there: &AtomicBool| answer(stdin, &path, there);
+        assert_eq!(watching(reads, true, LONG), Ok(None), "gone, no input");
+        // Once the agent has it, there is no limit.
+        let slow = |there: &AtomicBool| {
+            there.store(true, Ordering::Relaxed);
+            std::thread::sleep(SHORT * 5);
+            Some("x".to_owned())
+        };
+        assert_eq!(watching(slow, false, SHORT), Ok(Some("x".into())));
     }
 }
