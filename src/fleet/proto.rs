@@ -45,6 +45,9 @@ pub mod capability {
     pub const MODEL: &str = "model";
     /// Answers [`super::Command::Transcript`] and [`super::Command::TranscriptWatch`].
     pub const TRANSCRIPT: &str = "transcript";
+    /// Pages a transcript from a given time ([`super::Command::Transcript`]'s `at`); an agent
+    /// without it would send the newest page, so it is not asked.
+    pub const TRANSCRIPT_AT: &str = "transcript_at";
     /// Answers [`super::Command::ListFiles`].
     pub const LIST_FILES: &str = "list_files";
     /// Answers [`super::Command::Rewind`] and [`super::Command::RewindPoints`].
@@ -57,6 +60,9 @@ pub mod capability {
     pub const JUDGE: &str = "judge";
     /// Its judge writes what is going on as separate facts ([`super::ItemBrief`]'s `facts`).
     pub const JUDGE_FACTS: &str = "judge_facts";
+    /// Its judge says whether the question it is told of ([`super::Command::Judge`]'s `earlier`)
+    /// still stands ([`super::JudgeVerdict::earlier_stands`]).
+    pub const JUDGE_EARLIER: &str = "judge_earlier";
     /// Answers [`super::Command::Summarise`]: two lines on where a project stands.
     pub const SUMMARISE: &str = "summarise";
     /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
@@ -1213,6 +1219,14 @@ pub mod server_capability {
     pub const ASSISTANT_ASK: &str = "assistant_ask";
     /// Shows and changes the assistant's rules (`/fleet/v1/assistant/rules`, admin).
     pub const ASSISTANT_RULES: &str = "assistant_rules";
+    /// Says on an item what its question links to (`looks`), when it was asked (`asked_at`) and
+    /// why no judge has read it (`unread`).
+    pub const ASSISTANT_LOOKS: &str = "assistant_looks";
+    /// Takes `images` with an answer (`POST /fleet/v1/assistant/items/{id}/answer`).
+    pub const ASSISTANT_IMAGES: &str = "assistant_images";
+    /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
+    /// [`super::capability::TRANSCRIPT_AT`].
+    pub const TRANSCRIPT_AT: &str = "transcript_at";
     /// Pairs port tunnels (`/fleet/v1/tunnels`).
     pub const TUNNEL: &str = "tunnel";
     /// Takes chunked uploads for a session's machine (`/fleet/v1/sessions/{id}/uploads`).
@@ -1769,6 +1783,10 @@ pub struct JudgeVerdict {
         deserialize_with = "crate::fleet::ask::known"
     )]
     pub missing: Vec<crate::fleet::ask::Missing>,
+    /// Whether the question it was told is still listed waits for the owner (newer agents, and
+    /// only when it was told of one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_stands: Option<bool>,
     /// The owner's brief, written in the same run (newer agents; absent from older ones).
     #[serde(flatten)]
     pub brief: ItemBrief,
@@ -3298,6 +3316,10 @@ pub fn valid_move_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// An agent's refusal of a [`Command::Reply`] whose dialog is not the one that is open: nothing was
+/// sent.
+pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one open there";
+
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3370,6 +3392,11 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
+        /// The dialog it answers: the id of its call, or an empty text for words that must not
+        /// reach a dialog. The agent refuses with [`MOVED_ON`] when another one (or one at all) is
+        /// open right before it sends. `None`, or an older agent: sent whatever is open.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dialog: Option<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -3422,6 +3449,9 @@ pub enum Command {
         before: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<u64>,
+        /// From the first entry written at this time (Unix ms) or later, instead of a position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3474,6 +3504,11 @@ pub enum Command {
         /// server; an older agent ignores them). They show habit, never permission.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         examples: Vec<JudgeExample>,
+        /// A question the owner still has listed, which the session's last words don't repeat:
+        /// whether it stands is all that is asked (a newer server; an older agent reads the session
+        /// as it is).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earlier: Option<String>,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -3716,6 +3751,7 @@ impl Command {
             Command::MovePin { .. } => Some(capability::PIN),
             Command::ReadFile { .. } => Some(capability::FILES),
             Command::Peek { .. } => Some(capability::PEEK),
+            Command::Transcript { at: Some(_), .. } => Some(capability::TRANSCRIPT_AT),
             Command::Transcript { .. } | Command::TranscriptWatch { .. } => {
                 Some(capability::TRANSCRIPT)
             }
@@ -4737,6 +4773,7 @@ mod tests {
             model: None,
             timeout_secs: None,
             examples: Vec::new(),
+            earlier: None,
         };
         let v = serde_json::to_value(&j).unwrap();
         assert!(!v.to_string().contains("examples"), "{v}");
@@ -4874,6 +4911,7 @@ mod tests {
                 owner: "agreed".into(),
                 ..JudgeExample::default()
             }],
+            earlier: None,
         };
         let c = Command::Compare {
             session_id: "s1".into(),
@@ -5315,6 +5353,7 @@ mod tests {
     fn assistant_capabilities_are_named() {
         assert_eq!(capability::JUDGE, "judge");
         assert_eq!(capability::JUDGE_FACTS, "judge_facts");
+        assert_eq!(capability::JUDGE_EARLIER, "judge_earlier");
         assert_eq!(capability::SUMMARISE, "summarise");
         assert_eq!(server_capability::ASSISTANT, "assistant");
     }
@@ -5614,6 +5653,7 @@ mod tests {
                 session_id: "s".into(),
                 text: "t".into(),
                 images: vec![],
+                dialog: None,
             },
         ] {
             let v = serde_json::to_value(&cmd).unwrap();
@@ -5639,6 +5679,7 @@ mod tests {
             session_id: "s".into(),
             text: "t".into(),
             images: vec![],
+            dialog: None,
         };
         assert_eq!(reply.capability(), Some("reply"));
         assert!(!serde_json::to_string(&reply).unwrap().contains("images"));
@@ -5652,6 +5693,7 @@ mod tests {
             session_id: "s".into(),
             text: "[Image #1] this".into(),
             images: vec![img.clone()],
+            dialog: None,
         };
         assert_eq!(reply.capability(), Some("images"));
         let back: Command = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();

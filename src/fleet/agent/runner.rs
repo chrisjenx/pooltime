@@ -4021,9 +4021,11 @@ async fn handle(
             session_id,
             text,
             images,
+            dialog,
         } => {
             let text = super::images::attach(&super::images::dir(), text, images)?;
-            cli.reply_session(session_id, &text).await?;
+            cli.reply_to_dialog(session_id, &text, dialog.as_deref())
+                .await?;
             Ok(done(session_id))
         }
         Command::SetModel {
@@ -4153,6 +4155,7 @@ async fn handle(
             session_id,
             before,
             after,
+            at,
             limit,
             agent_id,
         } => {
@@ -4161,7 +4164,12 @@ async fn handle(
             // another file, the newest page of the new one, as a reset.
             let moved = agent_id.is_none() && super::tail::note_file(session_id, &path);
             let (before, after, limit, agent) = (*before, *after, *limit, agent_id.clone());
+            let at = *at;
             let page = tokio::task::spawn_blocking(move || match (after, before, moved) {
+                // A time is one in whatever file the session has.
+                _ if at.is_some() => {
+                    transcript::page_at(&path, at.unwrap_or_default(), limit, agent.as_deref())
+                }
                 (Some(_), _, true) => {
                     transcript::page_before(&path, None, limit, None).map(|mut p| {
                         p.reset = true;
@@ -4236,9 +4244,11 @@ async fn handle(
             model,
             timeout_secs,
             examples,
+            earlier,
         } => {
             let mut input = judge::gather(cli, session_id, *stall, *care, rules).await?;
             input.examples = examples.clone();
+            input.earlier = earlier.clone();
             // The session's folder is read only when it is not the home folder or a folder
             // holding (or inside) a profile's or this agent's own.
             let guard = judge::Guard::new(
@@ -5272,6 +5282,7 @@ esac
                 session_id: sid.into(),
                 text: "carry on".into(),
                 images: vec![],
+                dialog: None,
             }
         }
 
@@ -5359,6 +5370,7 @@ esac
                 model: Some("sonnet".into()),
                 timeout_secs: None,
                 examples: Vec::new(),
+                earlier: None,
             }
         }
 
@@ -5719,6 +5731,7 @@ esac
                     session_id: sid(),
                     before: None,
                     after: None,
+                    at: None,
                     limit: None,
                     agent_id: None,
                 },
@@ -5865,6 +5878,7 @@ esac
                 session_id: sid.into(),
                 before: None,
                 after: None,
+                at: None,
                 limit: None,
                 agent_id: None,
             };

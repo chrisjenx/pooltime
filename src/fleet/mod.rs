@@ -9,6 +9,7 @@ pub mod git;
 pub mod grounds;
 pub(crate) mod guess;
 pub mod join;
+pub mod looks;
 pub mod onboard;
 pub mod peers;
 pub mod proto;

@@ -6,10 +6,11 @@ use std::path::Path;
 use anyhow::{bail, Result};
 
 use super::jobfiles::valid_job_id;
-use super::reply::Delivery;
+use super::reply::{Delivery, ForDialog, Words};
 use super::ClaudeCli;
 
-/// How the error of a reply starts that the session has as its next prompt, but was not woken for.
+/// How the error of a reply begins that is with the session, which did not start: it goes when that
+/// next does.
 pub const REPLY_QUEUED: &str = "the reply is queued";
 
 /// How long a quick reply waits for a stopped session to restart before answering.
@@ -442,7 +443,20 @@ impl ClaudeCli {
     /// service like the agents view's peek reply. A session that is not running (or a service
     /// that is down) gets the text queued as its next prompt and is restarted to deliver it.
     pub async fn reply_session(&self, session_id: &str, text: &str) -> Result<()> {
-        self.reply_session_within(session_id, text, REPLY_DEADLINE)
+        self.reply_session_within(session_id, text, None, REPLY_DEADLINE)
+            .await
+    }
+
+    /// [`Self::reply_session`], for the open dialog with this id alone (empty: for none). With
+    /// another one open right before it is sent, or one at all, it is refused with
+    /// [`MOVED_ON`](crate::fleet::proto::MOVED_ON).
+    pub async fn reply_to_dialog(
+        &self,
+        session_id: &str,
+        text: &str,
+        dialog: Option<&str>,
+    ) -> Result<()> {
+        self.reply_session_within(session_id, text, dialog, REPLY_DEADLINE)
             .await
     }
 
@@ -453,6 +467,7 @@ impl ClaudeCli {
         &self,
         session_id: &str,
         text: &str,
+        dialog: Option<&str>,
         budget: std::time::Duration,
     ) -> Result<()> {
         if text.trim().is_empty() {
@@ -461,7 +476,7 @@ impl ClaudeCli {
         let started = tokio::time::Instant::now();
         let mut timing = ReplyTiming::default();
         let res = self
-            .reply_timed(session_id, text, started + budget, &mut timing)
+            .reply_timed(session_id, (text, dialog), started + budget, &mut timing)
             .await;
         let ms = |d: Option<std::time::Duration>| {
             d.map_or_else(|| "-".to_owned(), |d| d.as_millis().to_string())
@@ -483,7 +498,7 @@ impl ClaudeCli {
     async fn reply_timed(
         &self,
         session_id: &str,
-        text: &str,
+        (text, dialog): (&str, Option<&str>),
         deadline: tokio::time::Instant,
         timing: &mut ReplyTiming,
     ) -> Result<()> {
@@ -522,8 +537,23 @@ impl ClaudeCli {
             bail!("invalid job id");
         }
         let step = tokio::time::Instant::now();
+        let mut only = dialog.map(|id| ForDialog {
+            config_dir: dir.clone(),
+            session_id: session_id.to_owned(),
+            job_id: job_id.clone(),
+            id: id.to_owned(),
+        });
         let mut delivery = self
-            .deliver(&dir, &job_id, text, deadline, &mut timing.trace)
+            .deliver(
+                &dir,
+                &job_id,
+                Words {
+                    text,
+                    only: only.as_ref(),
+                },
+                deadline,
+                &mut timing.trace,
+            )
             .await;
         // Not running per the job files: make sure of the job with the listing before queueing
         // and restarting (a leftover job folder could name the session too).
@@ -532,8 +562,20 @@ impl ClaudeCli {
             if listed != job_id && valid_job_id(&listed) {
                 timing.lookup_via = "files, then listing";
                 job_id = listed;
+                if let Some(d) = &mut only {
+                    d.job_id.clone_from(&job_id);
+                }
                 delivery = self
-                    .deliver(&dir, &job_id, text, deadline, &mut timing.trace)
+                    .deliver(
+                        &dir,
+                        &job_id,
+                        Words {
+                            text,
+                            only: only.as_ref(),
+                        },
+                        deadline,
+                        &mut timing.trace,
+                    )
                     .await;
             }
         }
@@ -545,7 +587,13 @@ impl ClaudeCli {
                 Ok(())
             }
             Delivery::Failed(e) => bail!("could not send the reply: {e}"),
+            Delivery::MovedOn => bail!(crate::fleet::proto::MOVED_ON),
             missed @ (Delivery::NotRunning | Delivery::Unreachable(_)) => {
+                if let Some(d) = &only {
+                    if !d.open().await {
+                        bail!(crate::fleet::proto::MOVED_ON);
+                    }
+                }
                 timing.path = "restart";
                 super::model::note_reply(&key);
                 let (d, j, t) = (dir.clone(), job_id.clone(), text.to_owned());
@@ -1291,6 +1339,93 @@ esac
             }
             assert!(woken(), "{state}");
         }
+    }
+
+    /// A session file with a dialog open per id, the last without a result.
+    fn dialogs(ids: &[&str], done: usize) -> String {
+        let row = |v: serde_json::Value| format!("{v}\n");
+        let ask = |id: &&str| {
+            row(
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": id, "name": "AskUserQuestion",
+                 "input": {"questions": [{"question": "Continue?", "options": []}]}}]}}),
+            )
+        };
+        let end = |id: &&str| {
+            row(serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "The user answered"}]}}))
+        };
+        let ended = ids[..done].iter().flat_map(|id| [ask(id), end(id)]);
+        ended.chain(ids[done..].iter().map(ask)).collect()
+    }
+
+    /// Words for one dialog never reach another, nor a session that has to be started for them.
+    #[tokio::test]
+    async fn a_reply_for_a_dialog_goes_only_there() {
+        use crate::fleet::proto::MOVED_ON;
+        let fake = Fake::new();
+        let cli = fake.cli();
+        let sid = "e32fa35d-1111-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        let transcript = fake.dir.path().join("t.jsonl");
+        let write = |text: String, needs: &str| {
+            std::fs::write(&transcript, text).unwrap();
+            let state = serde_json::json!({"sessionId": sid, "linkScanPath": transcript,
+                "state": if needs.is_empty() { "working" } else { "blocked" }, "needs": needs});
+            std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        };
+        let queued = || {
+            let text = std::fs::read_to_string(job.join("state.json")).unwrap();
+            text.contains("queuedPrompt")
+        };
+        let running = serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "ls"}}]}})
+        .to_string();
+        for (text, needs, dialog, goes) in [
+            (
+                dialogs(&["t1", "t2"], 1),
+                "answer: Continue?",
+                Some("t1"),
+                false,
+            ),
+            (
+                dialogs(&["t1", "t2"], 1),
+                "answer: Continue?",
+                Some("t2"),
+                true,
+            ),
+            // For a question in its text, with a dialog open since, here or in the transcript soon.
+            (dialogs(&["t1"], 0), "", Some(""), false),
+            (dialogs(&["t1"], 1), "answer: Drop it?", Some(""), false),
+            (dialogs(&["t1"], 1), "", Some(""), true),
+            // The dialog was answered and none is open.
+            (dialogs(&["t1"], 1), "", Some("t1"), false),
+            // A permission prompt takes any words too.
+            (
+                dialogs(&["t1"], 1),
+                "approve Bash: rm -rf build",
+                Some(""),
+                false,
+            ),
+            (dialogs(&["t1"], 1) + &running, "Bash", Some(""), false),
+            (dialogs(&["t1"], 1) + &running, "", None, true),
+            // Forced, or from an older server.
+            (dialogs(&["t1"], 0), "", None, true),
+        ] {
+            write(text, needs);
+            let got = cli.reply_to_dialog(sid, "Yes.", dialog).await;
+            assert_eq!(got.is_ok(), goes, "{dialog:?} {needs}: {got:?}");
+            if let Err(e) = got {
+                assert_eq!(e.to_string(), MOVED_ON);
+            }
+            assert_eq!(queued(), goes, "{dialog:?} {needs}");
+        }
+        // No transcript to go by: in doubt, no.
+        write(String::new(), "");
+        std::fs::remove_file(&transcript).unwrap();
+        assert!(cli.reply_to_dialog(sid, "Yes.", Some("t1")).await.is_err());
+        assert!(!queued());
     }
 
     #[tokio::test]

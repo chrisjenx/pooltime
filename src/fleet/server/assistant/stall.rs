@@ -5,11 +5,13 @@
 //! question can be answered), so those cues are wide.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use pooltime_plugin::{Peek, ToolStatus};
+use pooltime_plugin::{OpenQuestion, Peek, ToolStatus};
 use sha2::{Digest, Sha256};
 
+use super::closing::{closing_ask, closing_span, is_reminder, span_in};
 use crate::fleet::ask::{Askable, Refusal};
 use crate::fleet::proto::{ActivityKind, FleetSession, SessionState, StallKind};
 use crate::fleet::server::push::watch::needs_input;
@@ -40,7 +42,7 @@ const READER_CUES: &[&str] = &[
 /// A question that says one of these asks the reader outright, even when the session carries on.
 const DIRECT_ASKS: &[&str] = &["for you", "can you", "do you want", "should i", "your call"];
 /// A sentence after a question that starts like this answers it.
-const ANSWER_LEADS: &[&str] = &[
+pub(super) const ANSWER_LEADS: &[&str] = &[
     "because",
     "since",
     "that's because",
@@ -165,7 +167,7 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
             {
                 return Some(StallKind::Offer);
             }
-            if owner_questions(&peek.said).is_empty() {
+            if buried_questions(peek).is_empty() {
                 None
             } else {
                 Some(StallKind::BuriedAsk)
@@ -179,6 +181,10 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
             let last = last_text(peek);
             if last.is_some_and(ends_on_offer) {
                 return Some(StallKind::Offer);
+            }
+            // Before the kinds `safe` may answer by itself: a question put to the owner is none.
+            if last.and_then(closing_ask).is_some() {
+                return Some(StallKind::Question);
             }
             // Background work (an armed watch) is loose ends, which `suspect` reports.
             if kind != Some(ActivityKind::Background) && last.is_some_and(says_waiting) {
@@ -241,8 +247,14 @@ pub fn askable(s: &FleetSession, peek: &Peek, stall: StallKind) -> Askable {
 /// it, or when the very next sentence is the session going to look for itself (unless the
 /// question asks the reader outright).
 pub fn owner_questions(said: &[String]) -> Vec<String> {
+    let all = said.iter().flat_map(|text| owner_asks(text));
+    all.map(str::to_owned).collect()
+}
+
+/// [`owner_questions`] of one message, as slices of it.
+fn owner_asks(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
-    for text in said {
+    {
         for paragraph in paragraphs(text) {
             for (i, sentence) in paragraph.iter().enumerate() {
                 if !is_question(sentence) {
@@ -265,11 +277,396 @@ pub fn owner_questions(said: &[String]) -> Vec<String> {
                 if self_directed && !has_cue(&question, DIRECT_ASKS) {
                     continue;
                 }
-                found.push(sentence.to_string());
+                found.push(*sentence);
             }
         }
     }
     found
+}
+
+/// The questions a session put to the owner and went on from: those of its newest message that
+/// asks one, however long ago that was, until the owner writes. (An older agent sends only the
+/// latest messages.)
+pub fn buried_questions(peek: &Peek) -> Vec<String> {
+    let asked = buried(peek).map(|a| a.text.to_owned());
+    asked.map_or(Vec::new(), |m| owner_questions(&[m]))
+}
+
+/// A message in which the session asks the owner something, and when it was written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Asked<'a> {
+    pub text: &'a str,
+    pub at: Option<u64>,
+    /// When it was written as its identity has it: only from an agent that says so of every message.
+    known: Option<u64>,
+    /// How often these very words were said up to here.
+    nth: usize,
+}
+
+/// The message a stall of `kind` is about and when it was written: the one that asks for a
+/// question in its text, else the session's last (what it wrote before an open dialog, too).
+pub fn asking_message<'a>(
+    s: Option<&FleetSession>,
+    peek: &'a Peek,
+    kind: StallKind,
+) -> Option<(&'a str, Option<u64>)> {
+    let last = || Some((unanswered(peek).last()?.as_str(), peek.said_at));
+    let asked = match kind {
+        StallKind::BuriedAsk => buried(peek),
+        StallKind::Question | StallKind::Offer => s.and_then(|s| standing(s, peek)),
+        _ => None,
+    };
+    match asked {
+        Some(a) => Some((a.text, a.at)),
+        None if kind == StallKind::BuriedAsk => None,
+        None => last(),
+    }
+}
+
+/// What a finished session asks the owner at its end ([`closing_ask`]): where that only says again
+/// that it waits, the question it waits on.
+pub fn closing_question(s: &FleetSession, peek: &Peek) -> Option<String> {
+    if s.info.state != SessionState::Done {
+        return None;
+    }
+    let asked = standing(s, peek)?.text;
+    closing_ask(asked).or_else(|| question_of(asked))
+}
+
+/// The question in one message: the last one put to the owner, else what it closes on.
+pub fn question_of(message: &str) -> Option<String> {
+    let asked = owner_asks(message).pop().map(str::to_owned);
+    asked.or_else(|| closing_ask(message))
+}
+
+/// Where [`question_of`] stands in `message`.
+pub fn question_span(message: &str) -> Option<Range<usize>> {
+    let asked = owner_asks(message).pop().map(|q| span_in(message, q));
+    asked.or_else(|| closing_span(message))
+}
+
+/// Whether what was written `at` came before the owner's answer to a dialog that asked it.
+fn is_answered(peek: &Peek, at: Option<u64>) -> bool {
+    matches!((at, peek.answered_at), (Some(at), Some(answer)) if at <= answer)
+}
+
+/// Whether the message written `at` is one whose question a dialog put right after it
+/// ([`reads_as`]).
+fn is_dialogs(peek: &Peek, at: Option<u64>) -> bool {
+    at.is_some_and(|at| peek.asked_in_dialog.contains(&at))
+}
+
+/// `peek`, where the messages that led into a dialog still ask what they do when that is listed
+/// (one of `listed`, by fingerprint): such an item is not a dialog's for being followed by one.
+pub fn with_listed(s: &FleetSession, peek: &Peek, listed: &[&str]) -> Peek {
+    let mut p = peek.clone();
+    if p.asked_in_dialog.is_empty() {
+        return p;
+    }
+    let all = Peek {
+        asked_in_dialog: Vec::new(),
+        ..peek.clone()
+    };
+    let is = |a: &Asked| (listed.iter()).any(|print| has_print(&s.info.session_id, &all, a, print));
+    for a in questions(&all).into_iter().filter(is) {
+        p.asked_in_dialog.retain(|at| Some(*at) != a.known);
+    }
+    p
+}
+
+/// What the session said since the owner answered what it had asked by then, in a dialog.
+fn unanswered(peek: &Peek) -> &[String] {
+    let last = (peek.said_ats.iter()).rposition(|at| is_answered(peek, *at));
+    let from = last.map_or(0, |i| i + 1).min(peek.said.len());
+    &peek.said[from..]
+}
+
+fn asks(message: &str) -> bool {
+    question_of(message).is_some() && !is_reminder(message)
+}
+
+/// The messages since the owner last wrote that ask them something, oldest first, but for those
+/// that only say again that an earlier one waits.
+pub fn questions(peek: &Peek) -> Vec<Asked<'_>> {
+    let timed = timed(peek);
+    let from = peek.said.len() - unanswered(peek).len();
+    let of = |i: usize| {
+        let text = peek.said[i].as_str();
+        let known = if timed { peek.said_ats[i] } else { None };
+        let kept = peek.asks.as_ref().filter(|m| m.text == text);
+        let last = (i + 1 == peek.said.len()).then_some(peek.said_at).flatten();
+        Asked {
+            text,
+            at: known.or(last).or(kept.and_then(|m| m.at)),
+            known,
+            nth: peek.said[..=i].iter().filter(|m| *m == text).count(),
+        }
+    };
+    let said = (from..peek.said.len())
+        .filter(|&i| asks(&peek.said[i]) && !(timed && is_dialogs(peek, peek.said_ats[i])))
+        .map(of);
+    // From before all that is read of it.
+    let before =
+        (peek.asks.as_ref()).filter(|m| !peek.said.contains(&m.text) && !is_answered(peek, m.at));
+    let before = before.filter(|m| !is_dialogs(peek, m.at));
+    let before = before.map(|m| Asked {
+        text: &m.text,
+        at: m.at,
+        known: m.at.filter(|_| timed),
+        nth: 1,
+    });
+    let all: Vec<Asked> = before.into_iter().chain(said).collect();
+    if !all.is_empty() {
+        return all;
+    }
+    // A reminder of nothing that is known stands for what it speaks of, however often it is said.
+    let waits = unanswered(peek).iter().rposition(|m| is_reminder(m));
+    let waits = waits.map(|i| of(from + i));
+    let waits = waits.map(|a| Asked { known: None, ..a });
+    waits.into_iter().collect()
+}
+
+/// Whether the session's agent says when each message was written.
+pub fn timed(peek: &Peek) -> bool {
+    peek.said_ats.len() == peek.said.len() && !peek.said.is_empty()
+}
+
+/// The newest message whose question is one that waits while the session works on.
+fn buried(peek: &Peek) -> Option<Asked<'_>> {
+    let asks = |a: &Asked| !owner_asks(a.text).is_empty();
+    questions(peek).into_iter().rfind(asks)
+}
+
+/// Whether `said` (or the older `kept`) asks the owner something that a dialog with `questions`
+/// does not.
+pub fn asks_apart(
+    said: &[String],
+    kept: Option<&pooltime_plugin::AskingMessage>,
+    dialog: &[pooltime_plugin::Question],
+) -> bool {
+    let newest = said.iter().rfind(|m| asks(m)).map(String::as_str);
+    newest
+        .or(kept.map(|m| m.text.as_str()))
+        .is_some_and(|m| !asked_by(m, dialog))
+}
+
+/// Words that say nothing of what is asked.
+const PLAIN: &[&str] = &[
+    "a", "an", "and", "are", "be", "can", "could", "do", "does", "for", "go", "how", "i", "i'm",
+    "in", "is", "it", "me", "my", "of", "ok", "on", "one", "or", "pick", "choose", "prefer",
+    "should", "shall", "so", "that", "the", "them", "these", "this", "to", "use", "want", "we",
+    "what", "which", "who", "with", "would", "you", "your", "like", "please",
+];
+
+/// Whether a dialog with these questions asks all that `message` does.
+fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
+    let there =
+        |(q, _): &(String, Range<usize>)| dialog.iter().any(|d| same_question(q, &d.question));
+    let asks = all_asks(message);
+    !asks.is_empty() && asks.iter().all(there)
+}
+
+/// Whether all that a message asks which led straight into a dialog reads as that dialog's own
+/// question: each is the same question ([`same_question`]), or a [`bare_choice`] that the message
+/// says nothing else around, or that comes right after a sentence with a telling word of the
+/// dialog's question. In doubt it does not: a question listed twice is better than one that is lost.
+pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
+    let there: Vec<String> = dialog.iter().flat_map(|d| telling(&d.question)).collect();
+    let about = |at: &Range<usize>| {
+        let (before, after) = (&message[..at.start], &message[at.end..]);
+        if telling(before).is_empty() && telling(after).is_empty() {
+            return true;
+        }
+        let leads = paragraphs(before).into_iter().flatten().next_back();
+        leads.is_some_and(|l| telling(l).iter().any(|w| there.contains(w)))
+    };
+    let own = |(q, at): &(String, Range<usize>)| {
+        dialog.iter().any(|d| same_question(q, &d.question)) || (bare_choice(q) && about(at))
+    };
+    let asks = all_asks(message);
+    !asks.is_empty() && asks.iter().all(own)
+}
+
+/// What a question for a choice begins with.
+const CHOOSES: &[&str] = &["which", "what", "who", "where", "when", "how"];
+
+/// The words of `text` that say what it is about, a plural as its singular.
+fn telling(text: &str) -> Vec<String> {
+    let bare = words(&text.replace(':', " "));
+    let tells =
+        |w: &&str| !w.is_empty() && !PLAIN.contains(w) && !CHOOSES.contains(w) && *w != "think";
+    let one = |w: &str| match w.strip_suffix('s') {
+        Some(o) if o.len() > 2 && !o.ends_with('s') => o.to_owned(),
+        _ => w.to_owned(),
+    };
+    bare.split(' ').filter(tells).map(one).collect()
+}
+
+/// Whether a question asks for a choice with no word of what it is about ("Which one do you
+/// prefer?", "What do you think?"), and not whether to do something ("Can I go on?").
+fn bare_choice(question: &str) -> bool {
+    // What a yes-or-no question begins with.
+    const WHETHER: &[&str] = &[
+        "am", "are", "can", "could", "do", "does", "is", "may", "shall", "should", "will", "would",
+    ];
+    let bare = words(&question.replace(':', " "));
+    let first = |of: &[&str]| bare.split(' ').position(|w| of.contains(&w));
+    let whether = first(WHETHER).unwrap_or(usize::MAX);
+    first(CHOOSES).is_some_and(|c| c < whether) && telling(question).is_empty()
+}
+
+/// All that a message asks the owner, with what it closes on, and where each stands in it.
+fn all_asks(message: &str) -> Vec<(String, Range<usize>)> {
+    let asks = owner_asks(message).into_iter();
+    let mut asks: Vec<_> = asks.map(|q| (q.to_owned(), span_in(message, q))).collect();
+    if let (Some(c), Some(at)) = (closing_ask(message), closing_span(message)) {
+        // More than a question it closes on ("Reply yes to merge it." after one about a table).
+        if !asks.iter().any(|(q, _)| c.contains(q)) {
+            asks.push((c, at));
+        }
+    }
+    asks
+}
+
+/// Whether two questions are one: in the same words but for case, spaces, punctuation and
+/// markdown, or with the whole of the shorter one in the other, where that says enough by itself.
+/// In doubt they are two: an answer to one must not reach the other.
+fn same_question(a: &str, b: &str) -> bool {
+    const ENOUGH: usize = 4;
+    let bare = |t: &str| words(&t.replace(':', " "));
+    let (x, y) = (bare(a), bare(b));
+    if x.is_empty() || y.is_empty() {
+        return false;
+    }
+    if x == y {
+        return true;
+    }
+    let (raw, short, long) = match x.len() < y.len() {
+        true => (a, x, y),
+        false => (b, y, x),
+    };
+    let says = short.split(' ').filter(|w| !PLAIN.contains(w)).count();
+    is_question(raw) && says >= ENOUGH && format!(" {long} ").contains(&format!(" {short} "))
+}
+
+/// The dialog the session waits on: not one the owner wrote after (a session that was stopped and
+/// went on without it).
+pub fn open_dialog(peek: &Peek) -> Option<&OpenQuestion> {
+    let wrote = peek.last_user_at;
+    (peek.question.as_ref()).filter(|q| q.at.is_none() || wrote.is_none() || wrote <= q.at)
+}
+
+/// The dialog an answer to what `peek` shows is for, for the session's agent to compare right
+/// before it is sent: the call's id, or nothing where no dialog or permission prompt is open.
+/// `None`: that can't be told, or it is for a permission prompt, which has no id.
+pub fn expects(s: &FleetSession, peek: &Peek) -> Option<String> {
+    let needs = s.info.needs.as_deref().unwrap_or_default();
+    match &peek.question {
+        _ if !peek.transcript => None,
+        Some(q) => Some(q.tool_use_id.clone()).filter(|id| !id.is_empty()),
+        // A dialog it doesn't show yet, or a permission prompt.
+        None if prompts(needs) || awaits_approval(s, peek) => None,
+        None => Some(String::new()),
+    }
+}
+
+/// What makes a dialog that dialog: its call, else all it says.
+fn dialog_print(sid: &str, q: &OpenQuestion) -> String {
+    let mut h = Sha256::new();
+    h.update(b"dialog\0");
+    put_str(&mut h, sid);
+    if !q.tool_use_id.is_empty() {
+        h.update([1]);
+        put_str(&mut h, &q.tool_use_id);
+        return hex::encode(h.finalize());
+    }
+    h.update([0]);
+    for q in &q.questions {
+        put_str(&mut h, &q.question);
+        put_opt(&mut h, q.header.as_deref().map(str::as_bytes));
+        h.update([u8::from(q.multi_select)]);
+        h.update((q.options.len() as u64).to_le_bytes());
+        for o in &q.options {
+            put_str(&mut h, &o.label);
+            put_opt(&mut h, o.description.as_deref().map(str::as_bytes));
+        }
+    }
+    hex::encode(h.finalize())
+}
+
+/// The question in the session's text that its open dialog asks too, and nothing else.
+pub fn joined(s: &FleetSession, peek: &Peek) -> Option<String> {
+    let dialog = &open_dialog(peek)?.questions;
+    let peek = &Peek {
+        asked_in_dialog: Vec::new(),
+        ..peek.clone()
+    };
+    let asked = questions(peek).pop()?;
+    let same = dialog.len() == 1 && asked_by(asked.text, dialog);
+    same.then(|| question_print(&s.info.session_id, peek, &asked))
+}
+
+/// The fingerprints that the questions in the session's text had while its agent did not say when
+/// each was written, with those they have now.
+pub fn renamed(s: &FleetSession, peek: &Peek) -> Vec<(String, String)> {
+    let sid = &s.info.session_id;
+    let all = questions(peek).into_iter().filter(|a| a.known.is_some());
+    all.map(|a| (untimed_print(sid, peek, &a), question_print(sid, peek, &a)))
+        .collect()
+}
+
+/// Whether what a session `needs`, by Claude Code's word, is an answer to an open dialog or
+/// permission prompt.
+pub fn prompts(needs: &str) -> bool {
+    is_permission(Some(needs)) || needs.trim_start().starts_with("answer:")
+}
+
+/// A tool that still runs while the session waits: one that waits for approval.
+fn awaits_approval(s: &FleetSession, peek: &Peek) -> bool {
+    let last = peek.tools.last();
+    s.info.state == SessionState::Blocked && last.is_some_and(|t| t.status == ToolStatus::Running)
+}
+
+/// A dialog or a permission prompt is open, which any text counts as the answer to.
+pub fn prompt_open(s: &FleetSession, peek: &Peek) -> bool {
+    let needs = s.info.needs.as_deref().unwrap_or_default();
+    open_dialog(peek).is_some()
+        || awaits_approval(s, peek)
+        || (s.info.state == SessionState::Blocked && prompts(needs))
+}
+
+/// The message with the question the session stands on, where that is a question in its text: not
+/// one that a dialog asks too, which is that dialog's.
+fn standing<'a>(s: &FleetSession, peek: &'a Peek) -> Option<Asked<'a>> {
+    if open_dialog(peek).is_some() {
+        return None;
+    }
+    let text = last_text(peek)?;
+    let said = questions(peek);
+    // The last message, or where that only says again that it waits, what it waits on.
+    let last = || {
+        let known = peek.said_ats.last().copied().flatten();
+        let own = Asked {
+            text,
+            at: peek.said_at,
+            known: known.filter(|_| !is_reminder(text)),
+            nth: peek.said.iter().filter(|m| *m == text).count(),
+        };
+        if is_reminder(text) {
+            said.last().copied().unwrap_or(own)
+        } else {
+            own
+        }
+    };
+    match s.info.state {
+        SessionState::Done => closing_ask(text).map(|_| last()),
+        SessionState::Working if activity_kind(s) == Some(ActivityKind::Idle) => {
+            ends_on_offer(text).then(last)
+        }
+        SessionState::Blocked if prompt_open(s, peek) => None,
+        SessionState::Blocked => question_of(text).map(|_| last()),
+        _ => None,
+    }
 }
 
 /// What a look at a stopped session says it still asks the owner, from the judge's own words
@@ -335,31 +732,171 @@ pub fn fingerprint(s: &FleetSession, peek: &Peek) -> String {
     hex::encode(h.finalize())
 }
 
-/// [`fingerprint`] for a stall of `kind`. A buried ask is the question itself: the session id,
-/// the latest question it put to the owner and when the owner last wrote, so a working session
-/// that keeps talking is still the same stall while that question stands.
+/// [`fingerprint`] for a stall of `kind`. A question in the session's own text is the message that
+/// asks it, by its words and when it was written: so it is one stall while it stands, whether the
+/// session works on, finishes on it, says again that it waits or is woken, and the same words in
+/// another message are another question. An open dialog is one by its call, whatever it says.
 pub fn fingerprint_for(s: &FleetSession, peek: &Peek, kind: StallKind) -> String {
+    if let Some(q) = open_dialog(peek).filter(|_| kind != StallKind::BuriedAsk) {
+        return dialog_print(&s.info.session_id, q);
+    }
+    let asked = match kind {
+        StallKind::BuriedAsk => buried(peek),
+        StallKind::Question | StallKind::Offer => standing(s, peek),
+        _ => None,
+    };
+    match asked {
+        Some(a) => question_print(&s.info.session_id, peek, &a),
+        None => fingerprint(s, peek),
+    }
+}
+
+/// Where a session stands with a stall of `kind`: at its open dialog, else by all it said (for a
+/// buried ask, by the last question put to the owner). It moved on once this changed, whatever its
+/// question is. What was filed before questions had a fingerprint of their own has this one.
+pub fn place(s: &FleetSession, peek: &Peek, kind: StallKind) -> String {
+    if let Some(q) = open_dialog(peek).filter(|_| kind != StallKind::BuriedAsk) {
+        return dialog_print(&s.info.session_id, q);
+    }
     if kind != StallKind::BuriedAsk {
         return fingerprint(s, peek);
     }
     let mut h = Sha256::new();
     h.update(b"buried_ask\0");
     put_str(&mut h, &s.info.session_id);
-    match owner_questions(&peek.said).last() {
-        Some(q) => {
+    put_opt(
+        &mut h,
+        owner_questions(unanswered(peek))
+            .last()
+            .map(String::as_bytes),
+    );
+    put_time(&mut h, peek.last_user_at);
+    hex::encode(h.finalize())
+}
+
+/// Whether words of the owner's would answer the item with this stall, fingerprint and place: the
+/// session has not moved from that place, and what it asks last, in its text or a dialog, is the
+/// item's question. With a dialog open, the item is that very dialog's. In doubt, no.
+pub fn still_at(
+    s: &FleetSession,
+    peek: &Peek,
+    kind: StallKind,
+    print: &str,
+    was: Option<&str>,
+) -> bool {
+    if let Some(q) = open_dialog(peek) {
+        return dialog_print(&s.info.session_id, q) == print;
+    }
+    let peek = &with_listed(s, peek, &[print]);
+    if place(s, peek, kind) != was.unwrap_or(print) {
+        return false;
+    }
+    if was.is_none_or(|w| w == print) {
+        // By its place alone: that is all it said, but for a buried ask.
+        return kind != StallKind::BuriedAsk || !prompt_open(s, peek);
+    }
+    let sid = &s.info.session_id;
+    let is = |a: &Asked| has_print(sid, peek, a, print);
+    if prompt_open(s, peek) || s.info.state == SessionState::Blocked {
+        return standing(s, peek).as_ref().is_some_and(is);
+    }
+    if s.info.state == SessionState::Done && kind == StallKind::BuriedAsk {
+        // It stopped since: whether the question stands is to be seen.
+        return standing(s, peek).as_ref().is_some_and(is);
+    }
+    match questions(peek).last() {
+        Some(a) => is(a),
+        None => standing(s, peek).as_ref().is_some_and(is),
+    }
+}
+
+/// A session that may go on from a question of its own: at work, or with a wake-up to come.
+pub fn goes_on(s: &FleetSession) -> bool {
+    s.info.state == SessionState::Working
+        || (s.info.state == SessionState::Done && activity_kind(s) == Some(ActivityKind::Scheduled))
+}
+
+/// The question in its text with this fingerprint, and whether no newer message puts one to the
+/// owner outright.
+pub fn asked_there<'a>(s: &FleetSession, peek: &'a Peek, print: &str) -> Option<(Asked<'a>, bool)> {
+    let all = questions(peek);
+    let at = all
+        .iter()
+        .rposition(|a| has_print(&s.info.session_id, peek, a, print))?;
+    let outright = |a: &Asked| !owner_asks(a.text).is_empty();
+    Some((all[at], !all[at + 1..].iter().any(outright)))
+}
+
+/// The question in its text that still waits beside an open dialog or permission prompt about
+/// something else.
+pub fn beside(s: &FleetSession, peek: &Peek) -> Option<String> {
+    if !prompt_open(s, peek) || joined(s, peek).is_some() {
+        return None;
+    }
+    let asked = questions(peek).pop()?;
+    Some(question_print(&s.info.session_id, peek, &asked))
+}
+
+/// The fingerprint of a message that asks: its words and when it was written, or, where that is
+/// not known, when the owner (or the assistant, for what it lacked) last wrote.
+fn question_print(sid: &str, peek: &Peek, asked: &Asked) -> String {
+    print_at(sid, peek, asked, asked.known)
+}
+
+/// [`question_print`] as it is without the message's time.
+fn untimed_print(sid: &str, peek: &Peek, asked: &Asked) -> String {
+    print_at(sid, peek, asked, None)
+}
+
+/// Whether `print` is the question's: also as it was filed before its agent told the time.
+fn has_print(sid: &str, peek: &Peek, asked: &Asked, print: &str) -> bool {
+    question_print(sid, peek, asked) == print || untimed_print(sid, peek, asked) == print
+}
+
+fn print_at(sid: &str, peek: &Peek, asked: &Asked, known: Option<u64>) -> String {
+    let mut h = Sha256::new();
+    h.update(b"question\0");
+    put_str(&mut h, sid);
+    if is_reminder(asked.text) {
+        // With no question it speaks of: one, however often it is said.
+        h.update([2]);
+    } else {
+        h.update([1]);
+        put_str(&mut h, asked.text);
+    }
+    match known {
+        Some(_) => put_time(&mut h, known),
+        None => {
+            put_time(&mut h, peek.last_user_at);
+            put_time(&mut h, peek.asked_at);
+            if asked.nth > 1 && !is_reminder(asked.text) {
+                // The same message once more is another question.
+                h.update((asked.nth as u64).to_le_bytes());
+            }
+        }
+    }
+    hex::encode(h.finalize())
+}
+
+fn put_opt(h: &mut Sha256, v: Option<&[u8]>) {
+    match v {
+        Some(v) => {
             h.update([1]);
-            put_str(&mut h, q);
+            h.update((v.len() as u64).to_le_bytes());
+            h.update(v);
         }
         None => h.update([0]),
     }
-    match peek.last_user_at {
+}
+
+fn put_time(h: &mut Sha256, at: Option<u64>) {
+    match at {
         Some(at) => {
             h.update([1]);
             h.update(at.to_le_bytes());
         }
         None => h.update([0]),
     }
-    hex::encode(h.finalize())
 }
 
 fn put_str(h: &mut Sha256, s: &str) {
@@ -444,8 +981,13 @@ fn has_open_pr(s: &FleetSession) -> bool {
             .any(|p| open(&p.state) || p.state.eq_ignore_ascii_case("draft"))
 }
 
-/// The session's latest words: the last of `said`, else `last_text`.
+/// The session's latest words: the last of `said`, else `last_text`. None that a dialog's answer
+/// came after.
 fn last_text(peek: &Peek) -> Option<&str> {
+    let last = peek.said_ats.last().copied().flatten();
+    if !peek.said.is_empty() && (unanswered(peek).is_empty() || is_dialogs(peek, last)) {
+        return None;
+    }
     peek.said
         .last()
         .map(String::as_str)
@@ -519,7 +1061,7 @@ fn push_sentence<'a>(out: &mut Vec<&'a str>, s: &'a str) {
 }
 
 /// Ends in `?`, ignoring closing quotes, brackets and emphasis marks.
-fn is_question(sentence: &str) -> bool {
+pub(super) fn is_question(sentence: &str) -> bool {
     sentence
         .trim_end_matches(['"', '\'', ')', '*', '_', '`'])
         .ends_with('?')
@@ -527,7 +1069,7 @@ fn is_question(sentence: &str) -> bool {
 
 /// The text as lowercase words (letters, digits and apostrophes) joined by single spaces, with
 /// each `:` as a word of its own. This is the form the cue lists are written in.
-fn words(text: &str) -> String {
+pub(super) fn words(text: &str) -> String {
     let spaced: String = text
         .to_lowercase()
         .chars()
@@ -542,7 +1084,7 @@ fn words(text: &str) -> String {
 }
 
 /// Any cue appears in `text` (already through `words`) as whole words.
-fn has_cue(text: &str, cues: &[&str]) -> bool {
+pub(super) fn has_cue(text: &str, cues: &[&str]) -> bool {
     let hay: Vec<&str> = text.split(' ').collect();
     cues.iter().any(|cue| {
         let n = cue.split(' ').count();
@@ -551,7 +1093,7 @@ fn has_cue(text: &str, cues: &[&str]) -> bool {
 }
 
 /// `text` (already through `words`) starts with a cue as whole words.
-fn starts_with_cue(text: &str, cues: &[&str]) -> bool {
+pub(super) fn starts_with_cue(text: &str, cues: &[&str]) -> bool {
     let hay: Vec<&str> = text.split(' ').collect();
     cues.iter().any(|cue| {
         let n = cue.split(' ').count();
@@ -957,6 +1499,34 @@ mod tests {
             None
         );
         assert_eq!(confirm(&sess(Done, None), &peek(&[])), None);
+    }
+
+    /// `safe` may answer loose ends, a wait and a silent end by itself, and never a question.
+    #[test]
+    fn a_finished_sessions_question_outranks_the_kinds_that_may_be_answered() {
+        const ASKS: &str = "Is this good to merge? If not, tell me what to change.";
+        let done = sess(Done, None);
+        assert_eq!(confirm(&done, &peek(&[ASKS])), Some(StallKind::Question));
+        let mut open = sess(Done, None);
+        open.info.prs = vec![pr("open")];
+        assert_eq!(confirm(&open, &peek(&[ASKS])), Some(StallKind::Question));
+        let armed = activity(sess(Done, None), ActivityKind::Background);
+        assert_eq!(confirm(&armed, &peek(&[ASKS])), Some(StallKind::Question));
+        let waits = format!("Waiting on CI. {ASKS}");
+        assert_eq!(confirm(&done, &peek(&[&waits])), Some(StallKind::Question));
+        let mut failed =
+            peek(&["Still need to fix the lint errors. Should I go on? The rest is small."]);
+        failed.tools = vec![tool(ToolStatus::Error)];
+        assert_eq!(confirm(&done, &failed), Some(StallKind::Question));
+        // One that wakes by itself goes on by itself.
+        let wakes = activity(sess(Done, None), ActivityKind::Scheduled);
+        assert_eq!(confirm(&wakes, &peek(&[ASKS])), None);
+        // An offer at the very end is still one, and earlier messages are not the closing part.
+        assert_eq!(
+            confirm(&done, &peek(&["Built. Want me to merge it?"])),
+            Some(StallKind::Offer)
+        );
+        assert_eq!(confirm(&done, &peek(&[ASKS, "Merged it."])), None);
     }
 
     #[test]
@@ -1365,10 +1935,321 @@ mod tests {
             fingerprint_for(&b, &p, StallKind::Question),
             fingerprint(&b, &p)
         );
-        assert_ne!(
-            fingerprint_for(&b, &p, StallKind::BuriedAsk),
-            fingerprint(&b, &p)
+    }
+
+    /// By the whole message and its time: the same last sentence elsewhere is another question.
+    #[test]
+    fn the_same_words_in_another_message_are_another_question() {
+        let s = sess(Done, None);
+        let print = |p: &Peek| fingerprint_for(&s, p, StallKind::Question);
+        let (one, two) = (
+            "PR #12 is up. Can I merge it?",
+            "PR #13 is up. Can I merge it?",
         );
+        assert_ne!(print(&peek(&[one])), print(&peek(&[one, two])));
+        let at = |ats: &[u64]| Peek {
+            said_ats: ats.iter().map(|t| Some(*t)).collect(),
+            said_at: ats.last().copied(),
+            ..peek(&vec!["Can I merge it?"; ats.len()])
+        };
+        assert_ne!(print(&at(&[1])), print(&at(&[1, 2])));
+        // A reminder is no question of its own.
+        let waits = Peek {
+            said: vec![one.into(), "Still waiting for your go-ahead.".into()],
+            said_ats: vec![Some(1), Some(2)],
+            ..peek(&[])
+        };
+        let first = Peek {
+            said: vec![one.into()],
+            said_ats: vec![Some(1)],
+            ..peek(&[])
+        };
+        assert_eq!(print(&waits), print(&first));
+        assert_eq!(
+            asking_message(Some(&s), &waits, StallKind::Question),
+            Some((one, Some(1)))
+        );
+    }
+
+    #[test]
+    fn a_dialog_asks_what_the_text_does_only_in_its_words() {
+        let asks = |qs: &[&str]| -> Vec<pooltime_plugin::Question> {
+            let one = |q: &&str| pooltime_plugin::Question {
+                question: (*q).into(),
+                ..Default::default()
+            };
+            qs.iter().map(one).collect()
+        };
+        let layout = "Two layouts are drawn. Which layout do you want?";
+        let table = "The old cart data is still there. Should I delete the old table?";
+        let long = "Should I delete the old orders table on staging?";
+        for (text, dialog, same) in [
+            (layout, &["Which layout do you want?"][..], true),
+            (layout, &["which  **layout** do you want"], true),
+            (layout, &["Which layout?"], false),
+            (layout, &["Pick a layout for the cart"], false),
+            (layout, &["Which cart layout do you want?"], false),
+            (table, &["Which table layout do you want?"], false),
+            (table, &["Should I delete the new table?"], false),
+            // Whole in the other, but too short to say what it is about.
+            (
+                table,
+                &["Should I delete the old table? It has orders."],
+                false,
+            ),
+            (
+                long,
+                &["Cleaning up. Should I delete the old orders table on staging? It is unused."],
+                true,
+            ),
+            (
+                "Tell me: should I delete the old orders table on staging, or keep it?",
+                &["Should I delete the old orders table on staging?"],
+                true,
+            ),
+            // Not a question by itself.
+            (long, &["Delete the old orders table on staging"], false),
+            // Something else is asked with it.
+            (
+                "Should I drop the table? Which layout do you want?",
+                &["Which layout do you want?"],
+                false,
+            ),
+            (
+                "Should I drop the table? Which layout do you want?",
+                &["Which layout do you want?", "Should I drop the table?"],
+                true,
+            ),
+            (
+                "Should I drop the table?\n\nReply yes to merge PR #12.",
+                &["Should I drop the table?"],
+                false,
+            ),
+            ("???", &["!!!"], false),
+        ] {
+            assert_eq!(asked_by(text, &asks(dialog)), same, "{text} / {dialog:?}");
+        }
+    }
+
+    #[test]
+    fn a_lead_in_is_the_dialogs_question_in_its_words_or_as_a_bare_choice() {
+        const CART: &str = "Which layout should I use for the cart?";
+        const LONG: &str = "Should I delete the old orders table on staging?";
+        for (text, dialog, own) in [
+            // The same words, or the whole of the shorter one.
+            (
+                "Two are drawn. Which layout should I use for the **cart**?",
+                CART,
+                true,
+            ),
+            (
+                "Should I delete the old orders table on staging? It is unused.",
+                LONG,
+                true,
+            ),
+            // A choice that says nothing of what it is about.
+            ("Which one do you prefer?", CART, true),
+            ("What do you think?", CART, true),
+            ("Which would you like?", CART, true),
+            (
+                "Two layouts are drawn. So, which one do you want?",
+                CART,
+                true,
+            ),
+            ("Ok, so what do you think?", CART, true),
+            ("What do you think? Which one do you prefer?", CART, true),
+            // By the sentence right before it, a plural as its singular.
+            (
+                "Staging is broken. I drew each cart page. Which one do you want?",
+                CART,
+                true,
+            ),
+            (
+                "The **layouts** are drawn:\n\nWhich one do you want?",
+                CART,
+                true,
+            ),
+            // One about something else, or that may be.
+            (
+                "Two backups are left. Which one should I use?",
+                "Dark or light?",
+                false,
+            ),
+            (
+                "Staging is broken. How should I go on?",
+                "Dark or light?",
+                false,
+            ),
+            ("Two are drawn. Which one do you want?", CART, false),
+            (
+                "The layouts are drawn. Two backups are left. Which one should I use?",
+                CART,
+                false,
+            ),
+            ("Which one should I use? Two backups are left.", CART, false),
+            (
+                "Which one should I use? The layouts are drawn.",
+                CART,
+                false,
+            ),
+            // The header does not count.
+            ("The region is down. How should I go on?", CART, false),
+            // No choice, or one with any word of its own.
+            ("Should I go on?", CART, false),
+            ("Can I do it when you like?", CART, false),
+            ("Which layout do you want?", CART, false),
+            ("Which style do you want?", CART, false),
+            (
+                "Should I delete the table?",
+                "Which table layout do you want?",
+                false,
+            ),
+            (
+                "PR #12 is up. Should I merge #12?",
+                "Which title should #12 get?",
+                false,
+            ),
+            (
+                "Should I delete the old table?",
+                "Which old layout should I copy for the new table?",
+                false,
+            ),
+            ("Which region should I use?", "Dark or light?", false),
+            ("Where do you want the backups?", CART, false),
+            (
+                "Can I deploy it?",
+                "Which region should I deploy the docs to?",
+                false,
+            ),
+            ("Which one gets merged?", CART, false),
+            // Each question of the text counts, and one is no question.
+            (
+                "Should I drop the orders table? Which one do you want?",
+                CART,
+                false,
+            ),
+            ("Two layouts are drawn.", CART, false),
+        ] {
+            let dialog = [pooltime_plugin::Question {
+                question: dialog.into(),
+                // These count for nothing.
+                header: Some("Delete table region".into()),
+                options: vec![pooltime_plugin::QuestionOption {
+                    label: "Merge and deploy the layout".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }];
+            assert_eq!(reads_as(text, &dialog), own, "{text}");
+        }
+    }
+
+    /// With a dialog open, only that dialog's item stands, whatever the place.
+    #[test]
+    fn a_dialog_is_itself_and_nothing_else_stands_beside_it() {
+        let ask = "Can you send the staging key?";
+        let s = sess(Blocked, Some("answer: Go on? (A / B)"));
+        let with = |id: &str, q: &str| Peek {
+            question: Some(OpenQuestion {
+                tool_use_id: id.into(),
+                questions: vec![pooltime_plugin::Question {
+                    question: q.into(),
+                    ..Default::default()
+                }],
+                at: Some(5),
+            }),
+            ..peek(&[ask])
+        };
+        let of = |p: &Peek, k| (fingerprint_for(&s, p, k), place(&s, p, k));
+        let one = with("t1", "Go on?");
+        let (print, at) = of(&one, StallKind::Question);
+        assert!(still_at(&s, &one, StallKind::Question, &print, Some(&at)));
+        for other in [with("t2", "Go on?"), with("t2", "Drop it?"), peek(&[ask])] {
+            assert!(!still_at(
+                &s,
+                &other,
+                StallKind::Question,
+                &print,
+                Some(&at)
+            ));
+        }
+        // Without an id, by all it says.
+        let (bare, _) = of(&with("", "Go on?"), StallKind::Question);
+        assert!(still_at(
+            &s,
+            &with("", "Go on?"),
+            StallKind::Question,
+            &bare,
+            None
+        ));
+        assert!(!still_at(
+            &s,
+            &with("", "Drop it?"),
+            StallKind::Question,
+            &bare,
+            None
+        ));
+        // The question in its text waits beside it, also where its place is just the same.
+        let kind = StallKind::BuriedAsk;
+        let (text, at) = of(&peek(&[ask]), kind);
+        assert_eq!(at, place(&s, &one, kind));
+        for was in [Some(at.as_str()), None] {
+            let print = if was.is_some() { &text } else { &at };
+            assert!(!still_at(&s, &one, kind, print, was));
+            assert!(!still_at(&sess(Working, None), &one, kind, print, was));
+        }
+        assert_eq!(beside(&s, &one), Some(text));
+        assert_eq!(beside(&s, &with("t1", ask)), None);
+        // One that was left behind is not open.
+        let gone = Peek {
+            last_user_at: Some(9),
+            ..one
+        };
+        assert!(open_dialog(&gone).is_none());
+    }
+
+    /// Words for a question in the text must not reach a permission prompt; words for the prompt
+    /// name no dialog, as it has no id.
+    #[test]
+    fn a_permission_prompt_is_no_place_for_an_answer_to_a_question() {
+        let kind = StallKind::BuriedAsk;
+        let ask = "Can you send the staging key?";
+        let text = Peek {
+            said_ats: vec![Some(1)],
+            ..peek(&[ask])
+        };
+        let running = Peek {
+            tools: vec![tool(ToolStatus::Running)],
+            ..text.clone()
+        };
+        let work = sess(Working, None);
+        let (print, at) = (
+            fingerprint_for(&work, &text, kind),
+            place(&work, &text, kind),
+        );
+        for (s, p, there) in [
+            (sess(Working, None), &running, true),
+            (sess(Blocked, Some("Bash")), &running, false),
+            (sess(Blocked, Some("approve Bash: ls")), &text, false),
+        ] {
+            assert_eq!(
+                still_at(&s, p, kind, &print, Some(&at)),
+                there,
+                "{:?}",
+                s.info
+            );
+            assert_eq!(expects(&s, p), there.then(String::new), "{:?}", s.info);
+        }
+        assert_eq!(expects(&sess(Blocked, Some("answer: Go on?")), &text), None);
+        assert_eq!(expects(&work, &Peek::default()), None);
+    }
+
+    #[test]
+    fn the_same_message_twice_is_two_questions_without_times_too() {
+        let s = sess(Done, None);
+        let ask = "Can I merge it?";
+        let print = |p: &Peek| fingerprint_for(&s, p, StallKind::Question);
+        assert_ne!(print(&peek(&[ask])), print(&peek(&[ask, ask])));
     }
 
     #[test]

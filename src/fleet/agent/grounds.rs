@@ -29,16 +29,6 @@ fn rows(path: &Path) -> impl Iterator<Item = String> {
         .map(|l| String::from_utf8_lossy(&l).into_owned())
 }
 
-/// A message someone wrote to the session itself: no tool result, no row of Claude Code's own.
-fn is_prompt(e: &TranscriptEntry) -> bool {
-    e.role == "user"
-        && e.agent_id.is_none()
-        && !e.meta
-        && !e.compact_summary
-        && e.origin.as_deref().is_none_or(|o| o == "human")
-        && e.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
-}
-
 /// Whether Claude Code says a person typed it (a suggested reply they accepted is not their
 /// words), and all of it is here.
 fn is_typed(e: &TranscriptEntry) -> bool {
@@ -101,7 +91,7 @@ fn said(transcript: &Path, quote: &str) -> Option<(u64, Vec<String>)> {
             last = None;
             continue;
         }
-        let Some(e) = transcript::entry(&row, 0, None).filter(is_prompt) else {
+        let Some(e) = transcript::entry(&row, 0, None).filter(TranscriptEntry::is_prompt) else {
             continue;
         };
         if !first && !live.get().shows(&e.uuid) {

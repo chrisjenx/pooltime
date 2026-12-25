@@ -268,6 +268,7 @@ mod tests {
             private,
             grounds: None,
             missing: vec![],
+            earlier_stands: None,
             brief: Default::default(),
         }
     }

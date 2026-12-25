@@ -73,6 +73,10 @@ impl ApiError {
     pub(crate) fn message(&self) -> &str {
         &self.1
     }
+
+    fn code(&self) -> Option<&'static str> {
+        self.2
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -1344,6 +1348,7 @@ async fn session_action(
                 session_id: session_id.clone(),
                 text: req.text,
                 images: req.images,
+                dialog: None,
             }
         }
         "rewind" => {
@@ -1409,8 +1414,9 @@ async fn session_action(
         }
     }
     if let (Some((a, p, text)), Ok(Json(o))) = (pending, &out) {
-        if o.result.ok {
-            assistant::after_owner_reply(&state, &a, p, text);
+        let queued = crate::fleet::server::assistant::run::is_queued(&o.result);
+        if o.result.ok || queued {
+            assistant::after_owner_reply(&state, &a, p, text, queued);
         }
     }
     out

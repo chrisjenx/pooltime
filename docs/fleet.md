@@ -729,7 +729,8 @@ browser. While the view has the mouse, select text with Shift-drag (Option-drag 
 A session's PRs are the ones its transcript links (Claude Code notes each PR it sees opened or
 pushed), plus any PR whose head is the session's own worktree branch, found with `gh pr list` on
 the agent's machine (so a PR opened by a tool or another session still shows). That lookup
-needs `gh` signed in there; without it, only linked PRs show.
+needs `gh` signed in there, or the sign-in the fleet delivers (below); without either, only linked
+PRs show.
 
 Titles and states come from Claude Code's PR status cache (`gh-pr-status-cache.json`) when it
 has them. That cache only holds PRs Claude Code looked up itself, and it can go days without
@@ -740,6 +741,12 @@ and every hour for a merged one. GitHub's answer wins over the cache. While a PR
 are unknown the view shows a dim `…`. When the lookup fails it adds why: `gh not signed in`,
 `gh not installed`, `rate limited`, `not found` or `PR lookup failed`. A failed round pauses the
 lookups for 1 to 10 minutes, depending on the reason.
+
+These lookups use the machine's own `gh` sign-in. Where it has none, or GitHub refuses it, they use
+the `GH_TOKEN` in the settings `env` of the session's own profile, which is where
+[fleet secrets](#command-line-sign-ins-from-the-laptop) put it, and never another profile's. It is read anew each time and
+handed to `gh` in its environment only: a changed or removed one counts at once, and a new one ends the
+pause after a failure.
 
 ### Sessions of a machine that is offline
 
@@ -1282,7 +1289,9 @@ the last page or batch) to resume after a reconnect without gaps.
 `GET /fleet/v1/sessions/{id}/transcript_page?before=` pages back through older messages
 (`?agent=ID` reads a subagent's transcript, `?machine=` prefers the session's row on that machine
 while a move shows it on two; with the assistant on, a user message that is one of its replies
-carries `"by_assistant": true`), and `GET /fleet/v1/sessions/{id}/files?q=` lists
+carries `"by_assistant": true`). `?at=` (Unix ms) starts the page at the first message of that time or
+later instead: page on from its `after`, and back from its `before` (`transcript_at` in both the
+server's and the machine's capabilities; an older agent is not asked). And `GET /fleet/v1/sessions/{id}/files?q=` lists
 files in the session's folder for `@` mentions (git's files, 200 at most; outside a git repo a
 walk at most 12 folders deep that skips hidden, build and dependency folders; credentials files
 are left out and a credentials folder is refused).
@@ -2275,10 +2284,10 @@ daily_summary_cap = 20
 | `default_level` | `"watch"` | level of every project and session that has no setting of its own |
 | `default_care` | `"normal"` | care of every project and session that has no setting of its own |
 | `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
-| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing) |
-| `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile) |
-| `daily_judge_cap` | `100` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged once the budget returns |
-| `daily_summary_cap` | `60` | project summaries per profile per day (UTC; the count survives a server restart), apart from `daily_judge_cap` and inside the same `allowance`. When it is used up, a project keeps its last lines, grey and dated for up to a day, then shows without them. `0`: none |
+| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing). While you type in the session itself nothing in it is read or listed either; after an answer from a view, what it asks next is listed, read and pushed at once, and only held where the assistant would have replied ("you just answered there") |
+| `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile), over all its runs on every machine. This is the real limit; the daily caps below only stop a runaway. A profile on its own account has no allowance, only the caps: set lower ones there if they matter |
+| `daily_judge_cap` | `500` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged as soon as the budget returns |
+| `daily_summary_cap` | `200` | project summaries per profile per day (UTC; the count survives a server restart), apart from `daily_judge_cap` and inside the same `allowance`. When it is used up, a project keeps its last lines, grey and dated for up to a day, then shows without them. `0`: none |
 | `routine_model` | `"sonnet"` | model for routine stalls and project summaries; care `strict` uses the profile's default model instead |
 | `judge_timeout` | `"10m"` | longest a judge run may take |
 | `buried_scan_every` | `"5m"` | how often it rescans for stalls buried under later output |
@@ -2462,9 +2471,124 @@ actions, physical or console steps, risky deploys) are held at every level and c
 it was looked at. Each session has at most one open item about its stall, the newest; a new
 stall replaces what was held or would have been said for the earlier one. A shadow "I would
 have said ..." item needs you while the session still stands at that stall, whether fleet state
-shows it stalled or it finished on an offer; it closes by itself ("resolved without you") once
-the session moves on: it goes back to work, finishes with nothing left of that stall, or stalls
-again on something else.
+shows it stalled or it finished on a question or an offer.
+
+An open item closes by itself ("resolved without you") when its stall is over: you wrote in the
+session, or it stopped again on something else, or it went back to work or finished with nothing
+left of that stall. A question the session wrote in its own text is not over because the session
+works on, sleeps until a wake-up, finishes, or only repeats that it is still waiting for you: it
+stays listed as one item, read by the judge once and pushed once (also when the first read failed or
+had to wait). A question is the message that asks it: the same closing words in another message
+("Can I merge it for you?" about the next pull request) are another question, with an item, a read
+and a push of its own. What ends one:
+
+| What happens | When its item closes |
+|---|---|
+| you write in the session, from anywhere | at the next look (from a view: at once) |
+| you answer a dialog that asks the same | when the dialog goes. Turned down, cancelled or left until it timed out, that is no answer: the question in the text is listed again, without a second push |
+| the session puts a newer question to you in its text | at the next look, which lists that one |
+| it stops on other words (finished, or asleep until a wake-up) | after one more read, which is told the question, and only when the judge says that it is settled. When nobody can say (that read fails twice, the judge doesn't say, or the machine's pooltime is too old to be asked) it stays, marked `unread`. At `watch` nothing is read and it stays |
+| the session fails, is stopped or is removed | at the next look |
+| it only talks on while it works | not; it is looked at again when it stops |
+| a dialog about something else opens | not; it waits beside the dialog's item |
+
+After three such reads of one question that keeps standing, it is read again once an hour at most, and
+only when the session has stopped on something new since.
+
+A dialog is known by its call, so the next one is another item, also in the very same words. The item
+of a question in the text becomes the dialog's (its words, options and ready-made answers) only when
+the dialog asks that one question and nothing else: in the same words but for case, spaces,
+punctuation and markdown, or with the whole of the shorter question in the longer one, where that has
+at least four telling words. In doubt they are two items. A dialog goes as soon as it is over, and
+answering one does not hold back what the session asks next. Only the questions of a dialog that got an
+answer count as answered: one you skipped stays open where the text asks it too.
+
+A message that leads straight into a dialog, with nothing between, is taken for that dialog's
+question when each question in it is the same by the rule above, or asks only which, what, who, where,
+when or how without a word of what it is about ("Which one do you prefer?", "What do you think?"), and
+the message says nothing else, or the sentence right before it shares a telling word with the dialog's
+question ("Two layouts are drawn. Which one do you prefer?" before "Which layout should I use?").
+While the dialog is open, and once all of it was answered, such a message is not listed by
+itself; an item that is listed already stays. Any other question in the text is an item of its own,
+while the dialog is open and after it: only its own answer, your writing in the session or a look at
+it closes it. So one question can be there twice, in two wordings. The dialog's item comes first, and
+the assistant sends no answer to the other while a dialog is open there. Both found in one look are
+one push, unless the dialog's item is closed by the time the other is listed.
+
+Stopped (a crash, a restart) while an answer of the assistant's goes out, it can't tell whether that
+arrived: it reads the question again after the start and holds it for you, and sends nothing for it.
+
+An answer from an item goes only to the question it is for: when the session has said something else
+since it was last looked at, or asks something newer, the answer is refused ("moved on") unless you
+force it. With a dialog open, that is any answer but one to that dialog's own item. The session's
+machine looks once more right before it hands the words over, each time it tries, and refuses the same
+way when another dialog or a permission prompt is open by then; one with an older pooltime does not.
+
+**A finished session that asks you something** is a question like any other, whatever its form: a
+question in the last paragraph of its last message, also with a sentence after it ("Are these screens
+good, so I can merge #12? If not, tell me what to change."), or a request to reply, choose, confirm,
+approve, look or tell ("Reply "build it" for pictures 1 to 5."), or a plain statement that it needs
+you ("I need a decision from you on the price.", "Your approval is needed before I merge.",
+"Blocked: I can't continue without the staging URL."). A short paragraph or two may follow it. At
+`shadow` and above the judge decides whether it needs you, once per question; at `watch` it is listed as it
+is. `safe` answers one only on a standing rule. When the judge itself names no question in those words, nothing
+goes into the session by itself at any level: no answer, and no request for what is missing. Not taken for a
+question: one the session answers itself in the next sentence ("Is the build green? All 40 checks
+passed."), one that is quoted or in a code block, a report that only sounds like a request ("The
+change is live, ready for you to use."), and courtesies such as "let me know if you have
+any questions". An offer at the very end ("Want me to ...?") stays an offer.
+
+**What a view gets with an item** (`GET /fleet/v1/assistant` and `…/items/{id}`; the server says
+`assistant_looks` in its `server_capabilities`), taken by code and not written by the judge, so it is
+there before anything was read:
+
+- `asked_at`: when the session wrote the message that asks (Unix ms). Left out when its machine does
+  not say (an older agent); `created_at` is when it was listed.
+- `looks`: up to 8 `{"label", "target"}` that message links to, in its order: `https://` addresses, and
+  the pictures, pages, `md` and `pdf` files it names by a link or a whole path. A relative path is put
+  after the session's folder, and one in its home starts with `~/`. A label that is or names an address
+  gives way to the name of the host it opens. Kept as the other text is, so not for a profile without `store_text`
+  once the server has restarted.
+- `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
+  restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
+  that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
+  cut at its start, never the question); `dialog`: each question of an `AskUserQuestion` call with
+  `header`, `question`, `multi_select` and `options` (`label`, `description`, `preview`), 2 KB at most
+  each, 8 questions and 8 options at most (`more`: how many are left out). The lists have
+  only the short parts (`short: true`: no `text`, descriptions or previews, and 200 characters of each
+  question, header and label); `…/items/{id}` has it all. A label is sent as it stands: one with
+  `cut: true` goes on, so never send that (a dialog with a label over 200 characters has no
+  ready-made answers either).
+- `unread`: `{"why", "next_at", "final"}` while no judge has read it (and nothing at `watch`, where
+  none does). On an item with a verdict it says that nobody could tell whether its question still
+  stands after the session stopped on other words; the item keeps its own `reason` and brief. `next_at` (Unix ms) is left out where the time is not known; `final` means it is not
+  tried again. `failures` counts failed reads, when there were any.
+
+| `why` | What it is | Read again |
+|---|---|---|
+| `limit` | the day's `daily_judge_cap` is used up | when the day turns (00:00 UTC) |
+| `allowance` | the assistant's share of the pool is used up | every 10 minutes, and as soon as it is back |
+| `capacity` | the pool itself is nearly full | the same |
+| `no_machine` | the session's machine is offline | when it is back |
+| `timed_out` | the run took longer than `judge_timeout` | once, 5 minutes later |
+| `failed` | the run failed or gave no verdict | once, 5 minutes later |
+| `rules` | the profile's rules file can't be read | once, 5 minutes later |
+| `agent` | the machine's pooltime is too old to judge | no |
+
+Only what was seen before a machine went away is listed: a session that stops while its machine is
+offline shows once that is back. The item's `reason` says the same in words ("couldn't judge: daily run cap reached").
+
+`POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
+`POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
+`server_capabilities`). An item is answered once: a repeated request is refused with `409` and sends
+nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open. A `502` with
+`code: "queued"` ("the reply is queued ...") means that the session's machine has the words and could
+not start the session: they go when it next starts, and the item is answered (`queued: true`), so do not
+send them again. Moving such a session does not take the waiting words along unless it is asked to wrap up
+first. With a dialog open, `text` becomes the answer to its first question, whatever it says, and the
+dialog closes with the others unanswered. So for one question send the option's label, several labels
+with `, ` between them, your own words, or both in one text; for several questions send one text with a
+line to each (`Header: answer`).
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
 session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any
@@ -3083,7 +3207,10 @@ Below a thin `── more` line: **The session said**, the session's latest mess
 with bold marks dropped and lists and paragraphs kept), read from its machine when the card opens
 (or, when that can't be read, the line the item is about from its transcript; left out when it is
 short and the brief quoted all of it); **Recent**, the last lines of the session's conversation
-(`you`, `session`, and `assistant` for what the assistant sent), the line it is about marked with an
+(`you`, `session`, `assistant` for what the assistant sent, `pooltime` for its other notes, `message` for
+one from another session or agent, `task` for news of a background task; what else Claude Code puts
+in is left out; Claude Code's own record of who typed a message decides, so words you typed stay yours
+whatever they quote, and your `!` and `/` commands are shown as you typed them), the line it is about marked with an
 amber `▸` (when the transcript can't be read, the assistant's activity for the session instead,
 titled "Assistant activity"); and **Notes** in grey, a sentence to a line under a label each: `Here`,
 why it is listed ("The session stopped with a pull request still open. It asked you nothing."); the
@@ -4241,7 +4368,8 @@ pooltime agent credentials adopt --auto off   # stop (what was published stays: 
 - **Built in:** `gh`. The agent runs `gh auth token` and publishes it as `GH_TOKEN` (read by `gh`,
   and by git through `gh auth setup-git`) and `GITHUB_PERSONAL_ACCESS_TOKEN` (read by the github
   MCP plugin). A machine's sessions then use your GitHub account; one with a `gh` login of its own
-  still prefers `GH_TOKEN` there.
+  still prefers `GH_TOKEN` there. The agent's own pull request lookups use it only where the machine
+  has no `gh` login that works.
 - **Any other tool** is a few lines of `~/.pooltime/fleet/agent.toml` on the laptop: a command that
   prints the credential (one word on stdout, exit 0 when signed in) and the variables it goes
   into. `unset` names more variables to take out of the command's environment (others the tool

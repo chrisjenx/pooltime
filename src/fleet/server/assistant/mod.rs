@@ -5,6 +5,7 @@
 pub mod act;
 pub mod budget;
 pub mod claims;
+pub mod closing;
 pub mod grounds;
 pub mod levels;
 pub mod rules;
@@ -49,6 +50,8 @@ pub struct ItemText {
     pub precedent: Option<String>,
     pub decision_key: Option<String>,
     pub brief: Option<crate::fleet::proto::ItemBrief>,
+    pub looks: Vec<crate::fleet::looks::Look>,
+    pub asked: Option<store::AskedOf>,
     /// Unix milliseconds the item was made (texts go with the retention).
     pub created_at: u64,
 }
@@ -457,6 +460,18 @@ impl Assistant {
             .insert(session_id.to_string(), at_ms);
     }
 
+    /// The reply noted at `at_ms` was refused before it went anywhere: as it was `before`.
+    pub(crate) fn take_back_reply(&self, session_id: &str, at_ms: u64, before: Option<u64>) {
+        let mut sh = self.shared();
+        if sh.owner_replied.get(session_id) != Some(&at_ms) {
+            return;
+        }
+        match before {
+            Some(b) => sh.owner_replied.insert(session_id.to_string(), b),
+            None => sh.owner_replied.remove(session_id),
+        };
+    }
+
     pub(crate) fn owner_replied_at(&self, session_id: &str) -> Option<u64> {
         self.shared().owner_replied.get(session_id).copied()
     }
@@ -692,6 +707,13 @@ impl Assistant {
         self.shared().texts.get(&id).cloned()
     }
 
+    /// Item `id` is held for `reason` now, where only the server's memory has its text.
+    pub(crate) fn set_reason(&self, id: i64, reason: &str) {
+        if let Some(t) = self.shared().texts.get_mut(&id) {
+            t.reason = reason.to_owned();
+        }
+    }
+
     /// The item with its in-memory text when its profile keeps none in the db.
     pub(crate) fn with_text(&self, mut item: store::Item) -> store::Item {
         if item.text_stored {
@@ -707,6 +729,8 @@ impl Assistant {
             item.precedent = t.precedent;
             item.decision_key = t.decision_key;
             item.brief = t.brief;
+            item.looks = t.looks;
+            item.asked = t.asked;
         }
         item
     }
@@ -939,6 +963,8 @@ impl Assistant {
                 server_capability::ASSISTANT,
                 server_capability::ASSISTANT_ASK,
                 server_capability::ASSISTANT_RULES,
+                server_capability::ASSISTANT_LOOKS,
+                server_capability::ASSISTANT_IMAGES,
             ]
             .map(String::from),
         );

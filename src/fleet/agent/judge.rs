@@ -18,6 +18,7 @@ use crate::config::Care;
 use crate::fleet::claude::actions::valid_model;
 use crate::fleet::claude::{ClaudeCli, CLI_TIMEOUT};
 use crate::fleet::proto::{CompareVerdict, JudgeExample, JudgeVerdict, StallKind};
+use crate::fleet::server::assistant::stall::{asking_message, buried_questions};
 
 /// Name of the work folder (last path component), which the pool reports as the project.
 pub const WORK_DIR_NAME: &str = "pooltime-assistant";
@@ -37,6 +38,12 @@ pub fn run_timeout(asked: Option<u32>) -> Duration {
 
 /// The newest this much of what a session said goes into a prompt.
 const MAX_SAID_BYTES: usize = 8 * 1024;
+/// The most of the message that holds a buried ask, given apart from the rest: all of it, but for
+/// a very long one. What else the session said then has at least [`MIN_SAID_BYTES`].
+const MAX_ASK_BYTES: usize = 8 * 1024;
+const MIN_SAID_BYTES: usize = 2 * 1024;
+/// Stands in what the session said where that message was.
+const ASK_STOOD_HERE: &str = "[the message that asks stood here]";
 
 /// The tools a judge run has: reads only, never Bash, Edit or Write.
 const READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
@@ -140,6 +147,7 @@ pub fn verdict_schema() -> Value {
             "missing": {"type": "array", "items": {
                 "type": "string", "enum": ["picture", "why", "tested"]
             }},
+            "earlier_stands": {"type": "boolean"},
             "decision_key": {"type": "string"},
             "reversible": {"type": "boolean"},
             "private": {"type": "boolean"},
@@ -282,6 +290,9 @@ pub struct JudgeInput {
     pub said: Vec<String>,
     /// The question it has open, as text.
     pub question: Option<String>,
+    /// A buried ask: the message that holds the question. `said` has [`ASK_STOOD_HERE`] in its
+    /// place, or is all from after it.
+    pub asks: Option<String>,
     pub transcript_path: Option<PathBuf>,
     /// The session's folder, which the run may read.
     pub cwd: Option<PathBuf>,
@@ -289,6 +300,8 @@ pub struct JudgeInput {
     pub memory_dirs: Vec<PathBuf>,
     /// How the owner settled past like stalls (the server's record of this profile).
     pub examples: Vec<JudgeExample>,
+    /// The question they still have listed: whether it stands is all that is asked.
+    pub earlier: Option<String>,
 }
 
 impl Default for JudgeInput {
@@ -303,10 +316,12 @@ impl Default for JudgeInput {
             rules: String::new(),
             said: Vec::new(),
             question: None,
+            asks: None,
             transcript_path: None,
             cwd: None,
             memory_dirs: Vec::new(),
             examples: Vec::new(),
+            earlier: None,
         }
     }
 }
@@ -316,6 +331,24 @@ fn stall_name(stall: StallKind) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+/// `text`, or where it is longer than `max` bytes the part of it that ends a little after
+/// `question` (or at its end).
+fn around(text: &str, question: Option<&str>, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let asked = question.and_then(|q| Some(text.rfind(q)? + q.len()));
+    let mut to = asked.map_or(text.len(), |at| (at + max / 4).min(text.len()));
+    let mut from = to.saturating_sub(max);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    format!("[part of a long message]\n{}", &text[from..to])
 }
 
 /// The newest part of `said`, at most `max` bytes, oldest first.
@@ -503,6 +536,8 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          - Set `rule_cited` true only when `grounds` is a `rule` that answers this word for word. \
          With care `strict`, the rule must be scoped to this project, or be a never-ask rule for \
          all personal repos; otherwise hold.\n\
+         - Whatever the verdict, `owner_question` is what the session asks the owner; leave it out \
+         only when it asks them nothing.\n\
          - When the verdict is `hold` and the session asks something, fill `owner_question` and give 2 to 3 \
          `suggested_answers` the owner can pick from, the one you would choose first. Each is a \
          whole answer of at most 60 characters, with no reason in it, and its first two words \
@@ -511,7 +546,8 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
          - When you hold, say in `missing` what the session still owes the owner before they can \
          decide. Look at what it said and did first, and name only what is really not there:\n\
          \x20 - `picture`: the question is about something people see (a page, a layout, a colour, \
-         an image) and it has shown no picture of it, nor named one to open.\n\
+         an image) and it has shown no picture of it, nor named one to open. A question whose own \
+         message links to pictures or pages is not missing one.\n\
          \x20 - `why`: it does not say why it asks, what happens today or what it checked, and the \
          owner can't tell from what it said. A plain question that needs no background has \
          nothing missing.\n\
@@ -560,7 +596,32 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
     if let Some(q) = input.question.as_deref().filter(|q| !q.trim().is_empty()) {
         p.push_str(&format!("\n## The question it has open\n{}", block(q)));
     }
-    let said = newest(&input.said, MAX_SAID_BYTES);
+    if let Some(q) = input.earlier.as_deref().filter(|q| !q.trim().is_empty()) {
+        p.push_str(&format!(
+            "\n## The question that is still listed\n\
+             The session asked this earlier, the owner has not written since, and it has now stopped \
+             on other words. Say only whether the question still waits for them. If the session \
+             decided it itself, did it, dropped it or no longer needs it, the verdict is `leave` \
+             and `owner_question` is left out. If it still needs their answer, the verdict is \
+             `hold` and `owner_question` is that question. Always say which in `earlier_stands`: \
+             true while it waits for them, false once it is settled. If you can't tell, leave it out.\n{}",
+            block(q)
+        ));
+    }
+    let mut room = MAX_SAID_BYTES;
+    if let Some(m) = input.asks.as_deref().filter(|m| !m.trim().is_empty()) {
+        let m = around(m, input.question.as_deref(), MAX_ASK_BYTES);
+        room = room.saturating_sub(m.len()).max(MIN_SAID_BYTES);
+        p.push_str(&format!(
+            "\n## The message that asks\n\
+             It asked this and went on working. The owner is asked about this and nothing newer: \
+             take the options from here, facts from what stands around the question, and in \
+             `look_first` name what this message links to. What it said later only tells whether \
+             the question still stands.\n{}",
+            block(&m)
+        ));
+    }
+    let said = newest(&input.said, room);
     if !said.is_empty() {
         p.push_str(&format!(
             "\n## What it said since the owner last wrote\n{}",
@@ -1087,6 +1148,20 @@ pub fn question_text(peek: &Peek) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n\n"))
 }
 
+/// What a stall of `stall` asks, the message it stands in where that is given apart, and what the
+/// session said without it.
+fn asked_of(peek: &Peek, stall: StallKind) -> (Option<String>, Option<String>, Vec<String>) {
+    let mut said = peek.said.clone();
+    if stall != StallKind::BuriedAsk {
+        return (question_text(peek), None, said);
+    }
+    let asks = asking_message(None, peek, stall).map(|(m, _)| m.to_owned());
+    for m in said.iter_mut().filter(|m| Some(&**m) == asks.as_ref()) {
+        *m = ASK_STOOD_HERE.to_owned();
+    }
+    (buried_questions(peek).pop(), asks, said)
+}
+
 /// What the judge is told about `session_id`, from this machine in `cli`'s profile.
 pub async fn gather(
     cli: &ClaudeCli,
@@ -1116,6 +1191,7 @@ pub async fn gather(
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
+    let (question, asks, said) = asked_of(&peek, stall);
     Ok(JudgeInput {
         name: session.name,
         project: if session.project.is_empty() {
@@ -1128,12 +1204,14 @@ pub async fn gather(
         stall,
         care,
         rules: rules.to_owned(),
-        said: peek.said.clone(),
-        question: question_text(&peek),
+        said,
+        question,
+        asks,
         transcript_path,
         cwd,
         memory_dirs,
         examples: Vec::new(),
+        earlier: None,
     })
 }
 
@@ -1728,6 +1806,82 @@ mod tests {
     }
 
     #[test]
+    fn a_buried_asks_message_is_taken_out_of_what_was_said() {
+        const ASK: &str = "Drawn.\n\nAre you happy with it? It has the new colours.";
+        let mut peek = Peek {
+            said: vec!["One.".into(), ASK.into(), "Two.".into()],
+            asks: Some(pooltime_plugin::AskingMessage {
+                text: ASK.into(),
+                at: None,
+            }),
+            ..Peek::default()
+        };
+        let q = Some("Are you happy with it?".to_owned());
+        let (question, asks, said) = asked_of(&peek, StallKind::BuriedAsk);
+        assert_eq!((question, asks.as_deref()), (q.clone(), Some(ASK)));
+        assert_eq!(said, ["One.", ASK_STOOD_HERE, "Two."]);
+        // So long ago that the rest no longer has it.
+        peek.said = vec!["Three.".into()];
+        let (question, asks, said) = asked_of(&peek, StallKind::BuriedAsk);
+        assert_eq!((question, asks.as_deref()), (q, Some(ASK)));
+        assert_eq!(said, ["Three."]);
+        // Any other stall is about where the session stands.
+        assert_eq!(asked_of(&peek, StallKind::Offer), (None, None, said));
+    }
+
+    #[test]
+    fn the_message_that_asks_is_given_whole_whatever_was_said_since() {
+        let ask = format!(
+            "OPENS{}\n[Voice](/w/voice.png)\nAre you happy with it?",
+            "x".repeat(5000)
+        );
+        let of = |asks: &str, said: Vec<String>| {
+            judge_prompt(&JudgeInput {
+                stall: StallKind::BuriedAsk,
+                asks: Some(asks.into()),
+                question: Some("Are you happy with it?".into()),
+                said,
+                ..Default::default()
+            })
+        };
+        let newer: Vec<String> = (0..20)
+            .map(|n| format!("N{n} {}", "y".repeat(900)))
+            .collect();
+        let p = of(&ask, newer.clone());
+        let at = p.find("## The message that asks").unwrap();
+        let after = p.find("## What it said since").unwrap();
+        assert!(
+            at < after && p[at..after].contains(&ask),
+            "whole, and marked"
+        );
+        assert!(p.contains("N19 ") && !p.contains("N0 "));
+        assert!(p.len() - at < MAX_SAID_BYTES + MIN_SAID_BYTES + 1500);
+        assert!(p.contains("is not missing one"));
+        assert!(p.contains("Whatever the verdict, `owner_question` is what the session asks"));
+        // A very long one keeps the question and what stands around it.
+        let long = format!("{}{ask} And later: {}", "é".repeat(9000), "z".repeat(9000));
+        let p = of(&long, newer);
+        let at = p.find("## The message that asks").unwrap();
+        assert!(p[at..].contains("[Voice](/w/voice.png)\nAre you happy with it? And later"));
+        assert!(p.len() - at < MAX_ASK_BYTES + MIN_SAID_BYTES + 1500);
+    }
+
+    #[test]
+    fn a_question_still_listed_is_named_and_only_that_is_asked() {
+        let of = |earlier: Option<&str>| {
+            judge_prompt(&JudgeInput {
+                earlier: earlier.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        let p = of(Some("Which layout do you want?"));
+        assert!(p.contains("## The question that is still listed"));
+        assert!(p.contains("Which layout do you want?"));
+        assert!(p.contains("Always say which in `earlier_stands`"));
+        assert!(!of(None).contains("still listed") && !of(None).contains("earlier_stands"));
+    }
+
+    #[test]
     fn compare_prompt_asks_for_same_intent_not_same_words() {
         let p = compare_prompt("Which region?", "use B", "Region B, as last time.");
         for want in [
@@ -1955,6 +2109,7 @@ mod tests {
             "confidence",
             "grounds",
             "missing",
+            "earlier_stands",
             "decision_key",
             "reversible",
             "private",
