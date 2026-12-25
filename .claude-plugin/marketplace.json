@@ -5,7 +5,7 @@
     {
       "name": "pooltime",
       "source": "./plugins/pooltime",
-      "description": "Slash commands for the pooltime fleet: /pooltime:move (or :move-remote, :move-local) moves this session to another machine; /pooltime:machines and :start wrap the other fleet tools; /pooltime:audit cleans up a project's Claude setup for the fleet. Its hooks send what Claude tells you with PushNotification to your phone, and note which session booted an iOS simulator."
+      "description": "Slash commands for the pooltime fleet: /pooltime:move (or :move-remote, :move-local) moves this session to another machine; /pooltime:machines and :start wrap the other fleet tools; /pooltime:audit cleans up a project's Claude setup for the fleet. Its hooks send what Claude tells you with PushNotification to your phone, let you answer an open question dialog from the Assistant, and note which session booted an iOS simulator."
     }
   ]
 }
