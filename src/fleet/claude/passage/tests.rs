@@ -79,6 +79,7 @@ fn a_step_is_the_sentence_its_source_says() {
             "Sharing | off",
             Some("Sharing | off"),
         ),
+        ("| Size | 5 |", "| Size | 5 |", Some("Size | 5")),
         (
             "- [ ] Set A to [one](https://x.example/a)\n- [ ] Set B to 2",
             "Set A to one",

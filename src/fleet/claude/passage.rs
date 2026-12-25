@@ -663,10 +663,11 @@ fn find(quote: &str, texts: &[Text], from: Option<usize>) -> Vec<Hit> {
     let bare = quote.trim_start_matches(|c: char| c.is_ascii_digit());
     let bare =
         (bare.strip_prefix(". ").or(bare.strip_prefix(") "))).filter(|b| b.len() < quote.len());
-    let (quote, _) = loose(bare.unwrap_or(quote), true);
+    let given = bare.unwrap_or(quote).trim();
+    let (quote, _) = loose(given, true);
     let quote = quote.trim().trim_end_matches(['.', '!', '?']);
     // Less than that stands anywhere.
-    if quote.split(' ').count() < 2 || quote.chars().count() < 8 {
+    if quote.split(' ').count() < 2 || given.chars().count() < 8 {
         return Vec::new();
     }
     let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
