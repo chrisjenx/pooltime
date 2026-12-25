@@ -25,7 +25,9 @@ die() {
     exit 1
 }
 
-[ $# -ge 1 ] && [ $# -le 2 ] || die "usage: $0 <version> [formula]"
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    die "usage: $0 <version> [formula]"
+fi
 version="${1#v}"
 case "$version" in
     '' | *[!0-9A-Za-z.+-]*) die "invalid version: $1" ;;
