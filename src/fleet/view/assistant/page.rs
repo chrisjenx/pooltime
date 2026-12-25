@@ -2546,6 +2546,18 @@ impl App {
         width >= WIDE && form < 2 && !open.is_empty() && all
     }
 
+    /// What is under the cursor, with the least around it.
+    pub(super) fn block_here(&self, width: usize, now_ms: u64, now: Instant) -> CardLines {
+        let width = page_width(width);
+        let Some(fit) = rooms(width < WIDE, false, true, None).pop() else {
+            return CardLines::default();
+        };
+        let here = self.assistant.page.as_ref().and_then(|p| p.cursor.as_ref());
+        let blocks = self.page_blocks(width, fit, now_ms, now).into_iter();
+        let mut at = blocks.filter(|b| b.sel.as_ref() == here && here.is_some());
+        at.next().map(|b| b.out).unwrap_or_default()
+    }
+
     /// The decisions, and the sections under them.
     fn page_blocks(&self, width: usize, fit: Room, now_ms: u64, now: Instant) -> Vec<Block> {
         let grey = Style::new().fg(GREY);

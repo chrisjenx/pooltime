@@ -1026,20 +1026,38 @@ impl App {
             .collect();
         let profile = st.fetched.as_ref().and_then(|(_, p, _)| p.clone());
         let here = |i: &AItem| profile.as_ref().is_none_or(|p| *p == i.profile);
-        let writes = st.dialog_writes().map(|(id, _)| id);
         let gone = |id: &i64| !listed.contains(id);
         let out = |id: &i64| st.answered.iter().any(|a| a.item.id == *id);
         (st.shown).retain(|id, _| !gone(id) || out(id) || st.returned.contains_key(id));
         let closed: Vec<i64> = (st.fills.iter())
-            .filter(|(id, f)| here(&f.item) && gone(id) && writes != Some(**id))
+            .filter(|(id, f)| here(&f.item) && gone(id))
             .map(|(id, _)| *id)
             .collect();
         for id in closed {
             let Some(f) = st.fills.remove(&id) else {
                 continue;
             };
-            let words: Vec<String> = f.words().map(str::to_owned).collect();
+            let mut words: Vec<String> = f.words().map(str::to_owned).collect();
             let back = st.returned.get_mut(&id);
+            if st.field == Some(super::Field::Dialog(id)) {
+                // The line that is being written stays open, on the same words.
+                let own = f.slot().map(|s| s.words.clone()).unwrap_or_default();
+                if let Some(at) = words.iter().position(|w| w == own.text.trim()) {
+                    words.remove(at);
+                }
+                let mut r = Reply::new((*f.item).clone(), &[]);
+                r.of[0].words = own;
+                r.at = Some(0);
+                if let Some(back) = back {
+                    words.retain(|w| !says(&back.words.text, w));
+                    back.taken_up = false;
+                    back.words.fill = Some(Box::new(f));
+                }
+                words.iter().for_each(|w| r.keep(w));
+                st.replies.insert(id, r);
+                st.field = Some(super::Field::Say(id));
+                continue;
+            }
             if back.is_none() && !words.is_empty() && !st.replies.contains_key(&id) {
                 let r = Reply::own((*f.item).clone(), &words.join("\n"));
                 st.replies.insert(id, r);
@@ -1088,6 +1106,11 @@ impl App {
         });
         self.dialogs_close();
         let st = &mut self.assistant;
+        // Its line stays open with what is written on it, also while that is nothing.
+        let writes = match st.field {
+            Some(super::Field::Say(id)) => Some(id),
+            _ => None,
+        };
         // What is ticked for a decision that closed is done with; the owner's own words never are.
         st.replies.retain(|id, r| {
             let here = profile.as_ref().is_none_or(|p| *p == r.item.profile);
@@ -1095,7 +1118,7 @@ impl App {
                 return true;
             }
             r.drop_picks();
-            r.has_words()
+            r.has_words() || writes == Some(*id)
         });
         let ask: Vec<(i64, String)> = st
             .returned
@@ -1114,7 +1137,8 @@ impl App {
             self.dialog_returned(id, false);
         }
         let st = &self.assistant;
-        let kept = (st.replies.iter()).filter(|(_, r)| r.has_words() && r.ask.is_none());
+        let kept = st.replies.iter();
+        let kept = kept.filter(|(id, r)| (r.has_words() && r.ask.is_none()) || st.says_at(**id));
         let again = kept.filter_map(|(id, _)| st.listed(*id).cloned());
         for i in again.collect::<Vec<_>>() {
             if let Some(f) = self.dialog_fill(&i) {
@@ -1125,6 +1149,10 @@ impl App {
                 }
             }
         }
+        let st = &mut self.assistant;
+        // Nothing is typed where nothing would keep it.
+        st.field
+            .take_if(|f| matches!(f, super::Field::Say(id) if !st.replies.contains_key(id)));
     }
 
     /// What an answered decision says after `you said "…"`; its last part is a key when it can

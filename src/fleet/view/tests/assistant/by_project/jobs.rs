@@ -763,3 +763,167 @@ fn a_table_in_a_message_has_columns() {
     assert_eq!(lines[at + 2].trim_end(), " Bundles    on");
     row_with(&lines, " | a | b |");
 }
+
+/// Item 15 with the steps `Turn on Backups` and `Press Save`, and `between` them.
+fn with_between(between: &[&str]) -> Value {
+    let mut v = more(15);
+    let step = |t: &str| json!({"do": t, "from": "issue #52", "link": ISSUE});
+    v["brief"]["todo"] = json!([step("Turn on Backups"), step("Press Save")]);
+    let line = |n: usize, text: &str| json!({"n": n, "text": text});
+    let mut lines = vec![line(1, "In the console:")];
+    lines[0]["over"] = json!(true);
+    lines.push(line(2, "- Turn on Backups"));
+    lines[1]["step"] = json!(0);
+    for (k, t) in between.iter().enumerate() {
+        lines.push(line(3 + k, t));
+    }
+    lines.push(line(3 + between.len(), "- Press Save"));
+    let last = lines.len() - 1;
+    lines[last]["step"] = json!(1);
+    v["brief"]["passages"] =
+        json!([{"from": "issue #52", "link": ISSUE, "of": lines.len(), "lines": lines}]);
+    v
+}
+
+/// What stands between two steps may turn the first around: it is there, or that something is.
+#[test]
+fn what_is_between_two_steps_is_on_the_page() {
+    let never = "only on staging, never on live";
+    for size in SIZES {
+        let at = |v: Value, k: usize| {
+            let lines = lines_of(&on(v, size), size.0, size.1);
+            let at = row_with(&lines, "▸ Turn on Backups");
+            lines[at + k].trim().to_owned()
+        };
+        let one = || with_between(&[never]);
+        assert_eq!(
+            (at(one(), 1), at(one(), 2)),
+            (never.into(), "▸ Press Save".into())
+        );
+        let two = || with_between(&[never, "- and after ten"]);
+        assert_eq!(at(two(), 2), "and after ten");
+        assert_eq!(at(two(), 3), "▸ Press Save");
+        let three = || with_between(&[never, "and after ten", "by hand"]);
+        assert_eq!(at(three(), 1), "… 3 lines");
+        assert_eq!(at(three(), 2), "▸ Press Save");
+        // Also of what the server left out.
+        let mut left = one();
+        let lines = left["brief"]["passages"][0]["lines"]
+            .as_array_mut()
+            .unwrap();
+        lines.remove(2);
+        assert_eq!(at(left, 1), "… 1 line");
+        assert_eq!(at(with_between(&[]), 1), "▸ Press Save");
+    }
+}
+
+/// Whether one more look is asked for when `was` becomes `is`.
+fn looks_again(was: Value, is: Value) -> bool {
+    use super::gate::{by_hand, draw, keys, refresh, status, went, WIDE};
+    let mut a = by_hand(page_of(vec![was]), WIDE);
+    keys(&mut a, WIDE, &[KeyCode::Char('1')]);
+    refresh(&mut a, vec![is]);
+    draw(&a, WIDE);
+    keys(&mut a, WIDE, &[KeyCode::Enter]);
+    went(&mut a) == 0 && status(&a) == "what it asks changed: look again"
+}
+
+/// Anything that says what to do, or where, is looked at again.
+#[test]
+fn what_says_what_to_do_is_looked_at_again() {
+    let was = || {
+        let mut v = with_between(&["only on staging, never on live"]);
+        let lines = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+        lines.insert(0, json!({"n": 1, "text": "## Staging"}));
+        for (n, l) in lines.iter_mut().enumerate() {
+            l["n"] = json!(n + 1);
+        }
+        v
+    };
+    assert!(!looks_again(was(), was()));
+    let changes: [fn(&mut Value); 5] = [
+        |v| v["brief"]["passages"][0]["lines"][3]["text"] = json!("on live too"),
+        |v| {
+            let l = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+            l.remove(3);
+        },
+        |v| v["brief"]["passages"][0]["lines"][0]["text"] = json!("## Live"),
+        |v| v["brief"]["job_where"] = json!({"text": "The live console", "target": ISSUE}),
+        |v| v["brief"]["job_what"] = json!("Turn the live backups on."),
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        let mut is = was();
+        change(&mut is);
+        assert!(looks_again(was(), is), "{n}");
+    }
+}
+
+/// A step that stands in no passage is on the card, under what is quoted.
+#[test]
+fn a_step_in_no_passage_is_on_the_card() {
+    let mut v = with_between(&[]);
+    let alone = json!({"do": "Tell the shop", "from": "issue #52", "link": ISSUE});
+    v["brief"]["todo"].as_array_mut().unwrap().push(alone);
+    let lines = lines_of(&card(v, SIZES[0]), 120, 40);
+    let at = row_with(&lines, "▸ - Press Save");
+    assert!(row_with(&lines, "▸ Tell the shop") > at, "{lines:#?}");
+    assert_eq!(lines.join("\n").matches("▸ ").count(), 3);
+}
+
+/// Only what may be opened is a link.
+#[test]
+fn an_unsafe_link_opens_nothing() {
+    for bad in ["javascript:alert(1)", "file:///etc/passwd"] {
+        let mut v = with_between(&[]);
+        for s in v["brief"]["todo"].as_array_mut().unwrap() {
+            s["link"] = json!(bad);
+        }
+        v["brief"]["passages"][0]["link"] = json!(bad);
+        v["brief"]["job_where"] = json!({"text": "The console", "target": bad});
+        v["brief"]["also"] = json!([{"label": "#57", "link": bad}]);
+        for a in [on(v.clone(), SIZES[0]), card(v.clone(), SIZES[0])] {
+            let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+            let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
+            let opens = hit.links.iter().any(|l| l.url.contains(bad));
+            assert!(!opens, "{bad}");
+        }
+    }
+}
+
+/// Lines left out between two rows of a table are told between them, and its columns hold.
+#[test]
+fn a_gap_in_a_table_is_told_there() {
+    let mut v = long(4, 0);
+    let lines = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+    for l in lines.iter_mut().skip(3) {
+        l["n"] = json!(l["n"].as_u64().unwrap() + 2);
+    }
+    v["brief"]["passages"][0]["of"] = json!(8);
+    let lines = lines_of(&card(v, SIZES[0]), 120, 40);
+    let at = row_with(&lines, "▸ Box 2  On");
+    assert_eq!(
+        lines[at + 1].trim(),
+        "… 2 lines left out here",
+        "{lines:#?}"
+    );
+    assert!(lines[at + 2].contains("▸ Box 3  On"), "{lines:#?}");
+}
+
+/// Code is read as it was written: with its spaces, and with what looks like a link in it.
+#[test]
+fn code_keeps_its_characters() {
+    let code = "cut  -f1   [a](b)";
+    let mut v = with_between(&[]);
+    v["asked"]["text"] = json!(format!(
+        "Run `{code}` first.\n\n```\n{code}\n    [c](https://x.example/d)\n```\n\nIs it done?"
+    ));
+    v["brief"]["todo"][0]["do"] = json!(format!("Run `{code}`"));
+    v["brief"]["passages"][0]["lines"][1]["text"] = json!(format!("- Run `{code}`"));
+    let page = screen(&on(v.clone(), SIZES[0]), 120, 40);
+    assert!(page.contains(&format!("▸ Run `{code}`")), "{page}");
+    assert!(page.contains(&format!("Run {code} first.")), "{page}");
+    let lines = lines_of(&card(v, SIZES[0]), 120, 40);
+    let text = lines.join("\n");
+    assert_eq!(text.matches(code).count(), 3, "{text}");
+    assert!(text.contains("    [c](https://x.example/d)"), "{text}");
+}

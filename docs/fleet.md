@@ -3027,6 +3027,8 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   the same check: the question, what is picked, your words, note and images, and the row that says what lasts were all on
   the last screen drawn. Else nothing goes, what was missing comes in sight, and it says `look again`. A window too small
   for all of it says so while it is.
+- The session's message comes a moment after the decision (`reading its message…`): no answer goes before it is here, or
+  before it says `couldn't read its message`.
 - When the session's message, the question, an option or what it says, their order, the pick, or whether an answer lasts
   changed since the decision was in front of you, the first `enter` says `what it asks changed: look again` and sends
   nothing. Another reason for a pick is no change.
@@ -3061,7 +3063,8 @@ and `not settled` for what is still open.
 ```
 
 - `▸` marks a step, and nothing else has it. Dimmed around them are the line that leads them in and the one right after
-  the last, which may turn them around. `→ 13 of 19 lines as written`: the card has that much of the text, its other
+  the last, which may turn them around, as may what stands between two steps: up to two lines of that are there, else
+  `… 3 lines`. `→ 13 of 19 lines as written`: the card has that much of the text, its other
   lines dimmed, and says what is left out (`… 2 lines left out here`, `+6 lines around this, not shown`). There an
   unsettled step says `not settled` before its own words.
 - Steps that stand in the message that asks are marked in it on the card, and `Your job` says `as marked above`. Lines are
@@ -3073,7 +3076,8 @@ and `not settled` for what is still open.
 - Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
   question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
   steps`), with `Also see` in sight. Steps over the 24th are on the card alone (`+2 more steps on the card`). A card too small for all of it opens on the job: the session's message is above.
-- When a step, what leads them in or the line after them changes, the first `enter` says `look again`.
+- When a step changes, what the job is, where it is, what leads the steps in, a heading over them, or a line between or
+  after them, the first `enter` says `look again`.
 - `I found no steps` only means that: there may be some. To ask the session is then an option, and the pick only where
   the question points to no other place; `enter` sends that and the job stays here.
 

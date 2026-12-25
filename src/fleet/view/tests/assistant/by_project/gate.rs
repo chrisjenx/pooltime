@@ -6,14 +6,14 @@ use super::*;
 use crate::fleet::view::assistant::UNCONFIRMED;
 
 /// The page, at a size, with nothing drawn by itself.
-fn by_hand(mut a: App, (w, h): (u16, u16)) -> App {
+pub fn by_hand(mut a: App, (w, h): (u16, u16)) -> App {
     sized(&mut a, w, h);
     a.draws = None;
     draw(&a, (w, h));
     a
 }
 
-fn draw(a: &App, size: (u16, u16)) -> String {
+pub fn draw(a: &App, size: (u16, u16)) -> String {
     draw_at(a, size, Instant::now())
 }
 
@@ -28,25 +28,25 @@ fn draw_at(a: &App, (w, h): (u16, u16), t: Instant) -> String {
 }
 
 /// `keys` with a frame after each.
-fn keys(a: &mut App, size: (u16, u16), keys: &[KeyCode]) {
+pub fn keys(a: &mut App, size: (u16, u16), keys: &[KeyCode]) {
     for k in keys {
         later(a, *k);
         draw(a, size);
     }
 }
 
-fn refresh(a: &mut App, v: Vec<Value>) {
+pub fn refresh(a: &mut App, v: Vec<Value>) {
     load(a, overview(v, vec![], vec![]), vec![]);
 }
 
 /// `v` as a list has it: without the message, which only the item's own route has.
-fn listed(mut v: Value) -> Value {
+pub fn listed(mut v: Value) -> Value {
     v["asked"].as_object_mut().unwrap().remove("text");
     v["asked"]["short"] = json!(true);
     v
 }
 
-fn fetched(a: &mut App, v: Value) {
+pub fn fetched(a: &mut App, v: Value) {
     use crate::fleet::view::assistant::CardFetched;
     let id = v["id"].as_i64().unwrap();
     let item = Some(serde_json::from_value(v).unwrap());
@@ -64,7 +64,10 @@ fn what_it_asks_comes_with_the_item() {
     let said = "Coupon";
     let mut a = by_hand(page_of(vec![listed(all.clone())]), WIDE);
     a.server = None;
-    assert!(!draw(&a, WIDE).contains("It asks "), "not here yet");
+    assert!(
+        draw(&a, WIDE).contains("reading its message"),
+        "not here yet"
+    );
     fetched(&mut a, all.clone());
     let s = draw(&a, WIDE);
     assert!(s.contains("It asks ") && s.contains(said), "{s}");
@@ -74,6 +77,7 @@ fn what_it_asks_comes_with_the_item() {
     std::thread::sleep(Duration::from_millis(260));
     assert!(a.assistant_card_wanted().is_some());
     assert!(a.assistant_card_wanted().is_none(), "once");
+    fetched(&mut a, all.clone());
     let mut other = all.clone();
     other["asked"]["at"] = json!(all["asked"]["at"].as_u64().unwrap() + 1);
     other["asked"]["text"] = json!("Something else came up. Turn it off for all?");
@@ -81,7 +85,8 @@ fn what_it_asks_comes_with_the_item() {
     assert!(a.assistant_card_wanted().is_some());
     assert!(!draw(&a, WIDE).contains("Something else"));
     fetched(&mut a, other);
-    assert!(draw(&a, WIDE).contains("Something else came up."));
+    let s = draw(&a, WIDE);
+    assert!(s.contains("Something else came up."), "{s}");
     keys(&mut a, WIDE, &[KeyCode::Enter]);
     assert_eq!(
         (went(&mut a), status(&a)),
@@ -109,15 +114,15 @@ fn is_answer(x: &Action) -> bool {
     )
 }
 
-fn went(a: &mut App) -> usize {
+pub fn went(a: &mut App) -> usize {
     held_out(a).iter().filter(|x| is_answer(x)).count()
 }
 
-fn status(a: &App) -> &str {
+pub fn status(a: &App) -> &str {
     a.status.as_ref().map_or("", |s| s.text.as_str())
 }
 
-const WIDE: (u16, u16) = (120, 40);
+pub const WIDE: (u16, u16) = (120, 40);
 const SMALL: (u16, u16) = (80, 24);
 const C1: KeyCode = KeyCode::Char('1');
 const C2: KeyCode = KeyCode::Char('2');
@@ -195,7 +200,7 @@ fn the_old_keys_are_shut_under_a_dialog() {
     }
 }
 
-fn confirming() -> App {
+pub fn confirming() -> App {
     let mut a = by_hand(sample(4), WIDE);
     keys(&mut a, WIDE, &[KeyCode::Enter]);
     assert_eq!(went(&mut a), 1);

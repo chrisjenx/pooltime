@@ -12,9 +12,10 @@ use super::super::asks::cut_cols;
 use super::super::block::Frame;
 use super::super::rich::{CardLines, CardLink, Linker};
 use super::super::todo::{
-    besides, is_step, plain, put, read, said_in, stands, undashed, Piece, Says, PLACES,
+    as_written, besides, coded, is_step, plain, put, read, said_in, stands, undashed, Piece, Says,
+    PLACES,
 };
-use super::super::{message_len, one_line, table, wrap, AItem, App};
+use super::super::{code_rows, message_len, one_line, table, AItem, App};
 use super::{Fill, Tab};
 use crate::fleet::proto::{ItemBrief, TodoLine, TodoPassage, TodoStep};
 use crate::fleet::view::model::pad;
@@ -111,11 +112,30 @@ pub(super) fn in_message(b: &ItemBrief, text: &str) -> Option<(usize, Range<usiz
     })
 }
 
+/// What stands between two steps of a passage, and how many lines of that aren't here.
+struct Between<'a> {
+    lines: Vec<&'a TodoLine>,
+    left: usize,
+}
+
+impl Between<'_> {
+    fn len(&self) -> usize {
+        self.lines.len() + self.left
+    }
+
+    /// Whether it is shown, and not only told.
+    fn shows(&self) -> bool {
+        self.left == 0 && self.lines.len() <= 2
+    }
+}
+
 /// What the page has of the passages, but the steps: each line with the number of its step.
 #[derive(Default)]
 struct Around<'a> {
     /// What leads a step in, once each.
     over: Vec<(usize, &'a TodoLine)>,
+    /// What stands between a step and the next: it may turn that around, too.
+    between: Vec<(usize, Between<'a>)>,
     /// The line after the last step of a passage: it may turn the steps around.
     after: Vec<(usize, &'a TodoLine)>,
     /// How many lines of the passages the page has, the steps too.
@@ -150,12 +170,37 @@ fn around(b: &ItemBrief, table: bool) -> Around<'_> {
             }
         }
     }
+    for (k, p) in b.passages.iter().enumerate() {
+        let steps: Vec<usize> = (0..p.lines.len())
+            .filter(|n| is_step(&p.lines[*n]))
+            .collect();
+        for w in steps.windows(2) {
+            let (from, to) = (&p.lines[w[0]], &p.lines[w[1]]);
+            let (Some(n), Some(_)) = (from.step, to.step) else {
+                continue;
+            };
+            let all = &p.lines[w[0] + 1..w[1]];
+            let gap = to.n.saturating_sub(from.n + 1) as usize;
+            // What leads the next step in is told as that.
+            let between = Between {
+                lines: all.iter().filter(|l| !l.over).collect(),
+                left: gap.saturating_sub(all.len()),
+            };
+            if between.len() == 0 {
+                continue;
+            }
+            if between.shows() {
+                has.extend(between.lines.iter().map(|l| (k, l.n)));
+            }
+            out.between.push((n as usize, between));
+        }
+    }
     out.has = has.len();
     out
 }
 
-/// What decides what the owner does: the steps, what leads them in and what
-/// comes right after.
+/// What decides what the owner does: what it is and where, the steps, what leads them in and what
+/// stands between them and right after.
 pub(super) fn deciding(i: &AItem) -> Vec<String> {
     let Some(b) = job_of(i) else {
         return Vec::new();
@@ -170,12 +215,24 @@ pub(super) fn deciding(i: &AItem) -> Vec<String> {
             part(&s.note)
         )
     };
+    let place = b.job_where.as_ref().map(|w| format!("{w:?}"));
+    let job = b.job_what.iter().cloned().chain(place);
     let said = around(b, true);
+    let between = (said.between.iter()).map(|(n, b)| {
+        let lines: Vec<&str> = b.lines.iter().map(|l| l.text.as_str()).collect();
+        format!("{n}\n{}\n{}", b.left, lines.join("\n"))
+    });
+    let between: Vec<String> = between.collect();
     let said = said.over.into_iter().chain(said.after);
     let said = said.map(|(n, l)| format!("{n}\n{}", l.text));
     let extra = b.passages.iter().flat_map(|p| &p.lines);
-    let extra = extra.filter(|l| l.extra).map(|l| l.text.clone());
-    b.todo.iter().map(step).chain(said).chain(extra).collect()
+    let heading = |l: &TodoLine| !l.code && l.text.trim_start().starts_with('#');
+    let extra = extra
+        .filter(|l| l.extra || heading(l))
+        .map(|l| l.text.clone());
+    let steps = b.todo.iter().map(step);
+    let all = job.chain(steps).chain(said).chain(between);
+    all.chain(extra).collect()
 }
 
 impl App {
@@ -364,6 +421,7 @@ fn job_steps(
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let text_w = fr.edge.saturating_sub(fr.text + STEP.width()).max(8);
     let blank = || " ".repeat(fr.text + STEP.width());
+    let said = |t: &str| one_line(&coded(t));
     // Where the names are short.
     let name = |s: &TodoStep| {
         let named = s.value.is_some() || s.open;
@@ -389,6 +447,23 @@ fn job_steps(
                 out.wrapped(first, next, &text.1, linker, room, None, grey);
             }
         };
+        // After its last row, whatever that is.
+        let after = |out: &mut CardLines| {
+            beside(out, &has.after, true);
+            for (_, b) in has.between.iter().filter(|(k, _)| *k == n && !fr.full) {
+                if b.shows() {
+                    let lines: Vec<(usize, &TodoLine)> = b.lines.iter().map(|l| (n, *l)).collect();
+                    beside(out, &lines, true);
+                    continue;
+                }
+                let s = if b.len() == 1 { "" } else { "s" };
+                let said = format!("… {} line{s}", b.len());
+                out.push(Line::from(vec![
+                    Span::raw(blank()),
+                    Span::styled(said, grey),
+                ]));
+            }
+        };
         beside(out, &has.over, false);
         out.steps.push(out.len());
         let short = name(s).filter(|n| n.width() + 2 <= col);
@@ -403,15 +478,15 @@ fn job_steps(
         let (lead, text) = match (&short, &s.value) {
             (Some(n), v) => {
                 first.push(Span::raw(pad(n, col)));
-                (col, v.as_deref().map(one_line).unwrap_or_default())
+                (col, v.as_deref().map(said).unwrap_or_default())
             }
-            (None, _) => (0, one_line(if s.open { s.what() } else { &s.text })),
+            (None, _) => (0, said(if s.open { s.what() } else { &s.text })),
         };
         let next = || vec![Span::raw(blank() + &" ".repeat(lead))];
         let room = text_w.saturating_sub(lead).max(8);
         let Some((state, note)) = open else {
             out.wrapped(first, next(), &text, linker, room, None, Style::new());
-            beside(out, &has.after, true);
+            after(out);
             continue;
         };
         if !text.is_empty() {
@@ -432,7 +507,7 @@ fn job_steps(
             let most = (!fr.full && !fr.fit.told).then_some(1);
             out.wrapped(first, next(), note, linker, room, most, Style::new());
         }
-        beside(out, &has.after, true);
+        after(out);
     }
     let extra = b.passages.iter().flat_map(|p| &p.lines);
     let extra = extra.filter(|l| l.extra).count();
@@ -571,12 +646,7 @@ fn line(
     }
     // Code opens nothing and is read as it is.
     let mut row = Some(row);
-    let text = text.replace('\t', "    ");
-    let rows = match text.width() <= room {
-        true => vec![text],
-        false => wrap(&text, room),
-    };
-    for t in rows {
+    for t in code_rows(&as_written(&text), room) {
         let mut spans = row.take().unwrap_or_else(|| next.clone());
         spans.push(Span::styled(t, style));
         out.push(Line::from(spans));

@@ -9,11 +9,15 @@ use ratatui::text::Line;
 use super::block::Fit;
 use super::dialog::{Fill, Saw, Tab};
 use super::page::{page_frame, page_width};
+use super::reply::Given;
 use super::{AItem, App};
 use crate::fleet::dialog::DialogAnswer;
 
 /// Said when nothing more of it can come in sight.
 const TOO_SMALL: &str = "the window is too small to show it all: not sent";
+
+/// How much of the owner's words a row of one line surely has.
+const ROW_HAS: usize = 8;
 
 /// What sending now does.
 #[derive(Clone, Debug, PartialEq)]
@@ -104,13 +108,48 @@ impl App {
         let goes = self.goes().filter(|_| on);
         let frame = goes.map(|goes| {
             let dialog = self.dialog_here();
-            let (told, whole) = dialog.map_or((true, true), |(i, f)| {
-                let told = !self.dialog_waits(now) && !f.asleep && !f.changed;
-                (told, self.dialog_whole(&i, &f, width, rows, now))
-            });
+            let (told, whole) = match dialog {
+                Some((i, f)) => {
+                    let told = !self.dialog_waits(now) && !f.asleep && !f.changed;
+                    (told, self.dialog_whole(&i, &f, width, rows, now))
+                }
+                None => (true, self.words_whole(width, rows, now)),
+            };
             Frame { goes, told, whole }
         });
         self.assistant.frame.replace(frame);
+    }
+
+    /// Whether the owner's words, given where no dialog is, stand in `rows`.
+    fn words_whole(&self, width: usize, rows: &[String], now: Instant) -> bool {
+        let Some(r) = self.assistant.reply().filter(|r| r.has_typed()) else {
+            return true;
+        };
+        // One that was refused is only asked about first, with all of its words.
+        let st = &self.assistant;
+        let refused = (st.here()).and_then(|id| st.returned.get(&id));
+        if refused.is_some_and(|r| r.force) && !st.confirming() {
+            return true;
+        }
+        let now_ms = self.wall_ms();
+        let block = match self.assistant.card_open() {
+            true => self.assistant_card_lines(width, rows.len().saturating_sub(1), now_ms),
+            false => self.block_here(width, now_ms, now),
+        };
+        let rows: Vec<String> = rows.iter().map(|r| packed(r)).collect();
+        // At a question that is not the open one they are on its row, cut at its end.
+        let first = |t: &str| packed(t.lines().next().unwrap_or_default());
+        let begins = |t: &str| first(t).chars().take(ROW_HAS).collect::<String>();
+        let on_a_row = |t: &str| rows.iter().any(|r| r.contains(&begins(t)));
+        let mut must = block.must.iter();
+        match block.must.is_empty() {
+            true => r.asked().iter().filter_map(Given::typed).all(on_a_row),
+            // Long ones scroll, with how much is cut on a row of its own.
+            false => must.all(|(from, end)| {
+                let mut some = block.lines[*from..*end].windows(2.min(end - from).max(1));
+                some.any(|l| stand(l, &rows))
+            }),
+        }
     }
 
     /// Whether all that counts for the answers `f` stands in `rows`.
@@ -181,6 +220,11 @@ impl super::State {
     /// The words of the answer to `id` that came back.
     pub fn returned_text(&self, id: i64) -> Option<String> {
         self.returned.get(&id).map(|r| r.words.text.clone())
+    }
+
+    /// Image 1 of the words to `id` is another file.
+    pub fn swap_image(&mut self, id: i64, path: &str) {
+        self.images.insert(id, vec![(1, path.into())]);
     }
 
     /// Nothing was drawn yet.

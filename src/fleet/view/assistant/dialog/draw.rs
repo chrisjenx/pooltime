@@ -13,8 +13,10 @@ use super::super::home::{clip, ends};
 use super::super::page::page_frame;
 use super::super::reply::CHANGED;
 use super::super::rich::{CardLines, Linker};
-use super::super::todo::{plain, undashed};
-use super::super::{clock, message_len, message_lines, one_line, table, wrap, AItem, App, Open};
+use super::super::todo::{as_code, plain, undashed};
+use super::super::{
+    clock, message_len, message_lines, one_line, table, wrap, AItem, App, Open, Reads,
+};
 use super::job::{in_message, opens_at, passage};
 use super::{rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
@@ -112,7 +114,16 @@ fn context(i: &AItem, f: &Fill) -> (Vec<String>, usize) {
         l.starts_with('[') && l.ends_with(')') && i.looks.iter().any(|k| l.contains(&k.target))
     };
     let mut out: Vec<String> = Vec::new();
+    let mut code = false;
     for l in all.into_iter().filter(|l| !l.is_empty() && !linked(l)) {
+        if l.starts_with("```") {
+            code = !code;
+            continue;
+        }
+        if code {
+            out.push(as_code(l));
+            continue;
+        }
         let l = undashed(l.trim_start_matches(['>', ' ']));
         // A table is read cell by cell, without the line under its head.
         let l = match table::cells(l) {
@@ -298,6 +309,16 @@ impl App {
                 n => format!("{n} times, first at {first}"),
             })
         });
+        let missing = match self.assistant.reads(i) {
+            _ if f.past => None,
+            Reads::Here => None,
+            Reads::Waits => Some("reading its message…"),
+            Reads::Failed => Some("couldn't read its message: o opens the session"),
+        };
+        if let Some(why) = missing {
+            let why = cut_cols(why, text_w);
+            out.push(Line::from(vec![label(head), Span::styled(why, grey)]));
+        }
         if fr.full {
             self.dialog_said(out, i, head, times.clone(), linker, fr);
         }
@@ -1114,6 +1135,8 @@ impl App {
             vec!["it changed: look again, then enter".into()]
         } else if f.asleep {
             vec!["tab for what you gave here · it was not sent".into()]
+        } else if self.message_waits() && full {
+            vec!["enter once its message is here".into()]
         } else if waits && full {
             vec!["enter in a moment".into()]
         } else if f.tab == Tab::Submit {

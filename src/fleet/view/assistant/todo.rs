@@ -139,6 +139,67 @@ pub(super) fn besides(
     out
 }
 
+/// `text`, a piece of code, for what joins words at one space and opens links: [`as_written`] has it back
+/// as it is.
+pub(super) fn as_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' => out.push(OPEN),
+            c if c.is_whitespace() => match chars.peek() {
+                Some(c) if c.is_whitespace() => out.push(SPACE),
+                _ => out.push(' '),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text` with what stands between backticks [`as_code`].
+pub(super) fn coded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('`') {
+        let (before, code) = rest.split_at(at);
+        out.push_str(before);
+        let marks = code.len() - code.trim_start_matches('`').len();
+        let (mark, inner) = code.split_at(marks);
+        out.push_str(mark);
+        // It ends at as many again.
+        let runs = inner.match_indices(mark);
+        let end = runs.map(|(n, _)| n).find(|n| {
+            let after = &inner[n + marks..];
+            !after.starts_with('`') && !inner[..*n].ends_with('`')
+        });
+        rest = match end {
+            Some(end) => {
+                out.push_str(&as_code(&inner[..end]));
+                out.push_str(mark);
+                &inner[end + marks..]
+            }
+            None => inner,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What [`as_code`] was given.
+pub(super) fn as_written(text: &str) -> String {
+    text.replace(SPACE, " ").replace(OPEN, "[")
+}
+
+/// Whether [`as_written`] changes `text`.
+pub(super) fn is_coded(text: &str) -> bool {
+    text.contains([SPACE, OPEN])
+}
+
+// Characters of no script: a space of code that stays beside another, and its bracket, which opens no link.
+const SPACE: char = '\u{e002}';
+const OPEN: char = '\u{e003}';
+
 /// `text` without its markdown, as the rest of the view shows it: no marks of a heading, of emphasis or
 /// of code ([`passage::plain`]). Its links stay, to be opened, and so does what is struck out.
 pub(super) fn plain(text: &str) -> String {
@@ -148,7 +209,7 @@ pub(super) fn plain(text: &str) -> String {
     let body = text.trim();
     let rest = body.trim_start_matches('#');
     let head = rest.len() < body.len() && (rest.is_empty() || rest.starts_with(' '));
-    let body = if head { rest.trim_start() } else { body };
+    let body = &coded(if head { rest.trim_start() } else { body });
     if [STRUCK, LINK].iter().any(|c| body.contains(c)) {
         return body.to_owned();
     }
@@ -175,7 +236,7 @@ pub(super) fn plain(text: &str) -> String {
 /// `text`, of the line `l`, as it is read: code keeps its characters, and only a step has its mark.
 pub(super) fn read(l: &TodoLine, text: &str) -> String {
     let text = match l.code {
-        true => text.to_owned(),
+        true => as_code(text),
         false => plain(text),
     };
     match !is_step(l) && text.trim_start().starts_with('▸') {

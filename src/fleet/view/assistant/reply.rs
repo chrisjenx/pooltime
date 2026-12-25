@@ -448,6 +448,8 @@ impl State {
     pub(super) fn has_words(&self, id: i64) -> bool {
         self.replies.get(&id).is_some_and(Reply::has_words)
             || self.fills.get(&id).is_some_and(|f| f.has_words())
+            // A line that is open is kept, too.
+            || self.says_at(id)
     }
 
     /// How many words of the owner's stay with `id` beside an answer that goes.

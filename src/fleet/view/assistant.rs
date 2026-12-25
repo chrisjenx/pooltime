@@ -83,6 +83,8 @@ const REPEAT_GAP: Duration = Duration::from_millis(150);
 /// How long the cursor rests on a decision of the page before its session is read: walking down
 /// the list doesn't ask every machine.
 const REST: Duration = Duration::from_millis(250);
+/// How often the message of one question is fetched before nothing waits for it any more.
+const TRIES: u8 = 3;
 /// How many of the session's latest lines the card shows, and how many activity lines and
 /// transcript entries it asks for (tool calls take entries, so it asks for more of those).
 const CARD_RECENT: usize = 5;
@@ -1006,6 +1008,12 @@ struct Card {
     peek: Option<Peek>,
     /// Whether the card's fetch was handed out.
     requested: bool,
+    /// Whether that is back, and the message ([`message_key`]) it was for.
+    landed: bool,
+    asked_for: Option<MessageKey>,
+    /// How many of them came without it, and that nothing waits for it any more.
+    tries: u8,
+    failed: bool,
     /// The session's conversation was asked for and has not come.
     loading: bool,
     /// How many lines of the body are scrolled off the top (short terminals).
@@ -1014,6 +1022,25 @@ struct Card {
     moved: bool,
     /// When it opened from the list: an agree this soon after is dropped ([`AGREE_AFTER`]).
     opened: Option<Instant>,
+}
+
+/// Which message asks: of which question, and when it was written.
+type MessageKey = (String, Option<u64>);
+
+/// The message of `i` where a list has only its short parts.
+fn message_key(i: &AItem) -> Option<MessageKey> {
+    let asked = i.asked.as_deref().filter(|a| a.short)?;
+    Some((i.fingerprint.clone(), asked.at))
+}
+
+/// How the message that asks stands, which lists don't have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reads {
+    Here,
+    /// Its fetch is not back.
+    Waits,
+    /// It can't be had.
+    Failed,
 }
 
 impl Card {
@@ -1027,6 +1054,10 @@ impl Card {
             transcript: None,
             peek: None,
             requested: false,
+            landed: false,
+            asked_for: None,
+            tries: 0,
+            failed: false,
             loading: false,
             scroll: 0,
             moved: false,
@@ -1220,14 +1251,37 @@ impl State {
                 asked.short = false;
             }
         }
-        if let Some(c) = self
-            .card
-            .as_mut()
-            .filter(|c| c.requested && c.fetched.is_some())
-        {
-            let item = ov.items().find(|i| i.id == c.id);
-            let short = |i: &AItem| i.asked.as_deref().is_some_and(|a| a.short);
-            c.requested = !item.is_some_and(short);
+    }
+
+    /// Whether to fetch the message of the card's item again, which isn't here: that of another
+    /// question at once, and the same one a few times more, with another list (`listed`).
+    fn message_again(&mut self, listed: bool) {
+        let ov = self.overview.as_ref();
+        let Some(c) = self.card.as_mut() else {
+            return;
+        };
+        let item = ov.and_then(|ov| ov.items().find(|i| i.id == c.id));
+        let Some(key) = item.and_then(message_key) else {
+            (c.tries, c.failed) = (0, false);
+            return;
+        };
+        if !c.landed {
+            return;
+        }
+        if c.asked_for.as_ref() != Some(&key) {
+            (c.tries, c.failed, c.requested) = (0, false, false);
+        } else if listed && c.tries < TRIES {
+            c.requested = false;
+        }
+    }
+
+    /// How the message of `i` stands.
+    fn reads(&self, i: &AItem) -> Reads {
+        let card = self.card.as_ref().filter(|c| c.id == i.id);
+        match (message_key(i), card) {
+            (Some(_), Some(c)) if c.failed => Reads::Failed,
+            (Some(_), Some(_)) => Reads::Waits,
+            _ => Reads::Here,
         }
     }
 
@@ -2029,6 +2083,8 @@ impl App {
         let item = self.assistant.card_item()?;
         let card = self.assistant.card.as_mut()?;
         card.requested = true;
+        card.landed = false;
+        card.asked_for = message_key(&item);
         card.loading = true;
         let machine = self
             .snap
@@ -2053,6 +2109,7 @@ impl App {
                 i
             });
             card.recent = f.recent;
+            card.landed = true;
             let whole = card.fetched.as_ref().and_then(|i| {
                 let asked = i.asked.clone().filter(|a| !a.short)?;
                 Some((i.fingerprint.clone(), asked))
@@ -2061,7 +2118,17 @@ impl App {
                 self.assistant.whole.insert(f.id, whole);
                 self.assistant.fill_asked();
                 self.dialog_message_seen(f.id);
+            } else {
+                card.failed = true;
             }
+            let here = self.assistant.card_item();
+            let here = here.as_ref().and_then(message_key).is_none();
+            if let Some(card) = self.assistant.card.as_mut().filter(|_| !here) {
+                // One that is newer than the list has its message with the next.
+                card.tries = card.tries.saturating_add(1);
+                card.failed |= card.tries >= TRIES;
+            }
+            self.assistant.message_again(false);
         }
     }
 
@@ -2458,6 +2525,7 @@ impl App {
         st.fetched = Some((f.version, f.profile, f.projects.is_some()));
         st.overview = Some(f.overview);
         st.fill_asked();
+        st.message_again(true);
         st.show_asks(f.seq);
         if let Some(projects) = f.projects {
             st.fetched_projects = projects;
@@ -4373,6 +4441,15 @@ fn message_len(text: &str) -> usize {
     text.lines().filter(written).count()
 }
 
+/// A line of code in rows of `room`, as it is written.
+fn code_rows(line: &str, room: usize) -> Vec<String> {
+    let line = line.replace('\t', "    ");
+    match line.width() <= room {
+        true => vec![line],
+        false => parts::wrap_words(&line, room),
+    }
+}
+
 /// The session's message as card lines `room` wide, with light markdown: its marks dropped
 /// ([`todo::plain`]), list items kept with their marks and wrapped under themselves, tables in
 /// columns, code as it is without its fences, one blank line between paragraphs, and its links as
@@ -4417,20 +4494,25 @@ fn message_lines(out: &mut CardLines, text: &str, room: usize, linker: Linker) {
             n += of - 1;
             continue;
         }
+        if code {
+            for l in code_rows(line, room) {
+                out.push(Line::raw(format!(" {l}")));
+            }
+            continue;
+        }
         let indent = line.chars().take_while(|c| *c == ' ').count().min(8);
         let body = line.trim_start();
         // The list mark, kept, and the room it takes for the lines under it.
-        let mark = if code { 0 } else { list_mark(body) };
+        let mark = list_mark(body);
         let (head, rest) = body.split_at(mark);
-        let rest = match (code, table::cells(rest)) {
-            (true, _) => rest.to_owned(),
+        let rest = match table::cells(rest) {
             // One with no room for its columns.
-            (_, Some(_)) if table::is_rule(rest) => continue,
-            (_, Some(row)) => {
+            Some(_) if table::is_rule(rest) => continue,
+            Some(row) => {
                 let row: Vec<String> = row.iter().map(|c| todo::plain(c)).collect();
                 row.join(" · ")
             }
-            _ => todo::plain(rest),
+            None => todo::plain(rest),
         };
         let hang = indent + head.chars().count();
         out.wrapped(

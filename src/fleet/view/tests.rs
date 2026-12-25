@@ -6374,6 +6374,7 @@ mod assistant {
         mod seen;
         mod sessions;
         mod two_keys;
+        mod waits;
         mod writing;
 
         const SHOP: &str = "acme/shop-app";

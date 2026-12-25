@@ -18,7 +18,7 @@ use super::asks::{Asks, Unit};
 use super::first::Stage;
 use super::reply::Reply;
 use super::sends::Words;
-use super::{brief, clock, item_peek, AItem, App, Field, State, SENT_KINDS};
+use super::{brief, clock, item_peek, AItem, App, Field, Reads, State, SENT_KINDS};
 use crate::fleet::ask;
 use crate::fleet::dialog::{as_text, DialogAnswer};
 use crate::fleet::proto::{
@@ -469,20 +469,30 @@ impl Fill {
 pub(super) struct Saw {
     of: Vec<DialogQuestion>,
     free: bool,
-    /// The session's message above them: when it was written and, once it was fetched, its text.
-    said: Message,
+    /// The session's message above them.
+    said: Option<Message>,
     /// The steps of a job.
     steps: Vec<String>,
 }
 
-type Message = Option<(Option<u64>, Option<String>)>;
+#[derive(Clone, Debug, PartialEq)]
+struct Message {
+    /// Of which question it is, and when it was written.
+    of: String,
+    at: Option<u64>,
+    /// Once it was fetched.
+    text: Option<String>,
+}
 
-/// Whether the message `is` says something else than `was`. One not fetched yet goes by its time.
-fn another_message(was: &Message, is: &Message) -> bool {
-    match (was, is) {
-        (Some((_, Some(was))), Some((_, Some(is)))) => was != is,
-        (Some((was, _)), Some((is, _))) => was != is,
-        _ => was.is_some() != is.is_some(),
+/// Whether the message `is` another than `was`. One not fetched yet goes by its time, and by the
+/// question it is of where it has none.
+fn another_message(was: &Option<Message>, is: &Option<Message>) -> bool {
+    let (Some(was), Some(is)) = (was, is) else {
+        return was.is_some() != is.is_some();
+    };
+    match (&was.text, &is.text) {
+        (Some(was), Some(is)) => was != is,
+        _ => was.at != is.at || (is.at.is_none() && was.of != is.of),
     }
 }
 
@@ -539,20 +549,25 @@ impl App {
         self.dialog_open(i).then(|| Saw {
             of: self.dialog_of(i).into_iter().map(deciding).collect(),
             free: self.dialog_free(i),
-            said: i.asked.as_deref().map(|a| {
-                let text = (!a.short).then(|| a.text.trim().to_owned());
-                (a.at, text)
+            said: i.asked.as_deref().map(|a| Message {
+                of: i.fingerprint.clone(),
+                at: a.at,
+                text: (!a.short).then(|| a.text.trim().to_owned()),
             }),
             steps: job::deciding(i),
         })
     }
 
-    /// The message of `i` came: that the owner saw the decision without it is no change.
+    /// The message of item `id` came: that the owner saw its question without it is no change.
     pub(super) fn dialog_message_seen(&mut self, id: i64) {
-        let without = |s: &Saw| matches!(s.said, Some((_, None)));
-        if self.assistant.shown.get(&id).is_some_and(without) {
-            self.assistant.shown.remove(&id);
-            self.dialog_first_seen();
+        let Some((of, asked)) = self.assistant.whole.get(&id) else {
+            return;
+        };
+        let (of, at, text) = (of.clone(), asked.at, asked.text.trim().to_owned());
+        let shown = self.assistant.shown.get_mut(&id);
+        let said = shown.and_then(|s| s.said.as_mut());
+        if let Some(m) = said.filter(|m| m.text.is_none() && m.of == of && m.at == at) {
+            m.text = Some(text);
         }
     }
 
@@ -863,7 +878,13 @@ impl App {
 
     /// Whether `enter` is still ignored after the cursor came here by itself.
     pub(super) fn dialog_waits(&self, now: Instant) -> bool {
-        (self.assistant.arrived).is_some_and(|t| now < t)
+        (self.assistant.arrived).is_some_and(|t| now < t) || self.message_waits()
+    }
+
+    /// Whether the message of the open decision is not here yet: nothing goes without it.
+    pub(super) fn message_waits(&self) -> bool {
+        let i = self.assistant.card_item();
+        i.is_some_and(|i| self.assistant.reads(&i) == Reads::Waits)
     }
 
     // -- the keys --
@@ -1273,6 +1294,10 @@ impl App {
             f.tab = Tab::Submit;
             self.dialog_put(f);
             self.part_seen();
+            return Action::None;
+        }
+        if self.message_waits() {
+            self.set_status("its message isn't here yet: enter when it is", false, now);
             return Action::None;
         }
         if !self.gate(now) {

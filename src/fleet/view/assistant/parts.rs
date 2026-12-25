@@ -407,7 +407,7 @@ fn say_lines(out: &mut CardLines, r: &Reply, n: usize, writing: bool, place: &Pl
     };
     typed_lines(
         out,
-        "You say",
+        SAY,
         &r.of[n].words,
         writing.then_some(to.as_str()),
         place,
@@ -423,6 +423,7 @@ pub(super) fn typed_lines(
     writing: Option<&str>,
     place: &Place,
 ) {
+    let start = out.len();
     // Bold is what goes out.
     let style = match label {
         KEPT => Style::new(),
@@ -462,6 +463,9 @@ pub(super) fn typed_lines(
         }
         row(out, chars[*a..*b].iter().collect(), style);
     }
+    if label == SAY {
+        out.must.push((start, out.len()));
+    }
     let below = rows.len() - to;
     if below > 0 {
         row(out, format!("↓ {below} {}", count(below)), grey);
@@ -473,6 +477,8 @@ pub(super) fn note_lines(out: &mut CardLines, text: &Input, place: &Place) {
     typed_lines(out, "Note", text, Some("what was wrong? (optional)"), place);
 }
 
+/// The label of words that go when the rest does.
+const SAY: &str = "You say";
 /// The label of words that are kept and not sent.
 const KEPT: &str = "Kept";
 
@@ -528,7 +534,7 @@ pub(super) fn row_words(out: &mut CardLines, r: &Reply, writing: bool, place: &P
     let lines: Vec<String> = lines.filter_map(|(_, l)| l).collect();
     rest.set(&lines.join("\n"));
     if !rest.is_empty() {
-        typed_lines(out, "You say", &rest, None, place);
+        typed_lines(out, SAY, &rest, None, place);
     }
     if let Some(at) = at {
         say_lines(out, r, at, true, place);
@@ -536,7 +542,7 @@ pub(super) fn row_words(out: &mut CardLines, r: &Reply, writing: bool, place: &P
 }
 
 /// `line` in rows of `width`, every space of it kept.
-fn wrap_words(line: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap_words(line: &str, width: usize) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     crate::fleet::view::input::wrap_row(&chars, width.max(1))
         .into_iter()

@@ -16,6 +16,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::super::links::{self, Target};
 use super::super::ui::{safe_url, tone_color};
+use super::todo::{as_written, is_coded};
 use crate::fleet::looks::{self, Look, Numbered};
 use crate::fleet::proto::PrInfo;
 
@@ -631,7 +632,10 @@ pub struct CardLines {
 }
 
 impl CardLines {
-    pub fn push(&mut self, line: Line<'static>) {
+    pub fn push(&mut self, mut line: Line<'static>) {
+        for s in line.spans.iter_mut().filter(|s| is_coded(&s.content)) {
+            s.content = as_written(&s.content).into();
+        }
         self.lines.push(line);
     }
 
@@ -837,7 +841,10 @@ impl CardLines {
     pub fn rich(&mut self, lead: Vec<Span<'static>>, pieces: Vec<Piece>, style: Style) {
         let mut col: usize = lead.iter().map(Span::width).sum();
         let mut spans = lead;
-        for p in pieces {
+        for mut p in pieces {
+            if is_coded(&p.text) {
+                p.text = as_written(&p.text);
+            }
             let w = p.width();
             match p.to {
                 Some(to) => {
