@@ -158,13 +158,14 @@ impl Linker<'_> {
     fn address(&self, addr: &str) -> Option<(To, String)> {
         let addr = addr.trim();
         if addr.starts_with("http://") || addr.starts_with("https://") {
+            let url = looks::as_opened(addr);
             return safe_url(addr).then(|| {
                 (
                     To {
-                        url: addr.to_owned(),
+                        url: url.clone(),
                         fg: None,
                     },
-                    addr.to_owned(),
+                    url,
                 )
             });
         }
@@ -198,12 +199,10 @@ impl Linker<'_> {
             w
         };
         if (core.starts_with("https://") || core.starts_with("http://")) && safe_url(core) {
+            let url = looks::as_opened(core);
             return around(Piece {
-                text: core.to_owned(),
-                to: Some(To {
-                    url: core.to_owned(),
-                    fg: None,
-                }),
+                text: url.clone(),
+                to: Some(To { url, fg: None }),
             });
         }
         let number = core.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
@@ -1133,6 +1132,21 @@ mod tests {
             assert_eq!(read(l.words(text)), want, "{text}");
         }
         assert_eq!(read(l.as_written("x [b](c)")), "x [b](c)");
+    }
+
+    #[test]
+    fn a_host_of_another_alphabet_shows_as_it_is_looked_up() {
+        let l = Linker::default();
+        let real = "https://xn--pple-43d.example/a";
+        let odd = "https://\u{430}pple.example/a";
+        for text in [odd.to_owned(), format!("[{odd}]({odd})")] {
+            let words = l.words(&text);
+            assert_eq!(
+                texts(&words[0]),
+                [(real.into(), Some(real.into()))],
+                "{text}"
+            );
+        }
     }
 
     #[test]

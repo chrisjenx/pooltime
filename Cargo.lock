@@ -3201,6 +3201,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "unicode-width",
+ "url",
  "vt100",
  "zstd",
 ]

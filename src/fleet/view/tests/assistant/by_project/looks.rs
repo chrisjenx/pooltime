@@ -451,7 +451,10 @@ fn a_built_address_is_told_and_opens() {
     let mut a = app(item(json!([id]), Some("the mocks in ABC-1710")));
     for (w, h) in [(120, 40), (80, 24)] {
         let row = row_of(&a, w, h, "Look first");
-        assert!(row.contains("Look first ABC-1710 (link built)"), "{row}");
+        assert!(
+            row.contains("Look first ABC-1710 (built, linear.app/shop)"),
+            "{row}"
+        );
     }
     assert!(hits(&a, 40).links.iter().any(|l| l.url == url));
     let all = press_v(&mut a).all;
