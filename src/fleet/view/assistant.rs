@@ -14,12 +14,14 @@ mod brief;
 mod first;
 mod home;
 mod line;
+pub mod looks;
 mod page;
 mod parts;
 mod reply;
 pub(super) mod rich;
 mod sends;
 mod standing;
+mod todo;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pooltime_plugin::Peek;
@@ -33,9 +35,11 @@ use super::model::{age, pad, truncate, ProfileFilter, ViewMode};
 use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
 use crate::fleet::guess;
+use crate::fleet::looks::Look;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
 use crate::fleet::server::assistant::own_folder;
 use crate::fleet::server::assistant::stall::waiting_sentence;
+use crate::fleet::server::assistant::store::AskedOf;
 use block::{Fit, Frame};
 use brief::{Brief, BriefIn, Rec};
 use first::Ended;
@@ -167,6 +171,15 @@ pub struct AItem {
     /// It waits to be read again (a newer server).
     #[serde(default)]
     pub reread: bool,
+    /// What there is to look at for it (a newer server).
+    #[serde(default)]
+    pub looks: Vec<Look>,
+    /// What it asked, as the owner would read it there; `short` in a list.
+    #[serde(default)]
+    pub asked: Option<Box<AskedOf>>,
+    /// When its message was written (Unix ms).
+    #[serde(default)]
+    pub asked_at: Option<u64>,
 }
 
 impl AItem {
@@ -197,6 +210,9 @@ impl AItem {
             habit: None,
             ask: None,
             reread: false,
+            looks: Vec::new(),
+            asked: None,
+            asked_at: None,
         }
     }
 }
@@ -833,6 +849,8 @@ pub struct State {
     /// What a waiting item's session said it waits on, as the item's card's peek found it:
     /// its row says so too. By item, so a newer item of the session starts afresh.
     waits_on: HashMap<i64, &'static str>,
+    /// What came of opening what there is to look at, by item, while the view runs.
+    looked: HashMap<i64, looks::Looked>,
     /// The clock keys and footers read the time by in tests (a frame is drawn at a fixed time).
     #[cfg(test)]
     pub clock: Option<u64>,
@@ -1000,6 +1018,7 @@ impl State {
             tally: std::mem::take(&mut self.tally),
             since: self.since,
             seen: self.seen,
+            looked: std::mem::take(&mut self.looked),
             // Request numbers only grow: an answer to one asked before is never taken for one
             // asked after.
             asked: self.asked,
@@ -1096,6 +1115,9 @@ impl State {
             }
             if item.reply.is_none() {
                 item.reply.clone_from(&f.reply);
+            }
+            if item.looks.is_empty() {
+                item.looks.clone_from(&f.looks);
             }
         }
         Some(item)
@@ -2003,6 +2025,7 @@ impl App {
     /// say, else (a row) from the item and the snapshot alone.
     fn assistant_brief_of(&self, i: &AItem, card: Option<&Card>, now_ms: u64) -> Brief {
         let mut b = self.assistant_brief_alone(i, card, now_ms);
+        self.look_lean(i, &mut b);
         self.lay_owed(i, &mut b);
         b
     }
@@ -2766,6 +2789,7 @@ impl App {
             // The project's level, from the picker the first screen uses.
             'l' => Some(self.assistant_level(false, now)),
             'b' => Some(self.open_pr(&i, now)),
+            'v' => Some(self.look(&i, now)),
             // Off the list: back to the page, on the next decision; `u` there brings it back.
             'x' if !SENT_KINDS.contains(&i.kind.as_str()) => {
                 if let Some(r) = self.assistant.reply() {
@@ -3523,6 +3547,7 @@ impl App {
         let linker = Linker {
             target: target.as_ref(),
             prs: &o.prs,
+            repo: crate::fleet::looks::repo_of(&i.project),
         };
         let text_w = cw.saturating_sub(LABEL_W + 1).max(8);
         let label = |l: &str| Span::styled(format!(" {}", pad(l, LABEL_W - 1)), grey);
@@ -3679,7 +3704,12 @@ impl App {
             if out.len() > more_at {
                 out.push(Line::raw(""));
             }
-            out.push(Line::styled(" The session said", bold));
+            let head = if asked_whole(card, &i).is_some() {
+                " It asked"
+            } else {
+                " The session said"
+            };
+            out.push(Line::styled(head, bold));
             if let Some(at) = card_said_at(card, &i) {
                 out.right_align(vec![Span::styled(clock(at), grey)], cw.saturating_sub(1));
             }
@@ -3845,6 +3875,17 @@ impl App {
     }
 }
 
+/// All of the message that asks, as the item's own fetch brought it (a newer server): also one the
+/// session wrote more after.
+fn asked_whole<'a>(card: &'a Card, i: &AItem) -> Option<&'a str> {
+    let of = card
+        .fetched
+        .as_ref()
+        .filter(|f| f.fingerprint == i.fingerprint)?;
+    let asked = of.asked.as_deref().filter(|a| !a.short)?;
+    Some(asked.text.as_str()).filter(|t| !t.trim().is_empty())
+}
+
 /// The session's message the card's item is about: its peek's latest text (when the peek is
 /// the item's), else the transcript's line the item is about.
 fn card_said(card: &Card, i: &AItem, peek: Option<&Peek>) -> Option<String> {
@@ -3855,6 +3896,9 @@ fn card_said(card: &Card, i: &AItem, peek: Option<&Peek>) -> Option<String> {
             .as_deref()
             .and_then(|t| ask_in(t, i).map(|n| crate::fleet::claude::peek::redact(&t[n].text)))
     };
+    if let Some(text) = asked_whole(card, i) {
+        return Some(text.to_owned());
+    }
     match peek {
         Some(p) => p.last_text.clone().or_else(from_transcript),
         None => from_transcript(),
@@ -3864,6 +3908,9 @@ fn card_said(card: &Card, i: &AItem, peek: Option<&Peek>) -> Option<String> {
 
 /// When the session said the card's line, from the transcript.
 fn card_said_at(card: &Card, i: &AItem) -> Option<u64> {
+    if asked_whole(card, i).is_some() {
+        return card.fetched.as_ref()?.asked_at.or(i.asked_at);
+    }
     let t = card.transcript.as_deref()?;
     t[ask_in(t, i)?].at
 }
@@ -4200,7 +4247,7 @@ const HOME_HELP: [&str; 12] = [
 ];
 
 /// The shortcuts of a project's page and of a card.
-const PAGE_HELP: [&str; 20] = [
+const PAGE_HELP: [&str; 21] = [
     "tab to agree, 1-9 to pick",
     "enter to send, held 5s",
     "u to take back",
@@ -4208,6 +4255,7 @@ const PAGE_HELP: [&str; 20] = [
     "→ the card, then the session",
     "← or esc to go back",
     "o to open the session",
+    "v to open what it shows",
     "b to open the PR",
     "x off the list",
     "t to take over / hand back",

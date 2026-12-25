@@ -38,7 +38,8 @@ use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::rules::{Change, Rule, Rules};
 use crate::fleet::server::assistant::run::{
-    self, asked_of, figures_since, looks_of, owner_typed_at, shown_question, JUDGE_SLACK,
+    self, asked_of, figures_since, looks_of, name_numbers, owner_typed_at, shown_question,
+    JUDGE_SLACK,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
@@ -655,8 +656,13 @@ async fn item_get(
     if !item.text_stored && a.item_text(id).is_none() && item.resolution.is_none() {
         if let Some((s, peek)) = live_peek(&state, &a, &item).await {
             item.question = shown_question(&s, &peek, item.stall);
-            (item.looks, item.question_at) = looks_of(&s, &peek, item.stall);
+            let first = item.brief.as_ref().and_then(|b| b.look_first.clone());
+            let first = first.as_deref();
+            (item.looks, item.question_at) = looks_of(&s, &peek, item.stall, first);
             item.asked = asked_of(&s, &peek, item.stall);
+            let said = item.question.as_deref().into_iter();
+            let (brief, asked) = (item.brief.as_ref(), item.asked.as_ref());
+            name_numbers(&mut item.looks, &s.info.project, said, brief, asked);
         }
     }
     mark_hooks(&state.snapshot(), [&mut item]);
@@ -687,6 +693,7 @@ async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession,
     let command = Command::Peek {
         session_id: session_id.to_string(),
         tools: None,
+        shown: true,
     };
     match state
         .call_quietly(&s.machine, command, state.settings.command_wait)

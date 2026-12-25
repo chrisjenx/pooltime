@@ -1756,6 +1756,9 @@ impl App {
                 if live {
                     // Once something is given, what answers and sends it stays longest.
                     let (pr, card) = if given { (4, 5) } else { (3, 2) };
+                    if self.looks_here() {
+                        add("v look", if given { 4 } else { 1 });
+                    }
                     if let Some((i, b)) = self.card_brief() {
                         if let Some(p) = self.page_pr(&i, &b) {
                             if wide {
@@ -1977,6 +1980,9 @@ impl App {
         if let Some(i) = self.assistant.card_item() {
             let open = self.assistant_open_of(&i);
             let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
+            if self.looks_here() {
+                add("v look", if given { 4 } else { 1 });
+            }
             let take = if self.assistant.driving.contains(&i.session_id) {
                 "t hand back"
             } else {
@@ -3154,13 +3160,15 @@ impl App {
             Rec::NoLean(_) | Rec::Ask(_) => {
                 let open = self.assistant_open_of(i);
                 let peek = card.and_then(|c| c.peek.as_ref());
-                let none = if b.look_first.is_some() {
-                    "look first"
-                } else {
-                    "no suggestion"
+                let see = i.looks.iter().filter(|l| l.wont.is_none()).count();
+                let none = match (&b.look_first, see) {
+                    (Some(_), 0) => "look first".to_owned(),
+                    // Something to open is said rather than how many answers it has.
+                    (Some(_), n) => return one(format!("look first · {n} to see")),
+                    (None, _) => "no suggestion".to_owned(),
                 };
                 match super::picks(i, peek, open.as_ref()).0.len() {
-                    0 => one(none.into()),
+                    0 => one(none),
                     1 => one(format!("{none} · 1 option")),
                     n => one(format!("{none} · {n} options")),
                 }
@@ -3340,6 +3348,7 @@ impl App {
         let linker = Linker {
             target: target.as_ref(),
             prs: &open.prs,
+            repo: crate::fleet::looks::repo_of(&i.project),
         };
         let mut recent = CardLines::default();
         self.card_recent(&mut recent, card, &i, width, linker, true);

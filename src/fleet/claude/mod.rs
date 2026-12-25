@@ -14,6 +14,7 @@ pub mod list;
 pub mod load;
 pub mod lock;
 pub mod model;
+pub mod named;
 pub mod peek;
 pub mod pins;
 pub mod pr_status;
@@ -22,6 +23,7 @@ pub mod refresh;
 pub mod refs;
 pub mod reply;
 pub mod rewind;
+pub mod shown;
 pub mod state;
 pub mod transcript;
 

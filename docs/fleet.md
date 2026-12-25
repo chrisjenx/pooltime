@@ -2547,11 +2547,30 @@ there before anything was read:
 
 - `asked_at`: when the session wrote the message that asks (Unix ms). Left out when its machine does
   not say (an older agent); `created_at` is when it was listed.
-- `looks`: up to 8 `{"label", "target"}` that message links to, in its order: `https://` addresses, and
-  the pictures, pages, `md` and `pdf` files it names by a link or a whole path. A relative path is put
+- `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog and the message
+  link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`),
+  any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then every
+  issue and pull request the question, the brief, the answers and the message name by number (`#12` in the
+  session's own repository, `owner/repo#12`). A relative path is put
   after the session's folder, and one in its home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens. Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
+
+  Where the judge names something to look at first, or the question speaks of something shown ("the seven
+  drawings"), and none of these is that, code looks further, in the last 48 MB of the transcript: the links
+  of the session's messages before the question, the nearest first (up to an hour back, or a day where
+  they are called what the judge says), then the files its tools wrote or sent in the two hours before.
+  Such a one has `at`, when it was written (Unix ms), and `from: "made"` for a file. A folder a message
+  names stands for its `index.html`, or for the files in it. The judge never gives a target.
+
+  The session's machine looks whether each file opens, by the rules it [opens files by](#files-from-remote-sessions),
+  when the item is made: `wont` says why one doesn't (`gone`, `folder`, `big`, `refused`). An older agent
+  says none of this; the messages since you last wrote are then all that is searched. With nothing to open
+  and no pull request, the item's `ask` offers to ask the session for the `link`. A document that is
+  not in the session's folder but on the repository's default branch is linked to on GitHub.
+- `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
+  up to 8 `{"do", "from", "link"}`, `from` being `message` or what the message names (`issue #163`,
+  `docs/ops/shop.md`), and `link` where that opens. Without any on a job, `ask` offers to ask for the `steps`.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
   that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
@@ -2868,6 +2887,7 @@ the project under the cursor).
 | `→` | the item's card; on a session's row, the session; on a section, open or close it; on `14 older ▸`, show them |
 | `o` | open the session |
 | `b` | open the pull request the footer names in the browser: the one the brief mentions, else the newest open one, else the newest draft; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
+| `v` | open what the decision has to look at (its `Look at` row), else its pull request |
 | `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then) |
 | `t` | take the session over, or hand it back |
 | `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
@@ -3160,6 +3180,39 @@ shows that you opened it, the closed decision says `look first · 3 options`, th
 several questions, once, beside the one that waits for it), and
 there is no guess. With several questions only the sign-off waits; the others keep their guesses.
 
+Whatever a question links to is on its own row, on the page and on the card, each thing by its name:
+
+```
+    Look first The page on a phone · The page on a desktop · #163                        v look at all 3
+```
+
+(`Look at` where nothing says it has to be seen first.) A name is a link; `v` opens them all, one as it is,
+several on one page with each under its name. It works from any machine: each file is asked for on the
+session's machine first and then comes [as the links in a session do](#files-from-remote-sessions). The row
+says `opening…`, then `opened 15:01`, or under it why one did not: `couldn't open "The page on a phone": the
+file is gone` (or too big, a folder, not shared, or the machine is offline). What was linked to in an earlier
+message says so (`from 14:08`), and so does a file that was only made (`made 14:08`). Something that is gone
+is no link, and says `(gone)`. The closed row says `look first · 3 to see`. Where the session gave nothing to
+open, the row says `it gave no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
+links.
+
+**To do.** Where a question wants you to do something outside the session, or asks whether you did, the steps
+stand above the answers, each with where it says so (a link):
+
+```
+    To do      - Set Retention to 30 days
+               - Set Shared with to nobody  issue #163
+```
+
+They come from the session's message and what it names. The agent reads up to 3 issues or pull requests (with
+`gh`, one call each, kept in memory for 30 minutes; of the text and the last 5 comments only what the owner,
+members and collaborators of the repository wrote) and up to 3 `md` or `txt` documents of the session's
+repository (the section that is named, else the start), 8 KB of each at most, and gives them to the judge as
+data. Code then drops every step whose values and words don't stand in the text it is said to come from. For
+a profile without `store_text` nothing it names is read: only the message counts. Where no step is left the row says
+`it didn't say what to change`, and `tab` asks the session for the steps. With an older server or agent, an
+item that offers "Done" says that `the steps are not listed here`.
+
 **Several questions** at once are answered one by one, on the page and on the card:
 
 ```
@@ -3388,6 +3441,9 @@ goes on without you. The first is the line under a project on the first screen (
 nothing only under the cursor); both are at the top of its page. Where the page is short, `Moving` goes and
 then `Overall`, before a decision is out of sight. Under 100 columns only the project under the cursor has
 it: its first sentence, where nothing scrolls off for it; the page there has the facts.
+
+While a decision of the project is open, a sentence that says nothing waits on you is left out, whenever it
+was written.
 
 They only tell. They suggest nothing, send nothing and change no decision; the judge never sees them.
 

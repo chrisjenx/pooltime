@@ -14,16 +14,28 @@ pub enum Missing {
     Why,
     /// That finished work was really tested.
     Tested,
+    /// A link to what it says is there to look at. Found by code, never named by a judge.
+    Link,
+    /// What exactly the owner is to do, with each value. Found by code as well.
+    Steps,
 }
 
 impl Missing {
-    pub const ALL: [Missing; 3] = [Missing::Picture, Missing::Why, Missing::Tested];
+    pub const ALL: [Missing; 5] = [
+        Missing::Picture,
+        Missing::Why,
+        Missing::Tested,
+        Missing::Link,
+        Missing::Steps,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Missing::Picture => "picture",
             Missing::Why => "why",
             Missing::Tested => "tested",
+            Missing::Link => "link",
+            Missing::Steps => "steps",
         }
     }
 
@@ -33,6 +45,8 @@ impl Missing {
             Missing::Picture => "a picture",
             Missing::Why => "the reason",
             Missing::Tested => "proof of testing",
+            Missing::Link => "the link",
+            Missing::Steps => "the steps",
         }
     }
 
@@ -45,6 +59,16 @@ impl Missing {
             Missing::Tested => {
                 "how the finished work was tested: what you ran and what came out. If it wasn't \
                  tested, say so"
+            }
+            Missing::Link => {
+                "what you want them to look at, each thing as a markdown link with its name: a web \
+                 address, or the full path of a file that is there now (a picture, an html page, a \
+                 pdf or an md file). They may read you on another machine"
+            }
+            Missing::Steps => {
+                "what exactly they have to do, step by step: where (with the link), what to change \
+                 there and each value to enter, written out here and not only named by an issue or a \
+                 document"
             }
         }
     }
