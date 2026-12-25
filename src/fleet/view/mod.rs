@@ -503,6 +503,7 @@ fn ui_turns(
         app.page = hit.list_rows().saturating_sub(1).max(1);
         app.set_machines_overflow(hit.machines_overflow);
         app.width = size.width;
+        app.assistant_fits();
         let mut action = Action::None;
         let mut wait = FRAME;
         // Whether an event since the frame may have moved what is on screen.

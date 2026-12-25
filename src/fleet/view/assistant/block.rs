@@ -9,7 +9,7 @@ use super::asks::NAME_MOST;
 use super::brief::{self, Brief, Rec};
 use super::home::{clip, ends};
 use super::parts::{self, SAY_MOST};
-use super::reply::Shown;
+use super::reply::{Reply, Shown};
 use super::rich::{CardLines, Linker};
 use super::{
     answer_key, asked, item_peek, one_line, option_label, wrap, AItem, App, Card, Open, Source,
@@ -304,14 +304,7 @@ impl App {
             if shown.waiting && asking {
                 // Its own line has the key.
             } else if shown.waiting {
-                // One that rests never went; one that came back did.
-                let lead = label(if r.rests() { "Not sent" } else { "You said" });
-                let mut said = Some(lead);
-                for l in answer_wrap(&r.text(), text_w) {
-                    let lead = said.take().unwrap_or_else(|| label(""));
-                    out.push(Line::from(vec![lead, Span::styled(l, grey)]));
-                }
-                self.take_up_line(&mut out, from, f);
+                self.said_lines(&mut out, r, from, f);
             } else if r.typed(0).is_some() || (shown.writing && !r.at_gone()) {
                 parts::row_words(&mut out, r, shown.writing, &place);
             }
@@ -335,6 +328,54 @@ impl App {
             why_lines(&mut out, &why, f.indent, f.text, text_w);
         }
         out
+    }
+
+    /// The owner's words at the decision `i` that is no longer open: those that were not sent, or
+    /// what is made of them.
+    pub(super) fn kept_words(&self, out: &mut CardLines, i: &AItem, b: &Brief, f: &Frame) {
+        let shown = self.shown_of(i, b);
+        let place = parts::Place {
+            indent: f.indent,
+            text: f.text,
+            edge: f.edge,
+            most: if shown.asked { usize::MAX } else { SAY_MOST },
+        };
+        let from = out.len();
+        let r = &shown.reply;
+        if shown.waiting && r.asking().is_none() {
+            self.said_lines(out, r, from, f);
+        } else if r.typed(0).is_some() || (shown.writing && !r.at_gone()) {
+            parts::row_words(out, r, shown.writing, &place);
+        }
+        if out.len() > from {
+            out.keep = Some((from, out.len()));
+        }
+        parts::gone_lines(out, r, shown.writing, &place);
+        if let Some(c) = self.assistant.compose.as_ref().filter(|c| c.id == i.id) {
+            let from = out.len();
+            parts::note_lines(out, &c.text, &place);
+            out.keep = Some((from, out.len()));
+        }
+        if self.assistant.here() == Some(i.id) {
+            self.sending_lines(out, (f.indent, f.text, f.edge), from);
+        }
+    }
+
+    /// The words of `r` that did not go, and at one of the lines from `at` on the key that takes them
+    /// up.
+    fn said_lines(&self, out: &mut CardLines, r: &Reply, at: usize, f: &Frame) {
+        let grey = Style::new().fg(GREY);
+        let text_w = f.edge.saturating_sub(f.text).max(8);
+        // One that rests never went; one that came back did.
+        let mut said = Some(if r.rests() { "Not sent" } else { "You said" });
+        for l in answer_wrap(&r.text(), text_w) {
+            let label = pad(said.take().unwrap_or_default(), f.text - f.indent);
+            out.push(Line::from(vec![
+                Span::styled(format!("{}{label}", " ".repeat(f.indent)), grey),
+                Span::styled(l, grey),
+            ]));
+        }
+        self.take_up_line(out, at, f);
     }
 
     /// Under the answers at the cursor, which start at line `answers`: what sending them does,

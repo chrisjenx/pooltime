@@ -14,7 +14,8 @@ use super::super::page::page_frame;
 use super::super::reply::CHANGED;
 use super::super::rich::{CardLines, Linker};
 use super::super::todo::{plain, undashed};
-use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open};
+use super::super::{clock, message_len, message_lines, one_line, table, wrap, AItem, App, Open};
+use super::job::{in_message, opens_at, passage};
 use super::{rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
 use crate::fleet::guess;
@@ -92,7 +93,7 @@ fn context(i: &AItem, f: &Fill) -> (Vec<String>, usize) {
         return (Vec::new(), 0);
     };
     let all: Vec<&str> = asked.text.lines().map(str::trim).collect();
-    let count = all.iter().filter(|l| !l.is_empty()).count();
+    let count = message_len(&asked.text);
     let its = |s: &Slot| matches!(s.q.whose, Whose::Its | Whose::ItsList | Whose::MyOptions);
     let said: Vec<String> = (f.of.iter().filter(|s| its(s)))
         .map(|s| guess::plain(&one_line(&s.q.question)))
@@ -113,11 +114,10 @@ fn context(i: &AItem, f: &Fill) -> (Vec<String>, usize) {
     let mut out: Vec<String> = Vec::new();
     for l in all.into_iter().filter(|l| !l.is_empty() && !linked(l)) {
         let l = undashed(l.trim_start_matches(['>', ' ']));
-        let row = l.strip_prefix('|').and_then(|l| l.strip_suffix('|'));
         // A table is read cell by cell, without the line under its head.
-        let l = match row {
-            Some(r) if r.chars().all(|c| "|-: ".contains(c)) => continue,
-            Some(r) => r.split('|').map(plain).collect::<Vec<_>>().join(" · "),
+        let l = match table::cells(l) {
+            Some(_) if table::is_rule(l) => continue,
+            Some(r) => r.iter().map(|c| plain(c)).collect::<Vec<_>>().join(" · "),
             None => plain(l),
         };
         let mut text = guess::plain(&one_line(&l));
@@ -208,6 +208,10 @@ impl App {
             }
         };
         gap(&mut out);
+        if f.past {
+            self.dialog_was(&mut out, i, (title, b), f, linker, fr);
+            return out;
+        }
         self.dialog_title(&mut out, f, fr);
         let job = out.len();
         if !f.job || f.tab == Tab::Job {
@@ -281,6 +285,7 @@ impl App {
         let since = i.since.as_ref().filter(|s| s.messages > 0 || s.yours > 0);
         let head = match (nothing, since.is_some()) {
             (true, _) => "It says",
+            _ if f.past => "It asked",
             (_, true) => "It asked",
             _ => "It asks",
         };
@@ -428,7 +433,25 @@ impl App {
         let right: Vec<String> = at.into_iter().chain(times).collect();
         out.right_align(vec![Span::styled(right.join(" · "), grey)], fr.edge);
         let from = out.len();
-        message_lines(out, &asked.text, fr.edge.saturating_sub(1), linker);
+        let room = fr.edge.saturating_sub(1);
+        let steps = super::job::job_of(i).and_then(|b| Some((b, in_message(b, &asked.text)?)));
+        match steps {
+            // The steps of a job are marked where they stand.
+            Some((b, (_, at, p))) => {
+                let (before, after) = (&asked.text[..at.start], &asked.text[at.end..]);
+                message_lines(out, before, room, linker);
+                if !before.trim().is_empty() {
+                    out.push(Line::raw(""));
+                }
+                let lead = passage(out, &p, &b.todo, linker, (fr.indent, fr.edge));
+                opens_at(out, from - 1, lead);
+                if !after.trim().is_empty() {
+                    out.push(Line::raw(""));
+                }
+                message_lines(out, after, room, linker);
+            }
+            None => message_lines(out, &asked.text, room, linker),
+        }
         let quote = asked.quote.as_deref().map(guess::plain).unwrap_or_default();
         for l in out.lines.iter_mut().skip(from) {
             let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -443,6 +466,89 @@ impl App {
             let text = format!("{lead}… and more: o opens the session");
             out.push(Line::styled(text, grey));
         }
+    }
+
+    /// A dialog that is no longer open: what was asked, with what was given ticked, and the owner's
+    /// words, which now go to its session at most. No option has a number, as no key picks it.
+    fn dialog_was(
+        &self,
+        out: &mut CardLines,
+        i: &AItem,
+        (title, b): (&str, &Brief),
+        f: &Fill,
+        linker: Linker,
+        fr: &Frame,
+    ) {
+        let grey = Style::new().fg(GREY);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let lead = || vec![Span::raw(" ".repeat(fr.indent))];
+        let room = fr.edge.saturating_sub(fr.indent).max(8);
+        let what = match &f.of[..] {
+            [s] => s.header(),
+            of => format!("{} questions", of.len()),
+        };
+        let mut head = lead();
+        head.extend([
+            Span::styled("Ask", bold),
+            Span::styled(" · ", grey),
+            Span::styled(cut_cols(&what, room.saturating_sub(6)), bold),
+        ]);
+        out.push(Line::from(head));
+        // Its steps are on the card.
+        if fr.full {
+            self.dialog_job(out, i, title, linker, fr);
+        }
+        let tick = |on: bool| match on {
+            true => Span::styled("✔ ", Style::new().fg(GREEN)),
+            false => Span::raw("  "),
+        };
+        for s in &f.of {
+            out.wrapped(
+                lead(),
+                lead(),
+                &one_line(&s.q.question),
+                linker,
+                room,
+                None,
+                Style::new(),
+            );
+            let (picked, marked) = (s.picked(), s.marked());
+            // Of several, the page has only what was given.
+            let all = fr.full || !f.several();
+            if !all {
+                let given: Vec<String> = (picked.iter())
+                    .map(|n| one_line(&s.q.options[*n].label))
+                    .chain(s.own_words().map(one_line))
+                    .collect();
+                if !given.is_empty() {
+                    let row = [lead(), vec![tick(true)]].concat();
+                    let next = vec![Span::raw(" ".repeat(fr.indent + 2))];
+                    let text = given.join(", ");
+                    let room = room.saturating_sub(2).max(8);
+                    out.wrapped(row, next, &text, linker, room, None, grey);
+                }
+                continue;
+            }
+            for (n, o) in s.q.options.iter().enumerate() {
+                let mark = match marked.contains(&n) {
+                    true => Span::styled(format!("{MARK} "), mine()),
+                    false => Span::raw("  "),
+                };
+                let row = [lead(), vec![tick(picked.contains(&n)), mark]].concat();
+                let next = || vec![Span::raw(" ".repeat(fr.indent + 4))];
+                let room = room.saturating_sub(4).max(8);
+                let label = one_line(&o.label);
+                out.wrapped(row, next(), &label, linker, room, None, grey);
+                let about = o.description.as_deref().filter(|_| fr.full);
+                if let Some(d) = about.filter(|d| !d.trim().is_empty()) {
+                    out.wrapped(next(), next(), &one_line(d), linker, room, None, grey);
+                }
+            }
+        }
+        if fr.fit.gap {
+            out.push(Line::raw(""));
+        }
+        self.kept_words(out, i, b, fr);
     }
 
     /// `Ask · Guests`, or a tab for each question.

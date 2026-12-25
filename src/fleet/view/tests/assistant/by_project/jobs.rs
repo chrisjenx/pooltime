@@ -643,3 +643,123 @@ fn a_closed_job_says_what_it_has() {
         assert!(line.contains(&format!("a job for you · {want} ")), "{line}");
     }
 }
+
+/// A job whose steps are in the message that asks: a table of `n` in it, after `above` lines, as the
+/// server sends them.
+fn in_its_message(n: usize, above: usize) -> Value {
+    let mut v = more(15);
+    let mut text: Vec<String> = (1..=above).map(|k| format!("Line {k} before.\n")).collect();
+    text.push("The store asks for **these**:\n".into());
+    let head = ["| Field | Answer |".to_owned(), "|---|---|".to_owned()];
+    let steps = (1..=n).map(|k| format!("| Box {k} | `State {k}` |"));
+    let table: Vec<String> = head.into_iter().chain(steps).collect();
+    text.push(table.join("\n"));
+    text.push("\nNothing else on that page changes.\n\nTell me when it is saved.".into());
+    let mut lines = vec![json!({"n": 1, "text": "The store asks for **these**:", "over": true})];
+    lines.push(json!({"n": 2, "text": table[0], "over": true}));
+    for k in 0..n {
+        lines.push(json!({"n": k + 3, "text": table[k + 2], "step": k}));
+    }
+    v["asked"] =
+        json!({"at": NOW - 60_000, "text": text.join("\n"), "quote": "Tell me when it is saved."});
+    let step = |k| json!({"do": format!("Box {k}: State {k}"), "value": format!("State {k}"), "from": "message"});
+    v["brief"]["todo"] = (1..=n).map(step).collect();
+    v["brief"]["also"] = json!([]);
+    v["brief"]["passages"] =
+        json!([{"from": "message", "of": n + 2, "lines": lines, "rest": above + 2}]);
+    v
+}
+
+/// The card has such a passage once, where it stands in the message, with the steps marked there.
+#[test]
+fn steps_in_the_message_are_marked_there() {
+    let a = card(in_its_message(3, 1), (120, 40));
+    let lines = lines_of(&a, 120, 40);
+    let at = row_with(&lines, "The store asks for these:");
+    let want = [
+        "Field  Answer",
+        "▸ Box 1  State 1",
+        "▸ Box 2  State 2",
+        "▸ Box 3  State 3",
+        "",
+        "Nothing else on that page changes.",
+        "",
+        "Tell me when it is saved.",
+    ];
+    let got: Vec<&str> = (lines[at + 1..].iter().take(want.len()))
+        .map(|l| l.trim())
+        .collect();
+    assert_eq!(got, want, "{lines:#?}");
+    assert!(lines[..at].iter().any(|l| l.contains("Line 1 before.")));
+    let text = lines.join("\n");
+    for once in ["Box 1", "Field  Answer", "The store asks for these:"] {
+        assert_eq!(text.matches(once).count(), 1, "{once}: {text}");
+    }
+    assert!(text.contains(", as marked above"), "{text}");
+    assert!(!text.contains('|') && !text.contains('`'), "{text}");
+    assert!(!text.contains("not shown"), "all of it is here: {text}");
+    // A line that the passage leaves out has its place in the message.
+    let mut v = in_its_message(3, 1);
+    let l = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+    l.remove(3);
+    let lines = lines_of(&card(v.clone(), (120, 40)), 120, 40);
+    let at = row_with(&lines, "▸ Box 1  State 1");
+    assert_eq!(lines[at + 1].trim(), "Box 2  State 2", "{lines:#?}");
+    // One that it doesn't know of makes it another passage.
+    v["brief"]["passages"][0]["lines"][3]["n"] = json!(4);
+    let text = screen(&card(v, (120, 40)), 120, 40);
+    assert_eq!(
+        text.matches("The store asks for these:").count(),
+        2,
+        "{text}"
+    );
+    // Where it is not found as it was read, it has its own place.
+    let mut v = in_its_message(3, 1);
+    v["asked"]["text"] = json!("I can't do this one.\n\nTell me when it is saved.");
+    let text = screen(&card(v, (120, 40)), 120, 40);
+    assert!(text.contains("▸ Box 2  State 2"), "{text}");
+    assert!(!text.contains("as marked above"), "{text}");
+}
+
+/// A small card opens on the steps in the message, too.
+#[test]
+fn a_small_card_opens_on_the_steps_in_the_message() {
+    for above in [1, 9, 30] {
+        let s = screen(&card(in_its_message(24, above), (80, 24)), 80, 24);
+        assert!(
+            s.contains("▸ Box 1 ") && s.contains("Field   Answer"),
+            "{above}: {s}"
+        );
+    }
+}
+
+/// The message has one number of lines, wherever it is told: a table's rule is none.
+#[test]
+fn the_lines_of_a_message_are_counted_one_way() {
+    // 1 line, what leads in, the head, 6 steps and 2 more.
+    let s = screen(&on(in_its_message(6, 1), SIZES[0]), 120, 40);
+    assert!(s.contains("→ all 11 lines"), "{s}");
+    assert!(!s.contains(" of 11 lines"), "{s}");
+    let counts: Vec<&str> = (s.split_whitespace().collect::<Vec<_>>().windows(2))
+        .filter(|w| w[1] == "lines")
+        .map(|w| w[0])
+        .collect();
+    assert!(
+        counts.len() > 1 && counts.iter().all(|n| *n == "11"),
+        "{counts:?}: {s}"
+    );
+}
+
+/// Any message on the card has its tables in columns.
+#[test]
+fn a_table_in_a_message_has_columns() {
+    let mut v = samples("needs_you", &[4]).remove(0);
+    v["asked"]["text"] = json!(
+        "Two rules:\n\n| Rule | Now |\n|:--|--:|\n| Under €20 | **off** |\n| Bundles | on |\n\n```\n| a | b |\n```\n\nTurn it off?"
+    );
+    let lines = lines_of(&card(v, (120, 40)), 120, 40);
+    let at = row_with(&lines, "Rule       Now");
+    assert_eq!(lines[at + 1].trim_end(), " Under €20  off", "{lines:#?}");
+    assert_eq!(lines[at + 2].trim_end(), " Bundles    on");
+    row_with(&lines, " | a | b |");
+}

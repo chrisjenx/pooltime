@@ -2165,7 +2165,8 @@ impl App {
         let mut scrolls = None;
         let given = self.assistant.reply().is_some();
         // Beside the page all of what it said has a place of its own.
-        let dialog = self.dialog_here().map(|(i, _)| match height {
+        let dialog = (self.dialog_here().map(|(i, _)| i)).or_else(|| self.past_here());
+        let dialog = dialog.map(|i| match height {
             _ if beside => (0, 0),
             TALL.. => (4, self.least_said(&i, height)),
             _ => (2, self.least_said(&i, height)),
@@ -2517,7 +2518,9 @@ impl App {
             head
         };
         let open = self.assistant.card_item();
-        let dialog = open.is_some_and(|i| !self.dialog_of(&i).is_empty());
+        // Nothing goes from one that is no longer open.
+        let dialog =
+            self.past_here().is_some() || open.is_some_and(|i| !self.dialog_of(&i).is_empty());
         let note = if (settled && !self.assistant_holding()) || !self.undo_works() || dialog {
             ""
         } else if wide {
@@ -3583,7 +3586,7 @@ impl App {
             },
         };
         let frame = page_frame(width, fit);
-        match self.dialog_fill(i) {
+        match self.dialog_fill(i).or_else(|| self.dialog_past(i)) {
             Some(f) => self.dialog_block(i, title, &b, &f, right, &frame, self.dialog_waits(now)),
             None => self.decision_block(i, title, &b, card, right, &frame, now_ms),
         }

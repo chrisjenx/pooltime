@@ -439,6 +439,44 @@ fn enter_sends_only_what_is_in_sight() {
     }
 }
 
+/// That the window is too small is said only while it is.
+#[test]
+fn too_small_is_said_while_it_is() {
+    // As the event loop does.
+    let resize = |a: &mut App, w: u16, h: u16| {
+        sized(a, w, h);
+        screen(a, w, h);
+        a.assistant_fits();
+    };
+    for card in [false, true] {
+        let mut a = page_of(with(4, |q| q["lasting"] = json!(true)));
+        if card {
+            press(&mut a, KeyCode::Right);
+        }
+        sized(&mut a, 80, 10);
+        ch(&mut a, '1');
+        screen(&a, 80, 10);
+        enter(&mut a);
+        let says = |a: &App| {
+            let said = a.status.as_ref().map(|s| s.text.as_str());
+            said == Some("the window is too small to show it all: not sent")
+        };
+        assert!(
+            says(&a),
+            "card {card}: {:?}",
+            a.status.as_ref().map(|s| &s.text)
+        );
+        resize(&mut a, 80, 11);
+        assert!(says(&a), "still too small, card {card}");
+        resize(&mut a, 120, 40);
+        assert!(a.status.is_none(), "card {card}");
+        // Nothing else that is said goes with it.
+        a.set_status("the machine is offline", true, Instant::now());
+        resize(&mut a, 120, 41);
+        assert!(a.status.is_some());
+    }
+}
+
 /// On the card too what is picked comes in sight.
 #[test]
 fn the_card_follows_the_pointer() {

@@ -1532,6 +1532,16 @@ mod assistant {
         asked.or(lines.last()).cloned().unwrap_or_default()
     }
 
+    /// The line of Recent that is marked as the ask, and the only one that is.
+    fn marked(lines: &[String]) -> usize {
+        let all = (0..lines.len()).filter(|n| lines[*n].starts_with('?'));
+        let all: Vec<usize> = all.collect();
+        assert_eq!(all.len(), 1, "one ask is marked:\n{}", lines.join("\n"));
+        // `▸` means a step.
+        assert!(!lines[all[0]].contains('▸'));
+        all[0]
+    }
+
     fn row_with(lines: &[String], text: &str) -> usize {
         lines
             .iter()
@@ -4057,14 +4067,17 @@ mod assistant {
         // The server's tag says which is the assistant's; the owner's same words stay "you".
         assert!(runs[0].contains("assistant"), "{}", runs[0]);
         assert!(runs[1].contains("you "), "{}", runs[1]);
-        let ask = row_with(&lines, "▸");
+        let ask = marked(&lines);
         assert!(
             ask > recent_at && lines[ask].contains("Ready to deploy"),
             "{text}"
         );
-        assert_eq!(text.matches('▸').count(), 1, "one ask is marked");
         let buf = rendered(&a, 120, 34);
-        assert_eq!(fg_at(&buf, "▸").0, Color::Rgb(0xff, 0xc1, 0x07), "amber");
+        assert_eq!(
+            buf[(0, ask as u16)].fg,
+            Color::Rgb(0xff, 0xc1, 0x07),
+            "amber"
+        );
     }
 
     #[test]
@@ -4100,7 +4113,7 @@ mod assistant {
         );
         assert!(lines[row_with(&lines, "You took this session over")].contains("you"));
         assert!(lines[row_with(&lines, "Answered")].contains("assistant"));
-        assert!(!text.contains('▸'));
+        assert!(!lines.iter().any(|l| l.starts_with('?')));
     }
 
     #[test]
@@ -4729,7 +4742,7 @@ mod assistant {
         let top = lines_of(&a, 60, 17);
         assert!(top.iter().any(|l| l.contains("shop-app · checkout-v2")));
         assert!(
-            !top.iter().any(|l| l.contains("▸")),
+            !top.iter().any(|l| l.starts_with('?')),
             "the end of the card doesn't fit: {top:#?}"
         );
         assert!(top.iter().any(|l| l.trim() == "↓ more"), "{top:#?}");
@@ -4743,7 +4756,7 @@ mod assistant {
         let end = lines_of(&a, 60, 17);
         assert!(end
             .iter()
-            .any(|l| l.contains("▸") && l.contains("history line 0")));
+            .any(|l| l.starts_with('?') && l.contains("history line 0")));
         press(&mut a, KeyCode::PageDown);
         assert_eq!(lines_of(&a, 60, 17), end);
 
@@ -5075,9 +5088,8 @@ mod assistant {
             ]),
         );
         let lines = lines_of(&a, 120, 34);
-        let ask = row_with(&lines, "▸");
+        let ask = marked(&lines);
         assert!(lines[ask].contains("Ready to deploy"), "{}", lines[ask]);
-        assert_eq!(lines.join("\n").matches('▸').count(), 1);
     }
 
     #[test]
@@ -5230,7 +5242,7 @@ mod assistant {
             }]),
         );
         let tall = lines_of(&a, 120, 80);
-        let ask = &tall[row_with(&tall, "▸")];
+        let ask = &tall[marked(&tall)];
         assert!(
             ask.contains("The review is back.") && !ask.contains("**"),
             "{ask}"

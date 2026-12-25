@@ -63,6 +63,7 @@ fn what_it_asks_comes_with_the_item() {
     let all = samples("needs_you", &[4]).remove(0);
     let said = "Coupon";
     let mut a = by_hand(page_of(vec![listed(all.clone())]), WIDE);
+    a.server = None;
     assert!(!draw(&a, WIDE).contains("It asks "), "not here yet");
     fetched(&mut a, all.clone());
     let s = draw(&a, WIDE);
@@ -93,6 +94,7 @@ fn what_it_asks_comes_with_the_item() {
 fn the_message_coming_changes_nothing() {
     let all = samples("needs_you", &[4]).remove(0);
     let mut a = by_hand(page_of(vec![listed(all.clone())]), WIDE);
+    a.server = None;
     keys(&mut a, WIDE, &[C2]);
     fetched(&mut a, all);
     draw(&a, WIDE);
@@ -351,7 +353,10 @@ fn another_message_with_the_same_question_is_a_change() {
     let mut a = by_hand(sample(4), WIDE);
     refresh(
         &mut a,
-        with(|v| v["asked"]["text"] = json!("I deleted the staging shop. Next is the live one.")),
+        with(|v| {
+            v["asked"]["text"] = json!("I deleted the staging shop. Next is the live one.");
+            v["asked"]["at"] = json!(NOW - 1000);
+        }),
     );
     draw(&a, WIDE);
     keys(&mut a, WIDE, &[KeyCode::Enter]);
@@ -502,6 +507,79 @@ fn a_closed_decision_does_not_look_open() {
     assert!(s.contains("Yes, go ahead"), "its answer is still said: {s}");
     assert!(!s.contains("1. Yes, go ahead"), "{s}");
     assert!(!s.contains("enter to submit"), "{s}");
+}
+
+/// It keeps its layout: what was asked with all of its options, what was given ticked, the answer that
+/// was not sent, and no key that would answer it.
+#[test]
+fn a_closed_decision_keeps_its_layout() {
+    let closed = |id: i64, picks: &[KeyCode]| {
+        let mut a = by_hand(page_of(samples("needs_you", &[id, 14])), WIDE);
+        keys(&mut a, WIDE, picks);
+        assert_eq!(went(&mut a), 1, "{id}");
+        a.assistant_conflict(id, "x".into(), "it moved on".into(), Instant::now());
+        go(&mut a, id);
+        refresh(&mut a, samples("needs_you", &[14]));
+        a
+    };
+    let old = ["I'd say ", "I'd do ", "Now   ", "1  ", "enter to submit"];
+    let check = |a: &App, want: &[&str]| {
+        let s = draw(a, WIDE);
+        // Only the open one.
+        let at = s.find("not sent: ").expect("its reason");
+        let from = s[..at].rfind('\n').unwrap();
+        let end = s[at..]
+            .find("\n  Empty search page")
+            .or(s[at..].find("────"));
+        let block = &s[from..at + end.unwrap()];
+        for w in want {
+            assert!(block.contains(w), "{w}: {s}");
+        }
+        for w in old {
+            assert!(!block.contains(w), "{w}: {s}");
+        }
+    };
+    let mut a = closed(4, &[KeyCode::Enter]);
+    let asked = ["Ask · Coupon", "✔ ✦ Yes, go ahead", "    No, leave it"];
+    check(&a, &asked);
+    check(&a, &["You said   Yes, go ahead", "tab your answers again"]);
+    assert!(
+        !draw(&a, WIDE).contains("enter sends"),
+        "{}",
+        draw(&a, WIDE)
+    );
+    // Taken up it is words for its session, and no tick stands beside them.
+    keys(&mut a, WIDE, &[KeyCode::Tab, KeyCode::Char(' ')]);
+    type_text(&mut a, ", from May");
+    check(
+        &a,
+        &["  ✦ Yes, go ahead", "You say    Yes, go ahead, from May"],
+    );
+    assert!(!draw(&a, WIDE).contains('✔'));
+    keys(&mut a, WIDE, &[KeyCode::Esc, KeyCode::Right]);
+    if a.assistant.card_open() {
+        check(&a, &["  ✦ Yes, go ahead", "You say"]);
+    }
+    let all = [
+        KeyCode::Tab,
+        C1,
+        KeyCode::Enter,
+        KeyCode::Enter,
+        KeyCode::Enter,
+    ];
+    let a = closed(1, &all);
+    check(
+        &a,
+        &[
+            "Ask · 3 questions",
+            "✔ Yes, and ask to sign up",
+            "✔ Gift wrap, Gift note",
+        ],
+    );
+    let a = closed(6, &[C1, KeyCode::Enter]);
+    check(&a, &["Ask · ", "✔   Done", "You said   Done"]);
+    // The message came with its own fetch, and stays with it.
+    check(&a, &["It asked   I can't sign in"]);
 }
 
 /// On a narrow screen the footer names what `u` takes back before anything else is said.
@@ -715,7 +793,7 @@ fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
 /// What only marks a decision is not said as what `enter` does.
 #[test]
 fn a_mark_is_nothing_that_enter_does() {
-    let mut v = samples("needs_you", &[6]).remove(0);
+    let mut v = samples("needs_you", &[4]).remove(0);
     v["always_ask"] = json!(true);
     v["reason"] = json!("hard limit: physical step: It is yours.");
     let mut a = by_hand(page_of(vec![v]), WIDE);
@@ -725,6 +803,38 @@ fn a_mark_is_nothing_that_enter_does() {
         s.contains("enter to submit · this decision is marked \"physical step\""),
         "{s}"
     );
+}
+
+/// That a job is the owner's to do is all there is to say of it: that it is done does nothing.
+#[test]
+fn a_job_has_one_tag() {
+    let mut v = samples("needs_you", &[6]).remove(0);
+    v["always_ask"] = json!(true);
+    v["reason"] = json!("hard limit: physical step: It is yours.");
+    for size in [WIDE, (80, 24)] {
+        let mut a = by_hand(page_of(vec![v.clone()]), size);
+        let is_plain = |a: &App| {
+            let s = draw(a, size);
+            assert!(
+                !s.contains("physical step") && !s.contains("your call"),
+                "{s}"
+            );
+            s
+        };
+        assert!(is_plain(&a).contains("a job for you"));
+        keys(&mut a, size, &[C1]);
+        let s = is_plain(&a);
+        assert!(s.contains("enter to submit"), "{s}");
+        keys(&mut a, size, &[KeyCode::Right, KeyCode::Right]);
+        assert!(a.assistant.card_open());
+        is_plain(&a);
+        // Another limit is still said.
+        let mut other = v.clone();
+        other["reason"] = json!("hard limit: money: It costs.");
+        let a = by_hand(page_of(vec![other]), size);
+        let s = draw(&a, size);
+        assert!(s.contains("spends money") || size != WIDE, "{s}");
+    }
 }
 
 /// A pick of several is no missing suggestion on the line of a decision that isn't open, and a reason

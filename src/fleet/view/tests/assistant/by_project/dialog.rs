@@ -101,6 +101,7 @@ pub fn go(a: &mut App, id: i64) {
     let sel = crate::fleet::view::assistant::Sel::Item(id);
     let t = Instant::now() - Duration::from_secs(5);
     a.assistant_click(sel, t);
+    a.served();
 }
 
 pub fn sample(id: i64) -> App {

@@ -475,6 +475,9 @@ pub struct App {
     /// In tests a frame of this size is drawn before a key that may send, as the event loop does.
     #[cfg(test)]
     pub draws: Option<(u16, u16)>,
+    /// Items as their own route has them, where a list has less; the card's fetch gets them at once.
+    #[cfg(test)]
+    pub server: Option<std::collections::HashMap<i64, super::assistant::AItem>>,
     /// The header's pool line, once the pool answered.
     pub pool: Option<super::pool::Pool>,
     /// Claude Code's version on this machine, until the snapshot reports one.
@@ -576,6 +579,8 @@ impl App {
             width: 80,
             #[cfg(test)]
             draws: Some((120, 60)),
+            #[cfg(test)]
+            server: Some(Default::default()),
             pool: None,
             local_cc: None,
             cleared: false,
@@ -1735,6 +1740,8 @@ impl App {
         self.draw_before(key, now);
         let action = self.key(key, now);
         self.opened_other(&action);
+        #[cfg(test)]
+        self.served();
         action
     }
 

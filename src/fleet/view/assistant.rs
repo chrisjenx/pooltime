@@ -25,6 +25,7 @@ mod reply;
 pub(super) mod rich;
 mod sends;
 mod standing;
+mod table;
 mod todo;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -32,6 +33,7 @@ use pooltime_plugin::Peek;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
+use unicode_width::UnicodeWidthStr;
 
 use super::app::{Action, App};
 use super::input::Input;
@@ -2404,7 +2406,41 @@ impl App {
         })
     }
 
+    /// The lists of `ov` as the server sends them, and what else it has of their items kept for
+    /// [`App::served`].
+    #[cfg(test)]
+    fn serve(&mut self, ov: &mut Overview) {
+        let Some(server) = self.server.as_mut() else {
+            return;
+        };
+        for i in ov
+            .items_mut()
+            .filter(|i| i.asked.as_ref().is_some_and(|a| !a.short))
+        {
+            server.insert(i.id, i.clone());
+            i.asked = i.asked.take().map(|a| Box::new(a.shortened()));
+        }
+    }
+
+    /// The fetch of the item under the cursor, answered.
+    #[cfg(test)]
+    pub fn served(&mut self) {
+        let short = |i: &AItem| i.asked.as_ref().is_some_and(|a| a.short);
+        let id = self.assistant.card_item().filter(short).map(|i| i.id);
+        let item = id.and_then(|id| self.server.as_ref()?.get(&id).cloned());
+        let Some(item) = item else {
+            return;
+        };
+        self.assistant_card_loaded(CardFetched {
+            id: item.id,
+            item: Some(item),
+            recent: Vec::new(),
+        });
+    }
+
     pub fn assistant_loaded(&mut self, mut f: Fetched) {
+        #[cfg(test)]
+        self.serve(&mut f.overview);
         no_folders(&mut f.overview, f.projects.as_mut());
         for i in &mut f.overview.jobs {
             // What was answered is that it is not done.
@@ -2433,6 +2469,8 @@ impl App {
         self.asks_fit();
         self.assistant_fix();
         self.reply_fit(Instant::now());
+        #[cfg(test)]
+        self.served();
     }
 
     /// The server stored the `level` and `care` sent for `scope`: the next fetch shows them,
@@ -3771,7 +3809,7 @@ impl App {
         // As much of it as fits before it scrolls: what gives way is told of under `more`.
         let mut fit = Fit::ALL;
         let mut block = CardLines::default();
-        let fill = self.dialog_fill(&i);
+        let fill = self.dialog_fill(&i).or_else(|| self.dialog_past(&i));
         let ways: &[Fit] = match fill {
             Some(_) => &Fit::DIALOG,
             None => &Fit::CARD,
@@ -4087,7 +4125,8 @@ impl App {
             let lines = rich::wrap(&linker.words(&text), width.saturating_sub(used), Some(most));
             for (n, pieces) in lines.into_iter().enumerate() {
                 let first = vec![
-                    Span::styled(if ask { "▸" } else { " " }, Style::new().fg(AMBER)),
+                    // `▸` is a step.
+                    Span::styled(if ask { "?" } else { " " }, Style::new().fg(AMBER)),
                     Span::styled(lead.clone(), grey),
                 ];
                 let next = vec![Span::raw(" ".repeat(used))];
@@ -4325,19 +4364,31 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-/// The session's message as card lines `room` wide, with light markdown: `**` and heading
-/// marks dropped, list items kept with their marks and wrapped under themselves, code fences
-/// dropped, one blank line between paragraphs, and its links as links.
+/// The lines of `text` that something is written on; a table's rule and a fence are none.
+fn message_len(text: &str) -> usize {
+    let written = |l: &&str| {
+        let l = l.trim();
+        !l.is_empty() && !l.starts_with("```") && !table::is_rule(l)
+    };
+    text.lines().filter(written).count()
+}
+
+/// The session's message as card lines `room` wide, with light markdown: its marks dropped
+/// ([`todo::plain`]), list items kept with their marks and wrapped under themselves, tables in
+/// columns, code as it is without its fences, one blank line between paragraphs, and its links as
+/// links.
 fn message_lines(out: &mut CardLines, text: &str, room: usize, linker: Linker) {
     let start = out.len();
-    let mut blank = false;
-    for raw in text.lines() {
-        let line = raw.replace("**", "");
-        let trimmed = line.trim_end();
-        if trimmed.trim_start().starts_with("```") {
+    let (mut blank, mut code) = (false, false);
+    let all: Vec<&str> = text.lines().collect();
+    let mut n = 0;
+    while let Some(line) = all.get(n).map(|l| l.trim_end()) {
+        n += 1;
+        if line.trim_start().starts_with("```") {
+            code = !code;
             continue;
         }
-        if trimmed.trim().is_empty() {
+        if line.trim().is_empty() {
             blank = out.len() > start;
             continue;
         }
@@ -4345,17 +4396,47 @@ fn message_lines(out: &mut CardLines, text: &str, room: usize, linker: Linker) {
             out.push(Line::raw(""));
             blank = false;
         }
-        let indent = trimmed.chars().take_while(|c| *c == ' ').count().min(8);
-        let body = trimmed.trim_start();
-        let body = body.trim_start_matches('#').trim_start();
+        let (rows, of) = match code {
+            true => (Vec::new(), 0),
+            false => table::rows(&all[n - 1..]),
+        };
+        if let Some(columns) = table::columns(&rows, room) {
+            // Only one with a rule has a head.
+            let head = of > 1 && table::is_rule(all[n]);
+            for (k, row) in rows.iter().enumerate() {
+                let (first, last) = table::lined(row, &columns);
+                let style = match k == 0 && head {
+                    true => Style::new().fg(GREY),
+                    false => Style::new(),
+                };
+                let next = vec![Span::raw(" ".repeat(1 + first.width()))];
+                let left = room.saturating_sub(first.width()).max(8);
+                let first = vec![Span::raw(" "), Span::styled(first, style)];
+                out.wrapped(first, next, &last, linker, left, None, style);
+            }
+            n += of - 1;
+            continue;
+        }
+        let indent = line.chars().take_while(|c| *c == ' ').count().min(8);
+        let body = line.trim_start();
         // The list mark, kept, and the room it takes for the lines under it.
-        let mark = list_mark(body);
+        let mark = if code { 0 } else { list_mark(body) };
         let (head, rest) = body.split_at(mark);
+        let rest = match (code, table::cells(rest)) {
+            (true, _) => rest.to_owned(),
+            // One with no room for its columns.
+            (_, Some(_)) if table::is_rule(rest) => continue,
+            (_, Some(row)) => {
+                let row: Vec<String> = row.iter().map(|c| todo::plain(c)).collect();
+                row.join(" · ")
+            }
+            _ => todo::plain(rest),
+        };
         let hang = indent + head.chars().count();
         out.wrapped(
             vec![Span::raw(format!(" {}{head}", " ".repeat(indent)))],
             vec![Span::raw(format!(" {}", " ".repeat(hang)))],
-            rest,
+            &rest,
             linker,
             room.saturating_sub(hang).max(8),
             None,
@@ -4387,6 +4468,11 @@ fn risk_tag(i: &AItem) -> Option<(String, bool)> {
         return None;
     }
     let kind = i.reason.trim().strip_prefix("hard limit: ").unwrap_or("");
+    // A job is the owner's to do: that says it already, and that it is done does nothing.
+    let job = i.brief.as_deref().is_some_and(|b| b.job == Some(true));
+    if job && (kind.is_empty() || kind.starts_with("physical step")) {
+        return None;
+    }
     let named = [
         ("destructive", "deletes data"),
         ("money", "spends money"),

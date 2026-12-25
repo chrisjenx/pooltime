@@ -258,6 +258,8 @@ pub(super) struct Fill {
     pub aside: Vec<String>,
     /// Its job has a tab of its own ([`Tab::Job`]).
     pub job: bool,
+    /// Its decision is no longer open: it is only read.
+    pub past: bool,
 }
 
 impl Fill {
@@ -273,6 +275,7 @@ impl Fill {
             changed: false,
             aside: Vec::new(),
             job: false,
+            past: false,
         };
         f.tab = match f.unanswered() {
             Some(n) => Tab::Question(n),
@@ -588,10 +591,15 @@ impl App {
     /// The questions of decision `i`, when it is drawn and answered as a dialog. A job that was put
     /// off is only asked whether it is done.
     pub(super) fn dialog_of(&self, i: &AItem) -> Vec<DialogQuestion> {
-        let st = &self.assistant;
-        if !self.dialog_open(i) {
-            return Vec::new();
+        match self.dialog_open(i) {
+            true => self.dialog_questions(i),
+            false => Vec::new(),
         }
+    }
+
+    /// The questions of `i`, open or not.
+    fn dialog_questions(&self, i: &AItem) -> Vec<DialogQuestion> {
+        let st = &self.assistant;
         let mut all = match i.brief.as_deref() {
             Some(b) if !b.dialog.is_empty() => b.dialog.clone(),
             _ if self.dialog_makes(i) => {
@@ -721,6 +729,40 @@ impl App {
             f.tab = Tab::Question(0);
         }
         Some(f)
+    }
+
+    /// The dialog of a decision that is no longer open, to read: what was given to it, where that came
+    /// back, and else as it was asked.
+    pub(super) fn dialog_past(&self, i: &AItem) -> Option<Fill> {
+        let st = &self.assistant;
+        let back = st.returned.get(&i.id);
+        let sent = SENT_KINDS.contains(&i.kind.as_str());
+        if i.id <= 0 || self.dialog_open(i) || st.taken(i.id) || sent {
+            return None;
+        }
+        // What was taken up may be other words by now.
+        let given = back.filter(|_| st.waiting(i.id).is_some());
+        let mut f = match given.and_then(|r| r.words.fill.as_deref()) {
+            Some(f) => f.clone(),
+            None => {
+                let all = self.dialog_questions(i);
+                let of = all.iter().map(Slot::of).collect();
+                Fill {
+                    of,
+                    ..Fill::open(i, &[], false)
+                }
+            }
+        };
+        f.job = false;
+        f.past = true;
+        f.tab = Tab::Question(0);
+        (!f.of.is_empty()).then_some(f)
+    }
+
+    /// The decision under the cursor, where it is no longer open and has a dialog to read.
+    pub(super) fn past_here(&self) -> Option<AItem> {
+        let i = self.page_item(self.assistant.here()?)?;
+        self.dialog_past(&i).is_some().then_some(i)
     }
 
     /// The open decision with its dialog.

@@ -2,6 +2,8 @@
 //! the passages they stand in, as written. Only the steps have a mark: what is around them is dimmed,
 //! and whatever is not here is said.
 
+use std::ops::Range;
+
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -12,7 +14,7 @@ use super::super::rich::{CardLines, CardLink, Linker};
 use super::super::todo::{
     besides, is_step, plain, put, read, said_in, stands, undashed, Piece, Says, PLACES,
 };
-use super::super::{one_line, wrap, AItem, App};
+use super::super::{message_len, one_line, table, wrap, AItem, App};
 use super::{Fill, Tab};
 use crate::fleet::proto::{ItemBrief, TodoLine, TodoPassage, TodoStep};
 use crate::fleet::view::model::pad;
@@ -62,33 +64,51 @@ fn from_where(b: &ItemBrief) -> String {
     }
 }
 
-/// The cells of a table's row.
+/// The cells of a table's row, as they are read.
 fn cells(l: &TodoLine) -> Option<Vec<String>> {
-    let row = l.text.trim().strip_prefix('|')?.strip_suffix('|')?;
-    let row = row.replace("\\|", "\u{0}");
-    let cell = |c: &str| read(l, &c.replace('\u{0}', "|"));
-    (!l.code).then(|| row.split('|').map(cell).collect())
+    let row = table::cells(&l.text).filter(|_| !l.code)?;
+    Some(row.iter().map(|c| read(l, c)).collect())
 }
 
-/// How wide each column of these rows but the last is; none where they have no room beside it.
-fn columns(rows: &[Vec<String>], text_w: usize) -> Option<Vec<usize>> {
-    let n = rows.first()?.len();
-    let wide = |c: usize| {
-        rows.iter()
-            .filter_map(|r| r.get(c))
-            .map(|t| t.width())
-            .max()
-    };
-    let of: Vec<usize> = (0..n.saturating_sub(1)).filter_map(wide).collect();
-    let fits = of.iter().map(|w| w + 2).sum::<usize>() * 2 <= text_w;
-    (n > 1 && fits && rows.iter().all(|r| r.len() == n)).then_some(of)
-}
-
-/// The cells of `row` but the last, in their columns; and the last.
-fn lined(row: &[String], columns: &[usize]) -> (String, String) {
-    let first = row.iter().zip(columns);
-    let first = first.map(|(t, w)| pad(t, t.width().max(*w) + 2));
-    (first.collect(), row.last().cloned().unwrap_or_default())
+/// The passage of `b` that stands in the message `text` that asks, where the card has it: which it is,
+/// where in the text, and all of its lines there, also those it has no room for.
+pub(super) fn in_message(b: &ItemBrief, text: &str) -> Option<(usize, Range<usize>, TodoPassage)> {
+    let own = |p: &TodoPassage| p.link.is_none() && p.at.is_none();
+    let (k, p) = b.passages.iter().enumerate().find(|(_, p)| own(p))?;
+    let first = p.lines.first().filter(|l| !l.text.is_empty())?;
+    // The same words may be there more than once.
+    let from = text.match_indices(first.text.as_str());
+    from.map(|(at, _)| at).find_map(|from| {
+        let (mut at, mut n) = (from, first.n);
+        let mut lines: Vec<TodoLine> = Vec::new();
+        for l in &p.lines {
+            let next = at + text[at..].find(l.text.as_str())?;
+            let between = text[at..next].lines().map(str::trim);
+            let blank = |t: &&str| !t.is_empty() && !table::is_rule(t) && !t.starts_with("```");
+            let between: Vec<&str> = between.filter(blank).collect();
+            // What it says it leaves out, and nothing else.
+            if !between.is_empty() && l.n <= n {
+                return None;
+            }
+            lines.extend(between.into_iter().map(|t| TodoLine {
+                text: t.to_owned(),
+                ..TodoLine::default()
+            }));
+            lines.push(l.clone());
+            (at, n) = (next + l.text.len(), l.n + 1);
+        }
+        for (n, l) in (1..).zip(&mut lines) {
+            l.n = n;
+        }
+        let of = lines.len() as u32;
+        let p = TodoPassage {
+            of,
+            rest: 0,
+            lines,
+            ..p.clone()
+        };
+        Some((k, from..at, p))
+    })
 }
 
 /// What the page has of the passages, but the steps: each line with the number of its step.
@@ -183,7 +203,19 @@ impl App {
         let from = out.len();
         let what = b.job_what.as_deref().unwrap_or(title);
         let mut what = one_line(what).trim_end_matches('.').to_owned();
-        what.push_str(&from_where(b));
+        // The card has the message above, with the steps that stand in it.
+        let above = self.steps_above(i).filter(|_| fr.full);
+        let is_above = |n: usize| {
+            above
+                .as_ref()
+                .is_some_and(|p| p.lines.iter().any(|l| l.step == Some(n as u32)))
+        };
+        what.push_str(
+            &match !b.todo.is_empty() && (0..b.todo.len()).all(is_above) {
+                true => ", as marked above".to_owned(),
+                false => from_where(b),
+            },
+        );
         let urls = self.look_urls(i);
         let looked = self.assistant.looked.get(&i.id);
         let mut key = self.look_key(i, looked, &urls, text_w);
@@ -219,7 +251,8 @@ impl App {
             return;
         }
         let mut lead = None;
-        for p in &b.passages {
+        let own = |p: &&TodoPassage| above.is_some() && p.link.is_none() && p.at.is_none();
+        for p in b.passages.iter().filter(|p| !own(p)) {
             // One alone is named in the row above.
             if b.passages.len() > 1 || b.todo.is_empty() {
                 let mut piece = Piece::say("", grey);
@@ -228,7 +261,7 @@ impl App {
                 piece.link.clone_from(&p.link);
                 put(out, vec![piece], |_| blank(), self.opens(i), fr);
             }
-            let first = passage(out, p, &b.todo, linker, fr);
+            let first = passage(out, p, &b.todo, linker, (fr.text, fr.edge));
             lead = lead.or(first);
         }
         // A step that stands in none of them.
@@ -237,11 +270,14 @@ impl App {
             all.any(|l| l.step == Some(n as u32))
         };
         job_steps(out, b, |n| !stands(n), linker, fr);
-        out.start = match (lead, out.steps.first()) {
-            (Some(lead), Some(step)) if step - from > NEAR => Some(lead),
-            (_, Some(_)) => Some(from),
-            _ => None,
-        };
+        if above.is_none() {
+            opens_at(out, from, lead);
+        }
+    }
+
+    /// The passage of the job of `i` that the card shows in the message that asks.
+    fn steps_above(&self, i: &AItem) -> Option<TodoPassage> {
+        Some(in_message(job_of(i)?, &i.asked.as_deref()?.text)?.2)
     }
 
     /// Where a link of the job of `i` opens.
@@ -269,10 +305,22 @@ impl App {
             false => Says::Steps,
         };
         // What stands further from the steps may still be about them, so it counts.
-        let of = b.passages.iter().map(|p| (p.of + p.rest) as usize);
-        let of: usize = of.sum();
-        let has: usize = b.passages.iter().map(|p| p.lines.len()).sum();
-        let hidden = (!fr.full && of > around(b, fr.fit.table).has).then(|| {
+        let all = |p: &TodoPassage| (p.of + p.rest) as usize;
+        let of: usize = b.passages.iter().map(all).sum();
+        let more = of > around(b, fr.fit.table).has;
+        // The message that asks is on the card whole, and counted as it is above.
+        let text = i.asked.as_deref().map_or("", |a| a.text.as_str());
+        let own = in_message(b, text).map(|(k, ..)| k);
+        let counts = b
+            .passages
+            .iter()
+            .enumerate()
+            .map(|(k, p)| match own == Some(k) {
+                true => (message_len(text), message_len(text)),
+                false => (p.lines.len(), all(p)),
+            });
+        let (has, of) = counts.fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+        let hidden = (!fr.full && more).then(|| {
             let lines = match of > has {
                 true => format!("{has} of {of} lines"),
                 false => format!("all {of} lines"),
@@ -293,6 +341,15 @@ impl App {
         let pieces = besides(&says, Some(b), hidden, few);
         put(out, pieces, lead, self.opens(i), fr);
     }
+}
+
+/// The card opens at `from`, or on what leads the steps in where they are far below it.
+pub(super) fn opens_at(out: &mut CardLines, from: usize, lead: Option<usize>) {
+    out.start = match (lead, out.steps.first()) {
+        (Some(lead), Some(step)) if step - from > NEAR => Some(lead),
+        (_, Some(_)) => Some(from),
+        _ => None,
+    };
 }
 
 /// The steps of `b` that `shows`, under what leads them in, names and values in two columns.
@@ -320,7 +377,7 @@ fn job_steps(
         let beside = |out: &mut CardLines, lines: &[(usize, &TodoLine)], bare: bool| {
             for (_, l) in lines.iter().filter(|(k, _)| *k == n && !fr.full) {
                 let text = match cells(l) {
-                    Some(row) if row.len() > 1 => lined(&row, &vec![col - 2; row.len() - 1]),
+                    Some(row) if row.len() > 1 => table::lined(&row, &vec![col - 2; row.len() - 1]),
                     Some(row) => (String::new(), row.concat()),
                     // Only a step looks like one.
                     None if bare => (String::new(), read(l, undashed(&l.text))),
@@ -391,22 +448,22 @@ fn job_steps(
     }
 }
 
-/// The passage `p` as written: its steps marked, the rest dimmed, and what is left out of it told. The
+/// The passage `p` as written, from the column `text`: its steps marked, the rest dimmed, and what is left out of it told. The
 /// first line of what leads the steps in.
-fn passage(
+pub(super) fn passage(
     out: &mut CardLines,
     p: &TodoPassage,
     steps: &[TodoStep],
     linker: Linker,
-    fr: &Frame,
+    (from, edge): (usize, usize),
 ) -> Option<usize> {
     let open = |l: &TodoLine| {
         let step = l.step.and_then(|n| steps.get(n as usize));
         step.is_some_and(|s| s.open)
     };
     let grey = Style::new().fg(GREY);
-    let text_w = fr.edge.saturating_sub(fr.text + STEP.width()).max(8);
-    let blank = || " ".repeat(fr.text + STEP.width());
+    let text_w = edge.saturating_sub(from + STEP.width()).max(8);
+    let blank = || " ".repeat(from + STEP.width());
     let plural = |n: u32| if n == 1 { "" } else { "s" };
     let left = |out: &mut CardLines, n: u32| {
         if n > 0 {
@@ -422,19 +479,19 @@ fn passage(
         left(out, l.n.saturating_sub(at + 1));
         // The rows of one table together.
         let rows: Vec<Vec<String>> = p.lines[n..].iter().map_while(cells).collect();
-        if let Some(columns) = columns(&rows, text_w) {
+        if let Some(columns) = table::columns(&rows, text_w) {
             for (l, row) in p.lines[n..].iter().zip(&rows) {
                 if l.n > at + 1 && at >= p.lines[n].n {
                     left(out, l.n - at - 1);
                 }
                 at = l.n;
-                let (first, last) = lined(row, &columns);
+                let (first, last) = table::lined(row, &columns);
                 line(
                     out,
                     (l, open(l)),
                     (first, last),
                     linker,
-                    (text_w, fr.text),
+                    (text_w, from),
                     &mut lead,
                 );
             }
@@ -457,7 +514,7 @@ fn passage(
             (l, open(l)),
             (String::new(), text),
             linker,
-            (text_w, fr.text),
+            (text_w, from),
             &mut lead,
         );
     }

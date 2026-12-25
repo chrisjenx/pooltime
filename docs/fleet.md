@@ -2883,7 +2883,7 @@ only a guess (`· 2 guesses`, never counted as ready; several questions of which
 as one, and their own line says `2 questions · 1 ready`), how many need nothing (`· 1 to leave`, not counted as decisions), how many wait for a session that was [asked first](#asking-the-session-first) (`· 1 asked`, neither), how many open pull requests fail their checks (`1 PR failing`, in red; drafts don't count), what is to check, its sessions, its level (with the care when it isn't `normal`, and "move to autopilot?" when
 the figures argue for it) and the longest wait. A project with one decision names its always-ask risk
 in red instead ("deletes data", "spends money", "goes public", "contacts someone", "physical step",
-"secrets", "risky deploy"). Under "Nothing needs you" are the rest, with what they are doing. Under
+"secrets", "risky deploy"; a [job](#the-question-dialog) that is only physical has none). Under "Nothing needs you" are the rest, with what they are doing. Under
 the cursor's project are its first three decisions, one to a line, each with what the assistant would
 say to it (in amber `your words, not sent` where an answer of yours waits), and how many more there are. On a
 screen of under 30 rows it is one line: the first
@@ -3026,7 +3026,7 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
 - **An answer goes only as the last screen showed it.** Every key that sends one (`enter`, `y` at `Send anyway?`) passes
   the same check: the question, what is picked, your words, note and images, and the row that says what lasts were all on
   the last screen drawn. Else nothing goes, what was missing comes in sight, and it says `look again`. A window too small
-  for all of it says so.
+  for all of it says so while it is.
 - When the session's message, the question, an option or what it says, their order, the pick, or whether an answer lasts
   changed since the decision was in front of you, the first `enter` says `what it asks changed: look again` and sends
   nothing. Another reason for a pick is no change.
@@ -3037,7 +3037,8 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
 - **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
   `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
   words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its
-  dialog again when it is asked again.
+  dialog again when it is asked again. Such a decision still has what it asked and its options, without numbers, with
+  `✔` at what you gave.
 - **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You unticked 1 and added 3.`).
 - **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
   question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every answer with why,
@@ -3063,6 +3064,9 @@ and `not settled` for what is still open.
   the last, which may turn them around. `→ 13 of 19 lines as written`: the card has that much of the text, its other
   lines dimmed, and says what is left out (`… 2 lines left out here`, `+6 lines around this, not shown`). There an
   unsettled step says `not settled` before its own words.
+- Steps that stand in the message that asks are marked in it on the card, and `Your job` says `as marked above`. Lines are
+  counted as written, without blank ones, the marks around code and the rule under a table's head.
+- A job says `a job for you`; that a step is physical is no other mark on it.
 - What it asks stays above the job, one line at least, unless fewer than three steps would fit under it. The table's head
   goes first.
 - `Also see` names the other places that may have steps, as in the `To do` row of [the card](#the-item-card).
@@ -3551,14 +3555,14 @@ several answers to pick, or assistant answers that aren't among the options list
 questions and options with `·` above it, and the numbers pick the assistant's answers.
 
 Below a thin `── more` line: **The session said**, the session's latest message in full (wrapped,
-with bold marks dropped and lists and paragraphs kept), read from its machine when the card opens
+with bold marks dropped, lists and paragraphs kept and tables in columns), read from its machine when the card opens
 (or, when that can't be read, the line the item is about from its transcript; left out when it is
 short and the brief quoted all of it); **Recent**, the last lines of the session's conversation
 (`you`, `session`, `assistant` for what the assistant sent, `pooltime` for its other notes, `message` for
 one from another session or agent, `task` for news of a background task; what else Claude Code puts
 in is left out; Claude Code's own record of who typed a message decides, so words you typed stay yours
 whatever they quote, and your `!` and `/` commands are shown as you typed them), the line it is about marked with an
-amber `▸` (when the transcript can't be read, the assistant's activity for the session instead,
+amber `?` (when the transcript can't be read, the assistant's activity for the session instead,
 titled "Assistant activity"); and **Notes** in grey, a sentence to a line under a label each: `Here`,
 why it is listed ("The session stopped with a pull request still open. I found no question for you."); the
 assistant's own reason when the why-line didn't say it, as `Yours`; `How sure` it was and what that rests on; and at `watch`, `Level`: "At watch I

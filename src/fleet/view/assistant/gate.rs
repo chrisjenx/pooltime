@@ -12,6 +12,9 @@ use super::page::{page_frame, page_width};
 use super::{AItem, App};
 use crate::fleet::dialog::DialogAnswer;
 
+/// Said when nothing more of it can come in sight.
+const TOO_SMALL: &str = "the window is too small to show it all: not sent";
+
 /// What sending now does.
 #[derive(Clone, Debug, PartialEq)]
 struct Goes {
@@ -133,6 +136,15 @@ impl App {
         must.all(|(from, end)| stand(&block.lines[from..end], &rows))
     }
 
+    /// A frame was drawn: with all of it in sight the window is no longer too small.
+    pub(in crate::fleet::view) fn assistant_fits(&mut self) {
+        let frame = self.assistant.frame.borrow();
+        if frame.as_ref().is_none_or(|f| f.whole) {
+            drop(frame);
+            self.status.take_if(|s| s.text == TOO_SMALL);
+        }
+    }
+
     /// Whether what is about to go is what the last frame showed, all of it. If not it comes in
     /// sight, and that is said.
     pub(super) fn gate(&mut self, now: Instant) -> bool {
@@ -155,9 +167,7 @@ impl App {
         let was = at(self);
         self.part_seen();
         let (text, bad) = match seen {
-            Some(_) if at(self) == was => {
-                ("the window is too small to show it all: not sent", true)
-            }
+            Some(_) if at(self) == was => (TOO_SMALL, true),
             Some(_) => ("not all of it was on screen: look again", false),
             None => ("it was not on screen like this yet: look again", false),
         };
