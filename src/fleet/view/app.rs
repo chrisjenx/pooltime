@@ -497,6 +497,8 @@ pub struct App {
     pub(super) pending: Pending,
     /// The flags the owner dismissed, until the fleet lists them no more ([`super::flags`]).
     pub(super) dismissals: Vec<super::flags::Dismissal>,
+    /// The dismissals the server has not answered, or refused.
+    pub(super) dismissing: Vec<super::flags::Dismissing>,
     /// This machine's name in the fleet, from its own agent config: never taken from a report.
     agent_machine: Option<String>,
     armed: Option<(Vec<String>, Instant)>,
@@ -576,6 +578,7 @@ impl App {
             selected_job: None,
             pending: Pending::default(),
             dismissals: Vec::new(),
+            dismissing: Vec::new(),
             agent_machine,
             armed: None,
             esc_armed: None,

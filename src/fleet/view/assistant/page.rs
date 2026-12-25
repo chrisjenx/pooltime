@@ -110,7 +110,7 @@ struct Todo {
     sent: Option<u64>,
 }
 
-/// What a key that answers says on a to-do.
+/// What a key that answers says on a to-do that is open.
 const NO_ANSWER: &str = "nothing to answer here: x dismisses it";
 
 impl Page {
@@ -570,6 +570,12 @@ impl App {
             Some(Sel::Todo(n)) => p.todo(n),
             _ => None,
         }
+    }
+
+    /// Whether that is one not dismissed yet.
+    fn todo_here_open(&self) -> bool {
+        let here = self.todo_here();
+        here.is_some_and(|t| self.todos_open().any(|o| o.n == t.n))
     }
 
     /// Whether the page (not a card over it) shows the to-do `flag` makes.
@@ -1244,7 +1250,7 @@ impl App {
             Some(Stand::Answered(a)) if a.way == Way::Sending => "the answer is on its way",
             Some(Stand::Answered(_)) => "answered: space says more",
             Some(_) => "this one is no longer open",
-            None if self.todo_here().is_some() && self.page_can_write() => NO_ANSWER,
+            None if self.todo_here_open() && self.page_can_write() => NO_ANSWER,
             None if self.assistant.here().is_some() => "u takes the words back first",
             None => "pick a decision first",
         }
@@ -1333,7 +1339,7 @@ impl App {
     /// `tab`, on the page and on the card: take up answers that came back, else agree with what the
     /// open decision recommends. Never sends.
     pub(super) fn page_agree(&mut self, now: Instant) -> Action {
-        if self.todo_here().is_some() {
+        if self.todo_here_open() {
             self.set_status(NO_ANSWER, false, now);
             return Action::None;
         }
@@ -1452,7 +1458,7 @@ impl App {
 
     /// `enter` with nothing given: the next project where this one is done, else what does give.
     fn page_nothing(&mut self, now: Instant) {
-        if self.todo_here().is_some() {
+        if self.todo_here_open() {
             self.set_status(NO_ANSWER, false, now);
             return;
         }
@@ -1622,9 +1628,8 @@ impl App {
         let holding = self.assistant_holding() || self.todo_held().is_some();
         // With something given `enter` is about that.
         let does = self.enter_does();
-        let todo = self.todo_here();
         let next = self.page_next();
-        let next = next.filter(|_| does == Enter::Empty && todo.is_none());
+        let next = next.filter(|_| does == Enter::Empty && !self.todo_here_open());
         if let Some(n) = &next {
             add(n, 0);
         }
@@ -1693,7 +1698,7 @@ impl App {
                 }
             }
             Some(Sel::Session(_) | Sel::Todo(_)) => {
-                if todo.is_some_and(|t| self.todos_open().any(|o| o.n == t.n)) {
+                if self.todo_here_open() {
                     add("x dismiss", 0);
                 }
                 match st.here().filter(|_| st.reply().is_some()) {

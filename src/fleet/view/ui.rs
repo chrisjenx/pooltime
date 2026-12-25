@@ -52,6 +52,8 @@ const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
 const DISMISS: &str = "opt+d to dismiss";
 const TAKE_BACK: &str = "opt+d to take it back";
+/// What a flag dismissed a moment ago says, on its row or in the status line.
+pub(super) const DISMISSED: &str = "dismissed · opt+d to take it back";
 const SUGGESTIONS_SHOWN: usize = 12;
 /// Narrowest the name column gets; it widens to the longest name shown, up to half the width.
 const SUGGESTION_LABEL: usize = 16;
@@ -217,7 +219,7 @@ fn flag_text(app: &App, s: &FleetSession, width: usize) -> Option<(String, Style
     use super::model::{fit_what, needs_input, plain, row_group, still_working, STILL_WORKING};
     let flag = s.info.needs_you.as_ref()?;
     if app.dismissed(s).is_some() {
-        return Some((format!("dismissed · {TAKE_BACK}"), grey()));
+        return Some((DISMISSED.to_owned(), grey()));
     }
     let said = app.mode == ViewMode::State && row_group(s) == Group::NeedsInput;
     let (lead, style) = if said {

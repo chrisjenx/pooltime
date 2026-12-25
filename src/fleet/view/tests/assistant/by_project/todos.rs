@@ -336,6 +336,28 @@ fn x_dismisses_a_to_do_and_u_takes_it_back() {
 }
 
 #[test]
+fn enter_on_a_dismissed_to_do_goes_to_the_next_project() {
+    let mut a = only(&[("device tests", flag("Plug in your iPhone", HOUR))]);
+    let mut other = ask(2, "two", "B?");
+    other["project"] = json!("acme/trip-planner");
+    load(&mut a, overview(vec![other], vec![], vec![]), vec![]);
+    let mut a = paged(a);
+    at(&mut a, "Plug in your iPhone");
+    let next = "enter next project: acme/trip-planner";
+    assert!(!footer(&a).contains(next), "{}", footer(&a));
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(said(&a), NOTHING);
+    ch(&mut a, 'x');
+    a.status = None;
+    assert!(footer(&a).starts_with(next), "{}", footer(&a));
+    later(&mut a, KeyCode::Tab);
+    assert_ne!(said(&a), NOTHING);
+    later(&mut a, KeyCode::Enter);
+    row_with(&lines_of(&a, 120, 40), " acme/trip-planner · 1 decision");
+    assert_eq!(sent(&a.held_due(Instant::now(), false)), ["device tests"]);
+}
+
+#[test]
 fn u_takes_back_the_newest_of_answers_and_to_dos() {
     let mut a = paged(shop());
     let t = Instant::now() + Duration::from_secs(1);

@@ -45,7 +45,8 @@ fn fit(text: &str, max: usize) -> String {
 impl App {
     /// Where the project `key` stands, when that was written and is not too old to say. The
     /// server says when something changed; what the owner answered here, a decision filed since
-    /// or a flag raised since does too. With nothing left to decide, what is stale says less than the facts.
+    /// or a flag raised since does too. With nothing left to decide, what is stale says less than
+    /// the facts.
     pub(super) fn standing_of(&self, key: &Key, h: &Has, now_ms: u64) -> Option<Standing> {
         let row = h.row?;
         let overall = plain(row.overall.as_deref()?);

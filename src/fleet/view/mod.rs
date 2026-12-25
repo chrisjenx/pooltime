@@ -80,6 +80,13 @@ enum Msg {
         session_id: String,
         text: String,
     },
+    /// The server has the dismissal of this session's flag that began at `since`; `error` says
+    /// why it was refused.
+    Dismissed {
+        session_id: String,
+        since: Option<u64>,
+        error: Option<String>,
+    },
     Done {
         text: String,
         error: bool,
@@ -440,6 +447,7 @@ fn ui_loop(
         .map(|s| send_place(&rt, &client, &tx, s))
         .collect();
     sends.append(&mut answers);
+    app.flags_quit();
     for a in app.held_due(now, true) {
         sends.extend(send_answer(&rt, &client, &tx, a));
     }
@@ -456,7 +464,7 @@ fn ui_loop(
     drain(&mut app, &mut places, &rx, now);
     let end = End {
         place: app.place.clone(),
-        unsent: app.assistant_unsent(),
+        unsent: [app.assistant_unsent(), app.flags_unsent()].concat(),
         seen: app.assistant.seen.then(now_ms),
     };
     (end, res)
@@ -930,7 +938,7 @@ fn refuse_offline(action: Action) -> Result<Action, String> {
 }
 
 /// How the view ended: where new sessions go, when the assistant was last looked at, and a line
-/// for each answer of the owner's that the server did not confirm.
+/// for each answer and dismissal of the owner's that the server did not confirm.
 struct End {
     place: Option<String>,
     seen: Option<u64>,
@@ -985,8 +993,17 @@ fn send_answer(
         Action::DismissFlag(s) => {
             let id = s.info.session_id.clone();
             let since = s.info.needs_you.as_ref().map(|f| f.since);
-            spawn_change(rt, &tx, s, "dismiss", None, async move {
-                c.dismiss_flag(&id, since).await
+            rt.spawn(async move {
+                let error = match c.dismiss_flag(&id, since).await {
+                    Ok((_, r)) if r.ok => None,
+                    Ok((m, r)) => Some(r.error.unwrap_or_else(|| format!("{m} refused it"))),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                let _ = tx.send(Msg::Dismissed {
+                    session_id: id,
+                    since,
+                    error,
+                });
             })
         }
         _ => return None,
@@ -1367,6 +1384,11 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 app.change_failed(&session_id);
                 app.set_status(text, true, now);
             }
+            Msg::Dismissed {
+                session_id,
+                since,
+                error,
+            } => app.dismiss_answered(&session_id, since, error, now),
             Msg::Done { text, error, open } => {
                 app.set_status(text, error, now);
                 match open {

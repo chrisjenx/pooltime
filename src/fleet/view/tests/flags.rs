@@ -315,6 +315,18 @@ fn colours(a: &App, name: &str, text: &str) -> (Color, Color) {
     (buf[(x, y)].fg, buf[(2, y)].fg)
 }
 
+fn packing() -> Moving {
+    Moving {
+        move_id: "m0123456789abcdef".into(),
+        to: "mini-2".into(),
+        from: "mini-1".into(),
+        step: crate::fleet::proto::MoveStep::Packing,
+        detail: None,
+        error: None,
+        started_at: "2026-01-01T00:00:00Z".into(),
+    }
+}
+
 fn dismissed_ids(actions: &[Action]) -> Vec<String> {
     let id = |a: &Action| match a {
         Action::DismissFlag(s) => s.info.session_id.clone(),
@@ -578,15 +590,7 @@ fn a_row_that_is_offline_moving_or_armed_says_what_it_did() {
     };
     let off = |s: &mut FleetSession| s.offline_since = Some(NOW - HOUR);
     let moving = |s: &mut FleetSession| {
-        s.info.moving = Some(Moving {
-            move_id: "m0123456789abcdef".into(),
-            to: "mini-2".into(),
-            from: "mini-1".into(),
-            step: crate::fleet::proto::MoveStep::Packing,
-            detail: None,
-            error: None,
-            started_at: "2026-01-01T00:00:00Z".into(),
-        });
+        s.info.moving = Some(packing());
     };
     assert_eq!(text(&off, true), text(&off, false));
     assert!(text(&moving, true).starts_with("moving → mini-2 · packing"));
@@ -810,6 +814,109 @@ fn a_flag_that_went_or_changed_meanwhile_is_not_dismissed() {
         i.needs_you.as_mut().unwrap().blocked = true;
     });
     assert_eq!(a.held_due(now + secs(9), false).len(), 1);
+}
+
+#[test]
+fn a_dismissal_outlasts_a_snapshot_without_its_session() {
+    let mut a = flagged_app();
+    let now = Instant::now();
+    let (all, id) = (a.snap.clone(), sid(&a, "device tests"));
+    let mut without = all.clone();
+    without.sessions.retain(|s| s.info.session_id != id);
+    opt_d(&mut a, now);
+    a.set_snapshot(without.clone());
+    assert_eq!(
+        a.held_due(now + secs(6), false),
+        [],
+        "nothing to send it to"
+    );
+    a.set_snapshot(all.clone());
+    assert!(row(&a, "device tests", 120).contains("dismissed"));
+    assert_eq!(dismissed_ids(&a.held_due(now + secs(7), false)), [id]);
+    assert_eq!(a.held_due(now + secs(8), false), [], "once");
+    // Given up 30 s after it was due.
+    let mut a = flagged_app();
+    opt_d(&mut a, now);
+    a.set_snapshot(without);
+    assert_eq!(a.held_due(now + secs(34), false), []);
+    assert_eq!(a.dismissals.len(), 1);
+    assert_eq!(a.held_due(now + secs(35), false), []);
+    a.set_snapshot(all);
+    assert!(row(&a, "device tests", 120).contains(PHONE));
+    assert_eq!(a.held_due(now + secs(36), true), []);
+}
+
+#[test]
+fn dismissing_a_row_with_text_of_its_own_is_said_below() {
+    const NOTE: &str = "dismissed · opt+d to take it back";
+    let said = |a: &App, now| a.status_now(now).map(|s| s.text.clone());
+    let now = Instant::now();
+    for offline in [true, false] {
+        let mut a = flagged_app();
+        let mut snap = a.snap.clone();
+        let s = snap.sessions.iter_mut();
+        let s = s.into_iter().find(|s| s.info.name == "device tests");
+        let s = s.unwrap();
+        if offline {
+            s.offline_since = Some(NOW - HOUR);
+        } else {
+            s.info.moving = Some(packing());
+        }
+        a.set_snapshot(snap);
+        on(&mut a, "device tests");
+        opt_d(&mut a, now);
+        assert!(!row(&a, "device tests", 120).contains("dismissed"));
+        assert_eq!(said(&a, now).as_deref(), Some(NOTE), "offline: {offline}");
+        assert!(screen(&a, 120, 60).contains(NOTE));
+        opt_d(&mut a, now);
+        assert_eq!(said(&a, now), None, "taken back");
+        opt_d(&mut a, now);
+        assert_eq!(a.held_due(now + secs(5), false).len(), 1);
+        assert_eq!(said(&a, now + secs(5)), None, "too late for that");
+    }
+    // Elsewhere the row says it.
+    let mut a = flagged_app();
+    opt_d(&mut a, now);
+    assert_eq!(said(&a, now), None);
+}
+
+#[test]
+fn a_dismissal_the_server_did_not_take_is_said_after_quitting() {
+    let mut a = flagged_app();
+    let now = Instant::now();
+    let since = |a: &App, name: &str| {
+        let s = a.snap.sessions.iter().find(|s| s.info.name == name);
+        s.unwrap().info.needs_you.as_ref().map(|f| f.since)
+    };
+    let of = |a: &App, name: &str| (sid(a, name), since(a, name));
+    let names = ["device tests", "mock review", "push setup"];
+    let [phone, mock, key] = names.map(|n| of(&a, n));
+    // Refused while the view was up: its status line said so.
+    opt_d(&mut a, now);
+    a.held_due(now + secs(5), false);
+    a.dismiss_answered(&phone.0, phone.1, Some("no room".into()), now);
+    let status = a.status_now(now).unwrap();
+    assert_eq!(status.text, "could not dismiss: no room");
+    assert!(status.error);
+    assert_eq!(group(&a, "device tests"), "Needs input");
+    a.flags_quit();
+    for name in names {
+        on(&mut a, name);
+        opt_d(&mut a, now);
+    }
+    assert_eq!(a.held_due(now, true).len(), 3);
+    a.dismiss_answered(&phone.0, phone.1, Some("the disk is full".into()), now);
+    a.dismiss_answered(&key.0, key.1, None, now);
+    // Whatever the list shows by then.
+    let mut snap = a.snap.clone();
+    snap.sessions.retain(|s| s.info.session_id != mock.0);
+    a.set_snapshot(snap);
+    let want = [
+        "pooltime: could not dismiss \"Plug in your iPhone\" of device tests: the disk is full",
+        "pooltime: could not dismiss \"Send feedback on the cart mock\" of mock review: no answer \
+         from the fleet server",
+    ];
+    assert_eq!(a.flags_unsent(), want);
 }
 
 #[test]

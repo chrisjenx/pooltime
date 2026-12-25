@@ -13009,12 +13009,13 @@ mod assistant_settings {
         let now = Instant::now();
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), now);
         let action = app.held_due(now, true).pop().unwrap();
-        assert!(dismiss(&s, action.clone()).await.is_none(), "silent");
+        let taken = |m| matches!(m, Some(super::super::Msg::Dismissed { error: None, .. }));
+        assert!(taken(dismiss(&s, action.clone()).await));
         refresh(&mut app, &s).await;
         assert_eq!(group(&app), [false, true]);
         // One raised since is not the one it was for.
         s.state.raise_flag("s1", "Add the key", false).unwrap();
-        assert!(dismiss(&s, action.clone()).await.is_none());
+        assert!(taken(dismiss(&s, action.clone()).await));
         refresh(&mut app, &s).await;
         assert_eq!(group(&app), [true, false]);
         let Action::DismissFlag(mut gone) = action else {
@@ -13022,9 +13023,13 @@ mod assistant_settings {
         };
         gone.info.session_id = "s2".into();
         match dismiss(&s, Action::DismissFlag(gone)).await {
-            Some(super::super::Msg::Failed { session_id, text }) => {
+            Some(super::super::Msg::Dismissed {
+                session_id,
+                error: Some(why),
+                ..
+            }) => {
                 assert_eq!(session_id, "s2");
-                assert!(text.starts_with("could not dismiss: "), "{text}");
+                assert!(why.contains("no machine has that session"), "{why}");
             }
             _ => panic!("a refusal is said"),
         }
