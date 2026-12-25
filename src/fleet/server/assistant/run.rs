@@ -1985,13 +1985,14 @@ async fn judge<'a>(
         // Never queued, so never run: the run goes back to the budget.
         a.refund_run(&job.policy, now).await;
     }
-    let verdict = match result {
+    let mut verdict = match result {
         Err(CallError::Enqueue(EnqueueError::Offline(_))) => Err(Fail::Offline),
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => Err(Fail::Why(UnreadWhy::Agent)),
         Err(CallError::Timeout) => Err(Fail::Why(UnreadWhy::TimedOut)),
         Ok(r) if !r.ok => Err(Fail::Why(UnreadWhy::Failed)),
         Ok(r) => r.judge.ok_or(Fail::Why(UnreadWhy::Failed)),
     }?;
+    verdict.missing.retain(|m| m.judged());
     Ok((verdict, sent, judging))
 }
 
@@ -2107,10 +2108,13 @@ pub(crate) fn looks_of(
     } else {
         &peek.shown
     };
+    // Not what its options would do: that is about something else more often than not.
+    let put_as: Vec<&str> = asks.iter().map(|q| q.question.as_str()).collect();
+    let put_as = put_as.join("\n");
     let question = if asks.is_empty() {
         near_question(text)
     } else {
-        &asked
+        &put_as
     };
     let what = look_first.map(str::to_owned);
     let what = what.or_else(|| looks::speaks_of(question));
@@ -2127,6 +2131,7 @@ pub(crate) fn looks_of(
 pub(crate) fn name_numbers<'a>(
     looks: &mut Vec<Look>,
     project: &str,
+    known: &[u64],
     said: impl Iterator<Item = &'a str>,
     brief: Option<&'a ItemBrief>,
     asked: Option<&'a AskedOf>,
@@ -2155,7 +2160,22 @@ pub(crate) fn name_numbers<'a>(
         }
     }
     all.extend(asked.map(|a| a.text.as_str()));
-    looks::numbers(&all.join("\n"), looks::repo_of(project), looks);
+    looks::numbers(&all.join("\n"), looks::repo_of(project), known, looks);
+}
+
+/// The issues and pull requests of its own repository that a session has or worked with.
+pub(crate) fn known_numbers(s: &FleetSession, peek: Option<&Peek>) -> Vec<u64> {
+    let repo = looks::repo_of(&s.info.project);
+    let own = |r: &looks::Numbered| r.of.eq_ignore_ascii_case(repo);
+    let prs = s
+        .info
+        .prs
+        .iter()
+        .filter_map(|p| looks::Numbered::at(&p.url));
+    let used = peek.into_iter().flat_map(|p| &p.shown);
+    let used = used.filter(|x| x.from == "used");
+    let used = used.filter_map(|x| x.target.strip_prefix('#')?.parse().ok());
+    prs.filter(own).map(|r| r.n).chain(used).collect()
 }
 
 /// Where `text` asks, with what stands right around that.
@@ -2182,7 +2202,7 @@ fn said_before(peek: &Peek, cwd: &str, at: Option<u64>) -> Vec<pooltime_plugin::
             target: l.target,
             at: *t,
             from: "message".into(),
-            wont: None,
+            ..Default::default()
         })
     })
     .collect()
@@ -2872,7 +2892,7 @@ impl Recorder<'_> {
             let mut same = open.filter(|i| about_a_stall(i.kind) && i.fingerprint == fp);
             let mut missing = same.find_map(|i| i.ask).map_or(Vec::new(), |a| a.missing);
             // These two are looked for anew each time.
-            missing.retain(|m| !matches!(m, ask::Missing::Link | ask::Missing::Steps));
+            missing.retain(|m| m.judged());
             Ok(missing)
         })
         .await
@@ -3811,8 +3831,7 @@ impl Recorder<'_> {
         // Told to look, with nothing to open: the session is to say where it is.
         let blind = first.is_some()
             && matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
-            && !first.is_some_and(|l| looks::shows(&looks, l))
-            && s.info.prs.is_empty();
+            && first.is_some_and(|l| looks::owes(&looks, l, !s.info.prs.is_empty()));
         // The same for something to do that nothing says the steps of.
         let unsaid = matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
             && (d.brief.as_ref()).is_some_and(|b| b.job == Some(true) && b.todo.is_empty());
@@ -3828,6 +3847,7 @@ impl Recorder<'_> {
         name_numbers(
             &mut looks,
             project,
+            &known_numbers(&self.job.session, self.peek),
             said,
             d.brief.as_ref(),
             self.asked.as_ref(),
@@ -8559,6 +8579,27 @@ mod tests {
         }
     }
 
+    /// Steps and links are found by code, and only the owner asks for them.
+    #[tokio::test]
+    async fn a_judge_never_makes_the_assistant_ask_for_a_link_or_steps() {
+        for l in [Level::Safe, Level::Autopilot] {
+            let mut t = Asking::new(l);
+            t.desk.lock().unwrap().verdict.missing = vec![Missing::Link, Missing::Steps];
+            t.run().await;
+            t.run().await;
+            assert!(t.fake.replies().is_empty(), "{l:?}");
+            assert_eq!(t.item().1, None, "{l:?}");
+            // With another it asks for that one alone.
+            let mut t = Asking::new(l);
+            t.desk.lock().unwrap().verdict.missing =
+                vec![Missing::Link, Missing::Tested, Missing::Steps];
+            t.run().await;
+            t.run().await;
+            let want = ask::message(&[Missing::Tested]).unwrap();
+            assert_eq!(t.fake.replies(), [("s1".to_string(), want)], "{l:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_question_with_nothing_missing_is_never_asked_about() {
         let mut t = Asking::new(Level::Autopilot);
@@ -9995,13 +10036,14 @@ mod tests {
     /// The judge says to look at the drawings, which an earlier message links to; or nothing does.
     #[tokio::test]
     async fn what_a_judge_says_to_look_at_is_found_or_owed() {
-        const ASKS: &str = "The page is drawn, it has all of #163. Is it good to build?";
+        const ASKS: &str = "The page is drawn, it has all of issue #163. Is it good to build?";
         let shown = |target: &str, wont: Option<&str>| pooltime_plugin::Shown {
             label: "The page".into(),
             target: target.into(),
             at: Some(70),
             from: "message".into(),
             wont: wont.map(str::to_owned),
+            ..Default::default()
         };
         let there = shown("/w/page.png", None);
         let gone = shown("/w/page.png", Some("gone"));

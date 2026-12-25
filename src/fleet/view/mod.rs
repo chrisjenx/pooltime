@@ -884,6 +884,9 @@ fn ui_turns(
                     });
                 });
             }
+            Action::OpenUrl(url) if !links::shows_here(&url) => {
+                app.set_status("not opened: that file could run something", true, now);
+            }
             Action::OpenUrl(url) => {
                 if !crate::cli::client::open_browser(&url) {
                     app.set_status(format!("could not open {url}"), true, now);

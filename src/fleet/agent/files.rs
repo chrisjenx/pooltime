@@ -535,7 +535,12 @@ pub struct Lookup<'a> {
     pub folders: &'a [String],
     /// Its transcript, when found.
     pub transcript: Option<&'a Path>,
+    /// Nobody asked for the file: one in a folder macOS guards is not opened ([`GUARDED`]).
+    pub quiet: bool,
 }
+
+/// Why such a file was not opened.
+pub const GUARDED: &str = "in a folder macOS guards";
 
 /// What [`read_located`] read: the content, and the file really read when it is not the one
 /// asked for (absolute); for a [`Span`], the part asked for and the whole file's size.
@@ -637,7 +642,13 @@ fn read_located_span_in(
     // such files but none may.
     let first_of = |cands: Vec<PathBuf>| -> Result<Option<Located>, String> {
         let mut refused = None;
-        for cand in cands.iter().filter(|c| c.is_file()) {
+        for cand in &cands {
+            if lookup.quiet && crate::fleet::claude::shown::guarded(cand, home) {
+                return Err(GUARDED.into());
+            }
+            if !cand.is_file() {
+                continue;
+            }
             match open(cand) {
                 Ok(found) => return Ok(Some(found)),
                 Err(e) => {
@@ -3353,6 +3364,7 @@ mod tests {
             let lookup = Lookup {
                 folders: &folders,
                 transcript: Some(&self.transcript),
+                quiet: false,
             };
             read_located_in(
                 std::slice::from_ref(&self.wt),

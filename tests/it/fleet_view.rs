@@ -1045,6 +1045,10 @@ async fn what_a_decision_shows_opens_from_another_machine() {
     assert_eq!(failed.len(), 3, "{failed:?}");
     let urls = std::mem::take(&mut *opened.lock().unwrap());
     assert_eq!(urls.len(), 1, "one page: {urls:?}");
+    let whole = http.get(&urls[0]).send().await.unwrap();
+    let rule = whole.headers()["content-security-policy"].to_str().unwrap();
+    assert!(rule.starts_with("default-src 'none'; img-src 'self'; frame-src 'self'"));
+    assert!(!rule.contains("script"), "{rule}");
     let (ct, page) = get(urls[0].clone()).await;
     assert_eq!(ct, "text/html; charset=utf-8");
     let page = String::from_utf8(page.to_vec()).unwrap();

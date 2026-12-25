@@ -1363,6 +1363,8 @@ struct Reader {
     repos: Vec<PathBuf>,
     shared: Vec<PathBuf>,
     machine: String,
+    /// Nobody asked ([`super::files::Lookup::quiet`]).
+    quiet: bool,
 }
 
 type ReadLocated<'a> =
@@ -1376,6 +1378,7 @@ impl Reader {
             repos: super::files::repo_roots(cfg),
             shared: super::files::share_hidden(cfg),
             machine: cfg.machine.clone(),
+            quiet: false,
         }
     }
 
@@ -1413,6 +1416,7 @@ impl Reader {
         let lookup = super::files::Lookup {
             folders: &session_folders,
             transcript: transcript.as_deref(),
+            quiet: self.quiet,
         };
         f(&|path, span| {
             super::files::read_located(
@@ -1438,9 +1442,18 @@ async fn checked(
     session_id: &str,
     shown: Vec<pooltime_plugin::Shown>,
 ) -> Vec<pooltime_plugin::Shown> {
-    let scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    let mut scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    // Nobody asked for this: no folder is gone into that may make this machine ask someone.
+    let home = crate::config::home_dir();
+    let free = |d: &String| !crate::fleet::claude::shown::guarded(Path::new(d), home.as_deref());
+    scope.folders.retain(free);
+    scope.session_folders.retain(free);
+    let free = |d: &PathBuf| !crate::fleet::claude::shown::guarded(d, home.as_deref());
+    scope.roots.retain(free);
     let cwd = scope.session_folders.first().cloned().unwrap_or_default();
-    let reader = Reader::new(cfg, scope, true);
+    let mut reader = Reader::new(cfg, scope, true);
+    reader.repos.retain(free);
+    reader.quiet = true;
     let mut found = shown.clone();
     let done = read_bounded(SHOWN_WAIT, move || {
         let home = crate::config::home_dir();
@@ -1450,11 +1463,14 @@ async fn checked(
                 read(path, Some(one)).map(|_| ())
             });
         });
-        let repo = crate::fleet::claude::prs::origin_cached(&cwd).unwrap_or_default();
-        crate::fleet::claude::shown::else_on_github(&mut found, Path::new(&cwd), &repo);
+        if !cwd.is_empty() {
+            let repo = crate::fleet::claude::prs::origin_cached(&cwd).unwrap_or_default();
+            crate::fleet::claude::shown::else_on_github(&mut found, Path::new(&cwd), &repo);
+        }
         found
     });
-    done.await.unwrap_or(shown)
+    done.await
+        .unwrap_or_else(|| crate::fleet::claude::shown::not_looked_at(shown))
 }
 
 /// One watcher per profile's `jobs/` folder, each waking `wake`; started for the profiles that
@@ -5994,6 +6010,67 @@ esac
             let b_page = handle(&t.cfg, &t.set, &cmd(SB)).await.unwrap();
             let text = page_text(&b_page);
             assert!(text.contains("from-profile-b") && !text.contains("stray-in-a"));
+        }
+
+        /// What it linked to is looked up on its machine, in the folders its files may be read from.
+        #[tokio::test]
+        async fn a_peek_says_what_the_session_showed_and_what_opens() {
+            // Outside the system temp folder, which is readable on its own.
+            let t = two_in(FakeProfiles::outside_tmp(&[".claude-a", ".claude-b"]));
+            let file = transcript(&t, 0, SA, "go");
+            let other = t.f.root().join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("theirs.png"), "x").unwrap();
+            std::fs::write(t.repo.join("cart.png"), "x").unwrap();
+            std::fs::write(t.repo.join(".env"), "x").unwrap();
+            std::os::unix::fs::symlink(other.join("theirs.png"), t.repo.join("out.png")).unwrap();
+            let cwd = t.repo.to_string_lossy().into_owned();
+            let row = |at: &str, content: serde_json::Value| {
+                let m = serde_json::json!({"role": "assistant", "content": content});
+                let r = serde_json::json!({"type": "assistant", "timestamp": at, "cwd": cwd,
+                    "sessionId": SA, "uuid": at, "message": m});
+                format!("{r}\n")
+            };
+            let said = "- [The cart](cart.png)\n- [Old](gone.png)\n- [Out](out.png)\n- [Env](.env)";
+            let rows = [
+                std::fs::read_to_string(&file).unwrap(),
+                row(
+                    "2026-12-01T10:00:00Z",
+                    serde_json::json!([{"type": "text", "text": said}]),
+                ),
+                row(
+                    "2026-12-01T10:01:00Z",
+                    serde_json::json!([{"type": "tool_use", "id": "t", "name": "Bash",
+                        "input": {"command": "gh pr view 12"}}]),
+                ),
+            ];
+            std::fs::write(&file, rows.concat()).unwrap();
+            for shown in [true, false] {
+                let cmd = Command::Peek {
+                    session_id: SA.into(),
+                    tools: None,
+                    shown,
+                };
+                let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
+                let got = r.peek.unwrap().shown;
+                if !shown {
+                    assert_eq!(got, []);
+                    continue;
+                }
+                let name = |t: &str| t.rsplit('/').next().unwrap().to_owned();
+                let got: Vec<_> = got
+                    .iter()
+                    .map(|s| (name(&s.target), s.from.as_str(), s.wont.as_deref()))
+                    .collect();
+                let of = |n: &str, from, wont| (n.to_owned(), from, wont);
+                let want = [
+                    of("cart.png", "message", None),
+                    of("gone.png", "message", Some("gone")),
+                    of("out.png", "message", Some("refused")),
+                    of("#12", "used", None),
+                ];
+                assert_eq!(got, want);
+            }
         }
 
         #[tokio::test]

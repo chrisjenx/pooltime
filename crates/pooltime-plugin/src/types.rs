@@ -361,12 +361,20 @@ pub struct Shown {
     /// When it was written or made (Unix milliseconds).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
-    /// `message` (in the session's text), `dialog` (in a question), `made` (by a tool) or `sent`.
+    /// `message` (in the session's text), `dialog` (in a question), `made` (written by a tool),
+    /// `sent` (to the owner) or `used` (an issue or pull request of the session's own repository
+    /// that it worked with, `#12`).
     pub from: String,
     /// Why it does not open: `gone`, `folder`, `big` or `refused`. None where it does, or where
     /// nobody looked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wont: Option<String>,
+    /// Nobody looked, as its machine may ask someone there before it opens that folder.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+    /// The line it stood in, without its links' addresses (cut).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub said: String,
 }
 
 /// Something the owner said to a session.
@@ -823,6 +831,8 @@ mod tests {
                 at: Some(1),
                 from: "message".into(),
                 wont: Some("gone".into()),
+                unchecked: true,
+                said: "see the cart".into(),
             }],
             asks: Some(AskingMessage {
                 text: "ok?".into(),

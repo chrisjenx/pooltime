@@ -5,18 +5,19 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use unicode_width::UnicodeWidthStr;
+
+use super::asks::cut_cols;
 use super::block::Frame;
 use super::brief::Brief;
-use super::home::clip;
 use super::rich::{CardLines, CardLink, Linker};
 use super::{AItem, App};
 use crate::fleet::ask::Missing;
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{AMBER, GREY};
 
-/// The most steps on the page, and the most lines of each there.
+/// The most steps on the page. None is cut: what is left out may be what it must not be.
 const STEPS: usize = 4;
-const LINES: usize = 2;
 
 /// Whether `answer` says that something was done.
 fn says_done(answer: &str) -> bool {
@@ -93,14 +94,24 @@ impl App {
         } else {
             " · → has what it asked"
         };
+        let unread = i.brief.as_deref().map_or(&[][..], |j| &j.todo_unread);
         let text = match says {
             Says::Steps => String::new(),
+            Says::Unsaid if !unread.is_empty() => {
+                format!(
+                    "couldn't read {}{more}",
+                    unread.join(", ").replace("issue ", "")
+                )
+            }
             Says::Unsaid => format!("it didn't say what to change{more}"),
             Says::Unknown => format!("the steps are not listed here{more}"),
         };
         if !text.is_empty() {
             let mut l = lead("");
-            l.push(Span::styled(clip(&text, text_w), Style::new().fg(AMBER)));
+            l.push(Span::styled(
+                cut_cols(&text, text_w),
+                Style::new().fg(AMBER),
+            ));
             out.push(Line::from(l));
             return;
         }
@@ -116,28 +127,19 @@ impl App {
         for (n, s) in steps.iter().enumerate().take(most) {
             let first = lead("- ");
             let next = vec![Span::raw(" ".repeat(f.text + 2))];
-            let lines = (!f.full).then_some(LINES);
-            out.wrapped(
-                first,
-                next,
-                &s.text,
-                linker,
-                text_w - 2,
-                lines,
-                Style::new(),
-            );
+            out.wrapped(first, next, &s.text, linker, text_w - 2, None, Style::new());
             // Where it stands, once after the last of those from the same.
             if steps.get(n + 1).is_some_and(|s2| s2.from == s.from) && n + 1 < most {
                 continue;
             }
             let named = s.link.as_deref().filter(|_| !s.from.is_empty());
             let from = named.map_or("its message", |_| s.from.as_str());
-            let from = clip(from, text_w / 2);
+            let from = cut_cols(from, text_w / 2);
             let left = steps.len().saturating_sub(n + 1);
             let rest = (n + 1 == most && left > 0).then(|| format!(" · +{left} more"));
             let rest = rest.unwrap_or_default();
             let used = out.lines.last().map_or(0, Line::width);
-            let wide = 2 + from.chars().count() + rest.len();
+            let wide = 2 + from.width() + rest.width();
             if used + wide > f.edge {
                 out.push(Line::from(Span::raw(" ".repeat(f.text))));
             }

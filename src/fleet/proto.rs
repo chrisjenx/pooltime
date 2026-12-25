@@ -1913,6 +1913,10 @@ pub struct ItemBrief {
     /// What the owner wrote to it since, where that answers nothing ("the footer").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yours_about: Option<String>,
+    /// What it names and the agent couldn't read (`issue #163`): the steps may stand there. Set by
+    /// the agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_unread: Vec<String>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -2113,8 +2117,9 @@ pub struct SaidAt {
 /// One thing the owner is to do.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoStep {
-    /// The action, with its value and where. With a `value` it ends in `: ` and that.
-    #[serde(rename = "do")]
+    /// The action, with its value and where, as the text it comes from says it. A judge gives the
+    /// words it quotes. With a `value` it ends in `: ` and that.
+    #[serde(rename = "do", alias = "quote")]
     pub text: String,
     /// The exact value to set, as the source has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2291,7 +2296,7 @@ impl ItemBrief {
     /// The most facts that are kept.
     pub const FACTS: usize = 4;
     /// The longest step of what the owner is to do, and the most of them.
-    pub const STEP_MAX: usize = 200;
+    pub const STEP_MAX: usize = 280;
     pub const STEPS: usize = 24;
 
     /// Whether it says nothing at all.
@@ -2609,6 +2614,13 @@ impl ItemBrief {
             parts,
             look_first: look,
             job: job.filter(|j| *j),
+            todo_unread: match todo.is_empty() && job == Some(true) {
+                true => (self.todo_unread.into_iter())
+                    .take(4)
+                    .map(|t| cut(one_line(&t), 60))
+                    .collect(),
+                false => Vec::new(),
+            },
             todo,
             job_what: line(self.job_what, 60).filter(|_| job == Some(true)),
             job_where: self.job_where.filter(|_| job == Some(true)).map(|p| Place {

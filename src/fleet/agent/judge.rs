@@ -116,13 +116,11 @@ pub fn verdict_schema() -> Value {
     let step = json!({
         "type": "object",
         "properties": {
-            "do": {"type": "string"},
-            "value": {"type": "string"},
+            "quote": {"type": "string"},
             "open": {"type": "boolean"},
-            "note": {"type": "string"},
             "from": {"type": "string"}
         },
-        "required": ["do", "from"]
+        "required": ["quote", "from"]
     });
     let place = json!({
         "type": "object",
@@ -268,16 +266,16 @@ const BRIEF_PROMPT: &str = "\
     another page, plug something in, send something), else false; always say which. An answer, a
     choice, an OK given here and looking at something are no job.
   - `job_what`: with `job`, that job in one clause of at most 50 characters (\"Fill in the store's data
-    form\"). `job_where`: where it is done, as the texts say it: `label` in words (\"Store console ›
-    App content\") and, where one stands there, the address as `target`.
-  - `todo`: with `job`, what exactly they have to do, in order, at most 24 steps: every one that is
-    given. `do` is one step in at most 100 characters, in the words of the text it comes from: the
-    action (\"Press Send for review\"), or only the name of what to set (\"Payment card\"); `value` is
-    then the exact value, copied. A step the texts say is not settled has `open` true, no `value`,
-    and in `note` what it waits for. `from` is where that stands: `message`
+    form\"), with no value in it. `job_where`: where it is done: `label` copied from the texts (\"Store
+    console › App content\") and, where one stands there, the address as `target`.
+  - `todo`: with `job`, what exactly they have to do, in order, at most 24 steps: every one that is given.
+    `quote` is one step copied from the text it stands in, word for word and in one piece: the action, the
+    value and where (\"Set Retention to 30 days in the Data form\", or a whole row of a table). The owner
+    reads the sentence it stands in; a quote that isn't there is dropped. `open` is true for one that the
+    text says is not settled yet. `from` is where that is: `message`
     for what the session said below, or the title of a text under \"What it names\", word for word.
-    Only what stands in those texts, never a step or a value of your own, and never one that only
-    says the job again (\"Update the form\"). Leave it empty when none of them says what to do.
+    Never one that only says the job again (\"Update the form\"), nor something already done. Leave
+    it empty when none of those texts says what to do.
   - `reason`: at most two sentences and 200 characters: whose call it is and why, then what you
     name in `missing`, if anything.
 - Decide `verdict`, `reply`, `confidence`, `grounds` and `rule_cited` first, as if you would not
@@ -350,8 +348,9 @@ pub struct JudgeInput {
     pub earlier: Option<String>,
     /// The `gh` that reads the issues the question names; none to read nothing it names.
     pub gh: Option<PathBuf>,
-    /// The issues and documents it names, as read.
+    /// The issues and documents it names, as read, and the titles of those that couldn't be.
     pub named: Vec<Named>,
+    pub unread: Vec<String>,
 }
 
 impl Default for JudgeInput {
@@ -375,6 +374,7 @@ impl Default for JudgeInput {
             earlier: None,
             gh: None,
             named: Vec::new(),
+            unread: Vec::new(),
         }
     }
 }
@@ -398,18 +398,27 @@ impl JudgeInput {
         };
         let (text, project) = (self.own_words(), self.project.clone());
         let (cwd, config_dir) = (self.cwd.clone(), config_dir.to_owned());
+        let transcript = self.transcript_path.clone();
         let read = tokio::task::spawn_blocking(move || {
             let signin = crate::fleet::claude::pr_status::profile_signin(&config_dir);
+            // What it worked with itself is its repository's, however a message says it.
+            let shown = transcript.filter(|_| text.contains('#'));
+            let shown = shown.and_then(|t| crate::fleet::claude::shown::read(&t, |_| true).ok());
+            let used = shown.iter().flatten().filter(|s| s.from == "used");
+            let used = used.filter_map(|s| s.target.strip_prefix('#')?.parse().ok());
+            let known: Vec<u64> = used.collect();
             let from = named::From {
                 repo: crate::fleet::looks::repo_of(&project),
                 cwd: cwd.as_deref(),
                 gh: &gh,
                 signin: signin.as_ref(),
+                known: &known,
+                profile: &config_dir,
             };
             from.read(&text)
         });
-        if let Ok(Ok(named)) = tokio::time::timeout(NAMED_WAIT, read).await {
-            self.named = named;
+        if let Ok(Ok(read)) = tokio::time::timeout(NAMED_WAIT, read).await {
+            (self.named, self.unread) = (read.named, read.unread);
         }
     }
 }
@@ -1205,6 +1214,10 @@ pub fn settled(mut answer: Value, input: &JudgeInput) -> Result<JudgeVerdict> {
     let todo = std::mem::take(&mut verdict.brief.todo);
     let own = input.own_words();
     verdict.brief.todo = named::grounded(todo, &own, &input.named);
+    verdict.brief.todo_unread.clone_from(&input.unread);
+    verdict.missing.retain(|m| m.judged());
+    let what = verdict.brief.job_what.take();
+    verdict.brief.job_what = what.filter(|w| named::knows(w, &own, &input.named));
     let place = verdict.brief.job_where.take();
     verdict.brief.job_where = named::place(place, &own, &input.named);
     let judged = std::mem::take(&mut verdict.brief.dialog);
@@ -1338,6 +1351,7 @@ pub async fn gather(
         earlier: None,
         gh: None,
         named: Vec::new(),
+        unread: Vec::new(),
     })
 }
 
@@ -2216,6 +2230,9 @@ mod tests {
                 if k == "grounds" {
                     assert_eq!(read[k]["kind"], want["kind"]);
                     assert_eq!(read[k]["quote"], want["quote"]);
+                } else if k == "todo" {
+                    // Kept as a step, whose text the server knows as `do`.
+                    assert_eq!(read[k][0]["do"], want[0]["quote"]);
                 } else {
                     assert_eq!(&read[k], want, "{k}");
                 }
@@ -2532,9 +2549,9 @@ mod tests {
         let fake = Fake::new(
             r#"{"structured_output":{"stall":"question","verdict":"hold","ask_type":"physical",
             "reason":"r","confidence":"high","decision_key":"k","job":true,"todo":[
-              {"do":"Set Retention to 30 days","from":"docs/store.md","link":"https://example.com/x"},
-              {"do":"Set Retention to 90 days","from":"docs/store.md"},
-              {"do":"Press Save","from":"message"}]}}"#,
+              {"quote":"set it to 30 days","from":"docs/store.md","link":"https://example.com/x"},
+              {"quote":"set it to 90 days","from":"docs/store.md"},
+              {"quote":"Press Save after","from":"message"}]}}"#,
         );
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap().join("shop");
@@ -2556,8 +2573,8 @@ mod tests {
             let steps: Vec<_> = (brief.todo.iter())
                 .map(|s| (s.text.as_str(), s.link.is_some()))
                 .collect();
-            let save = ("Press Save", false);
-            let all = [("Set Retention to 30 days", true), save];
+            let save = ("Press Save after.", false);
+            let all = [("Retention: set it to 30 days.", true), save];
             assert_eq!(steps, if reads { &all[..] } else { &all[1..] });
             assert!(!format!("{:?}", brief.todo).contains("example.com"));
         }

@@ -3349,6 +3349,7 @@ impl App {
             target: target.as_ref(),
             prs: &open.prs,
             repo: crate::fleet::looks::repo_of(&i.project),
+            looks: &i.looks,
         };
         let mut recent = CardLines::default();
         self.card_recent(&mut recent, card, &i, width, linker, true);

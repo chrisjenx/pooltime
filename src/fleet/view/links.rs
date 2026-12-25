@@ -88,6 +88,34 @@ impl Target {
     }
 }
 
+/// Files the system shows and never runs, by how their name ends. Not among them: scripts, programs
+/// and what has no ending.
+const SHOWN_HERE: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "html", "htm", "md", "markdown", "pdf", "txt",
+    "log", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "xml", "css", "diff", "patch",
+    "rs", "go", "c", "h", "cpp", "java", "kt", "swift", "ts", "tsx", "mp4", "mov", "webm", "mp3",
+    "m4a", "wav",
+];
+
+/// Whether `url` may be given to the system to open: any but a file that it could run.
+pub fn shows_here(url: &str) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    let Some(path) = url.strip_prefix("file://") else {
+        return true;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let Some(path) = decode(path.as_bytes()) else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(path));
+    let shown = |p: &std::path::Path| {
+        let ends = p.extension().and_then(|e| e.to_str());
+        ends.is_some_and(|e| SHOWN_HERE.contains(&e.to_ascii_lowercase().as_str()))
+    };
+    // A link is what it leads to.
+    shown(&path) && std::fs::canonicalize(&path).map_or(true, |p| shown(&p) && !p.is_dir())
+}
+
 /// The view's link server: one loopback listener per remote session (machine and session), so
 /// each session's files are their own origin (`http://127.0.0.1:<port>`) with their own token.
 /// A page from a session then runs as it would opened locally (its scripts, sibling files,
@@ -1352,6 +1380,35 @@ mod tests {
 
     fn at(path: &str) -> String {
         format!("{BASE}{path}")
+    }
+
+    #[test]
+    fn only_what_is_shown_is_given_to_the_system() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n);
+        std::fs::write(at("run.sh"), "x").unwrap();
+        std::fs::write(at("a b.png"), "x").unwrap();
+        std::fs::create_dir(at("Tool.html")).unwrap();
+        std::os::unix::fs::symlink(at("run.sh"), at("notes.md")).unwrap();
+        let url = |n: &str| format!("file://{}/{n}", d.path().display());
+        for (name, shows) in [
+            ("a%20b.png", true),
+            ("gone.md", true),
+            ("page.HTML#top", true),
+            ("run.sh", false),
+            ("x.command", false),
+            ("x.py", false),
+            ("x.app", false),
+            ("x.png.app", false),
+            ("run%2Esh", false),
+            ("tool", false),
+            ("Tool.html", false),
+            ("notes.md", false),
+            ("run.sh?a.png", false),
+        ] {
+            assert_eq!(shows_here(&url(name)), shows, "{name}");
+        }
+        assert!(shows_here("https://example.com/x.sh"));
     }
 
     #[test]

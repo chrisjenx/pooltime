@@ -9,12 +9,14 @@ use std::time::Instant;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use unicode_width::UnicodeWidthStr;
+
+use super::asks::cut_cols;
 use super::block::Frame;
 use super::brief::{Brief, Rec};
-use super::home::clip;
 use super::rich::{CardLines, CardLink};
 use super::{clock, AItem, App};
-use crate::fleet::looks::Look;
+use crate::fleet::looks::{self, Look};
 use crate::fleet::proto::server_capability;
 use crate::fleet::view::app::Action;
 use crate::fleet::view::client::Client;
@@ -91,7 +93,7 @@ fn why_not(e: &str, machine: &str) -> String {
     } else if has("is not under") || has("not referenced") || has("referenced by this session") {
         format!("{machine} doesn't share that folder")
     } else {
-        clip(e, 80)
+        cut_cols(e, 80)
     }
 }
 
@@ -114,7 +116,9 @@ impl App {
                 safe_url(&l.target).then(|| l.target.clone())
             } else {
                 let t: &Target = target.as_ref()?;
-                t.url(l.target.as_bytes(), None)
+                let url = t.url(l.target.as_bytes(), None)?;
+                // On this machine the system opens it with a program: never one that runs it.
+                (t.base.is_some() || links::shows_here(&url)).then_some(url)
             }
         };
         i.looks.iter().map(url).collect()
@@ -181,6 +185,9 @@ impl App {
         if s.offline_since.is_some() {
             return Some(format!("{} is offline", s.machine));
         }
+        if self.link_target(s).is_some_and(|t| t.base.is_none()) {
+            return Some("only opened from its folder".into());
+        }
         if i.looks.iter().any(|l| l.target.starts_with("http://")) {
             return Some(format!("only opens on {}", s.machine));
         }
@@ -208,10 +215,8 @@ impl App {
     /// Whether the server says that nothing it is told to look at was linked to.
     pub(super) fn gave_no_link(&self, i: &AItem, b: &Brief) -> bool {
         let told = |c: &String| c == server_capability::ASSISTANT_LOOKS;
-        b.look_first.is_some()
-            && !Self::has_looks(i)
-            && self.snap.server_capabilities.iter().any(told)
-            && self.page_pr(i, b).is_none()
+        let owes = |what: &str| looks::owes(&i.looks, what, self.page_pr(i, b).is_some());
+        b.look_first.as_deref().is_some_and(owes) && self.snap.server_capabilities.iter().any(told)
     }
 
     /// The row of what there is to look at: each by its name, a link, with where it came from.
@@ -222,23 +227,40 @@ impl App {
             return;
         }
         let looked = self.assistant.looked.get(&i.id);
-        let first = b.look_first.is_some() && looked.and_then(|l| l.at).is_none();
-        let mut head = Some(if first { "Look first" } else { "Look at" });
+        // What else was linked to doesn't stand for it.
+        let what = b.look_first.as_deref();
+        let other = none && !(i.looks.iter()).any(|l| what.is_some_and(|w| l.may_be(w)));
+        let first = what.is_some() && !other && looked.and_then(|l| l.at).is_none();
+        // Only its kind fits: it may be another thing.
+        let maybe = i.looks.first().is_some_and(|l| l.maybe);
+        let mut head = Some(match first {
+            _ if maybe => "Maybe",
+            true => "Look first",
+            false => "Look at",
+        });
+        let text_w = f.edge.saturating_sub(f.text).max(8);
+        if other || i.looks.is_empty() {
+            let text = format!(
+                "{}: it gave no link",
+                cut_cols(what.unwrap_or("it"), text_w.saturating_sub(18))
+            );
+            let l = pad("Look first", f.text - f.indent);
+            let l = Span::styled(format!("{}{l}", " ".repeat(f.indent)), grey);
+            out.push(Line::from(vec![l, Span::raw(text)]));
+        }
+        if i.looks.is_empty() {
+            return;
+        }
         let mut lead = || {
             let l = pad(head.take().unwrap_or_default(), f.text - f.indent);
             vec![Span::styled(format!("{}{l}", " ".repeat(f.indent)), grey)]
         };
-        let text_w = f.edge.saturating_sub(f.text).max(8);
-        if i.looks.is_empty() {
-            let what = b.look_first.as_deref().unwrap_or("it");
-            let text = format!("{}: it gave no link", clip(what, text_w.saturating_sub(18)));
-            let mut l = lead();
-            l.push(Span::raw(text));
-            out.push(Line::from(l));
-            return;
-        }
         let urls = self.look_urls(i);
-        let right = self.look_key(i, looked, &urls, text_w);
+        let mut right = self.look_key(i, looked, &urls, text_w);
+        if right.iter().map(Span::width).sum::<usize>() + 14 > text_w {
+            // The footer has the key.
+            right.clear();
+        }
         let right_w: usize = right.iter().map(Span::width).sum();
         let most = if f.full { CARD_LINES } else { LINES };
 
@@ -256,6 +278,7 @@ impl App {
             wont(l)
                 .map(|w| format!(" ({w})"))
                 .or(failed.then(|| " (not opened)".to_owned()))
+                .or(l.unchecked.then(|| " (not checked)".to_owned()))
         };
         let origin = |l: &Look| {
             let how = if l.from == "made" { "made" } else { "from" };
@@ -265,21 +288,31 @@ impl App {
             .map(|(n, (l, url))| {
                 // Said once, after the last of those from the same message.
                 let from = origin(l).filter(|_| i.looks.get(n + 1).and_then(origin) != origin(l));
-                Name {
-                    label: clip(
-                        &l.label,
-                        if f.full {
-                            text_w - 24
-                        } else {
-                            LABEL.min(text_w - 24)
-                        },
-                    ),
-                    url,
-                    after: dead(n).unwrap_or_default() + &from.unwrap_or_default(),
+                let room = match n {
+                    0 if right_w > 0 => text_w.saturating_sub(right_w + 2),
+                    _ => text_w,
+                };
+                let mut after = dead(n).unwrap_or_default();
+                let from = from.unwrap_or_default();
+                if room >= after.width() + from.width() + 8 {
+                    after += &from;
                 }
+                let after = cut_cols(&after, room.saturating_sub(8));
+                // The last of a line has how many more there are behind it.
+                let most = room.saturating_sub(after.width() + 10).max(8.min(room));
+                let most = if f.full { most } else { most.min(LABEL) };
+                let label = cut_cols(&l.label, most.min(room.saturating_sub(after.width())));
+                Name { label, url, after }
             })
             .collect();
-        let width = |n: &Name| n.label.chars().count() + n.after.chars().count();
+        // Those that are not what it is told to look at stand apart.
+        let meant = |n: usize| what.is_none_or(|w| i.looks[n].may_be(w));
+        let apart = |n: usize| match n.checked_sub(1).is_some_and(meant) && !meant(n) {
+            true => " · also ",
+            false => " · ",
+        };
+        let gap_of = |used: usize, n: usize| if used > 0 { apart(n).width() } else { 0 };
+        let width = |n: &Name| n.label.width() + n.after.width();
         let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
         let mut used = 0;
         for (n, name) in names.iter().enumerate() {
@@ -288,7 +321,7 @@ impl App {
             } else {
                 text_w
             };
-            let gap = if used > 0 { 3 } else { 0 };
+            let gap = gap_of(used, n);
             // The last line keeps room for how many more there are.
             let more = if lines.len() == most && n + 1 < names.len() {
                 10
@@ -302,7 +335,7 @@ impl App {
                 lines.push(Vec::new());
                 used = 0;
             }
-            used += if used > 0 { 3 } else { 0 } + width(name);
+            used += gap_of(used, n) + width(name);
             lines.last_mut().expect("one line").push(n);
         }
         let shown: usize = lines.iter().map(Vec::len).sum();
@@ -317,7 +350,9 @@ impl App {
             };
             for (k, n) in line.iter().enumerate() {
                 if k > 0 {
-                    put(&mut spans, Span::styled(" · ", grey));
+                    put(&mut spans, Span::styled(apart(*n), grey));
+                } else if apart(*n).contains("also") && width(&names[*n]) + 5 <= text_w {
+                    put(&mut spans, Span::styled("also ", grey));
                 }
                 let name = &names[*n];
                 let seen = looked.is_some_and(|l| l.at.is_some());
@@ -349,7 +384,10 @@ impl App {
             }
             if row == last && shown < names.len() {
                 let more = format!(" · +{} more", names.len() - shown);
-                put(&mut spans, Span::styled(more, grey));
+                let used: usize = spans.iter().map(Span::width).sum();
+                if used + more.width() <= f.edge {
+                    put(&mut spans, Span::styled(more, grey));
+                }
             }
             out.push(Line::from(spans));
             if row == 0 && right_w > 0 {
@@ -370,10 +408,10 @@ impl App {
         }
         for (reason, labels) in why.iter().take(if f.full { 4 } else { 1 }) {
             let what = match labels.as_slice() {
-                [one] => format!("\"{}\"", clip(one, text_w / 2)),
+                [one] => format!("\"{}\"", cut_cols(one, text_w / 2)),
                 many => format!("{} of them", many.len()),
             };
-            let text = clip(&format!("couldn't open {what}: {reason}"), text_w);
+            let text = cut_cols(&format!("couldn't open {what}: {reason}"), text_w);
             let mut l = lead();
             l.push(Span::styled(text, Style::new().fg(AMBER)));
             out.push(Line::from(l));
@@ -439,7 +477,8 @@ impl App {
             return;
         }
         let seen = (self.assistant.looked.get(&i.id)).is_some_and(|l| l.at.is_some());
-        let text = match (Self::has_looks(i), seen) {
+        let there = Self::has_looks(i) && !self.gave_no_link(i, b);
+        let text = match (there, seen) {
             (true, false) => "No suggestion: not until you've seen it.",
             (true, true) => "No suggestion: it is yours to judge.",
             (false, _) => "No suggestion: nothing to see yet.",
@@ -546,4 +585,84 @@ fn page(all: &[LookAt], base: &str) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// No row is wider than its room, in columns, however narrow that is.
+    #[test]
+    fn wide_names_stay_in_a_narrow_room() {
+        let wide = "買い物かごの画面をスマートフォンで見たところ";
+        let look = |target: &str, more: Value| {
+            let mut l = json!({"label": wide, "target": target});
+            l.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            l
+        };
+        let three = json!([
+            look("/w/a.png", json!({})),
+            look("/w/b.html", json!({"wont": "gone", "at": 60_000})),
+            look("/w/c.png", json!({"unchecked": true, "maybe": true})),
+        ]);
+        let steps = |unread: Value, todo: Value| {
+            json!({"topic": "Cart", "needs": "Is it done?", "job": true, "todo": todo,
+                "recommend_action": "none", "todo_unread": unread})
+        };
+        let first = |what: &str| {
+            json!({"topic": "Cart", "needs": "Is it good?",
+            "recommend_action": "none", "look_first": what})
+        };
+        let step = json!({"do": format!("{wide}{wide}"), "from": "issue #163",
+            "link": "https://github.com/o/shop/issues/163"});
+        let mut app = App::new(None);
+        for (looks, brief) in [
+            (three, first("the drawings")),
+            (
+                json!([]),
+                first("the drawings of 買い物かごの画面をスマートフォンで見たところ"),
+            ),
+            (json!([look("/w/x.md", json!({}))]), first("the drawings")),
+            (
+                json!([]),
+                steps(json!(["issue #163", "issue o/tools#7"]), json!([])),
+            ),
+            (json!([]), steps(json!([]), json!([step, step]))),
+        ] {
+            let i: AItem = serde_json::from_value(json!({"id": 1, "session_id": "s",
+                "kind": "held", "level": "safe", "care": "normal", "question": "Is it good?", "looks": looks, "brief": brief,
+                "suggested_answers": ["Done, it is", "Later"]}))
+            .unwrap();
+            for opened in [false, true] {
+                app.assistant.looked.clear();
+                if opened {
+                    let why = ("/w/a.png".to_owned(), wide.repeat(2));
+                    app.assistant_looked(1, [why].into(), true);
+                }
+                let b = app.assistant_brief_of(&i, None, 0);
+                for (edge, full) in (24..90).flat_map(|w| [(w, false), (w, true)]) {
+                    let f = Frame {
+                        lead: Span::raw(""),
+                        indent: 2,
+                        text: 13,
+                        edge,
+                        fit: super::super::block::Fit::ALL,
+                        full,
+                    };
+                    let mut out = CardLines::default();
+                    app.look_row(&mut out, &i, &b, &f);
+                    let linker = super::super::rich::Linker::default();
+                    let done = ["Done, it is".to_owned()];
+                    app.todo_row(&mut out, &i, &b, &done, linker, &f);
+                    assert!(!out.lines.is_empty());
+                    for l in &out.lines {
+                        assert!(l.width() <= edge, "{edge} {full}: {l}");
+                    }
+                }
+            }
+        }
+    }
 }
