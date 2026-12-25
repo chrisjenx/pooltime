@@ -595,6 +595,51 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
+    /// A file on this machine is looked for before a browser is opened on it.
+    #[test]
+    fn a_file_that_is_not_here_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n).to_string_lossy().into_owned();
+        std::fs::write(at("a.png"), "x").unwrap();
+        let one = |n: &str| LookAt {
+            label: n.into(),
+            target: at(n),
+            url: format!("file://{}", at(n)),
+            path: Some(at(n)),
+        };
+        let o = LookOpen {
+            id: 1,
+            machine: "laptop".into(),
+            session: "s1".into(),
+            local: true,
+            all: vec![one("gone.png"), one(""), one("a.png")],
+        };
+        let opened = std::sync::Mutex::new(Vec::new());
+        let browser = |url: &str| {
+            opened.lock().unwrap().push(url.to_owned());
+            true
+        };
+        // Its server is never asked.
+        let client = Client::new(&crate::fleet::view::client::ViewConfig {
+            server: "http://127.0.0.1:9".into(),
+            token: "t".into(),
+            name: "laptop".into(),
+            cert: d.path().join("cert.pem"),
+            trust: crate::fleet::tls::Trust::System,
+        })
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (failed, any) = rt.block_on(open(&client, None, &o, browser));
+        assert!(any);
+        assert_eq!(*opened.lock().unwrap(), [format!("file://{}", at("a.png"))]);
+        assert_eq!(failed[&at("gone.png")], "the file is gone");
+        assert_eq!(failed[&at("")], "it is a folder");
+        assert_eq!(failed.len(), 2);
+    }
+
     /// No row is wider than its room, in columns, however narrow that is.
     #[test]
     fn wide_names_stay_in_a_narrow_room() {
