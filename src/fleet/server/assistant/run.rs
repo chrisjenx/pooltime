@@ -6356,6 +6356,29 @@ mod tests {
         assert_eq!((was.ask, is.ask), (None, None));
     }
 
+    /// A link or steps that were not there are looked for anew: they may be there now.
+    #[tokio::test]
+    async fn a_link_and_steps_are_looked_for_anew_each_time() {
+        let owes = |ask: &Option<SessionAsk>| ask.clone().map(|a| a.missing);
+        let mut first = owes_a_picture(None);
+        first.missing = vec![Missing::Tested];
+        first.brief.look_first = Some("the drawings".into());
+        first.brief.job = Some(true);
+        let mut second = first.clone();
+        second.missing.clear();
+        second.reversible = false;
+        second.brief.look_first = None;
+        second.brief.todo = vec![crate::fleet::proto::TodoStep {
+            text: "Set Retention to 30 days".into(),
+            from: "message".into(),
+            ..Default::default()
+        }];
+        let (was, is) = looked_at_twice(first, second, |_, _| {}).await;
+        let all = vec![Missing::Tested, Missing::Link, Missing::Steps];
+        assert_eq!(owes(&was.ask), Some(all));
+        assert_eq!(owes(&is.ask), Some(vec![Missing::Tested]));
+    }
+
     /// A stricter look that leaves the item is filed with the reply it had none of its own for.
     #[tokio::test]
     async fn a_stricter_look_that_leaves_it_files_what_it_would_say() {

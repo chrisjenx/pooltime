@@ -47,14 +47,32 @@ pub fn read(path: &Path, keep: impl FnMut(&str) -> bool) -> std::io::Result<Vec<
     file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))?;
     let lines = BufReader::with_capacity(1 << 16, file).split(b'\n');
     let lines = lines.map_while(Result::ok).filter(|l| l.len() <= MAX_ROW);
+    let project = path.parent().and_then(Path::file_name);
+    let project = project.map(|p| p.to_string_lossy().into_owned());
     Ok(shown(
+        project.as_deref(),
         lines.map(|l| String::from_utf8_lossy(&l).into_owned()),
         keep,
     ))
 }
 
-/// What the transcript lines `rows` show.
-fn shown(rows: impl Iterator<Item = String>, mut keep: impl FnMut(&str) -> bool) -> Vec<Shown> {
+/// Whether `cwd` is in the checkout, or a worktree of it, that Claude Code's `project` folder is
+/// named after. By the checkout's name: a session that was moved has rows from another home.
+fn at_home(project: &str, cwd: &str) -> bool {
+    const TREES: &str = "/.claude/worktrees/";
+    let plain = |t: &str| t.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let top = |t: &str, trees: &str| t.split(trees).next().unwrap_or_default().to_owned();
+    let root = top(cwd, TREES);
+    let name = format!("-{}", plain(root.rsplit('/').next().unwrap_or_default()));
+    name.len() > 1 && top(project, &plain(TREES)).ends_with(&name)
+}
+
+/// What the transcript lines `rows` show, of a session of `project` ([`at_home`]).
+fn shown(
+    project: Option<&str>,
+    rows: impl Iterator<Item = String>,
+    mut keep: impl FnMut(&str) -> bool,
+) -> Vec<Shown> {
     let (mut linked, mut made) = (Vec::new(), Vec::new());
     let mut used: Vec<u64> = Vec::new();
     let mut cwd = String::new();
@@ -99,7 +117,10 @@ fn shown(rows: impl Iterator<Item = String>, mut keep: impl FnMut(&str) -> bool)
                             let command = input.get("command").and_then(Value::as_str);
                             let command = command.filter(|c| c.len() <= MAX_COMMAND);
                             let (files, numbers) = ran(command.unwrap_or_default(), &cwd);
-                            used.extend(numbers);
+                            // In another repository's folder they are that one's.
+                            if project.is_some_and(|p| at_home(p, &cwd)) {
+                                used.extend(numbers);
+                            }
                             (files, "made")
                         }
                         _ => continue,
@@ -658,7 +679,7 @@ mod tests {
                 json!({"files": ["/w/app/d.pdf"]}),
             ),
         ];
-        let got = shown(text.into_iter(), |_| true);
+        let got = shown(Some("-w-app"), text.into_iter(), |_| true);
         let got: Vec<_> = got.iter().map(told).collect();
         assert_eq!(
             got,
@@ -678,7 +699,7 @@ mod tests {
     fn only_what_a_tool_wrote_is_made() {
         let bash = |c: &str| {
             let rows = [uses("2026-12-01T10:00:00Z", "Bash", json!({"command": c}))];
-            let got = shown(rows.into_iter(), |_| true);
+            let got = shown(Some("-w-app"), rows.into_iter(), |_| true);
             got.iter().map(|s| s.target.clone()).collect::<Vec<_>>()
         };
         for no in [
@@ -729,7 +750,7 @@ mod tests {
                 json!({"path": "/w/d.png"}),
             ),
         ];
-        assert_eq!(shown(rows.into_iter(), |_| true), []);
+        assert_eq!(shown(Some("-w-app"), rows.into_iter(), |_| true), []);
     }
 
     #[test]
@@ -737,9 +758,32 @@ mod tests {
         let c = "gh pr view 88 && gh issue view '#12' --json body; gh pr merge 5 -R o/other; \
                  gh pr list; cd /x && gh pr view 6";
         let rows = [uses("2026-12-01T10:00:00Z", "Bash", json!({"command": c}))];
-        let got = shown(rows.into_iter(), |_| true);
+        let got = shown(Some("-w-app"), rows.into_iter(), |_| true);
         let got: Vec<_> = got.iter().map(told).collect();
         assert_eq!(got, [("#12", "used"), ("#88", "used")]);
+    }
+
+    #[test]
+    fn numbers_used_in_another_repositorys_folder_are_not_the_sessions() {
+        let used = |project: &str, cwd: &str| {
+            let row = json!({"type": "assistant", "cwd": cwd, "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "gh pr view 36"}}]}});
+            !shown(Some(project), [row.to_string()].into_iter(), |_| true).is_empty()
+        };
+        let shop = "-home-me-git-my-shop";
+        assert!(used(shop, "/home/me/git/my.shop"));
+        assert!(used(shop, "/home/me/git/my.shop/.claude/worktrees/a"));
+        let tree = "-home-me-git-my-shop--claude-worktrees-a";
+        assert!(used(tree, "/Users/other/git/my.shop"), "moved here");
+        for other in [
+            "/home/me/git/infra",
+            "/home/me/git/my.shop/vendor/x",
+            "/",
+            "",
+        ] {
+            assert!(!used(shop, other), "{other}");
+            assert!(!used(tree, other), "{other}");
+        }
     }
 
     #[test]
@@ -814,7 +858,7 @@ mod tests {
             .map(|n| uses(&at(n), "Write", json!({"file_path": format!("/w/{n}.md")})))
             .collect();
         rows.push(uses(&at(41), "Write", json!({"file_path": "/w/39.md"})));
-        let got = shown(rows.into_iter(), |_| true);
+        let got = shown(Some("-w-app"), rows.into_iter(), |_| true);
         assert_eq!(got.len(), MAX_MADE);
         assert_eq!(got.last().unwrap().target, "/w/39.md");
         assert_eq!(got.iter().filter(|s| s.target == "/w/39.md").count(), 1);

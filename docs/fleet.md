@@ -3297,7 +3297,8 @@ that profile, a failure for one; of the text and the last 5 comments only what p
 that repository wrote), and up to 3 `md` or `txt` documents of the session's repository (the section that is
 named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
 shows the whole sentence, row or line of code that has the quote word for word, as the source has it, with a
-"not" in it or in the line above its list; a step that isn't quoted so is dropped, and so is one that is ticked
+"not" in it, in what leads it in or in a heading over it. In doubt it shows nothing: one with "Don't do this yet"
+beside it, under "Wrong", "Old values" or "Before this change", or in a hidden comment is dropped. A step that isn't quoted so is dropped, and so is one that is ticked
 off or struck out. For a profile without `store_text` nothing it names is read: only the message counts. Where
 no step is left the row says `it didn't say what to change`, or `couldn't read #163` where that is why, and
 `tab` asks the session for the steps. With an older server or agent, an
