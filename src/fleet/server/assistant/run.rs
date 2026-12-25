@@ -10549,6 +10549,20 @@ mod tests {
             Some(&merge),
         );
         assert_eq!(looks.len(), 1);
+        // Another issue of its key says where it is.
+        let mut known = p.clone();
+        known.shown = vec![pooltime_plugin::Shown {
+            label: "ABC".into(),
+            target: "https://linear.app/shop/issue/".into(),
+            from: "tracker".into(),
+            ..Default::default()
+        }];
+        for first in [Some("the eight mocks"), None] {
+            let (looks, _) = looks_of(&s, &known, StallKind::Question, first);
+            let built = looks.iter().filter(|l| l.from == looks::BUILT);
+            let built: Vec<&str> = built.map(|l| l.target.as_str()).collect();
+            assert_eq!(built, ["https://linear.app/shop/issue/ABC-1711"]);
+        }
         // With nothing to look at first, no name without an address.
         assert!(!found(None).iter().any(|l| l.target == "ABC-1711"));
     }
