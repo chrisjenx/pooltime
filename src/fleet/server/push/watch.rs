@@ -352,12 +352,14 @@ const RETRY_MIN: Duration = Duration::from_secs(60);
 const RETRY_MAX: Duration = Duration::from_secs(900);
 
 /// Per device: one push per session and event each `min_interval`, and at most [`GLOBAL_CAP`] in
-/// any [`GLOBAL_WINDOW`]. Flags keep an interval of their own, which delays them.
+/// any [`GLOBAL_WINDOW`]. Flags and news each keep an interval of their own, which delays them.
 pub struct Limiter {
     min_interval: Duration,
     last: HashMap<(String, String, PushEvent), Instant>,
     /// The last push that told a device of a session's flag.
     flags: HashMap<(String, String), Instant>,
+    /// The last push that told a device of a session's news.
+    news: HashMap<(String, String), Instant>,
     /// (device, session) whose flag's push failed: when it may be tried again, and the wait that
     /// made.
     retries: HashMap<(String, String), (Instant, Duration)>,
@@ -370,6 +372,7 @@ impl Limiter {
             min_interval,
             last: HashMap::new(),
             flags: HashMap::new(),
+            news: HashMap::new(),
             retries: HashMap::new(),
             recent: HashMap::new(),
         }
@@ -415,6 +418,22 @@ impl Limiter {
         self.flags
             .retain(|_, t| now.saturating_duration_since(*t) < keep);
         self.flags
+            .insert((device.to_owned(), session.to_owned()), now);
+    }
+
+    /// [`Limiter::flag_waits`] for news.
+    pub fn news_waits(&self, device: &str, session: &str, now: Instant) -> bool {
+        self.news
+            .get(&(device.to_owned(), session.to_owned()))
+            .is_some_and(|t| now.saturating_duration_since(*t) < self.min_interval)
+    }
+
+    /// `device` was told of news of `session`.
+    pub fn news_sent(&mut self, device: &str, session: &str, now: Instant) {
+        let keep = self.min_interval;
+        self.news
+            .retain(|_, t| now.saturating_duration_since(*t) < keep);
+        self.news
             .insert((device.to_owned(), session.to_owned()), now);
     }
 
@@ -498,6 +517,7 @@ impl Limiter {
         self.recent.remove(device);
         self.last.retain(|k, _| k.0 != device);
         self.flags.retain(|k, _| k.0 != device);
+        self.news.retain(|k, _| k.0 != device);
         self.retries.retain(|k, _| k.0 != device);
     }
 }

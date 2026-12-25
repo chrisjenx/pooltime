@@ -2,7 +2,8 @@
 //! still worth sending once they have been away for `idle_after`: each session that still needs
 //! input (never dropped, only delayed), and each finish or move nobody saw at a view since.
 //! A flag's push goes through here even when they are away, so that one past a device's limit
-//! is sent later: a session that works on gets no reminder to make up for it.
+//! is sent later: a session that works on gets no reminder to make up for it. News a session's
+//! agent has for its owner waits here for either reason.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -48,13 +49,32 @@ struct Move {
     at: Instant,
 }
 
+/// What a session's agent tells its owner once ([`super::news`]). No `Debug`: the message is never
+/// logged.
+#[derive(Clone)]
+pub struct News {
+    pub session_id: String,
+    /// What the session is called ([`Transition::name`]).
+    pub name: String,
+    pub profile_label: Option<String>,
+    /// One line.
+    pub message: String,
+    /// When it was told: a view's input after this means the owner saw it.
+    pub at: Instant,
+    /// The devices done with it: it reached them, or failed to.
+    pub done: HashSet<String>,
+}
+
 /// The pushes held back while the owner is active, at most one per session and kind (a newer one
 /// replaces it, as it would replace it on the phone): a session's held wait and its held move
-/// are kept apart, so a move never drops a needs-input that still waits.
+/// are kept apart, so a move never drops a needs-input that still waits. So is its news, until
+/// it is known which of them goes ([`Held::release`], [`Held::release_news`]).
 #[derive(Default)]
 pub struct Held {
     items: HashMap<String, Item>,
     moves: HashMap<String, Move>,
+    /// At most one per session, which bounds it: it takes no room from the others.
+    news: HashMap<String, News>,
 }
 
 /// Whether a push of `event` tells of a wait (kept until the session stops waiting), rather than
@@ -126,12 +146,28 @@ impl Held {
         None
     }
 
+    /// Hold `n` in place of its session's older news.
+    pub fn hold_news(&mut self, n: News) {
+        self.news.insert(n.session_id.clone(), n);
+    }
+
+    /// Forget session `session`'s held news: something newer goes in its place.
+    pub fn drop_news(&mut self, session: &str) {
+        self.news.remove(session);
+    }
+
+    pub fn has_news(&self, session: &str) -> bool {
+        self.news.contains_key(session)
+    }
+
+    /// How many are held, but for news.
     pub fn len(&self) -> usize {
         self.items.len() + self.moves.len()
     }
 
+    /// Whether nothing is held, news included.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len() == 0 && self.news.is_empty()
     }
 
     /// The held pushes still worth sending now that the owner is away, in the order they happened;
@@ -139,8 +175,8 @@ impl Held {
     /// may bring the push up to date) says it [`Still::Waits`], is
     /// kept unsent while that is [`Still::Unknown`] (for at most [`FORGET_AFTER`]); a finish while
     /// its session `still_finished` (it did not start a new turn) and no view saw input after it
-    /// (`seen_after`). What it returns stays held until [`Held::sent`] (a catch-up the cap cut
-    /// short is retried).
+    /// (`seen_after`), and its session has no news to go, which says more. What it returns stays
+    /// held until [`Held::sent`] (a catch-up the cap cut short is retried).
     pub fn release(
         &mut self,
         now: Instant,
@@ -148,9 +184,11 @@ impl Held {
         still_finished: impl Fn(&str) -> bool,
         seen_after: impl Fn(Instant) -> bool,
     ) -> Vec<Transition> {
+        let news = &self.news;
         self.items.retain(|id, item| {
             if !waits(item.transition.event) {
-                return still_finished(id) && !seen_after(item.at);
+                let has_news = news.get(id).is_some_and(|n| !seen_after(n.at));
+                return still_finished(id) && !seen_after(item.at) && !has_news;
             }
             match still(&mut item.transition) {
                 Still::Waits => {
@@ -184,6 +222,26 @@ impl Held {
             .collect();
         out.sort_by_key(|m| m.at);
         out.into_iter().map(|m| m.notice).collect()
+    }
+
+    /// The held news to send now (and forgotten here), in the order it was told: not that of a
+    /// session whose wait is held (after [`Held::release`]: that goes instead), nor what a view
+    /// saw input after, nor that of a session which may tell none (any more, `may_tell`).
+    pub fn release_news(
+        &mut self,
+        may_tell: impl Fn(&str) -> bool,
+        seen_after: impl Fn(Instant) -> bool,
+    ) -> Vec<News> {
+        let items = &self.items;
+        let wait_held = |id: &str| items.get(id).is_some_and(|i| waits(i.transition.event));
+        let mut out: Vec<News> = self
+            .news
+            .drain()
+            .map(|(_, n)| n)
+            .filter(|n| may_tell(&n.session_id) && !seen_after(n.at) && !wait_held(&n.session_id))
+            .collect();
+        out.sort_by_key(|n| n.at);
+        out
     }
 
     /// Whether session `session`'s held push already reached device `token`.

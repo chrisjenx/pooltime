@@ -21,8 +21,8 @@ use super::placement::PlacementError;
 use super::push::{PushConfigView, PushPrefs};
 use super::{CallError, FleetState};
 use crate::fleet::proto::{
-    capability, Command, CommandPoll, CommandResult, MachineReport, PastedImage, ReportAnswer,
-    Snapshot, StartOn, ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
+    capability, Command, CommandPoll, CommandResult, MachineReport, NotifyAnswer, NotifyRequest,
+    PastedImage, ReportAnswer, Snapshot, StartOn, ACKS_HEADER, PROTOCOL_VERSION, VERSION_HEADER,
 };
 use crate::server::auth::{bearer_of, FleetClient};
 
@@ -205,6 +205,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fleet/v1/push/unregister", post(push_unregister))
         .route("/fleet/v1/push/prefs", post(push_prefs))
         .route("/fleet/v1/presence", post(presence))
+        .route("/fleet/v1/notify", post(notify))
         .route("/fleet/v1/blobs/{*rest}", any(blobs))
         .route("/fleet/v1/pool/{*rest}", any(pool))
         .merge(assistant::routes())
@@ -1775,6 +1776,34 @@ async fn presence(
         json_body(&body, r#"{"focused": true, "idle_ms": 0}"#)?;
     state.presence_report(&p.name, report);
     Ok(Json(json!({ "ok": true })))
+}
+
+/// `POST /fleet/v1/notify`: news for the owner from a session of the calling machine (its agent
+/// called `PushNotification`). A session of another machine is answered as an unknown one. The
+/// message is never logged.
+async fn notify(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<NotifyAnswer>, ApiError> {
+    let p = mcp::machine(&state, &headers, "notifications")?;
+    let req: NotifyRequest = json_body(
+        &body,
+        r#"{"session_id": "…", "message": "Build 12 is green"}"#,
+    )?;
+    let row = state.registry().listed(&req.session_id, Instant::now());
+    let row = row
+        .filter(|s| s.machine == p.name)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "this machine has no such session"))?;
+    // Its own task: a caller that gives up must not stop it between a push and its record.
+    let news =
+        tokio::spawn(
+            async move { super::push::news(&state, &row.info.session_id, &req.message).await },
+        );
+    let delivered = news
+        .await
+        .map_err(|_| internal(anyhow::anyhow!("the push task failed")))?;
+    Ok(Json(NotifyAnswer { delivered }))
 }
 
 async fn blobs() -> ApiError {

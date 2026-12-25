@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use self::fcm::{Fcm, Outcome};
-use self::gate::{Held, Still};
+use self::gate::{Held, News, Still};
 use self::remind::{Reminders, Wait};
 use self::watch::{Detector, Limiter, Transition};
 use super::assistant::claims::Fate;
@@ -28,7 +28,7 @@ use super::auth::FleetAuth;
 pub use super::auth::PushToken;
 use super::FleetState;
 use crate::config::{AndroidPushCfg, PushCfg, PushEvent};
-use crate::fleet::proto::Snapshot;
+use crate::fleet::proto::{FleetSession, NewsOutcome, Snapshot};
 use crate::util::now_ms;
 
 /// `GET /fleet/v1/push`: whether this server sends pushes and how a view's app sets them up.
@@ -49,6 +49,13 @@ pub struct PushConfigView {
 
 /// The longest session name a push shows.
 const NAME_MAX: usize = 60;
+
+/// The longest message of a session's news a push shows.
+const NEWS_MAX: usize = 200;
+
+/// `data.event` of a session's news ([`news`]). Phone apps go by the category, so ones that don't
+/// know it show it as any "Needs you".
+const NEWS: &str = "news";
 
 /// The push configuration of a fleet server and, when it is on and its service account loaded,
 /// the sender.
@@ -268,7 +275,7 @@ pub struct Notice {
     pub title: String,
     /// With names, what happened ("Needs your input"); else the generic sentence.
     pub body: String,
-    /// `data.event`: `needs_input`, `reminder`, `finished`, `held`, `moved`, `move_stuck`,
+    /// `data.event`: `needs_input`, `reminder`, `finished`, `held`, `news`, `moved`, `move_stuck`,
     /// `move_failed`, `test` or `clear`.
     pub event: String,
     pub category: Category,
@@ -351,6 +358,30 @@ impl Notice {
         }
     }
 
+    /// The notice for `n`: its message only with `include_names`, as [`Notice::of`] says of the
+    /// rest.
+    pub fn news(n: &News, include_names: bool, profiles: usize) -> Notice {
+        let name = include_names.then(|| cut_name(&n.name));
+        let profile = n
+            .profile_label
+            .clone()
+            .filter(|l| include_names && profiles >= 2 && !l.trim().is_empty());
+        Notice {
+            title: name.clone().unwrap_or_else(|| "pooltime".into()),
+            body: match include_names {
+                true => n.message.clone(),
+                false => "A session has news for you".into(),
+            },
+            event: NEWS.into(),
+            category: Category::NeedsInput,
+            session: Some(n.session_id.clone()),
+            silent: false,
+            name,
+            profile,
+            clear: false,
+        }
+    }
+
     pub fn test() -> Notice {
         Notice {
             title: "pooltime".into(),
@@ -398,10 +429,14 @@ impl Notice {
             return (self.title.clone(), self.body.clone());
         };
         let mut what = self.body.clone();
-        if let Some(first) = what.get(..1) {
-            what = first.to_lowercase() + &what[1..];
-        }
-        let text = format!("{name} {what}");
+        let text = if self.event == NEWS {
+            format!("{name}: {what}")
+        } else {
+            if let Some(first) = what.get(..1) {
+                what = first.to_lowercase() + &what[1..];
+            }
+            format!("{name} {what}")
+        };
         let body = match &self.profile {
             Some(label) => format!("{label} · {text}"),
             None => text,
@@ -613,7 +648,7 @@ pub enum Shown {
     Item,
     /// Finished: removed when the owner comes to a view.
     Finished,
-    /// A move: removed only with its session.
+    /// A move, or news: removed only with its session.
     Other,
 }
 
@@ -622,11 +657,19 @@ impl Shown {
         if n.event == PushEvent::Held.as_str() {
             return Shown::Item;
         }
+        if n.event == NEWS {
+            return Shown::Other;
+        }
         match n.category {
             Category::NeedsInput | Category::Reminder => Shown::Waiting,
             Category::Finished => Shown::Finished,
             Category::System => Shown::Other,
         }
+    }
+
+    /// Whether it goes when what it tells of ends.
+    fn is_wait(self) -> bool {
+        matches!(self, Shown::Waiting | Shown::Flag | Shown::Item)
     }
 }
 
@@ -676,6 +719,29 @@ impl Dispatcher {
         out
     }
 
+    /// [`Dispatcher::stale`] by what `snap` says (`needs` is made of it) and the assistant's items.
+    fn ended(
+        &self,
+        state: &FleetState,
+        snap: &Snapshot,
+        needs: &Needs<'_>,
+    ) -> Vec<(String, String)> {
+        let live = |id: &str| snap.sessions.iter().any(|s| s.info.session_id == id);
+        self.stale(
+            |id| needs.owner.contains(id),
+            live,
+            |id| live(id) || needs.away.contains(id),
+            |id| open_item(state, id),
+            |id| needs.flags.contains_key(id),
+        )
+    }
+
+    /// Forget the questions told of that were answered. Offline, one may still stand.
+    fn forget_answered(&mut self, needs: &Needs<'_>) {
+        self.asked
+            .retain(|id| needs.input.contains(id.as_str()) || needs.away.contains(id.as_str()));
+    }
+
     /// Session `id`'s notification on device `token` is gone (or never will be cleared).
     fn forget(&mut self, token: &str, id: &str) {
         let key = (token.to_owned(), id.to_owned());
@@ -703,12 +769,18 @@ impl Dispatcher {
                 self.last_failure = None;
                 match (&notice.session, notice.clear) {
                     (Some(id), false) => {
-                        let kind = Shown::of(notice);
+                        let key = (device.token.clone(), id.clone());
+                        let mut kind = Shown::of(notice);
+                        if notice.event == NEWS {
+                            // In place of a wait's, it goes when that ends.
+                            let before = self.shown.get(&key).copied();
+                            kind = before.filter(|k| k.is_wait()).unwrap_or(kind);
+                        }
                         if kind == Shown::Finished {
                             // A clear of the finished still owed would remove this new one.
                             self.owed_finished.remove(&device.token);
                         }
-                        self.shown.insert((device.token.clone(), id.clone()), kind);
+                        self.shown.insert(key, kind);
                     }
                     (Some(id), true) => self.forget(&device.token, id),
                     (None, true) => {
@@ -1102,10 +1174,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                         dispatcher,
                         held,
                     } = &mut *sender;
-                    // Offline, a question may still stand.
-                    dispatcher.asked.retain(|id| {
-                        needs.input.contains(id.as_str()) || needs.away.contains(id.as_str())
-                    });
+                    dispatcher.forget_answered(&needs);
                     // A flag raised during a wait goes too, unless the owner was told of the wait.
                     if cfg.events.contains(&PushEvent::NeedsInput) {
                         for t in detector.late_flags() {
@@ -1127,6 +1196,13 @@ pub fn spawn(state: &Arc<FleetState>) {
                         let hold = active || t.what.is_some();
                         !hold || held.hold(t.clone(), now).is_some() // full: it goes now
                     });
+                    // Older news must not go later in place of a wait told of now.
+                    for t in transitions
+                        .iter()
+                        .filter(|t| t.event == PushEvent::NeedsInput)
+                    {
+                        held.drop_news(&t.session_id);
+                    }
                     if !transitions.is_empty() {
                         let tally = deliver(
                             &state.auth,
@@ -1153,7 +1229,8 @@ pub fn spawn(state: &Arc<FleetState>) {
                         .collect();
                     let item_open = |id: &str| open_item(&state, id);
                     if !active && !held.is_empty() {
-                        let seen = |at| state.presence.input_after(at);
+                        // With no cool-off a view's input says nothing.
+                        let seen = |at| !cfg.idle_after.is_zero() && state.presence.input_after(at);
                         // Moves first: a session's wait, sent after, is what its entry shows.
                         let moves = held.release_moves(seen);
                         let mut tally = Tally::default();
@@ -1170,6 +1247,8 @@ pub fn spawn(state: &Arc<FleetState>) {
                             |id| finished_now(&snap, id),
                             seen,
                         );
+                        let news = held.release_news(|id| may_tell(&state, &snap, id), seen);
+                        let mut sounded = HashSet::new();
                         let t = catch_up(
                             &state.auth,
                             &cfg,
@@ -1182,8 +1261,21 @@ pub fn spawn(state: &Arc<FleetState>) {
                             },
                             profile_count(&snap),
                             now,
+                            &mut sounded,
                         )
                         .await;
+                        tally.sent += t.sent;
+                        tally.dropped += t.dropped;
+                        tally.failed += t.failed;
+                        tally.skipped += t.skipped;
+                        let told = news.len();
+                        let out = NewsRound {
+                            held,
+                            limiter,
+                            dispatcher,
+                            sounded: &mut sounded,
+                        };
+                        let t = send_news(&state, &snap, news, out).await;
                         tally.sent += t.sent;
                         tally.dropped += t.dropped;
                         tally.failed += t.failed;
@@ -1191,7 +1283,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                         // Not for one that waits for a limit or another try: that is every tick.
                         if tally.sent > 0 {
                             tracing::info!(
-                                held = due.len() + moves.len(),
+                                held = due.len() + moves.len() + told,
                                 sent = tally.sent,
                                 dropped = tally.dropped,
                                 failed = tally.failed,
@@ -1203,20 +1295,7 @@ pub fn spawn(state: &Arc<FleetState>) {
                     // Remove from the phones what no longer matters: a wait that ended, a held
                     // item that closed (with no flag up: it took the place of that push), a
                     // session that is gone, and the finishes once the owner is at a view.
-                    let known = |id: &str| {
-                        live.contains(id)
-                            || snap
-                                .offline_sessions
-                                .iter()
-                                .any(|s| s.info.session_id == id)
-                    };
-                    let gone = dispatcher.stale(
-                        |id| needs.owner.contains(id),
-                        |id| live.contains(id),
-                        known,
-                        item_open,
-                        |id| needs.flags.contains_key(id),
-                    );
+                    let gone = dispatcher.ended(&state, &snap, &needs);
                     for (id, what) in dispatcher.told.drain(..) {
                         detector.told(&id, &what);
                     }
@@ -1339,6 +1418,7 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
     }) else {
         return;
     };
+    held.drop_news(session_id);
     let tally = deliver(
         &state.auth,
         cfg,
@@ -1355,6 +1435,174 @@ pub async fn held(state: &FleetState, session_id: &str, name: &str) {
         skipped = tally.skipped,
         "fleet push: held item"
     );
+}
+
+/// The agent of session `session_id` (the id it is reported under) has news for its owner, in its
+/// own words: one push with `message`, in place of what the phone shows of that session. It raises
+/// no flag and gets no reminders. It waits in [`Held`] while the owner is at a view, and for the
+/// limits. As the flags do, it follows the `needs_input` event.
+pub async fn news(state: &FleetState, session_id: &str, message: &str) -> NewsOutcome {
+    let cfg = &state.push.cfg;
+    let Some(sender) = state.push.sender.as_ref() else {
+        return NewsOutcome::Off;
+    };
+    let Some(message) = super::needs_you::one_line_of(message, NEWS_MAX) else {
+        return NewsOutcome::Off;
+    };
+    let mut sender = sender.lock().await;
+    let Sender {
+        limiter,
+        dispatcher,
+        held,
+    } = &mut *sender;
+    // Read under the lock: an older one would call a question the push loop just told of ended.
+    let snap = state.snapshot();
+    if !cfg.events.contains(&PushEvent::NeedsInput) || !may_tell(state, &snap, session_id) {
+        return NewsOutcome::Off;
+    }
+    let Some(session) = listed(&snap, session_id) else {
+        return NewsOutcome::Off;
+    };
+    match state.auth.push_tokens(None) {
+        Ok(d) if d.iter().any(|d| d.wants(Category::NeedsInput)) => {}
+        Ok(_) => return NewsOutcome::Off,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return NewsOutcome::Off;
+        }
+    }
+    let n = News {
+        session_id: session_id.to_owned(),
+        name: watch::display_name(session),
+        profile_label: watch::profile_label_of(session),
+        message,
+        at: Instant::now(),
+        done: HashSet::new(),
+    };
+    if state.owner_active() {
+        held.hold_news(n);
+        return NewsOutcome::Held;
+    }
+    held.drop_news(session_id);
+    let out = NewsRound {
+        held: &mut *held,
+        limiter,
+        dispatcher,
+        sounded: &mut HashSet::new(),
+    };
+    let tally = send_news(state, &snap, vec![n], out).await;
+    tracing::info!(
+        sent = tally.sent,
+        dropped = tally.dropped,
+        failed = tally.failed,
+        skipped = tally.skipped,
+        "fleet push: news"
+    );
+    if tally.sent > 0 {
+        NewsOutcome::Sent
+    } else if held.has_news(session_id) {
+        NewsOutcome::Held
+    } else {
+        NewsOutcome::Off
+    }
+}
+
+/// Session `id` in `snap`, offline ones included.
+fn listed<'a>(snap: &'a Snapshot, id: &str) -> Option<&'a FleetSession> {
+    let mut all = snap.sessions.iter().chain(&snap.offline_sessions);
+    all.find(|s| s.info.session_id == id)
+}
+
+/// Whether session `id` may tell its owner news: it is still there, and not automated.
+fn may_tell(state: &FleetState, snap: &Snapshot, id: &str) -> bool {
+    listed(snap, id).is_some() && state.registry().automated(id).is_none()
+}
+
+/// What a round of news works with.
+struct NewsRound<'a> {
+    held: &'a mut Held,
+    limiter: &'a mut Limiter,
+    dispatcher: &'a mut Dispatcher,
+    /// The devices that this batch of pushes made a sound on.
+    sounded: &'a mut HashSet<String>,
+}
+
+/// Send `news` now. What `min_interval`, a device's cap or a backoff holds back for a device is
+/// held for it and goes on a later tick; a push that fails is not tried again.
+async fn send_news(
+    state: &FleetState,
+    snap: &Snapshot,
+    news: Vec<News>,
+    out: NewsRound<'_>,
+) -> Tally {
+    let NewsRound {
+        held,
+        limiter,
+        dispatcher,
+        sounded,
+    } = out;
+    let mut tally = Tally::default();
+    if news.is_empty() {
+        return tally;
+    }
+    let devices = match state.auth.push_tokens(None) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read push tokens");
+            return tally;
+        }
+    };
+    // A wait that ended just now is not one the news stands in for.
+    let needs = Needs::of(snap);
+    dispatcher.forget_answered(&needs);
+    let ended = dispatcher.ended(state, snap, &needs);
+    let profiles = profile_count(snap);
+    for mut n in news {
+        let notice = Notice::news(&n, state.push.cfg.include_names, profiles);
+        let mut short = false;
+        for device in devices.iter().filter(|d| d.wants(notice.category)) {
+            let now = Instant::now();
+            if n.done.contains(&device.token) {
+                continue;
+            }
+            if limiter.news_waits(&device.token, &n.session_id, now) {
+                short = true;
+                continue;
+            }
+            if dispatcher.backing_off() || !limiter.allow_catch_up(&device.token, now) {
+                tally.skipped += 1;
+                short = true;
+                continue;
+            }
+            let notice = Notice {
+                silent: !sounded.insert(device.token.clone()),
+                ..notice.clone()
+            };
+            let o = dispatcher.send(&state.auth, &notice, device).await;
+            count(&mut tally, &o);
+            match o {
+                Outcome::Sent => {
+                    limiter.reached(&device.token);
+                    limiter.news_sent(&device.token, &n.session_id, now);
+                    let key = (device.token.clone(), n.session_id.clone());
+                    if ended.contains(&key) {
+                        dispatcher.shown.insert(key, Shown::Other);
+                    }
+                }
+                Outcome::RetryLater(_) => {
+                    short = true;
+                    continue;
+                }
+                Outcome::Failed(_) => limiter.give_back(&device.token),
+                Outcome::Unregistered => limiter.forget(&device.token),
+            }
+            n.done.insert(device.token.clone());
+        }
+        if short {
+            held.hold_news(n);
+        }
+    }
+    tally
 }
 
 /// The longest error a "Move stuck" push carries, in characters.
@@ -1696,7 +1944,7 @@ struct CatchUp<'a> {
 /// reminders of the wait count from when it was told. A flag alone also waits out `min_interval`
 /// since the device last heard of one of that session, and one that failed is tried again, less
 /// and less often, since a session that works on gets no reminder. Only the first push to a
-/// device in one batch sounds.
+/// device in one batch sounds (`sounded`: the devices one did on).
 async fn catch_up(
     auth: &FleetAuth,
     cfg: &PushCfg,
@@ -1704,6 +1952,7 @@ async fn catch_up(
     c: CatchUp<'_>,
     profiles: usize,
     now: Instant,
+    sounded: &mut HashSet<String>,
 ) -> Tally {
     let CatchUp {
         held,
@@ -1722,7 +1971,6 @@ async fn catch_up(
             return tally;
         }
     };
-    let mut sounded: HashSet<String> = HashSet::new();
     for t in due {
         let notice = Notice::of(t, cfg.include_names, profiles);
         let mut short = false;
@@ -3157,6 +3405,7 @@ mod tests {
             },
             1,
             now,
+            &mut HashSet::new(),
         )
         .await
     }
@@ -4298,7 +4547,8 @@ mod tests {
             limiter,
             dispatcher,
         };
-        catch_up(&state.auth, &state.push.cfg, &due, c, 1, now).await
+        let sounded = &mut HashSet::new();
+        catch_up(&state.auth, &state.push.cfg, &due, c, 1, now, sounded).await
     }
 
     /// The reminders due now of the flag, which has blocked "s0" for 20 minutes.
@@ -4722,5 +4972,362 @@ mod tests {
         // Not claimed: one wait per session, the question's.
         let out = unclaimed_waits(&waits, |_| false, &mut memo, at(91));
         assert_eq!(out, [w(at(90), None)]);
+    }
+
+    /// Waits until the push loop has nothing held, or fails.
+    async fn nothing_held(state: &FleetState) {
+        for _ in 0..1000 {
+            let sender = state.push.sender.as_ref().unwrap().lock().await;
+            if sender.held.is_empty() {
+                return;
+            }
+            drop(sender);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("something is still held");
+    }
+
+    #[tokio::test]
+    async fn news_goes_out_once_with_its_message_only_with_names() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        let long = format!("Build\n 12  is green {}", "and so on ".repeat(30));
+        assert_eq!(news(&state, "s0", &long).await, NewsOutcome::Sent);
+        a_tick().await;
+        let sent = fake.messages();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let data = &sent[0]["data"];
+        assert_eq!(
+            (&data["event"], &data["title"]),
+            (&json!("news"), &json!("fix-login"))
+        );
+        assert_eq!(
+            (&data["category"], &data["channel"]),
+            (&json!("needs_input"), &json!("waiting"))
+        );
+        let body = data["body"].as_str().unwrap();
+        assert!(
+            body.starts_with("Build 12 is green and so on and"),
+            "{body}"
+        );
+        assert!((190..=200).contains(&body.chars().count()), "{body}");
+        assert_eq!(
+            news(&state, "s0", " \n ").await,
+            NewsOutcome::Off,
+            "nothing to say"
+        );
+
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = quiet_fleet(d.path(), &fake);
+        add_device(&state, "old", Platform::Android, None);
+        add_device(&state, "iphone", Platform::Ios, Some(PushPrefs::default()));
+        let draws = PushPrefs {
+            draws: true,
+            ..PushPrefs::default()
+        };
+        add_device(&state, "draws", Platform::Android, Some(draws));
+        s0(&state, SessionState::Working);
+        assert_eq!(
+            news(&state, "s0", "Build 12 is green").await,
+            NewsOutcome::Sent
+        );
+        let sent = fake.messages();
+        assert_eq!(sent.len(), 4);
+        for m in sent {
+            let text = m.to_string();
+            assert!(
+                !text.contains("green") && !text.contains("fix-login"),
+                "{m}"
+            );
+            let shown = if m["token"] == "draws" {
+                &m["data"]
+            } else {
+                &m["notification"]
+            };
+            assert_eq!(shown["title"], "pooltime");
+            assert_eq!(shown["body"], "A session has news for you");
+        }
+    }
+
+    #[test]
+    fn an_app_that_draws_nothing_shows_news_after_the_session_s_name() {
+        let n = News {
+            session_id: "s0".into(),
+            name: "fix-login".into(),
+            profile_label: Some("Work".into()),
+            message: "PR 12 is ready".into(),
+            at: Instant::now(),
+            done: HashSet::new(),
+        };
+        let classic = |profiles| Notice::news(&n, true, profiles).classic_body();
+        assert_eq!(classic(1), "fix-login: PR 12 is ready");
+        assert_eq!(classic(2), "Work · fix-login: PR 12 is ready");
+    }
+
+    #[tokio::test]
+    async fn news_waits_while_the_owner_is_at_a_view() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Held);
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Held);
+        a_tick().await;
+        assert!(bodies(&fake).is_empty(), "held: {:?}", bodies(&fake));
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["two"]);
+        // Input at a view after it: the owner saw it there.
+        typing(&state);
+        assert_eq!(news(&state, "s0", "three").await, NewsOutcome::Held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        typing(&state);
+        nothing_held(&state).await;
+        assert_eq!(bodies(&fake), ["two"]);
+    }
+
+    #[tokio::test]
+    async fn news_raises_no_flag() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        assert_eq!(
+            news(&state, "s0", "Build 12 is green").await,
+            NewsOutcome::Sent
+        );
+        assert_eq!(state.snapshot().sessions[0].info.needs_you, None);
+        // Nor does it end with anything the session does: it stays until replaced.
+        s0(&state, SessionState::Stopped);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Build 12 is green"]);
+        // A flag that says the same is still told.
+        state.raise_flag("s0", "Build 12 is green", false).unwrap();
+        told(&fake, 2).await;
+        assert_eq!(bodies(&fake)[1], "Needs you: Build 12 is green");
+    }
+
+    #[tokio::test]
+    async fn news_of_an_automated_session_is_off() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        // Tagged while its news is held: that is dropped too.
+        typing(&state);
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Held);
+        state.tag("s0", Some(Default::default())).unwrap();
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Off);
+        nothing_held(&state).await;
+        assert_eq!(news(&state, "s0", "three").await, NewsOutcome::Off);
+        assert!(bodies(&fake).is_empty(), "{:?}", bodies(&fake));
+    }
+
+    #[tokio::test]
+    async fn news_nobody_takes_is_off() {
+        let fake = fake::fake_fcm().await;
+        let off = |change: fn(&mut PushCfg), prefs: PushPrefs| {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet_with(d.path(), &fake, false, Some(prefs), change);
+            s0(&state, SessionState::Working);
+            // Held for nobody, either.
+            typing(&state);
+            (d, state)
+        };
+        let all = PushPrefs::default();
+        let no_needs = PushPrefs {
+            needs_input: false,
+            ..all
+        };
+        for (change, prefs) in [
+            ((|p| p.enabled = false) as fn(&mut PushCfg), all),
+            (|p| p.events = vec![PushEvent::Finished], all),
+            (|_| {}, no_needs),
+        ] {
+            let (_d, state) = off(change, prefs);
+            assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Off);
+        }
+        let (_d, state) = off(|_| {}, all);
+        assert_eq!(news(&state, "gone", "one").await, NewsOutcome::Off);
+        assert!(fake.messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn news_within_the_interval_goes_later_with_the_newest_text() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let every = Duration::from_secs(4);
+        let state = flag_fleet_every(d.path(), &fake, false, every).await;
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
+        let first = Instant::now();
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Held);
+        assert_eq!(news(&state, "s0", "three").await, NewsOutcome::Held);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["one"]);
+        told(&fake, 2).await;
+        assert!(first.elapsed() > every - Duration::from_millis(500));
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["one", "three"]);
+        // A question that comes meanwhile is not covered by the older news.
+        assert_eq!(news(&state, "s0", "four").await, NewsOutcome::Held);
+        s0(&state, SessionState::Blocked);
+        told(&fake, 3).await;
+        tokio::time::sleep(every + Duration::from_millis(500)).await;
+        assert_eq!(bodies(&fake)[2..], ["Needs your input"]);
+    }
+
+    #[tokio::test]
+    async fn with_no_cool_off_input_at_a_view_drops_no_news() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_with(d.path(), &fake, false, Some(PushPrefs::default()), |p| {
+            p.idle_after = Duration::ZERO;
+            p.include_names = true;
+            p.min_interval = Duration::from_secs(2);
+        });
+        s0(&state, SessionState::Working);
+        state.start_push();
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Held);
+        typing(&state);
+        fake.wait_for(2).await;
+        nothing_held(&state).await;
+        let last = &fake.messages()[1]["notification"]["body"];
+        assert_eq!(last, "fix-login: two");
+    }
+
+    #[tokio::test]
+    async fn news_past_the_cap_goes_later_and_a_failed_one_does_not() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        let sender = || state.push.sender.as_ref().unwrap().lock();
+        while (sender().await.limiter).allow_catch_up("live-token", Instant::now()) {}
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Held);
+        a_tick().await;
+        assert!(bodies(&fake).is_empty());
+        sender().await.limiter.forget("live-token");
+        told(&fake, 1).await;
+        assert_eq!(bodies(&fake), ["one"]);
+        fake.refuse(&["live-token"]);
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Off);
+        fake.refuse(&[]);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["one"]);
+    }
+
+    #[tokio::test]
+    async fn news_in_place_of_a_wait_s_notification_goes_when_the_wait_ends() {
+        use crate::fleet::server::assistant::store::{tests::held as an_item, Resolution};
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, true).await;
+        // A flag.
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 1).await;
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
+        a_tick().await;
+        assert_eq!(bodies(&fake).len(), 2, "no clear: {:?}", bodies(&fake));
+        state.settle_flag("s0").unwrap();
+        told(&fake, 3).await;
+        // A question.
+        s0(&state, SessionState::Blocked);
+        told(&fake, 4).await;
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Sent);
+        a_tick().await;
+        s0(&state, SessionState::Working);
+        told(&fake, 6).await;
+        // The assistant's item.
+        let store = state.assistant.as_ref().unwrap().store();
+        let id = store.insert_item(&an_item("s0", "fp")).unwrap();
+        held(&state, "s0", "fix-login").await;
+        assert_eq!(news(&state, "s0", "three").await, NewsOutcome::Sent);
+        a_tick().await;
+        store.resolve(id, Resolution::Answered, 1).unwrap();
+        state.bump();
+        told(&fake, 9).await;
+        assert_eq!(
+            bodies(&fake),
+            [
+                "Needs you: Plug in your iPhone",
+                "one",
+                "clear",
+                "Needs your input",
+                "two",
+                "clear",
+                "Needs you",
+                "three",
+                "clear"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn news_right_after_an_answer_is_not_cleared_with_the_question() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        s0(&state, SessionState::Blocked);
+        told(&fake, 1).await;
+        // Before the push loop sees the answer: it takes the lock only after this.
+        let working = vec![info("s0", SessionState::Working, "claude-work", "Work")];
+        let mini = MachineReport {
+            machine: "mini-1".into(),
+            sessions: working,
+            ..MachineReport::default()
+        };
+        state.registry().report("mini-1", mini, Instant::now());
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Sent);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs your input", "one"]);
+    }
+
+    #[tokio::test]
+    async fn held_news_gives_way_to_a_wait_but_not_to_a_finish() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        s0(&state, SessionState::Blocked);
+        a_look().await;
+        assert_eq!(news(&state, "s0", "one").await, NewsOutcome::Held);
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs your input"]);
+        s0(&state, SessionState::Working);
+        told(&fake, 2).await;
+        // It says more than the "Finished" that follows it.
+        typing(&state);
+        assert_eq!(news(&state, "s0", "two").await, NewsOutcome::Held);
+        s0(&state, SessionState::Done);
+        told(&fake, 3).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake)[2..], ["two"]);
+    }
+
+    #[tokio::test]
+    async fn only_the_first_of_the_news_held_sounds() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        let at = |id: &str| info(id, SessionState::Working, "claude-work", "Work");
+        report(&state, vec![at("s0"), at("s1")]);
+        typing(&state);
+        news(&state, "s0", "one").await;
+        news(&state, "s1", "two").await;
+        told(&fake, 2).await;
+        let sent = fake.messages();
+        let silent: Vec<_> = sent
+            .iter()
+            .filter(|m| m["data"]["event"] == "news")
+            .map(|m| (m["data"]["body"].clone(), m["data"]["silent"].clone()))
+            .collect();
+        assert_eq!(
+            silent,
+            [
+                (json!("one"), json!("false")),
+                (json!("two"), json!("true"))
+            ]
+        );
     }
 }

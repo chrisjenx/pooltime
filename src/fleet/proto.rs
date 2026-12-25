@@ -901,6 +901,34 @@ pub struct NeedsYou {
     pub since: u64,
 }
 
+/// `POST /fleet/v1/notify`: a session's agent has news for its owner (Claude Code's
+/// `PushNotification`). No `Debug`: the message is never logged.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NotifyRequest {
+    /// Any id the session goes by ([`SessionInfo::is`]).
+    pub session_id: String,
+    pub message: String,
+}
+
+/// The answer to a [`NotifyRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyAnswer {
+    pub delivered: NewsOutcome,
+}
+
+/// What became of a session's news.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewsOutcome {
+    /// At least one device got it.
+    Sent,
+    /// It waits: the owner is at a view, or a limit delays it.
+    Held,
+    /// It goes nowhere: push is off, no device wants it, the session is automated, or the push
+    /// failed.
+    Off,
+}
+
 /// Who says a session needs its owner ([`NeedsYou::source`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

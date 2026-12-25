@@ -605,3 +605,249 @@ async fn presence_route_needs_a_view_token_and_flips_owner_active() {
     assert_eq!(active().await, Some(json!(true)));
     eventually("the cool-off ran out", async || active().await.is_none()).await;
 }
+
+/// `pooltime agent notify-hook` as the machine whose fleet folder is `home/fleet`, given `input`
+/// on a stdin that stays open: its exit code, stdout, stderr and how long it took.
+async fn notify_hook(
+    home: &std::path::Path,
+    input: &str,
+) -> (Option<i32>, String, String, Duration) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pooltime"));
+    c.args(["agent", "notify-hook"])
+        .env("POOLTIME_HOME", home)
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let input = input.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let mut child = procs::spawn(&mut c);
+        let mut stdin = child.stdin.take().unwrap();
+        // It may be gone already (no agent here).
+        let _ = stdin.write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        drop(stdin);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let took = started.elapsed();
+        (
+            out.status.code(),
+            text(&out.stdout),
+            text(&out.stderr),
+            took,
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// What Claude Code gives the hook for a `PushNotification` of session `id`.
+fn hook_input(id: &str, message: &str) -> String {
+    json!({
+        "session_id": id,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "PushNotification",
+        "tool_input": {"message": message, "status": "proactive"},
+        "tool_response": {"sent": false},
+    })
+    .to_string()
+}
+
+/// A fleet that pushes to `fake`, with a phone and `mini-1` (its token) reporting one session.
+async fn news_fleet(dir: &std::path::Path, fake: &Fake) -> (crate::fleet_server::Fleet, String) {
+    let sa = service_account(dir, fake);
+    let f = start(Settings {
+        push: push_cfg(&sa, fake),
+        ..Settings::default()
+    })
+    .await;
+    let m = f.join(Role::Machine, "mini-1").await;
+    let v = f.join(Role::View, "phone").await;
+    let device = json!({"token": "live-token", "platform": "android"});
+    let r = f
+        .req("POST", "/fleet/v1/push/register", Some(&v), Some(device))
+        .await;
+    assert_eq!(r.status(), 200);
+    let mut report = machine("mini-1", &["app"], 1);
+    report.sessions[0].other_ids = vec!["now".into()];
+    f.report(&m, &report).await;
+    (f, m)
+}
+
+/// Joins `home` as machine `mini-1`, as `pooltime agent join` does; its token.
+async fn join_agent(f: &crate::fleet_server::Fleet, home: &std::path::Path) -> String {
+    let code = f.join_code(Role::Machine, "mini-1");
+    let dir = home.join("fleet");
+    let (cfg, _) = pooltime::fleet::agent::join(&dir, &code).await.unwrap();
+    cfg.token
+}
+
+#[tokio::test]
+async fn a_machine_can_only_notify_for_its_own_sessions() {
+    let fake = fake().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (f, mine) = news_fleet(dir.path(), &fake).await;
+    let other = f.join(Role::Machine, "mini-2").await;
+    f.report(&other, &machine("mini-2", &["app"], 1)).await;
+    let view = f.join(Role::View, "laptop").await;
+    let notify = async |token: Option<&str>, id: &str| {
+        let body = json!({"session_id": id, "message": "Build 12 is green"});
+        f.req("POST", "/fleet/v1/notify", token, Some(body)).await
+    };
+    assert_eq!(notify(None, "mini-1-s0").await.status(), 401);
+    assert_eq!(notify(Some(&view), "mini-1-s0").await.status(), 403);
+    let mut refused = Vec::new();
+    for id in ["mini-1-s0", "now", "nobody-s0"] {
+        let r = notify(Some(&other), id).await;
+        assert_eq!(r.status(), 404, "{id}");
+        refused.push(r.text().await.unwrap());
+    }
+    refused.dedup();
+    assert_eq!(
+        refused.len(),
+        1,
+        "another machine's looks like an unknown one"
+    );
+    let bad = json!({"session_id": "mini-1-s0"});
+    let r = f
+        .req("POST", "/fleet/v1/notify", Some(&mine), Some(bad))
+        .await;
+    assert_eq!(r.status(), 400);
+    assert!(fake.fcm().is_empty());
+
+    // By another id it goes by.
+    let r = notify(Some(&mine), "now").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"delivered": "sent"})
+    );
+    let sent = fake.fcm();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].2["message"]["data"]["session"], "mini-1-s0");
+    let r = notify(Some(&mine), "mini-1-s0").await;
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({"delivered": "held"})
+    );
+}
+
+#[tokio::test]
+async fn the_hook_hands_the_message_over_and_says_so() {
+    let fake = fake().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (f, _) = news_fleet(dir.path(), &fake).await;
+    // Joining again as mini-1 writes its agent.toml.
+    let home = tempfile::tempdir().unwrap();
+    let token = join_agent(&f, home.path()).await;
+    f.report(&token, &machine("mini-1", &["app"], 1)).await;
+    for delivered in ["sent", "held"] {
+        let (code, out, err, took) =
+            notify_hook(home.path(), &hook_input("mini-1-s0", delivered)).await;
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            out,
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": "pooltime delivers this to the user's phone (when they are away from it, at once); ignore \"Mobile push not sent\".",
+            }})
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "it doesn't wait for stdin's end: {took:?}"
+        );
+    }
+    assert_eq!(fake.fcm().len(), 1);
+    // Off, and a session the server doesn't know: nothing to say.
+    f.auth.tag("mini-1-s0", Some(Default::default())).unwrap();
+    for id in ["mini-1-s0", "nobody"] {
+        let (code, out, err, _) = notify_hook(home.path(), &hook_input(id, "x")).await;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (Some(0), "", ""),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_hook_prints_nothing_and_exits_0_when_the_server_is_away() {
+    let quiet = async |home: &std::path::Path, input: &str, why: &str| {
+        let (code, out, err, took) = notify_hook(home, input).await;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (Some(0), "", ""),
+            "{why}"
+        );
+        assert!(took < Duration::from_secs(9), "{why}: {took:?}");
+    };
+    let input = hook_input("mini-1-s0", "Build 12 is green");
+    let home = tempfile::tempdir().unwrap();
+    quiet(home.path(), &input, "no agent here").await;
+    let f = start(Settings::default()).await;
+    join_agent(&f, home.path()).await;
+    for (bad, why) in [
+        ("not json", "bad JSON"),
+        ("{}", "no message"),
+        (
+            r#"{"session_id": "mini-1-s0", "tool_input": "#,
+            "a stdin that stops midway",
+        ),
+    ] {
+        quiet(home.path(), bad, why).await;
+    }
+    // A server that takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let toml = home.path().join("fleet/agent.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let at = |base: &str| std::fs::write(&toml, text.replace(&f.base, base)).unwrap();
+    at(&format!("https://{}", silent.local_addr().unwrap()));
+    quiet(home.path(), &input, "a silent server").await;
+    at(&format!("https://{}", procs::free_addr()));
+    quiet(home.path(), &input, "no server").await;
+}
+
+/// The plugin's hook entry for `PushNotification`, run as Claude Code runs it.
+#[test]
+fn the_plugin_s_hook_is_silent_without_pooltime_on_the_path() {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/plugins/pooltime/hooks/hooks.json"
+    );
+    let hooks: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert!(hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"].is_string());
+    let entry = &hooks["hooks"]["PostToolUse"][0];
+    assert_eq!(entry["matcher"], "PushNotification");
+    let hook = &entry["hooks"][0];
+    assert_eq!(
+        (&hook["type"], &hook["timeout"]),
+        (&json!("command"), &json!(10))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let run = || {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", hook["command"].as_str().unwrap()])
+            .env("PATH", dir.path())
+            .stdin(std::process::Stdio::null());
+        let out = procs::output(&mut c);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    assert_eq!(run(), (Some(0), String::new(), String::new()));
+    // An older pooltime doesn't know the command: it says so on stderr and exits 2.
+    let fake = dir.path().join("pooltime");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho \"$*\"\necho no such command >&2\nexit 2\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        run(),
+        (Some(0), "agent notify-hook\n".into(), String::new())
+    );
+}

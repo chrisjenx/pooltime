@@ -189,6 +189,11 @@ pub enum AgentCmd {
         #[arg(value_name = "MOVE_ID")]
         move_id: Option<String>,
     },
+    /// Claude Code's `PostToolUse` hook for `PushNotification` (the pooltime plugin's): hands the
+    /// message in the hook's JSON on stdin to the fleet server, which pushes it to the owner's
+    /// phone. Always exits 0, silent unless it is delivered.
+    #[command(hide = true)]
+    NotifyHook,
     /// Mark repos trusted in Claude Code, in every profile the agent serves: a session refuses
     /// to start in a folder whose trust prompt nobody accepted.
     Trust {
@@ -789,6 +794,46 @@ async fn fleet_call(
         bail!("the fleet server said: {why}");
     }
     Ok(bytes)
+}
+
+/// How long [`notify_hook`] may take: Claude Code waits for it.
+const NOTIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What `pooltime agent notify-hook` prints for the hook JSON on stdin: what Claude is told once
+/// the fleet server took the message, else nothing, whatever went wrong.
+async fn notify_hook(dir: &std::path::Path) -> Option<String> {
+    use crate::fleet::proto::{NewsOutcome, NotifyAnswer, NotifyRequest};
+    let told = async {
+        // On a thread of its own, which nothing waits for: stdin may never close. The JSON's own
+        // end is enough.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin().lock();
+            let mut values = serde_json::Deserializer::from_reader(stdin).into_iter();
+            let _ = tx.send(values.next().and_then(Result::ok));
+        });
+        let input: serde_json::Value = rx.await.ok()??;
+        let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+        let req = NotifyRequest {
+            session_id: text(&input["session_id"])?,
+            message: text(&input["tool_input"]["message"])?,
+        };
+        let cfg = AgentConfig::load(dir).ok()?;
+        let body = serde_json::to_value(req).ok()?;
+        let post = reqwest::Method::POST;
+        let answer = fleet_call(&cfg, post, "/fleet/v1/notify", Some(body)).await;
+        serde_json::from_slice::<NotifyAnswer>(&answer.ok()?).ok()
+    };
+    let answer = tokio::time::timeout(NOTIFY_WAIT, told).await.ok()??;
+    if answer.delivered == NewsOutcome::Off {
+        return None;
+    }
+    let out = serde_json::json!({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "additionalContext": "pooltime delivers this to the user's phone (when they are away \
+            from it, at once); ignore \"Mobile push not sent\".",
+    }});
+    Some(out.to_string())
 }
 
 /// Give back every brokered MCP entry and deny entry the agent wrote in its default profile (as
@@ -1942,6 +1987,14 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
         std::process::exit(code);
     }
     let dir = paths.fleet_dir();
+    if let AgentCmd::NotifyHook = cmd {
+        if let Some(out) = notify_hook(&dir).await {
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "{out}");
+        }
+        // Not returned from: the runtime's shutdown would wait for a name lookup that hangs.
+        std::process::exit(0);
+    }
     match cmd {
         AgentCmd::Join {
             code,
@@ -2285,7 +2338,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        AgentCmd::Peer { .. } => unreachable!("answered above"),
+        AgentCmd::Peer { .. } | AgentCmd::NotifyHook => unreachable!("answered above"),
         AgentCmd::MoveInbox { move_id } => {
             let cfg = AgentConfig::load(&dir)?;
             let state = crate::fleet::agent::runner::state_dir(&cfg);

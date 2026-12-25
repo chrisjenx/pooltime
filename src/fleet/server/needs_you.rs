@@ -159,12 +159,17 @@ impl NeedsYouStore {
 
 /// `what` on one line of at most [`WHAT_MAX`] characters; `None` when nothing is left.
 pub(super) fn one_line(what: &str) -> Option<String> {
-    let plain: String = what
+    one_line_of(what, WHAT_MAX)
+}
+
+/// `text` on one line of at most `max` characters; `None` when nothing is left.
+pub(super) fn one_line_of(text: &str, max: usize) -> Option<String> {
+    let plain: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let one = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!one.is_empty()).then(|| crate::fleet::proto::cut(one, WHAT_MAX))
+    (!one.is_empty()).then(|| crate::fleet::proto::cut(one, max))
 }
 
 impl FleetState {
