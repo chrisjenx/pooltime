@@ -634,3 +634,23 @@ fn messages_are_not_read_as_one() {
     );
     assert_eq!(todo(&got).len(), 1);
 }
+
+/// The answers of an open dialog are to pick from: one that says what the owner would do is no step.
+#[test]
+fn an_answer_to_pick_is_no_step() {
+    let asks = Said {
+        dialog: true,
+        ..message("Press Save first. How shall it go?\n- I'll remove it myself: stop and remove it\n- Later")
+    };
+    let steps = || {
+        let quotes = ["Press Save first", "stop and remove it"];
+        quotes.map(|q| step(q, "message")).to_vec()
+    };
+    let got = grounded(steps(), std::slice::from_ref(&asks), &[], Vec::new());
+    assert_eq!(todo(&got), ["Press Save first."]);
+    assert_eq!(got.passages[0].lines.len(), 4);
+    // Said in the message too, it is one.
+    let own = [asks, message("Now stop and remove it.")];
+    let got = grounded(steps(), &own, &[], Vec::new());
+    assert_eq!(todo(&got), ["Press Save first.", "Now stop and remove it."]);
+}
