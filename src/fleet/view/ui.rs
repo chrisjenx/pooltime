@@ -601,7 +601,10 @@ fn rule(width: u16) -> Line<'static> {
 /// The hint line under the input, as Claude Code words it for each state.
 fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> String {
     if app.mode == ViewMode::Assistant && app.place_pick.is_none() {
-        return truncate(&app.assistant_footer(width), width.saturating_sub(2));
+        return truncate(
+            &app.assistant_footer_at(width, now),
+            width.saturating_sub(2),
+        );
     }
     if !app.armed(now).is_empty() {
         return "ctrl+x to confirm".into();
@@ -722,7 +725,7 @@ fn footer(app: &App, now: Instant, width: usize, head: Option<&Head>) -> Line<'s
         return Line::styled(format!("  {w}"), Style::new().fg(AMBER));
     }
     if let Some(line) = app
-        .assistant_footer_line(width)
+        .assistant_footer_line(width, now)
         .filter(|_| app.mode == ViewMode::Assistant && app.place_pick.is_none())
     {
         return line;

@@ -310,7 +310,7 @@ impl App {
                 Span::raw(" ".repeat(indent)),
                 Span::styled(pad(key, text - indent), Style::new().fg(LAVENDER)),
             ];
-            let pieces = act_spans(asks.pieces(NAME_MOST));
+            let pieces = act_spans(asks.pieces(NAME_MOST, false));
             for l in wrap_spans(pieces, edge.saturating_sub(text).max(8)) {
                 lead.extend(l);
                 out.push(Line::from(lead));

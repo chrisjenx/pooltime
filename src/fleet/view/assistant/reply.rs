@@ -554,13 +554,15 @@ impl App {
         };
         let moved = r.item.fingerprint != i.fingerprint;
         let any = writing || !r.is_empty();
-        // The one question it asks, in other words: a tick was not for that.
-        let asks = |i: &AItem| {
-            let b = i.brief.as_deref();
-            let said = b.map(|b| (b.topic.clone(), b.needs.clone()));
-            (i.question.clone(), said)
+        // The one question it asks, or its answers, are others: a tick was not for that. (How the
+        // judge sums it up is no part of either.)
+        let others = |a: &AItem, b: &AItem| {
+            let (was, are) = (&a.suggested_answers, &b.suggested_answers);
+            let asked = a.question.is_some() && b.question.is_some();
+            (asked && a.question != b.question)
+                || (!was.is_empty() && !are.is_empty() && was != are)
         };
-        let other = !r.several() && r.has_picks() && r.ask.is_none() && asks(&r.item) != asks(&i);
+        let other = !r.several() && r.has_picks() && r.ask.is_none() && others(&r.item, &i);
         if other {
             r.drop_picks();
         }

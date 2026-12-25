@@ -41,6 +41,9 @@ pub(super) enum Way {
     /// is never sent again from here.
     Queued {
         on: String,
+        /// The number of the snapshot there was then ([`App::set_snapshot`]): what that says of
+        /// the session is older than this.
+        seen: u64,
     },
 }
 
@@ -93,6 +96,18 @@ impl Returned {
             format!("not sent: {}", self.reason)
         }
     }
+}
+
+/// Where words are queued for a session the view does not know the machine of.
+const ITS_MACHINE: &str = "its machine";
+
+/// What a queued answer says once its session is gone from the machine that has it.
+fn lost_says(way: &Way) -> String {
+    let on = match way {
+        Way::Queued { on, .. } => on,
+        _ => ITS_MACHINE,
+    };
+    format!("queued on {on}, but the session is no longer there")
 }
 
 /// The reason of an answer the server did not confirm in time.
@@ -388,7 +403,7 @@ impl App {
                     }),
             )
             .chain(st.answered.iter().filter_map(|a| {
-                let Way::Queued { on } = &a.way else {
+                let Way::Queued { on, .. } = &a.way else {
                     return None;
                 };
                 let words = super::one_line(&a.words.text);
@@ -396,10 +411,16 @@ impl App {
                     "" => "a session",
                     name => name,
                 };
-                let l = format!(
-                    "pooltime: queued on {on} for {name}: \"{words}\". It goes when that session \
-                     next starts."
-                );
+                let l = match self.queued_lost(a) {
+                    true => format!(
+                        "pooltime: not sent to {name}: \"{words}\" ({}).",
+                        lost_says(&a.way)
+                    ),
+                    false => format!(
+                        "pooltime: queued on {on} for {name}: \"{words}\". It goes when that \
+                         session next starts."
+                    ),
+                };
                 Some(l.chars().filter(|c| !c.is_control()).collect())
             }))
             .chain(st.asks_unsent())
@@ -460,11 +481,18 @@ impl App {
             return;
         };
         let machine = self.assistant_session_of(&item).map(|s| s.machine.clone());
-        let on = machine.unwrap_or_else(|| "its machine".to_owned());
+        let on = machine.unwrap_or_else(|| ITS_MACHINE.to_owned());
+        let seen = self.snaps;
         let said = format!("{}: queued on {on}", item_label(&item));
         let st = &mut self.assistant;
         if let Some(a) = st.answered.iter_mut().find(|a| a.item.id == id) {
-            a.way = Way::Queued { on };
+            // Words that are queued there already go with these.
+            if let Some(b) = a.before.take() {
+                if matches!(b.way, Way::Queued { .. }) {
+                    a.words.text = format!("{}\n{}", b.words.text, a.words.text);
+                }
+            }
+            a.way = Way::Queued { on, seen };
             a.before = None;
             a.returned = None;
         }
@@ -474,19 +502,84 @@ impl App {
         }
     }
 
-    /// Forget the queued answers whose session runs: its machine has sent them.
+    /// Forget the queued answers whose session runs where they are: its machine has sent them.
     fn queued_seen(&mut self) {
-        let sessions = &self.snap.sessions;
-        let runs = |a: &Answered| {
+        let (sessions, snaps) = (&self.snap.sessions, self.snaps);
+        self.assistant.answered.retain(|a| {
+            let Way::Queued { on, seen } = &a.way else {
+                return true;
+            };
             let s = (sessions.iter()).find(|s| s.info.session_id == a.item.session_id);
-            s.is_some_and(|s| {
+            let runs = s.is_some_and(|s| {
                 let i = &s.info;
-                s.offline_since.is_none()
+                (s.machine == *on || on == ITS_MACHINE)
+                    && s.offline_since.is_none()
                     && (i.status.is_some() || state_group(i) == Group::Working)
-            })
+            });
+            !(runs && snaps > *seen)
+        });
+    }
+
+    /// Whether `a` is queued on a machine that no longer has its session: it can't go from there.
+    pub(super) fn queued_lost(&self, a: &Answered) -> bool {
+        let Way::Queued { on, .. } = &a.way else {
+            return false;
         };
-        let queued = |a: &Answered| matches!(a.way, Way::Queued { .. });
-        self.assistant.answered.retain(|a| !(queued(a) && runs(a)));
+        let s = self.assistant_session_of(&a.item);
+        // One the view never saw may be there all the same.
+        on != ITS_MACHINE && s.is_none_or(|s| s.machine != *on)
+    }
+
+    /// The answer under the cursor where it is such a one.
+    pub(super) fn lost_here(&self) -> Option<i64> {
+        let st = &self.assistant;
+        let id = st.here().or(match st.page.as_ref()?.cursor.as_ref()? {
+            super::Sel::Item(id) => Some(*id),
+            _ => None,
+        })?;
+        let a = st.answer_of(id)?;
+        self.queued_lost(a).then_some(id)
+    }
+
+    /// Take the lost answer `id` off its row: its words are the owner's to send again.
+    pub(super) fn lost_take_up(&mut self, id: i64, now: Instant) {
+        let st = &mut self.assistant;
+        let Some(n) = st.answered.iter().position(|a| a.item.id == id) else {
+            return;
+        };
+        let a = st.answered.remove(n);
+        let reason = lost_says(&a.way);
+        // More that was written since goes on after them.
+        let more = st.replies.remove(&id).filter(Reply::has_typed);
+        let text = [Some(a.words.text), more.map(|r| r.text())];
+        let text = text.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        // As the owner's own: the question they may have answered is closed.
+        let reply = Reply::own((*a.item).clone(), &text);
+        st.returned.insert(
+            id,
+            Returned {
+                item: a.item,
+                words: Words { text, reply },
+                reason,
+                force: false,
+                unconfirmed: false,
+                more: true,
+                cant_say: false,
+            },
+        );
+        self.take_up(id, now);
+    }
+
+    /// Clear the lost answer `id`. Its words are said once more.
+    pub(super) fn lost_clear(&mut self, id: i64, now: Instant) {
+        let st = &mut self.assistant;
+        let Some(n) = st.answered.iter().position(|a| a.item.id == id) else {
+            return;
+        };
+        let a = st.answered.remove(n);
+        let text = format!("cleared: \"{}\"", super::one_line(&a.words.text));
+        self.page_sync(now);
+        self.set_status(text, false, now);
     }
 
     fn assistant_returned(
@@ -666,7 +759,8 @@ impl App {
                 (format!("sends in {left}s"), true)
             }
             Way::Sending => ("sending…".into(), false),
-            Way::Queued { on } => (format!("queued on {on} · goes when it next starts"), false),
+            Way::Queued { .. } if self.queued_lost(a) => (lost_says(&a.way), false),
+            Way::Queued { on, .. } => (format!("queued on {on} · goes when it next starts"), false),
             Way::Sent { at, .. } => {
                 let mut t = format!("sent {}", clock(*at));
                 if !short {

@@ -3144,7 +3144,7 @@ impl App {
     }
     /// The footer in the mode: the question or writing in hand, else the keys of the card, the
     /// page or the first screen.
-    pub fn assistant_footer(&self, width: usize) -> String {
+    pub fn assistant_footer_at(&self, width: usize, now: Instant) -> String {
         if self.assistant.confirming() {
             // The question is under its answers, with its keys: no other acts.
             return String::new();
@@ -3159,10 +3159,10 @@ impl App {
             return self.writing_footer(width);
         }
         if self.assistant.on_page() {
-            return self.page_footer(width);
+            return self.page_footer(width, now);
         }
         if self.assistant.card_open() {
-            return self.card_footer(width);
+            return self.card_footer(width, now);
         }
         if self.assistant.slash {
             let mut text = "/ starts new work on a project's page".to_owned();
@@ -3202,19 +3202,35 @@ impl App {
         keys.join(" · ")
     }
 
-    /// [`App::assistant_footer`] with its keys in lavender.
-    pub fn assistant_footer_line(&self, width: usize) -> Option<Line<'static>> {
+    #[cfg(test)]
+    pub fn assistant_footer(&self, width: usize) -> String {
+        self.assistant_footer_at(width, Instant::now())
+    }
+
+    /// [`App::assistant_footer_at`] with its keys in lavender, and in amber what `u` takes back.
+    pub fn assistant_footer_line(&self, width: usize, now: Instant) -> Option<Line<'static>> {
         let grey = Style::new().fg(GREY);
-        let text = truncate(&self.assistant_footer(width), width.saturating_sub(2));
+        let text = truncate(
+            &self.assistant_footer_at(width, now),
+            width.saturating_sub(2),
+        );
         let mut spans = vec![Span::raw("  ")];
+        let mut held = false;
         for (n, part) in text.split(" · ").enumerate() {
             if n > 0 {
                 spans.push(Span::styled(" · ", grey));
             }
+            // How long is left goes on with it.
+            if std::mem::take(&mut held) && part.trim_end_matches('s').parse::<u64>().is_ok() {
+                spans.push(Span::styled(part.to_owned(), Style::new().fg(AMBER)));
+                continue;
+            }
             let (key, rest) = part.split_once(' ').unwrap_or((part, ""));
             spans.push(Span::styled(key.to_owned(), Style::new().fg(LAVENDER)));
+            held = part.starts_with(page::TAKE);
             if !rest.is_empty() {
-                spans.push(Span::styled(format!(" {rest}"), grey));
+                let style = if held { Style::new().fg(AMBER) } else { grey };
+                spans.push(Span::styled(format!(" {rest}"), style));
             }
         }
         Some(Line::from(spans))

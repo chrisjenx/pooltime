@@ -1383,7 +1383,8 @@ fn a_tick_still_says_what_it_does_after_the_next_look() {
             // On to the new question, which may go without an answer.
             later(&mut a, KeyCode::Enter);
         }
-        assert_eq!(act_line(&a, 120, 40), "can't be undone");
+        let says = "this decision is marked \"can't be undone\"";
+        assert_eq!(act_line(&a, 120, 40), says);
     }
 }
 

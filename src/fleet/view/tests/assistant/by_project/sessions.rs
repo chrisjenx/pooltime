@@ -640,6 +640,169 @@ fn queued_words_are_never_sent_twice() {
     assert_eq!(a.assistant_unsent(), Vec::<String>::new());
 }
 
+/// The view with `f` done to the session `name` in a new snapshot.
+fn changed(a: &mut App, name: &str, f: impl Fn(&mut FleetSession)) {
+    let mut snap = a.snap.clone();
+    let s = snap.sessions.iter_mut().find(|s| s.info.name == name);
+    f(s.unwrap());
+    a.set_snapshot(snap);
+    a.assistant_tick(Instant::now());
+}
+
+/// A page with words queued for `the-one`.
+fn queued() -> App {
+    let mut a = page(vec![
+        over("the-one", SessionState::Stopped, 5, ""),
+        done("two", 9),
+    ]);
+    go(&mut a, "the-one");
+    say_here(&mut a, "and the blog");
+    later(&mut a, KeyCode::Enter);
+    let sent = held_out(&mut a);
+    answered(&mut a, &sent, QUEUED);
+    a
+}
+
+/// The snapshot from before the words were queued says nothing of whether they went.
+#[test]
+fn a_queued_row_waits_for_a_newer_look_at_its_session() {
+    let mut a = page(vec![busy("the-one"), done("two", 9)]);
+    go(&mut a, "the-one");
+    say_here(&mut a, "and the blog");
+    later(&mut a, KeyCode::Enter);
+    let sent = held_out(&mut a);
+    answered(&mut a, &sent, QUEUED);
+    a.assistant_tick(Instant::now());
+    assert!(line(&a, 120, 40, "the-one").contains("queued on laptop"));
+    changed(&mut a, "the-one", |s| {
+        s.info = over("the-one", SessionState::Stopped, 5, "").info
+    });
+    assert!(line(&a, 120, 40, "the-one").contains("queued on laptop"));
+    changed(&mut a, "the-one", |s| s.info = busy("the-one").info);
+    assert!(!line(&a, 120, 40, "the-one").contains("queued on laptop"));
+}
+
+/// Its session left or is on another machine: the words can't go any more, which is said, and they
+/// are there to read, to take up again or to clear.
+#[test]
+fn queued_words_that_cannot_go_are_the_owners_again() {
+    let left = |a: &mut App| {
+        let mut snap = a.snap.clone();
+        snap.sessions.retain(|s| s.info.name != "the-one");
+        a.set_snapshot(snap);
+    };
+    let moved = |a: &mut App| {
+        let mut snap = a.snap.clone();
+        for s in snap
+            .sessions
+            .iter_mut()
+            .filter(|s| s.info.name == "the-one")
+        {
+            s.machine = "mini-2".into();
+            // It runs there, without them.
+            s.info = busy("the-one").info;
+        }
+        a.set_snapshot(snap);
+    };
+    let ways: [&dyn Fn(&mut App); 2] = [&left, &moved];
+    for lose in ways {
+        let lost = || {
+            let mut a = queued();
+            lose(&mut a);
+            a.assistant_tick(Instant::now());
+            reread(&mut a, vec![ask(1, "one", "A?")]);
+            go(&mut a, "the-one");
+            a
+        };
+        let a = lost();
+        for (w, h) in [(120, 40), (80, 24)] {
+            let whole = screen(&a, w, h);
+            let text = whole.clone();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                text.contains("queued on laptop, but the session is")
+                    && text.contains("no longer there"),
+                "{whole}"
+            );
+            assert!(text.contains("and the blog"), "{text}");
+        }
+        assert!(
+            a.assistant_footer(80)
+                .contains("space take it up again · x clear"),
+            "{}",
+            a.assistant_footer(80)
+        );
+        let quit = a.assistant_unsent().join(" ");
+        assert!(
+            quit.contains("no longer there") && quit.contains("and the blog"),
+            "{quit}"
+        );
+        // Taken up again they are a draft, and `esc` keeps them.
+        let mut a = lost();
+        later(&mut a, KeyCode::Char(' '));
+        assert!(a.assistant.writing());
+        assert_eq!(a.assistant.reply_text(), "and the blog");
+        later(&mut a, KeyCode::Esc);
+        assert_eq!(a.assistant.reply_text(), "and the blog");
+        for key in [KeyCode::Char('x'), KeyCode::Esc] {
+            let mut a = lost();
+            assert_eq!(later(&mut a, key), Action::None);
+            assert!(a.assistant.on_page());
+            assert!(!screen(&a, 120, 40).contains("queued on"));
+            assert_eq!(a.assistant.every_word().trim(), "");
+        }
+    }
+}
+
+/// More words queued after the first leave those in sight: both are taken up again.
+#[test]
+fn all_that_was_queued_is_kept() {
+    let mut a = queued();
+    say_here(&mut a, "one more");
+    later(&mut a, KeyCode::Enter);
+    let more = held_out(&mut a);
+    assert_eq!(
+        sent_words(&more),
+        "one more",
+        "the first are not sent again"
+    );
+    answered(&mut a, &more, QUEUED);
+    let mut snap = a.snap.clone();
+    snap.sessions.retain(|s| s.info.name != "the-one");
+    a.set_snapshot(snap);
+    go(&mut a, "the-one");
+    later(&mut a, KeyCode::Char(' '));
+    assert_eq!(a.assistant.reply_text(), "and the blog\none more");
+}
+
+fn sent_words(sent: &[Action]) -> &str {
+    match sent {
+        [Action::AssistantSay { text, .. }] => text,
+        _ => panic!("{sent:?}"),
+    }
+}
+
+/// A decision whose answer is queued has its row again when its page is opened again.
+#[test]
+fn a_queued_decision_is_on_its_page_again() {
+    let mut a = page(vec![done("two", 9)]);
+    later(&mut a, KeyCode::Char(' '));
+    type_text(&mut a, "the short one");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    a.assistant_queued(1, Instant::now());
+    reread(&mut a, vec![ask(2, "other", "B?")]);
+    assert!(screen(&a, 120, 40).contains("queued on"));
+    press(&mut a, KeyCode::Esc);
+    assert!(!a.assistant.on_page());
+    press(&mut a, KeyCode::Enter);
+    let text = screen(&a, 120, 40);
+    assert!(
+        text.contains("you said \"the short one\" · queued on"),
+        "{text}"
+    );
+}
+
 /// What was refused in any other way is still the owner's to send.
 #[test]
 fn refused_words_stay_a_draft() {

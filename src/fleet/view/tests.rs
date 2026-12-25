@@ -6840,7 +6840,10 @@ mod assistant {
             let mut a = paged(home(vec![always(1, "one"), ask(2, "two", "B?")]));
             assert_eq!(later(&mut a, KeyCode::Tab), Action::None);
             assert_eq!(a.assistant.reply_text(), "The newer one");
-            assert_eq!(act_line(&a, 120, 40), "marked \"spends money\"");
+            assert_eq!(
+                act_line(&a, 120, 40),
+                "this decision is marked \"spends money\""
+            );
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert!(!a.assistant.confirming());
             assert!(screen(&a, 120, 40).contains("sends in"));
@@ -8623,7 +8626,8 @@ mod assistant {
         /// One rule for every way of answering: each act, sign-off and word of the screen is said,
         /// whether the answer has it or only the question, by `tab`, by number and in a reply built
         /// of several. So is that it can't be undone. An item that is always the owner's says nothing by
-        /// itself, and an answer that leaves things as they are never does.
+        /// itself. An answer that says no or to keep something has the line too: it may be what lets
+        /// it happen.
         #[test]
         fn every_act_is_said_whichever_way_it_is_answered() {
             use crate::fleet::guess::CANT_UNDO;
@@ -8657,7 +8661,7 @@ mod assistant {
                 );
                 assert_eq!(asks_first(&ask, "No", plain), [true; 4], "{word}: No");
                 for no in ["Keep it", "Hold it", "Leave them", "Wait", "Keep"] {
-                    assert_eq!(asks_first(&ask, no, plain), [false; 4], "{word}: {no}");
+                    assert_eq!(asks_first(&ask, no, plain), [true; 4], "{word}: {no}");
                 }
             }
             let plain = |_: &mut Value| {};
@@ -8678,24 +8682,24 @@ mod assistant {
             );
             assert_eq!(
                 asks("Which one?", "The small one", &for_good)[0],
-                "can't be undone"
+                "this decision is marked \"can't be undone\""
             );
             let mut kept = ask(1, "one", "Do they go?");
             kept["suggested_answers"] = json!(["Go", "Keep them"]);
             kept["brief"] = json!({"needs": "Settle it.", "irreversible": true});
-            for (key, says) in [('1', "can't be undone"), ('2', "")] {
+            for key in ['1', '2'] {
                 let mut a = paged(home(vec![kept.clone()]));
                 later(&mut a, KeyCode::Char(key));
+                let says = "this decision is marked \"can't be undone\"";
                 assert_eq!(act_line(&a, 120, 40), says, "{key}");
             }
             assert_eq!(asks_first("Do I hold the merge?", "No", &plain), [true; 4]);
             assert_eq!(asks_first("Merge it?", "No, delete it", &plain), [true; 4]);
         }
 
-        /// An answer that declines names nothing: the act of the other one is, and what the
-        /// item is about is not said as what sending does.
+        /// What a declined question names only comes up: the act of the other one is said as done.
         #[test]
-        fn a_declined_question_is_not_named_before_sending() {
+        fn a_declined_question_is_only_mentioned() {
             let line = |reason: &str, first: (&str, [&str; 2]), keys: [char; 2]| {
                 let mut v = several(1, "one");
                 v["question"] = json!(format!("{} and delete the old labels?", first.0));
@@ -8714,10 +8718,10 @@ mod assistant {
             };
             let merge = ("Merge #12", ["Yes, merge it", "No, hold it"]);
             let s = line("hard limit: direction", merge, ['1', '2']);
-            assert_eq!(s, "merges #12");
+            assert_eq!(s, "merges #12 · mentions a delete");
             let size = ("Page size", ["Small", "Large"]);
             let s = line("hard limit: destructive", size, ['1', '2']);
-            assert_eq!(s, "mentions a delete");
+            assert_eq!(s, "this decision is marked \"deletes data\"");
         }
 
         /// What the owner said to a like question is no ground for what can't be undone, whatever
@@ -8831,7 +8835,10 @@ mod assistant {
             v["suggested_answers"] = json!(["Nightly", "Weekly"]);
             let mut a = paged(home(vec![v]));
             later(&mut a, KeyCode::Char('1'));
-            assert_eq!(act_line(&a, 120, 40), "marked \"deletes data\"");
+            assert_eq!(
+                act_line(&a, 120, 40),
+                "this decision is marked \"deletes data\""
+            );
             assert!(screen(&a, 120, 40).contains(" · deletes data · "));
         }
 
@@ -9929,7 +9936,7 @@ mod assistant {
                     let read = |a: &App| lines_of(a, w, h).join("\n");
                     let first = read(&a);
                     assert!(first.contains("kettle0 "), "{first}");
-                    assert!(first.contains("enter      can't be undone"), "{first}");
+                    assert!(first.contains("\"can't be undone\""), "{first}");
                     let end = format!("kettle{}.", n - 1);
                     assert_eq!(!first.contains(&end), scrolls, "{n} {w}x{h}: {first}");
                     assert_eq!(first.contains(" more line"), scrolls, "{first}");
@@ -9938,7 +9945,7 @@ mod assistant {
                         let was = read(&a);
                         press(&mut a, KeyCode::PageDown);
                         let now = read(&a);
-                        assert!(now.contains("enter      can't be undone"), "{now}");
+                        assert!(now.contains("\"can't be undone\""), "{now}");
                         if now == was {
                             break;
                         }
@@ -11225,7 +11232,7 @@ mod assistant {
         assert_eq!(a.assistant.reply_text(), "Run it now");
         assert_eq!(
             act_line(&a, 140, 45),
-            "mentions a delete · mentions a migration · can't be undone: deploys"
+            "mentions a migration · marked \"deletes data\" · can't be undone: deploys"
         );
         assert_eq!(
             send_held(&mut a),

@@ -4,6 +4,8 @@
 
 use super::*;
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::fleet::view::ui::{AMBER, GREY, LAVENDER};
 
 fn at(t: Instant, ms: u64) -> Instant {
@@ -94,7 +96,12 @@ fn a_tick_and_enter_hold_an_answer_of_every_kind() {
         (post.clone(), KeyCode::Char('1'), "Yes", "sends a message"),
         (post, KeyCode::Char('2'), "No", "mentions a message"),
         (guess, KeyCode::Tab, "The red kettle", ""),
-        (yours, KeyCode::Tab, "West", "marked \"spends money\""),
+        (
+            yours,
+            KeyCode::Tab,
+            "West",
+            "this decision is marked \"spends money\"",
+        ),
     ];
     for (v, key, text, says) in all {
         for card in [false, true] {
@@ -537,21 +544,18 @@ fn a_tick_pushes_nothing_off_a_full_screen() {
     assert!(!screen(&a, 80, h).contains("Why "));
 }
 
-/// A decision the judge marked: the mark is said where no act is named, on the line and while it is
-/// held, for as long as the answer does not plainly leave things as they are.
+/// Decision 1 marked with a risk of `kind`, asking `question`.
+fn marked(kind: &str, topic: &str, question: &str, answers: [&str; 2]) -> Value {
+    let mut v = told(1, topic, question, answers);
+    v["always_ask"] = json!(true);
+    v["reason"] = json!(format!("hard limit: {kind}: the owner's."));
+    v
+}
+
+/// A decision the judge marked with a risk says so whatever is ticked, on the line, while it is held
+/// and in the footer: nothing ever says that an answer lets it not happen.
 #[test]
-fn what_a_decision_is_marked_as_is_said_where_no_act_is() {
-    let marked = |kind: &str| {
-        let mut v = told(
-            1,
-            "Old rows",
-            "Do they go?",
-            ["Yes, all of them", "Keep them"],
-        );
-        v["always_ask"] = json!(true);
-        v["reason"] = json!(format!("hard limit: {kind}: the owner's."));
-        v
-    };
+fn a_marked_risk_is_said_whatever_is_ticked() {
     for (kind, tag) in [
         ("destructive", "deletes data"),
         ("money", "spends money"),
@@ -560,27 +564,236 @@ fn what_a_decision_is_marked_as_is_said_where_no_act_is() {
         ("risky deploy", "risky deploy"),
         ("secrets", "secrets"),
     ] {
-        let says = format!("marked \"{tag}\"");
-        for (w, h) in [(120, 40), (80, 24)] {
-            let mut a = paged(home(vec![marked(kind), plain(2)]));
-            to(&mut a, 1);
-            later(&mut a, KeyCode::Char('1'));
-            assert_eq!(act_line(&a, w, h), says);
-            later(&mut a, KeyCode::Enter);
-            let held = row(&a, w, h, "  Old rows ");
-            assert!(held.contains(&says) && held.contains(" · u "), "{held}");
-            // Keeping them does nothing of the kind, and says so.
-            let mut a = paged(home(vec![marked(kind), plain(2)]));
-            to(&mut a, 1);
-            later(&mut a, KeyCode::Char('2'));
-            assert_eq!(act_line(&a, w, h), "leaves it as it is");
+        let says = format!("this decision is marked \"{tag}\"");
+        for key in ['1', '2'] {
+            for (w, h) in [(120, 40), (80, 24), (60, 24)] {
+                let v = marked(
+                    kind,
+                    "Old rows",
+                    "Do they go?",
+                    ["Yes, all of them", "Keep them"],
+                );
+                let mut a = paged(home(vec![v, plain(2)]));
+                to(&mut a, 1);
+                later(&mut a, KeyCode::Char(key));
+                assert_eq!(act_line(&a, w, h), says);
+                later(&mut a, KeyCode::Enter);
+                let held = row(&a, w, h, "  Old rows ");
+                assert!(
+                    held.contains(&says) || held.contains(&format!("{tag}?")),
+                    "{held}"
+                );
+                assert!(held.contains(" · u "), "{held}");
+                let foot = a.assistant_footer(w as usize);
+                assert!(foot.contains(&format!("u take back: {tag}?")), "{foot}");
+            }
         }
     }
     // A matter of taste is no risk.
-    let mut a = paged(home(vec![marked("direction"), plain(2)]));
+    let v = marked("direction", "Old rows", "Do they go?", ["Yes", "No"]);
+    let mut a = paged(home(vec![v, plain(2)]));
     to(&mut a, 1);
     later(&mut a, KeyCode::Char('1'));
     assert_eq!(act_line(&a, 120, 40), "");
+}
+
+/// An answer that says no, or to keep something, may be what lets it happen.
+#[test]
+fn no_answer_is_said_to_leave_things_as_they_are() {
+    for (question, reply) in [
+        ("Delete the old rows tonight. Any objection?", "No"),
+        ("Do you want to keep them?", "No"),
+        ("Should I wait?", "No"),
+        ("Keep deleting old rows every night?", "Keep it"),
+        ("Stop the purge, or leave it running?", "Leave it"),
+    ] {
+        let v = marked("destructive", "Old rows", question, [reply, "Ask me later"]);
+        let mut a = paged(home(vec![v.clone(), plain(2)]));
+        to(&mut a, 1);
+        later(&mut a, KeyCode::Char('1'));
+        let says = act_line(&a, 120, 40);
+        assert_eq!(
+            says, "this decision is marked \"deletes data\"",
+            "{question}"
+        );
+        // With no mark the act that is asked about is still named.
+        let mut v = v;
+        v["always_ask"] = json!(false);
+        let mut a = paged(home(vec![v, plain(2)]));
+        to(&mut a, 1);
+        later(&mut a, KeyCode::Char('1'));
+        let named = !question.contains("I wait") && !question.contains("want to");
+        assert_eq!(
+            act_line(&a, 120, 40).contains("mentions a"),
+            named,
+            "{question}"
+        );
+    }
+}
+
+/// The mark goes only where the act named is that one: another beside it hides nothing.
+#[test]
+fn a_marked_risk_is_said_beside_other_acts() {
+    let parts = |kind: &str, asks: [&str; 2]| {
+        let mut v = several(1, "one");
+        v["always_ask"] = json!(true);
+        v["reason"] = json!(format!("hard limit: {kind}: the owner's."));
+        v["brief"]["parts"] = json!([
+            {"label": "First", "ask": asks[0], "options": ["Yes", "No"]},
+            {"label": "Second", "ask": asks[1], "options": ["Yes", "No"]}]);
+        v
+    };
+    let ticked = |v: Value, keys: &str| {
+        let mut a = paged(home(vec![v, plain(2)]));
+        to(&mut a, 1);
+        for k in keys.chars() {
+            later(&mut a, KeyCode::Char(k));
+        }
+        a
+    };
+    let a = ticked(
+        parts("destructive", ["Delete the old rows?", "Do the photos go?"]),
+        "21",
+    );
+    assert_eq!(
+        act_line(&a, 120, 40),
+        "this decision is marked \"deletes data\""
+    );
+    let a = ticked(
+        parts("money", ["Pay the invoice?", "Upgrade the plan?"]),
+        "21",
+    );
+    assert_eq!(
+        act_line(&a, 120, 40),
+        "this decision is marked \"spends money\""
+    );
+    let v = marked(
+        "destructive",
+        "Both",
+        "Merge #12 and drop the old table?",
+        ["Yes", "No"],
+    );
+    let mut a = ticked(v, "1");
+    let says = "merges #12 · marked \"deletes data\"";
+    assert_eq!(act_line(&a, 120, 40), says);
+    later(&mut a, KeyCode::Enter);
+    assert!(row(&a, 120, 40, "you said").contains(says));
+    let narrow = row(&a, 80, 24, "  Both ");
+    assert!(narrow.contains("merges #12 · deletes data?"), "{narrow}");
+    assert!(
+        footer(&a).contains("u take back: merges #12, deletes data?"),
+        "{}",
+        footer(&a)
+    );
+    // The same act named says as much.
+    let v = marked(
+        "destructive",
+        "Old rows",
+        "Delete the old rows?",
+        ["Yes", "No"],
+    );
+    let a = ticked(v, "1");
+    assert_eq!(
+        act_line(&a, 120, 40),
+        "can't be undone: deletes \"Old rows\""
+    );
+}
+
+/// With the field open and empty, `enter` never sends the tick that does not show: it closes the
+/// field, and the next one sends.
+#[test]
+fn enter_in_an_empty_field_only_closes_it() {
+    for (card, erase) in [(false, true), (true, true), (false, false)] {
+        let mut a = paged(home(vec![merge(1), plain(2)]));
+        to(&mut a, 1);
+        if card {
+            press(&mut a, KeyCode::Right);
+        }
+        later(&mut a, KeyCode::Char('1'));
+        ch(&mut a, ' ');
+        if erase {
+            type_text(&mut a, "no");
+            press(&mut a, KeyCode::Backspace);
+            press(&mut a, KeyCode::Backspace);
+        }
+        assert!(a.assistant.writing());
+        assert_eq!(act_line(&a, 120, 40), "");
+        assert!(
+            footer(&a).starts_with("enter/esc stop writing"),
+            "{}",
+            footer(&a)
+        );
+        later(&mut a, KeyCode::Enter);
+        assert!(!a.assistant.writing() && a.assistant.held_text().is_none());
+        assert!(screen(&a, 120, 40).contains("✓  Merge it"));
+        assert_eq!(act_line(&a, 120, 40), "merges #12");
+        later(&mut a, KeyCode::Enter);
+        assert_eq!(a.assistant.held_text(), Some((1, "Merge it".into())));
+    }
+}
+
+/// The judge's summary is reworded, the question is the same: the tick stays.
+#[test]
+fn a_tick_stays_when_only_the_summary_changes() {
+    let mut a = paged(home(vec![merge(1), plain(2)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    let mut other = merge(1);
+    other["brief"]["topic"] = json!("The copy change");
+    other["brief"]["needs"] = json!("Say whether it goes in.");
+    load(
+        &mut a,
+        overview(vec![other.clone(), plain(2)], vec![], vec![]),
+        vec![],
+    );
+    assert_eq!(a.assistant.reply_text(), "Merge it");
+    other["suggested_answers"] = json!(["Merge it", "Close it"]);
+    load(
+        &mut a,
+        overview(vec![other, plain(2)], vec![], vec![]),
+        vec![],
+    );
+    assert_eq!(a.assistant.reply_text(), "", "its answers are others");
+}
+
+/// The footer names what `u` takes back, also an answer that does nothing of note, and how long it
+/// does; in amber where an act is.
+#[test]
+fn the_footer_says_what_u_takes_back_and_how_long() {
+    let mut a = paged(home(vec![plain(1), merge(2)]));
+    to(&mut a, 2);
+    later(&mut a, KeyCode::Tab);
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Enter);
+    // On another that is resting, and one that is ticked.
+    for _ in 0..2 {
+        for w in [80, 120] {
+            let foot = a.assistant_footer(w);
+            assert!(foot.contains("u take back: \"West\" · 5s"), "{foot}");
+        }
+        later(&mut a, KeyCode::Tab);
+    }
+    later(&mut a, KeyCode::Enter);
+    let foot = footer(&a);
+    assert!(foot.contains("u take back: merges #12 · 5s"), "{foot}");
+    let buf = rendered(&a, 120, 40);
+    assert_eq!(fg_at(&buf, "take back: merges").0, AMBER);
+}
+
+/// Where words are typed the held row says the two keys, and nothing says that `u` undoes.
+#[test]
+fn while_writing_the_way_to_take_back_is_said() {
+    let mut a = paged(home(vec![merge(1), plain(2)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Enter);
+    assert!(screen(&a, 120, 40).contains("u undoes it within 5s"));
+    later(&mut a, KeyCode::Char(' '));
+    let text = screen(&a, 120, 40);
+    assert!(text.contains(" · esc, then u takes it back"), "{text}");
+    assert!(!text.contains("u undoes it"), "{text}");
+    assert!(!screen(&a, 80, 24).contains("u undoes it"));
 }
 
 /// A number is named only where it is the pull request's.
@@ -590,6 +803,10 @@ fn a_merge_names_no_issue() {
         ("The fix for issue #398 is ready. Merge it?", "merges"),
         ("PR #41 fixes #398. Merge it?", "merges #41"),
         ("The fix for #398 is ready. Merge #41?", "merges #41"),
+        ("Merge the #398 fix?", "merges"),
+        ("Merge #398's fix?", "merges"),
+        ("Merge #398 fix now?", "merges"),
+        ("Merge #41 now?", "merges #41"),
     ] {
         let v = told(1, "The fix", question, ["Merge it", "Not yet"]);
         let mut a = paged(home(vec![v, plain(2)]));
@@ -618,6 +835,10 @@ fn wide_letters_push_nothing_off_a_held_row() {
             held.ends_with("undo") || held.ends_with("back"),
             "{w}: {held}"
         );
+    }
+    for w in [80, 120] {
+        let foot = a.assistant_footer(w);
+        assert!(foot.contains("← back") && foot.width() <= w - 2, "{foot}");
     }
     // An answer with nothing to say of it, too.
     let mut a = paged(home(vec![

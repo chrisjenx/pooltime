@@ -2699,7 +2699,8 @@ number of the answer you picked. `space` opens a line under the question, and wh
 
 While you write, every key is text: the arrows, `shift+enter` for a new line, a paste with its lines, and the
 completions of the session list's reply (`@file`, a leading `/command`). `esc` stops writing and keeps the words as the
-answer, `ctrl+c` clears them. `enter` on an empty line only closes it, and the footer says so. Your words go out as you
+answer, `ctrl+c` clears them. `enter` on an empty line only closes it, and the footer says so: an answer you
+had ticked shows again, and the next `enter` sends it. Your words go out as you
 typed them, and while a question has them none of its answers is
 ticked. More than 8 rows of them scroll (`↑ 3 lines`).
 
@@ -2749,15 +2750,18 @@ screen, or the judge said that it can't be undone. It is amber for what the answ
 merge`). A number is
 named only after the verb or "PR", or when it is one of the session's open pull requests: any other may be an issue's.
 Where the judge marked the decision with a risk (deletes data, spends money, goes public, contacts someone, a risky
-deploy, secrets, a physical step) and the answer names no act, the line says the mark: `marked "deletes data"`. An answer
-that plainly declines and opens with keep, leave, hold or wait ("Keep them") has no line, or `leaves it as it is` on a
-marked decision; a bare "No" has one, since it lets it happen where the question was "Any objection?". Words you type yourself have none. With nothing ticked, nothing marks
+deploy, secrets, a physical step), the line always says so, whatever you ticked: `this decision is marked "deletes
+data"`, or beside other acts `merges #12 · marked "deletes data"`. Only an answer that is named as doing that same act
+(`deletes "Old backups"`) goes without. "Keep them" has it too: the line never says that something will not happen, as a
+"No" may be what lets it. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
+Where there is little room a mark is `deletes data?`. Words you type yourself have none. With nothing ticked, nothing marks
 a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
 answers are longer than the screen, on the page and on the card.
 
 A held line always has the act, how long is left and `u`. In less room your words go first, then the act's name is cut.
-The footer says it too, since the line may be out of sight in a long list: `u take back: merges #12`. While you write, or a
-picker or "Send anyway?" is open, `u` is not offered, as it does something else there.
+The footer says it too, in amber and with the time left, since the line may be out of sight in a long list: `u take back:
+merges #12 · 5s`, or your answer where it does nothing of note (`u take back: "West" · 5s`). While you write, or a picker
+is open, `u` is a letter or does something else: the held line says `esc, then u takes it back` where it has the room.
 
 `Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
 checked. It is the last line of the decision, right under the answers as they go out, and no other key acts while it
@@ -2839,7 +2843,9 @@ Where they don't fit there they are whole under it (`you said`). They go the way
 runs gets them, and one that is done, idle, failed or stopped is started again with them. Where that can't be done the words are back
 on the row with why: the machine is offline, the session is being moved, or it is gone. When the machine has the words and
 could not wake the session, they are with it: the row says `queued on mini-1 · goes when it next starts` until the session
-runs, and no key sends them again.
+runs, and no key sends them again. When the session leaves the fleet or is on another machine by then, they can't go: the
+row says `queued on mini-1, but the session is no longer there` with your words, `space` takes them up again to send, and
+`x` or `esc` clears them.
 
 #### The item card
 

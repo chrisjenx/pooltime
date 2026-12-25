@@ -420,6 +420,8 @@ struct Pending {
 
 pub struct App {
     pub snap: Snapshot,
+    /// How many of them there were: which of two came later.
+    pub snaps: u64,
     pub connected: bool,
     /// The cursor: a session or a group header.
     pub selected: Option<RowId>,
@@ -532,6 +534,7 @@ impl App {
     pub fn new(agent_machine: Option<String>) -> App {
         App {
             snap: Snapshot::default(),
+            snaps: 0,
             connected: false,
             selected: None,
             input: Input::default(),
@@ -809,6 +812,7 @@ impl App {
                 job_id: s.info.job_id.clone(),
             });
         self.snap = snap;
+        self.snaps += 1;
         // Sessions of offline machines are listed with the rest, under Offline: their rows keep
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);

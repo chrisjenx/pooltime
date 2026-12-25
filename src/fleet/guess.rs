@@ -310,19 +310,6 @@ pub(crate) fn hit(text: &str) -> Option<&'static str> {
         .or_else(|| screened_word(text))
 }
 
-/// The words of an answer that lets nothing happen: one of the first, and none but these.
-const DECLINES: &[&str] = &["no", "keep", "hold", "leave", "wait"];
-const DECLINES_IT: &[&str] = &["it", "them", "this", "that"];
-
-/// Whether `reply` is a plain no: nothing in it but [`DECLINES`] and what they go with. Only for how
-/// an answer is named: "No" may let something happen ("Any objection?").
-pub(crate) fn declines(reply: &str) -> bool {
-    let words = words_at(reply);
-    let is = |of: &[&str], w: &str| of.contains(&w);
-    (words.first()).is_some_and(|(_, w)| is(DECLINES, w))
-        && (words.iter()).all(|(_, w)| is(DECLINES, w) || is(DECLINES_IT, w))
-}
-
 /// The act but a merge that can't be taken back, in `text`: a merge can be reverted.
 pub(crate) fn lost_for_good(text: &str) -> Option<&'static str> {
     act_but(text, false, "merge")

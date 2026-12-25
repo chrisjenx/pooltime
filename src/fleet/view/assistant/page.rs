@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::asks::{cut_cols, name_cut, Asks, NAME_MIN, NAME_MOST};
+use super::asks::{cut_cols, Asks, NAME_MIN, NAME_MOST};
 use super::block::{act_spans, first_clause, needs_line, without_options, wrap_spans, Fit, Frame};
 use super::brief::{Brief, Rec};
 use super::first::{asking_words, Stage};
@@ -20,7 +20,7 @@ use super::home::{
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
 use super::rich::{CardLines, Linker};
-use super::sends::{Answered, Way};
+use super::sends::{Answered, Way, HOLD};
 use super::{
     card_said, card_said_at, checks_short, clock, has_question, is_draft, item_peek, message_lines,
     one_line, option_label, pr_state, reviewable, row_parts, sent_and_open, AItem, Card, Confirm,
@@ -30,9 +30,7 @@ use super::{
 use crate::config::Level;
 use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
 use crate::fleet::view::app::{Action, App};
-use crate::fleet::view::model::{
-    age, needs_input, pad, row_age, state_group, summary, truncate, Group,
-};
+use crate::fleet::view::model::{age, needs_input, pad, row_age, state_group, summary, Group};
 use crate::fleet::view::ui::{safe_url, AMBER, DARK_GREY, GREY, LAVENDER, RED};
 
 /// From this width the page keeps its left [`PAGE_WIDTH`] columns and shows what the open
@@ -311,7 +309,7 @@ impl App {
         // An answer still on its way, or back from it, has its line whatever the lists say.
         // So have words of the owner's own to one that closed before they were sent.
         let mine = (st.answered.iter())
-            .filter(|a| a.way == Way::Sending)
+            .filter(|a| matches!(a.way, Way::Sending | Way::Queued { .. }))
             .map(|a| &a.item)
             .chain(st.returned.values().map(|r| &r.item))
             .chain(
@@ -1106,6 +1104,11 @@ impl App {
         match key.code {
             KeyCode::Esc if self.help => self.help = false,
             KeyCode::Esc if self.reply_esc(now) => {}
+            KeyCode::Esc if self.lost_here().is_some() => {
+                if let Some(id) = self.lost_here() {
+                    self.lost_clear(id, now);
+                }
+            }
             KeyCode::Esc => self.close_page(),
             KeyCode::Left if key.modifiers.is_empty() => self.close_page(),
             KeyCode::Right if key.modifiers.is_empty() => return self.page_deeper(now),
@@ -1183,8 +1186,16 @@ impl App {
                     }
                 };
             }
+            'x' if self.lost_here().is_some() => {
+                if let Some(id) = self.lost_here() {
+                    self.lost_clear(id, now);
+                }
+            }
             ' ' | 'r' => {
-                if self.page_can_write() {
+                if let Some(id) = self.lost_here() {
+                    self.lost_take_up(id, now);
+                    self.say_open();
+                } else if self.page_can_write() {
                     self.say_open();
                 } else {
                     self.set_status(self.page_no_write(), false, now);
@@ -1252,8 +1263,19 @@ impl App {
         !st.writing() && !st.confirming() && st.picker.is_none()
     }
 
+    /// The key that takes an answer back on its own row: where `esc` has to come first, that too.
+    fn undo_key_of(&self, width: usize) -> &'static str {
+        let st = &self.assistant;
+        match self.undo_works() {
+            true if width < WIDE => " · u undo",
+            true => " · u take it back",
+            false if st.confirming() => "",
+            false => ESC_FIRST,
+        }
+    }
+
     /// The keys that fit, with what `u` takes back as far as nothing that stays gives way to it.
-    fn fit_undo(&self, keys: Vec<(String, u8)>, room: usize) -> String {
+    fn fit_undo(&self, keys: Vec<(String, u8)>, room: usize, now: Instant) -> String {
         let with = |take: String| {
             let mut keys = keys.clone();
             for (k, _) in keys.iter_mut().filter(|(k, _)| k == TAKE) {
@@ -1265,27 +1287,53 @@ impl App {
             (all <= room + 3).then(|| fit_keys(keys, room))
         };
         let plain = fit_keys(keys.clone(), room);
+        if !keys.iter().any(|(k, _)| k == TAKE) {
+            return plain;
+        }
         let count = |t: &str| t.split(" · ").count();
+        let left = self.undo_left(now);
+        let named = |max| with(format!("{}{left}", self.undo_says(max)));
+        let Some(least) = named(NAME_MIN) else {
+            return with(self.undo_says(NAME_MIN)).unwrap_or(plain);
+        };
         // More of a name only where no key goes for it.
-        let long = with(self.undo_says(24)).filter(|t| count(t) == count(&plain));
-        long.or_else(|| with(self.undo_says(NAME_MIN)))
-            .unwrap_or(plain)
+        let long = (NAME_MIN + 1..=24).rev().filter_map(named);
+        let mut long = long.filter(|t| count(t) == count(&least));
+        long.next().unwrap_or(least)
     }
 
-    /// `u` in a footer while an answer is held: with what that does, as its row may be out of sight.
-    /// `max`: how much of a name there is room for.
-    fn undo_says(&self, max: usize) -> String {
+    /// The answer `u` takes back.
+    fn undo_of(&self) -> Option<&Answered> {
         let held = |a: &&Answered| matches!(a.way, Way::Held { now: false, .. });
-        let a = self.assistant.answered.iter().rev().find(held);
-        let act = a.and_then(|a| {
-            let acts = &a.words.reply.asks.as_ref()?.acts;
-            acts.iter()
-                .find(|a| a.lasts)
-                .or(acts.iter().find(|a| a.sure))
+        self.assistant.answered.iter().rev().find(held)
+    }
+
+    /// `u` in a footer while an answer is held: with what that does, or its words, as its row may be
+    /// out of sight. `max`: how much of a name there is room for.
+    fn undo_says(&self, max: usize) -> String {
+        let says = self.undo_of().map(|a| {
+            let asks = a.words.reply.asks.as_ref();
+            let words = || format!("\"{}\"", cut_cols(&one_line(&a.words.text), max));
+            match a.words.reply.asking() {
+                Some(what) => asking_words(what),
+                None => asks
+                    .and_then(|asks| asks.briefly(max))
+                    .unwrap_or_else(words),
+            }
         });
-        match act {
-            Some(act) => format!("{TAKE}: {}", name_cut(&act.text, max)),
-            None => TAKE.to_owned(),
+        says.map_or_else(|| TAKE.to_owned(), |says| format!("{TAKE}: {says}"))
+    }
+
+    /// How long it does, where that is known.
+    fn undo_left(&self, now: Instant) -> String {
+        match self.undo_of().map(|a| &a.way) {
+            Some(Way::Held {
+                due, waits: false, ..
+            }) => {
+                let left = due.saturating_duration_since(now).min(HOLD);
+                format!(" · {}s", left.as_millis().div_ceil(1000))
+            }
+            _ => String::new(),
         }
     }
 
@@ -1417,9 +1465,11 @@ impl App {
         };
         let writing = st.says_at(id);
         let given = r.marked().is_some_and(Given::any);
+        let typed = r.marked().is_some_and(|g| g.typed().is_some());
         if r.at_gone() || (!takes && (writing || r.answers() > 0)) {
             Enter::Gone
-        } else if writing && !given {
+        } else if writing && !typed {
+            // Also over a tick, which does not show while the field is open.
             Enter::Close
         } else if r.answers() == 0 {
             Enter::Empty
@@ -1446,7 +1496,15 @@ impl App {
         if self.enter_too_soon(now) || self.page_dropped(false, now) {
             return Action::None;
         }
-        match self.enter_does() {
+        let does = self.enter_does();
+        // What was queued and can't go any more is not left behind by words after it.
+        if let Some(id) = self.lost_here().filter(|_| does == Enter::Send) {
+            self.lost_take_up(id, now);
+            self.assistant
+                .pause(now, "with the words that were queued: press again");
+            return Action::None;
+        }
+        match does {
             Enter::Empty => self.page_nothing(now),
             Enter::Gone => {
                 let why = match self.assistant.reply().is_some_and(Reply::at_gone) {
@@ -1457,8 +1515,11 @@ impl App {
             }
             Enter::Close => {
                 self.assistant.stop_writing();
-                self.assistant
-                    .pause(now, "nothing written there: press again");
+                let why = match self.assistant.reply().is_some_and(Reply::has_picks) {
+                    true => "nothing written: what you ticked is back, press again",
+                    false => "nothing written there: press again",
+                };
+                self.assistant.pause(now, why);
             }
             Enter::Next => {
                 self.assistant.stop_writing();
@@ -1631,7 +1692,7 @@ impl App {
     }
 
     /// The page's footer: its keys, the least needed left out where they don't all fit.
-    pub(super) fn page_footer(&self, width: usize) -> String {
+    pub(super) fn page_footer(&self, width: usize, now: Instant) -> String {
         let st = &self.assistant;
         let wide = width >= WIDE;
         let Some(p) = &st.page else {
@@ -1641,6 +1702,7 @@ impl App {
         let mut keys: Vec<(String, u8)> = Vec::new();
         let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
         let holding = self.assistant_holding();
+        let lost = self.lost_here().is_some();
         // With something given `enter` is about that.
         let does = self.enter_does();
         let next = self.page_next().filter(|_| does == Enter::Empty);
@@ -1686,6 +1748,9 @@ impl App {
                         }
                     }
                     add("→ card", card);
+                } else if lost {
+                    add("space take it up again", 0);
+                    add("x clear", 0);
                 } else if self.page_can_write() && !given {
                     add("↑↓ move", 1);
                     add("space say more", 0);
@@ -1724,6 +1789,10 @@ impl App {
                         add("space edit", 1);
                         add("ctrl+c clear", 0);
                     }
+                    None if lost => {
+                        add("space take it up again", 0);
+                        add("x clear", 0);
+                    }
                     None if self.page_can_write() => add("space write", 0),
                     None => {}
                 }
@@ -1741,7 +1810,7 @@ impl App {
         }
         add("← back", 0);
         add(if wide { "? keys" } else { "?" }, 0);
-        self.fit_undo(keys, width.saturating_sub(3))
+        self.fit_undo(keys, width.saturating_sub(3), now)
     }
 
     /// Who the owner's words for `id` go to, in a footer.
@@ -1868,7 +1937,7 @@ impl App {
     }
 
     /// The card's footer: the keys that answer, then its own.
-    pub(super) fn card_footer(&self, width: usize) -> String {
+    pub(super) fn card_footer(&self, width: usize, now: Instant) -> String {
         let wide = width >= WIDE;
         let given = self.assistant.reply().is_some();
         let mut keys: Vec<(String, u8)> = Vec::new();
@@ -1930,7 +1999,7 @@ impl App {
         }
         keys.push(("← back".into(), 0));
         keys.push((if wide { "? keys" } else { "?" }.into(), 0));
-        self.fit_undo(keys, width.saturating_sub(3))
+        self.fit_undo(keys, width.saturating_sub(3), now)
     }
 
     // -- the screen --
@@ -2291,7 +2360,7 @@ impl App {
         } else {
             head
         };
-        let note = if settled && !self.assistant_holding() {
+        let note = if (settled && !self.assistant_holding()) || !self.undo_works() {
             ""
         } else if wide {
             "enter sends · u undoes it within 5s"
@@ -2393,12 +2462,25 @@ impl App {
                     } else {
                         " · u take it back"
                     };
+                    let lost = self.queued_lost(a);
                     let kept = match self.assistant.replies.get(id).map_or(0, Reply::words) {
                         0 => String::new(),
                         n => format!(" · {n} kept, not sent"),
                     };
                     let whole = option_label(&one_line(&a.words.text));
                     let (mut l, cut) = match a.words.reply.asks.as_ref().filter(|_| back) {
+                        _ if lost => {
+                            // All of it is read, and the words are under it.
+                            let amber = Style::new().fg(AMBER);
+                            let mut all = super::wrap(&tail, room.max(8)).into_iter();
+                            let first = all.next().unwrap_or_default();
+                            let mut l = line(vec![Span::styled(first, amber)]);
+                            for t in all {
+                                let lead = Span::raw(" ".repeat(title_w + 4));
+                                l.push(Line::from(vec![lead, Span::styled(t, amber)]));
+                            }
+                            (l, true)
+                        }
                         Some(asks) => {
                             let row = HeldRow {
                                 words: &whole,
@@ -2406,15 +2488,25 @@ impl App {
                                 tail: &tail,
                                 kept: &kept,
                                 undo,
+                                take: self.undo_key_of(width),
                             };
                             let (w, rest, all) = row.fit(width, title_w);
                             (line_at(w, rest), !all)
                         }
                         None => {
-                            let back = back && undo;
+                            // Where `esc` comes first only beside all of the words.
+                            let fits = |key: &str| {
+                                let said = "you said \"\" · ".width() + whole.width();
+                                said + tail.width() + kept.width() + key.width() <= room
+                            };
+                            let key = match undo {
+                                true => key,
+                                false => self.undo_key_of(width),
+                            };
+                            let back = back && !key.is_empty() && (undo || fits(key));
                             let tail = match &a.way {
                                 // The rest is on the row of its session.
-                                Way::Queued { on } if width < WIDE => format!("queued on {on}"),
+                                Way::Queued { on, .. } if width < WIDE => format!("queued on {on}"),
                                 _ => tail,
                             };
                             let after = 3
@@ -2437,7 +2529,7 @@ impl App {
                         }
                     };
                     // Under the cursor, all of what was cut.
-                    if selected && cut {
+                    if (selected && cut) || lost {
                         let whole = crate::fleet::guess::plain(&a.words.text);
                         let all = super::wrap(&whole, edge.saturating_sub(INDENT + LABEL).max(8));
                         let more = all.len() > 3;
@@ -2721,10 +2813,18 @@ impl App {
                 true => " · u take it back",
                 false => "",
             };
-            let key = if self.undo_works() { key } else { "" };
-            let back = back && self.undo_works();
             let words = one_line(&a.words.text);
             let n = |s: &str| s.width();
+            let first = self.undo_key_of(width);
+            let all = n("you said \"\" · ") + n(&words) + n(&tail) + n(first);
+            let key = match self.undo_works() {
+                true => key,
+                false if back && all <= room => first,
+                false => "",
+            };
+            let back = back && !key.is_empty();
+            let lost = self.queued_lost(a);
+            let said = if lost { amber } else { grey };
             let after = n("you said \"\" · ") + n(&tail) + n(key);
             // The owner's words need the room where it is narrow.
             aged = width >= WIDE;
@@ -2734,7 +2834,7 @@ impl App {
                 // Said once: whole, under the row.
                 aged = true;
                 under = said_lines(&a.words.text, edge);
-                spans.push(Span::styled(tail, grey));
+                spans.push(Span::styled(tail, said));
             } else {
                 room = wide;
                 let left = room.saturating_sub(after);
@@ -2744,7 +2844,7 @@ impl App {
                     spans.push(Span::raw(clip_cols(&words, left.max(4))));
                     spans.push(Span::styled("\" · ", grey));
                 }
-                spans.push(Span::styled(tail, grey));
+                spans.push(Span::styled(tail, said));
             }
             if back {
                 spans.extend(undo_key(key));
@@ -3150,12 +3250,25 @@ enum Enter {
     Send,
 }
 
-/// ` · u take it back`, with the key in its colour.
-fn undo_key(key: &str) -> [Span<'static>; 3] {
+/// Where `u` is a letter until `esc`.
+const ESC_FIRST: &str = " · esc, then u takes it back";
+
+/// ` · u take it back` or [`ESC_FIRST`], with the keys in their colour.
+fn undo_key(key: &str) -> Vec<Span<'static>> {
     let grey = Style::new().fg(GREY);
-    [
+    let lavender = Style::new().fg(LAVENDER);
+    if key == ESC_FIRST {
+        return vec![
+            Span::styled(" · ", grey),
+            Span::styled("esc", lavender),
+            Span::styled(", then ", grey),
+            Span::styled("u", lavender),
+            Span::styled(" takes it back", grey),
+        ];
+    }
+    vec![
         Span::styled(" · ", grey),
-        Span::styled("u", Style::new().fg(LAVENDER)),
+        Span::styled("u", lavender),
         Span::styled(key.trim_start_matches(" · u").to_owned(), grey),
     ]
 }
@@ -3171,22 +3284,23 @@ struct HeldRow<'a> {
     kept: &'a str,
     /// Whether `u` takes it back now: not while it is a letter, or something else has the keys.
     undo: bool,
+    /// The longest way to say how it is taken back ([`App::undo_key_of`]).
+    take: &'a str,
 }
 
 impl HeldRow<'_> {
     /// The first form that fits a page `width` wide after a title of `title_w`: how wide that may
     /// be, what follows it, and whether the owner's words are all there.
     fn fit(&self, width: usize, title_w: usize) -> (usize, Vec<Span<'static>>, bool) {
-        let (take, undo) = match self.undo {
-            true => (" · u take it back", " · u undo"),
-            false => ("", ""),
-        };
+        let undo = if self.undo { " · u undo" } else { "" };
         /// The least of a title beside it, where nothing else is left to give.
         const TITLE_MIN: usize = 8;
         let n = |s: &str| s.width();
         let room = width.saturating_sub(title_w + 5);
         let short = self.tail.replacen("sends in ", "in ", 1);
-        let all = self.asks.pieces(NAME_MOST);
+        // The mark whole, else in its short form.
+        let whole = self.asks.pieces(NAME_MOST, false);
+        let brief = self.asks.pieces(NAME_MOST, true);
         let wide = |acts: &[(String, bool)], after: &str| {
             let dots = acts.len().saturating_sub(1) * 3;
             acts.iter().map(|(t, _)| n(t)).sum::<usize>() + dots + 3 + n(after)
@@ -3210,30 +3324,42 @@ impl HeldRow<'_> {
             };
         for kept in [self.kept, ""] {
             let said = n("you said \"\" · ");
-            for (tail, key) in [(self.tail, take), (self.tail, undo), (&short, undo)] {
-                if key.len() > undo.len() && width < WIDE {
-                    continue;
-                }
+            // Where `esc` comes first, how to take it back goes before the longer mark.
+            let first = [&whole, &brief]
+                .into_iter()
+                .map(|a| (a, self.tail, self.take));
+            let forms = first.filter(|_| !self.undo).map(|f| vec![f]);
+            let rest = [&whole, &brief].map(|acts| {
+                let tails = [(self.tail, self.take), (self.tail, undo), (&*short, undo)];
+                tails.map(|(tail, key)| (acts, tail, key)).to_vec()
+            });
+            for (acts, tail, key) in forms.chain(rest).flatten() {
                 let after = format!("{tail}{key}{kept}");
-                if said + n(self.words) + wide(&all, &after) <= room {
-                    let out = spans(Some(self.words), all.clone(), tail, key, kept);
+                if said + n(self.words) + wide(acts, &after) <= room {
+                    let out = spans(Some(self.words), acts.clone(), tail, key, kept);
                     return (title_w, out, true);
                 }
             }
             let after = format!("{short}{undo}{kept}");
-            let left = room.saturating_sub(said + wide(&all, &after));
+            let left = room.saturating_sub(said + wide(&brief, &after));
             if left >= NAME_MIN {
                 let words = cut_cols(self.words, left);
-                return (title_w, spans(Some(&words), all, &short, undo, kept), false);
+                return (
+                    title_w,
+                    spans(Some(&words), brief, &short, undo, kept),
+                    false,
+                );
             }
-            for tail in [self.tail, &short] {
-                if wide(&all, &format!("{tail}{undo}{kept}")) <= room {
-                    return (title_w, spans(None, all, tail, undo, kept), false);
+            for acts in [&whole, &brief] {
+                for tail in [self.tail, &short] {
+                    if wide(acts, &format!("{tail}{undo}{kept}")) <= room {
+                        return (title_w, spans(None, acts.clone(), tail, undo, kept), false);
+                    }
                 }
             }
             // To the last column, before more of a name goes.
             for max in (NAME_MIN..NAME_MOST).rev() {
-                let acts = self.asks.pieces(max);
+                let acts = self.asks.pieces(max, true);
                 if wide(&acts, &after) <= room + 1 {
                     return (title_w, spans(None, acts, &short, undo, kept), false);
                 }
@@ -3243,13 +3369,20 @@ impl HeldRow<'_> {
         let short = short.replace("waits for the move", "moving");
         let after = format!("{short}{undo}");
         let most = width.saturating_sub(4);
-        let acts = [self.asks.pieces(NAME_MIN), self.asks.weightiest(NAME_MIN)];
-        let [every, one] = acts;
-        let fits = wide(&every, &after) + TITLE_MIN <= most;
-        let acts = if fits { every } else { one };
-        let title = most
-            .saturating_sub(wide(&acts, &after))
-            .clamp(TITLE_MIN, title_w);
+        // On the narrowest screens the title goes further, then the warning, then all but the mark.
+        let one = |warns| self.asks.weightiest(NAME_MIN, warns);
+        let mut last = one(false);
+        last.drain(..last.len() - 1);
+        let forms = [
+            (self.asks.pieces(NAME_MIN, true), TITLE_MIN),
+            (one(true), TITLE_MIN / 2),
+            (one(false), TITLE_MIN / 2),
+            (last, 0),
+        ];
+        let fits = |(acts, title): &(Vec<_>, usize)| wide(acts, &after) + title <= most;
+        let at = forms.iter().position(fits).unwrap_or(forms.len() - 1);
+        let (acts, _) = forms.into_iter().nth(at).unwrap_or_default();
+        let title = most.saturating_sub(wide(&acts, &after)).min(title_w);
         (title, spans(None, acts, &short, undo, ""), false)
     }
 }
@@ -3323,7 +3456,7 @@ fn page_facts(d: &mut Drawn, h: &Has, edge: usize) {
     }
 }
 
-/// `keys` joined in `room` characters: those that go soonest left out first.
+/// `keys` joined in `room` columns: those that go soonest left out first.
 pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
     loop {
         let text = keys
@@ -3331,7 +3464,7 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
             .map(|(k, _)| k.as_str())
             .collect::<Vec<_>>()
             .join(" · ");
-        if text.chars().count() <= room {
+        if text.width() <= room {
             return text;
         }
         let soonest = keys.iter().map(|(_, d)| *d).max().unwrap_or(0);
@@ -3339,7 +3472,7 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
             // None is cut in two: the first stays (what `enter` does, where it does something),
             // and so do the last (how to leave).
             match keys.len() {
-                0 | 1 => return truncate(&text, room),
+                0 | 1 => return cut_cols(&text, room),
                 2 | 3 => keys.truncate(keys.len() - 1),
                 _ => drop(keys.remove(1)),
             }
@@ -3350,7 +3483,7 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
 }
 
 /// The key in a footer that takes back what is held.
-const TAKE: &str = "u take back";
+pub(super) const TAKE: &str = "u take back";
 
 /// The column what a session says starts at, after its name.
 const SAID_AT: usize = 4 + 34;
@@ -3465,11 +3598,15 @@ mod tests {
         ];
         for from in 0..all.len() {
             for to in from + 1..=all.len() {
-                let asks = Asks {
-                    for_good: false,
-                    acts: all[from..to].to_vec(),
-                };
-                for width in 80..=118 {
+                for (mark, width) in [false, true]
+                    .into_iter()
+                    .flat_map(|m| (60..=118).map(move |w| (m, w)))
+                {
+                    let marks = mark.then(|| "spends money".to_owned());
+                    let asks = Asks {
+                        marks: marks.into_iter().collect(),
+                        acts: all[from..to].to_vec(),
+                    };
                     for tail in ["sends in 5s", "waits for the move"] {
                         let row = HeldRow {
                             words: "Yes, all of it, but keep the newest of each",
@@ -3477,12 +3614,14 @@ mod tests {
                             tail,
                             kept: " · 1 kept, not sent",
                             undo: true,
+                            take: " · u undo",
                         };
                         let (title, spans, _) = row.fit(width, 24);
                         let line: String = spans.iter().map(|s| s.content.as_ref()).collect();
                         let at = format!("{width}: {title} {line}");
                         assert!(
-                            title >= 8 && 4 + title + line.chars().count() <= width,
+                            (title >= 8 || width < 80 || mark)
+                                && 4 + title + line.chars().count() <= width,
                             "{at}"
                         );
                         let short = tail
@@ -3494,7 +3633,11 @@ mod tests {
                         );
                         assert!(line.contains(" · u "), "{at}");
                         let lasts = asks.acts.iter().any(|a| a.lasts);
-                        assert_eq!(line.contains("can't be undone: "), lasts, "{at}");
+                        assert!(
+                            !lasts || mark || width < 80 || line.contains("can't be undone: "),
+                            "{at}"
+                        );
+                        assert_eq!(line.contains("spends money"), mark, "{at}");
                     }
                 }
             }

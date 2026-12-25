@@ -132,7 +132,7 @@ fn the_narrow_footer_keeps_the_keys_that_answer() {
     later(&mut held, KeyCode::Char('2'));
     assert_eq!(
         held.assistant_footer(80),
-        "enter send · 1-2 pick another · space write · u take back · ← back · ?"
+        "enter send · 1-2 pick another · u take back: \"West\" · 5s · ← back · ?"
     );
     let mut a = paged(home(vec![merge_and_lid(), ask(2, "two", "B?")]));
     ch(&mut a, ' ');
