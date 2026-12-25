@@ -155,10 +155,14 @@ fn item_id(raw: &str) -> Result<i64, ApiError> {
 
 /// The item as views get it: [`Assistant::with_text`], under its repo's project. One made before
 /// sessions were filed by repo names its worktree or folder, and a level or care set from it
-/// would land on a project no session uses, not on the repo's row.
+/// would land on a project no session uses, not on the repo's row. What its steps were read from is
+/// for the next look alone.
 fn shown(a: &Assistant, item: Item) -> Item {
     let mut item = a.with_text(item);
     item.project = repo_project(&item.project);
+    if let Some(b) = &mut item.brief {
+        b.todo_read = None;
+    }
     item
 }
 
@@ -3387,6 +3391,30 @@ mod tests {
         let (status, v) = send(&state, "GET", &path, &view, None).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["project"], "o/homelab", "{v}");
+    }
+
+    /// What the steps were read from is for the next look: no view gets it, and the server keeps it.
+    #[tokio::test]
+    async fn what_steps_were_read_from_stays_with_the_server() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/shop")]);
+        let mut job = item("default", "s1", ItemKind::Held, None, true);
+        job.brief = Some(crate::fleet::proto::ItemBrief {
+            job: Some(true),
+            todo_read: Some(Default::default()),
+            ..Default::default()
+        });
+        let id = insert(&state, &job);
+        let view = token(&state, Role::View, "phone");
+        let one = format!("/fleet/v1/assistant/items/{id}");
+        for path in ["/fleet/v1/assistant", &one] {
+            let (status, v) = send(&state, "GET", path, &view, None).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert!(v.to_string().contains("\"job\":true"), "{v}");
+            assert!(!v.to_string().contains("todo_read"), "{v}");
+        }
+        assert!(stored(&state, id).brief.unwrap().todo_read.is_some());
     }
 
     #[tokio::test]

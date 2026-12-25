@@ -1456,9 +1456,10 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
     }
     // The assistant's own reply shows there as the owner's, and so does any other session's.
     let (sid, at) = (item.session_id.clone(), said.at);
-    // Of all it says, not of what is shown of it. An older agent tells that only where it is short.
+    // Of all it says, not of what is shown of it. An older agent tells that only where nothing is cut
+    // or masked.
     let lines = match said.lines.is_empty() {
-        true if said.text.ends_with('\u{2026}') => return,
+        true if said.text.ends_with('\u{2026}') || hides(&said.text) => return,
         true => {
             let keys = crate::fleet::grounds::line_keys(&said.text);
             crate::fleet::grounds::salted(&keys, &salt)
@@ -5542,9 +5543,18 @@ mod tests {
     async fn an_item_answered_in_the_session_says_with_what() {
         let long = format!("under 20 only, {}please", "and so on, ".repeat(60));
         let short = "under 20 only, please".to_owned();
+        let masked = "Yes, token=FAKE123".to_owned();
+        let words_of = |said: &String| {
+            let row = serde_json::json!({"type": "user", "origin": {"kind": "human"},
+                "timestamp": "2026-12-01T10:00:00Z", "message": {"content": said}});
+            let words = crate::fleet::claude::peek::parse(&row.to_string(), 1).owner_said;
+            words.unwrap()
+        };
+        let mut cases = Vec::new();
         // What it says, whether its agent tells, whether pooltime sent it, and when it stands there.
         for (said, tells, sent, late) in [
             (&short, true, false, 0),
+            (&masked, true, false, 0),
             (&short, false, false, 0),
             // Cut, by one that doesn't tell the rest: it may be the assistant's own.
             (&long, false, true, 0),
@@ -5558,13 +5568,28 @@ mod tests {
             (&short, true, false, -60_000),
             (&short, true, false, 60_000),
         ] {
-            let row = serde_json::json!({"type": "user", "origin": {"kind": "human"},
-                "timestamp": "2026-12-01T10:00:00Z", "message": {"content": said}});
-            let words = crate::fleet::claude::peek::parse(&row.to_string(), 1).owner_said;
-            let mut words = words.unwrap();
-            if !tells {
-                words.lines.clear();
-            }
+            cases.push((
+                said,
+                words_of(said),
+                tells,
+                sent,
+                late,
+                tells && !sent && late == 0,
+            ));
+        }
+        // An agent that can, but gives no lines: what is cut or masked may be the assistant's own.
+        for (said, sent, shows) in [
+            (&short, false, true),
+            (&short, true, false),
+            (&long, false, false),
+            (&masked, false, false),
+            (&masked, true, false),
+        ] {
+            let mut words = words_of(said);
+            words.lines.clear();
+            cases.push((said, words, true, sent, 0, shows));
+        }
+        for (said, words, tells, sent, late, shows) in cases {
             let shown = words.text.clone();
             let mut t = Asking::new(Level::Shadow);
             t.run().await;
@@ -5596,13 +5621,11 @@ mod tests {
                 if now().answered.is_some() {
                     break;
                 }
-                let shows = tells && !sent && late == 0;
                 tokio::time::sleep(Duration::from_millis(if shows { 20 } else { 2 })).await;
             }
             let closed = now();
             assert_eq!(closed.resolution, Some(Resolution::ResolvedWithoutYou));
             let answered = closed.answered.map(|a| a.text);
-            let shows = tells && !sent && late == 0;
             let start = answered.as_deref().map(|t| t.trim_end_matches('\u{2026}'));
             assert_eq!(start.is_some(), shows, "{sent} {late} {}", said.len());
             assert!(start.is_none_or(|t| shown.starts_with(t)));

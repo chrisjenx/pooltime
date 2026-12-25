@@ -1921,7 +1921,7 @@ pub struct ItemBrief {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<TodoAlso>,
     /// What those were read from, for the next look at the same question. Set by the agent, and only
-    /// for an agent: views leave it alone.
+    /// for an agent: views don't get it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo_read: Option<TodoRead>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.

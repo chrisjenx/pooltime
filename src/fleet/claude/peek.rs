@@ -1213,6 +1213,28 @@ mod tests {
         assert!(!p.attached);
     }
 
+    /// The owner's lines leave the machine only hashed with the salt that was sent for them.
+    #[tokio::test]
+    async fn the_owners_lines_stay_here_without_a_salt() {
+        let d = tempfile::tempdir().unwrap();
+        let transcript = d.path().join("t.jsonl");
+        std::fs::write(&transcript, human("Use region B", "2026-12-01T10:00:00Z")).unwrap();
+        let job = d.path().join("jobs/ab12");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = json!({"sessionId": "s-1", "linkScanPath": transcript});
+        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        let mut cli = ClaudeCli::new(vec!["false".into()]);
+        cli.config_dir = Some(d.path().to_path_buf());
+        let plain = crate::fleet::grounds::line_keys("Use region B");
+        for salt in [None, Some("x")] {
+            let p = cli.peek_with("s-1", 12, false, salt).await.unwrap();
+            let said = p.owner_said.unwrap();
+            assert_eq!(said.text, "Use region B");
+            let want = salt.map(|s| crate::fleet::grounds::salted(&plain, s));
+            assert_eq!(said.lines, want.unwrap_or_default());
+        }
+    }
+
     /// What the owner said last, typed or in a dialog; what pooltime wrote is none of it, and its
     /// own asking through a dialog answers nothing.
     #[test]

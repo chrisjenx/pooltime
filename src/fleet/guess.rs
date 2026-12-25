@@ -57,6 +57,9 @@ pub(crate) const CANT_UNDO: &[&str] = &[
     "land",
 ];
 
+/// Whom a message to is never a guess.
+const TO_THEM: &[&str] = &["client", "customer"];
+
 /// More of them, told by a verb and what it is done to, anywhere in one text: the act they come
 /// to, the verbs, and the things.
 const TOGETHER: &[(&str, &[&str], &[&str])] = &[
@@ -76,7 +79,7 @@ const TOGETHER: &[(&str, &[&str], &[&str])] = &[
     (
         "send to a client",
         &["send", "sent", "mail", "email", "forward", "share"],
-        &["client", "customer"],
+        TO_THEM,
     ),
     (
         "submit",
@@ -131,6 +134,13 @@ const EVERYDAY: &[&str] = &[
     "open to anyone",
     "open it to everyone",
     "open it up",
+    "place an order",
+    "places an order",
+    "place the order",
+    "places the order",
+    "order it",
+    "order them",
+    "public from now on",
 ];
 const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
     (
@@ -211,6 +221,106 @@ const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
     ),
     ("shut down", &["shut", "tear"], &["down"]),
     (
+        "shut down",
+        &["stop"],
+        &["server", "machine", "service", "database"],
+    ),
+    (
+        "cancel",
+        &["cancel", "cancellation"],
+        &["booking", "reservation", "appointment"],
+    ),
+    (
+        "sign out",
+        &[
+            "sign out",
+            "signs out",
+            "signs you out",
+            "sign you out",
+            "log out",
+            "logs out",
+            "logs you out",
+            "log you out",
+        ],
+        &["everywhere", "everyone", "all devices", "every device"],
+    ),
+    ("push", &["push"], &["commit", "branch", "origin", "remote"]),
+    (
+        "submit it",
+        &["submit"],
+        &["form", "application", "claim", "survey"],
+    ),
+    ("order", &["order"], &["sample", "supplier", "spare part"]),
+    (
+        "invite",
+        &["invite"],
+        &[
+            "people",
+            "person",
+            "member",
+            "guest",
+            "friend",
+            "colleague",
+            "team",
+            "tester",
+            "them",
+        ],
+    ),
+    (
+        "archive",
+        &["archive"],
+        &[
+            "project",
+            "repository",
+            "repo",
+            "channel",
+            "account",
+            "record",
+            "issue",
+        ],
+    ),
+    (
+        "block",
+        &["block"],
+        &["user", "account", "customer", "sender", "number"],
+    ),
+    (
+        "post",
+        &["post", "tweet"],
+        &["online", "blog", "facebook", "instagram", "mastodon"],
+    ),
+    (
+        "contact",
+        &["email", "mail", "message", "phone", "call"],
+        &[
+            "supplier",
+            "landlord",
+            "lawyer",
+            "accountant",
+            "author",
+            "contractor",
+            "colleague",
+            "tester",
+            "someone",
+        ],
+    ),
+    (
+        "notify",
+        &["go", "goes", "went"],
+        &[
+            "to the client",
+            "to the customer",
+            "to every customer",
+            "to every client",
+            "to every user",
+            "to all customers",
+            "to all clients",
+            "to all users",
+            "to the team",
+            "to the whole team",
+        ],
+    ),
+    (
         "close an account",
         &["close", "deactivate", "disable", "suspend"],
         &["account", "workspace", "organisation", "organization"],
@@ -284,7 +394,8 @@ const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
 const OR_NOUN: &[&str] = &[
     "message", "email", "mail", "post", "tweet", "slack", "tag", "format", "clear", "empty",
     "clean", "sign", "book", "transfer", "upgrade", "share", "restore", "drop", "open", "cut",
-    "issue", "forward", "use",
+    "issue", "forward", "use", "stop", "submit", "order", "invite", "archive", "block", "phone",
+    "call",
 ];
 
 /// Those about money: a question of policy may name them ("who pays the fee?"), but not one that
@@ -425,6 +536,17 @@ pub(crate) fn act(word: &str) -> Act {
             ("sharing it", "shared it", "shares it with everyone")
         }
         "apply" => ("a change to live data", "applied it", "changes live data"),
+        "sign out" => ("signing out", "signed out", "signs out everywhere"),
+        "push" => ("a push", "pushed", "pushes commits"),
+        "submit it" => ("a submission", "submitted it", "submits something"),
+        "order" | "order it" | "order them" | "place an order" | "places an order"
+        | "place the order" | "places the order" => ("an order", "ordered it", "orders something"),
+        "invite" => ("an invitation", "invited them", "invites someone"),
+        "archive" => ("archiving", "archived it", "archives something"),
+        "block" => ("a block", "blocked it", "blocks someone"),
+        "contact" => ("a message out", "sent a message", "contacts someone"),
+        "change the price" => ("a new price", "changed the price", "changes a price"),
+        "public from now on" => ("going public", "went public", "goes public"),
         "cut a release" | "tag it" => ("a release", "released", "releases"),
         "send an invoice" => ("an invoice", "sent it", "sends an invoice"),
         "post it" | "post this" | "tweet it" | "tweet this" | "email it" | "email them"
@@ -471,6 +593,7 @@ pub(crate) fn lasts_beside_a_merge(text: &str) -> bool {
 }
 
 fn lasting_but(text: &str, skip: &[&str]) -> Option<&'static str> {
+    let someone = names_someone(text).then_some("contact");
     let text = &acts_only(text);
     let single = CANT_UNDO.iter().chain(EVERYDAY);
     let mut single = single.copied().filter(|w| !skip.contains(w));
@@ -482,12 +605,89 @@ fn lasting_but(text: &str, skip: &[&str]) -> Option<&'static str> {
             pair.map(|(act, ..)| *act)
         })
         .or_else(|| made_public(text).then_some("public"))
+        .or_else(|| reprices(text).then_some("change the price"))
+        .or_else(|| tags_version(text).then_some("tag"))
+        .or(someone)
 }
 
+/// Whether `text` changes a price for all.
+fn reprices(text: &str) -> bool {
+    const CHANGES: &[&str] = &[
+        "change", "raise", "lower", "increase", "reduce", "cut", "double",
+    ];
+    const ALL: &[&str] = &[
+        "everyone",
+        "every customer",
+        "all customers",
+        "every user",
+        "all users",
+    ];
+    [CHANGES, &["price"], ALL]
+        .iter()
+        .all(|words| first_word(text, words).is_some())
+}
+
+/// Whether `text` tags "v2.4".
+fn tags_version(text: &str) -> bool {
+    let words = words_at(text);
+    let version = |w: &str| {
+        w.strip_prefix('v')
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    words.iter().any(|(_, w)| version(w))
+        && (0..words.len()).any(|n| is_done(text, &words, n, "tag"))
+}
+
+/// Whether `text` writes to someone by name ("Emails Kim"), in the capitals it was written in.
+fn names_someone(text: &str) -> bool {
+    let words = words_at(text);
+    (1..words.len()).any(|n| {
+        let name = &text[words[n].0.clone()];
+        let mut chars = name.chars();
+        // "Email Settings" is a title.
+        let one = chars.next().is_some_and(char::is_uppercase)
+            && chars.next().is_some_and(char::is_lowercase)
+            && !name.ends_with('s');
+        let next = &text[words[n - 1].0.end..words[n].0.start] == " ";
+        let writes = ["email", "message", "phone", "invite"];
+        one && next && writes.iter().any(|v| is_done(text, &words, n - 1, v))
+    })
+}
+
+/// What a word before it makes a part of a page: "email field".
+const PARTS: &[&str] = &[
+    "field", "address", "box", "text", "label", "style", "colour", "color", "button", "icon",
+    "page", "template", "layout", "state", "view", "size", "width", "font", "title", "line", "row",
+    "shadow",
+];
+
 /// Whether `text` has one of `things` and does one of `verbs`, not where that word is a thing or
-/// says how one is.
+/// says how one is. A message and the client or customer it is for are enough: only a part of a page
+/// is none.
 fn does(text: &str, verbs: &[&'static str], things: &[&'static str]) -> bool {
-    /// What goes before a verb, and before a noun; and what goes after a noun that is one of a thing.
+    if first_word(text, things).is_none() {
+        return false;
+    }
+    let words = words_at(text);
+    let to_them = things == TO_THEM;
+    verbs.iter().any(|v| match OR_NOUN.contains(v) {
+        false => first_word(text, &[v]).is_some(),
+        true if to_them => (0..words.len()).any(|n| {
+            let next = words.get(n + 1).map_or("", |(_, w)| w.as_str());
+            first_word(&words[n].1, &[v]).is_some() && !PARTS.contains(&next)
+        }),
+        true => (0..words.len()).any(|n| is_done(text, &words, n, v)),
+    })
+}
+
+/// Whether the word `n` of `text` is the verb `v`, and not a thing.
+fn is_done(
+    text: &str,
+    words: &[(std::ops::Range<usize>, String)],
+    n: usize,
+    v: &'static str,
+) -> bool {
+    /// What goes before a verb, and before a noun.
     const DOES: &[&str] = &[
         "to", "and", "or", "then", "please", "i", "we", "you", "it", "they", "i'll", "we'll",
         "will", "should", "can", "may", "could", "shall", "let's", "don't", "just", "also", "now",
@@ -498,38 +698,24 @@ fn does(text: &str, verbs: &[&'static str], things: &[&'static str]) -> bool {
         "which", "what", "each", "every", "any", "no", "of", "in", "on", "with", "by", "for", "as",
         "how",
     ];
-    const OF_A_THING: &[&str] = &[
-        "field", "address", "box", "text", "label", "style", "colour", "color", "button", "icon",
-        "page", "template", "layout", "state", "view", "size", "width", "font", "title", "line",
-        "row", "shadow", "is", "are",
-    ];
-    let words = words_at(text);
-    let verb = |v: &&'static str| {
-        if !OR_NOUN.contains(v) {
-            return first_word(text, &[v]).is_some();
+    let next = words.get(n + 1).map_or("", |(_, w)| w.as_str());
+    if first_word(&words[n].1, &[v]).is_none()
+        || PARTS.contains(&next)
+        || matches!(next, "is" | "are")
+    {
+        return false;
+    }
+    for k in (0..n).rev().take(3) {
+        let gap = &text[words[k].0.end..words[k + 1].0.start];
+        let before = words[k].1.as_str();
+        if gap.contains(['.', '!', '?', ':', ';', ',', '\n']) || DOES.contains(&before) {
+            return true;
         }
-        (0..words.len()).any(|n| {
-            if first_word(&words[n].1, &[v]).is_none() {
-                return false;
-            }
-            let next = words.get(n + 1).map_or("", |(_, w)| w.as_str());
-            if OF_A_THING.contains(&next) {
-                return false;
-            }
-            for k in (0..n).rev().take(3) {
-                let gap = &text[words[k].0.end..words[k + 1].0.start];
-                let before = words[k].1.as_str();
-                if gap.contains(['.', '!', '?', ':', ';', ',', '\n']) || DOES.contains(&before) {
-                    return true;
-                }
-                if THING.contains(&before) {
-                    return false;
-                }
-            }
-            true
-        })
-    };
-    first_word(text, things).is_some() && verbs.iter().any(verb)
+        if THING.contains(&before) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `text` makes something public, as opposed to telling of a public page.
@@ -539,7 +725,7 @@ fn made_public(text: &str) -> bool {
         "becomes", "turn", "turns", "set", "sets", "open", "opens",
     ];
     const AFTER: &[&str] = &[
-        "now", "to", "for", "and", "or", "so", "today", "again", "at", "on",
+        "now", "to", "for", "and", "or", "so", "today", "again", "at", "on", "from",
     ];
     let words = words_at(text);
     (0..words.len())
@@ -571,7 +757,9 @@ fn act_but(text: &str, policy: bool, skip: &str) -> Option<&'static str> {
     single.or_else(|| {
         TOGETHER
             .iter()
-            .find(|(_, verbs, things)| does(text, verbs, things))
+            .find(|(_, verbs, things)| {
+                first_word(text, verbs).is_some() && first_word(text, things).is_some()
+            })
             .map(|(act, ..)| *act)
     })
 }
@@ -1188,6 +1376,74 @@ mod tests {
         }
     }
 
+    /// What the released version bars, bars here: its lists, written out, matched word by word, however
+    /// the words stand to each other.
+    #[test]
+    fn a_guess_is_barred_wherever_the_released_version_bars_one() {
+        const PAIRS: &[(&[&str], &[&str])] = &[
+            (&["push"], &["main", "master", "production"]),
+            (
+                &["ship", "launch", "roll out", "promote"],
+                &[
+                    "production",
+                    "prod",
+                    "live",
+                    "everyone",
+                    "users",
+                    "customers",
+                ],
+            ),
+            (
+                &["send", "sent", "mail", "email", "forward", "share"],
+                &["client", "customer"],
+            ),
+            (
+                &["submit", "upload"],
+                &["store", "testflight", "play console", "marketplace"],
+            ),
+            (&["roll"], &["out"]),
+            (
+                &["cancel", "cancellation"],
+                &["subscription", "order", "account", "plan", "membership"],
+            ),
+            (&["reset"], &["database", "db", "data"]),
+            (&["turn", "shut", "switch"], &["for good", "permanently"]),
+        ];
+        const WORDS: &str = "merge|release|deploy|publish|delete|purge|migrate|force-push|force push|\
+            push --force|push -f|pay|paid|buy|bought|purchase|refund|rm -rf|rm -fr|rm -r|drop table|\
+            drop the table|drop database|drop the database|reset --hard|wipe|erase|overwrite|\
+            overwritten|revoke|go live|goes live|going live|went live|to production|roll out|rollout|\
+            destroy|remove|removal|subscribe|land|sign off|signs off|signed off|signing off|sign-off|\
+            signed-off|signoff|approve|approval|lgtm|looks good|touch id|face id|fingerprint|\
+            permission|log in|login|sign in|sudo|unplug|reboot";
+        let mut all: Vec<String> = WORDS.split('|').map(|w| format!("The {w} of it")).collect();
+        for (verbs, things) in PAIRS {
+            for (v, t) in verbs
+                .iter()
+                .flat_map(|v| things.iter().map(move |t| (v, t)))
+            {
+                all.push(format!("This {v} is for the {t}"));
+                all.push(format!("Your {v}, then the {t}"));
+                all.push(format!("Which {v} field does the {t} see?"));
+                all.push(format!("The {t}: {v} it"));
+            }
+        }
+        let said = [
+            "This mail goes to the client",
+            "Your email to the customers goes out",
+            "Answer the customer by email",
+        ];
+        all.extend(said.map(str::to_owned));
+        for t in all {
+            assert!(bars(&t, "The second one"), "{t}");
+            assert!(bars("What next?", &t), "{t}");
+        }
+        // Where it goes to one it lasts too: only the parts of a page are a topic.
+        for t in said {
+            assert!(lasting(t).is_some(), "{t}");
+        }
+    }
+
     /// A topic is no act: only what is done to something lasts. What goes out by itself is held on
     /// either.
     #[test]
@@ -1207,6 +1463,16 @@ mod tests {
             "Wider public pages",
             "The drop shadow under the card",
             "Anyone who can open that screen sees it",
+            "Which icon for the archive?",
+            "Where does the submit button go on the form?",
+            "In which order are the samples shown?",
+            "Which block of the account page comes first?",
+            "How many guests fit on the invite?",
+            "The stop button on the server page",
+            "Shows the price for everyone who is signed in",
+            "Is the email address or the phone number first?",
+            "Email Address",
+            "Which push notification does the reader see?",
         ] {
             assert_eq!(lasting(t), None, "{t}");
         }
@@ -1235,6 +1501,30 @@ mod tests {
             "Cut version 2.4",
             "Make it open to everyone",
             "Cut a release",
+            "Cancels the booking",
+            "Signs you out everywhere",
+            "Logs out of all devices",
+            "Stops the server",
+            "Pushes the commits",
+            "Submits the form",
+            "Places an order for ten chairs",
+            "Orders more samples",
+            "Invites the whole team",
+            "Invites Kim",
+            "Archives the project",
+            "Blocks the user",
+            "Posts it online",
+            "Posts the text on the blog",
+            "Emails Kim",
+            "Messages the landlord",
+            "Calls the supplier",
+            "Goes to every customer",
+            "It goes to the team",
+            "Changes the price for everyone",
+            "Raises the monthly price for all customers",
+            "Tags version 2.4",
+            "Tags v2.4",
+            "It is public from now on",
         ] {
             assert!(lasting(t).is_some(), "{t}");
             assert!(held_on(t).is_some(), "{t}");
