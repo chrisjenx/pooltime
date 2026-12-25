@@ -20,7 +20,7 @@ use super::home::{
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
 use super::rich::{CardLines, Linker};
-use super::sends::{Answered, Way, HOLD};
+use super::sends::{Answered, Way, Words, HOLD};
 use super::{
     card_said, card_said_at, checks_short, clock, has_question, is_draft, item_peek, message_lines,
     one_line, option_label, pr_state, reviewable, row_parts, sent_and_open, AItem, Card, Confirm,
@@ -43,6 +43,8 @@ pub(super) const INDENT: usize = 4;
 pub(super) const LABEL: usize = 11;
 /// A page this short, or a narrow one, gives up its facts before it scrolls.
 const SHORT: usize = 22;
+/// From this many lines more of what a session said shows above its dialog.
+const TALL: usize = 32;
 /// How much of its project's name a page's heading keeps before the right side gives way.
 const NAME_LEAST: usize = 24;
 
@@ -168,14 +170,18 @@ impl Room {
 /// what a decision is called, what it needs nor its answers ever go. `narrow`: one line a closed
 /// decision from the start; `short` or narrow: the project's own facts go before a decision's.
 /// `given`: there is an answer on the line, so why another was suggested goes before the facts.
-fn rooms(narrow: bool, short: bool, given: bool) -> Vec<Room> {
+/// `dialog`: the open one is drawn as a dialog, with up to so many rows of what was said above it.
+fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<usize>) -> Vec<Room> {
     let mut r = Room {
         between: !narrow,
         around: true,
         one_line: narrow,
         head: true,
         standing: 2,
-        open: Fit::ALL,
+        open: Fit {
+            said: dialog.unwrap_or(0),
+            ..Fit::ALL
+        },
     };
     let mut out = vec![r];
     let mut give = |f: &dyn Fn(&mut Room)| {
@@ -195,6 +201,16 @@ fn rooms(narrow: bool, short: bool, given: bool) -> Vec<Room> {
     give(&|r| r.standing = 0);
     if short {
         give(&|r| r.head = false);
+    }
+    if dialog.is_some() {
+        give(&|r| r.open.said = r.open.said.min(2));
+        give(&|r| r.open.said = r.open.said.min(1));
+        give(&|r| r.open.told = false);
+        give(&|r| r.open.since = 1);
+        give(&|r| r.open.said = 0);
+        give(&|r| r.open.facts = 0);
+        give(&|r| r.open.why = false);
+        return out;
     }
     if given {
         give(&|r| r.open.why = false);
@@ -806,8 +822,10 @@ impl App {
     fn page_land(&mut self, sel: Option<Sel>, landed: Option<Instant>) {
         let st = &mut self.assistant;
         st.stop_writing();
+        st.arrived = landed.map(|t| t + super::dialog::ARRIVED);
         // Answers that came back and are as they were wait for `tab` again.
         if let Some(id) = st.here() {
+            st.dialog_left(id);
             let as_sent = st.returned.get(&id).map(|r| &r.words.text);
             let now = st.replies.get(&id).map(Reply::text);
             if now
@@ -856,6 +874,9 @@ impl App {
             card.opened = landed;
             card.since = Instant::now();
             st.card = Some(card);
+        }
+        if let Some(id) = st.here() {
+            st.dialog_landed(id, landed.is_some());
         }
         if let (Some(id), true) = (st.here(), landed.is_some()) {
             if let Some(r) = st.replies.get_mut(&id) {
@@ -1127,6 +1148,9 @@ impl App {
             self.switch_view();
             return Action::None;
         }
+        if let Some(a) = self.dialog_key(key, now) {
+            return a;
+        }
         if self.assistant.writing() {
             return self.say_key(key, now);
         }
@@ -1382,7 +1406,10 @@ impl App {
                 };
                 // Every answer at its question, as it was. Before the cursor is there: what came back
                 // earlier, which these were made from, is not to be taken up beside them.
-                self.assistant.put_back(id, a.words.reply);
+                match a.words.fill {
+                    Some(f) => self.dialog_back(*f),
+                    None => self.assistant.put_back(id, a.words.reply),
+                }
                 self.page_land(Some(sel), None);
                 self.asks_fit();
                 self.reply_fit(now);
@@ -1648,6 +1675,13 @@ impl App {
             self.assistant.pause(now, "held: press again");
             return;
         }
+        self.page_held(item, words, force, now);
+    }
+
+    /// `words` to decision `item` are held, and the cursor goes on.
+    pub(super) fn page_held(&mut self, item: AItem, words: Words, force: bool, now: Instant) {
+        let id = item.id;
+        self.assistant.stop_writing();
         if let Some(p) = self.assistant.page.as_mut() {
             // An answered row of a section keeps its line among the decisions.
             if !p.order.contains(&id) {
@@ -1732,6 +1766,10 @@ impl App {
         // With something given `enter` is about that.
         let does = self.enter_does();
         let next = self.page_next().filter(|_| does == Enter::Empty);
+        // A dialog has its own keys under it, and `←` `→` switch its tabs first.
+        let fill = self.dialog_here().map(|(_, f)| f);
+        let dialog = fill.is_some();
+        let turns = |by: isize| fill.as_ref().is_some_and(|f| f.beside(by).is_some());
         if let Some(n) = &next {
             add(n, 0);
         }
@@ -1757,10 +1795,10 @@ impl App {
                     // Once something is given, what answers and sends it stays longest.
                     let (pr, card) = if given { (4, 5) } else { (3, 2) };
                     if self.looks_here() {
-                        add("v look", if given { 4 } else { 1 });
+                        add("v look", if given || dialog { 4 } else { 1 });
                     }
                     if let Some((i, b)) = self.card_brief() {
-                        if let Some(p) = self.page_pr(&i, &b) {
+                        if let Some(p) = self.page_pr(&i, &b).filter(|_| !dialog) {
                             if wide {
                                 add(&format!("b PR #{}", p.number), pr);
                             } else {
@@ -1776,7 +1814,9 @@ impl App {
                             add("w wrong", 4);
                         }
                     }
-                    add("→ card", card);
+                    if !turns(1) {
+                        add("→ card", card);
+                    }
                 } else if self.page_can_write() && !given {
                     add("↑↓ move", 1);
                     add("space say more", 0);
@@ -1836,7 +1876,9 @@ impl App {
         if holding && !matches!(p.cursor, Some(Sel::Item(_))) {
             add(TAKE, 0);
         }
-        add("← back", 0);
+        if !turns(-1) {
+            add("← back", 0);
+        }
         add(if wide { "? keys" } else { "?" }, 0);
         if lost {
             keys.retain(|(k, _)| k != "x off the list");
@@ -1876,7 +1918,7 @@ impl App {
     pub(super) fn giving_keys(&self, wide: bool) -> Vec<(String, u8)> {
         let st = &self.assistant;
         let mut out: Vec<(String, u8)> = Vec::new();
-        let Some(id) = st.here() else {
+        let Some(id) = st.here().filter(|_| self.dialog_here().is_none()) else {
             return out;
         };
         let mut add = |k: String, drop: u8| out.push((k, drop));
@@ -2051,6 +2093,7 @@ impl App {
         now_ms: u64,
         now: Instant,
     ) -> Drawn {
+        let beside = width >= SIDE_FROM;
         let width = page_width(width);
         let mut d = Drawn::default();
         let Some(p) = &self.assistant.page else {
@@ -2071,7 +2114,13 @@ impl App {
         let mut blocks = Vec::new();
         let mut scrolls = None;
         let given = self.assistant.reply().is_some();
-        for room in rooms(!wide, height < SHORT, given) {
+        // Beside the page all of what it said has a place of its own.
+        let dialog = self.dialog_here().map(|_| match height {
+            _ if beside => 0,
+            TALL.. => 4,
+            _ => 2,
+        });
+        for room in rooms(!wide, height < SHORT, given, dialog) {
             d = Drawn::default();
             self.page_head(&mut d, h, width, (room.form(), room.standing), now_ms);
             blocks = self.page_blocks(width, room, now_ms, now);
@@ -2107,6 +2156,10 @@ impl App {
                 |at: usize| d.out.len() + blocks[at].out.len() + 1 + usize::from(at > 0) <= height;
             if settled && open.is_none_or(fits) {
                 scrolls.get_or_insert((room, d));
+                // A dialog has the room: the others are counted.
+                if dialog.is_some() {
+                    break;
+                }
             }
         }
         if let Some((room, head)) = scrolls {
@@ -2114,7 +2167,7 @@ impl App {
             d = head;
         } else {
             d = Drawn::default();
-            let last = rooms(!wide, height < SHORT, given)
+            let last = rooms(!wide, height < SHORT, given, dialog)
                 .pop()
                 .map_or(2, |r| r.form());
             self.page_head(&mut d, h, width, (last, 0), now_ms);
@@ -2405,7 +2458,8 @@ impl App {
         } else {
             head
         };
-        let note = if (settled && !self.assistant_holding()) || !self.undo_works() {
+        let dialog = self.dialog_here().is_some();
+        let note = if (settled && !self.assistant_holding()) || !self.undo_works() || dialog {
             ""
         } else if wide {
             "enter sends · u undoes it within 5s"
@@ -2655,7 +2709,7 @@ impl App {
                     ..i
                 }) {
                     Some(i) if selected => {
-                        self.page_open_decision(&i, &title, width, fit.open, now_ms)
+                        self.page_open_decision(&i, &title, width, fit.open, now_ms, now)
                     }
                     Some(i) => self.page_closed_decision(&i, &title, width, form, now_ms),
                     None => continue,
@@ -2774,7 +2828,7 @@ impl App {
                         };
                         let title = self.assistant_title(&i, now_ms);
                         if selected {
-                            self.page_open_decision(&i, &title, width, fit.open, now_ms)
+                            self.page_open_decision(&i, &title, width, fit.open, now_ms, now)
                         } else {
                             self.page_closed_decision(&i, &title, width, 1, now_ms)
                         }
@@ -3132,6 +3186,9 @@ impl App {
             return one("reading it…".into());
         }
         let card = self.assistant.page.as_ref().and_then(|p| p.read.get(&i.id));
+        if let Some(h) = self.dialog_fill(i).and_then(|f| self.dialog_closed(i, &f)) {
+            return one(h);
+        }
         let b = self.assistant_brief_of(i, card, now_ms);
         if let Some(o) = &b.owed {
             let h = self.owed_hint(o);
@@ -3301,6 +3358,7 @@ impl App {
         width: usize,
         fit: Fit,
         now_ms: u64,
+        now: Instant,
     ) -> CardLines {
         let wide = width >= WIDE;
         let edge = width.saturating_sub(1);
@@ -3329,7 +3387,10 @@ impl App {
             fit,
             full: false,
         };
-        self.decision_block(i, title, &b, card, right, &frame, now_ms)
+        match self.dialog_fill(i) {
+            Some(f) => self.dialog_block(i, title, &b, &f, right, &frame, self.dialog_waits(now)),
+            None => self.decision_block(i, title, &b, card, right, &frame, now_ms),
+        }
     }
 
     /// Beside the page on a wide screen: what the open decision's session said, and the last

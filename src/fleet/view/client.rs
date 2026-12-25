@@ -946,6 +946,33 @@ impl Client {
         .await
     }
 
+    /// The same with an answer for each question of the item's dialog. A server that takes them says
+    /// `assistant_answers`.
+    pub async fn assistant_answers(
+        &self,
+        id: i64,
+        answers: &[crate::fleet::dialog::DialogAnswer],
+        force: bool,
+    ) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/answer"),
+            Some(json!({ "answers": answers, "force": force })),
+        )
+        .await
+    }
+
+    /// `POST /assistant/items/{id}/looked`: the owner opened something of what it has to look at,
+    /// or (`job`) saw the steps of its job.
+    pub async fn assistant_looked(&self, id: i64, job: bool) -> anyhow::Result<Value> {
+        self.assistant_write(
+            reqwest::Method::POST,
+            &format!("/assistant/items/{id}/looked"),
+            job.then(|| json!({ "job": true })),
+        )
+        .await
+    }
+
     /// `POST /assistant/items/{id}/ask`: have the session asked for what its question lacks.
     pub async fn assistant_ask(&self, id: i64) -> anyhow::Result<Value> {
         self.assistant_write(

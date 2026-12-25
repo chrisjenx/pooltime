@@ -396,6 +396,14 @@ impl State {
 
     /// What waits unsent for `id`, short: what is given now, else what came back.
     pub(super) fn unsent_count(&self, id: i64) -> Option<String> {
+        if let Some(f) = self.fills.get(&id).filter(|f| f.kept()) {
+            let n = f.of.iter().filter(|s| s.answered()).count();
+            return Some(match (f.several(), f.has_words()) {
+                (true, _) if n > 1 => format!("{n} answers"),
+                (_, true) => "your words".into(),
+                _ => "1 answer".into(),
+            });
+        }
         let kept = self.replies.get(&id).filter(|r| !r.is_empty());
         (kept.filter(|r| r.answers() > 0))
             .or(self.returned.get(&id).map(|r| &r.words.reply))
@@ -429,6 +437,7 @@ impl State {
     /// Whether the owner's own words are kept for `id`.
     pub(super) fn has_words(&self, id: i64) -> bool {
         self.replies.get(&id).is_some_and(Reply::has_words)
+            || self.fills.get(&id).is_some_and(|f| f.has_words())
     }
 
     /// Whether the owner writes at `id`.
@@ -500,8 +509,10 @@ impl State {
 
     /// Nothing is typed any more. The words stay where they are.
     pub(super) fn stop_writing(&mut self) {
-        let Some(Field::Say(id)) = self.field.take() else {
-            return;
+        let id = match self.field.take() {
+            Some(Field::Say(id)) => id,
+            Some(Field::Dialog(id)) => return self.dialog_stop(id),
+            _ => return,
         };
         if let Some(r) = self.replies.get_mut(&id) {
             r.of.retain(|g| !g.gone || g.typed().is_some());
@@ -518,8 +529,13 @@ impl State {
 
     /// The words being typed at a question or to a session, and that session's id.
     pub fn saying(&self) -> Option<(&Input, &str)> {
-        let Some(Field::Say(id)) = self.field else {
-            return None;
+        let id = match self.field {
+            Some(Field::Say(id)) => id,
+            Some(Field::Dialog(id)) => {
+                let f = self.fills.get(&id)?;
+                return Some((&f.slot()?.words, f.item.session_id.as_str()));
+            }
+            _ => return None,
         };
         let r = self.replies.get(&id)?;
         Some((&r.of.get(r.at?)?.words, r.item.session_id.as_str()))
@@ -531,6 +547,17 @@ impl State {
             Some(Field::Say(id)) => (self.replies.get_mut(&id))
                 .and_then(|r| r.of.get_mut(r.at?))
                 .map(|g| &mut g.words),
+            Some(Field::Dialog(id)) => {
+                // Asked twice: the borrow of the first would last.
+                match self.fills.get(&id).is_some_and(|f| f.slot().is_some()) {
+                    true => self
+                        .fills
+                        .get_mut(&id)
+                        .and_then(|f| f.slot_mut())
+                        .map(|s| &mut s.words),
+                    false => None,
+                }
+            }
             Some(Field::Note) => self.compose.as_mut().map(|c| &mut c.text),
             Some(Field::Start) => (self.page.as_ref())
                 .and_then(|p| (self.starts).get_mut(&(p.profile.clone(), p.project.clone()))),
@@ -759,6 +786,13 @@ impl App {
             return crate::fleet::view::ui::input_room(self.width);
         }
         let width = self.width as usize;
+        if let Some((_, slot)) = self.assistant.dialog_writes() {
+            let edge = match self.assistant.card_open() {
+                true => width.min(super::CARD_WIDTH),
+                false => super::page::page_width(width),
+            };
+            return super::dialog::draw::typing_room(slot, self.assistant.card_open(), edge);
+        }
         let place = if self.assistant.card_open() {
             super::parts::Place::on_card(width)
         } else {
@@ -927,6 +961,7 @@ impl App {
             text,
             reply,
             anyway: None,
+            fill: None,
         })
     }
 

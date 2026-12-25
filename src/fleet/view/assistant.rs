@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 mod asks;
 mod block;
 mod brief;
+mod dialog;
 mod first;
 mod home;
 mod line;
@@ -180,6 +181,37 @@ pub struct AItem {
     /// When its message was written (Unix ms).
     #[serde(default)]
     pub asked_at: Option<u64>,
+    /// What the session did since it asked.
+    #[serde(default)]
+    pub since: Option<crate::fleet::proto::SinceAsked>,
+    /// Answered in the session itself: when and with what.
+    #[serde(default)]
+    pub answered: Option<crate::fleet::proto::SaidAt>,
+    /// The owner put the job off: when and in what words.
+    #[serde(default)]
+    pub later: Option<crate::fleet::proto::SaidAt>,
+    /// When the owner opened something of what there is to look at, and saw a job's steps.
+    #[serde(default)]
+    pub looked_at: Option<u64>,
+    #[serde(default)]
+    pub job_seen_at: Option<u64>,
+    /// Why the assistant hasn't read it.
+    #[serde(default)]
+    pub unread: Option<Unread>,
+    /// Each question of its open dialog can get an answer of its own.
+    #[serde(default)]
+    pub hook: bool,
+}
+
+/// Why an item was not read, and when it is tried next.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Unread {
+    pub why: String,
+    pub next_at: Option<u64>,
+    #[serde(rename = "final")]
+    pub last: bool,
+    pub failures: u32,
 }
 
 impl AItem {
@@ -213,6 +245,13 @@ impl AItem {
             looks: Vec::new(),
             asked: None,
             asked_at: None,
+            since: None,
+            answered: None,
+            later: None,
+            looked_at: None,
+            job_seen_at: None,
+            unread: None,
+            hook: false,
         }
     }
 }
@@ -695,6 +734,8 @@ enum Field {
     Say(i64),
     /// The note of a "that was wrong".
     Note,
+    /// The owner's own words, or a note, at the open question of a decision's dialog.
+    Dialog(i64),
     /// The line at the bottom of the page: new work in its project.
     Start,
 }
@@ -811,6 +852,12 @@ pub struct State {
     /// The answers and words that were not sent yet, by item: they stay with their decision
     /// wherever the cursor goes, also after the page is left.
     replies: BTreeMap<i64, Reply>,
+    /// The same for decisions that are a dialog.
+    fills: BTreeMap<i64, dialog::Fill>,
+    /// Until when `enter` is ignored on a dialog, after the cursor came to it by itself.
+    arrived: Option<Instant>,
+    /// What the owner saw of a decision (`true`: its job's steps), to tell the server.
+    saw: Vec<(i64, bool)>,
     /// The item that stands for each session the owner wrote to that asked nothing.
     says: HashMap<String, i64>,
     /// What is written on each project's line and not started, also after its page is left.
@@ -1013,6 +1060,8 @@ impl State {
             note_ids: self.note_ids,
             last_on: std::mem::take(&mut self.last_on),
             replies: std::mem::take(&mut self.replies),
+            fills: std::mem::take(&mut self.fills),
+            saw: std::mem::take(&mut self.saw),
             says: std::mem::take(&mut self.says),
             starts: std::mem::take(&mut self.starts),
             tally: std::mem::take(&mut self.tally),
@@ -2510,10 +2559,16 @@ impl App {
             self.set_status("no longer open: nothing sent", true, now);
             return;
         };
-        if self.assistant.reply_text() != c.text {
+        let dialog = self.dialog_fill(&item);
+        let now_text = dialog.as_ref().map(dialog::Fill::text);
+        if now_text.unwrap_or_else(|| self.assistant.reply_text()) != c.text {
             // `y` sends what stands above it, and nothing else. (A later stop of the session
             // called the question off: [`App::reply_fit`].)
             self.set_status("the answers changed: enter to send them", false, now);
+            return;
+        }
+        if let Some(f) = dialog {
+            self.dialog_hold(item, f, Some(&c), now);
             return;
         }
         self.page_hold(item, Some(&c), now);
@@ -2616,7 +2671,7 @@ impl App {
             }
             return true;
         }
-        self.line_clear() || self.reply_clear()
+        self.line_clear() || self.dialog_clear() || self.reply_clear()
     }
 
     /// Keys while the owner's own words are typed under a question: every one is text.
@@ -2657,6 +2712,9 @@ impl App {
         if ctrl && key.code == KeyCode::Char('s') {
             self.switch_view();
             return Action::None;
+        }
+        if let Some(a) = self.dialog_key(key, now) {
+            return a;
         }
         if self.assistant.writing() {
             return self.say_key(key, now);
@@ -2699,6 +2757,9 @@ impl App {
 
     /// Writing starts on the card (a paste does it too).
     pub(super) fn card_start_writing(&mut self) {
+        if self.dialog_paste() {
+            return;
+        }
         self.say_open();
     }
 
@@ -3570,7 +3631,12 @@ impl App {
         // As much of it as fits before it scrolls: what gives way is told of under `more`.
         let mut fit = Fit::ALL;
         let mut block = CardLines::default();
-        for f in Fit::CARD {
+        let fill = self.dialog_fill(&i);
+        let ways: &[Fit] = match fill {
+            Some(_) => &Fit::DIALOG,
+            None => &Fit::CARD,
+        };
+        for f in ways.iter().copied() {
             fit = f;
             let frame = Frame {
                 lead: Span::raw(" "),
@@ -3580,7 +3646,11 @@ impl App {
                 fit,
                 full: true,
             };
-            block = self.decision_block(&i, &title, &b, Some(card), right.clone(), &frame, now_ms);
+            let right = right.clone();
+            block = match &fill {
+                Some(f) => self.dialog_block(&i, &title, &b, f, right, &frame, false),
+                None => self.decision_block(&i, &title, &b, Some(card), right, &frame, now_ms),
+            };
             if at + block.len() <= rows {
                 break;
             }
@@ -3616,7 +3686,7 @@ impl App {
         let questions = asked(peek);
         let source = self.assistant.card_picks(&i, open.as_ref(), Some(&b)).1;
         let from_options = source == Source::Options;
-        if !questions.is_empty() && !from_options && !sent && !several {
+        if !questions.is_empty() && !from_options && !sent && !several && fill.is_none() {
             let several = questions.len() > 1;
             for (n, q) in questions.iter().enumerate() {
                 out.push(Line::raw(""));
@@ -3678,7 +3748,7 @@ impl App {
         let more_at = out.len();
         // What had no room above.
         let facts = brief::told(&b).into_iter().skip(fit.facts);
-        let why = brief::why_shown(&b, level_now).filter(|_| !fit.why);
+        let why = brief::why_shown(&b, level_now).filter(|_| !fit.why && fill.is_none());
         let rest: Vec<(&str, String)> = facts.chain(why.map(|w| ("Why", w))).collect();
         if !rest.is_empty() {
             out.push(Line::styled(" More on this", bold));
@@ -3701,7 +3771,10 @@ impl App {
                 one_line(t).contains(&one_line(q)) && lines.len() <= 2
             })
         };
-        if let Some(text) = said.as_ref().filter(|t| !quoted(t)) {
+        // All of it is above its dialog.
+        let asked_text = i.asked.as_deref().map_or("", |a| a.text.trim());
+        let above = fill.is_some() && !asked_text.is_empty();
+        if let Some(text) = said.as_ref().filter(|t| !above && !quoted(t)) {
             if out.len() > more_at {
                 out.push(Line::raw(""));
             }

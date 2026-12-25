@@ -6348,6 +6348,7 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        mod dialog;
         mod first;
         mod footer;
         mod line;

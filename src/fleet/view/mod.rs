@@ -98,6 +98,10 @@ enum Msg {
     AssistantSent {
         id: i64,
     },
+    /// The same, with its several answers in one message.
+    AssistantSentAsOne {
+        id: i64,
+    },
     /// What came of asking an item's session for what its question lacks.
     AssistantAsked {
         id: i64,
@@ -745,7 +749,13 @@ fn ui_turns(
                     c.reply(&id, &text, &clipboard::load(&images)?).await
                 });
             }
+            Action::AssistantSaw { id, job } => {
+                let c = client.clone();
+                // Nothing to say when it fails: only another view doesn't know it then.
+                rt.spawn(async move { c.assistant_looked(id, job).await.ok() });
+            }
             a @ (Action::AssistantAnswer { .. }
+            | Action::AssistantAnswers { .. }
             | Action::AssistantAsk(_)
             | Action::AssistantSay { .. }
             | Action::AssistantSettle { .. }) => {
@@ -978,6 +988,21 @@ fn send_answer(
     Some(match a {
         Action::AssistantAnswer { id, text, force } => rt.spawn(async move {
             let msg = match c.assistant_answer(id, &text, force).await {
+                Ok(_) => Msg::AssistantSent { id },
+                Err(e) => answer_failed(id, text, force, &e),
+            };
+            let _ = tx.send(msg);
+        }),
+        Action::AssistantAnswers {
+            id,
+            answers,
+            text,
+            force,
+        } => rt.spawn(async move {
+            let msg = match c.assistant_answers(id, &answers, force).await {
+                Ok(v) if answers.len() > 1 && v["sent_as"] == "message" => {
+                    Msg::AssistantSentAsOne { id }
+                }
                 Ok(_) => Msg::AssistantSent { id },
                 Err(e) => answer_failed(id, text, force, &e),
             };
@@ -1286,6 +1311,12 @@ fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
     };
     let reason = match refused {
         Some(r) if r.message.contains("already resolved") => assistant::ALREADY.to_owned(),
+        Some(r) if r.code.as_deref() == Some("answered_first") => {
+            "answered in the session first".to_owned()
+        }
+        Some(r) if r.code.as_deref() == Some("hidden_label") => {
+            "part of that label is hidden: answer in your own words".to_owned()
+        }
         _ if unconfirmed => assistant::UNCONFIRMED.to_owned(),
         Some(r) => r.message.lines().next().unwrap_or_default().to_owned(),
         None => "can't reach the fleet server".to_owned(),
@@ -1439,6 +1470,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 app.assistant_setting_failed(&scope, level, care);
             }
             Msg::AssistantSent { id } => app.assistant_sent(id, now),
+            Msg::AssistantSentAsOne { id } => app.assistant_sent_as_one(id, now),
             Msg::AssistantAsked { id, end } => app.assistant_asked(id, end, now),
             Msg::AssistantRestore {
                 id,

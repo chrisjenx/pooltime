@@ -23,6 +23,8 @@ pub(super) struct Words {
     pub reply: Reply,
     /// What they do where they went past a refusal to another question than their own.
     pub anyway: Option<Asks>,
+    /// The dialog they were given in.
+    pub fill: Option<Box<super::dialog::Fill>>,
 }
 
 impl Words {
@@ -351,6 +353,9 @@ impl App {
             .into_iter()
             .map(|(id, text)| Action::AssistantSettle { id, text })
             .collect();
+        let saw = std::mem::take(&mut self.assistant.saw).into_iter();
+        out.extend(saw.map(|(id, job)| Action::AssistantSaw { id, job }));
+        let by_question = self.dialog_by_question();
         let held: Vec<i64> = self
             .assistant
             .answered
@@ -372,6 +377,7 @@ impl App {
             if !asks && !self.answer_fits(a) {
                 self.assistant
                     .give_back(id, "the session has moved on".into(), false, false);
+                self.dialog_returned(id, false);
                 self.assistant_came_back(id, "", now);
                 continue;
             }
@@ -408,6 +414,8 @@ impl App {
             }
             a.way = Way::Sending;
             a.machine = machine;
+            let fill = a.words.fill.as_deref().filter(|_| by_question);
+            let answers = fill.map(super::dialog::Fill::answers);
             out.push(if asks {
                 Action::AssistantAsk(id)
             } else if more {
@@ -415,6 +423,13 @@ impl App {
                     id,
                     session_id,
                     text,
+                }
+            } else if let Some(answers) = answers {
+                Action::AssistantAnswers {
+                    id,
+                    answers,
+                    text,
+                    force,
                 }
             } else {
                 Action::AssistantAnswer { id, text, force }
@@ -466,6 +481,11 @@ impl App {
                 let text = up(id).map_or_else(|| r.words.text.clone(), Reply::text);
                 line(&r.item, &text, why)
             })
+            .chain((st.fills.iter()).filter_map(|(id, f)| {
+                let words: Vec<&str> = f.of.iter().filter_map(|s| s.typed()).collect();
+                let own = !words.is_empty() && !st.returned.contains_key(id);
+                own.then(|| line(&f.item, &words.join(" "), Some("you had not sent it")))
+            }))
             .chain((st.replies.iter()).filter_map(|(id, r)| {
                 let own = r.has_typed() && !st.returned.contains_key(id);
                 let kept = r.kept().iter().filter_map(|g| g.typed()).map(str::to_owned);
@@ -668,6 +688,7 @@ impl App {
                     reply: Reply::own((*item).clone(), &text),
                     text,
                     anyway: None,
+                    fill: None,
                 },
                 item,
                 reason: "the session moved".into(),
@@ -724,7 +745,9 @@ impl App {
     ) {
         let settle = unconfirmed || reason == ALREADY;
         if self.assistant.answer_of(id).is_some() {
+            let closed = reason == ALREADY;
             self.assistant.give_back(id, reason, force, unconfirmed);
+            self.dialog_returned(id, closed);
         } else if let Some(item) = self.assistant.listed(id).cloned() {
             self.assistant.returned.insert(
                 id,
@@ -734,6 +757,7 @@ impl App {
                         text: text.to_owned(),
                         reply: Reply::own(item.clone(), text),
                         anyway: None,
+                        fill: None,
                     },
                     item: Box::new(item),
                     force,
@@ -747,6 +771,22 @@ impl App {
         // Whether it did arrive (a lost answer, or one that was sent twice).
         if settle && reason_is_checked(self.assistant.returned.get(&id)) {
             self.assistant.settle.push((id, text.to_owned()));
+        }
+    }
+
+    /// The answers to `id`, back from their way, are in their dialog again where that is still open.
+    fn dialog_returned(&mut self, id: i64, closed: bool) {
+        let open = self
+            .assistant
+            .listed(id)
+            .is_some_and(|i| i.resolution.is_none());
+        let st = &mut self.assistant;
+        let Some(r) = st.returned.get_mut(&id).filter(|_| open && !closed) else {
+            return;
+        };
+        if let Some(f) = r.words.fill.take() {
+            r.taken_up = true;
+            self.dialog_back(*f);
         }
     }
 
@@ -882,6 +922,7 @@ impl App {
                     return;
                 };
                 let st = &mut self.assistant;
+                st.fills.remove(&id);
                 let same = (st.replies.get(&id)).is_some_and(|x| x.text() == r.words.text);
                 if st.says_at(id) {
                     // More words for its session from now on: seen first.
@@ -944,6 +985,23 @@ impl App {
             }
             _ => true,
         });
+        // Words in the dialog of a decision that closed are words to its session.
+        let here = |i: &AItem| profile.as_ref().is_none_or(|p| *p == i.profile);
+        let writes = st.dialog_writes().map(|(id, _)| id);
+        let closed: Vec<i64> = (st.fills.iter())
+            .filter(|(id, f)| here(&f.item) && !listed.contains(id) && writes != Some(**id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            let Some(f) = st.fills.remove(&id) else {
+                continue;
+            };
+            let words: Vec<&str> = f.of.iter().filter_map(|s| s.typed()).collect();
+            if !words.is_empty() && !st.returned.contains_key(&id) {
+                let r = Reply::own((*f.item).clone(), &words.join("\n"));
+                st.replies.entry(id).or_insert(r);
+            }
+        }
         // What is ticked for a decision that closed is done with; the owner's own words never are.
         st.replies.retain(|id, r| {
             let here = profile.as_ref().is_none_or(|p| *p == r.item.profile);

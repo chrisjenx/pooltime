@@ -1,0 +1,929 @@
+//! A decision as Claude Code's own question dialog, filled in by the assistant: the questions of
+//! [`ItemBrief::dialog`], a tab each, what stands picked at each, and the keys. The pointer is the
+//! answer: what `enter` sends is what it is on. The assistant's own choice has a mark that never
+//! moves ([`MARK`]), apart from the pointer and from what the session recommends.
+//!
+//! [`ItemBrief::dialog`]: crate::fleet::proto::ItemBrief::dialog
+
+pub(super) mod draw;
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::asks::{Asks, Unit};
+use super::reply::Reply;
+use super::sends::Words;
+use super::{brief, item_peek, AItem, App, Field, State, SENT_KINDS};
+use crate::fleet::dialog::{as_text, DialogAnswer};
+use crate::fleet::proto::{server_capability, DialogQuestion, OptionMeans, PickBasis};
+use crate::fleet::view::app::Action;
+use crate::fleet::view::input::Input;
+use pooltime_plugin::Question;
+
+/// The assistant's own choice, wherever it shows.
+pub(super) const MARK: &str = "✦";
+/// The option that is a text field, after the others.
+pub(super) const OWN: &str = "Type something else";
+/// `enter` does nothing for this long after the cursor came to a decision by itself: its pointer
+/// may stand already.
+pub(super) const ARRIVED: Duration = Duration::from_millis(600);
+
+/// Whether a guess of the assistant's stands picked when its dialog opens, so that one `enter`
+/// sends it. Without that it is only marked, as something lasting is, and `tab` picks it. What the
+/// owner's own rule or answer gives always stands.
+pub(super) const GUESS_STANDS: bool = false;
+
+/// Whether what the assistant would pick for `q` stands picked before the owner did anything: the
+/// one place that decides it.
+fn stands(q: &DialogQuestion) -> bool {
+    !q.lasting && (GUESS_STANDS || !is_guess(q))
+}
+
+/// Whether the pick of `q` rests on nothing of the owner's. Asking the session is no guess.
+fn is_guess(q: &DialogQuestion) -> bool {
+    let asks = |n: &usize| {
+        let o = q.options.get(*n);
+        o.is_some_and(|o| o.means == Some(OptionMeans::Ask))
+    };
+    let owners = matches!(q.basis, Some(PickBasis::Rule | PickBasis::Answer));
+    !owners && !q.pick.iter().any(asks)
+}
+
+/// What of a dialog is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tab {
+    Question(usize),
+    /// Every answer of a dialog with several questions, to send them.
+    Submit,
+}
+
+/// One question and what stands at it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Slot {
+    pub q: DialogQuestion,
+    /// The row the pointer is on, from 0; the last is the owner's own words. With one answer to
+    /// give that is the answer; where any may be picked it is only the row.
+    pub at: Option<usize>,
+    /// What is ticked, where any may be picked.
+    pub boxes: Vec<bool>,
+    /// The owner's own words, or a note to the option the pointer is on.
+    pub words: Input,
+    pub note: bool,
+    /// The owner ticked or unticked a box.
+    pub touched: bool,
+}
+
+impl Slot {
+    /// `q` as it opens. `free`: the pointer may stand on the assistant's pick.
+    fn new(q: &DialogQuestion, free: bool) -> Slot {
+        let picks = |n: &usize| q.pick.contains(n) && may_stand(q, *n);
+        let free = free && stands(q);
+        let all = 0..q.options.len();
+        Slot {
+            at: match q.multi_select {
+                true => Some(0),
+                false => q.pick.first().copied().filter(|n| free && picks(n)),
+            },
+            boxes: all.map(|n| q.multi_select && free && picks(&n)).collect(),
+            q: q.clone(),
+            words: Input::default(),
+            note: false,
+            touched: false,
+        }
+    }
+
+    /// The row of the owner's own words.
+    pub fn own(&self) -> usize {
+        self.q.options.len()
+    }
+
+    pub fn typed(&self) -> Option<&str> {
+        let t = self.words.text.trim();
+        (!t.is_empty()).then_some(t)
+    }
+
+    /// The words are the answer, or part of it.
+    pub fn own_words(&self) -> Option<&str> {
+        let on = self.q.multi_select || self.at == Some(self.own());
+        self.typed().filter(|_| on && !self.note)
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        let on = self.at.is_some_and(|n| n < self.own());
+        self.typed()
+            .filter(|_| self.note && on && !self.q.multi_select)
+    }
+
+    /// The options that go, from 0.
+    pub fn picked(&self) -> Vec<usize> {
+        if self.q.multi_select {
+            let on = self.boxes.iter().enumerate();
+            return on.filter(|(_, b)| **b).map(|(n, _)| n).collect();
+        }
+        self.at.filter(|n| *n < self.own()).into_iter().collect()
+    }
+
+    pub fn answered(&self) -> bool {
+        !self.picked().is_empty() || self.own_words().is_some()
+    }
+
+    /// Whether the answer is the assistant's choice, no more and no less.
+    pub fn as_marked(&self) -> bool {
+        !self.q.pick.is_empty() && self.own_words().is_none() && self.picked() == self.marked()
+    }
+
+    /// The options that are the assistant's choice.
+    pub fn marked(&self) -> Vec<usize> {
+        let mut all = self.q.pick.clone();
+        all.retain(|n| *n < self.own());
+        all.sort_unstable();
+        all
+    }
+
+    /// Whether what would go asks the session for what is missing, and is no answer.
+    pub fn asks_first(&self) -> bool {
+        let means = |n: usize| self.q.options[n].means;
+        self.own_words().is_none()
+            && (self.picked().iter()).any(|n| means(*n) == Some(OptionMeans::Ask))
+    }
+
+    pub fn answer(&self) -> Option<DialogAnswer> {
+        self.answered().then(|| DialogAnswer {
+            question: self.q.question.clone(),
+            picked: (self.picked().iter())
+                .map(|n| self.q.options[*n].label.clone())
+                .collect(),
+            words: self.own_words().map(str::to_owned),
+            note: self.note().map(str::to_owned),
+        })
+    }
+
+    pub fn header(&self) -> String {
+        match self.q.header.trim() {
+            "" => "Question".to_owned(),
+            h => super::one_line(h),
+        }
+    }
+
+    /// The same question with the same options, whatever is picked for it.
+    fn asks(&self, q: &DialogQuestion) -> bool {
+        let labels = |q: &DialogQuestion| -> Vec<String> {
+            q.options.iter().map(|o| o.label.clone()).collect()
+        };
+        self.q.question == q.question
+            && self.q.multi_select == q.multi_select
+            && labels(&self.q) == labels(q)
+    }
+}
+
+/// Whether option `n` of `q` may stand picked before the owner says so: never one that says that
+/// they did something.
+fn may_stand(q: &DialogQuestion, n: usize) -> bool {
+    q.options
+        .get(n)
+        .is_some_and(|o| o.means != Some(OptionMeans::Done))
+}
+
+/// A dialog and what stands in it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Fill {
+    pub item: Box<AItem>,
+    pub of: Vec<Slot>,
+    pub tab: Tab,
+    /// The owner answered here. Without that it goes back to how it opens when the cursor leaves.
+    pub given: bool,
+    /// It was given earlier and the cursor came back by itself: `tab` takes it up.
+    pub asleep: bool,
+    /// Its questions changed under the owner's answers.
+    pub changed: bool,
+}
+
+impl Fill {
+    /// The dialog of `item` as it opens, on what needs the owner. `free`: as for [`Slot::new`].
+    pub fn open(item: &AItem, questions: &[DialogQuestion], free: bool) -> Fill {
+        let of: Vec<Slot> = questions.iter().map(|q| Slot::new(q, free)).collect();
+        let mut f = Fill {
+            item: Box::new(item.clone()),
+            of,
+            tab: Tab::Question(0),
+            given: false,
+            asleep: false,
+            changed: false,
+        };
+        f.tab = match f.unanswered() {
+            Some(n) => Tab::Question(n),
+            None if f.several() => Tab::Submit,
+            None => Tab::Question(0),
+        };
+        f
+    }
+
+    pub fn several(&self) -> bool {
+        self.of.len() > 1
+    }
+
+    /// The first question without an answer.
+    pub fn unanswered(&self) -> Option<usize> {
+        self.of.iter().position(|s| !s.answered())
+    }
+
+    pub fn slot(&self) -> Option<&Slot> {
+        match self.tab {
+            Tab::Question(n) => self.of.get(n),
+            Tab::Submit => None,
+        }
+    }
+
+    pub fn slot_mut(&mut self) -> Option<&mut Slot> {
+        match self.tab {
+            Tab::Question(n) => self.of.get_mut(n),
+            Tab::Submit => None,
+        }
+    }
+
+    pub fn answers(&self) -> Vec<DialogAnswer> {
+        self.of.iter().filter_map(Slot::answer).collect()
+    }
+
+    /// The answers as one text, as the server writes them down.
+    pub fn text(&self) -> String {
+        let of = self.of.iter().map(|s| Question {
+            question: s.q.question.clone(),
+            header: Some(s.q.header.clone()),
+            multi_select: s.q.multi_select,
+            ..Question::default()
+        });
+        as_text(&of.collect::<Vec<_>>(), &self.answers())
+    }
+
+    pub fn has_words(&self) -> bool {
+        self.of.iter().any(|s| s.typed().is_some())
+    }
+
+    /// Whether something here is the owner's and not only how it opened.
+    pub fn kept(&self) -> bool {
+        self.given || self.has_words()
+    }
+
+    pub fn asks_first(&self) -> bool {
+        self.of.iter().any(Slot::asks_first)
+    }
+
+    /// The tab `by` further on; `None` past either end.
+    pub fn beside(&self, by: isize) -> Option<Tab> {
+        let last = if self.several() { self.of.len() } else { 0 } as isize;
+        let at = match self.tab {
+            Tab::Question(n) => n as isize,
+            Tab::Submit => last,
+        };
+        let to = at + by;
+        if !(0..=last).contains(&to) {
+            return None;
+        }
+        Some(match to as usize {
+            n if n == self.of.len() => Tab::Submit,
+            n => Tab::Question(n),
+        })
+    }
+
+    /// After an answer to the open question: the next one that has none, else [`Tab::Submit`].
+    fn go_on(&mut self) {
+        let Tab::Question(at) = self.tab else {
+            return;
+        };
+        if !self.several() {
+            return;
+        }
+        let left = |n: &usize| !self.of[*n].answered();
+        let next = (at + 1..self.of.len()).find(left);
+        self.tab = match next.or_else(|| (0..at).find(left)) {
+            Some(n) => Tab::Question(n),
+            None => Tab::Submit,
+        };
+    }
+
+    /// The pointer on the assistant's choice at every question without an answer or, where each has
+    /// one, at every question; the owner's words stay, unsent. Whether it has one there.
+    fn as_marked(&mut self) -> bool {
+        let mut any = false;
+        let open = |s: &Slot| !s.answered() && !s.marked().is_empty();
+        let left = self.of.iter().any(open);
+        for s in self.of.iter_mut().filter(|s| !left || open(s)) {
+            let marked = s.marked();
+            let marked: Vec<usize> = (marked.into_iter())
+                .filter(|n| may_stand(&s.q, *n))
+                .collect();
+            if marked.is_empty() {
+                continue;
+            }
+            any = true;
+            s.note = false;
+            if s.q.multi_select {
+                s.boxes = (0..s.own()).map(|n| marked.contains(&n)).collect();
+            } else {
+                s.at = Some(marked[0]);
+            }
+        }
+        any
+    }
+
+    /// Follow `questions` as they are now: what was given stays where the same is still asked. The
+    /// words of one that is gone go to the first question, unsent.
+    fn fit(&mut self, item: &AItem, questions: &[DialogQuestion], free: bool) {
+        let same = self.of.len() == questions.len()
+            && self.of.iter().zip(questions).all(|(s, q)| s.asks(q));
+        *self.item = item.clone();
+        if same {
+            for (s, q) in self.of.iter_mut().zip(questions) {
+                s.q = q.clone();
+            }
+            return;
+        }
+        let mut new = Fill::open(item, questions, free);
+        let mut old = std::mem::take(&mut self.of);
+        for s in &mut new.of {
+            if let Some(n) = old.iter().position(|o| o.asks(&s.q)) {
+                let q = s.q.clone();
+                *s = old.remove(n);
+                s.q = q;
+            }
+        }
+        let lost = old.iter().filter_map(|s| s.typed().map(str::to_owned));
+        let lost: Vec<String> = lost.collect();
+        if let Some(s) = new.of.first_mut().filter(|_| !lost.is_empty()) {
+            let words = lost.into_iter().chain(s.typed().map(str::to_owned));
+            let words: Vec<String> = words.collect();
+            s.words.set(&words.join("\n"));
+        }
+        new.given = self.given;
+        new.changed = true;
+        *self = new;
+    }
+}
+
+impl State {
+    /// The question whose words are written, while they are.
+    pub(super) fn dialog_writes(&self) -> Option<(i64, &Slot)> {
+        let Some(Field::Dialog(id)) = self.field else {
+            return None;
+        };
+        Some((id, self.fills.get(&id)?.slot()?))
+    }
+
+    /// Writing in a dialog ends. A note with nothing in it is none.
+    pub(super) fn dialog_stop(&mut self, id: i64) {
+        if let Some(s) = self.fills.get_mut(&id).and_then(Fill::slot_mut) {
+            s.note &= s.typed().is_some();
+        }
+    }
+
+    /// The cursor leaves the dialog of `id`: only what the owner gave there is kept.
+    pub(super) fn dialog_left(&mut self, id: i64) {
+        self.fills.retain(|k, f| *k != id || f.kept());
+    }
+
+    /// The cursor is on `id`. `landed`: by itself.
+    pub(super) fn dialog_landed(&mut self, id: i64, landed: bool) {
+        if let Some(f) = self.fills.get_mut(&id) {
+            f.asleep = landed;
+        }
+    }
+}
+
+impl App {
+    /// The questions of decision `i`, when it is drawn and answered as a dialog.
+    pub(super) fn dialog_of<'a>(&self, i: &'a AItem) -> &'a [DialogQuestion] {
+        let st = &self.assistant;
+        let open = i.id > 0
+            && i.resolution.is_none()
+            && !SENT_KINDS.contains(&i.kind.as_str())
+            && !st.taken(i.id)
+            && !st.returned.get(&i.id).is_some_and(|r| r.more);
+        match i.brief.as_deref().filter(|_| open) {
+            Some(b) => &b.dialog,
+            None => &[],
+        }
+    }
+
+    /// Whether the assistant's pick may stand at `i` already: not while there is something to look
+    /// at first.
+    pub(super) fn dialog_free(&self, i: &AItem) -> bool {
+        let first = i.brief.as_deref().and_then(|b| b.look_first.as_deref());
+        first.is_none_or(|l| l.trim().is_empty()) || self.has_looked(i)
+    }
+
+    /// Whether the owner opened what there is to look at, here or in another view.
+    pub(super) fn has_looked(&self, i: &AItem) -> bool {
+        let here = self.assistant.looked.get(&i.id);
+        i.looked_at.is_some() || here.is_some_and(|l| l.at.is_some())
+    }
+
+    /// The dialog of `i` as it stands; `None` for a decision that has none.
+    pub(super) fn dialog_fill(&self, i: &AItem) -> Option<Fill> {
+        let questions = self.dialog_of(i);
+        if questions.is_empty() {
+            return None;
+        }
+        let free = self.dialog_free(i);
+        let kept = self.assistant.fills.get(&i.id).cloned();
+        Some(match kept {
+            Some(mut f) => {
+                f.fit(i, questions, free);
+                f
+            }
+            None => Fill::open(i, questions, free),
+        })
+    }
+
+    /// The open decision with its dialog.
+    pub(super) fn dialog_here(&self) -> Option<(AItem, Fill)> {
+        let i = self.assistant.card_item()?;
+        let f = self.dialog_fill(&i)?;
+        Some((i, f))
+    }
+
+    fn dialog_put(&mut self, f: Fill) {
+        self.assistant.fills.insert(f.item.id, f);
+    }
+
+    /// What sending `f` as it stands does.
+    pub(super) fn dialog_asks(&self, i: &AItem, f: &Fill) -> Option<Asks> {
+        let card = self.assistant.card.as_ref().filter(|c| c.id == i.id);
+        let peek = item_peek(i, card.and_then(|c| c.peek.as_ref()));
+        let prs = self.prs_of(i);
+        let said: Vec<(&Slot, String)> = (f.of.iter())
+            .map(|s| {
+                let labels = s.picked().into_iter();
+                let labels = labels.map(|n| crate::fleet::guess::plain(&s.q.options[n].label));
+                (s, labels.collect::<Vec<_>>().join(", "))
+            })
+            .filter(|(_, said)| !said.is_empty())
+            .collect();
+        let units: Vec<Unit> = (said.iter())
+            .map(|(s, said)| Unit {
+                label: &s.q.header,
+                asked: vec![s.q.header.as_str(), s.q.question.as_str()],
+                reply: said,
+                prs: &prs,
+            })
+            .collect();
+        let own = f.of.iter().any(|s| s.own_words().is_some());
+        brief::asks_of(i, peek, &units, (!own, !f.several()))
+    }
+
+    /// What a decision the cursor is not on says of its dialog; `None` where the answer it is
+    /// filled in with says it.
+    pub(super) fn dialog_closed(&self, i: &AItem, f: &Fill) -> Option<String> {
+        let n = f.of.len();
+        if i.unread.is_some() {
+            return Some("not read yet".into());
+        }
+        if !self.dialog_free(i) {
+            return Some(match (n, f.of.first().map_or(0, Slot::own)) {
+                (1, 0) => "look first".into(),
+                (1, 1) => "look first · 1 option".into(),
+                (1, o) => format!("look first · {o} options"),
+                _ => format!("look first · {n} questions"),
+            });
+        }
+        if n < 2 {
+            return None;
+        }
+        Some(match f.of.iter().filter(|s| !s.answered()).count() {
+            0 => format!("{n} questions, all filled in"),
+            1 => format!("{n} questions, 1 needs you"),
+            of => format!("{n} questions, {of} need you"),
+        })
+    }
+
+    /// Whether `enter` is still ignored after the cursor came here by itself.
+    pub(super) fn dialog_waits(&self, now: Instant) -> bool {
+        (self.assistant.arrived).is_some_and(|t| now < t)
+    }
+
+    // -- the keys --
+
+    /// A key on the open dialog; `None` where it has nothing to do with it. `card`: it is on the
+    /// card, over the page.
+    pub(super) fn dialog_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
+        if let Some(Field::Dialog(id)) = self.assistant.field {
+            return Some(self.dialog_type(id, key, now));
+        }
+        if self.assistant.writing() || self.help {
+            return None;
+        }
+        let (i, mut f) = self.dialog_here()?;
+        if !(key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) {
+            return None;
+        }
+        if key.code != KeyCode::Enter {
+            // Seen: what it does now is the owner's own doing.
+            self.assistant.arrived = None;
+        }
+        let was = f.clone();
+        let own = f.slot().map(Slot::own);
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                let down = key.code == KeyCode::Down;
+                let to = own.and_then(|own| {
+                    let at = f.slot()?.at;
+                    match (at, down) {
+                        (None, true) => Some(0),
+                        (Some(n), true) => (n < own).then_some(n + 1),
+                        (at, false) => at?.checked_sub(1),
+                    }
+                });
+                let Some(to) = to else {
+                    self.page_move(if down { 1 } else { -1 });
+                    return Some(Action::None);
+                };
+                if let Some(s) = f.slot_mut() {
+                    s.at = Some(to);
+                }
+            }
+            KeyCode::Left | KeyCode::Right => {
+                // Past either end: back, or the card.
+                f.tab = f.beside(if key.code == KeyCode::Left { -1 } else { 1 })?;
+            }
+            KeyCode::Tab => {
+                if f.asleep {
+                    f.asleep = false;
+                } else if f.as_marked() {
+                    f.given = true;
+                    f.changed = false;
+                    if f.several() {
+                        f.tab = f.unanswered().map_or(Tab::Submit, Tab::Question);
+                    }
+                } else {
+                    let left = f.slot().map_or(0, Slot::own);
+                    let text = format!("I have no pick here: 1-{left} picks, {} to type", left + 1);
+                    self.set_status(text, false, now);
+                    return Some(Action::None);
+                }
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let n = c as usize - '1' as usize;
+                let Some(own) = own else {
+                    // Every answer is a row there, and its number opens it.
+                    if n < f.of.len() {
+                        f.tab = Tab::Question(n);
+                        self.dialog_put(f);
+                        self.part_seen();
+                    }
+                    return Some(Action::None);
+                };
+                if n > own {
+                    return Some(Action::None);
+                }
+                f.given = true;
+                f.asleep = false;
+                f.changed = false;
+                let s = f.slot_mut()?;
+                s.at = Some(n);
+                if n == own {
+                    s.note = false;
+                    self.dialog_put(f);
+                    self.dialog_write(i.id);
+                    return Some(Action::None);
+                }
+                if s.q.multi_select {
+                    s.boxes[n] = !s.boxes[n];
+                    s.touched = true;
+                } else {
+                    f.go_on();
+                }
+            }
+            KeyCode::Char(' ') => {
+                let Some(s) = f.slot_mut() else {
+                    self.set_status("1-9 opens a question to change it", false, now);
+                    return Some(Action::None);
+                };
+                let own = s.own();
+                match s.at {
+                    Some(n) if s.q.multi_select && n < own => {
+                        s.boxes[n] = !s.boxes[n];
+                        s.touched = true;
+                        f.given = true;
+                    }
+                    _ => {
+                        s.note = s.at.is_some_and(|n| n < own);
+                        s.at = s.at.or(Some(own));
+                        f.given = true;
+                        self.dialog_put(f);
+                        self.dialog_write(i.id);
+                        return Some(Action::None);
+                    }
+                }
+                f.asleep = false;
+            }
+            KeyCode::Esc => {
+                let mut open = Fill::open(&i, self.dialog_of(&i), self.dialog_free(&i));
+                for (s, was) in open.of.iter_mut().zip(&f.of) {
+                    s.words = was.words.clone();
+                }
+                // As it opened already: back to the projects.
+                let as_opened = |f: &Fill| -> Vec<(Option<usize>, Vec<bool>, bool)> {
+                    let of = f.of.iter();
+                    of.map(|s| (s.at, s.boxes.clone(), s.note)).collect()
+                };
+                if as_opened(&open) == as_opened(&f) && open.tab == f.tab {
+                    return None;
+                }
+                self.assistant.fills.remove(&i.id);
+                self.assistant.returned.remove(&i.id);
+                if open.has_words() {
+                    self.dialog_put(open);
+                }
+                self.part_seen();
+                return Some(Action::None);
+            }
+            KeyCode::Enter => return Some(self.dialog_enter(i, f, now)),
+            // It has nothing to go back to here.
+            KeyCode::Backspace => return Some(Action::None),
+            KeyCode::Char(c) if !c.is_ascii_alphabetic() && !matches!(c, '/' | '?') => {
+                return Some(Action::None);
+            }
+            _ => return None,
+        }
+        if f != was {
+            f.asleep = false;
+            self.dialog_put(f);
+        }
+        self.part_seen();
+        Some(Action::None)
+    }
+
+    /// The page follows the pointer again.
+    fn part_seen(&mut self) {
+        self.drop_notice();
+        self.page_follow();
+    }
+
+    /// Write at the open question: own words, or a note.
+    fn dialog_write(&mut self, id: i64) {
+        self.help = false;
+        self.assistant.field = Some(Field::Dialog(id));
+        self.fresh_completions();
+        self.part_seen();
+    }
+
+    /// A paste, or an image, with nothing being written: it goes where the pointer is.
+    pub(super) fn dialog_paste(&mut self) -> bool {
+        let Some((i, mut f)) = self.dialog_here() else {
+            return false;
+        };
+        f.asleep = false;
+        f.given = true;
+        if f.tab == Tab::Submit {
+            f.tab = Tab::Question(0);
+        }
+        if let Some(s) = f.slot_mut() {
+            let own = s.own();
+            s.note = !s.q.multi_select && s.at.is_some_and(|n| n < own);
+            if s.q.multi_select || s.at.is_none() {
+                s.at = Some(own);
+            }
+        }
+        self.dialog_put(f);
+        self.dialog_write(i.id);
+        true
+    }
+
+    /// A key while words are written at a question: every other one is text.
+    fn dialog_type(&mut self, id: i64, key: KeyEvent, now: Instant) -> Action {
+        if let Some(a) = self.newline_or_paste(key) {
+            self.part_seen();
+            return a;
+        }
+        if self.arrow_in_text(key) {
+            return Action::None;
+        }
+        let slot = |app: &App| app.assistant.fills.get(&id).and_then(|f| f.slot().cloned());
+        match key.code {
+            KeyCode::Esc => self.assistant.stop_writing(),
+            KeyCode::Tab | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {}
+            KeyCode::Up => {
+                // To the options: what is written becomes the note of the last one, as in the tool.
+                self.assistant.stop_writing();
+                if let Some(s) = (self.assistant.fills.get_mut(&id)).and_then(Fill::slot_mut) {
+                    if s.at == Some(s.own()) && s.own() > 0 {
+                        s.at = s.own().checked_sub(1);
+                        s.note = !s.q.multi_select && s.typed().is_some();
+                    }
+                }
+            }
+            KeyCode::Backspace
+                if key.modifiers.is_empty()
+                    && slot(self).is_some_and(|s| s.note && s.words.cursor == 0) =>
+            {
+                // No note any more, but the answer.
+                if let Some(s) = (self.assistant.fills.get_mut(&id)).and_then(Fill::slot_mut) {
+                    s.note = false;
+                    s.at = Some(s.own());
+                }
+            }
+            KeyCode::Enter => {
+                let empty = slot(self).is_none_or(|s| s.typed().is_none());
+                self.assistant.stop_writing();
+                if empty {
+                    self.set_status("nothing written: press again", false, now);
+                    self.assistant
+                        .pause(now, "nothing written there: press again");
+                    return Action::None;
+                }
+                let Some((i, mut f)) = self.dialog_here() else {
+                    let text = "no longer open, nothing sent: o opens the session";
+                    self.set_status(text, true, now);
+                    return Action::None;
+                };
+                f.asleep = false;
+                f.given = true;
+                if f.unanswered().is_some() {
+                    f.go_on();
+                    self.dialog_put(f);
+                    let why = "the next question: press again to go on";
+                    self.assistant.pause(now, why);
+                    return Action::None;
+                }
+                return self.dialog_enter(i, f, now);
+            }
+            _ => {
+                let a = self.edit_key(key).unwrap_or(Action::None);
+                self.part_seen();
+                return a;
+            }
+        }
+        Action::None
+    }
+
+    /// `ctrl+c`: the words of the open question go, else what was picked. Whether there was any.
+    pub(super) fn dialog_clear(&mut self) -> bool {
+        let Some((i, mut f)) = self.dialog_here() else {
+            return false;
+        };
+        let words = |s: &Slot| s.typed().is_some();
+        let at = match f.tab {
+            Tab::Question(n) if words(&f.of[n]) || self.assistant.writing() => Some(n),
+            _ => f.of.iter().rposition(words),
+        };
+        match at {
+            Some(n) => {
+                f.tab = Tab::Question(n);
+                let writing = self.assistant.writing();
+                let s = &mut f.of[n];
+                s.words.clear();
+                s.note &= writing;
+                self.dialog_put(f);
+                true
+            }
+            None if f.given => {
+                self.assistant.fills.remove(&i.id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `enter`: send every answer, held for a few seconds first; with a question open, that one.
+    fn dialog_enter(&mut self, i: AItem, mut f: Fill, now: Instant) -> Action {
+        if self.enter_too_soon(now) {
+            return Action::None;
+        }
+        if let Some(until) = self.assistant.arrived.filter(|t| now < *t) {
+            // One that is held down never gets through.
+            self.assistant.arrived = Some(until.max(now + super::REPEAT_GAP));
+            return Action::None;
+        }
+        if f.asleep {
+            self.set_status("tab takes up what you gave here", false, now);
+            return Action::None;
+        }
+        if let Some(n) = f.unanswered() {
+            let own = f.of[n].own();
+            f.tab = Tab::Question(n);
+            let text = match (own, f.of[n].q.multi_select) {
+                (0, _) => "write your answer: space or 1".to_owned(),
+                (_, true) => format!("tick one: 1-{own}, or {} to type", own + 1),
+                _ => format!("pick one: 1-{own}, or {} to type", own + 1),
+            };
+            self.dialog_put(f);
+            self.part_seen();
+            self.set_status(text, false, now);
+            return Action::None;
+        }
+        if f.changed {
+            f.changed = false;
+            self.dialog_put(f);
+            self.set_status("what it asks changed: look again", false, now);
+            return Action::None;
+        }
+        if f.asks_first() {
+            self.dialog_ask(i, f, now);
+            return Action::None;
+        }
+        let refused = self.assistant.returned.get(&i.id).filter(|r| r.force);
+        if let Some(refused) = refused {
+            let confirm = super::Confirm {
+                id: i.id,
+                label: i.name.clone(),
+                text: f.text(),
+                reason: refused.reason.clone(),
+            };
+            self.dialog_put(f);
+            self.assistant.confirm = Some(confirm);
+            if let Some(c) = self.assistant.card.as_mut() {
+                c.full = false;
+            }
+            self.page_follow();
+            return Action::None;
+        }
+        self.dialog_hold(i, f, None, now);
+        Action::None
+    }
+
+    /// Have the session asked for what is missing: the item's own way, never as an answer.
+    fn dialog_ask(&mut self, i: AItem, f: Fill, now: Instant) {
+        let ask = i.ask.as_deref().filter(|a| a.state == "offered");
+        let Some(missing) = ask.map(|a| a.missing.clone()) else {
+            self.set_status("it can't be asked now: pick or type an answer", true, now);
+            return;
+        };
+        let id = i.id;
+        let mut r = Reply::new(i.clone(), &[]);
+        r.ask = Some(missing);
+        self.assistant.fills.remove(&id);
+        self.assistant.replies.insert(id, r);
+        self.page_hold(i, None, now);
+        let held = self.assistant.answered.iter_mut();
+        if let Some(a) = held.rev().find(|a| a.item.id == id) {
+            a.words.fill = Some(Box::new(f));
+        }
+    }
+
+    /// Hold the answers `f` to `item`, and go on. `past`: the y/n that sends them past a refusal.
+    pub(super) fn dialog_hold(
+        &mut self,
+        item: AItem,
+        f: Fill,
+        past: Option<&super::Confirm>,
+        now: Instant,
+    ) {
+        let asks = self.dialog_asks(&item, &f);
+        let anyway = past.and_then(|c| self.anyway_held(c, asks.as_ref()));
+        let mut reply = Reply::own(item.clone(), &f.text());
+        reply.asks = asks;
+        let words = Words {
+            text: f.text(),
+            reply,
+            anyway,
+            fill: Some(Box::new(f)),
+        };
+        self.assistant.fills.remove(&item.id);
+        self.page_held(item, words, past.is_some(), now);
+    }
+
+    /// The answers `f`, taken back or not sent, are in their dialog again.
+    pub(super) fn dialog_back(&mut self, mut f: Fill) {
+        f.asleep = false;
+        f.given = true;
+        self.assistant.replies.remove(&f.item.id);
+        // What was written there meanwhile is kept.
+        if let Some(now) = self.assistant.fills.remove(&f.item.id) {
+            for (s, n) in f.of.iter_mut().zip(&now.of) {
+                if let Some(t) = n.typed().filter(|t| s.typed() != Some(t)) {
+                    let both = s.typed().map(|w| format!("{w}\n{t}"));
+                    s.words.set(&both.unwrap_or_else(|| t.to_owned()));
+                }
+            }
+        }
+        self.dialog_put(f);
+    }
+
+    /// The answers to `id` are with its session, in one message.
+    pub fn assistant_sent_as_one(&mut self, id: i64, now: Instant) {
+        let waited = (self.assistant.answer_of(id)).is_some_and(|a| a.item.hook);
+        self.assistant_sent(id, now);
+        // Without a hook the dialog said it before.
+        if waited && !self.assistant.writing() {
+            let text = "sent as one message: its dialog took it as its first answer";
+            self.set_status(text, false, now);
+        }
+    }
+
+    /// Whether the server takes an answer for each question.
+    pub(super) fn dialog_by_question(&self) -> bool {
+        let all = &self.snap.server_capabilities;
+        all.iter()
+            .any(|c| c == server_capability::ASSISTANT_ANSWERS)
+    }
+}
+
+/// What a pick rests on, in the assistant's voice.
+pub(super) fn rests_on(q: &DialogQuestion) -> &'static str {
+    if is_guess(q) {
+        "My guess"
+    } else {
+        "I'd say"
+    }
+}

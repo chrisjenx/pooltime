@@ -197,6 +197,9 @@ impl App {
     /// What came of it: `failed` by target, all of `tried` else opened.
     pub fn assistant_looked(&mut self, id: i64, failed: HashMap<String, String>, opened: bool) {
         let at = opened.then(|| self.wall_ms());
+        if opened {
+            self.assistant.saw.push((id, false));
+        }
         let going = false;
         (self.assistant.looked).insert(id, Looked { going, at, failed });
     }

@@ -278,7 +278,7 @@ pub(super) fn is_its_question(i: &AItem, peek: Option<&Peek>, open: &str) -> boo
 }
 
 /// `whole`: what the decision as a whole names is about `units`. `alone`: it asks one thing.
-fn asks_of(
+pub(super) fn asks_of(
     i: &AItem,
     peek: Option<&Peek>,
     units: &[Unit],

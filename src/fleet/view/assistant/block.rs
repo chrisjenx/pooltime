@@ -35,6 +35,11 @@ pub(super) struct Fit {
     /// How many facts show.
     pub facts: usize,
     pub why: bool,
+    /// Of a dialog: the rows of what the session said before it asked, those of what happened
+    /// since, and all of what it says of the options the pointer is not on.
+    pub said: usize,
+    pub since: usize,
+    pub told: bool,
 }
 
 impl Fit {
@@ -42,6 +47,9 @@ impl Fit {
         gap: true,
         facts: ItemBrief::FACTS,
         why: true,
+        said: 2,
+        since: 2,
+        told: true,
     };
 
     /// What of a decision goes on its card, in the order it gives way there, as on the page: never
@@ -55,15 +63,29 @@ impl Fit {
             Fit {
                 gap: false,
                 facts: 2,
-                why: true,
+                ..Fit::ALL
             },
             Fit {
                 gap: false,
                 facts: 2,
                 why: false,
+                ..Fit::ALL
             },
         );
         [Fit::ALL, tight, two, bare, Fit { facts: 0, ..bare }]
+    };
+
+    /// The same of a dialog.
+    pub const DIALOG: [Fit; 4] = {
+        let tight = Fit {
+            gap: false,
+            ..Fit::ALL
+        };
+        let told = Fit {
+            told: false,
+            ..tight
+        };
+        [Fit::ALL, tight, told, Fit { since: 1, ..told }]
     };
 }
 
