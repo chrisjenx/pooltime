@@ -320,7 +320,7 @@ impl App {
         if asked {
             let room = edge.saturating_sub(indent).max(8);
             let amber = Style::new().fg(AMBER);
-            for l in wrap(&st.asked_line(), room) {
+            for l in self.asked_lines().iter().flat_map(|l| wrap(l, room)) {
                 let lead = Span::raw(" ".repeat(indent));
                 out.push(Line::from(vec![lead, Span::styled(l, amber)]));
             }

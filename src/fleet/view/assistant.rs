@@ -1036,20 +1036,6 @@ impl State {
         self.confirm.is_some()
     }
 
-    /// The y/n that is asked: why the server wants a second thought.
-    fn asked_line(&self) -> String {
-        let Some(c) = &self.confirm else {
-            return String::new();
-        };
-        // A reason that names the session needs no label before it.
-        let lead = if c.reason.starts_with(&c.label) {
-            String::new()
-        } else {
-            format!("{}: ", c.label)
-        };
-        format!("{lead}{}. Send anyway? y send · n cancel", c.reason)
-    }
-
     /// [`picks`] for the open card's item, with the reply its brief `b` recommends
     /// ([`with_rec`]).
     fn card_picks(

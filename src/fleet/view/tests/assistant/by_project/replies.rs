@@ -312,7 +312,7 @@ fn what_goes_without_a_question_says_so_while_yn_is_asked() {
     let row = &lines[row_with(&lines, "3 of 3   Which box?")];
     assert!(row.ends_with("goes without an answer"), "{row}");
     row_with(&lines, "    y          merges #12");
-    assert!(foot_of(&lines).contains("Send anyway? y send · n cancel"));
+    assert!(foot_of(&lines).contains("Send anyway, to what it asks now? y send · n cancel"));
 }
 
 #[test]
@@ -488,7 +488,7 @@ fn a_returned_answer_is_at_its_questions() {
     row_with(&lines_of(&a, 120, 40), "    y          merges #12");
     assert_eq!(
         footer(&a),
-        "one has moved on. Send anyway? y send · n cancel"
+        "one has moved on. Send anyway, to what it asks now? y send · n cancel"
     );
     ch(&mut a, 'y');
     assert_eq!(

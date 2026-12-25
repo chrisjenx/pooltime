@@ -965,6 +965,11 @@ impl State {
         all.collect()
     }
 
+    /// [`State::forget`]. (`x` refuses while there are words, so no key gets here with them.)
+    pub fn let_go(&mut self, id: i64) {
+        self.forget(id);
+    }
+
     /// `text` for item `id` was queued on a machine, and its session has moved since.
     pub fn lose_note(&mut self, id: i64, text: &str) {
         let item = self.listed(id).expect("a listed item").clone();

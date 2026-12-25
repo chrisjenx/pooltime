@@ -4,11 +4,12 @@
 
 use std::time::{Duration, Instant};
 
+use super::asks::cut_cols;
 use super::reply::Reply;
 use super::{clock, item_label, AItem, App, State, ViewMode, AGREE_AFTER};
 use crate::fleet::proto::FleetSession;
 use crate::fleet::view::app::Action;
-use crate::fleet::view::model::{move_under_way, state_group, Group};
+use crate::fleet::view::model::{move_under_way, needs_input, state_group, Group};
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back.
 pub(super) const HOLD: Duration = Duration::from_secs(5);
@@ -736,6 +737,33 @@ impl App {
         if settle && reason_is_checked(self.assistant.returned.get(&id)) {
             self.assistant.settle.push((id, text.to_owned()));
         }
+    }
+
+    /// The y/n that is asked: why the server wants a second thought, and where the words go then.
+    /// Sent past the refusal they are for no question in particular, so another one that is open
+    /// there takes them.
+    pub(super) fn asked_lines(&self) -> Vec<String> {
+        let Some(c) = &self.assistant.confirm else {
+            return Vec::new();
+        };
+        // A reason that names the session needs no label before it.
+        let lead = if c.reason.starts_with(&c.label) {
+            String::new()
+        } else {
+            format!("{}: ", c.label)
+        };
+        let item = self.assistant.returned.get(&c.id).map(|r| &r.item);
+        let asks = item
+            .and_then(|i| self.assistant_session_of(i))
+            .filter(|s| needs_input(&s.info))
+            .and_then(|s| s.info.needs.as_deref())
+            .map(|n| super::one_line(n.strip_prefix("answer: ").unwrap_or(n)));
+        let asks = asks.map(|q| format!("It asks now: \"{}\"", cut_cols(&q, 100)));
+        let send = format!(
+            "{lead}{}. Send anyway, to what it asks now? y send · n cancel",
+            c.reason
+        );
+        asks.into_iter().chain([send]).collect()
     }
 
     /// Say that the answer to `id` came back: on its own line of its page, which takes neither

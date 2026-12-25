@@ -2888,7 +2888,7 @@ The footer says it too, in amber and with the time left, since the line may be o
 merges #12 · 5s`, or your answer where it does nothing of note (`u take back: "West" · 5s`). While you write, or a picker
 is open, `u` is a letter or does something else: the held line says `esc, then u takes it back` where it has the room.
 
-`Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
+`Send anyway, to what it asks now?` is the only question left, for an answer the server refused since the session has moved on or could not be
 checked. It is the last line of the decision, right under the answers as they go out, and no other key acts while it
 asks. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
 question stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed
@@ -2924,8 +2924,9 @@ An answer is never dropped quietly:
   show in grey (`You said`) and wait for `tab` (`tab your answers again`). On a row the cursor is not on they read `2 answers kept`:
   `enter` acts on the open decision only. The project's line on the first screen
   counts them (`1 not sent`). When the session has
-  moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
-  sends it.
+  moved on or could not be checked, `enter` there asks `Send anyway, to what it asks now? y send · n cancel`; only `y`
+  sends it. Sent that way the words are for no question in particular, so the line above it has the one that
+  is open there, where the view knows it: `It asks now: "Drop the old table?"`.
 - One the server took but never answered for reads `not confirmed: no answer from the fleet server`,
   and the view asks the server what became of it. A profile that keeps no text has no words to compare,
   so there it stays "not confirmed", and the view stops asking.
@@ -2979,8 +2980,9 @@ back: the note reads `queued on mini-1, but the session moved: not sent`, and it
 the first screen and on the page. `space` moves its words into what you write, before what there is, and from then on they
 are a draft like any other. `x` clears the note, the oldest first, and says its words once more.
 
-A decision's queued answer is on its row the same way, and once that is lost the decision is open again, with the note
-under it. What you have not cleared, and is not known to have arrived, is listed when you quit.
+A decision's queued answer is on its row the same way, and once that is lost the decision has its place on the page and
+the note again. The server has it down as answered and takes no second answer, so the words you send then go to the
+session as a message. What you have not cleared, and is not known to have arrived, is listed when you quit.
 
 #### The item card
 
@@ -3126,7 +3128,7 @@ When the questions change while you answer (a new look at the item), an answer s
 answers are the same. Words to one that is no longer asked are kept beside it (`Kept "…" for "Size", no longer
 asked · space then ctrl+y puts it in`), also after the rest was sent (`1 kept, not sent`): they go only when you put them
 in what you write, clear them (`ctrl+c`, which leaves an answer that came back alone), or it is asked again.
-A `Send anyway?` that was open is called off.
+A `Send anyway, to what it asks now?` that was open is called off.
 The same key counts again after 250 ms. After a press that came too fast, every key that answers is
 ignored until you pause for as long, and the footer says so: what you typed on was meant for a later
 question. A key held down answers two at most and never sends. `backspace` goes back one and keeps the

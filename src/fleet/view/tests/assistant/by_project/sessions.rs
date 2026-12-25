@@ -891,6 +891,165 @@ fn a_decision_with_a_lost_answer_is_open() {
     );
 }
 
+/// The same with the item as the server has it once the words were queued: answered, and handled.
+#[test]
+fn a_lost_answer_shows_though_the_server_has_it_as_answered() {
+    use super::super::super::super::{answer_failed, Msg};
+    let sid = ask(1, "one", "A?")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let on = |machine: &str| {
+        let mut s = over("one", SessionState::Stopped, 5, "");
+        s.info.session_id = sid.clone();
+        s.machine = machine.into();
+        s
+    };
+    let all = vec![on("laptop"), done("two", 9)];
+    let mut a = paged(open_app(all, vec![ask(1, "one", "A?")], vec![]));
+    say_here(&mut a, "the short one");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    // As the server says it.
+    let refused = crate::fleet::retry::Refused {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        retry_after: None,
+        message: "the reply is queued but the session did not restart; it is sent when the \
+                  session next starts"
+            .into(),
+        code: Some("queued".into()),
+    };
+    let msg = answer_failed(1, "the short one".into(), false, &refused.into());
+    assert!(matches!(msg, Msg::AssistantQueued { id: 1 }));
+    a.assistant_queued(1, Instant::now());
+    let mut answered = ask(1, "one", "A?");
+    answered["resolution"] = json!("answered");
+    answered["queued"] = json!(true);
+    let again = |a: &mut App| {
+        load(a, overview(vec![], vec![], vec![answered.clone()]), vec![]);
+    };
+    again(&mut a);
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        assert!(text.contains("queued on laptop"), "{text}");
+        assert!(!text.contains("not sent"), "{text}");
+    }
+    let mut snap = a.snap.clone();
+    snap.sessions.retain(|s| s.info.session_id != sid);
+    snap.sessions.push(on("mini-2"));
+    a.set_snapshot(snap);
+    again(&mut a);
+    // Also on a page that is opened only now.
+    for reopened in [false, true] {
+        if reopened {
+            press(&mut a, KeyCode::Esc);
+            let text = screen(&a, 120, 40);
+            assert!(text.contains("1 not sent"), "{text}");
+            assert!(!text.contains("othing needs you"), "{text}");
+            press(&mut a, KeyCode::Enter);
+        }
+        for (w, h) in [(120, 40), (80, 24)] {
+            let text = screen(&a, w, h);
+            assert!(text.contains("the short"), "{text}");
+            assert!(!text.contains("without you"), "{text}");
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(line.contains("the session moved: not sent"), "{text}");
+            assert!(text.contains("1 not sent"), "{text}");
+            assert!(!text.contains("nothing left"), "{text}");
+        }
+    }
+    // The cursor is on it.
+    later(&mut a, KeyCode::Char(' '));
+    assert_eq!(a.assistant.reply_text(), "the short one");
+    later(&mut a, KeyCode::Enter);
+    let sent = held_out(&mut a);
+    // The server takes no second answer to it: they go to its session.
+    assert!(
+        matches!(&sent[..], [Action::AssistantSay { id: 1, session_id, text }]
+            if *session_id == sid && text == "the short one"),
+        "{sent:?}"
+    );
+}
+
+/// Another dialog is open: the server refused the words. They are a draft again with why, and going
+/// past that says what would get them.
+#[test]
+fn a_refusal_for_another_dialog_says_where_the_words_would_go() {
+    use super::super::super::super::{answer_failed, Msg};
+    let mut a = page(vec![done("two", 9)]);
+    say_here(&mut a, "yes");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    let refused = crate::fleet::retry::Refused {
+        status: reqwest::StatusCode::CONFLICT,
+        retry_after: None,
+        message: "the session has moved on: send with \"force\": true to answer anyway".into(),
+        code: Some("moved_on".into()),
+    };
+    let Msg::AssistantConflict { id, text, reason } =
+        answer_failed(1, "yes".into(), false, &refused.into())
+    else {
+        panic!("a refusal that is asked about")
+    };
+    a.assistant_conflict(id, text, reason, Instant::now());
+    let sid = ask(1, "one", "A?")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut snap = a.snap.clone();
+    snap.sessions.retain(|s| s.info.session_id != sid);
+    let mut one = asks("one", "answer: Drop the database? (Yes / No)");
+    one.info.session_id = sid;
+    snap.sessions.push(one);
+    a.set_snapshot(snap);
+    press(&mut a, KeyCode::Home);
+    assert!(screen(&a, 120, 40).contains("not sent: one has moved on"));
+    later(&mut a, KeyCode::Tab);
+    assert_eq!(a.assistant.reply_text(), "yes");
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.confirming());
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            line.contains(
+                "It asks now: \"Drop the database? (Yes / No)\" one has moved on. Send anyway, \
+                 to what it asks now? y send · n cancel"
+            ),
+            "{text}"
+        );
+    }
+    // `n` sends nothing, and the words stay.
+    later(&mut a, KeyCode::Char('n'));
+    assert_eq!(held_out(&mut a), []);
+    assert_eq!(a.assistant.reply_text(), "yes");
+}
+
+/// One that no judge has read has its question and takes an answer.
+#[test]
+fn an_unread_item_shows_and_takes_an_answer() {
+    let mut v = ask(1, "one", "Which kettle leads?");
+    v["reason"] = json!("couldn't judge: daily run cap reached");
+    v["unread"] = json!({"why": "limit", "next_at": NOW + 1000, "final": false});
+    v["asked_at"] = json!(NOW - 1000);
+    v["looks"] = json!([{"label": "The mock", "target": "https://example.com/mock"}]);
+    v["asked"] = json!({"at": NOW - 1000, "short": true});
+    let mut a = paged(open_app(vec![done("two", 9)], vec![v], vec![]));
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        assert!(text.contains("Which kettle leads?"), "{text}");
+        assert!(text.contains("1 decision"), "{text}");
+    }
+    say_here(&mut a, "the red one");
+    later(&mut a, KeyCode::Enter);
+    let sent = held_out(&mut a);
+    assert!(
+        matches!(&sent[..], [Action::AssistantAnswer { id: 1, text, force: false }]
+            if text == "the red one"),
+        "{sent:?}"
+    );
+}
+
 /// Only what was sent is queued: words that are held again since are not.
 #[test]
 fn only_words_on_their_way_become_a_note() {
@@ -1128,6 +1287,28 @@ fn words_that_came_back_are_taken_up_once() {
     assert_eq!(reply.matches("trolley").count(), 1, "{reply}");
     let quit = a.assistant_unsent().join("\n");
     assert_eq!(quit.matches("trolley").count(), 1, "{quit}");
+}
+
+/// The same when the decision is taken off the list: what is kept of them is there once.
+#[test]
+fn words_taken_up_are_there_once_off_the_list() {
+    let mut a = paged(open_app(vec![done("two", 9)], vec![three(3)], vec![]));
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Char('1'));
+    say_here(&mut a, "trolley");
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    let text = String::from("Colour: red.\nSize: small.\nName: trolley");
+    a.assistant_restore(1, text, "no server".into(), false, Instant::now());
+    later(&mut a, KeyCode::Tab);
+    reread(&mut a, vec![three(1)]);
+    later(&mut a, KeyCode::Tab);
+    assert_eq!(a.assistant.reply_text(), "", "its question is gone");
+    a.assistant.let_go(1);
+    assert_eq!(a.assistant.returned_count(), 0);
+    let words = a.assistant.every_word();
+    assert_eq!(words.matches("trolley").count(), 1, "{words}");
 }
 
 /// A session as its machines have it, which the view only learns of from a snapshot.

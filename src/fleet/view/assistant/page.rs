@@ -944,6 +944,11 @@ impl App {
             .or_else(|| round.next())
             .copied()
             .or(id.filter(|_| at.is_some()))
+            // Words that were queued and don't go need the owner too.
+            .or_else(|| {
+                let lost = |x: &&i64| self.assistant.note_lost(**x);
+                order.iter().find(lost).copied()
+            })
             // On a page where every session was asked: one of those.
             .or_else(|| self.page_asked_ids().first().copied());
         self.page_land(next.map(Sel::Item), Some(now));
@@ -2454,8 +2459,8 @@ impl App {
             let room = edge.saturating_sub(title_w + 4);
             let stand = self.page_stand(*id);
             // Under an open decision its lost ones are its last lines.
-            let beside =
-                self.assistant.noted(*id) || matches!(stand, Stand::Answered(_) | Stand::Queued);
+            let beside = self.assistant.noted(*id)
+                || matches!(stand, Stand::Answered(_) | Stand::Queued | Stand::Gone);
             let (notes, below) = match beside {
                 true => (
                     self.note_lines(*id, selected, room, title_w + 4, edge),
@@ -2604,6 +2609,16 @@ impl App {
                     )]),
                     false => CardLines::default(),
                 },
+                // The server took the answer that is lost for the end of it: the note says it all.
+                Stand::Gone if !notes.is_empty() => {
+                    match self.assistant.has_words(*id) && !selected {
+                        true => line(vec![Span::styled(
+                            "your words, not sent",
+                            Style::new().fg(AMBER),
+                        )]),
+                        false => CardLines::default(),
+                    }
+                }
                 Stand::Gone => match self.assistant.has_words(*id) {
                     true => line(vec![
                         Span::styled("resolved without you · ", grey),

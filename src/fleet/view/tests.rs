@@ -2870,11 +2870,11 @@ mod assistant {
         let lines = lines_of(&a, 140, 30);
         assert_eq!(
             foot_of(&lines).trim(),
-            "checkout-v2 has moved on. Send anyway? y send · n cancel"
+            "checkout-v2 has moved on. Send anyway, to what it asks now? y send · n cancel"
         );
         let at = row_with(&lines, "You say    go ahead");
         assert!(
-            lines[at + 1].contains("Send anyway?"),
+            lines[at + 1].contains("It asks now: ") && lines[at + 2].contains("Send anyway, "),
             "under the words: {lines:#?}"
         );
         assert!(screen(&a, 140, 30).ends_with("─\n"), "no other key acts");
@@ -7394,7 +7394,8 @@ mod assistant {
             assert!(a.assistant.confirming());
             let lines = lines_of(&a, 120, 40);
             let at = row_with(&lines, "    y          merges #12");
-            let asked = "no answer from the machine. Send anyway? y send · n cancel";
+            let asked =
+                "no answer from the machine. Send anyway, to what it asks now? y send · n cancel";
             assert!(lines[at + 1].contains(asked), "{lines:#?}");
             assert_eq!(act_line(&a, 120, 40), "", "`enter` does nothing now");
         }

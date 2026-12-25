@@ -503,7 +503,7 @@ fn only_a_refused_answer_is_asked_about() {
     let at = row_with(&lines, "    y          merges #12");
     assert_eq!(
         lines[at + 1],
-        "    s1 has moved on. Send anyway? y send · n cancel"
+        "    s1 has moved on. Send anyway, to what it asks now? y send · n cancel"
     );
     for key in [
         KeyCode::Enter,
