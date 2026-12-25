@@ -1028,6 +1028,8 @@ struct Card {
     scroll: usize,
     /// The owner scrolled it; until then a job opens at its steps.
     moved: bool,
+    /// It was opened for its question: until it is scrolled it starts there.
+    to_ask: bool,
     /// When it opened from the list: an agree this soon after is dropped ([`AGREE_AFTER`]).
     opened: Option<Instant>,
 }
@@ -1069,6 +1071,7 @@ impl Card {
             loading: false,
             scroll: 0,
             moved: false,
+            to_ask: false,
             opened: None,
         }
     }
@@ -3920,6 +3923,9 @@ impl App {
         // No further than to the end of it, which is in sight from its start where it fits.
         let past = out.len().saturating_sub(rows.saturating_sub(1));
         let fits = out.len() <= rows;
+        if let Some((from, _)) = out.asked.filter(|_| card.to_ask) {
+            out.start = Some(from);
+        }
         out.start = out.start.filter(|_| !fits).map(|s| s.min(past));
 
         // What it has open: its PRs, and the work still running.

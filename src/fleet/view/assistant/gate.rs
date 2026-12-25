@@ -67,11 +67,27 @@ impl Read {
         if self.lines != drawn {
             (self.lines, self.had) = (drawn, Default::default());
         }
-        // Two at a time: a short one stands in many a row.
-        for (n, two) in lines.windows(2.min(lines.len()).max(1)).enumerate() {
-            if stand(two, rows) {
-                self.had.extend(n..n + two.len());
-            }
+        // Each row is one of them at most, in the longest run that it is in: some lines are alike. One
+        // alone may stand in any row.
+        let mut free: Vec<Option<&String>> = rows.iter().map(Some).collect();
+        let least = self.lines.len().min(2);
+        loop {
+            let run = |r: usize, l: usize| {
+                let there = free[r..].iter().zip(&self.lines[l..]);
+                there
+                    .take_while(|(r, l)| r.is_some_and(|r| r.contains(l.as_str())))
+                    .count()
+            };
+            let all = (0..free.len()).flat_map(|r| (0..self.lines.len()).map(move |l| (r, l)));
+            let new = |l: usize, n: usize| (l..l + n).filter(|l| !self.had.contains(l)).count();
+            let best = all
+                .map(|(r, l)| (run(r, l), r, l))
+                .max_by_key(|(n, r, l)| (*n, new(*l, *n), std::cmp::Reverse((*l, *r))));
+            let Some((n, r, l)) = best.filter(|(n, ..)| *n >= least.max(1)) else {
+                break;
+            };
+            free[r..r + n].fill(None);
+            self.had.extend(l..l + n);
         }
         self.whole |= self.had.len() == lines.len();
     }
@@ -305,23 +321,28 @@ impl App {
             f.tab = Tab::Question(n);
             self.dialog_put(f);
         }
-        let opens = !self.assistant.card_open();
-        if opens {
+        if !self.assistant.card_open() {
             self.page_deeper(now);
-        }
-        let rows = self.page + 1;
-        let card = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
-        let was = self.assistant.card_at(&card, rows);
-        let next = (self.assistant.card.as_ref().map(|c| c.id))
-            .and_then(|id| self.assistant.read.borrow().get(&(id, n)).map(Read::next))
-            .filter(|_| !opens)
-            .unwrap_or_default();
-        let to = card.asked.map_or(0, |(from, _)| from) + next;
-        self.card_scroll(to as isize - was as isize);
-        let card = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
-        if !opens && was == self.assistant.card_at(&card, rows) {
-            self.set_status(TOO_SMALL, true, now);
-            return false;
+            if let Some(c) = self.assistant.card.as_mut() {
+                c.to_ask = true;
+            }
+        } else {
+            let rows = self.page + 1;
+            let at = |app: &App| {
+                let card = app.assistant_card_lines(app.width as usize, app.page, app.wall_ms());
+                (app.assistant.card_at(&card, rows), card.asked)
+            };
+            let (was, asked) = at(self);
+            let id = self.assistant.card.as_ref().map(|c| c.id);
+            let read = self.assistant.read.borrow();
+            let next = id.and_then(|id| read.get(&(id, n)).map(Read::next));
+            drop(read);
+            let to = asked.map_or(0, |(from, _)| from) + next.unwrap_or_default();
+            self.card_scroll(to as isize - was as isize);
+            if was == at(self).0 {
+                self.set_status(TOO_SMALL, true, now);
+                return false;
+            }
         }
         let text = "all of its question: read it, then enter";
         self.set_status(text, false, now);

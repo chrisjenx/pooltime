@@ -137,6 +137,28 @@ fn a_question_that_is_cut_keeps_its_end() {
     }
 }
 
+/// The card that `enter` opens starts at the question, also once what it fetched comes in above it.
+#[test]
+fn the_card_opens_at_the_question() {
+    let q = format!(
+        "{MORE} {MORE}\n\nShall I run this?\n```\n{}```",
+        "rm  old\n".repeat(9)
+    );
+    let v = prose(&q, "Shall I run this?");
+    let mut a = by_hand(at(v, SMALL), SMALL);
+    keys(&mut a, SMALL, &[KeyCode::Enter]);
+    assert!(went(&mut a) == 0 && a.assistant.card_open());
+    for _ in 0..2 {
+        let s = draw(&a, SMALL);
+        assert!(
+            s.contains(" Shall I run this?") && !s.contains("goes on"),
+            "{s}"
+        );
+        assert_eq!(s.matches("rm  old").count(), 9, "{s}");
+        a.assistant_card_peek(9, None);
+    }
+}
+
 /// The question of somebody else that is quoted is not the one.
 #[test]
 fn a_quoted_question_is_not_asked() {
