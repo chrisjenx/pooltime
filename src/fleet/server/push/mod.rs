@@ -605,7 +605,7 @@ pub enum Shown {
     /// Needs input or a reminder of that: removed once the session no longer needs its owner.
     Waiting,
     /// A flag alone, or a reminder of one: removed once the session shows no flag, even while its
-    /// machine is offline.
+    /// machine is offline. It may have replaced a question's, and then stays until that ends too.
     Flag,
     /// The assistant's held item ("Needs you"): removed once the item closes or the session is
     /// gone, whether or not the session waits for input (a finished session's stall).
@@ -664,7 +664,7 @@ impl Dispatcher {
                 !known(id)
                     || match kind {
                         Shown::Waiting => live(id) && !waiting(id),
-                        Shown::Flag => !flagged(id),
+                        Shown::Flag => !flagged(id) && !self.asked.contains(id),
                         Shown::Item => !item_open(id) && !flagged(id),
                         Shown::Finished | Shown::Other => false,
                     }
@@ -1255,16 +1255,19 @@ pub fn spawn(state: &Arc<FleetState>) {
                     let Sender {
                         limiter,
                         dispatcher,
-                        ..
+                        held,
                     } = &mut *sender;
                     let tally = remind(
                         &state.auth,
                         &cfg,
                         &waits,
-                        &mut reminders,
+                        CatchUp {
+                            held,
+                            reminders: &mut reminders,
+                            limiter,
+                            dispatcher,
+                        },
                         profile_count(&snap),
-                        limiter,
-                        dispatcher,
                     )
                     .await;
                     if tally != Tally::default() {
@@ -1678,7 +1681,10 @@ fn quiet_reminders(
     Vec::new()
 }
 
-/// What a catch-up works with.
+/// The least time between two tries of a flag's push that failed.
+const FLAG_RETRY_MIN: Duration = Duration::from_secs(60);
+
+/// What a catch-up, or a round of reminders, works with.
 struct CatchUp<'a> {
     held: &'a mut Held,
     reminders: &'a mut Reminders,
@@ -1690,7 +1696,8 @@ struct CatchUp<'a> {
 /// per-session interval but within each device's cap. One the cap (or a backoff) holds back
 /// for a device stays held and is retried on the next tick; the rest is done with, and the
 /// reminders of its wait count from now. A flag alone also waits out `min_interval` since the
-/// device last heard of one of that session. Only the first push to a device in one batch sounds.
+/// device last heard of one of that session, and one that failed is tried again, since a session
+/// that works on gets no reminder. Only the first push to a device in one batch sounds.
 async fn catch_up(
     auth: &FleetAuth,
     cfg: &PushCfg,
@@ -1720,11 +1727,14 @@ async fn catch_up(
     for t in due {
         let notice = Notice::of(t, cfg.include_names, profiles);
         let mut short = false;
+        let mut told_flag = false;
         for device in devices.iter().filter(|d| d.wants(notice.category)) {
             if held.reached(&t.session_id, &device.token) {
                 continue;
             }
-            if t.flag_alone() && limiter.flag_waits(&device.token, &t.session_id, now) {
+            if held.retry_waits(&t.session_id, &device.token, now)
+                || (t.flag_alone() && limiter.flag_waits(&device.token, &t.session_id, now))
+            {
                 short = true;
                 continue;
             }
@@ -1742,16 +1752,24 @@ async fn catch_up(
             dispatcher.note(t, &device.token, &o);
             if o == Outcome::Sent && t.what.is_some() {
                 limiter.flag_sent(&device.token, &t.session_id, now);
+                told_flag = true;
             }
             match o {
                 Outcome::RetryLater(_) => short = true,
                 Outcome::Unregistered => limiter.forget(&device.token),
+                Outcome::Failed(_) if t.what.is_some() => {
+                    let at = now + cfg.min_interval.max(FLAG_RETRY_MIN);
+                    held.retry_at(&t.session_id, &device.token, at);
+                    short = true;
+                }
                 _ => held.mark_reached(&t.session_id, &device.token),
             }
             count(&mut tally, &o);
         }
         if !short {
             held.sent(&t.session_id, t.event);
+        }
+        if !short || told_flag {
             reminders.restart(&t.session_id, now);
         }
     }
@@ -1763,11 +1781,15 @@ async fn remind(
     auth: &FleetAuth,
     cfg: &PushCfg,
     waits: &[(Wait, Transition)],
-    reminders: &mut Reminders,
+    c: CatchUp<'_>,
     profiles: usize,
-    limiter: &mut Limiter,
-    dispatcher: &mut Dispatcher,
 ) -> Tally {
+    let CatchUp {
+        held,
+        reminders,
+        limiter,
+        dispatcher,
+    } = c;
     let mut tally = Tally::default();
     let devices = match auth.push_tokens(None) {
         Ok(d) => d,
@@ -1793,6 +1815,9 @@ async fn remind(
         let notice = Notice::of(t, cfg.include_names, profiles);
         let o = dispatcher.send(auth, &notice, device).await;
         dispatcher.note(t, &device.token, &o);
+        if o == Outcome::Sent {
+            held.reminded(t, &device.token);
+        }
         reminders.sent(&due);
         if o == Outcome::Unregistered {
             limiter.forget(&due.token);
@@ -4196,6 +4221,166 @@ mod tests {
             bodies(&fake),
             ["Needs you: Plug in your iPhone", "Needs your input"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_settled_flag_leaves_the_notification_of_a_question_that_stands() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let every = Duration::from_secs(3);
+        let state = flag_fleet_every(d.path(), &fake, false, every).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 1).await;
+        state.raise_flag("s0", KEY, false).unwrap();
+        a_look().await;
+        s0(&state, SessionState::Blocked);
+        told(&fake, 2).await;
+        // The flag that waited for the interval goes last, in the question's place.
+        told(&fake, 3).await;
+        state.settle_flag("s0").unwrap();
+        a_tick().await;
+        let so_far = [
+            "Needs you: Plug in your iPhone",
+            "Needs your input",
+            "Needs you: Add the API key",
+        ];
+        assert_eq!(bodies(&fake), so_far, "the question still stands");
+        s0(&state, SessionState::Working);
+        told(&fake, 4).await;
+        assert_eq!(bodies(&fake)[3], "clear");
+    }
+
+    /// Two phones, `live-token` and `other`, with the flag [`PLUG`] of "s0" held for them.
+    async fn flag_for_two(
+        dir: &std::path::Path,
+        fake: &fake::FakeFcm,
+        min_interval: Duration,
+    ) -> Arc<FleetState> {
+        let state = fleet_with(dir, fake, false, Some(PushPrefs::default()), |p| {
+            p.min_interval = min_interval
+        });
+        add_device(
+            &state,
+            "other",
+            Platform::Android,
+            Some(PushPrefs::default()),
+        );
+        let flag = Transition {
+            what: Some(PLUG.into()),
+            asks: false,
+            ..needs("s0")
+        };
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        assert!(sender.held.hold(flag, Instant::now()).is_none());
+        drop(sender);
+        state
+    }
+
+    /// One look at the held pushes at `now`, all of which still stand.
+    async fn look(state: &FleetState, reminders: &mut Reminders, now: Instant) -> Tally {
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        let Sender {
+            limiter,
+            dispatcher,
+            held,
+        } = &mut *sender;
+        let due = held.release(now, |_| Still::Waits, |_| false, |_| false);
+        let c = CatchUp {
+            held,
+            reminders,
+            limiter,
+            dispatcher,
+        };
+        catch_up(&state.auth, &state.push.cfg, &due, c, 1, now).await
+    }
+
+    /// The reminders due now of the flag, which has blocked "s0" for 20 minutes.
+    async fn remind_of_flag(state: &FleetState, reminders: &mut Reminders) -> Tally {
+        let wait = Wait {
+            session_id: "s0".into(),
+            since: Instant::now() - Duration::from_secs(20 * 60),
+            baseline: false,
+        };
+        let t = Transition {
+            what: Some(PLUG.into()),
+            event: PushEvent::Reminder,
+            asks: false,
+            ..needs("s0")
+        };
+        let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+        let Sender {
+            limiter,
+            dispatcher,
+            held,
+        } = &mut *sender;
+        let c = CatchUp {
+            held,
+            reminders,
+            limiter,
+            dispatcher,
+        };
+        remind(&state.auth, &state.push.cfg, &[(wait, t)], c, 1).await
+    }
+
+    #[tokio::test]
+    async fn a_flag_a_device_failed_to_get_is_tried_again() {
+        // `min_interval`, and the seconds between tries that makes: a minute at least.
+        for (every, wait) in [(0, 60), (90, 90)] {
+            let fake = fake::fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let state = flag_for_two(d.path(), &fake, Duration::from_secs(every)).await;
+            let mut r = Reminders::default();
+            let t0 = Instant::now();
+            let at = |s| t0 + Duration::from_secs(s);
+            fake.refuse(&["live-token"]);
+            let t = look(&state, &mut r, t0).await;
+            assert_eq!((t.sent, t.failed), (1, 1));
+            assert_eq!(look(&state, &mut r, at(1)).await, Tally::default());
+            assert_eq!(look(&state, &mut r, at(wait - 1)).await, Tally::default());
+            let t = look(&state, &mut r, at(wait)).await;
+            assert_eq!((t.sent, t.failed), (0, 1), "still refused");
+            fake.refuse(&[]);
+            assert_eq!(
+                look(&state, &mut r, at(2 * wait - 1)).await,
+                Tally::default()
+            );
+            assert_eq!(look(&state, &mut r, at(2 * wait)).await.sent, 1);
+            assert_eq!(look(&state, &mut r, at(9 * wait)).await, Tally::default());
+            assert_eq!(to(&fake, "live-token").len(), 1);
+            assert_eq!(to(&fake, "other").len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flag_a_reminder_told_of_is_not_tried_again() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        let now = Instant::now();
+        fake.refuse(&["live-token", "other"]);
+        assert_eq!(look(&state, &mut Reminders::default(), now).await.failed, 2);
+        // The reminder reaches one of them.
+        fake.refuse(&["other"]);
+        let mut r = Reminders::default();
+        let t = remind_of_flag(&state, &mut r).await;
+        assert_eq!((t.sent, t.failed), (1, 1));
+        fake.refuse(&[]);
+        let later = now + Duration::from_secs(60);
+        assert_eq!(look(&state, &mut r, later).await.sent, 1);
+        assert_eq!(to(&fake, "live-token").len(), 1);
+        assert_eq!(to(&fake, "other").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_reminder_right_after_a_flag_that_reached_one_device_only() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        fake.refuse(&["other"]);
+        let mut r = Reminders::default();
+        let t = look(&state, &mut r, Instant::now()).await;
+        assert_eq!((t.sent, t.failed), (1, 1));
+        assert_eq!(remind_of_flag(&state, &mut r).await, Tally::default());
     }
 
     #[tokio::test]

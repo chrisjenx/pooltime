@@ -94,7 +94,9 @@ fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
 struct Known {
     flag: NeedsYou,
     /// The owner was told of it: a push with it reached a device ([`Detector::told`]), or it
-    /// needs none (in a machine's first report, or on an automated session).
+    /// needs none (in a machine's first report, or on an automated session). Kept per flag, not per
+    /// device: a device that missed a shell's flag before the agent's covered it hears of it only
+    /// by a reminder.
     told: bool,
 }
 

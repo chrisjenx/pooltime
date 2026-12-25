@@ -24,6 +24,8 @@ struct Item {
     at: Instant,
     /// The devices it has reached in a catch-up that the cap cut short.
     reached: HashSet<String>,
+    /// The devices it failed to reach, and when to try each again.
+    retry: HashMap<String, Instant>,
     /// Since when nobody can tell whether its wait goes on (its session is offline or missing):
     /// it is kept, unsent, and forgotten [`FORGET_AFTER`] after that.
     unknown_since: Option<Instant>,
@@ -87,6 +89,7 @@ impl Held {
                 i.transition.what = t.what;
                 // A device the question reached has not heard of the flag.
                 i.reached.clear();
+                i.retry.clear();
                 return None;
             }
         }
@@ -100,6 +103,7 @@ impl Held {
                 transition: t,
                 at: now,
                 reached: HashSet::new(),
+                retry: HashMap::new(),
                 unknown_since: None,
             },
         );
@@ -197,6 +201,31 @@ impl Held {
     pub fn mark_reached(&mut self, session: &str, token: &str) {
         if let Some(i) = self.items.get_mut(session) {
             i.reached.insert(token.to_owned());
+        }
+    }
+
+    /// Session `session`'s held push failed to reach device `token`: not to be tried before `at`.
+    pub fn retry_at(&mut self, session: &str, token: &str, at: Instant) {
+        if let Some(i) = self.items.get_mut(session) {
+            i.retry.insert(token.to_owned(), at);
+        }
+    }
+
+    /// Whether session `session`'s held push failed to reach device `token` too short ago.
+    pub fn retry_waits(&self, session: &str, token: &str, now: Instant) -> bool {
+        self.items
+            .get(session)
+            .and_then(|i| i.retry.get(token))
+            .is_some_and(|at| now < *at)
+    }
+
+    /// Reminder `t` reached device `token`: a held push that tells of the same flag and nothing
+    /// else need not go there any more.
+    pub fn reminded(&mut self, t: &Transition, token: &str) {
+        if let Some(i) = self.items.get_mut(&t.session_id) {
+            if i.transition.flag_alone() && i.transition.what == t.what {
+                i.reached.insert(token.to_owned());
+            }
         }
     }
 
