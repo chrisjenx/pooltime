@@ -556,7 +556,9 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     let armed = app.armed(now);
     let focus = list_has_focus(app);
     for m in app.snap.machines.iter().filter(|m| !m.online) {
-        view.push(Line::styled(format!("  {} offline", m.name), grey()), None);
+        let (text, look) = super::model::offline_banner(&m.name, app.local_machine());
+        let style = if look { Style::new().fg(AMBER) } else { grey() };
+        view.push(Line::styled(format!("  {text}"), style), None);
     }
     let mut first = view.lines.is_empty();
     for e in &entries {

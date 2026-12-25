@@ -603,6 +603,11 @@ impl App {
         self.agent_machine.as_deref()
     }
 
+    /// [`super::model::offline_words`] of `machine` as the snapshot has it.
+    pub fn offline_words(&self, machine: &str) -> String {
+        super::model::offline_words(machine, &self.snap, self.local_machine())
+    }
+
     /// Where the files `s` names link to: `file://` on this machine, else the view's link
     /// server ([`super::links`]); none when that could not start.
     pub fn link_target(&self, s: &FleetSession) -> Option<super::links::Target> {
@@ -1238,7 +1243,7 @@ impl App {
         let status = Status {
             text: format!(
                 "{}: {} opens once it is back · esc stops waiting",
-                super::model::offline_words(&s.machine, self.local_machine()),
+                self.offline_words(&s.machine),
                 s.info.name
             ),
             error: false,
@@ -1388,7 +1393,11 @@ impl App {
             .take_if(|w| !w.moving && now.saturating_duration_since(w.since) >= WAIT_OPEN_FOR)
         {
             self.set_status(
-                format!("{} is still offline: gave up opening {}", w.machine, w.name),
+                format!(
+                    "{}: gave up opening {}",
+                    self.offline_words(&w.machine),
+                    w.name
+                ),
                 true,
                 now,
             );
@@ -3171,7 +3180,7 @@ impl App {
             return Some((format!("{place} is gone"), format!("{place} is gone")));
         };
         if !m.online {
-            let why = format!("{place} is offline");
+            let why = self.offline_words(place);
             return Some((why.clone(), why));
         }
         self.lacks_repo(Some(place), repo?)?;
@@ -3783,29 +3792,34 @@ mod tests {
     /// The view runs on `b`, so `b` is on: only its agent can be away.
     #[test]
     fn the_views_own_machine_is_never_called_offline() {
-        use super::super::model::{offline_note, offline_refusal};
+        use super::super::model::offline_note;
         let (mut a, _) = with_offline(false);
         let row = a.snap.sessions.iter().find(|s| s.info.session_id == "9");
         let row = row.unwrap().clone();
-        let note = offline_note(&row, &a.snap, Some("b"), 61_000).unwrap();
-        assert_eq!(
-            note,
-            "this machine's agent not connected for 1m · run pooltime agent doctor"
-        );
-        let why = offline_refusal(&row, Some("b")).unwrap();
-        assert!(why.starts_with("this machine's agent"), "{why}");
-        assert!(!why.contains("offline"), "{why}");
         // Another machine's view still says which one is offline.
         let other = offline_note(&row, &a.snap, Some("a"), 61_000).unwrap();
         assert!(other.starts_with("b offline for"), "{other}");
+        assert_eq!(a.offline_words("b"), "b is offline");
         a.agent_machine = Some("b".into());
-        a.wait_to_open(&row, Instant::now());
-        let said = a.status.as_ref().unwrap().text.clone();
-        assert!(said.contains("pooltime agent doctor"), "{said}");
-        // Back, but not listing it yet: the same as anywhere.
-        let (a, _) = with_offline(true);
         let note = offline_note(&row, &a.snap, Some("b"), 61_000).unwrap();
-        assert!(note.contains("reconnecting"), "{note}");
+        assert_eq!(note, "agent not connected for 1m");
+        let now = Instant::now();
+        a.wait_to_open(&row, now);
+        let said = a.status.as_ref().unwrap().text.clone();
+        assert!(said.starts_with("this machine's agent is not"), "{said}");
+        assert!(a.take_pending_attach(now + WAIT_OPEN_FOR).is_none());
+        let said = a.status.as_ref().unwrap().text.clone();
+        assert!(said.contains("gave up opening"), "{said}");
+        assert!(!said.contains("offline"), "{said}");
+    }
+
+    /// A machine back online that doesn't list the session yet is neither offline nor away.
+    #[test]
+    fn a_machine_that_is_back_is_said_to_be_reconnecting() {
+        let (mut a, _) = with_offline(true);
+        assert_eq!(a.offline_words("b"), "b is reconnecting");
+        a.agent_machine = Some("b".into());
+        assert_eq!(a.offline_words("b"), "b is reconnecting");
     }
 
     #[test]
@@ -3881,7 +3895,7 @@ mod tests {
         assert!(a.take_pending_attach(past).is_none());
         let why = a.status_now(past).expect("says so").text.clone();
         assert!(
-            why.contains("still offline") && why.contains("gave up"),
+            why.contains("is offline") && why.contains("gave up"),
             "{why}"
         );
         a.set_snapshot(back_online(snap));

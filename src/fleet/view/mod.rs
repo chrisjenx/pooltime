@@ -607,7 +607,7 @@ fn ui_turns(
         }
 
         let mut attach = app.take_pending_attach(now);
-        let action = match refuse_offline(action, app.local_machine()) {
+        let action = match refuse_offline(action, app) {
             Ok(a) => a,
             Err(why) => {
                 app.set_status(why, true, now);
@@ -919,7 +919,7 @@ fn ui_turns(
 }
 
 /// `action`, unless it would act on a session whose machine is offline: then why it can't.
-fn refuse_offline(action: Action, local: Option<&str>) -> Result<Action, String> {
+fn refuse_offline(action: Action, app: &App) -> Result<Action, String> {
     let offline = |s: &&FleetSession| s.offline_since.is_some();
     let row = match &action {
         Action::Stop(s)
@@ -936,7 +936,7 @@ fn refuse_offline(action: Action, local: Option<&str>) -> Result<Action, String>
         Action::Reorder(all) => all.iter().map(|(s, _)| s).find(offline),
         _ => None,
     };
-    match row.and_then(|s| model::offline_refusal(s, local)) {
+    match row.and_then(|s| model::offline_refusal(s, &app.snap, app.local_machine())) {
         Some(why) => Err(why),
         None => Ok(action),
     }
@@ -1694,7 +1694,7 @@ fn attach_session(term: &mut Term, app: &mut App, s: &FleetSession) -> anyhow::R
         }
     };
     if !online {
-        let why = model::offline_words(&s.machine, app.local_machine());
+        let why = app.offline_words(&s.machine);
         app.set_status(why, true, now);
         return Ok(());
     }
