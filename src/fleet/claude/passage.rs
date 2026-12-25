@@ -3,10 +3,11 @@
 //! its whole list and the sentence after it. Only the quoted lines are steps. What the lines around
 //! them mean is the owner's to read: no code decides that "Already done:" makes a list no job.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use super::named::{is_named, names_it, Named};
+use crate::fleet::looks;
 use crate::fleet::proto::{
     ItemBrief, TodoAlso, TodoLine, TodoMark, TodoPassage, TodoRead, TodoStep,
 };
@@ -37,6 +38,10 @@ pub enum When {
     Later,
 }
 
+/// What another message than the one that asks is called.
+const EARLIER: &str = "an earlier message";
+const LATER: &str = "a later message";
+
 /// How many other messages are named, each by its time.
 const OTHERS: usize = 3;
 
@@ -48,14 +53,15 @@ pub struct Steps {
     pub also: Vec<TodoAlso>,
     /// For the next look at the same question; none without a mark.
     pub read: Option<TodoRead>,
-    /// Some were marked by an earlier look.
-    pub kept: bool,
 }
 
 /// A text the judge was given.
 struct Text {
     /// Of the messages 0, else of `named` one before.
     source: usize,
+    /// What its steps are said to be from.
+    from: String,
+    link: Option<String>,
     hash: String,
     blocks: Vec<Block>,
     lines: Vec<Line>,
@@ -83,13 +89,26 @@ struct Hit {
 }
 
 impl Text {
-    fn new(source: usize, text: &str) -> Text {
-        let blocks = blocks(&shown(text));
+    fn of_message(said: &Said) -> Text {
+        let from = match said.when {
+            When::Asks => "message",
+            When::Earlier => EARLIER,
+            When::Later => LATER,
+        };
+        Text::new(0, from.to_owned(), None, &said.text)
+    }
+
+    fn new(source: usize, from: String, link: Option<String>, text: &str) -> Text {
+        let lined = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut blocks = blocks(&shown(&lined));
+        for b in &mut blocks {
+            b.marks = Marks::of(if b.code() { "" } else { b.body() });
+        }
         let mut lines = Vec::new();
         for (block, b) in blocks.iter().enumerate() {
             let body = b.body();
             let whole = !matches!(b.kind, Kind::Para | Kind::Item)
-                || (b.kind == Kind::Item && plain(body).chars().count() <= ItemBrief::STEP_MAX);
+                || (b.kind == Kind::Item && b.read().chars().count() <= ItemBrief::STEP_MAX);
             match b.kind {
                 Kind::Rule => {}
                 _ if whole => lines.push(Line {
@@ -104,6 +123,8 @@ impl Text {
         }
         Text {
             source,
+            from,
+            link,
             hash: hash(text),
             blocks,
             lines,
@@ -114,12 +135,11 @@ impl Text {
         self.hash.clone()
     }
 
-    fn step(&self, says: String, named: &[Named]) -> TodoStep {
-        let of = self.source.checked_sub(1).map(|n| &named[n]);
+    fn step(&self, says: String) -> TodoStep {
         TodoStep {
             text: says,
-            from: of.map_or("message", |n| &n.title).to_owned(),
-            link: of.map(|n| n.link.clone()),
+            from: self.from.clone(),
+            link: self.link.clone(),
         }
     }
 
@@ -209,7 +229,7 @@ impl Text {
             return None;
         }
         for o in over(&self.blocks, n, first) {
-            let o = plain(o.body());
+            let o = o.read();
             let mut all: Vec<&str> = sentences(&o).into_iter().map(|r| &o[r]).collect();
             let last = all.pop().unwrap_or_default();
             if all.into_iter().any(forbids) {
@@ -223,13 +243,61 @@ impl Text {
     }
 
     fn plain(&self, line: usize) -> String {
-        let block = &self.blocks[self.lines[line].block];
+        let l = &self.lines[line];
+        let block = &self.blocks[l.block];
         let body = self.body(line);
         match block.kind {
             Kind::Code(_) => seen_only(body).trim().to_owned(),
-            Kind::Row => plain(body).trim().trim_matches('|').trim().to_owned(),
-            _ => plain(body.strip_prefix("[ ]").unwrap_or(body)),
+            Kind::Row => {
+                let row = block.marks.read(block.body(), l.part.clone());
+                let row = row.strip_prefix('|').unwrap_or(&row);
+                row.strip_suffix('|').unwrap_or(row).trim().to_owned()
+            }
+            _ => {
+                let tick = if body.starts_with("[ ]") { 3 } else { 0 };
+                let part = l.part.start + tick..l.part.end;
+                block.marks.read(block.body(), part)
+            }
         }
+    }
+
+    /// The short paragraphs right above and below the lines `shown`, with the steps from the line
+    /// `first` to `last`: they may say something of those.
+    fn beside(&self, shown: &BTreeMap<usize, bool>, first: usize, last: usize) -> Vec<usize> {
+        const MOST: usize = 3;
+        const LONG: usize = 300;
+        let short = |n: usize| {
+            let b = &self.blocks[n];
+            let lines = self.of(n..n + 1);
+            let small = lines.len() <= MOST && b.text.chars().count() <= LONG;
+            (b.kind == Kind::Para && !b.titles() && small).then_some(lines)
+        };
+        let from = (0..first)
+            .rev()
+            .take_while(|l| shown.contains_key(l))
+            .last();
+        let to = (last + 1..self.lines.len())
+            .take_while(|l| shown.contains_key(l))
+            .last();
+        let from = self.lines[from.unwrap_or(first)].block;
+        let to = self.lines[to.unwrap_or(last)].block;
+        // One that is shown in part, and those next to it.
+        let to_up = from;
+        let from = match self.blocks[from].titles() {
+            true => 0..0,
+            false => 0..from + 1,
+        };
+        let up = from.rev().take(MOST + 1);
+        let down = (to..self.blocks.len()).take(MOST + 1);
+        let up = up.map(short).enumerate();
+        let down = down.map(short).enumerate();
+        // Nothing behind one that is only shown in part.
+        let whole = |n: usize| self.of(n..n + 1).all(|l| shown.contains_key(&l));
+        let (up_on, down_on) = (whole(to_up), whole(to));
+        let up = up.take_while(|(n, l)| l.is_some() || (*n == 0 && up_on));
+        let down = down.take_while(|(n, l)| l.is_some() || (*n == 0 && down_on));
+        let all = up.chain(down);
+        all.filter_map(|(_, l)| l).flatten().collect()
     }
 
     /// The line as written.
@@ -237,21 +305,20 @@ impl Text {
         let l = &self.lines[line];
         let block = &self.blocks[l.block];
         let whole = l.part == (0..block.body().len());
-        let text = if whole { &block.text } else { self.body(line) };
-        let text = seen_only(text).trim_end().to_owned();
-        // Bold over several sentences.
-        match !whole && text.matches("**").count() % 2 == 1 {
-            true => text.replace("**", ""),
-            false => text,
-        }
+        // Bold over several sentences: without the half that stands in this one.
+        let text = match whole {
+            true => block.text.clone(),
+            false => block.marks.halved(block.body(), l.part.clone()),
+        };
+        seen_only(&text).trim_end().to_owned()
     }
 }
 
 /// The steps a judge quoted from `said`, what the session said, or from `named`, each found in its
 /// source, with the passages they stand in, and every other place that may have some; `also`: those
 /// that are known already. The same texts and quotes give the same lines, in the order of the texts.
-/// What an earlier look marked (`was`) stays while what asks and its sources are the same, whatever is
-/// quoted this time: only new steps are added.
+/// What an earlier look marked (`was`) stays while what asks and its sources are the same and nothing
+/// was said since, whatever is quoted this time: only new steps are added.
 pub fn grounded(
     steps: Vec<TodoStep>,
     said: &[Said],
@@ -259,9 +326,11 @@ pub fn grounded(
     also: Vec<TodoAlso>,
     was: &[TodoRead],
 ) -> Steps {
-    let mut texts: Vec<Text> = said.iter().map(|s| Text::new(0, &s.text)).collect();
+    let mut texts: Vec<Text> = said.iter().map(Text::of_message).collect();
     for (n, named) in named.iter().enumerate() {
-        texts.extend(named.texts.iter().map(|t| Text::new(n + 1, t)));
+        let (title, link) = (&named.title, &named.link);
+        let of = |t: &String| Text::new(n + 1, title.clone(), Some(link.clone()), t);
+        texts.extend(named.texts.iter().map(of));
     }
     let source = |from: &str| match from.trim() {
         f if f.eq_ignore_ascii_case("message") => Some(0),
@@ -316,13 +385,12 @@ pub fn grounded(
             let lines = from..to.map_or(hit.lines.end, |l| l + 1);
             taken.extend(lines.clone().map(|l| (hit.text, l)));
             if let Some(says) = text.says(&lines).filter(|_| !hit.dropped) {
-                found.push((hit.text, lines, text.step(says, named)));
+                found.push((hit.text, lines, text.step(says)));
             }
         }
     }
     let sources = Sources::of(said, named);
     let mut kept = sources.kept(&texts, named, was);
-    let keeps = !kept.is_empty();
     for (t, l, _) in &kept {
         for (l, over) in texts[*t].around(texts[*t].lines[l.start].block) {
             *shown[*t].entry(l).or_default() |= over;
@@ -341,22 +409,35 @@ pub fn grounded(
         .collect();
     kept.extend(new);
     let mut found = kept;
-    found.truncate(ItemBrief::STEPS);
+    // Those there is no room for are still told as steps.
+    let extra = found.split_off(found.len().min(ItemBrief::STEPS));
+    let extra: Vec<(usize, Range<usize>)> = extra.into_iter().map(|(t, l, _)| (t, l)).collect();
     found.sort_by_key(|(t, l, _)| (*t, l.start));
     // Right after the last step of each text, whatever it says.
     let mut after: BTreeMap<usize, usize> = BTreeMap::new();
-    for (t, l, _) in &found {
-        after.insert(*t, l.end);
+    let mut first: BTreeMap<usize, usize> = BTreeMap::new();
+    let marked = found.iter().map(|(t, l, _)| (t, l));
+    for (t, l) in marked.chain(extra.iter().map(|(t, l)| (t, l))) {
+        let end = after.entry(*t).or_default();
+        *end = l.end.max(*end);
+        let start = first.entry(*t).or_insert(l.start);
+        *start = l.start.min(*start);
+    }
+    for (t, end) in &after {
+        for l in texts[*t].beside(&shown[*t], first[t], end - 1) {
+            shown[*t].entry(l).or_insert(false);
+        }
     }
     after.retain(|t, l| *l < texts[*t].lines.len());
     for (t, l) in &after {
         shown[*t].entry(*l).or_insert(false);
     }
 
-    let passages = passages(&texts, &shown, &found, &after, said, named);
+    let passages = passages(&texts, &shown, (&found, &extra), &after, said);
     let read = sources.read(&texts, named, &found);
     let mut places = places(&texts, &shown, &missed, said, named);
     places.extend(also.into_iter().map(|a| (None, a)));
+    places.extend(web(said, &passages));
     let mut out: Vec<TodoAlso> = Vec::new();
     let mut near: Vec<Option<Near>> = Vec::new();
     for (n, a) in places {
@@ -389,7 +470,6 @@ pub fn grounded(
         passages,
         also,
         read,
-        kept: keeps,
     }
 }
 
@@ -398,25 +478,25 @@ pub fn grounded(
 fn passages(
     texts: &[Text],
     shown: &[BTreeMap<usize, bool>],
-    found: &[Found],
+    (found, extra): (&[Found], &[(usize, Range<usize>)]),
     after: &BTreeMap<usize, usize>,
     said: &[Said],
-    named: &[Named],
 ) -> Vec<TodoPassage> {
     let step = |t: usize, l: usize| {
         let of = found.iter().position(|f| f.0 == t && f.1.contains(&l));
         of.map(|n| n as u32)
     };
+    let extra = |t: usize, l: usize| extra.iter().any(|(e, of)| *e == t && of.contains(&l));
     let mut all = Vec::new();
     for (t, lines) in shown.iter().enumerate() {
         let near: Vec<usize> = (lines.keys().copied())
-            .filter(|l| step(t, *l).is_some())
+            .filter(|l| step(t, *l).is_some() || extra(t, *l))
             .collect();
         for (l, over) in lines {
             let far = near.iter().map(|n| n.abs_diff(*l)).min();
             let rank = match step(t, *l) {
                 Some(_) => 0,
-                None if *over || after.get(&t) == Some(l) => 1,
+                None if extra(t, *l) || *over || after.get(&t) == Some(l) => 1,
                 None => 2 + far.unwrap_or(*l),
             };
             all.push((rank, t, *l));
@@ -447,15 +527,15 @@ fn passages(
                 step: step(t, *l),
                 over: *over,
                 after: after.get(&t) == Some(l),
+                extra: extra(t, *l),
                 joined: *l > 0 && text.lines[l - 1].block == text.lines[*l].block,
                 code: block.code(),
             }
         };
-        let of_named = text.source.checked_sub(1).map(|n| &named[n]);
         let other = said.get(t).filter(|s| s.when != When::Asks);
         out.push(TodoPassage {
-            from: of_named.map_or("message", |n| &n.title).to_owned(),
-            link: of_named.map(|n| n.link.clone()),
+            from: text.from.clone(),
+            link: text.link.clone(),
             at: other.and_then(|s| s.at),
             of: of as u32,
             rest: (text.lines.len() - of) as u32,
@@ -480,8 +560,8 @@ fn places(
     let its = |s: &Said, why| TodoAlso {
         label: match s.when {
             When::Asks => "its message",
-            When::Earlier => "an earlier message",
-            When::Later => "a later message",
+            When::Earlier => EARLIER,
+            When::Later => LATER,
         }
         .to_owned(),
         at: s.at.filter(|_| s.when != When::Asks),
@@ -534,6 +614,30 @@ fn places(
         }
     }
     out
+}
+
+/// The web pages that what asks links to, or a passage does: nobody read them. Issues are told by
+/// their numbers.
+fn web(said: &[Said], passages: &[TodoPassage]) -> Vec<(Option<Near>, TodoAlso)> {
+    let of = |text: &str, near: Near| {
+        let pages = looks::looks(text, "").into_iter();
+        let pages = pages.filter(|l| l.target.starts_with("https://"));
+        let pages = pages.filter(|l| looks::Numbered::at(&l.target).is_none());
+        let page = move |l: looks::Look| TodoAlso {
+            label: l.label,
+            link: Some(l.target),
+            why: vec![TodoAlso::SKIPPED.to_owned()],
+            ..TodoAlso::default()
+        };
+        pages
+            .map(move |l| (Some(near), page(l)))
+            .collect::<Vec<_>>()
+    };
+    let asks = said.iter().filter(|s| s.when == When::Asks);
+    let asks = asks.flat_map(|s| of(&s.text, Near::Asks));
+    let lines = passages.iter().flat_map(|p| &p.lines);
+    asks.chain(lines.flat_map(|l| of(&l.text, Near::Passage)))
+        .collect()
 }
 
 /// How near another place is to the question, the nearest first.
@@ -590,6 +694,8 @@ struct Sources<'a> {
     asks: Vec<&'a Said>,
     /// By their place in `named`.
     named: Vec<usize>,
+    /// It said more since, whatever that says of the steps.
+    more: bool,
 }
 
 impl<'a> Sources<'a> {
@@ -597,7 +703,8 @@ impl<'a> Sources<'a> {
         let asks: Vec<&Said> = said.iter().filter(|s| s.when == When::Asks).collect();
         let is = |n: &usize| asks.iter().any(|s| names_it(&s.text, &place(&named[*n])));
         let named = (0..named.len()).filter(is).collect();
-        Sources { asks, named }
+        let more = said.iter().any(|s| s.when == When::Later);
+        Sources { asks, named, more }
     }
 
     /// How near `a` is, by which text names it.
@@ -627,14 +734,19 @@ impl<'a> Sources<'a> {
         }
     }
 
+    /// Of the messages that ask, each as it was said then.
     fn hash(&self) -> String {
-        let asks = self.asks.iter().filter(|s| !s.again);
-        let asks: Vec<_> = asks.map(|s| (&s.text, s.dialog)).collect();
+        let alone = self.asks.iter().all(|s| s.again);
+        let asks = self.asks.iter().filter(|s| alone || !s.again);
+        let asks: Vec<_> = asks.map(|s| (&s.text, s.dialog, s.at)).collect();
         hash(&format!("{asks:?}"))
     }
 
     /// The steps that an earlier look marked, where nothing it read is another by now.
     fn kept(&self, texts: &[Text], named: &[Named], was: &[TodoRead]) -> Vec<Found> {
+        if self.more {
+            return Vec::new();
+        }
         let asks = self.hash();
         let now = |title: &str| Some(hash_of(named.iter().find(|n| n.title == title)?));
         let same = |r: &&TodoRead| {
@@ -658,7 +770,7 @@ impl<'a> Sources<'a> {
                 continue;
             }
             let says = texts[t].says(&lines).filter(|s| hash(s) == m.says);
-            out.extend(says.map(|s| (t, lines, texts[t].step(s, named))));
+            out.extend(says.map(|s| (t, lines, texts[t].step(s))));
         }
         out
     }
@@ -780,39 +892,152 @@ fn for_you(text: &str) -> bool {
     YOU.iter().any(|y| said.contains(&format!(" {y} ")))
 }
 
-/// `text` on one line, without markdown's marks, links' addresses and what is struck out; what it has as code stays as
-/// it is, but for the marks around it.
+/// `text` on one line, without markdown's marks, links' addresses and what is struck out; what it has
+/// as code stays as it is, but for the marks around it. Only marks that stand in pairs around words go:
+/// whatever may be of a value or a path ("*.js", "__init__", "list[0]") stays.
 fn plain(text: &str) -> String {
-    let text = seen_only(&unstruck(text));
-    let parts: Vec<&str> = text.split('`').collect();
-    let mut out = String::new();
-    let mut address = false;
-    for (n, part) in parts.iter().enumerate() {
-        // An odd mark is none.
-        if n % 2 == 1 && n + 1 < parts.len() {
-            if !address {
-                out.push_str(part);
+    Marks::of(text).read(text, 0..text.len())
+}
+
+/// Which bytes of a text are markdown's marks.
+#[derive(Default)]
+struct Marks {
+    /// These, links' addresses and what is struck out.
+    drop: Vec<bool>,
+    code: Vec<bool>,
+    /// Where each half of a pair of `*` or `_` stands: how many it is, and where the other is.
+    pairs: BTreeMap<usize, (usize, usize)>,
+}
+
+impl Marks {
+    fn of(text: &str) -> Marks {
+        let spans = spans(text);
+        let code = flags(text.len(), spans.iter().cloned());
+        let mut drop = flags(text.len(), struck_but(text, &code));
+        let mut mark = |r: Range<usize>| drop[r].fill(true);
+        for r in spans {
+            let wide = text[r.clone()].bytes().take_while(|b| *b == b'`').count();
+            mark(r.start..r.start + wide);
+            mark(r.end - wide..r.end);
+        }
+        let links = links_but(text, &code);
+        for (l, at) in &links {
+            mark(l.start..l.start + 1);
+            mark(at - 1..l.end);
+        }
+        let links = links.into_iter().map(|(l, at)| at..l.end);
+        let mut skip = flags(text.len(), links);
+        skip.iter_mut().zip(&code).for_each(|(s, c)| *s |= c);
+        let mut pairs = BTreeMap::new();
+        for (from, to, wide) in emphasis(text, &skip) {
+            mark(from..from + wide);
+            mark(to..to + wide);
+            pairs.insert(from, (wide, to));
+            pairs.insert(to, (wide, from));
+        }
+        Marks { drop, code, pairs }
+    }
+
+    /// The `part` of `text`, whose marks these are, as it is read.
+    fn read(&self, text: &str, part: Range<usize>) -> String {
+        let mut out = String::new();
+        for (n, c) in text[part.clone()].char_indices() {
+            let n = part.start + n;
+            if self.drop[n] || unseen(c) {
+                continue;
             }
+            match c {
+                '\u{201c}' | '\u{201d}' if !self.code[n] => out.push('"'),
+                '\u{2019}' if !self.code[n] => out.push('\''),
+                c => out.push(c),
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The `part` of `text` as written, without the halves of pairs that end outside it.
+    fn halved(&self, text: &str, part: Range<usize>) -> String {
+        let (mut out, mut from) = (String::new(), part.start);
+        for (at, (wide, other)) in self.pairs.range(part.clone()) {
+            if !part.contains(other) {
+                out.push_str(&text[from..*at]);
+                from = at + wide;
+            }
+        }
+        out + &text[from..part.end]
+    }
+}
+
+/// For each of `len` bytes, whether one of `of` has it.
+fn flags(len: usize, of: impl IntoIterator<Item = Range<usize>>) -> Vec<bool> {
+    let mut out = vec![false; len];
+    for r in of {
+        out[r].fill(true);
+    }
+    out
+}
+
+/// The pairs of `*` and `_` around words of `text` but where `skip` says: where each begins and how
+/// many it is. One inside a word or beside a path is none, and what `_` stands around are more words
+/// than one ("__init__" is a name).
+fn emphasis(text: &str, skip: &[bool]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    // By the mark and how many it is, and whether there was a space since.
+    let mut open: HashMap<(u8, usize), usize> = HashMap::new();
+    let mut space = 0;
+    let bytes = text.as_bytes();
+    let mut n = 0;
+    while n < bytes.len() {
+        let b = bytes[n];
+        if b == b'\n' {
+            open.clear();
+        }
+        if b.is_ascii_whitespace() {
+            space = n;
+        }
+        if skip[n] || !matches!(b, b'*' | b'_') {
+            n += 1;
             continue;
         }
-        let mut rest = *part;
-        let mut bare = String::new();
-        loop {
-            if address {
-                let Some(end) = rest.find(')') else { break };
-                (rest, address) = (&rest[end + 1..], false);
-            }
-            let Some(at) = rest.find("](") else {
-                bare.push_str(rest);
-                break;
-            };
-            bare.push_str(&rest[..at]);
-            (rest, address) = (&rest[at + 2..], true);
+        let run = bytes[n..].iter().take_while(|c| **c == b).count();
+        let (at, end) = (n, n + run);
+        n = end;
+        if run > 3 {
+            continue;
         }
-        let bare = bare.replace(['*', '[', ']'], "").replace("__", "");
-        out.push_str(&bare.replace(['“', '”'], "\"").replace('’', "'"));
+        let before = text[..at].chars().next_back();
+        let mut rest = text[end..].chars();
+        let (after, second) = (rest.next(), rest.next());
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let out_of = |c: Option<char>, marks: &str| {
+            c.is_none_or(|c| c.is_whitespace() || marks.contains(c) || "*_~`|".contains(c))
+        };
+        let of = |c: Option<char>, marks: &str| {
+            word(c)
+                || c.is_some_and(|c| marks.contains(c) || "*_~`".contains(c) || c as u32 > 0x2020)
+        };
+        let dot = if run == 1 { "" } else { "." };
+        let opens = out_of(before, "([{\"'\u{201c}\u{2018}\u{2013}\u{2014}:;,")
+            && of(after, &format!("\"'\u{201c}\u{2018}([<$#@+{dot}"));
+        let closes = of(before, &format!("!?:;,)]>\"'\u{201d}\u{2019}%{dot}"))
+            && out_of(
+                after,
+                ".,;:!?)]}\"'\u{201d}\u{2019}\u{2013}\u{2014}\u{2026}",
+            )
+            && !(after.is_some_and(|c| ".,:".contains(c)) && word(second));
+        let other = open.get(&(b, run)).copied().filter(|_| closes);
+        match other.filter(|o| b == b'*' || space > *o) {
+            Some(from) => {
+                out.push((from, at, run));
+                open.remove(&(b, run));
+            }
+            None if opens => {
+                open.insert((b, run), at);
+            }
+            None => {}
+        }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 /// `text` without what shows as nothing, or turns the text around it.
@@ -828,42 +1053,79 @@ fn unseen(c: char) -> bool {
 
 /// What of `text` is struck out: with `~~` around it.
 fn struck(text: &str) -> Vec<Range<usize>> {
-    let code = spans(text);
+    struck_but(text, &flags(text.len(), spans(text)))
+}
+
+/// [`struck`], where `code` says what is code.
+fn struck_but(text: &str, code: &[bool]) -> Vec<Range<usize>> {
     let marks = text.match_indices("~~").map(|(at, _)| at);
-    let marks: Vec<usize> = marks
-        .filter(|at| !code.iter().any(|c| c.contains(at)))
-        .collect();
+    let marks: Vec<usize> = marks.filter(|at| !code[*at]).collect();
     let pairs = marks.as_chunks::<2>().0.iter();
     pairs.map(|[from, to]| *from..to + 2).collect()
 }
 
-fn unstruck(text: &str) -> String {
-    let mut out = text.to_owned();
-    for r in struck(text).into_iter().rev() {
-        out.replace_range(r, "");
+/// What of `text` is code in a line, with its marks: as many at its end as at its start.
+fn spans(text: &str) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for (at, _) in text.match_indices('`') {
+        match runs.last_mut().filter(|r| r.end == at) {
+            Some(r) => r.end = at + 1,
+            None => runs.push(at..at + 1),
+        }
+    }
+    // The next one as long.
+    let mut next: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut last: HashMap<usize, usize> = HashMap::new();
+    for (n, r) in runs.iter().enumerate().rev() {
+        next[n] = last.insert(r.len(), n);
+    }
+    let (mut out, mut n) = (Vec::new(), 0);
+    while n < runs.len() {
+        n = match next[n] {
+            Some(end) => {
+                out.push(runs[n].start..runs[end].end);
+                end + 1
+            }
+            None => n + 1,
+        };
     }
     out
 }
 
-/// What of `text` is code in a line, with its marks.
-fn spans(text: &str) -> Vec<Range<usize>> {
-    let marks: Vec<usize> = text.match_indices('`').map(|(at, _)| at).collect();
-    let pairs = marks.as_chunks::<2>().0.iter();
-    pairs.map(|[from, to]| *from..to + 1).collect()
-}
-
 /// The links of `text`: each with where its address begins, from its `(` on.
 fn links(text: &str) -> Vec<(Range<usize>, usize)> {
-    let code = spans(text);
+    links_but(text, &flags(text.len(), spans(text)))
+}
+
+/// [`links`], where `code` says what is code. "run[0](1)" is none.
+fn links_but(text: &str, code: &[bool]) -> Vec<(Range<usize>, usize)> {
+    /// The longest label or address.
+    const MOST: usize = 2000;
     let mut out: Vec<(Range<usize>, usize)> = Vec::new();
     for (at, _) in text.match_indices("](") {
         let past = out.last().map_or(0, |(l, _)| l.end);
-        let known = at < past || code.iter().any(|c| c.contains(&at));
-        let from = text[past.min(at)..at].rfind('[').map(|f| past + f);
-        let end = text[at..].find(')').map(|e| at + e + 1);
-        if let (false, Some(from), Some(end)) = (known, from, end) {
-            out.push((from..end, at + 1));
+        if at < past || code[at] {
+            continue;
         }
+        let start = past.max(text.floor_char_boundary(at.saturating_sub(MOST)));
+        let Some(from) = text[start..at].rfind('[').map(|f| start + f) else {
+            continue;
+        };
+        let word = text[..from].chars().next_back();
+        let mut deep = 0;
+        let end = text[at + 1..].bytes().take(MOST).position(|b| {
+            deep += match b {
+                b'(' => 1,
+                b')' => -1,
+                _ => 0,
+            };
+            deep == 0 || b == b'\n'
+        });
+        let end = end.map(|e| at + 1 + e).filter(|e| deep == 0 && *e > at + 2);
+        let Some(end) = end.filter(|_| !word.is_some_and(char::is_alphanumeric)) else {
+            continue;
+        };
+        out.push((from..end + 1, at + 1));
     }
     out
 }
@@ -871,14 +1133,14 @@ fn links(text: &str) -> Vec<(Range<usize>, usize)> {
 /// `text` to find it in another, in lower case and without the marks that a quote may have or not,
 /// with where in `text` each byte of it is. `all`: with what is struck out.
 fn loose(text: &str, all: bool) -> (String, Vec<usize>) {
-    let mut skip: Vec<Range<usize>> = links(text).into_iter().map(|(l, at)| at..l.end).collect();
+    let mut skip = flags(text.len(), links(text).into_iter().map(|(l, at)| at..l.end));
     if !all {
-        skip.extend(struck(text));
+        struck(text).into_iter().for_each(|r| skip[r].fill(true));
     }
     let (mut out, mut at) = (String::new(), Vec::new());
     for (n, c) in text.char_indices() {
         let mark = matches!(c, '*' | '`' | '[' | ']' | '_' | '|' | '~') || unseen(c);
-        if mark || skip.iter().any(|s| s.contains(&n)) {
+        if mark || skip[n] {
             continue;
         }
         match c {
@@ -919,9 +1181,11 @@ fn find(quote: &str, texts: &[Text], from: Option<usize>) -> Vec<Hit> {
         }
         for (n, block) in text.blocks.iter().enumerate() {
             let lines = text.of(n..n + 1);
+            let parts = &text.lines[lines.clone()];
             for all in [false, true] {
                 let (low, places) = loose(block.body(), all);
                 let mut some = false;
+                let mut just: Option<(usize, bool)> = None;
                 for (at, _) in low.match_indices(quote) {
                     let after = low[at + quote.len()..].chars().next();
                     let before = low[..at].chars().next_back();
@@ -932,20 +1196,25 @@ fn find(quote: &str, texts: &[Text], from: Option<usize>) -> Vec<Hit> {
                         continue;
                     }
                     let (from, to) = (places[at], places[at + quote.len() - 1]);
-                    let has = |l: &usize| {
-                        let p = &text.lines[*l].part;
-                        p.start <= to && p.end > from
+                    let first = parts.partition_point(|l| l.part.end <= from);
+                    let last = parts.partition_point(|l| l.part.start <= to);
+                    if first >= last {
+                        continue;
+                    }
+                    let (first, last) = (lines.start + first, lines.start + last - 1);
+                    // Many may be in one line.
+                    let same = just.filter(|(l, _)| *l == first).map(|(_, j)| j);
+                    let is = || {
+                        let line = loose(text.body(first), all).0;
+                        line.trim().trim_end_matches(['.', '!', '?']) == quote
                     };
-                    let mut has = lines.clone().filter(has);
-                    let Some(first) = has.next() else { continue };
-                    let last = has.next_back().unwrap_or(first);
-                    let line = loose(text.body(first), all).0;
-                    let just = line.trim().trim_end_matches(['.', '!', '?']) == quote;
+                    let one = same.unwrap_or_else(is);
+                    just = Some((first, one));
                     some = true;
                     out.push(Hit {
                         text: t,
                         lines: first..last + 1,
-                        just,
+                        just: one,
                         dropped: all || block.ticked(),
                     });
                 }
@@ -1048,18 +1317,19 @@ fn sentences(text: &str) -> Vec<Range<usize>> {
         "e.g.", "i.e.", "etc.", "vs.", "cf.", "approx.", "incl.", "no.",
     ];
     let low = text.to_ascii_lowercase();
-    let mut whole = spans(text);
-    whole.extend(links(text).into_iter().map(|(l, _)| l));
+    let links = links(text).into_iter().map(|(l, _)| l);
+    let whole = flags(text.len(), spans(text).into_iter().chain(links));
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut from = 0;
     let stops = text.match_indices(['.', '!', '?']).map(|(at, _)| at);
     let stops = stops.filter_map(|at| {
         let rest = &text[at + 1..];
         let left = rest.trim_start_matches(['*', '_', ')', '"', '\'', '\u{201d}', '\u{2019}', '~']);
+        if whole[at] || !left.starts_with(' ') {
+            return None;
+        }
         let word = low[..=at].rsplit([' ', '(', '*']).next()?;
-        let inside = whole.iter().any(|w| w.contains(&at));
-        (left.starts_with(' ') && !inside && !SHORT.contains(&word))
-            .then(|| text.len() - left.len())
+        (!SHORT.contains(&word)).then(|| text.len() - left.len())
     });
     for to in stops.chain([text.len()]) {
         let lead = text[from..to].len() - text[from..to].trim_start().len();
@@ -1072,11 +1342,15 @@ fn sentences(text: &str) -> Vec<Range<usize>> {
 }
 
 /// `source` as GitHub shows it: without comments, and with what a tag strikes out in `~~`. Code stays
-/// as it is.
+/// as it is, and so does a comment that is never closed.
 fn shown(source: &str) -> String {
     let mut out = String::new();
     let (mut fence, mut hidden, mut gone) = (None, false, false);
+    let closed = source.rfind("-->").unwrap_or(0);
+    let mut start = 0;
     for line in source.lines() {
+        let begins = start;
+        start += line.len() + 1;
         let t = line.trim_start();
         if !hidden {
             fence = match (fence, fence_of(t)) {
@@ -1095,21 +1369,24 @@ fn shown(source: &str) -> String {
             out.push('\n');
             continue;
         }
-        let (mut rest, mut kept) = (line, String::new());
-        loop {
-            if hidden {
-                let Some(end) = rest.find("-->") else { break };
-                (rest, hidden) = (&rest[end + 3..], false);
-            }
-            let code = spans(rest);
-            let mut opens = rest.match_indices("<!--").map(|(at, _)| at);
-            let Some(at) = opens.find(|at| !code.iter().any(|c| c.contains(at))) else {
-                kept.push_str(rest);
-                break;
-            };
-            kept.push_str(&rest[..at]);
-            (rest, hidden) = (&rest[at + 4..], true);
+        let mut kept = String::new();
+        let mut from = 0;
+        if hidden {
+            from = line.find("-->").map_or(line.len(), |end| end + 3);
+            hidden = !line.contains("-->");
         }
+        let code = flags(line.len() - from, spans(&line[from..]));
+        let mut opens = line.match_indices("<!--").map(|(at, _)| at);
+        while let Some(at) = opens.find(|at| *at >= from && begins + at < closed) {
+            if code[at - (line.len() - code.len())] {
+                continue;
+            }
+            kept.push_str(&line[from..at]);
+            let end = line[at + 4..].find("-->").map(|end| at + 4 + end + 3);
+            hidden = end.is_none();
+            from = end.unwrap_or(line.len());
+        }
+        kept.push_str(&line[from..]);
         out.push_str(&strike(&kept, &mut gone));
         out.push('\n');
     }
@@ -1131,8 +1408,7 @@ fn strike(line: &str, gone: &mut bool) -> String {
         ("</s>", false),
         ("</strike>", false),
     ];
-    let low = line.to_ascii_lowercase();
-    let code = spans(line);
+    let code = flags(line.len(), spans(line));
     let (mut out, mut from) = (String::new(), 0);
     let mut put = |part: &str, gone: bool| {
         let body = part.trim();
@@ -1151,19 +1427,20 @@ fn strike(line: &str, gone: &mut bool) -> String {
         out.push_str(&format!("~~{}~~", body[mark..].trim()));
         out.push_str(&part[at + body.len()..]);
     };
-    while let Some((at, tag, opens)) = TAGS
-        .iter()
-        .filter_map(|(t, o)| Some((from + low[from..].find(t)?, *t, *o)))
-        .min()
-    {
-        let end = low[at..].find('>').map_or(line.len(), |e| at + e + 1);
-        if code.iter().any(|c| c.contains(&at)) {
-            put(&line[from..at + tag.len()], *gone);
-            from = at + tag.len();
+    for (at, _) in line.match_indices('<') {
+        let is = |t: &str| {
+            let tag = line.as_bytes().get(at..at + t.len());
+            tag.is_some_and(|b| b.eq_ignore_ascii_case(t.as_bytes()))
+        };
+        let Some((_, opens)) = TAGS.iter().find(|(t, _)| is(t)) else {
+            continue;
+        };
+        if at < from || code[at] {
             continue;
         }
         put(&line[from..at], *gone);
-        (from, *gone) = (end, opens);
+        from = line[at..].find('>').map_or(line.len(), |e| at + e + 1);
+        *gone = *opens;
     }
     put(&line[from..], *gone);
     out
@@ -1211,6 +1488,8 @@ struct Block {
     text: String,
     /// How far in it begins.
     deep: usize,
+    /// Of [`Block::body`].
+    marks: Marks,
 }
 
 impl Block {
@@ -1221,6 +1500,15 @@ impl Block {
             Kind::Head(_) => self.text.trim_start_matches(['#', ' ']),
             Kind::Cite => self.text.trim_start_matches(['>', ' ']),
             _ => &self.text,
+        }
+    }
+
+    /// [`plain`], of what it says.
+    fn read(&self) -> String {
+        let body = self.body();
+        match self.code() {
+            true => seen_only(body).trim().to_owned(),
+            false => self.marks.read(body, 0..body.len()),
         }
     }
 
@@ -1261,7 +1549,7 @@ impl Block {
     }
 
     fn leads(&self) -> bool {
-        plain(self.body()).ends_with(':')
+        self.read().ends_with(':')
     }
 }
 
@@ -1290,6 +1578,7 @@ fn blocks(source: &str) -> Vec<Block> {
                     kind,
                     text: line.to_owned(),
                     deep,
+                    marks: Marks::default(),
                 }),
             }
             continue;
@@ -1319,6 +1608,7 @@ fn blocks(source: &str) -> Vec<Block> {
                 text: line.to_owned(),
                 kind,
                 deep,
+                marks: Marks::default(),
             }),
         }
         open = true;
@@ -1408,7 +1698,7 @@ fn over(blocks: &[Block], n: usize, first: usize) -> Vec<&Block> {
         let lead = first.checked_sub(1).map(|i| &blocks[i]);
         // "Never do the following." leads in, too.
         let bars = |b: &Block| {
-            let said = plain(b.body());
+            let said = b.read();
             let last = sentences(&said).pop().map(|r| said[r].to_owned());
             b.leads() || last.is_some_and(|l| opens_with_no(&words(&l).join(" ")))
         };

@@ -1916,7 +1916,8 @@ pub struct TodoStep {
     /// words it quotes.
     #[serde(rename = "do", alias = "quote")]
     pub text: String,
-    /// Where that stands: `message`, `issue #163`, `docs/ops/shop.md`.
+    /// Where that stands: `message` (the one that asks), `an earlier message`, `a later message`,
+    /// `issue #163`, `docs/ops/shop.md`.
     #[serde(default)]
     pub from: String,
     /// Where that opens. Set by the agent, never by the judge.
@@ -1929,7 +1930,7 @@ pub struct TodoStep {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TodoPassage {
-    /// As [`TodoStep::from`] and [`TodoStep::link`].
+    /// As [`TodoStep::from`] and [`TodoStep::link`]. One without a line left says how many it had.
     pub from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
@@ -1965,6 +1966,9 @@ pub struct TodoLine {
     /// It is right after the last step of the passage, whatever it says: shown wherever that step is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub after: bool,
+    /// A step too, one more than [`ItemBrief::todo`] has room for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub extra: bool,
     /// It goes on in the paragraph of the line before.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub joined: bool,
@@ -2378,7 +2382,7 @@ impl ItemBrief {
             }
             p
         });
-        let passages = passages.filter(|p| !p.lines.is_empty()).collect();
+        let passages = passages.filter(|p| p.of > 0).collect();
         let also = self.also.into_iter().filter(|_| job == Some(true));
         let also = also.take(Self::ALSO).map(|a| TodoAlso {
             label: cut(one_line(&a.label), 60),
@@ -4211,6 +4215,17 @@ mod tests {
         assert_eq!((lines.len(), lines[0].text.as_str()), (60, "line 1"));
         assert_eq!(t.also.len(), ItemBrief::ALSO);
         assert_eq!(t.todo_read, b.todo_read);
+        // One that has no room left says how much is left out.
+        let one = |n| TodoPassage {
+            of: n,
+            ..b.passages[0].clone()
+        };
+        let two = ItemBrief {
+            passages: vec![one(90), one(7)],
+            ..b.clone()
+        };
+        let t = two.tidy(&held(&[], &[])).unwrap();
+        assert_eq!((t.passages[1].of, t.passages[1].lines.len()), (7, 0));
         // No job: nothing of it.
         let b = ItemBrief {
             job: Some(false),

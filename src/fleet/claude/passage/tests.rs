@@ -299,7 +299,9 @@ fn a_step_is_the_sentence_its_source_says() {
             want.is_some() || there,
             "{source:?} {quote:?}"
         );
-        assert_eq!(got.also.is_empty(), !got.passages.is_empty(), "{source:?}");
+        let linked = source.contains("https://");
+        let fine = !got.passages.is_empty() && !linked;
+        assert_eq!(got.also.is_empty(), fine, "{source:?}");
     }
     let long = format!("Set A to one, {}.", "and so on ".repeat(120));
     let got = quoted(&long, &["Set A to one"]);
@@ -322,10 +324,11 @@ fn a_list_is_shown_whole_and_only_its_quoted_lines_are_steps() {
         "* - You need to set Retention to 30 days",
         "  - I'll merge #12 after that",
         "  None of the rest applies any more.",
+        "  Bye.",
     ];
     assert_eq!(drawn(&got), want);
     let p = &got.passages[0];
-    assert_eq!((p.of, p.rest, p.from.as_str()), (7, 2, "message"));
+    assert_eq!((p.of, p.rest, p.from.as_str()), (8, 1, "message"));
     // The same texts and quotes: the same, whatever order they are quoted in.
     let two = ["You need to set Retention to 30 days", "All tests pass"];
     let (a, b) = (quoted(text, &two), quoted(text, &[two[1], two[0]]));
@@ -449,7 +452,7 @@ fn a_passage_has_what_turns_it_around() {
         (
             "On the mini, run:\n\n1. app sign in\n2. app update\n\nThen wait. Bye.".into(),
             &["On the mini, run"],
-            &["* On the mini, run:", "  1. app sign in", "  2. app update", "  Then wait."],
+            &["* On the mini, run:", "  1. app sign in", "  2. app update", "  Then wait.", "  Bye."],
         ),
         // All of the paragraph that leads a line in: it may say where.
         (
@@ -463,9 +466,9 @@ fn a_passage_has_what_turns_it_around() {
         ),
         // What is left out between its heading and it is counted.
         (
-            "# Form\n\nIt is new.\n\nIt is slow. It is red.\n\nSet A to 1 now.\n\nThanks. Bye.".into(),
+            "# Form\n\nIt is new.\n\nIt is slow. It is big. It is blue. It is red.\n\nSet A to 1 now.\n\nThanks. Bye.".into(),
             &["Set A to 1 now"],
-            &["  # Form", "... 2", "  It is red.", "* Set A to 1 now.", "  Thanks."],
+            &["  # Form", "... 4", "  It is red.", "* Set A to 1 now.", "  Thanks.", "  Bye."],
         ),
         // Struck out by a tag, over lines; a comment is not shown, but in code it is.
         (
@@ -827,7 +830,6 @@ fn marks_stay_while_the_question_and_its_sources_do() {
         assert_eq!(todo(&got), marks, "{quotes:?}");
         assert_eq!(got.passages, first.passages, "{quotes:?}");
         assert_eq!(got.read, first.read, "{quotes:?}");
-        assert!(got.kept && !first.kept);
     }
     // One that is new comes too, but not one that isn't there.
     let got = again(
@@ -843,7 +845,7 @@ fn marks_stay_while_the_question_and_its_sources_do() {
         "Set B to 2",
     ];
     assert_eq!(todo(&got), more);
-    // Claude Code words what it needs anew each time; a newer message is no other question.
+    // Claude Code words what it needs anew each time.
     let told = |text: &str, again| Said {
         again,
         ..message(text)
@@ -852,8 +854,22 @@ fn marks_stay_while_the_question_and_its_sources_do() {
         when: When::Later,
         ..message("Still waiting.")
     };
-    let with = [own[0].clone(), told("the owner to press it", true), newer];
+    let with = [own[0].clone(), told("the owner to press it", true)];
     assert_eq!(todo(&again(&[], &with, &named)), marks);
+    // Whatever it said since may turn a step around: the judge reads it all anew.
+    let with = [own[0].clone(), newer];
+    assert!(again(&[], &with, &named).todo.is_empty());
+    // The same words, said again later.
+    let later = [Said {
+        at: Some(9),
+        ..own[0].clone()
+    }];
+    assert!(again(&[], &later, &named).todo.is_empty());
+    // Of a version that reads the lines otherwise.
+    let mut odd = was[0].clone();
+    odd.marks[0].says = "x".into();
+    let got = super::grounded(Vec::new(), &own, &named, Vec::new(), &[odd]);
+    assert_eq!(todo(&got), marks[1..]);
     // The same message twice: each has its own.
     let twice = [own[0].clone(), message(&own[0].text)];
     let quotes = quote(&["Reboot it", "Press Save", "Press Save", "Reboot it"]);
@@ -884,4 +900,243 @@ fn a_new_step_never_takes_the_place_of_one_that_was_marked() {
     let was = [first.read.clone().unwrap()];
     let got = super::grounded(quote(1..20), &own, &[], Vec::new(), &was);
     assert_eq!(got.todo, first.todo);
+}
+
+/// A source that the question names and that could not be read before is new to the marks.
+#[test]
+fn a_newly_read_source_is_read_with_the_rest() {
+    let own = [message("Do as #163 and #164 say. Press Save now.")];
+    let one = issue(&["- Set A to 1"], &[]);
+    let other = Named {
+        title: "issue #164".into(),
+        link: LINK.replace("163", "164"),
+        ..issue(&["Don't press Save."], &[])
+    };
+    let quote = vec![step("Press Save now", "message")];
+    let was = [
+        grounded(quote, &own, std::slice::from_ref(&one), Vec::new())
+            .read
+            .unwrap(),
+    ];
+    let again = |named: &[Named]| super::grounded(Vec::new(), &own, named, Vec::new(), &was);
+    assert_eq!(again(std::slice::from_ref(&one)).todo.len(), 1);
+    assert!(again(&[one, other]).todo.is_empty());
+}
+
+/// Where only Claude Code says what is needed, that tells one question from another.
+#[test]
+fn what_is_needed_tells_questions_apart_where_nothing_else_does() {
+    let needs = |text: &str| {
+        [Said {
+            again: true,
+            ..message(text)
+        }]
+    };
+    let quote = vec![step("Set A to 1", "issue #163")];
+    let named = [issue(&["Set A to 1"], &[])];
+    let own = needs("Is #163 up?");
+    let was = [grounded(quote, &own, &named, Vec::new()).read.unwrap()];
+    let again = |own: &[Said]| super::grounded(Vec::new(), own, &named, Vec::new(), &was).read;
+    assert_eq!(again(&own).unwrap().asks, was[0].asks);
+    assert_eq!(again(&needs("Is #163 down?")), None);
+}
+
+/// Only marks around words go, as markdown has them: a value stays as it is to be typed.
+#[test]
+fn a_value_keeps_its_characters() {
+    for (text, want) in [
+        ("Allow *.example.com and *.example.org", ""),
+        ("Set the path to dist/*.js", ""),
+        ("Ignore *.js and lib/*", ""),
+        ("Ignore **/*.js and src/** too", ""),
+        ("Open __init__ and __main__.py", ""),
+        ("Set list[0] to 5*3", ""),
+        ("Set a_b_c to 2 * 3 * 4", ""),
+        ("Call f(*args, **kwargs) once", ""),
+        ("Call run[0](1) once", ""),
+        ("Set the name to _shop_ here", ""),
+        ("Name it *foo*.js or a*b*c", ""),
+        ("Escape it as \\*.example.com", ""),
+        (
+            "Set **Retention** to *30 days*.",
+            "Set Retention to 30 days.",
+        ),
+        (
+            "Set __the retention__ to _30 days_",
+            "Set the retention to 30 days",
+        ),
+        (
+            "***Press Save***, (**then** wait)",
+            "Press Save, (then wait)",
+        ),
+        (
+            "**Set `*.js` in [the form](https://x.example/a_(b))**",
+            "Set *.js in the form",
+        ),
+        (
+            "Open **.env** and set `a*b*` to ``x`y``",
+            "Open .env and set a*b* to x`y",
+        ),
+    ] {
+        let want = if want.is_empty() { text } else { want };
+        assert_eq!(plain(text), want, "{text}");
+        let got = quoted(&format!("- {text}"), &[text]);
+        assert_eq!(todo(&got), [want], "{text}");
+    }
+    // Bold over two sentences: each without its half, and nothing else.
+    let got = quoted("**Set dist/** to 1. Press Save now.**", &["Press Save now"]);
+    assert_eq!(todo(&got), ["Press Save now."]);
+    let lines: Vec<_> = got.passages[0].lines.iter().map(|l| &*l.text).collect();
+    assert_eq!(lines, ["Set dist/** to 1.", "Press Save now."]);
+}
+
+/// Short paragraphs right before and after are read with the steps: they may turn them around.
+#[test]
+fn short_paragraphs_beside_the_steps_are_shown_with_them() {
+    let steps = "Do these:\n- Set A to 1\n- Set B to 2\n\n";
+    let quotes = ["Set A to 1", "Set B to 2"];
+    let text = format!("{steps}These were for last week. Do none of them.");
+    let got = quoted(&text, &quotes);
+    assert_eq!(drawn(&got).last().unwrap(), "  Do none of them.");
+    assert_eq!(got.passages[0].rest, 0);
+    let text = "## Now\n\nDon't do any of this before Friday.\n\nIt is up.\n\nSet A to 1.";
+    let got = quoted(text, &["Set A to 1"]);
+    let want = [
+        "  ## Now",
+        "  Don't do any of this before Friday.",
+        "  It is up.",
+        "* Set A to 1.",
+    ];
+    assert_eq!(drawn(&got), want);
+    // A long one is told, and what is behind it.
+    let long = "It went on and on. ".repeat(9);
+    let got = quoted(&format!("{steps}Bye.\n\n{long}\n\nSkip B."), &quotes);
+    assert_eq!(drawn(&got).last().unwrap(), "  Bye.");
+    assert_eq!(got.passages[0].rest, 10);
+}
+
+/// More steps than are kept are still said to be steps.
+#[test]
+fn steps_over_the_most_are_marked_as_steps() {
+    let text: String = (1..31).map(|n| format!("- Set box {n} to on\n")).collect();
+    let quotes: Vec<String> = (1..30).map(|n| format!("Set box {n} to on")).collect();
+    let quotes: Vec<&str> = quotes.iter().map(String::as_str).collect();
+    let got = quoted(&text, &quotes);
+    assert_eq!(got.todo.len(), ItemBrief::STEPS);
+    let lines = &got.passages[0].lines;
+    let extra: Vec<u32> = lines.iter().filter(|l| l.extra).map(|l| l.n).collect();
+    assert_eq!(extra, [25, 26, 27, 28, 29]);
+    let after = lines.iter().find(|l| l.after).map(|l| l.n);
+    assert_eq!(after, Some(30));
+}
+
+#[test]
+fn a_step_of_another_message_says_so() {
+    let other = |when, text: &str| Said {
+        at: Some(77),
+        when,
+        ..message(text)
+    };
+    let own = [
+        message("Is it done?"),
+        other(When::Later, "Set B to 2 now."),
+        other(When::Earlier, "Set A to 1 now."),
+    ];
+    let quotes = ["Set A to 1 now", "Set B to 2 now"].map(|q| step(q, "message"));
+    let got = grounded(quotes.to_vec(), &own, &[], Vec::new());
+    let from: Vec<&str> = got.todo.iter().map(|s| s.from.as_str()).collect();
+    assert_eq!(from, ["a later message", "an earlier message"]);
+    let from: Vec<_> = got.passages.iter().map(|p| (&*p.from, p.at)).collect();
+    let want = [
+        ("a later message", Some(77)),
+        ("an earlier message", Some(77)),
+    ];
+    assert_eq!(from, want);
+}
+
+/// A comment that is never closed is none, and a line may end in a lone carriage return.
+#[test]
+fn what_is_there_is_read() {
+    let got = quoted("Now <!-- see:\n- Set A to 1\n- Set B to 2", &["Set B to 2"]);
+    assert_eq!(todo(&got), ["Set B to 2"]);
+    let all = drawn(&got);
+    assert_eq!(all.len(), 3, "{all:?}");
+    let got = quoted(
+        "Do:\r- Set A to 1\r- Set B to 2\r\n- Set C to 3",
+        &["Set B to 2"],
+    );
+    assert_eq!(todo(&got), ["Set B to 2"]);
+    assert_eq!(got.passages[0].of, 4);
+    let got = quoted("- Set A to 1 <!-- no --> now <!-- and", &["Set A to 1"]);
+    assert_eq!(todo(&got), ["Set A to 1 now <!-- and"]);
+}
+
+/// A web page that the question links to may have the steps: nobody read it.
+#[test]
+fn a_web_link_is_a_place_that_may_have_steps() {
+    let own = [message(
+        "Follow [the guide](https://example.com/guide), or https://example.org/b. See \
+         https://github.com/o/shop/issues/163.",
+    )];
+    let got = grounded(Vec::new(), &own, &[], Vec::new());
+    assert_eq!(labels(&got), ["the guide", "example.org/b"]);
+    assert_eq!(
+        got.also[0].link.as_deref(),
+        Some("https://example.com/guide")
+    );
+    assert_eq!(got.also[0].why, [TodoAlso::SKIPPED]);
+    // One in an issue with steps, but not one that only another message has.
+    let own = [
+        message("Is #163 done?"),
+        Said {
+            when: When::Earlier,
+            ..message("Up at https://example.net/x")
+        },
+    ];
+    let named = [issue(&["Set A to 1 as in https://example.com/a"], &[])];
+    let got = grounded(
+        vec![step("Set A to 1", "issue #163")],
+        &own,
+        &named,
+        Vec::new(),
+    );
+    assert_eq!(labels(&got), ["example.com/a"]);
+}
+
+/// However odd a text is, it is read in one go.
+#[test]
+fn odd_texts_are_read_in_time() {
+    for part in [
+        "~~a ",
+        "`a ",
+        "``a` ",
+        "[a](",
+        "a](",
+        "[a](b.c) ",
+        "[",
+        "<!--a-->",
+        "<!--",
+        "<s>a",
+        "<del ",
+        "**a ",
+        "*a* ",
+        "_a b_ ",
+        "a. ",
+        "a. Set A to 1. ",
+        "- a\n",
+        "- a\n  - b\n",
+        "| a |\n",
+        "a\n\n",
+        "**a**\n",
+        "> a\n",
+        "a\r",
+        "https://a.example/b ",
+    ] {
+        let text = format!("Set A to 1 now. {}", part.repeat(7000));
+        let begun = std::time::Instant::now();
+        let got = quoted(&text, &["Set A to 1 now", "Set A to 1", "a a a a a"]);
+        assert!(!got.todo.is_empty(), "{part:?}");
+        let took = begun.elapsed().as_secs_f32();
+        assert!(took < 5.0, "{part:?} took {took}");
+    }
 }

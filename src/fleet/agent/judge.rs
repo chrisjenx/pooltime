@@ -317,6 +317,10 @@ pub struct JudgeInput {
     pub said_ats: Vec<Option<u64>>,
     /// The question it has open, as text.
     pub question: Option<String>,
+    /// When what asks was written, and when the owner last said something there, in whatever way (Unix
+    /// ms).
+    pub asked_at: Option<u64>,
+    pub heard_at: Option<u64>,
     /// A buried ask: the message that holds the question. `said` has [`ASK_STOOD_HERE`] in its
     /// place, or is all from after it.
     pub asks: Option<String>,
@@ -351,6 +355,8 @@ impl Default for JudgeInput {
             said: Vec::new(),
             said_ats: Vec::new(),
             question: None,
+            asked_at: None,
+            heard_at: None,
             asks: None,
             transcript_path: None,
             cwd: None,
@@ -399,10 +405,10 @@ impl JudgeInput {
             });
         };
         if let Some(q) = &self.question {
-            put(q, None, When::Asks, false);
+            put(q, self.asked_at, When::Asks, false);
         }
         if let Some(m) = &self.asks {
-            put(m, None, When::Asks, m.len() > MAX_ASK_BYTES);
+            put(m, self.asked_at, When::Asks, m.len() > MAX_ASK_BYTES);
         }
         let stood = self.said.iter().position(|m| m == ASK_STOOD_HERE);
         let mut room = said_room(self.asks.as_deref(), self.question.as_deref());
@@ -433,6 +439,14 @@ impl JudgeInput {
             first.again = self.asks.is_some();
         }
         out
+    }
+
+    /// What earlier looks marked, where the owner said nothing since it asked: that may turn it around.
+    fn marks(&self) -> &[TodoRead] {
+        match self.heard_at {
+            Some(at) if self.asked_at.is_none_or(|asked| at > asked) => &[],
+            _ => &self.marks,
+        }
     }
 
     /// Read the issues and documents it names. Its folder is one the run may read by now.
@@ -1270,13 +1284,12 @@ pub async fn judge(
     verdict.grounds =
         tokio::task::spawn_blocking(move || super::grounds::check(said, transcript.as_deref()))
             .await?;
-    // Only steps that stand in what it was given.
+    // Only steps that stand in what it was given. An odd text may take its time.
     let todo = std::mem::take(&mut verdict.brief.todo);
     let also = std::mem::take(&mut input.also);
-    let steps = passage::grounded(todo, &input.own_said(), &input.named, also, &input.marks);
-    if steps.kept {
-        verdict.brief.job = Some(true);
-    }
+    let ground =
+        move || passage::grounded(todo, &input.own_said(), &input.named, also, input.marks());
+    let steps = tokio::task::spawn_blocking(ground).await?;
     (verdict.brief.todo, verdict.brief.passages) = (steps.todo, steps.passages);
     (verdict.brief.also, verdict.brief.todo_read) = (steps.also, steps.read);
     verdict.missing.retain(|m| m.judged());
@@ -1374,6 +1387,15 @@ pub async fn gather(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
     let (question, asks, said) = asked_of(&peek, stall);
+    // The message that asks, the dialog, or else the last message.
+    let asked_at = match (&asks, &peek.question) {
+        (Some(m), _) => asking_message(None, &peek, stall)
+            .filter(|(text, _)| text == m)
+            .and_then(|(_, at)| at),
+        (None, Some(q)) => q.at,
+        (None, None) => peek.said_at,
+    };
+    let heard_at = peek.last_user_at.max(peek.answered_at).max(peek.asked_at);
     Ok(JudgeInput {
         name: session.name,
         project: if session.project.is_empty() {
@@ -1389,6 +1411,8 @@ pub async fn gather(
         said,
         said_ats: peek.said_ats,
         question,
+        asked_at,
+        heard_at,
         asks,
         transcript_path,
         cwd,
@@ -1405,6 +1429,7 @@ pub async fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::proto::TodoStep;
     use crate::fleet::proto::Verdict;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2572,6 +2597,48 @@ mod tests {
         };
         let got = input.own_said().remove(0);
         assert_eq!((got.text.as_str(), got.cut), ("Do it.", true));
+    }
+
+    /// Marks stay only where nobody said anything after what asks.
+    #[test]
+    fn what_the_owner_said_since_is_read_anew() {
+        let kept = |asked_at, heard_at| {
+            let input = JudgeInput {
+                marks: vec![TodoRead::default()],
+                asked_at,
+                heard_at,
+                ..JudgeInput::default()
+            };
+            !input.marks().is_empty()
+        };
+        assert!(kept(Some(5), Some(4)) && kept(Some(5), None) && kept(None, None));
+        assert!(!kept(Some(5), Some(6)) && !kept(None, Some(6)));
+    }
+
+    /// A step that was marked doesn't make a job of what the judge says is none.
+    #[tokio::test]
+    async fn a_kept_step_makes_no_job() {
+        let fake = Fake::new(
+            r#"{"structured_output":{"stall":"question","verdict":"hold","ask_type":"physical",
+            "reason":"r","confidence":"high","decision_key":"k","job":false,"todo":[]}}"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = JudgeInput {
+            said: vec!["Is it set? Press Save after.".into()],
+            ..JudgeInput::default()
+        };
+        let quote = TodoStep {
+            text: "Press Save after".into(),
+            ..TodoStep::default()
+        };
+        let first = passage::grounded(vec![quote], &input.own_said(), &[], Vec::new(), &[]);
+        input.marks = first.read.into_iter().collect();
+        let guard = Guard::new(None, dir.path().join("home"), []);
+        let work = work_dir(&dir.path().join("state"));
+        let cli = fake.cli();
+        let v = judge(&cli, &work, input, None, Duration::from_secs(30), &guard);
+        let brief = v.await.unwrap().brief;
+        assert_eq!((brief.job, brief.todo.len()), (Some(false), 1));
     }
 
     /// The document its message names is read for the judge, and only what stands in it, or in the

@@ -143,6 +143,21 @@ fn said_in(l: &TodoLine, text: &str) -> bool {
     text.starts_with(said.trim().trim_end_matches([':', '.']))
 }
 
+/// Where a step or a passage stands: what it names, or which message, with its time where that is known
+/// (none for the one that asks).
+fn stands(from: &str, link: Option<&str>, at: Option<u64>) -> String {
+    let from = match (link, from) {
+        (Some(_), from) if !from.is_empty() => return from.to_owned(),
+        (_, "" | "message") if at.is_some() => "another message",
+        (_, "" | "message") => "its message",
+        (_, from) => from,
+    };
+    match at {
+        Some(at) => format!("{from}, {}", super::clock(at)),
+        None => from.to_owned(),
+    }
+}
+
 impl App {
     fn todo_says(&self, i: &AItem, b: &Brief, answers: &[String]) -> Option<Says> {
         let sent = super::SENT_KINDS.contains(&i.kind.as_str());
@@ -206,6 +221,15 @@ impl App {
             put(out, pieces, lead, opens, f);
             return;
         }
+        let place = |n: usize| {
+            let s = &steps[n];
+            let is = |l: &TodoLine| l.step == Some(n as u32);
+            let p = passages.iter().find(|p| p.lines.iter().any(is));
+            stands(&s.from, s.link.as_deref(), p.and_then(|p| p.at))
+        };
+        // Steps that the list has no room for.
+        let lines = passages.iter().flat_map(|p| &p.lines);
+        let extra = lines.filter(|l| l.extra).count();
         // What a step's passage says over it, once.
         let mut shown = Vec::new();
         for (n, s) in steps.iter().enumerate().take(most) {
@@ -245,15 +269,15 @@ impl App {
                 }
             };
             // Where it stands, once after the last of those from the same.
-            if steps.get(n + 1).is_some_and(|s2| s2.from == s.from) && n + 1 < most {
+            if n + 1 < most.min(steps.len()) && place(n + 1) == place(n) {
                 after(out);
                 continue;
             }
             let named = s.link.as_deref().filter(|_| !s.from.is_empty());
-            let from = named.map_or("its message", |_| s.from.as_str());
-            let from = cut_cols(from, text_w / 2);
-            let left = steps.len().saturating_sub(n + 1);
-            let rest = (n + 1 == most && left > 0).then(|| format!(" · +{left} more"));
+            let from = cut_cols(&place(n), text_w / 2);
+            let left = steps.len().saturating_sub(n + 1) + extra;
+            let rest =
+                (n + 1 == most.min(steps.len()) && left > 0).then(|| format!(" · +{left} more"));
             let rest = rest.unwrap_or_default();
             let used = out.lines.last().map_or(0, Line::width);
             let wide = 2 + from.width() + rest.width();
@@ -286,7 +310,9 @@ impl App {
         }
         shown.sort_unstable();
         shown.dedup();
-        let of: usize = passages.iter().map(|p| p.of as usize).sum();
+        // All there is, what is around the passages too: it may say that none of it is to be done.
+        let of = passages.iter().map(|p| (p.of + p.rest) as usize);
+        let of: usize = of.sum();
         let has: usize = passages.iter().map(|p| p.lines.len()).sum();
         let hidden = (of > shown.len()).then(|| match of > has {
             true => format!("→ {has} of {of} lines as written"),
@@ -308,11 +334,7 @@ fn passage(
 ) {
     let text_w = f.edge.saturating_sub(f.text).max(8);
     let mut from = Piece::say("", grey());
-    from.name = match (&p.link, p.at) {
-        (Some(_), _) => p.from.clone(),
-        (None, Some(at)) => format!("another message, {}", super::clock(at)),
-        (None, None) => "its message".into(),
-    };
+    from.name = stands(&p.from, p.link.as_deref(), p.at);
     from.link.clone_from(&p.link);
     put(out, vec![from], &mut *lead, opens, f);
     let mut left = |out: &mut CardLines, n: u32| {
@@ -330,9 +352,9 @@ fn passage(
         at = l.n;
         let deep = (l.deep as usize).min(8).min(text_w / 4);
         let pad = " ".repeat(f.text + deep);
-        let (mark, style) = match l.step {
-            Some(_) => ("▸ ", Style::new()),
-            None => ("  ", grey()),
+        let (mark, style) = match l.step.is_some() || l.extra {
+            true => ("▸ ", Style::new()),
+            false => ("  ", grey()),
         };
         let first = vec![Span::raw(pad.clone()), Span::styled(mark, grey())];
         let next = vec![Span::raw(format!("{pad}  "))];

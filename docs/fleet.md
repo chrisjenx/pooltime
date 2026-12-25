@@ -2577,18 +2577,18 @@ there before anything was read:
   request counts only where it may be meant: it is not "the drawings"). A document that is
   not in the session's folder but on the repository's default branch is linked to on GitHub.
 - `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
-  up to 24 `{"do", "from", "link"}`, `from` being `message` or what the message names (`issue #163`,
-  `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own line. Only lines that the judge
+  up to 24 `{"do", "from", "link"}`, `from` being `message` (the one that asks), `an earlier message`, `a later
+  message` or what the message names (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own line. Only lines that the judge
   quoted are steps, in the order they stand in, each by its place: the same words may be there twice.
   `brief.passages` has where they stand, as written: `{"from", "link", "at", "of", "rest", "lines"}`, `at` being
   when another message than the asking one was written, `of` how many lines the passage has and `rest` how many
-  more its text has. Each of `lines` is `{"n", "text", "deep", "step", "over", "after", "joined", "code"}`: `n` its place
+  more its text has. Each of `lines` is `{"n", "text", "deep", "step", "extra", "over", "after", "joined", "code"}`: `n` its place
   from 1 to `of` (one that isn't there was left out: 60 lines and 8 KB at most, the steps first), `text` with its
-  markdown, `step` which of `todo` it is, `over: true` what says what the steps under it are (the line that leads
+  markdown, `step` which of `todo` it is, `extra: true` a step for which `todo` has no room, `over: true` what says what the steps under it are (the line that leads
   the list in, a table's head, the item they are in), `after: true` the line right after the last step, whatever it
   says (shown, dimmed, wherever that step is: it may turn the steps around), `joined: true` a further sentence of one paragraph, `code: true`
-  no markdown. A line without `step` is only there to read: a client never shows it as something to do, and
-  one that shows fewer lines than `of` says so. `brief.also` names every other place that may have steps, whether it
+  no markdown. A line without `step` or `extra` is only there to read: a client never shows it as something to do, and
+  one that shows fewer lines than `of` and `rest` together says so. `brief.also` names every other place that may have steps, whether it
   does or not: `{"label", "link", "at", "why", "other", "more"}`, `why` having what the judge didn't get of it
   (`unread`, `skipped`, `cut`, `section`, `comments`, `stranger`). In this order: what the message that asks names,
   what the passages name, what was not read or not all, and then, with `other: true`, earlier messages with a list.
@@ -3183,17 +3183,18 @@ that repository wrote), and up to 3 `md` or `txt` documents of the session's rep
 named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
 finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
 dropped, and so is one that is ticked off or struck out, or has "Don't do this yet" beside it; a "not" in what leads
-it in or in a heading over it is put before it. For a profile without `store_text` nothing it names is read: only
+it in or in a heading over it is put before it. Markdown's marks go only where they stand in pairs around words:
+`*.example.com` and `__init__` stay as they are. For a profile without `store_text` nothing it names is read: only
 the message counts.
 
 Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
-written, from its heading and the line that leads it in to the sentence after it, with the steps marked (`▸`) and
+written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
 decides what it does to the list. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
-`→ all 7 lines as written` whenever the passage has more than that.
+`→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
 `Also see` names every other place that may have steps, without a guess whether it does: the issues and
-documents that the message or its sources name, the session's other messages since you last wrote that have a
+documents that the message or its sources name, the web pages they link to, the session's other messages since you last wrote that have a
 list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
 `others' words not read`). What the question itself names comes first. What only the session's other messages name
 is counted at the end (`7 named in its other messages`). Without steps the row says `I found no steps`, never that there are none, and names
@@ -3201,8 +3202,8 @@ those places; to ask the session is then offered beside them (`Or`), and is the 
 the question points to no such place: an earlier message with a list is none. With an older server or agent, an item that offers "Done" says that `the steps are not listed here`.
 
 A new look at a question that is still open keeps the steps that were marked, and only adds to them, as long as the
-message that asks, what it names and every source with a step read the same. When one of those changed, or can't be
-read any more, the steps are found anew.
+message that asks, what it names and every source with a step read the same and neither the session nor you said
+anything since. Else the steps are found anew.
 
 **Several questions** at once are answered one by one, on the page and on the card:
 
