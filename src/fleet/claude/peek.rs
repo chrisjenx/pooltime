@@ -306,6 +306,9 @@ fn read_tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// What a view is shown in place of a credential.
+pub const HIDDEN: &str = "•••";
+
 /// `s` with credentials masked ([`crate::redact`]).
 pub fn redact(s: &str) -> String {
     redact_prefix(s, usize::MAX)
@@ -314,7 +317,7 @@ pub fn redact(s: &str) -> String {
 /// The start of [`redact`]`(s)`: all of it when that is at most `max` bytes, else a prefix of it
 /// longer than `max` ([`crate::redact::redact_prefix`]).
 pub fn redact_prefix(s: &str, max: usize) -> String {
-    crate::redact::redact_prefix(s, "•••", max)
+    crate::redact::redact_prefix(s, HIDDEN, max)
 }
 
 fn cut(s: &str, max: usize) -> String {

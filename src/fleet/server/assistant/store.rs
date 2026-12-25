@@ -1542,7 +1542,6 @@ impl AssistantStore {
         Ok(())
     }
 
-    /// The owner's answer to item `id` waits there until its session starts.
     /// What the owner answered, by question; kept only for a profile that stores text.
     pub fn set_answers(&self, id: i64, answers: &[DialogAnswer]) -> anyhow::Result<()> {
         self.conn().execute(
@@ -1552,6 +1551,7 @@ impl AssistantStore {
         Ok(())
     }
 
+    /// The owner's answer to item `id` waits there until its session starts.
     pub fn set_queued(&self, id: i64) -> anyhow::Result<()> {
         self.conn()
             .execute("UPDATE assistant_items SET queued = 1 WHERE id = ?1", [id])?;

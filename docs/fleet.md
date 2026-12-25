@@ -2622,6 +2622,7 @@ answer counts. In place of `text`, the route above takes `answers` (`assistant_a
 |---|---|---|
 | `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
 | `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
+| `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
 | `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
 | `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
 
@@ -2633,7 +2634,8 @@ session can open it. An answer of labels alone has no place for one: add a note.
 
 **What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
 that profile, and a session in the fleet (a background one). In any other case the hook ends at
-once and says nothing, and the dialog is as without it. An agent brings the plugin up to date when
+once and says nothing, and the dialog is as without it. So it does when two questions, or two
+options of one, look the same because what differs is hidden. An agent brings the plugin up to date when
 it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
 that runs already keeps the hooks it started with until it is restarted or you type
 `/reload-plugins` there. When the agent restarts, its waiting hooks end, and the dialogs open then

@@ -10,6 +10,8 @@ use pooltime_plugin::Question;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use super::claude::peek::HIDDEN;
+
 /// The tool whose dialog this is, and the hook that answers it beside the open dialog.
 pub const TOOL: &str = "AskUserQuestion";
 pub const EVENT: &str = "PermissionRequest";
@@ -61,6 +63,31 @@ pub fn distinct(questions: &[Question]) -> bool {
     let mut seen = std::collections::HashSet::new();
     !questions.is_empty()
         && (questions.iter()).all(|q| !q.question.trim().is_empty() && seen.insert(&q.question))
+}
+
+/// The label of option `o` of a question as the tool was called with it.
+fn raw_label(question: &Value, o: usize) -> Option<&str> {
+    question.get("options")?.get(o)?.get("label")?.as_str()
+}
+
+/// Whether option `o` of the question `raw`, seen as `shown`, looks like another option that says
+/// something else: they differ in what is hidden.
+fn looks_like_another(raw: &Value, shown: &Question, o: usize) -> bool {
+    let same = |i: usize| shown.options[i].label == shown.options[o].label;
+    (0..shown.options.len()).any(|i| same(i) && raw_label(raw, i) != raw_label(raw, o))
+}
+
+/// Whether a pick says which option is meant, in every one of the `raw` questions, seen as `shown`.
+pub fn options_apart(raw: &Value, shown: &[Question]) -> bool {
+    (shown.iter().enumerate()).all(|(i, q)| {
+        (raw.get(i)).is_some_and(|r| (0..q.options.len()).all(|o| !looks_like_another(r, q, o)))
+    })
+}
+
+/// Whether `answers` pick a label that hides something. Only the session's machine can fill that
+/// in, so it is no answer in a message.
+pub fn picks_hidden(answers: &[DialogAnswer]) -> bool {
+    (answers.iter().flat_map(|a| &a.picked)).any(|l| l.contains(HIDDEN))
 }
 
 /// Which question each of `answers` is for and which options it picks, by their places. Says what
@@ -121,10 +148,11 @@ pub fn given(raw: &Value, shown: &[Question], answers: &[DialogAnswer]) -> Resul
     for ((i, picks), a) in places(shown, answers)?.into_iter().zip(answers) {
         let q = raw.get(i).ok_or_else(unread)?;
         let name = text(q, "question").ok_or_else(unread)?;
-        let label = |o: &usize| text(q.get("options")?.get(*o)?, "label");
-        let labels: Option<Vec<String>> = picks.iter().map(label).collect();
+        if picks.iter().any(|o| looks_like_another(q, &shown[i], *o)) {
+            return Err("two of its options look the same".into());
+        }
+        let labels: Option<Vec<&str>> = picks.iter().map(|o| raw_label(q, *o)).collect();
         let labels = labels.ok_or_else(unread)?;
-        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
         let value = a.value(&labels, shown[i].multi_select);
         if let Some(note) = a.note() {
             out.notes.insert(name.clone(), note.into());
@@ -367,6 +395,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g.answers["Use key-abc?"], "Yes, key-abc");
+    }
+
+    /// Two options that differ only in what is hidden look the same: nobody can say which was meant.
+    #[test]
+    fn a_pick_that_fits_two_options_is_refused() {
+        let labels = ["Use key-abc", "Use key-xyz", "Neither"];
+        let real = vec![q("Which key?", "Key", true, &labels)];
+        let shown = vec![q(
+            "Which key?",
+            "Key",
+            true,
+            &["Use •••", "Use •••", "Neither"],
+        )];
+        let pick = |p: &[&str]| given(&raw(&real), &shown, &[a("Which key?", p, None, None)]);
+        assert!(pick(&["Use •••"]).unwrap_err().contains("look the same"));
+        assert!(pick(&["Neither", "Use •••"]).is_err());
+        assert_eq!(pick(&["Neither"]).unwrap().answers["Which key?"], "Neither");
+        // The same option twice: either is right.
+        let twice = vec![q("Sure?", "Sure", false, &["Yes", "Yes"])];
+        let g = given(&raw(&twice), &twice, &[a("Sure?", &["Yes"], None, None)]).unwrap();
+        assert_eq!(g.answers["Sure?"], "Yes");
     }
 
     #[test]

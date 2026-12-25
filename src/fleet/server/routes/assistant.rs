@@ -275,6 +275,22 @@ async fn send_reply(
 /// The code of a refused answer whose dialog had one already.
 const FIRST: &str = "answered_first";
 
+/// The code of a refused answer that picks an option with a hidden part.
+const HIDDEN_LABEL: &str = "hidden_label";
+
+/// Refuse `answers` that a message can't say.
+fn sayable(answers: &[DialogAnswer]) -> Result<(), ApiError> {
+    if !dialog::picks_hidden(answers) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "part of a picked option is hidden here, so the session would not know which is meant: \
+         pick it in the session, or answer in your own words",
+    )
+    .coded(HIDDEN_LABEL))
+}
+
 /// Send the owner's `answers` to the open `dialog`, each to its own question, through the hook that
 /// waits beside it. `false`: none does, or its machine knows nothing of them, and nothing was sent.
 async fn send_answers(
@@ -907,11 +923,14 @@ async fn deliver_answer(
         _ => Ok(false),
     };
     let sent = match by_question {
-        Ok(false) => {
-            let words = (text.clone(), images);
-            let sent = send_reply(&state, &machine, sid, words, dialog).await;
-            sent.map(|()| AS_MESSAGE)
-        }
+        Ok(false) => match sayable(&answers) {
+            Ok(()) => {
+                let words = (text.clone(), images);
+                let sent = send_reply(&state, &machine, sid, words, dialog).await;
+                sent.map(|()| AS_MESSAGE)
+            }
+            Err(e) => Err(e),
+        },
         sent => sent.map(|_| AS_ANSWERS),
     };
     if let Err(e) = &sent {
@@ -920,7 +939,7 @@ async fn deliver_answer(
             let fp = item.fingerprint.clone();
             db(&a, move |st| st.forget_seen(&fp)).await?;
         }
-        if [Refusal::MovedOn.as_str(), FIRST]
+        if [Refusal::MovedOn.as_str(), FIRST, HIDDEN_LABEL]
             .map(Some)
             .contains(&e.code())
         {
@@ -5648,6 +5667,81 @@ mod tests {
             assert_eq!(sent, usize::from(!result.is_empty()), "{result}: once");
             assert_eq!(stored(&state, id).resolution, None);
         }
+    }
+
+    /// A label with a hidden part is no answer the session would know: only its machine can fill it
+    /// in, for the hook. So it never goes as a message, forced or not.
+    #[tokio::test]
+    async fn a_label_with_a_hidden_part_goes_only_to_the_hook() {
+        for (hook, force) in [(true, false), (false, false), (true, true)] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            at_a_dialog(&state, true);
+            let mut p = two_questions();
+            p.question.as_mut().unwrap().questions[0].options[0].label = "Use •••".into();
+            let held = item("default", "s1", ItemKind::Held, None, true);
+            let id = insert_for(&state, &held, &p);
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(p.clone()),
+                Command::Answer { .. } if !hook => CommandResult::err(NO_HOOK),
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let post = |label: &str| {
+                let answers = json!([{"question": "Which color?", "picked": [label]}]);
+                Some(json!({"answers": answers, "force": force}))
+            };
+            let (got, v) = send(&state, "POST", &path, &view, post("Use •••")).await;
+            assert!(f.replies().is_empty(), "{v}");
+            if hook && !force {
+                assert_eq!((got, &v["sent_as"]), (StatusCode::OK, &json!("answers")));
+                continue;
+            }
+            assert_eq!(got, StatusCode::CONFLICT, "{v}");
+            assert_eq!(v["code"], "hidden_label");
+            assert!(v["error"].as_str().unwrap().contains("in your own words"));
+            assert_eq!(stored(&state, id).resolution, None);
+            assert_eq!(a(&state).owner_replied_at("s1"), None);
+            // Any other answer goes.
+            let (got, v) = send(&state, "POST", &path, &view, post("Blue")).await;
+            assert_eq!((got, &v["sent_as"]), (StatusCode::OK, &json!("message")));
+        }
+    }
+
+    /// An item cuts a long question: an answer that names it so still finds it.
+    #[tokio::test]
+    async fn an_answer_names_a_question_as_the_item_says_it() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        at_a_dialog(&state, true);
+        let mut p = two_questions();
+        let long = format!("Which color? {}", "x".repeat(20_000));
+        p.question.as_mut().unwrap().questions[0].question = long.clone();
+        let held = item("default", "s1", ItemKind::Held, None, true);
+        let (id, seen) = (insert_for(&state, &held, &p), p.clone());
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(p.clone()),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let of = format!("/fleet/v1/assistant/items/{id}");
+        let snap = state.snapshot();
+        let short = asked_of(&snap.sessions[0], &seen, StallKind::Question);
+        let short = short.unwrap().dialog[0].question.clone();
+        assert!(short.len() < long.len(), "it is shortened");
+        let body = json!({"answers": [{"question": short, "picked": ["Red"]}]});
+        let (status, v) = send(&state, "POST", &format!("{of}/answer"), &view, Some(body)).await;
+        assert_eq!(
+            (status, &v["sent_as"]),
+            (StatusCode::OK, &json!("answers")),
+            "{v}"
+        );
+        let sent = f.commands().into_iter().find_map(|c| match c {
+            Command::Answer { answers, .. } => Some(answers[0].question.clone()),
+            _ => None,
+        });
+        assert_eq!(sent, Some(long));
     }
 
     /// Answers by question to a question in the session's text: one message.

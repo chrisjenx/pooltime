@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -72,6 +72,8 @@ pub struct Hello {
 
 /// A hook that waits beside a dialog.
 struct Held {
+    /// Which hook: a dialog may get a second one, which then has it.
+    hook: u64,
     /// As the fleet names the session.
     session: String,
     /// The dialog's questions as the tool was called with, and as a view is shown them.
@@ -88,6 +90,7 @@ type Taken = (Given, oneshot::Sender<()>);
 #[derive(Default)]
 pub struct Dialogs {
     held: Mutex<HashMap<String, Held>>,
+    hooks: AtomicU64,
     listening: AtomicBool,
 }
 
@@ -117,17 +120,21 @@ impl Dialogs {
         }
     }
 
-    /// Answer the dialog `id`, whose session has its transcript at `transcript`: to the hook that
+    /// Answer the dialog `id` of `session`, which has its transcript at `transcript`: to the hook that
     /// waits beside it, once it is made sure that this dialog is the open one. Says so when it was
     /// answered in the session first, also while the answer was on its way.
     pub async fn answer(
         &self,
+        session: &str,
         transcript: &Path,
         id: &str,
         answers: &[DialogAnswer],
         images: &[PastedImage],
         image_dir: &Path,
     ) -> CommandResult {
+        if let Err(e) = crate::fleet::claude::lock::refuse_reply_if_stopped(&[session]) {
+            return CommandResult::err(e.to_string());
+        }
         let rows = read(transcript).await;
         let Some(rows) = rows else {
             return CommandResult::err(NO_HOOK);
@@ -309,9 +316,11 @@ async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
     let (give, mut taken) = oneshot::channel();
     let shown = peek::questions(&serde_json::json!({"questions": raw}));
     let dialogs = profiles.dialogs().clone();
+    let hook = dialogs.hooks.fetch_add(1, Ordering::Relaxed);
     dialogs.held().insert(
         id.clone(),
         Held {
+            hook,
             session: session.clone(),
             raw,
             shown,
@@ -321,6 +330,7 @@ async fn serve(conn: UnixStream, profiles: &ProfileSet, changed: &Notify) {
     let _held = Release {
         dialogs: &dialogs,
         id: &id,
+        hook,
         changed,
     };
     changed.notify_one();
@@ -353,12 +363,17 @@ async fn hand(write: &mut OwnedWriteHalf, given: &Given) -> anyhow::Result<()> {
 struct Release<'a> {
     dialogs: &'a Dialogs,
     id: &'a str,
+    hook: u64,
     changed: &'a Notify,
 }
 
 impl Drop for Release<'_> {
     fn drop(&mut self) {
-        self.dialogs.held().remove(self.id);
+        let mut held = self.dialogs.held();
+        if held.get(self.id).is_some_and(|h| h.hook == self.hook) {
+            held.remove(self.id);
+        }
+        drop(held);
         self.changed.notify_one();
     }
 }
@@ -379,7 +394,8 @@ struct Asks {
 
 impl Asks {
     /// Blocking. `None` for another tool or event, a session of a profile this agent doesn't serve,
-    /// one no job runs (only those are in the fleet), and questions that can't be told apart.
+    /// one no job runs (only those are in the fleet), and questions or options that can't be told
+    /// apart as a view is shown them.
     fn of(hook: &Value, dirs: Vec<PathBuf>) -> Option<Asks> {
         let text = |k: &str| hook.get(k).and_then(Value::as_str);
         if text("tool_name") != Some(dialog::TOOL) || text("hook_event_name") != Some(dialog::EVENT)
@@ -396,7 +412,8 @@ impl Asks {
         let session = peek::canonical_session(&dir, text("session_id")?)?;
         let shown = peek::questions(&serde_json::json!({"questions": raw}));
         let apart = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
-        (apart && dialog::distinct(&shown)).then_some(Asks {
+        let apart = apart && dialog::distinct(&shown) && dialog::options_apart(&raw, &shown);
+        apart.then_some(Asks {
             session,
             transcript,
             raw,
@@ -543,9 +560,13 @@ mod tests {
         }
 
         fn opens(&self, id: &str) {
+            self.asks(id, questions());
+        }
+
+        fn asks(&self, id: &str, questions: Value) {
             self.row(json!({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": id, "name": "AskUserQuestion",
-                 "input": {"questions": questions()}}]}}));
+                 "input": {"questions": questions}}]}}));
         }
 
         fn answered(&self, id: &str, answers: Value) {
@@ -587,7 +608,7 @@ mod tests {
 
         async fn answer(&self, id: &str, answers: &[DialogAnswer]) -> CommandResult {
             let d = self.profiles.dialogs();
-            d.answer(&self.transcript, id, answers, &[], &self.images)
+            d.answer(SID, &self.transcript, id, answers, &[], &self.images)
                 .await
         }
     }
@@ -708,6 +729,11 @@ mod tests {
         std::fs::copy(&rig.transcript, &elsewhere).unwrap();
         let mut twice = questions();
         twice[1]["question"] = twice[0]["question"].clone();
+        // Tokens a view doesn't show: it has the same option twice.
+        let mut alike = questions();
+        alike[0]["options"] =
+            json!([{"label": "Use xoxb-FAKE-0000-abc"}, {"label": "Use xoxb-FAKE-0000-xyz"}]);
+        rig.asks("t2", alike.clone());
         for (at, v) in [
             ("/session_id", json!("bbbbbbbb-0000-4000-8000-000000000002")),
             ("/transcript_path", json!(elsewhere)),
@@ -715,12 +741,82 @@ mod tests {
             ("/hook_event_name", json!("PreToolUse")),
             ("/tool_input", json!({})),
             ("/tool_input/questions", twice),
+            ("/tool_input/questions", alike),
         ] {
             let mut input = rig.input();
             *input.pointer_mut(at).unwrap() = v;
             assert_eq!(heard(rig.hook(&input).await).await, "", "{at}");
         }
         assert_eq!(rig.marked(), None);
+    }
+
+    /// Nothing is shown for a hook until exactly one open dialog is its own.
+    #[tokio::test]
+    async fn a_hook_waits_for_its_own_dialog_and_no_other() {
+        let rig = Rig::new(true).await;
+        let mut other = questions();
+        other[0]["question"] = json!("Which size?");
+        rig.asks("t0", other);
+        let _c = rig.hook(&rig.input()).await;
+        // Many looks long.
+        tokio::time::sleep(LOOK * 15).await;
+        assert_eq!(rig.marked(), None, "another dialog");
+        rig.opens("t1");
+        until(|| rig.marked().is_some()).await;
+        assert_eq!(rig.marked().as_deref(), Some("t1"));
+
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        rig.opens("t2");
+        let _c = rig.hook(&rig.input()).await;
+        tokio::time::sleep(LOOK * 15).await;
+        assert_eq!(rig.marked(), None, "one of two");
+        rig.answered("t1", json!({"Which color?": "Blue"}));
+        until(|| rig.marked().is_some()).await;
+        assert_eq!(rig.marked().as_deref(), Some("t2"));
+    }
+
+    /// The plugin is there twice, say: the later hook has the dialog, and the earlier one's end
+    /// takes nothing from it.
+    #[tokio::test]
+    async fn a_second_hook_for_a_dialog_stays_when_the_first_ends() {
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let first = rig.waiting("t1").await;
+        let second = rig.hook(&rig.input()).await;
+        assert_eq!(heard(first).await, "");
+        until(|| rig.marked().as_deref() == Some("t1")).await;
+        let red = color("Red");
+        let session = async {
+            assert_ne!(heard(second).await, "");
+            rig.answered("t1", json!({"Which color?": "Red"}));
+        };
+        let (r, ()) = tokio::join!(rig.answer("t1", &red), session);
+        assert!(r.ok, "{r:?}");
+    }
+
+    /// It runs on another machine next, without its dialog.
+    #[tokio::test]
+    async fn a_session_a_move_stopped_takes_no_answer() {
+        use crate::fleet::claude::lock;
+        let rig = Rig::new(true).await;
+        rig.opens("t1");
+        let c = rig.waiting("t1").await;
+        let (sid, red) = ("dialogs-test-moving", color("Red"));
+        lock::set_moving(sid, "mini-1");
+        lock::set_move_stopped(sid);
+        let d = rig.profiles.dialogs();
+        let answer = d.answer(sid, &rig.transcript, "t1", &red, &[], &rig.images);
+        let r = answer.await;
+        lock::clear_moving(sid);
+        assert!(!r.ok);
+        assert!(r.error.unwrap().contains("while it moves to mini-1"));
+        assert_eq!(
+            rig.marked().as_deref(),
+            Some("t1"),
+            "nothing was handed over"
+        );
+        drop(c);
     }
 
     #[tokio::test]

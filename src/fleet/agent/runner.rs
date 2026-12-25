@@ -4038,12 +4038,11 @@ async fn handle(
             answers,
             images,
         } => {
-            // Not once a move stopped it: it runs elsewhere next, without its dialog.
-            crate::fleet::claude::lock::refuse_reply_if_stopped(&[session_id])?;
             let path = cli.transcript_file(session_id, None).await?;
             let dir = super::images::dir();
             let hooks = profiles.dialogs();
-            let r = hooks.answer(&path, dialog, answers, images, &dir).await;
+            let answer = hooks.answer(session_id, &path, dialog, answers, images, &dir);
+            let r = answer.await;
             tracing::info!(
                 session = %session_id,
                 outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
