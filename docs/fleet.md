@@ -2643,7 +2643,7 @@ there before anything was read:
   itself, and names no other project beside it ("infra #36" is nobody's). An issue of another tracker
   that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens at the address that the
   session's messages or dialogs gave, or that you typed (not what you quote). Where two of those are of different workspaces
-  (`https://linear.app/<workspace>/issue/`, `https://<site>.atlassian.net/browse/`) both are there, the session's first, each a `maybe`, and
+  (`https://linear.app/<workspace>/issue/`, `https://<host>/browse/`) both are there as far as there is room, the session's first, each a `maybe`, and
   the row says whose each is (`ABC-1710 (linear.app/acme)`). No address is ever guessed or replaced: without one an issue is only named,
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
@@ -2660,7 +2660,7 @@ there before anything was read:
   says that the match is weak: only the kind fits and the question doesn't name it, one word of several
   fits, it is more than an hour old, or there are fewer than the question counts. Where nothing sure is found, what the
   question and its message link to is a `maybe` too, whatever it is called; the `ask` for the `link` is then offered,
-  not suggested. What was found in an earlier message a one has `at`, when
+  not suggested. What was found in an earlier message, or made before, has `at`, when
   it was written (Unix ms), and `from: "made"` for a file: one that `Write` or `Edit` wrote or a command's
   output names (`-o`, `>`, the target of `cp` and `mv`) and that is newer than that command, never one that
   was only read. A folder a message names stands for its `index.html`, or for the files in it. The judge
