@@ -710,6 +710,7 @@ async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession,
         session_id: session_id.to_string(),
         tools: None,
         shown: true,
+        salt: None,
     };
     match state
         .call_quietly(&s.machine, command, state.settings.command_wait)
@@ -4412,7 +4413,12 @@ mod tests {
             ),
         ] {
             let lines = crate::fleet::grounds::line_keys(text);
-            let typed = || a(&state).store().was_typed(sid, later, &lines).unwrap();
+            let typed = || {
+                a(&state)
+                    .store()
+                    .was_typed(sid, later, &lines, None)
+                    .unwrap()
+            };
             assert!(typed());
             let body = json!({"text": text, "force": true});
             let (status, v) = send(&state, "POST", &path, &view, Some(body)).await;
@@ -4430,7 +4436,8 @@ mod tests {
         let lines = crate::fleet::grounds::line_keys("Use region D now.");
         let typed = || {
             let st = a(&state).store();
-            st.was_typed("s9", now_ms() + 60 * 60_000, &lines).unwrap()
+            st.was_typed("s9", now_ms() + 60 * 60_000, &lines, None)
+                .unwrap()
         };
         assert!(typed());
         // Whether or not a machine takes it.
@@ -5844,7 +5851,10 @@ mod tests {
             for line in ["mango, ripe", "not too bright", "Red"] {
                 let keys = crate::fleet::grounds::line_keys(line);
                 assert!(
-                    !a(&state).store().was_typed("s1", later, &keys).unwrap(),
+                    !a(&state)
+                        .store()
+                        .was_typed("s1", later, &keys, None)
+                        .unwrap(),
                     "{line}"
                 );
             }

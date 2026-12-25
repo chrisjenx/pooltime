@@ -546,15 +546,9 @@ impl App {
             out.push(Line::from(row));
         }
         if b.todo.is_empty() {
-            let text = match b.todo_unread.is_empty() {
-                true => "It didn't say what to change, and I found no list of it.".to_owned(),
-                false => {
-                    let names = b.todo_unread.join(", ").replace("issue ", "");
-                    format!("I couldn't read {names}: the steps may stand there.")
-                }
-            };
+            let text = "I found no steps.";
             let style = Style::new();
-            out.wrapped(blank(), blank(), &text, linker, text_w, None, style);
+            out.wrapped(blank(), blank(), text, linker, text_w, None, style);
             return;
         }
         // Names and values in two columns, where the names are short.

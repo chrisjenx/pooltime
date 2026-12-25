@@ -244,7 +244,7 @@ fn the_pointer_starts_where_the_owner_would_have_it() {
             7,
             Some(4),
             &[4],
-            "✦ I'd say · Nobody can do this from what it wrote.",
+            "✦ I'd say · I found no steps for this.",
         ),
     ];
     for (id, at, marked, why) in cases {
@@ -922,13 +922,10 @@ fn a_long_job_scrolls_on_its_tab() {
 fn a_job_without_steps_says_so() {
     let a = sample(7);
     row(&a, "Your job   Update the store's data form");
-    row(&a, "It didn't say what to change");
+    row(&a, "I found no steps");
     let mut v = samples("needs_you", &[7]);
-    v[0]["brief"]["todo_unread"] = json!(["issue #52"]);
     v[0]["brief"].as_object_mut().unwrap().remove("job_what");
-    let a = page_of(v);
-    row(&a, "Your job   Store data form");
-    row(&a, "I couldn't read #52: the steps may stand there.");
+    row(&page_of(v), "Your job   Store data form");
 }
 
 /// A step is the source's own sentence where it has no value of its own.

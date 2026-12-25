@@ -385,8 +385,9 @@ pub struct OwnerWords {
     pub text: String,
     /// When (Unix milliseconds).
     pub at: u64,
-    /// Each line of all of it that says something, as a short hash: whether it is a message that
-    /// was sent there is told by these. Empty from an older agent.
+    /// Each line of all of it that says something, as a short hash under the salt the server asked
+    /// with: whether it is a message that was sent there is told by these. Empty where nobody asked
+    /// for them, so a view never has any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
 }

@@ -131,9 +131,9 @@ fn lists(message: &str) -> Vec<Vec<String>> {
     all
 }
 
-/// Whether `label` is what `item` of a list says, whole: all of it, or up to where it goes on
-/// about that ("the last five searches: kept").
-fn names_item(item: &str, label: &str) -> bool {
+/// Whether the option `label` is what `item` of a list says, whole: "Delete the rows (in the copy)"
+/// is another thing than "Delete the rows". It may go on in what is said of the option (`told`).
+fn names_item(item: &str, label: &str, told: Option<&str>) -> bool {
     let (item, label) = (flat(item), flat(label));
     let label = label.trim_start_matches("- ");
     let bare = |t| marked(t).map_or(t, |(_, rest)| rest);
@@ -141,25 +141,41 @@ fn names_item(item: &str, label: &str) -> bool {
         Some(_) => item.as_str(),
         None => bare(&item),
     };
-    let item = item.trim_end_matches([',', ';']);
     let Some(rest) = item.strip_prefix(label).filter(|_| !label.is_empty()) else {
         return false;
     };
-    let ends = rest.starts_with(['.', ':', ';', '!', '?']) || rest.is_empty();
-    let on = [" (", " - ", " \u{2013} ", " \u{2014} "];
-    // "Delete the rows (only in the copy)" is another thing than "Delete the rows".
-    const CHANGES: &[&str] = &[
-        "but", "only", "except", "unless", "if", "when", "once", "after", "before", "until",
-        "without", "not", "or", "and", "then", "provided", "as long",
+    let between = !rest.starts_with(char::is_alphanumeric);
+    let mark = |c: char| !c.is_alphanumeric();
+    let rest = rest.trim_matches(mark).to_lowercase();
+    let told = flat(told.unwrap_or_default()).to_lowercase();
+    between && (rest.is_empty() || told.contains(&rest))
+}
+
+/// Whether `a` and `b`, the judge's words for the job of one question, are one job told in two ways:
+/// "Set the data form", "Fill in the store's data form". In doubt they are two.
+pub fn one_job(a: &str, b: &str) -> bool {
+    /// What is done to a thing to have it filled in, and words that say nothing of which it is.
+    const SAY_NOTHING: &[&str] = &[
+        "set", "fill", "update", "complete", "change", "edit", "enter", "put", "finish", "do",
+        "in", "out", "up", "on", "to", "of", "for", "at", "the", "a", "an", "this", "that",
+        "these", "those", "your", "my", "its", "it", "and", "with", "value", "values", "now",
+        "please", "all",
     ];
-    let next = rest
-        .trim_start_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase();
-    let word = |w: &&str| {
-        let after = next.strip_prefix(*w).map(|r| r.chars().next());
-        after.is_some_and(|c| c.is_none_or(|c| !c.is_alphanumeric()))
+    // Which words are left, and whose the thing is.
+    let main = |t: &str| {
+        let words = guess::words_at(t).into_iter().map(|(_, w)| w);
+        let (whose, words): (Vec<String>, Vec<String>) = words.partition(|w| w.ends_with("'s"));
+        let left = words
+            .into_iter()
+            .filter(|w| !SAY_NOTHING.contains(&w.as_str()));
+        let one = |w: String| w.strip_suffix('s').map(str::to_owned).unwrap_or(w);
+        let mut left: Vec<String> = left.map(one).collect();
+        left.sort();
+        left.dedup();
+        (whose, left)
     };
-    (ends || on.iter().any(|m| rest.starts_with(m))) && !CHANGES.iter().any(word)
+    let ((whose_a, a), (whose_b, b)) = (main(a), main(b));
+    !a.is_empty() && a == b && (whose_a == whose_b || whose_a.is_empty() || whose_b.is_empty())
 }
 
 /// Whether `message` has the sentence `text`, whole and word for word: not as a part of one that
@@ -214,7 +230,8 @@ pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion
     let listed = |options: &[DialogOption]| {
         let is = |l: &&Vec<String>| {
             let mut both = l.iter().zip(options);
-            l.len() == options.len() && both.all(|(i, o)| names_item(i, &o.label))
+            l.len() == options.len()
+                && both.all(|(i, o)| names_item(i, &o.label, o.description.as_deref()))
         };
         !options.is_empty() && lists.iter().any(|l| is(&l))
     };
@@ -589,6 +606,27 @@ pub fn agree(b: &mut ItemBrief) {
     }
 }
 
+/// The session opened a dialog of its own (`b.dialog`) about what it asked in its text: what older
+/// views read suggests nothing that was only picked there.
+pub fn reopened(b: &mut ItemBrief) {
+    agree(b);
+    let picked = match b.dialog.as_slice() {
+        [q] if !q.multi_select => q.pick.first().and_then(|n| q.options.get(*n)),
+        _ => None,
+    };
+    let picked = picked.map(|o| guess::plain(&o.label));
+    if matches!(
+        b.recommend_action.as_deref(),
+        Some("reply" | ItemBrief::GUESS)
+    ) {
+        if picked.is_none() {
+            b.recommend_action = Some("none".into());
+            (b.recommend_basis, b.recommend_why) = (None, None);
+        }
+        b.recommend_reply = picked;
+    }
+}
+
 /// The judge's answer `v` as [`JudgeVerdict`] reads it: what a pick rests on, in its own word, is
 /// not what a view is told ([`DialogQuestion::rests`]).
 pub fn from_judge(v: &mut serde_json::Value) {
@@ -693,8 +731,9 @@ pub fn say(dialog: &mut [DialogQuestion], reply: &str, basis: PickBasis) {
 }
 
 /// The option that has the session asked for what a job's steps are, on the question that asks
-/// whether it is done. It is the assistant's pick: nobody can do what isn't said.
-pub fn add_ask(dialog: &mut [DialogQuestion]) {
+/// whether it is done. `pick`: nobody knows of a place that may have them, so it is the assistant's
+/// pick, too.
+pub fn add_ask(dialog: &mut [DialogQuestion], pick: bool) {
     let done = |q: &DialogQuestion| q.options.iter().any(|o| o.means == Some(OptionMeans::Done));
     let at = dialog.iter().position(done);
     let q = at.and_then(|n| dialog.get_mut(n));
@@ -706,9 +745,11 @@ pub fn add_ask(dialog: &mut [DialogQuestion]) {
         description: Some("I send that; this stays here until it answers.".into()),
         means: Some(OptionMeans::Ask),
     });
-    q.pick = vec![q.options.len() - 1];
-    q.basis = None;
-    q.why = Some("Nobody can do this from what it wrote.".into());
+    if pick {
+        q.pick = vec![q.options.len() - 1];
+        q.basis = None;
+        q.why = Some("I found no steps for this.".into());
+    }
 }
 
 /// Whether `message` says `fact` already: four of five of its words, in their order and close
@@ -931,6 +972,60 @@ mod tests {
     }
 
     #[test]
+    fn a_job_is_known_by_its_main_words() {
+        let form = "Set the data form";
+        for same in [
+            "Fill in the data form",
+            "Update the store's data form",
+            "Set the data forms",
+        ] {
+            assert!(one_job(form, same), "{same}");
+        }
+        for (a, b) in [
+            (form, "Submit the data form"),
+            (form, "Fill in the other data form"),
+            (form, "Set Retention in the data form"),
+            (form, "Set the form"),
+            ("Update the store's form", "Update the shop's form"),
+            ("Set it", "Update it"),
+        ] {
+            assert!(!one_job(a, b), "{a}, {b}");
+        }
+    }
+
+    /// Neither a guess nor a past answer goes for a word that is only the topic, and nothing untrue
+    /// is said of why.
+    #[test]
+    fn a_topic_bars_no_pick() {
+        for (question, does) in [
+            ("What colour for the price?", ""),
+            (
+                "Where does it say so?",
+                "Shows an error message under the field",
+            ),
+        ] {
+            for rests in ["guess", "precedent"] {
+                let mut q = q(question, &["Red", "Green"], &[1], rests);
+                q.options[1].description = Some(does.into());
+                let had = q.why.clone();
+                let q = left(
+                    q,
+                    About {
+                        cited: rests != "guess",
+                        ..FINE
+                    },
+                );
+                assert_eq!(
+                    (q.pick.as_slice(), q.lasting),
+                    (&[1][..], false),
+                    "{question} {rests}"
+                );
+                assert_eq!(q.why, had);
+            }
+        }
+    }
+
+    #[test]
     fn several_questions_of_what_cant_be_undone_all_last_unless_one_is_named() {
         let colour = |n: &str| q(&format!("Which {n}?"), &["Red", "Green"], &[1], "guess");
         let once = About {
@@ -980,7 +1075,7 @@ mod tests {
             of_text(vec![q], message).remove(0).whose
         };
         use Whose::*;
-        let regions = "Where should it run?\n\nA) Region A: cheap\nB) **Region B** (far)\n\
+        let regions = "Where should it run?\n\nA) Region A.\nB) **Region B**\n\
                        C) don't delete the rows";
         let asks = "Where should it run?";
         for (labels, whose) in [
@@ -1006,47 +1101,32 @@ mod tests {
         let line = "Shall it be A) red, B) green or C) none?";
         assert_eq!(of(line, line, &["A) red", "B) green", "C) none"]), ItsList);
         assert_eq!(of(line, line, &["A) red", "C) none"]), MyOptions);
-        // One that goes on with what changes it is not that item.
-        let asks = "What about the rows?";
-        for (items, labels, whose) in [
+        // One that goes on is not that item, however it does, unless the option says the rest.
+        for (item, label) in [
+            ("Delete the rows, but only in the copy", "Delete the rows"),
+            ("Delete the rows (only in the copy)", "Delete the rows"),
+            ("Delete the rows (in the copy)", "Delete the rows"),
             (
-                ["Delete the rows, but only in the copy", "Wait"],
-                ["Delete the rows", "Wait"],
-                MyOptions,
+                "Delete the rows \u{2014} just the copy's",
+                "Delete the rows",
             ),
-            (
-                ["Delete the rows (only in the copy)", "Wait"],
-                ["Delete the rows", "Wait"],
-                MyOptions,
-            ),
-            (
-                ["Delete the rows. But ask first", "Wait"],
-                ["Delete the rows", "Wait"],
-                MyOptions,
-            ),
-            (
-                ["keep it or delete it", "Wait"],
-                ["keep it", "Wait"],
-                MyOptions,
-            ),
-            (
-                ["Delete the rows, unless they are used", "Wait"],
-                ["Delete the rows", "Wait"],
-                MyOptions,
-            ),
-            (
-                ["Keep the rows: they are used", "Wait"],
-                ["Keep the rows", "Wait"],
-                ItsList,
-            ),
-            (
-                ["Keep the rows (as now)", "Wait,"],
-                ["Keep the rows", "Wait"],
-                ItsList,
-            ),
+            ("Delete the rows - just the copy's", "Delete the rows"),
+            ("Delete the rows: never", "Delete the rows"),
+            ("Delete the rows. But ask first", "Delete the rows"),
+            ("keep it or delete it", "keep it"),
         ] {
-            let message = format!("{asks}\n\n- {}\n- {}", items[0], items[1]);
-            assert_eq!(of(&message, asks, &labels), whose, "{items:?}");
+            let asks = "What about the rows?";
+            let message = format!("{asks}\n\n- {item}\n- Wait,");
+            assert_eq!(of(&message, asks, &[label, "Wait"]), MyOptions, "{item}");
+            let mut q = q(asks, &[label, "Wait"], &[], "");
+            q.whose = ItsList;
+            let rest = item.strip_prefix(label).unwrap();
+            q.options[0].description = Some(rest.trim_start_matches([',', ':', '.', ' ']).into());
+            assert_eq!(
+                of_text(vec![q], &message).remove(0).whose,
+                ItsList,
+                "{item}"
+            );
         }
         // A question is a whole sentence, not the end of another.
         let not = "I don't delete the rows. Shall I go on? Tell me: is it fine?";
@@ -1134,7 +1214,7 @@ mod tests {
         // Nothing says how: asking it is the pick.
         let mut all = [q("Where does the form stand?", &labels, &[], "")];
         screen(&mut all, &of);
-        add_ask(&mut all);
+        add_ask(&mut all, true);
         assert_eq!(all[0].options.len(), 4);
         let asks = &all[0].options[3];
         assert_eq!(
@@ -1142,24 +1222,31 @@ mod tests {
             (&[3][..], Some(OptionMeans::Ask))
         );
         assert_eq!(all[0].basis, None);
+        // Where they may stand somewhere it is one way, and no pick.
+        let mut other = [q("Where does the form stand?", &labels, &[], "")];
+        screen(&mut other, &of);
+        let why = other[0].why.clone();
+        add_ask(&mut other, false);
+        assert_eq!((other[0].options.len(), other[0].pick.len()), (4, 0));
+        assert_eq!(other[0].why, why);
         // Only on the question where an answer says that it is done.
         let colour = || left(q("Which colour?", &["Red", "Green"], &[1], "rule"), FINE);
         let mut all = [colour(), all[0].clone()];
         all[1].options.truncate(3);
-        add_ask(&mut all);
+        add_ask(&mut all, true);
         assert_eq!(
             (all[0].pick.as_slice(), all[1].pick.as_slice()),
             (&[1][..], &[3][..])
         );
         assert_eq!((all[0].options.len(), all[1].options.len()), (2, 4));
         let mut none = [colour(), colour()];
-        add_ask(&mut none);
+        add_ask(&mut none, true);
         assert_eq!(none, [colour(), colour()]);
     }
 
     #[test]
     fn only_words_that_stand_there_are_the_sessions() {
-        let message = "The empty page can open with:\n\n- **A)** the last five searches: kept\n\
+        let message = "The empty page can open with:\n\n- **A)** the last five searches\n\
                        - B) the best sellers\n\nWhich of these should it open with?";
         let list = ["A) the last five searches", "B) the best sellers"];
         let of = |question: &str, labels: &[&str], whose| {

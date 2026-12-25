@@ -1392,6 +1392,7 @@ async fn peek(state: &FleetState, job: &Job) -> Option<Peek> {
         session_id: job.sid().to_string(),
         tools: None,
         shown: true,
+        salt: None,
     };
     match state
         .call_quietly(job.machine(), command, state.settings.command_wait)
@@ -1428,10 +1429,17 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
     if !matches!(level, Ok(l) if l != Level::Off) {
         return;
     }
+    // Made for this one question, and kept nowhere.
+    let salt = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
     let command = Command::Peek {
         session_id: item.session_id.clone(),
         tools: None,
         shown: false,
+        salt: Some(salt.clone()),
     };
     let wait = state.settings.command_wait;
     let Ok(r) = state.call_quietly(&s.machine, command, wait).await else {
@@ -1451,11 +1459,16 @@ async fn answered_there(state: Arc<FleetState>, a: Arc<Assistant>, id: i64) {
     // Of all it says, not of what is shown of it. An older agent tells that only where it is short.
     let lines = match said.lines.is_empty() {
         true if said.text.ends_with('\u{2026}') => return,
-        true => crate::fleet::grounds::line_keys(&said.text),
+        true => {
+            let keys = crate::fleet::grounds::line_keys(&said.text);
+            crate::fleet::grounds::salted(&keys, &salt)
+        }
         false => said.lines,
     };
     let a2 = a.clone();
-    let typed = tokio::task::spawn_blocking(move || a2.typed_there(&sid, at, &lines)).await;
+    let typed = move || a2.typed_there(&sid, at, &lines, Some(&salt));
+    let typed = tokio::task::spawn_blocking(typed);
+    let typed = typed.await;
     if !matches!(typed, Ok(Ok(true))) {
         return;
     }
@@ -3443,8 +3456,8 @@ impl Recorder<'_> {
     }
 
     /// The jobs the owner put off that `item` asks of again: this session's, with the same thing to
-    /// do, or the same question where one of them doesn't say what that is ("Is it done?" fits any
-    /// job). Any other stays put off: one that is listed twice can be taken off, a lost one is gone.
+    /// do, or the same question about it in other words, or the same question in the same message where
+    /// one of them doesn't say what that is ("Is it done?" fits any job). Any other stays put off: one that is listed twice can be taken off, a lost one is gone.
     async fn asked_anew(&self, item: &Item) -> Vec<i64> {
         if item.brief.as_ref().is_none_or(|b| b.job != Some(true)) {
             return Vec::new();
@@ -3457,13 +3470,20 @@ impl Recorder<'_> {
             !words(a).is_empty() && words(a) == words(b)
         };
         let what = |i: &Item| i.brief.as_ref().and_then(|b| b.job_what.clone());
+        let message = |i: &Item| i.asked.as_ref().map(|a| a.text.clone());
         let jobs = db(self.a, move |st| st.jobs()).await.unwrap_or_default();
         jobs.into_iter()
             .filter(|old| old.session_id == item.session_id)
             .map(|old| self.a.with_text(old))
-            .filter(|old| match (what(old), what(item)) {
-                (Some(a), Some(b)) => same(&Some(a), &Some(b)),
-                _ => same(&old.question, &item.question),
+            .filter(|old| {
+                let asks = same(&old.question, &item.question);
+                match (what(old), what(item)) {
+                    (Some(a), Some(b)) => {
+                        let one = asks && decision::one_job(&a, &b);
+                        one || same(&Some(a), &Some(b))
+                    }
+                    _ => asks && same(&message(old), &message(item)),
+                }
             })
             .map(|old| old.id)
             .collect()
@@ -3513,7 +3533,7 @@ impl Recorder<'_> {
         let brief = whole.brief.map(|mut b| {
             b.parts = dialog_parts(peek, stall);
             b.dialog = dialogs::opened(asked_of(s, peek, stall).as_ref(), &b.dialog);
-            decision::agree(&mut b);
+            decision::reopened(&mut b);
             b
         });
         // Were it left unanswered, the question in the text would be listed again. An older agent
@@ -3873,13 +3893,15 @@ impl Recorder<'_> {
         let blind = first.is_some()
             && matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
             && first.is_some_and(|l| looks::owes(&looks, l, !s.info.prs.is_empty()));
-        // The same for something to do, where it is known that nothing says the steps of it.
+        // The same for something to do without its steps.
         let unsaid = matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
-            && (d.brief.as_ref()).is_some_and(|b| b.job == Some(true) && b.todo_none);
+            && (d.brief.as_ref()).is_some_and(|b| b.job == Some(true) && b.todo.is_empty());
         let steps = d.brief.iter().flat_map(|b| &b.todo);
-        let more = d.brief.iter().flat_map(|b| &b.todo_more);
         let from = steps.map(|s| (&s.from, &s.link));
-        for (from, link) in from.chain(more.map(|m| (&m.from, &m.link))) {
+        let passages = d.brief.iter().flat_map(|b| &b.passages);
+        let from = from.chain(passages.map(|p| (&p.from, &p.link)));
+        let also = d.brief.iter().flat_map(|b| &b.also);
+        for (from, link) in from.chain(also.map(|a| (&a.label, &a.link))) {
             let link = link.as_deref().unwrap_or_default();
             if !link.is_empty() && !looks.iter().any(|l| l.target == link) {
                 looks.push(Look::new(from.clone(), link.to_owned()));
@@ -3916,7 +3938,8 @@ impl Recorder<'_> {
         }
         let offered = ask.as_ref().is_some_and(|a| a.state == AskState::Offered);
         if let Some(b) = d.brief.as_mut().filter(|_| unsaid && offered) {
-            decision::add_ask(&mut b.dialog);
+            let pick = !b.steps_elsewhere();
+            decision::add_ask(&mut b.dialog, pick);
         }
         let item = Item {
             id: 0,
@@ -5414,12 +5437,12 @@ mod tests {
         );
     }
 
-    /// It is known that nothing says the steps of a job: the option that has the session asked is offered where that
+    /// No steps of a job were found: the option that has the session asked is offered where that
     /// can go, which is through the hook where a dialog is open.
     #[tokio::test]
     async fn a_job_without_steps_offers_to_ask_first() {
         const LABELS: [&str; 2] = ["Done, it is set", "Later"];
-        for (hook, known) in [(true, true), (false, true), (true, false)] {
+        for (hook, nowhere) in [(true, true), (false, true), (true, false)] {
             let mut t = Asking::new(Level::Safe);
             let mut s = blocked("s1", "default", "o/shop", "answer: Is the form set?");
             s.dialog_hook = hook.then(|| "t".into());
@@ -5434,7 +5457,12 @@ mod tests {
             let mut v = verdict(Verdict::Hold, Confidence::High, None);
             v.ask_type = AskType::Physical;
             v.brief.job = Some(true);
-            v.brief.todo_none = known;
+            if !nowhere {
+                v.brief.also = vec![crate::fleet::proto::TodoAlso {
+                    label: "#163".into(),
+                    ..Default::default()
+                }];
+            }
             v.brief.job_what = Some("Set the form".into());
             v.brief.dialog = vec![decides("Is the form set?", &LABELS, 0, "guess")];
             t.desk.lock().unwrap().verdict = v;
@@ -5446,15 +5474,16 @@ mod tests {
             } else {
                 AskState::Barred
             };
-            // Not where they were only not found: nor is "Done" a guess there.
-            assert_eq!(ask, known.then_some(want), "{hook}");
+            assert_eq!(ask, Some(want), "{hook}");
             let q = &item.brief.unwrap().dialog[0];
             let means: Vec<_> = q.options.iter().map(|o| o.means).collect();
             use crate::fleet::proto::OptionMeans::{Ask, Done, Later};
-            match hook && known {
+            match hook {
                 true => {
                     assert_eq!(means, [Some(Done), Some(Later), Some(Ask)]);
-                    assert_eq!((q.pick.as_slice(), q.basis), (&[2][..], None));
+                    // The pick only where they stand nowhere else. "Done" is no guess either way.
+                    let pick = if nowhere { &[2][..] } else { &[] };
+                    assert_eq!((q.pick.as_slice(), q.basis), (pick, None));
                 }
                 false => {
                     assert_eq!(means, [Some(Done), Some(Later)]);
@@ -5510,6 +5539,9 @@ mod tests {
         for (said, tells, sent, late) in [
             (&short, true, false, 0),
             (&short, false, false, 0),
+            // Cut, by one that doesn't tell the rest: it may be the assistant's own.
+            (&long, false, true, 0),
+            (&long, false, false, 0),
             // The assistant's own reply shows there as the owner's.
             (&short, true, true, 0),
             // Long ones by all they say, not by what is shown of them.
@@ -5522,7 +5554,10 @@ mod tests {
             let row = serde_json::json!({"type": "user", "origin": {"kind": "human"},
                 "timestamp": "2026-12-01T10:00:00Z", "message": {"content": said}});
             let words = crate::fleet::claude::peek::parse(&row.to_string(), 1).owner_said;
-            let words = words.unwrap();
+            let mut words = words.unwrap();
+            if !tells {
+                words.lines.clear();
+            }
             let shown = words.text.clone();
             let mut t = Asking::new(Level::Shadow);
             t.run().await;
@@ -5571,6 +5606,11 @@ mod tests {
     #[tokio::test]
     async fn another_job_leaves_the_one_put_off() {
         for (question, what, stays) in [
+            // The same in the judge's other words.
+            ("Is the form set?", Some("Fill in the shop's form"), false),
+            ("Did you set the form?", Some("Fill in the form"), true),
+            // Without a name, in another message.
+            ("Else: is the form set?", None, true),
             // "Is it set?" fits any job: what it is counts.
             ("Is the form set?", Some("Fill the other form in"), true),
             ("Did you set the form?", Some("Set the form"), false),
@@ -5585,7 +5625,13 @@ mod tests {
         ] {
             let mut t = Asking::new(Level::Shadow);
             let ask = |t: &mut Asking, question: &str, what: Option<&str>| {
-                let said = format!("Something is yours to do. {question}");
+                let said = match question.strip_prefix("Else: ") {
+                    Some(q) => format!("The reader waits for you. {q}"),
+                    None => format!("Something is yours to do. {question}"),
+                };
+                let question = question
+                    .strip_prefix("Else: ")
+                    .map_or(question, |_| "Is the form set?");
                 t.shows(the_peek(&[&said]));
                 let mut v = verdict(Verdict::Hold, Confidence::High, None);
                 v.ask_type = AskType::Physical;
@@ -6503,7 +6549,7 @@ mod tests {
         let mut first = owes_a_picture(None);
         first.missing = vec![Missing::Tested];
         first.brief.look_first = Some("the drawings".into());
-        (first.brief.job, first.brief.todo_none) = (Some(true), true);
+        first.brief.job = Some(true);
         let mut second = first.clone();
         second.missing.clear();
         second.reversible = false;
@@ -8736,11 +8782,17 @@ mod tests {
             let fake = fake(&state, "m1", move |c| {
                 let k = dk.lock().unwrap();
                 match c {
-                    Command::Peek { .. } => CommandResult {
-                        ok: true,
-                        peek: Some(k.peek.clone()),
-                        ..CommandResult::default()
-                    },
+                    Command::Peek { salt, .. } => {
+                        let mut peek = k.peek.clone();
+                        if let (Some(said), Some(salt)) = (&mut peek.owner_said, salt) {
+                            said.lines = grounds::salted(&said.lines, salt);
+                        }
+                        CommandResult {
+                            ok: true,
+                            peek: Some(peek),
+                            ..CommandResult::default()
+                        }
+                    }
                     Command::Judge { .. } => judged(k.verdict.clone()),
                     Command::Reply { .. } => k.takes.clone(),
                     _ => ok(),
@@ -10352,7 +10404,7 @@ mod tests {
     /// A job has its steps, each source to open, or the session owes them.
     #[tokio::test]
     async fn a_job_has_its_steps_or_owes_them() {
-        use crate::fleet::proto::{AskType, TodoMore, TodoStep};
+        use crate::fleet::proto::{AskType, TodoAlso, TodoStep};
         let issue = "https://github.com/o/shop/issues/163";
         let step = TodoStep {
             text: "Set Retention to 30 days".into(),
@@ -10361,21 +10413,18 @@ mod tests {
             ..TodoStep::default()
         };
         // `job` as the agent says it; an older one doesn't.
-        // Without steps only what the agent knows not to be said is owed; else it links to where it
-        // may stand.
-        let more = TodoMore {
-            from: "issue #163".into(),
+        // Without steps it can be asked for them, and links to where they may stand.
+        let place = TodoAlso {
+            label: "#163".into(),
             link: Some(issue.into()),
-            maybe: true,
-            ..TodoMore::default()
+            ..TodoAlso::default()
         };
-        for (job, todo, more, none, owes) in [
-            (Some(true), vec![step.clone()], vec![], false, false),
-            (Some(true), vec![], vec![], true, true),
-            (Some(true), vec![], vec![], false, false),
-            (Some(true), vec![], vec![more], false, false),
-            (Some(false), vec![], vec![], true, true),
-            (None, vec![], vec![], false, false),
+        for (job, todo, also, owes) in [
+            (Some(true), vec![step.clone()], vec![], false),
+            (Some(true), vec![], vec![], true),
+            (Some(true), vec![], vec![place], true),
+            (Some(false), vec![], vec![], true),
+            (None, vec![], vec![], false),
         ] {
             for store_text in [true, false] {
                 let d = tempfile::tempdir().unwrap();
@@ -10391,7 +10440,7 @@ mod tests {
                 let mut v = verdict(Verdict::Hold, Confidence::High, None);
                 v.ask_type = AskType::Physical;
                 (v.brief.job, v.brief.todo) = (job, todo.clone());
-                (v.brief.todo_more, v.brief.todo_none) = (more.clone(), none);
+                v.brief.also = also.clone();
                 let p = the_peek(&["Where does the data form stand?"]);
                 let f = fake(&state, "m1", answers_peek(p, judged(v)));
                 let mut sup = Supervisor::new(a(&state).clone());
@@ -10406,7 +10455,7 @@ mod tests {
                 let kept = if store_text { &todo[..] } else { &[] };
                 assert_eq!(item.brief.unwrap_or_default().todo, kept);
                 let opens = item.looks.iter().any(|l| l.target == issue);
-                let links = !todo.is_empty() || !more.is_empty();
+                let links = !todo.is_empty() || !also.is_empty();
                 assert_eq!(opens, links && store_text);
                 let owed = item.ask.map(|a| a.missing);
                 assert_eq!(owed, owes.then(|| vec![Missing::Steps]), "{job:?}");
@@ -12396,6 +12445,12 @@ mod tests {
     async fn a_dialog_that_asks_the_listed_question_takes_its_item() {
         let mut t = Story::new().await;
         t.told.says("Two are drawn. Which layout do you want?");
+        let mut v = hold_it();
+        v.brief.recommend_action = Some("reply".into());
+        v.brief.recommend_reply = Some("Region B".into());
+        v.brief.recommend_basis = Some("rule".into());
+        v.brief.recommend_why = Some("Your rule says B.".into());
+        *t.judge.lock().unwrap() = judged(v);
         t.goes(SessionState::Working, None).await;
         let first = open(&t.state).remove(0);
         assert_eq!(first.suggested_answers, ["Region A", "Region B"]);
@@ -12418,6 +12473,11 @@ mod tests {
         assert_eq!(item.asked.as_ref().unwrap().dialog[0].options.len(), 2);
         assert!(!item.in_text && item.fingerprint != first.fingerprint);
         assert!(stands_in(&t, item.id));
+        // What an older view reads suggests nothing that the dialog doesn't have.
+        assert!(first.brief.unwrap().recommend_reply.is_some());
+        let b = item.brief.unwrap();
+        assert_eq!((b.recommend_reply, b.recommend_basis), (None, None));
+        assert_eq!(b.recommend_action.as_deref(), Some("none"));
     }
 
     /// Turned down, or left until it timed out: that is no answer, and the question in the text is

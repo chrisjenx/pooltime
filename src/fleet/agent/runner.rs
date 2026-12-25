@@ -4255,9 +4255,11 @@ async fn handle(
             session_id,
             tools,
             shown,
+            salt,
         } => {
             let tools = tools.map_or(crate::fleet::claude::peek::DEFAULT_TOOLS, |t| t as usize);
-            let mut peek = cli.peek_with(session_id, tools, *shown).await?;
+            let peek = cli.peek_with(session_id, tools, *shown, salt.as_deref());
+            let mut peek = peek.await?;
             if !peek.shown.is_empty() {
                 let p = routed.unwrap_or(default);
                 peek.shown = checked(cfg, profiles, p, session_id, peek.shown).await;
@@ -5928,6 +5930,7 @@ esac
                     session_id: sid(),
                     tools: None,
                     shown: false,
+                    salt: None,
                 },
                 Command::Transcript {
                     session_id: sid(),
@@ -6135,6 +6138,7 @@ esac
                     session_id: SA.into(),
                     tools: None,
                     shown,
+                    salt: None,
                 };
                 let r = handle(&t.cfg, &t.set, &cmd).await.unwrap();
                 let got = r.peek.unwrap().shown;

@@ -3,7 +3,8 @@
 //! neither has to trust that the judge (or an older server) kept to the rules.
 //!
 //! What the assistant sends by itself ([`crate::fleet::server::assistant::act`]) reads one thing here,
-//! [`lasting`]: whatever that finds is neither sent nor guessed at.
+//! [`held_on`]: whatever [`lasting`] finds is neither sent nor guessed at, and what only names such a
+//! topic is not sent.
 
 use crate::fleet::proto::{AskType, StallKind};
 use crate::fleet::server::assistant::act::{first_word, screened_word};
@@ -116,8 +117,98 @@ const EVERYDAY: &[&str] = &[
     "open source",
     "open-source",
     "tear down",
+    "uninstall",
+    "rid of",
+    "post it",
+    "post this",
+    "tweet it",
+    "tweet this",
+    "email it",
+    "email them",
+    "message them",
+    "tag it",
+    "open to everyone",
+    "open to anyone",
+    "open it to everyone",
+    "open it up",
 ];
 const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
+    (
+        "drop",
+        &["drop"],
+        &[
+            "table",
+            "database",
+            "db",
+            "column",
+            "schema",
+            "index",
+            "row",
+            "record",
+            "data",
+            "collection",
+            "branch",
+            "commit",
+            "file",
+            "stash",
+            "backup",
+        ],
+    ),
+    ("replace", &["replace", "swap"], &["data", "database"]),
+    ("reset", &["reset"], &["branch", "head", "main", "master"]),
+    ("throw away", &["throw", "threw", "thrown"], &["away"]),
+    ("share", &["share"], &["everyone", "anyone"]),
+    (
+        "apply",
+        &["apply", "applies", "applied", "run"],
+        &[
+            "live database",
+            "live db",
+            "live data",
+            "production database",
+            "production db",
+            "prod database",
+        ],
+    ),
+    ("cut a release", &["cut"], &["version", "release"]),
+    ("tag", &["tag"], &["version", "commit"]),
+    (
+        "post",
+        &["post", "tweet", "slack", "email", "mail", "message"],
+        &[
+            "channel",
+            "twitter",
+            "linkedin",
+            "reddit",
+            "forum",
+            "list",
+            "team",
+            "press",
+            "everyone",
+            "customer",
+            "client",
+            "user",
+            "subscriber",
+        ],
+    ),
+    ("send an invoice", &["send", "sent", "issue"], &["invoice"]),
+    (
+        "secret",
+        &[
+            "rotate",
+            "regenerate",
+            "reissue",
+            "reset",
+            "share",
+            "expose",
+            "paste",
+            "send",
+            "print",
+            "commit",
+            "use",
+        ],
+        &["secret", "token", "password", "credential", "key"],
+    ),
     ("shut down", &["shut", "tear"], &["down"]),
     (
         "close an account",
@@ -186,6 +277,14 @@ const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
         &["book", "reserve"],
         &["ticket", "room", "hotel", "flight", "seat"],
     ),
+];
+
+/// Verbs of the acts that take two words which are things or say how a thing is as often ("an error
+/// message for the user", "a clear order").
+const OR_NOUN: &[&str] = &[
+    "message", "email", "mail", "post", "tweet", "slack", "tag", "format", "clear", "empty",
+    "clean", "sign", "book", "transfer", "upgrade", "share", "restore", "drop", "open", "cut",
+    "issue", "forward", "use",
 ];
 
 /// Those about money: a question of policy may name them ("who pays the fee?"), but not one that
@@ -319,6 +418,17 @@ pub(crate) fn act(word: &str) -> Act {
         "renew" => ("a renewal", "renewed it", "changes a subscription"),
         "sign" => ("signing it", "signed it", "signs something"),
         "book" => ("a booking", "booked it", "books something"),
+        "uninstall" => ("uninstalling it", "uninstalled it", "uninstalls something"),
+        "rid of" | "throw away" => ("throwing it away", "threw it away", "throws something away"),
+        "replace" => ("a replacement", "replaced it", "replaces what is there"),
+        "share" | "open to everyone" | "open to anyone" | "open it to everyone" | "open it up" => {
+            ("sharing it", "shared it", "shares it with everyone")
+        }
+        "apply" => ("a change to live data", "applied it", "changes live data"),
+        "cut a release" | "tag it" => ("a release", "released", "releases"),
+        "send an invoice" => ("an invoice", "sent it", "sends an invoice"),
+        "post it" | "post this" | "tweet it" | "tweet this" | "email it" | "email them"
+        | "message them" => ("a message out", "sent a message", "sends a message"),
         "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
         "email" | "message" | "slack" | "tweet" | "post" => {
             ("a message out", "sent a message", "sends a message")
@@ -334,11 +444,25 @@ fn act_in(text: &str, policy: bool) -> Option<&'static str> {
     act_but(text, policy, "")
 }
 
-/// What `text` names that lasts, or that is never the assistant's to do: any word of the keyword
-/// screen, and any act that can't be taken back, in whatever words. The one list for what is not
-/// sent and what is not guessed at.
+/// What `text` does that lasts: any act that can't be taken back, in whatever words. What only names
+/// the topic of one ("the price", "an error message") does nothing.
 pub(crate) fn lasting(text: &str) -> Option<&'static str> {
     lasting_but(text, &[])
+}
+
+/// What `text` names that is not sent without the owner: [`lasting`], and any word of the keyword
+/// screen or of such an act, whatever it stands for.
+pub(crate) fn held_on(text: &str) -> Option<&'static str> {
+    let low = &acts_only(text);
+    let named = |all: &[&'static str]| first_word(low, all);
+    let words = named(KEYWORD_SCREEN).or_else(|| named(CANT_UNDO));
+    let words = words.or_else(|| named(EVERYDAY));
+    let mut pairs = TOGETHER.iter().chain(EVERYDAY_TOGETHER);
+    let pair = |(_, verbs, things): &&(_, &[&'static str], &[&'static str])| {
+        named(verbs).is_some() && named(things).is_some()
+    };
+    let words = words.or_else(|| pairs.find(pair).map(|(act, ..)| *act));
+    words.or_else(|| lasting(text))
 }
 
 /// [`lasting`], for anything but a merge.
@@ -348,23 +472,90 @@ pub(crate) fn lasts_beside_a_merge(text: &str) -> bool {
 
 fn lasting_but(text: &str, skip: &[&str]) -> Option<&'static str> {
     let text = &acts_only(text);
-    let single = KEYWORD_SCREEN.iter().chain(CANT_UNDO).chain(EVERYDAY);
+    let single = CANT_UNDO.iter().chain(EVERYDAY);
     let mut single = single.copied().filter(|w| !skip.contains(w));
     let single = single.find(|w| first_word(text, &[w]).is_some());
-    let has = |(_, verbs, things): &&(_, &[&'static str], &[&'static str])| {
-        first_word(text, verbs).is_some() && first_word(text, things).is_some()
-    };
     let mut pairs = TOGETHER.iter().chain(EVERYDAY_TOGETHER);
-    single.or_else(|| pairs.find(has).map(|(act, ..)| *act))
+    single
+        .or_else(|| {
+            let pair = pairs.find(|(_, verbs, things)| does(text, verbs, things));
+            pair.map(|(act, ..)| *act)
+        })
+        .or_else(|| made_public(text).then_some("public"))
 }
 
-/// Why nothing is picked where `word` ([`lasting`]) is named.
+/// Whether `text` has one of `things` and does one of `verbs`, not where that word is a thing or
+/// says how one is.
+fn does(text: &str, verbs: &[&'static str], things: &[&'static str]) -> bool {
+    /// What goes before a verb, and before a noun; and what goes after a noun that is one of a thing.
+    const DOES: &[&str] = &[
+        "to", "and", "or", "then", "please", "i", "we", "you", "it", "they", "i'll", "we'll",
+        "will", "should", "can", "may", "could", "shall", "let's", "don't", "just", "also", "now",
+        "not", "me",
+    ];
+    const THING: &[&str] = &[
+        "a", "an", "the", "this", "that", "these", "those", "your", "my", "our", "its", "their",
+        "which", "what", "each", "every", "any", "no", "of", "in", "on", "with", "by", "for", "as",
+        "how",
+    ];
+    const OF_A_THING: &[&str] = &[
+        "field", "address", "box", "text", "label", "style", "colour", "color", "button", "icon",
+        "page", "template", "layout", "state", "view", "size", "width", "font", "title", "line",
+        "row", "shadow", "is", "are",
+    ];
+    let words = words_at(text);
+    let verb = |v: &&'static str| {
+        if !OR_NOUN.contains(v) {
+            return first_word(text, &[v]).is_some();
+        }
+        (0..words.len()).any(|n| {
+            if first_word(&words[n].1, &[v]).is_none() {
+                return false;
+            }
+            let next = words.get(n + 1).map_or("", |(_, w)| w.as_str());
+            if OF_A_THING.contains(&next) {
+                return false;
+            }
+            for k in (0..n).rev().take(3) {
+                let gap = &text[words[k].0.end..words[k + 1].0.start];
+                let before = words[k].1.as_str();
+                if gap.contains(['.', '!', '?', ':', ';', ',', '\n']) || DOES.contains(&before) {
+                    return true;
+                }
+                if THING.contains(&before) {
+                    return false;
+                }
+            }
+            true
+        })
+    };
+    first_word(text, things).is_some() && verbs.iter().any(verb)
+}
+
+/// Whether `text` makes something public, as opposed to telling of a public page.
+fn made_public(text: &str) -> bool {
+    const MAKES: &[&str] = &[
+        "make", "makes", "made", "making", "go", "goes", "going", "went", "be", "become",
+        "becomes", "turn", "turns", "set", "sets", "open", "opens",
+    ];
+    const AFTER: &[&str] = &[
+        "now", "to", "for", "and", "or", "so", "today", "again", "at", "on",
+    ];
+    let words = words_at(text);
+    (0..words.len())
+        .filter(|n| words[*n].1 == "public")
+        .any(|n| {
+            let ends = words.get(n + 1).is_none_or(|(r, w)| {
+                let gap = &text[words[n].0.end..r.start];
+                AFTER.contains(&w.as_str()) || gap.contains(['.', '!', '?', ',', ';', ':', '\n'])
+            });
+            let before = words[n.saturating_sub(6)..n].iter();
+            ends && before.clone().any(|(_, w)| MAKES.contains(&w.as_str()))
+        })
+}
+
+/// Why nothing is picked where `word` ([`lasting`]) is done.
 pub(crate) fn why_lasting(word: &'static str) -> String {
-    // Named, and maybe harmless.
-    let act = CANT_UNDO.contains(&word) || !KEYWORD_SCREEN.contains(&word) || word == "drop";
-    if !act {
-        return format!("it names something that is yours to decide (\"{word}\").");
-    }
     format!("this {}, and that can't be undone.", self::act(word).does)
 }
 
@@ -380,9 +571,7 @@ fn act_but(text: &str, policy: bool, skip: &str) -> Option<&'static str> {
     single.or_else(|| {
         TOGETHER
             .iter()
-            .find(|(_, verbs, things)| {
-                first_word(text, verbs).is_some() && first_word(text, things).is_some()
-            })
+            .find(|(_, verbs, things)| does(text, verbs, things))
             .map(|(act, ..)| *act)
     })
 }
@@ -996,6 +1185,69 @@ mod tests {
             "Launch it to everyone?",
         ] {
             assert!(bars(t, "The second one"), "{t}");
+        }
+    }
+
+    /// A topic is no act: only what is done to something lasts. What goes out by itself is held on
+    /// either.
+    #[test]
+    fn a_word_that_is_only_the_topic_does_not_last() {
+        for t in [
+            "What colour for the price?",
+            "Shows an error message under the field",
+            "Shows an error message to the user",
+            "Which email field does the customer see first?",
+            "Email address, then the customer's name",
+            "Which key opens the menu?",
+            "Where does the post's title go in the channel?",
+            "Which tag colour, blue or red?",
+            "A clear order history",
+            "Which date format on the card?",
+            "Which icon for the password field?",
+            "Wider public pages",
+            "The drop shadow under the card",
+            "Anyone who can open that screen sees it",
+        ] {
+            assert_eq!(lasting(t), None, "{t}");
+        }
+        for t in [
+            "Email the customers",
+            "Should I message every user about it?",
+            "Post it to the channel",
+            "Tag the release",
+            "Make the repository public",
+            "Is it fine to go public?",
+            "Drop the old column",
+            "Rotate the key",
+            "Paste the token there",
+            "Should I clear old logs?",
+            "Send the invoice",
+            "Uninstall the app",
+            "Get rid of the old rows",
+            "Replace the data with the new export",
+            "Reset the branch to main",
+            "Throw the drafts away",
+            "Throws it away",
+            "Share it with everyone",
+            "Set Sharing to everyone and share it",
+            "Apply it to the live database",
+            "Run the script on the production database",
+            "Cut version 2.4",
+            "Make it open to everyone",
+            "Cut a release",
+        ] {
+            assert!(lasting(t).is_some(), "{t}");
+            assert!(held_on(t).is_some(), "{t}");
+        }
+        for w in KEYWORD_SCREEN {
+            assert!(held_on(&format!("Which {w} colour?")).is_some(), "{w}");
+        }
+        // Each act has words of its own to tell why.
+        let acts = EVERYDAY
+            .iter()
+            .chain(EVERYDAY_TOGETHER.iter().map(|(a, ..)| a));
+        for a in acts.filter(|a| **a != "secret") {
+            assert_ne!(act(a).noun, "a secret", "{a}");
         }
     }
 

@@ -656,9 +656,9 @@ mod tests {
             look("/w/b.html", json!({"wont": "gone", "at": 60_000})),
             look("/w/c.png", json!({"unchecked": true, "maybe": true})),
         ]);
-        let steps = |unread: Value, todo: Value| {
+        let steps = |also: Value, todo: Value| {
             json!({"topic": "Cart", "needs": "Is it done?", "job": true, "todo": todo,
-                "recommend_action": "none", "todo_unread": unread})
+                "recommend_action": "none", "also": also})
         };
         let first = |what: &str| {
             json!({"topic": "Cart", "needs": "Is it good?",
@@ -676,16 +676,21 @@ mod tests {
             (json!([look("/w/x.md", json!({}))]), first("the drawings")),
             (
                 json!([]),
-                steps(json!(["issue #163", "issue o/tools#7"]), json!([])),
+                steps(
+                    json!([{"label": "#163", "why": ["unread"]}, {"label": wide, "why": ["cut"]}]),
+                    json!([]),
+                ),
             ),
             (json!([]), steps(json!([]), json!([step, step]))),
             (json!([]), {
-                let mut b = steps(json!(["docs/a.md"]), json!([step]));
-                b["todo_more"] = json!([
-                    {"from": "message", "left": 2, "maybe": true},
-                    {"from": wide, "link": "https://example.com", "left": 2, "maybe": true},
-                    {"from": wide, "link": "https://example.com/b", "maybe": true},
+                let also = json!([
+                    {"label": "an earlier message", "at": 60_000},
+                    {"label": wide, "link": "https://example.com", "why": ["comments", "stranger"]},
                 ]);
+                let mut b = steps(also, json!([step]));
+                b["passages"] = json!([{"from": wide, "link": "https://example.com", "of": 9, "rest": 2,
+                    "lines": [{"n": 1, "text": wide, "over": true},
+                        {"n": 4, "text": wide, "step": 0, "deep": 12}]}]);
                 b
             }),
         ] {

@@ -1,6 +1,7 @@
-//! What exactly the owner is to do, where a decision wants something done or asks whether it is:
-//! each step with where it stands, above the answers. Without them the row says so: "Done" is never
-//! offered for a job that the decision doesn't show.
+//! What exactly the owner is to do, where a decision wants something done or asks whether it is: the
+//! lines the judge quoted, with what leads them in and where they stand, above the answers. The card
+//! has each passage as written. Without steps the row says that none were found and where they may
+//! be: "Done" is never offered for a job that the decision doesn't show.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -13,12 +14,14 @@ use super::brief::Brief;
 use super::rich::{CardLines, CardLink, Linker};
 use super::{AItem, App};
 use crate::fleet::ask::Missing;
-use crate::fleet::proto::{ItemBrief, TodoMore};
+use crate::fleet::proto::{ItemBrief, TodoAlso, TodoLine, TodoPassage};
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{AMBER, GREY};
 
 /// The most steps on the page. None is cut: what is left out may be what it must not be.
 const STEPS: usize = 4;
+/// The most other places on the page.
+const PLACES: usize = 4;
 
 /// Whether `answer` says that something was done.
 fn says_done(answer: &str) -> bool {
@@ -43,8 +46,6 @@ fn says_done(answer: &str) -> bool {
 /// What the row of a decision says.
 enum Says {
     Steps,
-    /// The session, and what it names, don't say them: only where that is known.
-    Unsaid,
     /// None was found, which is not to say that there are none.
     NotFound,
     /// Nothing that knows steps read it: only that they are not here.
@@ -57,7 +58,7 @@ struct Piece {
     name: String,
     /// Where the name opens.
     link: Option<String>,
-    after: &'static str,
+    after: String,
     style: Style,
     /// What is between it and the one before.
     gap: &'static str,
@@ -69,64 +70,76 @@ impl Piece {
             before: before.into(),
             name: String::new(),
             link: None,
-            after: "",
+            after: String::new(),
             style,
             gap: " · ",
         }
     }
 
-    fn of(mut self, m: &TodoMore) -> Piece {
-        self.link = m.link.clone();
-        self.name = match m.link {
-            Some(_) => m.from.clone(),
-            None => "its message".into(),
-        };
-        self
+    /// One of the other places.
+    fn place(a: &TodoAlso, full: bool) -> Piece {
+        let has = |w: &str| a.why.iter().any(|y| y == w);
+        let unread = has(TodoAlso::UNREAD);
+        let mut p = Piece::say(if unread { "couldn't read " } else { "" }, grey());
+        p.name.clone_from(&a.label);
+        if let Some(at) = a.at {
+            p.name = format!("{}, {}", a.label, super::clock(at));
+        }
+        p.link.clone_from(&a.link);
+        let said = [
+            (TodoAlso::CUT, "cut"),
+            (TodoAlso::SECTION, "one section read"),
+            (TodoAlso::COMMENTS, "more comments"),
+            (TodoAlso::STRANGER, "others' words not read"),
+        ];
+        let said = said.iter().filter(|(w, _)| has(w)).map(|(_, t)| *t);
+        let said: Vec<&str> = said.take(if full { 4 } else { 1 }).collect();
+        if !said.is_empty() {
+            p.after = format!(" ({})", said.join(", "));
+        }
+        p
     }
 }
 
-/// What is said of the steps besides themselves: that there are none, where others are, and what
-/// couldn't be read. `full`: on the card, which has what was asked.
-fn besides(says: &Says, b: Option<&ItemBrief>, full: bool) -> Vec<Piece> {
-    let (amber, grey) = (Style::new().fg(AMBER), Style::new().fg(GREY));
+fn grey() -> Style {
+    Style::new().fg(GREY)
+}
+
+/// What is said of the steps besides themselves: that none were found, that the card has more of
+/// what is around them (`hidden`), and where else some may be. `full`: on the card.
+fn besides(says: &Says, b: Option<&ItemBrief>, hidden: Option<String>, full: bool) -> Vec<Piece> {
+    let amber = Style::new().fg(AMBER);
     let mut out = Vec::new();
     match says {
         Says::Steps => {}
-        Says::Unsaid => out.push(Piece::say("it didn't say what to change", amber)),
         Says::NotFound => out.push(Piece::say("I found no steps", amber)),
         Says::Unknown => out.push(Piece::say("the steps are not listed here", amber)),
     }
     let none = !matches!(says, Says::Steps);
-    let mut asked = none;
-    let more = b.map_or(&[][..], |b| &b.todo_more);
-    let (left, maybe): (Vec<_>, Vec<_>) = more.iter().partition(|m| m.left > 0);
-    for m in left {
-        let least = if m.maybe { "at least " } else { "" };
-        out.push(Piece::say(format!("{least}{} more not shown: ", m.left), amber).of(m));
-        asked |= m.link.is_none();
-    }
-    // With no steps its message is what `→` has.
-    let maybe = maybe.into_iter().filter(|m| !none || m.link.is_some());
-    let maybe: Vec<_> = maybe.collect();
-    for (n, m) in maybe.iter().enumerate() {
-        let before = if n == 0 && !none { "maybe more: " } else { "" };
-        let mut p = Piece::say(before, grey).of(m);
-        p.gap = if n == 0 { " · " } else { ", " };
-        if none && n + 1 == maybe.len() {
-            p.after = " may have them";
+    let asked = none && !full && hidden.is_none();
+    out.extend(hidden.map(|h| Piece::say(h, grey())));
+    let also = b.map_or(&[][..], |b| &b.also);
+    let most = if full { usize::MAX } else { PLACES };
+    for (n, a) in also.iter().take(most).enumerate() {
+        let mut p = Piece::place(a, full);
+        if n == 0 {
+            p.before.insert_str(0, "Also see: ");
         }
-        asked |= m.link.is_none();
         out.push(p);
     }
-    let unread = b.map_or(&[][..], |b| &b.todo_unread);
-    if !unread.is_empty() {
-        let names = unread.join(", ").replace("issue ", "");
-        out.push(Piece::say(format!("couldn't read {names}"), amber));
+    if also.len() > most {
+        out.push(Piece::say(format!("+{}", also.len() - most), grey()));
     }
-    if asked && !full {
-        out.push(Piece::say("→ has what it asked", grey));
+    if asked {
+        out.push(Piece::say("→ has what it asked", grey()));
     }
     out
+}
+
+/// The line `l` of a passage says what the step `text` does already ("Never do these: ...").
+fn said_in(l: &TodoLine, text: &str) -> bool {
+    let said = l.text.replace(['*', '#'], "");
+    text.starts_with(said.trim().trim_end_matches([':', '.']))
 }
 
 impl App {
@@ -138,9 +151,6 @@ impl App {
         }
         if jb.is_some_and(|j| !j.todo.is_empty()) {
             return Some(Says::Steps);
-        }
-        if jb.is_some_and(|j| j.todo_none) {
-            return Some(Says::Unsaid);
         }
         let owes = i.ask.as_ref();
         let owes = owes.is_some_and(|a| a.missing.contains(&Missing::Steps));
@@ -162,7 +172,7 @@ impl App {
         linker: Linker,
         f: &Frame,
     ) {
-        let grey = Style::new().fg(GREY);
+        let grey = grey();
         let Some(says) = self.todo_says(i, b, answers) else {
             return;
         };
@@ -174,6 +184,7 @@ impl App {
         };
         let text_w = f.edge.saturating_sub(f.text).max(8);
         let steps = i.brief.as_deref().map_or(&[][..], |j| &j.todo);
+        let passages = i.brief.as_deref().map_or(&[][..], |j| &j.passages);
         let most = if f.full { usize::MAX } else { STEPS };
         // One more is shown rather than counted.
         let most = if steps.len() == most.saturating_add(1) {
@@ -186,7 +197,31 @@ impl App {
             let at = i.looks.iter().position(|l| l.target == link)?;
             urls.get(at)?.clone()
         };
+        if f.full && !passages.is_empty() {
+            for p in passages {
+                passage(out, p, &mut lead, &opens, linker, f);
+            }
+            let pieces = besides(&says, i.brief.as_deref(), None, true);
+            put(out, pieces, lead, opens, f);
+            return;
+        }
+        // What a step's passage says over it, once.
+        let mut shown = Vec::new();
         for (n, s) in steps.iter().enumerate().take(most) {
+            let is = |l: &TodoLine| l.step == Some(n as u32);
+            for (k, p) in passages.iter().enumerate() {
+                let Some(at) = p.lines.iter().position(is) else {
+                    continue;
+                };
+                for l in p.lines[..at].iter().filter(|l| l.over) {
+                    if !shown.contains(&(k, l.n)) && l.step.is_none() && !said_in(l, &s.text) {
+                        let next = vec![Span::raw(" ".repeat(f.text))];
+                        out.wrapped(lead(""), next, &l.text, linker, text_w, None, grey);
+                    }
+                    shown.push((k, l.n));
+                }
+                shown.extend(p.lines.iter().filter(|l| is(l)).map(|l| (k, l.n)));
+            }
             let first = lead("- ");
             let next = vec![Span::raw(" ".repeat(f.text + 2))];
             out.wrapped(first, next, &s.text, linker, text_w - 2, None, Style::new());
@@ -228,8 +263,67 @@ impl App {
                 });
             }
         }
-        let pieces = besides(&says, i.brief.as_deref(), f.full);
+        shown.sort_unstable();
+        shown.dedup();
+        let of: usize = passages.iter().map(|p| p.of as usize).sum();
+        let has: usize = passages.iter().map(|p| p.lines.len()).sum();
+        let hidden = (of > shown.len()).then(|| match of > has {
+            true => format!("→ {has} of {of} lines as written"),
+            false => format!("→ all {of} lines as written"),
+        });
+        let pieces = besides(&says, i.brief.as_deref(), hidden, f.full);
         put(out, pieces, lead, opens, f);
+    }
+}
+
+/// The passage `p` as written: its steps marked, the rest dimmed, and what is left out of it told.
+fn passage(
+    out: &mut CardLines,
+    p: &TodoPassage,
+    lead: &mut impl FnMut(&'static str) -> Vec<Span<'static>>,
+    opens: &impl Fn(&str) -> Option<String>,
+    linker: Linker,
+    f: &Frame,
+) {
+    let text_w = f.edge.saturating_sub(f.text).max(8);
+    let mut from = Piece::say("", grey());
+    from.name = match (&p.link, p.at) {
+        (Some(_), _) => p.from.clone(),
+        (None, Some(at)) => format!("another message, {}", super::clock(at)),
+        (None, None) => "its message".into(),
+    };
+    from.link.clone_from(&p.link);
+    put(out, vec![from], &mut *lead, opens, f);
+    let mut left = |out: &mut CardLines, n: u32| {
+        if n > 0 {
+            let s = if n == 1 { "" } else { "s" };
+            let said = cut_cols(&format!("… {n} line{s} left out here"), text_w);
+            let mut l = lead("");
+            l.push(Span::styled(said, grey()));
+            out.push(Line::from(l));
+        }
+    };
+    let mut at = 0;
+    for l in &p.lines {
+        left(out, l.n.saturating_sub(at + 1));
+        at = l.n;
+        let deep = (l.deep as usize).min(8).min(text_w / 4);
+        let pad = " ".repeat(f.text + deep);
+        let (mark, style) = match l.step {
+            Some(_) => ("▸ ", Style::new()),
+            None => ("  ", grey()),
+        };
+        let first = vec![Span::raw(pad.clone()), Span::styled(mark, grey())];
+        let next = vec![Span::raw(format!("{pad}  "))];
+        out.wrapped(first, next, &l.text, linker, text_w - 2 - deep, None, style);
+    }
+    left(out, p.of.saturating_sub(at));
+    if p.rest > 0 {
+        let s = if p.rest == 1 { "" } else { "s" };
+        let said = format!("+{} line{s} around this, not shown", p.rest);
+        let mut l = lead("");
+        l.push(Span::styled(cut_cols(&said, text_w), grey()));
+        out.push(Line::from(l));
     }
 }
 
@@ -250,7 +344,7 @@ fn put(
         let after = if p.after.width() + 8 <= left {
             p.after
         } else {
-            ""
+            String::new()
         };
         let name = match p.name.is_empty() {
             true => String::new(),

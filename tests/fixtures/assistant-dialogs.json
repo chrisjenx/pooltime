@@ -632,6 +632,79 @@
       "link": "https://github.com/acme/shop-app/issues/52"
      }
     ],
+    "passages": [
+     {
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "of": 13,
+      "rest": 6,
+      "lines": [
+       {
+        "n": 1,
+        "text": "## The data form"
+       },
+       {
+        "n": 2,
+        "text": "| Field | Answer |",
+        "over": true
+       },
+       {
+        "n": 3,
+        "text": "| Email address | Collected · account management |",
+        "step": 0
+       },
+       {
+        "n": 4,
+        "text": "| Name | Collected · account management |",
+        "step": 1
+       },
+       {
+        "n": 5,
+        "text": "| Delivery address | Collected · app functionality |",
+        "step": 2
+       },
+       {
+        "n": 6,
+        "text": "| Purchase history | Collected · analytics |",
+        "step": 3
+       },
+       {
+        "n": 7,
+        "text": "| Payment card | Not collected |",
+        "step": 4
+       },
+       {
+        "n": 8,
+        "text": "| Location | Not collected |",
+        "step": 5
+       },
+       {
+        "n": 9,
+        "text": "| Crash logs | Collected · not linked to the person |",
+        "step": 6
+       },
+       {
+        "n": 10,
+        "text": "| Not settled yet | Advertising ID: #52 waits for marketing's answer |",
+        "step": 7
+       },
+       {
+        "n": 11,
+        "text": "| Encrypted in transit | Yes |",
+        "step": 8
+       },
+       {
+        "n": 12,
+        "text": "| Deletion requests | https://acme.example/privacy/delete |",
+        "step": 9
+       },
+       {
+        "n": 13,
+        "text": "The rest of the form stays as it is."
+       }
+      ]
+     }
+    ],
     "dialog": [
      {
       "header": "Data form",
@@ -735,7 +808,6 @@
     "topic": "Store data form",
     "job": true,
     "job_what": "Update the store's data form",
-    "todo_none": true,
     "dialog": [
      {
       "header": "Data form",
@@ -763,7 +835,7 @@
       "pick": [
        3
       ],
-      "why": "Nobody can do this from what it wrote."
+      "why": "I found no steps for this."
      }
     ]
    },
@@ -1183,6 +1255,79 @@
       "link": "https://github.com/acme/shop-app/issues/52"
      }
     ],
+    "passages": [
+     {
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "of": 13,
+      "rest": 6,
+      "lines": [
+       {
+        "n": 1,
+        "text": "## The data form"
+       },
+       {
+        "n": 2,
+        "text": "| Field | Answer |",
+        "over": true
+       },
+       {
+        "n": 3,
+        "text": "| Email address | Collected · account management |",
+        "step": 0
+       },
+       {
+        "n": 4,
+        "text": "| Name | Collected · account management |",
+        "step": 1
+       },
+       {
+        "n": 5,
+        "text": "| Delivery address | Collected · app functionality |",
+        "step": 2
+       },
+       {
+        "n": 6,
+        "text": "| Purchase history | Collected · analytics |",
+        "step": 3
+       },
+       {
+        "n": 7,
+        "text": "| Payment card | Not collected |",
+        "step": 4
+       },
+       {
+        "n": 8,
+        "text": "| Location | Not collected |",
+        "step": 5
+       },
+       {
+        "n": 9,
+        "text": "| Crash logs | Collected · not linked to the person |",
+        "step": 6
+       },
+       {
+        "n": 10,
+        "text": "| Not settled yet | Advertising ID: #52 waits for marketing's answer |",
+        "step": 7
+       },
+       {
+        "n": 11,
+        "text": "| Encrypted in transit | Yes |",
+        "step": 8
+       },
+       {
+        "n": 12,
+        "text": "| Deletion requests | https://acme.example/privacy/delete |",
+        "step": 9
+       },
+       {
+        "n": 13,
+        "text": "The rest of the form stays as it is."
+       }
+      ]
+     }
+    ],
     "dialog": [
      {
       "header": "Data form",
@@ -1485,16 +1630,59 @@
       "link": "https://github.com/acme/shop-app/issues/52"
      }
     ],
-    "todo_more": [
-     {
-      "from": "message",
-      "maybe": true
-     },
+    "passages": [
      {
       "from": "issue #52",
       "link": "https://github.com/acme/shop-app/issues/52",
-      "left": 2,
-      "maybe": true
+      "of": 9,
+      "rest": 14,
+      "lines": [
+       {
+        "n": 1,
+        "text": "## The data form"
+       },
+       {
+        "n": 2,
+        "text": "| Field | Answer |",
+        "over": true
+       },
+       {
+        "n": 3,
+        "text": "| Email address | Collected · account management |",
+        "step": 0
+       },
+       {
+        "n": 4,
+        "text": "| Name | Collected · account management |",
+        "step": 1
+       },
+       {
+        "n": 5,
+        "text": "| Delivery address | Collected · app functionality |",
+        "step": 2
+       },
+       {
+        "n": 6,
+        "text": "| Photos | asked the lawyer |"
+       },
+       {
+        "n": 9,
+        "text": "Skip the photos until I say so."
+       }
+      ]
+     }
+    ],
+    "also": [
+     {
+      "label": "#57",
+      "link": "https://github.com/acme/shop-app/issues/57",
+      "why": [
+       "skipped"
+      ]
+     },
+     {
+      "label": "an earlier message",
+      "at": 1798116120000
      }
     ],
     "dialog": [
@@ -1600,15 +1788,22 @@
     "topic": "Store data form",
     "job": true,
     "job_what": "Update the store's data form",
-    "todo_more": [
+    "also": [
      {
-      "from": "issue #52",
+      "label": "#52",
       "link": "https://github.com/acme/shop-app/issues/52",
-      "maybe": true
+      "why": [
+       "cut",
+       "comments"
+      ]
+     },
+     {
+      "label": "#57",
+      "link": "https://github.com/acme/shop-app/issues/57",
+      "why": [
+       "unread"
+      ]
      }
-    ],
-    "todo_unread": [
-     "issue #57"
     ],
     "dialog": [
      {
@@ -1627,6 +1822,11 @@
        {
         "label": "Wait until I say it's updated",
         "means": "later"
+       },
+       {
+        "label": "Ask it first: which fields, and the exact value of each?",
+        "description": "I send that; this stays here until it answers.",
+        "means": "ask"
        }
       ],
       "why": "This is yours to do."
@@ -1665,7 +1865,13 @@
      "target": "https://store.example/console/data-safety"
     }
    ],
-   "hook": true
+   "hook": true,
+   "ask": {
+    "missing": [
+     "steps"
+    ],
+    "state": "offered"
+   }
   }
  ]
 }
