@@ -1625,7 +1625,7 @@ impl App {
     /// Whether `u` is a key now, and not a letter or left out.
     fn undo_works(&self) -> bool {
         let st = &self.assistant;
-        !st.writing() && !st.confirming() && st.picker.is_none()
+        !st.writing() && !st.confirming() && st.picker.is_none() && !self.in_field()
     }
 
     /// The key that takes an answer back on its own row: where `esc` has to come first, that too.
@@ -1640,7 +1640,24 @@ impl App {
     }
 
     /// The keys that fit, with what `u` takes back as far as nothing that stays gives way to it.
-    fn fit_undo(&self, keys: Vec<(String, u8)>, room: usize, now: Instant) -> String {
+    fn fit_undo(&self, mut keys: Vec<(String, u8)>, room: usize, now: Instant) -> String {
+        if self.in_field() {
+            // A letter is text there.
+            let letter = |k: &str| {
+                let key = k.split(' ').next().unwrap_or_default();
+                key == "?" || (key.len() == 1 && key.bytes().all(|b| b.is_ascii_alphabetic()))
+            };
+            keys.retain(|(k, _)| k == TAKE || !letter(k));
+        }
+        let esc = if self.in_field() { "esc, " } else { "" };
+        let first = |t: String| {
+            let t = t.replacen(TAKE, &format!("{esc}{TAKE}"), 1);
+            t.replacen("u undo", &format!("{esc}u undo"), 1)
+        };
+        first(self.fit_taken(keys, room - esc.len().min(room), now))
+    }
+
+    fn fit_taken(&self, keys: Vec<(String, u8)>, room: usize, now: Instant) -> String {
         let with = |take: String| {
             let mut keys = keys.clone();
             for (k, _) in keys.iter_mut().filter(|(k, _)| k == TAKE) {

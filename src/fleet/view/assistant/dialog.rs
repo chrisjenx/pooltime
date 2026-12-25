@@ -99,6 +99,8 @@ impl Slot {
         Slot {
             at: match q.multi_select {
                 true => Some(0),
+                // It has only the text field.
+                false if q.options.is_empty() => Some(0),
                 false => q.pick.first().copied().filter(|n| free && picks(n)),
             },
             boxes: all.map(|n| q.multi_select && free && picks(&n)).collect(),
@@ -265,6 +267,8 @@ pub(super) struct Fill {
     pub job: bool,
     /// Its decision is no longer open: it is only read.
     pub past: bool,
+    /// `esc` left the text field that the pointer is on: letters are commands.
+    pub left: bool,
 }
 
 impl Fill {
@@ -281,6 +285,7 @@ impl Fill {
             aside: Vec::new(),
             job: false,
             past: false,
+            left: false,
         };
         f.tab = match f.unanswered() {
             Some(n) => Tab::Question(n),
@@ -304,6 +309,12 @@ impl Fill {
             Tab::Question(n) => self.of.get(n),
             Tab::Job | Tab::Submit => None,
         }
+    }
+
+    /// The pointer is on the text field and `esc` did not leave it: a letter is the next of the answer.
+    pub fn in_field(&self) -> bool {
+        let on = self.slot().is_some_and(|s| s.at == Some(s.own()));
+        on && !(self.left || self.asleep || self.past)
     }
 
     pub fn slot_mut(&mut self) -> Option<&mut Slot> {
@@ -346,7 +357,7 @@ impl Fill {
             if !typed {
                 s.words = Input::default();
             }
-            s.at = s.at.filter(|_| s.q.multi_select);
+            s.at = s.at.filter(|_| s.q.multi_select || s.own() == 0);
             s.boxes.iter_mut().for_each(|b| *b = false);
         }
         f.given = false;
@@ -463,6 +474,7 @@ impl Fill {
         new.tab = tab.unwrap_or(new.tab);
         new.given = self.given;
         new.asleep = self.asleep;
+        new.left = self.left;
         *self = new;
     }
 }
@@ -940,6 +952,7 @@ impl App {
     /// A key on the open dialog; `None` where it has nothing to do with it. `card`: it is on the
     /// card, over the page.
     pub(super) fn dialog_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
+        self.field_lets_go(key);
         if let Some(Field::Dialog(id)) = self.assistant.field {
             return Some(self.dialog_type(id, key, now));
         }
@@ -947,6 +960,31 @@ impl App {
             return None;
         }
         let (i, mut f) = self.dialog_here()?;
+        let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+        if f.in_field() && plain {
+            let own = f.slot().map_or(0, Slot::own);
+            match key.code {
+                // The numbers of the options still pick them.
+                KeyCode::Char(c) if c != ' ' && !(own > 0 && c.is_ascii_digit()) => {
+                    self.assistant.arrived = None;
+                    f.given = true;
+                    if let Some(s) = f.slot_mut() {
+                        // After what is there already.
+                        s.words.cursor = s.words.text.chars().count();
+                    }
+                    self.dialog_put(f);
+                    self.dialog_write(i.id);
+                    return Some(self.dialog_type(i.id, key, now));
+                }
+                KeyCode::Esc => {
+                    f.left = true;
+                    self.dialog_put(f);
+                    self.part_seen();
+                    return Some(Action::None);
+                }
+                _ => {}
+            }
+        }
         let key = match key.code {
             KeyCode::Char('r') => KeyEvent::new(KeyCode::Char(' '), key.modifiers),
             _ => key,
@@ -1035,8 +1073,10 @@ impl App {
                         f.tab = f.unanswered().map_or(Tab::Submit, Tab::Question);
                     }
                 } else {
-                    let left = f.slot().map_or(0, Slot::own);
-                    let text = format!("I have no pick here: 1-{left} picks, {} to type", left + 1);
+                    let text = match f.slot().map_or(0, Slot::own) {
+                        0 => "I have no pick here: type your answer".to_owned(),
+                        n => format!("I have no pick here: 1-{n} picks, {} to type", n + 1),
+                    };
                     self.set_status(text, false, now);
                     return Some(Action::None);
                 }
@@ -1131,6 +1171,8 @@ impl App {
         }
         if f != was {
             f.asleep = false;
+            let on = |f: &Fill| (f.tab, f.slot().and_then(|s| s.at));
+            f.left &= on(&f) == on(&was);
             self.dialog_put(f);
         }
         self.part_seen();
@@ -1175,6 +1217,9 @@ impl App {
     /// Write at the open question: own words, or a note.
     fn dialog_write(&mut self, id: i64) {
         self.help = false;
+        if let Some(f) = self.assistant.fills.get_mut(&id) {
+            f.left = false;
+        }
         self.assistant.field = Some(Field::Dialog(id));
         self.fresh_completions();
         self.part_seen();
@@ -1200,6 +1245,27 @@ impl App {
         true
     }
 
+    /// An own answer that has nothing in it yet keeps no key that moves: the writing ends there.
+    fn field_lets_go(&mut self, key: KeyEvent) {
+        let Some((_, s)) = self.assistant.dialog_writes() else {
+            return;
+        };
+        let moves = matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Tab
+        );
+        let empty = s.at == Some(s.own()) && s.words.text.is_empty();
+        if moves && empty && key.modifiers.is_empty() && self.suggestions().is_empty() {
+            self.assistant.stop_writing();
+        }
+    }
+
+    /// Whether a letter is text where the cursor is, with nothing being written yet.
+    pub(super) fn in_field(&self) -> bool {
+        let st = &self.assistant;
+        !st.writing() && !st.confirming() && self.dialog_here().is_some_and(|(_, f)| f.in_field())
+    }
+
     /// A key while words are written at a question: every other one is text.
     fn dialog_type(&mut self, id: i64, key: KeyEvent, now: Instant) -> Action {
         if let Some(a) = self.newline_or_paste(key) {
@@ -1211,7 +1277,12 @@ impl App {
         }
         let slot = |app: &App| app.assistant.fills.get(&id).and_then(|f| f.slot().cloned());
         match key.code {
-            KeyCode::Esc => self.assistant.stop_writing(),
+            KeyCode::Esc => {
+                self.assistant.stop_writing();
+                if let Some(f) = self.assistant.fills.get_mut(&id) {
+                    f.left = true;
+                }
+            }
             KeyCode::Tab | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {}
             KeyCode::Up => {
                 // To the options: what is written becomes the note of the last one, as in the tool.
@@ -1328,7 +1399,7 @@ impl App {
             let own = f.of[n].own();
             f.tab = Tab::Question(n);
             let text = match (own, f.of[n].q.multi_select) {
-                (0, _) => "write your answer: space or 1".to_owned(),
+                (0, _) => "nothing written yet: type your answer".to_owned(),
                 (_, true) => format!("tick one: 1-{own}, or {} to type", own + 1),
                 _ => format!("pick one: 1-{own}, or {} to type", own + 1),
             };

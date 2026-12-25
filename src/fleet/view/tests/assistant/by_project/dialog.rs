@@ -1031,8 +1031,7 @@ fn a_question_nobody_read_is_a_dialog_too() {
 
     let mut a = asks("What should the header say?", "shadow");
     assert_eq!(shape(&a, 120, 40)[0].trim(), "Ask · its question");
-    assert_eq!(hint(&a), "space to type your answer");
-    ch(&mut a, ' ');
+    assert_eq!(hint(&a), "type your answer · esc for other keys");
     type_text(&mut a, "Hello");
     later(&mut a, KeyCode::Enter);
     assert_eq!(sent(&mut a)[0].words.as_deref(), Some("Hello"));

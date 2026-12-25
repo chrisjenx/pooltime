@@ -3141,8 +3141,12 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   nothing. Another reason for a pick is no change.
 - **Your own words** go on the last row, `Type something else`: its number, or `space` with nothing picked, writes there.
   `space` on an option adds a note to it (`Note: …`), and `backspace` at its start makes it your own answer. Picking an
-  option after you wrote your own words makes them its note, as in Claude Code. `r` is `space`. Other letters are
-  commands, never an answer.
+  option after you wrote your own words makes them its note, as in Claude Code. `r` is `space`. On an option other letters
+  are commands, never an answer.
+- **On the text field you just type.** Where the pointer is on that last row, and a question without options opens there,
+  the first letter is the first of the answer, whatever it does elsewhere (`o`, `x`, `u`, `?`); the numbers of options
+  still pick. The hint says `type your answer · esc for other keys`: after `esc` letters are commands again. In an empty
+  field the arrows and `tab` do what they do elsewhere.
 - **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
   `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
   words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its

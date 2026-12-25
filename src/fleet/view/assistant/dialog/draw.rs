@@ -1273,7 +1273,14 @@ impl App {
                 format!("{enter} · {n} to change one"),
             ]
         } else if let Some(s) = f.slot() {
-            if s.q.multi_select {
+            if s.q.multi_select && f.in_field() && s.typed().is_none() {
+                let picks = format!("type your answer · {} to toggle", span_of(own));
+                vec![
+                    format!("{picks} · esc for other keys · {enter}"),
+                    format!("{picks} · esc for other keys"),
+                    "type your answer · esc for other keys".into(),
+                ]
+            } else if s.q.multi_select {
                 let n = span_of(own + 1);
                 if !s.answered() && !s.leans().is_empty() {
                     let mine = match several {
@@ -1304,9 +1311,23 @@ impl App {
                     ],
                     None => vec![ask],
                 }
+            } else if f.in_field() {
+                let picks = (own > 0).then(|| format!(" · {} to pick", span_of(own)));
+                let picks = picks.unwrap_or_default();
+                match s.typed() {
+                    None => vec![
+                        format!("type your answer{picks} · esc for other keys"),
+                        "type your answer · esc for other keys".into(),
+                    ],
+                    Some(_) => vec![
+                        format!("{enter} · type to go on · esc for other keys"),
+                        format!("{enter} · type to go on"),
+                    ],
+                }
             } else if !s.answered() {
                 let marked = s.leans();
                 match (s.at, marked.first()) {
+                    _ if own == 0 => vec!["space to type your answer".into()],
                     (Some(_), _) => vec![format!("space to type · {} to pick", span_of(own + 1))],
                     (None, Some(_)) if several => {
                         let n = span_of(own + 1);
@@ -1319,7 +1340,6 @@ impl App {
                         format!("tab or {} to pick it · then enter to submit", n + 1),
                         format!("tab or {} to pick it · then enter", n + 1),
                     ],
-                    (None, None) if own == 0 => vec!["space to type your answer".into()],
                     (None, None) => vec![
                         format!(
                             "{} to pick · space to type your own · then enter to submit",
