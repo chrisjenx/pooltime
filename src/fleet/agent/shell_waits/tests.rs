@@ -374,6 +374,71 @@ async fn secrets_in_a_command_are_redacted() {
 }
 
 #[tokio::test]
+async fn a_key_file_a_command_reads_is_not_sent() {
+    let r = Rig::new();
+    std::fs::write(r.worktree().join("api_key"), "THE-KEY").unwrap();
+    std::fs::write(r.worktree().join("wait.sh"), "THE-SCRIPT").unwrap();
+    let command = "K=$(cat api_key) ./wait.sh";
+    r.look(&[("b1", command, T0)], T0 + 10 * MIN);
+    r.done().await;
+    assert_eq!(r.checks(), 1);
+    assert!(r.log().contains("THE-SCRIPT") && !r.log().contains("THE-KEY"));
+}
+
+#[tokio::test]
+async fn a_failed_check_says_why_and_never_what_it_asked() {
+    use tracing_subscriber::layer::SubscriberExt;
+    crate::test_support::ensure_callsites_stay_enabled();
+    let agents = r#"[ "$1" = agents ] && { : > "$CLAUDE_CONFIG_DIR/.claude.json"; exit; }"#;
+    for (run, why) in [
+        (Some(r#"echo "$*" >&2; exit 3"#), "exit status: 3"),
+        (Some(r#"echo "$*"; exit 3"#), "exit status: 3"),
+        (Some(r#"echo "$*""#), "no JSON"),
+        (
+            Some(r#"echo '{"is_error": true, "result": "NEEDLE"}'"#),
+            "reported an error",
+        ),
+        (Some(r#"echo '{"result": "NEEDLE"}'"#), "not the JSON"),
+        (
+            Some(r#"echo '{"structured_output": {"sure": "NEEDLE"}}'"#),
+            "did not match",
+        ),
+        (None, "bin/claude"),
+    ] {
+        let r = Rig::new();
+        let bin = r.f.root().join("bin/claude");
+        match run {
+            Some(run) => std::fs::write(&bin, format!("#!/bin/sh\n{agents}\n{run}\n")).unwrap(),
+            None => std::fs::remove_file(&bin).unwrap(),
+        }
+        let log = Log::default();
+        let to = log.clone();
+        let layer = tracing_subscriber::fmt::layer().with_writer(move || to.clone());
+        let _on = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        r.look(&[("b1", "./wait.sh NEEDLE", T0)], T0 + 10 * MIN);
+        r.done().await;
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("try 1 of 3"), "{log}");
+        assert!(log.contains(why), "{why}: {log}");
+        assert!(!log.contains("NEEDLE"), "{log}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
 async fn an_automated_sessions_shells_are_not_checked() {
     let r = Rig::new();
     let shells = [("b1", "./wait.sh", T0)];
@@ -419,6 +484,99 @@ async fn a_wait_started_again_within_two_minutes_goes_on() {
     let late = [("b5", poll, T0 + 18 * MIN + 1)];
     assert_eq!(r.look(&late, T0 + 18 * MIN + 1), []);
     assert!(!r.checker.busy(), "ten minutes of its own");
+}
+
+/// What ended while no agent ran ended when it was last seen, not when the next agent looks.
+#[tokio::test]
+async fn a_restart_does_not_bridge_the_time_the_agent_was_down() {
+    const HOUR: u64 = 60 * MIN;
+    // How long after it the next shell started, and the next agent looked.
+    for (started, looked, goes_on) in [
+        (MIN, MIN, true),
+        (MIN, 5 * HOUR, true),
+        (5 * HOUR, 5 * HOUR, false),
+    ] {
+        let mut r = Rig::new();
+        let poll = "./wait.sh";
+        let first = [("b1", poll, T0)];
+        r.look(&first, T0 + 10 * MIN);
+        r.done().await;
+        r.look(&first, T0 + HOUR);
+        r.restart();
+        let ended = T0 + HOUR;
+        let known = r.look(&[("b2", poll, ended + started)], ended + looked);
+        let want = vec![wait("b1", T0); usize::from(goes_on)];
+        assert_eq!(known, want, "{started} {looked}");
+        assert_eq!(r.kept().contains("b1"), goes_on);
+    }
+}
+
+#[tokio::test]
+async fn the_file_is_written_at_most_once_a_minute_for_a_shell_that_runs_on() {
+    let r = Rig::new();
+    let shells = [("b1", "./wait.sh", T0)];
+    let hour = T0 / (60 * MIN) * 60 * MIN + 60 * MIN;
+    r.look(&shells, hour);
+    r.done().await;
+    r.look(&shells, hour);
+    let kept = r.kept();
+    r.look(&shells, hour + MIN - 1);
+    assert_eq!(r.kept(), kept);
+    r.look(&shells, hour + MIN);
+    assert_ne!(r.kept(), kept);
+}
+
+/// Each of several like commands goes on from one of its own.
+#[tokio::test]
+async fn like_commands_started_again_together_each_go_on() {
+    for label in ["./wait.sh".to_owned(), format!("{}…", "x".repeat(199))] {
+        let r = Rig::new();
+        let l = label.as_str();
+        let first = [("b1", l, T0), ("b2", l, T0 + 1), ("b3", l, T0 + 2)];
+        for _ in 0..3 {
+            r.look(&first, T0 + 10 * MIN + 2);
+            r.done().await;
+        }
+        let now = T0 + 11 * MIN;
+        let again = [("c1", l, now), ("c2", l, now), ("c3", l, now)];
+        r.look(&again, now);
+        while label.ends_with('…') && r.kept().contains("ended\":1") {
+            r.done().await;
+        }
+        let mut ids: Vec<String> = r
+            .look(&again, now + 5 * MIN)
+            .into_iter()
+            .map(|w| w.shell_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["b1", "b2", "b3"], "{label}");
+    }
+}
+
+/// No two shells may go on from the same one, whatever order they came in.
+#[test]
+fn an_ended_shell_is_gone_on_from_once() {
+    let label = format!("{}…", "x".repeat(199));
+    let mut state = State::default();
+    let mut look = |ids: &[&str], at: u64| {
+        let shells = ids.iter().map(|id| Shell {
+            id: (*id).into(),
+            label: label.clone(),
+            started_at: T0,
+        });
+        let background = Background {
+            shells: shells.collect(),
+            only_work: false,
+        };
+        let again = state.follow(SID, &background, at);
+        let pairs = again.into_iter().map(|(new, old)| (new.id, old.id));
+        pairs.collect::<Vec<_>>()
+    };
+    let pair = |new: &str, old: &str| vec![(new.to_owned(), old.to_owned())];
+    assert_eq!(look(&["b1", "b2"], T0), []);
+    assert_eq!(look(&["b1", "c1"], T0 + 1), pair("c1", "b2"));
+    assert_eq!(look(&["c1", "c2"], T0 + 2), pair("c2", "b1"));
+    assert_eq!(look(&["c1", "c2", "c3"], T0 + 3), []);
 }
 
 /// A label is cut: two commands that begin alike are told apart by the transcript.
@@ -495,15 +653,43 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         ".scratch/s.sh",
         ".hidden.sh",
         ".git/hooks/h.sh",
-        ".env",
-        "prod.env",
-        "deploy.pem",
-        "id_rsa",
-        "secrets.yaml",
-        "credentials.toml",
     ] {
         put(repo.join(name), name);
     }
+    let private = [
+        ".env",
+        "prod.env",
+        "prod.env.local",
+        "config/env.production",
+        "env",
+        "deploy.pem",
+        "id_rsa",
+        "api_key",
+        "token.txt",
+        "secret.txt",
+        "auth.json",
+        "kubeconfig",
+        "secrets.yaml",
+        "my-secrets.yaml",
+        "credentials.toml",
+        "keystore.properties",
+        "local.properties",
+        "w.txt",
+        // Scripts by their ending, but named after what they may hold.
+        "my-secret.sh",
+        "credentials.py",
+        "Token.js",
+        "api_key.sh",
+        "api-key.sh",
+        "apikey.sh",
+        "prod.env.sh",
+    ];
+    for name in private {
+        put(repo.join(name), name);
+    }
+    put(repo.join("wait"), "#!/bin/sh\nwait");
+    put(repo.join("my dir/it's.sh"), "my dir");
+    put(repo.join("nul.sh"), "\0\u{1}");
     put(repo.join("tool.bin"), "\0\u{1}");
     put(other.join("o.sh"), "other");
     std::os::unix::fs::symlink(other.join("o.sh"), repo.join("link.sh")).unwrap();
@@ -520,6 +706,24 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         ("tool.bin; ./b.sh", "b.sh"),
         ("sh ~/git/shop/sub/../wait.sh", "wait.sh"),
         ("sh .scratch/s.sh", ".scratch/s.sh"),
+        ("./wait now", "#!/bin/sh\nwait"),
+        ("nul.sh; ./b.sh", "b.sh"),
+        // Data named before the script.
+        ("rm -f w.txt; ./wait.sh | tee w.txt", "wait.sh"),
+        ("K=$(cat api_key) ./wait.sh", "wait.sh"),
+        // Quotes, and the folders a shell fills in.
+        ("sh \"my dir/it's.sh\"", "my dir"),
+        ("sh my\\ dir/it\\'s.sh", "my dir"),
+        ("cd 'my dir' && sh \"it's.sh\"", "my dir"),
+        ("sh \"$HOME/git/shop/my dir/it's.sh\"", "my dir"),
+        ("sh \"$HOME\"/git/shop/wait.sh", "wait.sh"),
+        ("sh ${HOME}/git/shop/wait.sh", "wait.sh"),
+        ("sh $PWD/wait.sh", "wait.sh"),
+        ("sh \"${PWD}/wait.sh\"", "wait.sh"),
+        ("cd $PWD/sub; sh $PWD/deep.sh", "sub/deep.sh"),
+        ("bash -c \"cd sub && ./deep.sh\"", "sub/deep.sh"),
+        ("make > \"wait.sh\"; ./b.sh", "b.sh"),
+        ("echo don't; ./b.sh", "b.sh"),
     ] {
         assert_eq!(read(command).as_deref(), Some(want), "{command}");
     }
@@ -528,22 +732,21 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         "sh sub",
         "sh .hidden.sh",
         "sh .git/hooks/h.sh",
-        "cat .env",
-        "cat prod.env",
-        "cat deploy.pem",
-        "cat id_rsa",
-        "cat secrets.yaml",
-        "cat credentials.toml",
         "sh link.sh",
+        "sh $HOME/git/other/o.sh",
+        "sh \"$PWD/../other/o.sh\"",
         "sh env.sh",
         "sh ../other/o.sh",
         &format!("sh {}", other.join("o.sh").display()),
     ] {
         assert_eq!(read(command), None, "{command}");
     }
+    for name in private {
+        assert_eq!(read(&format!("cat {name}")), None, "{name}");
+    }
     // A session in the home folder would open all of it.
-    put(home.join("notes.txt"), "private");
-    assert_eq!(script("cat notes.txt", &[home], &guard), None);
+    put(home.join("notes.sh"), "private");
+    assert_eq!(script("sh notes.sh", &[home], &guard), None);
 }
 
 #[test]

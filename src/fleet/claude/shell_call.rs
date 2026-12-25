@@ -67,6 +67,7 @@ fn look_in(path: &Path, id: &str, started_at: u64, left: &mut u64) -> Option<Cal
     let mut from = 0;
     let mut to = file.metadata().ok()?.len();
     let first = started_at.saturating_sub(AROUND_MS);
+    let last = started_at.saturating_add(AROUND_MS);
     while to - from > STEP {
         let middle = from + (to - from) / 2;
         match first_time_after(&mut file, middle, left) {
@@ -81,7 +82,7 @@ fn look_in(path: &Path, id: &str, started_at: u64, left: &mut u64) -> Option<Cal
     }
     let mut calls = HashMap::new();
     while let Some(line) = next_line(&mut reader, left) {
-        if written_at(&line).is_some_and(|at| at > started_at + AROUND_MS) {
+        if written_at(&line).is_some_and(|at| at > last) {
             break;
         }
         let has = |part: &str| memchr::memmem::find(&line, part.as_bytes()).is_some();
@@ -232,6 +233,8 @@ pub(crate) mod tests {
         assert_eq!(command(&main, "b9", T0 + 45), None);
         assert_eq!(command(&main, "b", T0 + 5), None, "part of an id");
         assert_eq!(command(&dir.path().join("none.jsonl"), "b1", T0), None);
+        // An odd start is no harm.
+        assert_eq!(command(&main, "gone", u64::MAX), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -35,6 +35,8 @@ const AGAIN_MS: u64 = 2 * 60_000;
 /// The most a wait is asked about, and how long after a check that failed the next one is.
 const TRIES: u8 = 3;
 const RETRY_MS: u64 = 5 * 60_000;
+/// How often a running shell is noted in the file as seen.
+const SEEN_MS: u64 = 60_000;
 /// How long one check may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const MODEL: &str = "haiku";
@@ -84,8 +86,13 @@ struct Wait {
     command: String,
     tries: u8,
     verdict: Option<Verdict>,
-    /// When the newest shell was seen to be gone (Unix ms).
+    /// When the newest shell was last seen running (Unix ms), to [`SEEN_MS`].
+    seen: u64,
+    /// When it was seen to be gone (Unix ms).
     ended: Option<u64>,
+    /// It has run since this agent started.
+    #[serde(skip)]
+    seen_here: bool,
     /// When it was last asked about (Unix ms).
     #[serde(skip)]
     tried_at: u64,
@@ -226,23 +233,31 @@ impl Inner {
     }
 }
 
+impl Wait {
+    /// Its newest shell runs at `now_ms`.
+    fn runs(&mut self, now_ms: u64) {
+        self.seen = now_ms - now_ms % SEEN_MS;
+        self.seen_here = true;
+        self.ended = None;
+    }
+}
+
 impl State {
     /// Bring the waits of `session` up to date with the shells it has now. Returns the new shells
     /// that may go on from an ended one, with that one: their commands are to be [`compare`]d.
     fn follow(&mut self, session: &str, now: &Background, now_ms: u64) -> Vec<(Shell, Shell)> {
         for w in self.waits.iter_mut().filter(|w| w.session == session) {
             if now.shells.iter().any(|s| s.id == w.shell) {
-                w.ended = None;
+                w.runs(now_ms);
             } else {
-                w.ended.get_or_insert(now_ms);
+                // Gone before this agent looked: perhaps hours ago.
+                let gone = if w.seen_here { now_ms } else { w.seen };
+                w.ended.get_or_insert(gone);
             }
         }
-        // As long as it may be started again.
-        self.waits
-            .retain(|w| w.ended.is_none_or(|t| now_ms.saturating_sub(t) <= AGAIN_MS));
         let mut again = Vec::new();
         for shell in &now.shells {
-            let mut own = self.waits.iter().filter(|w| w.session == session);
+            let own = self.waits.iter().filter(|w| w.session == session);
             if own.clone().any(|w| w.shell == shell.id) {
                 continue;
             }
@@ -252,12 +267,16 @@ impl State {
                     && w.may_go_on.is_none()
                     && w.ended
                         .is_some_and(|t| shell.started_at.saturating_sub(t) < AGAIN_MS)
-                    && !own.any(|o| o.may_go_on.as_ref() == Some(&w.id))
+                    && !own.clone().any(|o| o.may_go_on.as_ref() == Some(&w.id))
             });
             let before = before.map(|w| (w.id.clone(), w.shell.clone(), w.started_at));
             let cut = shell.label.ends_with('…');
             if let Some((id, _, _)) = before.as_ref().filter(|_| !cut) {
-                self.go_on(session, id, &shell.id, shell.started_at, None);
+                let id = id.clone();
+                self.go_on(session, &id, &shell.id, shell.started_at, None);
+                if let Some(w) = self.find(session, &id) {
+                    w.runs(now_ms);
+                }
                 continue;
             }
             let may_go_on = before.map(|(id, old, started_at)| {
@@ -269,7 +288,7 @@ impl State {
                 again.push((shell.clone(), old));
                 id
             });
-            self.waits.push(Wait {
+            let mut wait = Wait {
                 session: session.to_owned(),
                 id: shell.id.clone(),
                 since: shell.started_at,
@@ -278,11 +297,24 @@ impl State {
                 command,
                 tries: 0,
                 verdict: None,
+                seen: 0,
                 ended: None,
+                seen_here: true,
                 tried_at: 0,
                 may_go_on,
-            });
+            };
+            wait.runs(now_ms);
+            self.waits.push(wait);
         }
+        // An ended one is kept as long as it may be started again, or is being compared.
+        let compared: HashSet<String> = (self.waits.iter())
+            .filter(|w| w.session == session)
+            .filter_map(|w| w.may_go_on.clone())
+            .collect();
+        self.waits.retain(|w| {
+            let kept = |t: u64| now_ms.saturating_sub(t) <= AGAIN_MS;
+            w.session != session || w.ended.is_none_or(kept) || compared.contains(&w.id)
+        });
         again
     }
 
@@ -404,24 +436,26 @@ async fn compare(inner: Arc<Inner>, place: Place, new: Shell, old: Shell) {
 async fn check(inner: Arc<Inner>, cli: ClaudeCli, place: Place, id: String, shell: Shell) {
     let session = place.session.clone();
     let asked = tokio::time::timeout(CHECK_TIMEOUT, ask(&inner, &cli, place, shell)).await;
-    let verdict = asked.ok().and_then(Result::ok);
+    let asked = asked.unwrap_or_else(|_| Err(anyhow!("it took too long")));
+    let verdict = asked.as_ref().ok().cloned();
     let mut state = inner.state();
     state.busy = false;
     let mut tries = 0;
     if let Some(w) = state.find(&session, &id) {
-        w.verdict = verdict.clone();
+        w.verdict = verdict;
         tries = w.tries;
     }
     state.save(&inner.file);
     drop(state);
-    match verdict {
-        Some(Verdict::Owner(_)) => tracing::info!("shell check: it waits on the owner"),
-        Some(Verdict::No) => tracing::info!("shell check: it doesn't wait on the owner"),
-        None => tracing::info!("shell check failed (try {tries} of {TRIES})"),
+    match asked {
+        Ok(Verdict::Owner(_)) => tracing::info!("shell check: it waits on the owner"),
+        Ok(Verdict::No) => tracing::info!("shell check: it doesn't wait on the owner"),
+        Err(e) => tracing::info!("shell check failed (try {tries} of {TRIES}): {e:#}"),
     }
     inner.wake.notify_one();
 }
 
+/// The answer for one shell. Its error is logged, so it never holds any of the session's text.
 async fn ask(
     inner: &Arc<Inner>,
     cli: &ClaudeCli,
@@ -431,7 +465,8 @@ async fn ask(
     let own = inner.clone();
     let case = tokio::task::spawn_blocking(move || gather(&place, &shell, &own.guard))
         .await
-        .context("reading what the shell runs")?;
+        // The error's own words may quote a text that was being read.
+        .map_err(|_| anyhow!("reading what the shell runs failed"))?;
     let answer: Answer = run_claude(cli, &inner.work_dir, &args(&case)?, CHECK_TIMEOUT).await?;
     let what = one_line(&answer.what).filter(|_| answer.waits_on_owner && answer.sure);
     Ok(what.map_or(Verdict::No, Verdict::Owner))
@@ -498,7 +533,7 @@ fn ends(text: &str, max: usize) -> String {
     format!("{}\n[…]\n{}", start(text, max / 2), &text[tail..])
 }
 
-/// The start of the first file in one of `folders` that `command` names, if it may be read.
+/// The start of the first script in one of `folders` that `command` names, if it may be read.
 fn script(command: &str, folders: &[PathBuf], guard: &Guard) -> Option<String> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for f in folders.iter().filter_map(|f| f.canonicalize().ok()) {
@@ -507,54 +542,141 @@ fn script(command: &str, folders: &[PathBuf], guard: &Guard) -> Option<String> {
         }
     }
     let mut from = roots.clone();
-    let mut last = "";
-    for word in words(command) {
-        let into = std::mem::replace(&mut last, word) == "cd";
-        let path = expand_tilde(word, Some(&guard.home));
-        let named = from.iter().map(|d| d.join(&path));
+    let mut into = false;
+    let mut named = Vec::new();
+    words(command, &mut named);
+    for word in named {
+        let path = filled_in(&word, &guard.home);
+        let files = from.iter().map(|d| d.join(&path));
         // Opening a file in such a folder can ask the owner on their Mac.
-        let named = named.filter(|p| privacy_folder(p, Some(&guard.home)).is_none());
-        let named: Vec<PathBuf> = named.filter_map(|p| p.canonicalize().ok()).collect();
+        let files = files.filter(|p| privacy_folder(p, Some(&guard.home)).is_none());
+        let files: Vec<PathBuf> = files.filter_map(|p| p.canonicalize().ok()).collect();
         if into {
-            from.splice(0..0, named);
-        } else if let Some(text) = named.iter().find_map(|p| readable(p, &roots)) {
+            from.splice(0..0, files);
+        } else if let Some(text) = files.iter().find_map(|p| readable(p, &roots)) {
             return Some(text);
         }
+        into = word == "cd";
     }
     None
 }
 
-/// The words of `command` that may name a file, but for those it writes to.
-fn words(command: &str) -> impl Iterator<Item = &str> {
-    let ends = |c: char| c.is_whitespace() || "'\"`;|&()<>=,{}".contains(c);
-    let mut at = 0;
-    command.split(ends).filter(move |word| {
-        let before = command[..at].trim_end_matches([' ', '"', '\'']);
-        at += word.len();
-        at += command[at..].chars().next().map_or(0, char::len_utf8);
-        !word.is_empty() && !before.ends_with('>')
-    })
+/// `word` with the home or working folder it starts with filled in, as a shell does. The working
+/// folder is what a relative path starts from anyway.
+fn filled_in(word: &str, home: &Path) -> PathBuf {
+    let under = |names: [&str; 2]| {
+        let rest = names.iter().find_map(|n| word.strip_prefix(n))?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
+    };
+    if let Some(rest) = under(["$HOME", "${HOME}"]) {
+        home.join(rest)
+    } else if let Some(rest) = under(["$PWD", "${PWD}"]) {
+        PathBuf::from(rest)
+    } else {
+        expand_tilde(word, Some(home))
+    }
 }
 
-/// The start of `file` (its links resolved): a plain text file in one of `roots`, not hidden there
-/// (but for `.scratch`), and not one that may hold keys.
+/// Add the words of `command` that may name a file, but for those it writes to, to `found`. A
+/// quoted text is one word, and then its own words: it may be a command (`bash -c "…"`).
+fn words(command: &str, found: &mut Vec<String>) {
+    let mut word = String::new();
+    let mut quoted: Vec<&str> = Vec::new();
+    // The next word is written to.
+    let mut output = false;
+    let mut chars = command.char_indices();
+    loop {
+        let next = chars.next();
+        match next {
+            Some((at, q @ ('\'' | '"'))) => {
+                let from = at + 1;
+                let mut to = command.len();
+                while let Some((i, c)) = chars.next() {
+                    if c == q {
+                        to = i;
+                        break;
+                    }
+                    match (q, c) {
+                        ('"', '\\') => word.extend(chars.next().map(|(_, c)| c)),
+                        _ => word.push(c),
+                    }
+                }
+                quoted.push(&command[from..to]);
+            }
+            Some((_, '\\')) => word.extend(chars.next().map(|(_, c)| c)),
+            // `${HOME}` is no end of a word.
+            Some((at, '$')) if command[at..].starts_with("${") => {
+                word.push('$');
+                for (_, c) in chars.by_ref() {
+                    word.push(c);
+                    if c == '}' {
+                        break;
+                    }
+                }
+            }
+            Some((_, c)) if !c.is_whitespace() && !"`;|&()<>=,{}".contains(c) => word.push(c),
+            end => {
+                if !word.is_empty() {
+                    let (word, quoted) = (std::mem::take(&mut word), std::mem::take(&mut quoted));
+                    if !std::mem::take(&mut output) {
+                        let inner =
+                            word.contains(|c: char| c.is_whitespace() || ";|&()".contains(c));
+                        found.push(word);
+                        for q in quoted.into_iter().filter(|_| inner) {
+                            words(q, found);
+                        }
+                    }
+                }
+                match end {
+                    Some((_, '>')) => output = true,
+                    Some((_, ';' | '|')) => output = false,
+                    Some(_) => {}
+                    None => return,
+                }
+            }
+        }
+    }
+}
+
+/// What the name of a script ends in.
+const SCRIPTS: [&str; 20] = [
+    "sh", "bash", "zsh", "fish", "ksh", "command", "py", "js", "mjs", "cjs", "ts", "mts", "cts",
+    "rb", "pl", "php", "lua", "kts", "groovy", "swift",
+];
+/// A file with one of these in its name may hold a key, script or not.
+const KEYS: [&str; 7] = [
+    "secret",
+    "credential",
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    ".env",
+];
+
+/// The start of `file` (its links resolved): a script in one of `roots`, not hidden there (but
+/// for `.scratch`), and not named after keys. Any other file may be data, and hold them.
 fn readable(file: &Path, roots: &[PathBuf]) -> Option<String> {
     let shown = |rel: &Path| {
         let hidden = |n: &str| n.starts_with('.') && n != ".scratch";
         !rel.iter().any(|n| hidden(&n.to_string_lossy()))
     };
     let name = file.file_name()?.to_string_lossy().to_lowercase();
-    let keys = ["secrets", "credentials"]
-        .iter()
-        .any(|k| name.starts_with(k));
-    let inside = roots.iter().filter_map(|r| file.strip_prefix(r).ok());
-    if keys || sensitive(file) || !inside.into_iter().any(shown) || !file.is_file() {
+    let known = match name.rsplit_once('.') {
+        Some((_, ext)) if SCRIPTS.contains(&ext) => true,
+        Some(_) => return None,
+        None => false,
+    };
+    let keys = KEYS.iter().any(|k| name.contains(k));
+    let mut inside = roots.iter().filter_map(|r| file.strip_prefix(r).ok());
+    if keys || sensitive(file) || !inside.any(shown) || !file.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
     let opened = std::fs::File::open(file).ok()?;
     opened.take(READ_SCRIPT).read_to_end(&mut bytes).ok()?;
-    (!bytes.contains(&0)).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    let script = (known || bytes.starts_with(b"#!")) && !bytes.contains(&0);
+    script.then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn schema() -> Value {
