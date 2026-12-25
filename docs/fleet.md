@@ -2504,14 +2504,17 @@ answering one does not hold back what the session asks next. Only the questions 
 answer count as answered: one you skipped stays open where the text asks it too.
 
 A message that leads straight into a dialog, with nothing between, is taken for that dialog's
-question when it reads as that: at least half of the telling words of each question in it are in one
-question of the dialog, with its header and options, or it only asks which, what, who, where, when or
-how, with at most one telling word and no act in it ("Which one do you prefer?", but not "Can I merge it
-for you?"). While the dialog is open, and once all of it was answered, such a message is not listed by
+question when each question in it is the same by the rule above, or asks only which, what, who, where,
+when or how without a word of what it is about ("Which one do you prefer?", "What do you think?").
+While the dialog is open, and once all of it was answered, such a message is not listed by
 itself; an item that is listed already stays. Any other question in the text is an item of its own,
 while the dialog is open and after it: only its own answer, your writing in the session or a look at
 it closes it. So one question can be there twice, in two wordings. The dialog's item comes first, and
-the assistant sends no answer to the other while a dialog is open there.
+the assistant sends no answer to the other while a dialog is open there. Both found in one look are
+one push.
+
+Stopped (a crash, a restart) while an answer of the assistant's goes out, it can't tell whether that
+arrived: it reads the question again after the start and holds it for you, and sends nothing for it.
 
 An answer from an item goes only to the question it is for: when the session has said something else
 since it was last looked at, or asks something newer, the answer is refused ("moved on") unless you

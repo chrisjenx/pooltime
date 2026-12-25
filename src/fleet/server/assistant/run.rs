@@ -306,6 +306,12 @@ fn push_mark(fp: &str) -> String {
     format!("pushed:{fp}")
 }
 
+/// The mark that an answer to the question with this fingerprint goes out: it stays where that
+/// was cut short, and nobody can tell whether it arrived.
+fn sending_mark(fp: &str) -> String {
+    format!("sending:{fp}")
+}
+
 /// [`push_held`], once per question, whatever became of its item since.
 async fn push_once(state: &Arc<FleetState>, a: &Arc<Assistant>, s: &FleetSession, fp: &str) {
     let mark = push_mark(fp);
@@ -1325,6 +1331,15 @@ impl Job {
         &self.session.machine
     }
 
+    /// The stall an item is filed with: a question behind a dialog is one the session goes on from
+    /// once that is over, however it is worded.
+    fn filed_as(&self, stall: StallKind) -> StallKind {
+        match self.behind {
+            Some(_) => StallKind::BuriedAsk,
+            None => stall,
+        }
+    }
+
     /// A look, with its peek, at the question in the session's text that its open dialog does not
     /// ask: as it would be found were the dialog not there. With that question's fingerprint.
     fn behind(&self, peek: &Peek) -> Option<(Job, Peek, String)> {
@@ -1337,7 +1352,6 @@ impl Job {
             StallKind::Question,
         ));
         job.scan = true;
-        job.session.info.state = SessionState::Working;
         job.session.info.needs = None;
         job.session.info.activity = None;
         let peek = Peek {
@@ -1345,10 +1359,18 @@ impl Job {
             tools: Vec::new(),
             ..peek.clone()
         };
-        let buried = StallKind::BuriedAsk;
-        let asks = stall::confirm(&job.session, &peek) == Some(buried);
-        let print = stall::fingerprint_for(&job.session, &peek, buried);
-        asks.then_some((job, peek, print))
+        // One it would be found to ask at work, else one it would be found to stop on.
+        for state in [SessionState::Working, SessionState::Done] {
+            job.session.info.state = state;
+            let asks = stall::confirm(&job.session, &peek);
+            if let Some(kind @ (StallKind::BuriedAsk | StallKind::Question | StallKind::Offer)) =
+                asks
+            {
+                let print = stall::fingerprint_for(&job.session, &peek, kind);
+                return Some((job, peek, print));
+            }
+        }
+        None
     }
 }
 
@@ -1425,6 +1447,7 @@ async fn look(
         exact: String::new(),
         place: String::new(),
         in_text: false,
+        cut_short: false,
         beside: None,
         joined: None,
         asked: None,
@@ -1488,7 +1511,7 @@ async fn look(
     }
     let fp = stall::fingerprint_for(&job.session, &peek, stall);
     let exact = stall::fingerprint(&job.session, &peek);
-    let place = stall::place(&job.session, &peek, stall);
+    let place = stall::place(&job.session, &peek, job.filed_as(stall));
     let in_text = fp != exact && stall::open_dialog(&peek).is_none();
     if job.scan && rec.newer_question(&peek, &fp).await {
         // What it asked last is listed, and an earlier question gives way to that.
@@ -1523,8 +1546,19 @@ async fn look(
     if asked.as_ref().is_some_and(waits) {
         marks.push(words_mark(&exact));
     }
-    let (sid, older) = (job.sid().to_string(), place.clone());
+    let (sid, older, print) = (job.sid().to_string(), place.clone(), fp.clone());
+    let sending = db(&a, move |st| st.seen(&sending_mark(&print))).await;
+    let (cut_short, print) = (matches!(sending, Ok(true)), fp.clone());
     let seen = db(&a, move |st| {
+        if cut_short {
+            // Marked for an answer whose outcome was never filed: read again, unless what is
+            // listed says all there is.
+            let waits =
+                |i: &Item| i.resolution.is_none() && i.unread.as_ref().is_some_and(|u| !u.last);
+            if st.item_for(&sid, &print)?.as_ref().is_none_or(waits) {
+                return Ok(false);
+            }
+        }
         // Filed before a question had a fingerprint of its own.
         let filed = st
             .item_for(&sid, &older)?
@@ -1558,7 +1592,8 @@ async fn look(
                 a.note_held(job.sid());
             }
             let asked = asked_of(&job.session, &peek, stall);
-            rec.stands_here(&fp, stall, &place, in_text, asked).await;
+            rec.stands_here(&fp, job.filed_as(stall), &place, in_text, asked)
+                .await;
             return End::Settled;
         }
         Err(e) => {
@@ -1587,6 +1622,7 @@ async fn look(
         exact,
         place,
         in_text,
+        cut_short,
         beside,
         joined,
         asked: asked_of(&job.session, &peek, stall),
@@ -2157,6 +2193,8 @@ struct Recorder<'a> {
     place: String,
     /// It is a question in the session's text, with no dialog open that asks it.
     in_text: bool,
+    /// An answer to it was cut short on its way ([`sending_mark`]): no other is sent.
+    cut_short: bool,
     /// The question in its text that waits beside a dialog about something else.
     beside: Option<String>,
     /// The question in its text that its dialog asks too.
@@ -2664,9 +2702,12 @@ impl Recorder<'_> {
             Action::Send { .. } if self.answered_meanwhile() => {
                 return Decided::Done(self.moved_on().await);
             }
-            Action::Send { .. } if self.job.behind.is_some() || self.just_answered() => {
+            Action::Send { .. }
+                if self.job.behind.is_some() || self.cut_short || self.just_answered() =>
+            {
                 let because = match self.job.behind {
                     Some(_) => "a dialog is open there",
+                    None if self.cut_short => "an answer may have gone out before a restart",
                     None => "you just answered there",
                 };
                 let filed = Filed {
@@ -2758,7 +2799,8 @@ impl Recorder<'_> {
     /// hears of it when the session has answered. `None`: not asked, and nothing filed.
     async fn ask_first(&self, v: &JudgeVerdict, f: &Filed) -> Option<End> {
         let text = ask::message(&v.missing)?;
-        if !f.level.sends() || self.askable != Askable::Yes || !self.asks_owner(v) {
+        let may = f.level.sends() && self.askable == Askable::Yes && !self.cut_short;
+        if !may || !self.asks_owner(v) {
             return None;
         }
         if self.just_answered() && !self.answered_meanwhile() {
@@ -2942,7 +2984,11 @@ impl Recorder<'_> {
         }
         // Marked before it goes, so a restart can never send it twice.
         let fp = self.fp.clone();
-        if let Err(e) = db(self.a, move |st| st.mark_seen(&fp, now_ms())).await {
+        let marked = db(self.a, move |st| {
+            st.mark_seen(&sending_mark(&fp), now_ms())?;
+            st.mark_seen(&fp, now_ms())
+        });
+        if let Err(e) = marked.await {
             tracing::warn!(error = %e, "assistant: fingerprint store failed; not sent");
             return End::Retry(RETRY);
         }
@@ -2963,7 +3009,11 @@ impl Recorder<'_> {
         if matches!(&sent, Ok(r) if moved_on(r)) {
             // Refused there, and so not sent: what is open now is looked at anew.
             let fp = self.fp.clone();
-            if let Err(e) = db(self.a, move |st| st.forget_seen(&fp)).await {
+            let forgot = db(self.a, move |st| {
+                st.forget_seen(&fp)?;
+                st.forget_seen(&sending_mark(&fp))
+            });
+            if let Err(e) = forgot.await {
                 tracing::warn!(error = %e, "assistant: fingerprint store failed");
             }
             return self.moved_on().await;
@@ -3411,7 +3461,11 @@ impl Recorder<'_> {
     async fn note(&self, kind: &'static str, text: String, settles: bool) {
         if settles {
             let (fp, at) = (self.fp.clone(), now_ms());
-            if let Err(e) = db(self.a, move |st| st.mark_seen(&fp, at)).await {
+            let marked = db(self.a, move |st| {
+                st.mark_seen(&fp, at)?;
+                st.forget_seen(&sending_mark(&fp))
+            });
+            if let Err(e) = marked.await {
                 tracing::warn!(error = %e, "assistant: fingerprint store failed");
             }
         }
@@ -3466,7 +3520,7 @@ impl Recorder<'_> {
             level: d.level,
             care: d.care,
             kind: d.kind,
-            stall: self.stall,
+            stall: self.job.filed_as(self.stall),
             question: d.question,
             steps: d.steps,
             suggested_answers: d.suggested_answers,
@@ -3523,7 +3577,7 @@ impl Recorder<'_> {
         let exact = self.exact.clone();
         let beside = self.beside.clone();
         let joined = self.joined.clone();
-        let behind = self.job.behind.clone();
+        let (behind, started) = (self.job.behind.clone(), self.started);
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
             // an earlier one: one item per session stands for where it is now.
@@ -3559,6 +3613,7 @@ impl Recorder<'_> {
             if settles {
                 st.mark_seen(&item.fingerprint, now)?;
                 st.mark_seen(&words_mark(&exact), now)?;
+                st.forget_seen(&sending_mark(&item.fingerprint))?;
             }
             st.log(&ActivityEntry {
                 at: now,
@@ -3576,10 +3631,18 @@ impl Recorder<'_> {
                 .as_ref()
                 .is_some_and(|a| a.state == AskState::Waiting);
             let mark = push_mark(&item.fingerprint);
-            let tells = pushes && !waits && !st.seen(&mark)?;
-            if tells {
+            let news = pushes && !waits && !st.seen(&mark)?;
+            if news {
                 st.mark_seen(&mark, now)?;
             }
+            // One push for it and the dialog it waits behind, when this very look told of that.
+            let told = match &behind {
+                Some(dialog) => st
+                    .seen_at(&push_mark(dialog))?
+                    .is_some_and(|at| at >= started),
+                None => false,
+            };
+            let tells = news && !told;
             if let Some(text) = joined.filter(|_| pushes && !waits) {
                 // Were the dialog left unanswered: the owner knows of the question in the text.
                 st.mark_seen(&push_mark(&text), now)?;
@@ -6663,6 +6726,68 @@ mod tests {
         let (s, p) = (fleet_session(&state, "s1"), the_peek(REGION));
         let fp = stall::fingerprint_for(&s, &p, StallKind::Question);
         assert!(a(&state).store().seen(&fp).unwrap());
+    }
+
+    /// Stopped while its answer went out, which may have arrived: read again after the restart, so
+    /// the question is not lost, but never answered a second time.
+    #[tokio::test]
+    async fn a_restart_while_answering_reads_the_stall_again_and_holds_it() {
+        for listed in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let sessions = || vec![blocked("s1", "default", "o/shop", "Which region?")];
+            let reply = || {
+                judged(verdict(
+                    Verdict::Reply,
+                    Confidence::High,
+                    Some("Use region B."),
+                ))
+            };
+            {
+                let state = fleet_in(d.path(), on());
+                level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+                report_default(&state, sessions());
+                let runs = AtomicUsize::new(usize::from(!listed));
+                let f = fake(&state, "m1", move |c| match c {
+                    Command::Peek { .. } => peeked(REGION),
+                    // Listed as unread first.
+                    Command::Judge { .. } if runs.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        CommandResult::default()
+                    }
+                    Command::Judge { .. } => reply(),
+                    Command::Reply { .. } => silent(),
+                    _ => ok(),
+                });
+                let mut sup = Supervisor::new(a(&state).clone());
+                if listed {
+                    run(&mut sup, &state).await;
+                    assert!(open(&state)[0].unread.is_some());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                sup.tick(&state).await;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while f.replies().is_empty() {
+                    assert!(Instant::now() < deadline, "no answer went out");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                drop(sup);
+                assert_eq!(open(&state).len(), usize::from(listed));
+            }
+            for judges in [1, 0] {
+                let state = fleet_in(d.path(), on());
+                report_default(&state, sessions());
+                let f = fake(&state, "m1", answers(REGION, reply()));
+                let mut sup = Supervisor::new(a(&state).clone());
+                for _ in 0..3 {
+                    run(&mut sup, &state).await;
+                }
+                assert_eq!(f.judges().len(), judges, "{listed}: once");
+                assert!(f.replies().is_empty(), "{listed}: {:?}", f.replies());
+                let items = open(&state);
+                assert_eq!(items.len(), 1, "{listed}");
+                assert_eq!((items[0].kind, &items[0].unread), (ItemKind::Held, &None));
+                assert!(items[0].reason.contains("may have gone out"), "{items:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -11317,12 +11442,35 @@ mod tests {
         for l in [Level::Watch, Level::Safe, Level::Autopilot] {
             for (text, dialog, listed) in [
                 (TABLE, "Which table layout do you want?", true),
-                ("PR #12 is up. Can I merge it for you?", CART, true),
-                ("It is unused. Should I delete it?", CART, true),
-                ("Two are drawn. Which one do you prefer?", CART, false),
-                ("Two are drawn. Which layout do you want?", CART, false),
                 (
-                    "Should I drop the orders table? Which layout do you want?",
+                    "Should I delete the table?",
+                    "Which table layout do you want?",
+                    true,
+                ),
+                (
+                    "PR #12 is up. Should I merge #12?",
+                    "Which title should #12 get?",
+                    true,
+                ),
+                (
+                    "Should I delete the old table?",
+                    "Which old layout should I copy for the new table?",
+                    true,
+                ),
+                ("Which region should I use?", "Dark or light?", true),
+                ("Where do you want the backups?", CART, true),
+                (
+                    "Can I deploy it?",
+                    "Which region should I deploy the docs to?",
+                    true,
+                ),
+                ("Which one gets merged?", CART, true),
+                ("PR #12 is up. Can I merge it for you?", CART, true),
+                ("Two are drawn. Which layout do you want?", CART, true),
+                ("Two are drawn. Which one do you prefer?", CART, false),
+                ("Two are drawn. What do you think?", CART, false),
+                (
+                    "Should I drop the orders table? Which one do you want?",
                     CART,
                     true,
                 ),
@@ -11366,6 +11514,24 @@ mod tests {
                 }
                 assert!(t.fake.replies().is_empty());
             }
+        }
+    }
+
+    /// One look that lists both tells the owner's phone once, now and when the dialog is over.
+    #[tokio::test]
+    async fn a_text_and_the_dialog_after_it_are_one_push() {
+        for l in [Level::Safe, Level::Autopilot] {
+            let mut t = Story::new().await;
+            level(&t.state, "default", "o/shop", l, Care::Normal);
+            t.told
+                .says("Which region should I use?")
+                .asks(&["Dark or light?"]);
+            let needs = Some("answer: Dark or light? (A / B)");
+            t.goes(SessionState::Blocked, needs).await;
+            assert_eq!((open(&t.state).len(), t.pushes().await), (2, 1), "{l:?}");
+            t.told.answered(&["Dark or light?"]).says("Going on.");
+            t.goes(SessionState::Working, None).await;
+            assert_eq!((open(&t.state).len(), t.pushes().await), (1, 1), "{l:?}");
         }
     }
 

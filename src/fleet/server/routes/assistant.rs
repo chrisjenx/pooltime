@@ -3924,26 +3924,30 @@ mod tests {
     async fn what_a_view_sends_is_never_the_owners_typed_word() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // A session each: the first reply closes what is open in its own, in the background.
+        let sessions = ["s1", "s2"].map(|s| blocked(s, "default", "o/homelab"));
+        report_default(&state, sessions.to_vec());
         let _f = fake(&state, "m1", agent(true));
         let view = token(&state, Role::View, "phone");
         let id = insert(
             &state,
-            &item("default", "s1", ItemKind::WouldReply, Some("B"), true),
+            &item("default", "s2", ItemKind::WouldReply, Some("B"), true),
         );
         let later = now_ms() + 60 * 60_000;
-        for (path, text) in [
+        for (sid, path, text) in [
             (
+                "s1",
                 "/fleet/v1/sessions/s1/reply".to_owned(),
                 "Use region C now.",
             ),
             (
+                "s2",
                 format!("/fleet/v1/assistant/items/{id}/answer"),
                 "Use region B now.",
             ),
         ] {
             let lines = crate::fleet::grounds::line_keys(text);
-            let typed = || a(&state).store().was_typed("s1", later, &lines).unwrap();
+            let typed = || a(&state).store().was_typed(sid, later, &lines).unwrap();
             assert!(typed());
             let body = json!({"text": text, "force": true});
             let (status, v) = send(&state, "POST", &path, &view, Some(body)).await;

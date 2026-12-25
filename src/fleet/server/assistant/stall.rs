@@ -4,7 +4,7 @@
 //! permission prompts, where a miss is the dangerous direction (a permission is always held, a
 //! question can be answered), so those cues are wide.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -465,62 +465,28 @@ fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
     !asks.is_empty() && asks.iter().all(there)
 }
 
-/// What a question for a choice begins with.
-const CHOOSES: &[&str] = &["which", "what", "who", "where", "when", "how"];
-
-/// Whether a word says what a question is about.
-fn tells(word: &str) -> bool {
-    !word.is_empty() && !PLAIN.contains(&word) && !CHOOSES.contains(&word)
-}
-
 /// Whether all that a message asks which led straight into a dialog reads as that dialog's own
-/// question: each has at least half of its telling words in one question there, with its header and
-/// options, or only asks for a choice ([`only_chooses`]). In doubt it does
+/// question: each is the same question ([`same_question`]) or a [`bare_choice`]. In doubt it does
 /// not: a question listed twice is better than one that is lost.
 pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
-    let of = |d: &pooltime_plugin::Question| {
-        let options = d.options.iter().map(|o| o.label.as_str());
-        let all = [d.question.as_str(), d.header.as_deref().unwrap_or_default()];
-        telling(&all.into_iter().chain(options).collect::<Vec<_>>().join(" "))
-    };
-    let there: Vec<BTreeSet<String>> = dialog.iter().map(of).collect();
-    let own = |q: &String| {
-        let says = telling(q);
-        let shared = |d: &BTreeSet<String>| says.intersection(d).count();
-        let shares = |d: &BTreeSet<String>| shared(d) > 0 && shared(d) * 2 >= says.len();
-        there.iter().any(shares) || (says.len() <= 1 && only_chooses(q))
-    };
+    let own = |q: &String| bare_choice(q) || dialog.iter().any(|d| same_question(q, &d.question));
     let asks = all_asks(message);
     !asks.is_empty() && asks.iter().all(own)
 }
 
-/// Whether a question with next to no telling words asks which, what or how, and not whether to act
-/// or about an act ("Which one do you prefer?", but not "Can I merge it?" or "When do I merge it?").
-fn only_chooses(question: &str) -> bool {
+/// Whether a question asks for a choice with no word of what it is about ("Which one do you
+/// prefer?", "What do you think?"), and not whether to do something ("Can I go on?").
+fn bare_choice(question: &str) -> bool {
+    const CHOOSES: &[&str] = &["which", "what", "who", "where", "when", "how"];
     // What a yes-or-no question begins with.
     const WHETHER: &[&str] = &[
         "am", "are", "can", "could", "do", "does", "is", "may", "shall", "should", "will", "would",
     ];
-    // What a verb for something done comes right after.
-    const ACTS: &[&str] = &["i", "we", "to", "be"];
     let bare = words(&question.replace(':', " "));
-    let all: Vec<&str> = bare.split(' ').collect();
-    let Some(asks) = all.iter().position(|w| CHOOSES.contains(w)) else {
-        return false;
-    };
-    let first = !all[..asks].iter().any(|w| WHETHER.contains(w) || tells(w));
-    first && !(all.windows(2)).any(|p| ACTS.contains(&p[0]) && tells(p[1]))
-}
-
-/// The words of `text` that say what it is about, each once, a plural as its singular.
-fn telling(text: &str) -> BTreeSet<String> {
-    let bare = words(&text.replace(':', " "));
-    let telling = bare.split(' ').filter(|w| tells(w));
-    let one = |w: &str| match w.strip_suffix('s') {
-        Some(o) if o.len() > 2 && !o.ends_with('s') => o.to_owned(),
-        _ => w.to_owned(),
-    };
-    telling.map(one).collect()
+    let first = |of: &[&str]| bare.split(' ').position(|w| of.contains(&w));
+    let plain = |w: &str| PLAIN.contains(&w) || CHOOSES.contains(&w) || w == "think";
+    let whether = first(WHETHER).unwrap_or(usize::MAX);
+    first(CHOOSES).is_some_and(|c| c < whether) && bare.split(' ').all(plain)
 }
 
 /// All that a message asks the owner, with what it closes on.
@@ -2040,68 +2006,74 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_in_reads_as_the_dialogs_question_by_half_its_telling_words() {
-        let ask = |question: &str, options: &[&str]| pooltime_plugin::Question {
-            question: question.into(),
-            header: Some("Checkout".into()),
-            options: (options.iter())
-                .map(|l| pooltime_plugin::QuestionOption {
-                    label: (*l).into(),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let cart = ask(
-            "Which layout should I use for the cart?",
-            &["Wide columns", "Narrow rows"],
-        );
-        let table = ask("Which table layout do you want?", &[]);
-        let one = std::slice::from_ref(&cart);
-        let both = &[cart.clone(), table.clone()];
+    fn a_lead_in_is_the_dialogs_question_in_its_words_or_as_a_bare_choice() {
+        const CART: &str = "Which layout should I use for the cart?";
+        const LONG: &str = "Should I delete the old orders table on staging?";
         for (text, dialog, own) in [
-            // At most one telling word: a choice, or that word is there.
-            ("Which one do you prefer?", one, true),
-            ("Which layout do you want?", one, true),
-            ("Which style do you want?", one, true),
-            ("Where do you want the button?", one, true),
-            ("Can I use rows?", one, true),
-            // An act, whatever it begins with.
-            ("Can I merge it for you?", one, false),
-            ("Should I delete it?", one, false),
-            ("Can I go on?", one, false),
-            ("When should I merge it?", one, false),
-            ("Should this merge when you like?", one, false),
-            ("Do you want to merge it when you can?", one, false),
-            // Half of them there, and less than half.
-            ("Which cart theme do you want?", one, true),
-            ("Which layouts do you want on phones?", one, true),
-            ("Which cart theme colour do you want?", one, false),
-            ("Which one looks best?", one, false),
-            // In its header and options.
-            ("Do you want wide columns at checkout?", one, true),
+            // The same words, or the whole of the shorter one.
+            (
+                "Two are drawn. Which layout should I use for the **cart**?",
+                CART,
+                true,
+            ),
+            (
+                "Should I delete the old orders table on staging? It is unused.",
+                LONG,
+                true,
+            ),
+            // A choice that says nothing of what it is about.
+            ("Which one do you prefer?", CART, true),
+            ("What do you think?", CART, true),
+            ("Which would you like?", CART, true),
+            ("Two are drawn. So, which one do you want?", CART, true),
+            // No choice, or one with any word of its own.
+            ("Should I go on?", CART, false),
+            ("Can I do it when you like?", CART, false),
+            ("Which layout do you want?", CART, false),
+            ("Which style do you want?", CART, false),
+            (
+                "Should I delete the table?",
+                "Which table layout do you want?",
+                false,
+            ),
+            (
+                "PR #12 is up. Should I merge #12?",
+                "Which title should #12 get?",
+                false,
+            ),
             (
                 "Should I delete the old table?",
-                &[table.clone()][..],
+                "Which old layout should I copy for the new table?",
                 false,
             ),
-            // Not half in one question, though in two together.
+            ("Which region should I use?", "Dark or light?", false),
+            ("Where do you want the backups?", CART, false),
             (
-                "Do you want narrow table text for the old phones?",
-                &both[..],
+                "Can I deploy it?",
+                "Which region should I deploy the docs to?",
                 false,
             ),
-            // Each question of the text counts.
+            ("Which one gets merged?", CART, false),
+            // Each question of the text counts, and one is no question.
             (
-                "Should I drop the orders table? Which layout do you want?",
-                one,
+                "Should I drop the orders table? Which one do you want?",
+                CART,
                 false,
             ),
-            ("Two layouts are drawn.", one, false),
+            ("Two layouts are drawn.", CART, false),
         ] {
-            assert_eq!(reads_as(text, dialog), own, "{text}");
+            let dialog = [pooltime_plugin::Question {
+                question: dialog.into(),
+                // These count for nothing.
+                header: Some("Delete table region".into()),
+                options: vec![pooltime_plugin::QuestionOption {
+                    label: "Merge and deploy the layout".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }];
+            assert_eq!(reads_as(text, &dialog), own, "{text}");
         }
-        assert!(!reads_as("Should I delete the old table?", &[]));
     }
 
     /// With a dialog open, only that dialog's item stands, whatever the place.
