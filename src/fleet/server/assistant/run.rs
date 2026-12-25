@@ -2160,7 +2160,7 @@ pub(crate) fn looks_of(
         from: "message".into(),
         ..Default::default()
     }));
-    looks::trackers(&ids, &known, look_first.is_some(), &mut own);
+    looks::trackers(&ids, &known, look_first, &mut own);
     let inside = if asks.is_empty() { 0 } else { own.len() };
     own.extend(linked);
     looks::once(&mut own);
@@ -10513,7 +10513,7 @@ mod tests {
             looks
         };
         let page = "https://t.example/w/issue/ABC-1710/form";
-        let all = found(Some("the eight mocks"));
+        let all = found(Some("the eight mocks, as in ABC-1711"));
         let mut targets: Vec<&str> = all.iter().map(|l| l.target.as_str()).collect();
         let first = targets[0];
         assert_eq!(first, "~/x/all.html", "a page may have the mocks");
@@ -10626,6 +10626,53 @@ mod tests {
                 let issue = "https://github.com/o/shop/issues/163";
                 assert_eq!(item.looks.iter().any(|l| l.target == issue), link);
             }
+        }
+    }
+
+    /// What the brief links to is put right too, and what the owner typed stays (a page fetched
+    /// from the web or a stranger's comment never gets here as `tracker`).
+    #[tokio::test]
+    async fn a_briefs_links_are_in_the_right_workspace() {
+        use crate::fleet::proto::{AskType, TodoAlso};
+        let page = |ws: &str| format!("https://linear.app/{ws}/issue/ABC-1710");
+        let known = |from: &str, target: String| pooltime_plugin::Shown {
+            label: "ABC".into(),
+            target,
+            from: from.into(),
+            ..Default::default()
+        };
+        let base = |ws: &str| known("tracker", format!("https://linear.app/{ws}/issue/"));
+        let typed = known("tracker_owner", page("wrong"));
+        for (shown, want) in [
+            (vec![], page("wrong")),
+            (vec![base("right")], page("right")),
+            (vec![base("right"), base("wrong"), typed], page("wrong")),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = on();
+            let keeps = ProfileCfg {
+                store_text: Some(true),
+                ..ProfileCfg::default()
+            };
+            cfg.profiles.insert("default".into(), keeps);
+            let state = fleet_in(d.path(), cfg);
+            level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+            report_default(&state, vec![done("s1", "o/shop")]);
+            let mut v = verdict(Verdict::Hold, Confidence::High, None);
+            (v.ask_type, v.brief.job) = (AskType::Physical, Some(true));
+            v.brief.also = vec![TodoAlso {
+                label: "the form".into(),
+                link: Some(page("wrong")),
+                ..TodoAlso::default()
+            }];
+            let mut p = the_peek(&["Is the data form set?"]);
+            p.shown.clone_from(&shown);
+            let _f = fake(&state, "m1", answers_peek(p, judged(v)));
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let item = open(&state).remove(0);
+            let got: Vec<_> = item.looks.iter().map(|l| l.target.clone()).collect();
+            assert_eq!(got, [want], "{shown:?}");
         }
     }
 

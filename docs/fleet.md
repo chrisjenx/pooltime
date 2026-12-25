@@ -2636,23 +2636,26 @@ there before anything was read:
 - `asked_at`: when the session wrote the message that asks (Unix ms). Left out when its machine does
   not say (an older agent); `created_at` is when it was listed.
 - `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog (each question, its
-  options, their descriptions and previews) and the message link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`, or any other name of its machine for itself: `0.0.0.0`, `[::1]`, `127.…`, `….localhost`),
+  options, their descriptions and previews) and the message link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`, or any other name of its machine for itself, read as a browser reads it: `0.0.0.0`, `[::1]`, `127.1`, `….localhost`),
   any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then the
   issues and pull requests that the question, the brief, the answers and the message name: `owner/repo#12`,
   and `#12` where the text calls it an issue or a pull request, or the session worked with that number
   itself, and names no other project beside it ("infra #36" is nobody's). An issue of another tracker
-  that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens where the session's messages or dialogs gave the `https://`
-  address of that very issue. Else its address is built (`from: "built"`; the row says `(link built)`) where the same session has the page of
-  another issue of its key (`ABC`), tool input and output counting too: only of `https://linear.app/<workspace>/issue/` and
-  `https://<site>.atlassian.net/browse/`, from which only that much is taken, with the id behind it. Nobody
-  fetches it: it opens in your browser, or not. With two workspaces for one key, or none, it is only named.
-  What tools gave back wins over what the session wrote: an address it gave in another workspace than theirs leads to
-  theirs, marked as built, or, where they name two, nowhere, unless it is in one of them. A result that has the very
-  address the session wrote before, or that is a subagent's report, is no such word. Without an address it is only named, with `wont: "no address"`, and only where the judge says to
-  look at something first. A label that looks like a file on
+  that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens where you typed its address in
+  the session, or the session's messages or dialogs gave one. Else its address is built (`from: "built"`; the row says
+  `(built, linear.app/acme)`) from where the issues of its key (`ABC`) are, by only two sources: your own typed
+  messages (never the session's first, which another session may have written), and the results of the tracker's own MCP
+  tools, by the exact name of their server (`linear`, `linear-server`, `atlassian`, `jira`, and those of Claude's connectors and plugins). Of such a result the
+  own address of an issue or a comment counts; where it has none, what its texts link to does too, but as a text may be
+  anyone's, that only builds an address and never overrules one (the session's is a `maybe` then). Known are only the forms
+  `https://linear.app/<workspace>/issue/` and `https://<site>.atlassian.net/browse/`. A web page, a command's
+  output, a file, GitHub or a subagent says nothing of it. The own addresses and yours also overrule an address the session gave in another
+  workspace; what you typed is never replaced. Where they name several workspaces nothing is built, and an address in none of
+  them is a `maybe`. Nobody fetches a built address: it opens in your browser, or not. Without any address an issue is only named,
+  with `wont: "no address"`, where the judge names it, or names something else to look at first and these sources know its key. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
   after the session's folder, and one in its home starts with `~/`. A label that is or names an address
-  gives way to the name of the host it opens. Kept as the other text is, so not for a profile without `store_text`
+  gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
 
   Where the judge names something to look at first, or the question asks about something shown ("Are the
