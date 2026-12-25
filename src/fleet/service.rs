@@ -571,8 +571,7 @@ pub fn uninstall(
     Ok((had, pending))
 }
 
-/// How long a booted-out service may take to go: launchd kills it after its `ExitTimeOut` (20
-/// seconds unless the plist says otherwise).
+/// How long a booted-out service may take to go (launchd kills it after its `ExitTimeOut`).
 const GONE_WITHIN: Duration = Duration::from_secs(40);
 /// How long `launchctl bootstrap` is tried again: it is refused while the old job is torn down,
 /// and until it works nothing runs at all.
@@ -599,10 +598,12 @@ fn reload(
     let target = format!("{domain}/{label}");
     let step = Duration::from_secs(1);
     let tries = |d: Duration| d.as_secs() / step.as_secs();
-    // Fails when it isn't loaded, which is fine.
-    launchctl(&["bootout", &target])?;
+    // From here on an error must not end it: with the service booted out, going on is all that
+    // brings it back. (`bootout` fails when it isn't loaded, which is fine.)
+    let mut launchctl = |a: &[&str]| launchctl(a).unwrap_or_else(|e| (false, format!("{e:#}")));
+    launchctl(&["bootout", &target]);
     for _ in 0..tries(GONE_WITHIN) {
-        if !launchctl(&["print", &target])?.0 {
+        if !launchctl(&["print", &target]).0 {
             break;
         }
         pause(step);
@@ -613,7 +614,7 @@ fn reload(
         if n > 0 {
             pause(step);
         }
-        let (ok, out) = launchctl(&["bootstrap", domain, plist])?;
+        let (ok, out) = launchctl(&["bootstrap", domain, plist]);
         if ok {
             loaded = true;
             break;
@@ -629,7 +630,7 @@ fn reload(
     let mut last = String::new();
     for _ in 0..tries(BACK_WITHIN) {
         pause(step);
-        last = launchctl(&["print", &target])?.1;
+        last = launchctl(&["print", &target]).1;
         if launchd_running(&last) {
             return Ok(());
         }
@@ -639,10 +640,44 @@ fn reload(
         BACK_WITHIN.as_secs(),
         if launchd_refuses(&last) {
             " (launchd refuses its binary)"
+        } else if launchd_cant_start(&last) {
+            " (launchd can't start its program: EX_CONFIG)"
         } else {
             ""
         }
     )
+}
+
+/// The program a plist or unit starts.
+fn program(definition: &str) -> Option<PathBuf> {
+    let (_, after) = definition
+        .split_once("<key>ProgramArguments</key>")
+        .and_then(|(_, r)| r.split_once("<string>"))
+        .or_else(|| definition.split_once("ExecStart=\""))?;
+    let end = after.find(['<', '"'])?;
+    let plain = after[..end]
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    Some(PathBuf::from(plain))
+}
+
+/// Make sure the service can start again before it is stopped. Homebrew takes the command away
+/// while it upgrades: then it is linked back first (`relink`), and when it can't be, this fails.
+fn startable(
+    program: Option<&Path>,
+    relink: &dyn Fn(&Path) -> anyhow::Result<crate::brew::Relinked>,
+) -> anyhow::Result<()> {
+    let Some(p) = program.filter(|p| p.is_absolute() && !p.exists()) else {
+        return Ok(());
+    };
+    let homebrew = crate::brew::prefix_of(p).is_some_and(|x| x.join("Cellar/pooltime").is_dir());
+    if homebrew && relink(p)? == crate::brew::Relinked::Busy {
+        bail!("a Homebrew upgrade of pooltime is running; try again when it is done");
+    }
+    anyhow::ensure!(p.exists(), "{} is missing: reinstall pooltime", p.display());
+    Ok(())
 }
 
 /// Restart an installed service onto whatever binary its definition names ([`reload`],
@@ -655,6 +690,10 @@ pub fn restart(job: &Job, paths: &Paths) -> anyhow::Result<bool> {
         return Ok(false);
     };
     let env = Env::from_process(paths)?;
+    let definition =
+        std::fs::read_to_string(&at).with_context(|| format!("reading {}", at.display()))?;
+    startable(program(&definition).as_deref(), &crate::brew::relink_now)
+        .context("not restarted, so that what runs now goes on")?;
     if cfg!(target_os = "macos") {
         let label = job.label();
         if daemon_path(job).exists() {
@@ -761,9 +800,20 @@ pub enum Status {
         at: PathBuf,
         /// `None`: couldn't ask launchd or systemd.
         running: Option<bool>,
-        /// launchd won't start it: it holds the job to a binary an update has replaced.
-        refused: bool,
+        /// Why it can't start, when that can be told.
+        trouble: Option<Trouble>,
     },
+}
+
+/// Why an installed service can't start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The program its definition names is gone.
+    Missing(PathBuf),
+    /// launchd holds the job to a binary an update has replaced.
+    Refused,
+    /// launchd says `EX_CONFIG`, not why.
+    CantStart,
 }
 
 /// Whether `launchctl print` output says the job runs now.
@@ -771,14 +821,38 @@ pub fn launchd_running(print: &str) -> bool {
     print.lines().any(|l| l.trim() == "state = running")
 }
 
-/// Whether `launchctl print` output says launchd refuses to start the job's binary: it is stopped,
-/// and the job "needs LWCR update" or ended with `EX_CONFIG`.
+/// Whether `launchctl print` output says launchd refuses the job's binary: it is stopped, and
+/// "needs LWCR update".
 pub fn launchd_refuses(print: &str) -> bool {
+    let mut lines = print.lines().map(str::trim);
     !launchd_running(print)
-        && print.lines().map(str::trim).any(|l| {
-            (l.starts_with("properties = ") && l.contains("needs LWCR update"))
-                || l == "last exit code = 78: EX_CONFIG"
-        })
+        && lines.any(|l| l.starts_with("properties = ") && l.contains("needs LWCR update"))
+}
+
+/// Whether it says launchd couldn't start the job's program at all: a refused binary, or none
+/// there.
+pub fn launchd_cant_start(print: &str) -> bool {
+    let mut lines = print.lines().map(str::trim);
+    !launchd_running(print) && lines.any(|l| l == "last exit code = 78: EX_CONFIG")
+}
+
+/// Why the job can't start, given its definition and what launchd prints about it.
+fn trouble(definition: Option<&str>, print: Option<&str>) -> Option<Trouble> {
+    if print.is_some_and(launchd_running) {
+        return None;
+    }
+    if let Some(p) = definition
+        .and_then(program)
+        .filter(|p| p.is_absolute() && !p.exists())
+    {
+        return Some(Trouble::Missing(p));
+    }
+    let print = print?;
+    if launchd_refuses(print) {
+        Some(Trouble::Refused)
+    } else {
+        launchd_cant_start(print).then_some(Trouble::CantStart)
+    }
 }
 
 /// The service's [`Status`], from its definition and launchd or systemd.
@@ -805,11 +879,12 @@ pub fn status(job: &Job, paths: &Paths) -> anyhow::Result<Status> {
         let print = run("launchctl", &["print", &target])
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let definition = std::fs::read_to_string(&at).ok();
         return Ok(Status::Installed {
             kind,
             at,
             running: print.as_deref().map(launchd_running),
-            refused: print.as_deref().is_some_and(launchd_refuses),
+            trouble: trouble(definition.as_deref(), print.as_deref()),
         });
     }
     if !path.exists() {
@@ -822,7 +897,7 @@ pub fn status(job: &Job, paths: &Paths) -> anyhow::Result<Status> {
         kind: "systemd user unit",
         at: path,
         running,
-        refused: false,
+        trouble: None,
     })
 }
 
@@ -921,16 +996,49 @@ mod tests {
     #[test]
     fn a_job_launchd_refuses_is_told_from_one_that_stopped() {
         assert!(launchd_refuses(REFUSED));
-        assert!(launchd_refuses(
-            "\tstate = waiting\n\tlast exit code = 78: EX_CONFIG\n"
-        ));
+        // `EX_CONFIG` alone is also what a missing program gives.
+        let bare = "\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n";
+        assert!(!launchd_refuses(bare) && launchd_cant_start(bare));
         assert!(!launchd_refuses(
             "\tstate = waiting\n\tlast exit code = 1\n"
         ));
         // It runs: what happened before doesn't matter.
-        assert!(!launchd_refuses(
-            &REFUSED.replace("spawn scheduled", "running")
-        ));
+        let runs = REFUSED.replace("spawn scheduled", "running");
+        assert!(!launchd_refuses(&runs));
+        let gone = "<key>ProgramArguments</key>\n<array>\n<string>/no/such&amp;/pooltime</string>";
+        assert_eq!(
+            trouble(Some(gone), Some(REFUSED)),
+            Some(Trouble::Missing("/no/such&/pooltime".into()))
+        );
+        assert_eq!(trouble(Some(gone), Some(&runs)), None);
+        let there = gone.replace("/no/such&amp;/pooltime", "/bin/sh");
+        assert_eq!(trouble(Some(&there), Some(REFUSED)), Some(Trouble::Refused));
+        assert_eq!(trouble(Some(&there), Some(bare)), Some(Trouble::CantStart));
+    }
+
+    #[test]
+    fn a_service_whose_program_is_gone_is_not_stopped() {
+        use crate::brew::Relinked;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin/pooltime");
+        std::fs::create_dir_all(d.path().join("Cellar/pooltime")).unwrap();
+        std::fs::create_dir_all(d.path().join("bin")).unwrap();
+        let e = startable(Some(&bin), &|_| Ok(Relinked::Busy)).unwrap_err();
+        assert!(e.to_string().contains("is running"), "{e}");
+        assert!(startable(Some(&bin), &|_| anyhow::bail!("none runs")).is_err());
+        startable(Some(&bin), &|b| {
+            std::fs::write(b, "")?;
+            Ok(Relinked::To(
+                crate::version::Version::parse("1.0.0").unwrap(),
+            ))
+        })
+        .unwrap();
+        // There: nothing is asked of Homebrew. Gone, and not Homebrew's: no restart.
+        startable(Some(&bin), &|_| panic!("asked")).unwrap();
+        let other = d.path().join("other/bin/pooltime");
+        assert!(startable(Some(&other), &|_| panic!("asked")).is_err());
+        let unit = render_unit(&Job::new(Role::Agent), &bin, &["agent".into()], &paths());
+        assert_eq!(program(&unit), Some(bin));
     }
 
     #[test]

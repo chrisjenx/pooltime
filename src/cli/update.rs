@@ -613,8 +613,8 @@ impl Sys for RealSys {
             let bin = brew.with_file_name("pooltime");
             let back = tokio::task::spawn_blocking(move || crate::brew::relink_now(&bin)).await?;
             let back = match back {
-                Ok(Some(v)) => format!("; pooltime {v} was linked back"),
-                Ok(None) => String::new(),
+                Ok(crate::brew::Relinked::To(v)) => format!("; pooltime {v} was linked back"),
+                Ok(_) => String::new(),
                 Err(e) => format!("; the `pooltime` command is gone: {e:#}"),
             };
             return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st}){back}"));

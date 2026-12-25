@@ -23,8 +23,9 @@ An upgrade that goes wrong must leave a machine online on the version it had, by
 - **An in-place re-execution hides this**: launchd is not asked, so the agent runs, but its next
   crash or restart may be refused.
 - **The Homebrew hang, reproduced in a separate Homebrew** by making `build.rb` sleep: today's
-  formula loses its command and stays stuck. A formula with a bottle upgrades normally, because
-  pouring never runs `build.rb`.
+  formula loses its command and stays stuck. A formula with a bottle doesn't run `build.rb`. It is
+  unpacked by another sandboxed child (`sandbox_operation.rb`), which could hang too, but before
+  the old version is unlinked: made to hang, the command kept working, and the next try succeeded.
 - **Ending brew's process group is not enough** (as #407 proposed): the stuck child is in a process
   group of its own and survived it. The whole process tree has to be ended.
 - **Every agent moves at once** because each follows the version the server names, whether or not
@@ -101,6 +102,10 @@ the command. Until moved, an agent updates in place as before.
 - At the limit it ends the whole process tree, collected before the first signal: `TERM`, then `KILL`.
 - After any failure: if the command is gone or doesn't run, it is linked to the newest version in
   the Cellar that runs. The links are written directly, since `brew` may be what is stuck.
+- The agent looks every minute whether the command is there, and links it back when it is not,
+  ending an install of pooltime that has been stuck for 5 minutes. Stopped in the middle of an
+  upgrade, it links its own version back before it exits. (A machine that loses power in those
+  seconds is covered by the launcher, part 3.)
 - One older keg stays to go back to, and is removed at the next upgrade.
 
 ### One machine first
