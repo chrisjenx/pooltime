@@ -2180,7 +2180,9 @@ pub(crate) fn looks_of(
         inside,
         judged: look_first.is_some(),
     });
-    (looks::find(own, shown, put, meant), at)
+    let mut found = looks::find(own, shown, put, meant);
+    looks::right_workspace(&mut found, shown);
+    (found, at)
 }
 
 /// Add every issue and pull request an item names to its `looks`: first those the owner reads of on
@@ -3949,6 +3951,10 @@ impl Recorder<'_> {
             if !link.is_empty() && !looks.iter().any(|l| l.target == link) {
                 looks.push(Look::new(from.clone(), link.to_owned()));
             }
+        }
+        // The brief may name the page that the session gave.
+        if let Some(p) = self.peek {
+            looks::right_workspace(&mut looks, &p.shown);
         }
         let said = [d.question.as_deref()].into_iter().flatten();
         let said = said.chain(d.suggested_answers.iter().map(String::as_str));
@@ -10563,6 +10569,16 @@ mod tests {
             let built: Vec<&str> = built.map(|l| l.target.as_str()).collect();
             assert_eq!(built, ["https://linear.app/shop/issue/ABC-1711"]);
         }
+        // The session's message has the issue in another workspace than its tools say.
+        known.shown[0].target = "https://linear.app/right/issue/".into();
+        let wrong = "https://linear.app/wrong/issue/ABC-1710";
+        known.said = vec![format!("Drawn in [the form]({wrong}).")];
+        let (looks, _) = looks_of(&s, &known, StallKind::Question, Some("ABC-1710"));
+        let right = "https://linear.app/right/issue/ABC-1710";
+        assert!(looks
+            .iter()
+            .any(|l| l.target == right && l.from == looks::BUILT));
+        assert!(!looks.iter().any(|l| l.target == wrong), "{looks:?}");
         // With nothing to look at first, no name without an address.
         assert!(!found(None).iter().any(|l| l.target == "ABC-1711"));
     }

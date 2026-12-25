@@ -2645,7 +2645,10 @@ there before anything was read:
   address of that very issue. Else its address is built (`from: "built"`; the row says `(link built)`) where the same session has the page of
   another issue of its key (`ABC`), tool input and output counting too: only of `https://linear.app/<workspace>/issue/` and
   `https://<site>.atlassian.net/browse/`, from which only that much is taken, with the id behind it. Nobody
-  fetches it: it opens in your browser, or not. With two workspaces for one key, or none, it is only named, with `wont: "no address"`, and only where the judge says to
+  fetches it: it opens in your browser, or not. With two workspaces for one key, or none, it is only named.
+  What tools gave back wins over what the session wrote: an address it gave in another workspace than theirs leads to
+  theirs, marked as built, or, where they name two, nowhere, unless it is in one of them. A result that has the very
+  address the session wrote before, or that is a subagent's report, is no such word. Without an address it is only named, with `wont: "no address"`, and only where the judge says to
   look at something first. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
   after the session's folder, and one in its home starts with `~/`. A label that is or names an address
