@@ -3068,7 +3068,7 @@ and `not settled` for what is still open.
 - `Also see` names the other places that may have steps, as in the `To do` row of [the card](#the-item-card).
 - Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
   question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
-  steps`), with `Also see` in sight. A card too small for all of it opens on the job: the session's message is above.
+  steps`), with `Also see` in sight. Steps over the 24th are on the card alone (`+2 more steps on the card`). A card too small for all of it opens on the job: the session's message is above.
 - When a step, what leads them in or the line after them changes, the first `enter` says `look again`.
 - `I found no steps` only means that: there may be some. To ask the session is then an option, and the pick only where
   the question points to no other place; `enter` sends that and the job stays here.

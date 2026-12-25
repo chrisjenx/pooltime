@@ -780,12 +780,14 @@ impl App {
         }
         if let Some(b) = i.brief.as_deref().filter(|b| b.job == Some(true)) {
             let open = b.todo.iter().filter(|s| s.open).count();
+            let extra = b.passages.iter().flat_map(|p| &p.lines);
+            let all = b.todo.len() + extra.filter(|l| l.extra).count();
             let what = match b.todo.iter().all(|s| s.value.is_some() || s.open) {
                 true => "value",
                 false => "step",
             };
-            let s = if b.todo.len() == 1 { "" } else { "s" };
-            let how = match (b.todo.len(), self.job_seen_at(i)) {
+            let s = if all == 1 { "" } else { "s" };
+            let how = match (all, self.job_seen_at(i)) {
                 (0, _) => "no steps found".to_owned(),
                 (_, Some(at)) => format!("seen {}", clock(at)),
                 (n, _) if open > 0 => format!("{n} {what}{s}, {open} not settled"),

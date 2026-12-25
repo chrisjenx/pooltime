@@ -158,10 +158,10 @@ fn a_passage_shows_no_markdown() {
     assert!(text.contains("## a **b** `c`"), "{text}");
     // The same of a step and what leads it in, on the page.
     v["brief"]["passages"][0]["lines"][1]["text"] = json!("Set **these** in `Data safety`:");
-    v["brief"]["todo"][0] = json!({"do": "Press **Save** in `Policy`", "from": "message"});
+    v["brief"]["todo"][0] = json!({"do": "Press Save in `# Policy`", "from": "message"});
     let text = screen(&on(v, (120, 40)), 120, 40);
     assert!(text.contains("  Set these in Data safety:"), "{text}");
-    assert!(text.contains("▸ Press Save in Policy"), "{text}");
+    assert!(text.contains("▸ Press Save in `# Policy`"), "{text}");
 }
 
 /// The line right after the last step is on the page too, dimmed and with no mark: it may turn the
@@ -278,6 +278,90 @@ fn lines_outside_the_passage_are_counted() {
     assert!(!screen(&on(v, SIZES[0]), 120, 40).contains("as written"));
 }
 
+/// Steps that the list has no room for are marked on the card, and counted with the rest on the page.
+#[test]
+fn steps_over_the_most_are_told() {
+    let mut v = long(4, 0);
+    let l = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+    for n in [3, 4] {
+        l[n].as_object_mut().unwrap().remove("step");
+        l[n]["extra"] = json!(true);
+    }
+    l[5]["after"] = json!(true);
+    v["brief"]["todo"].as_array_mut().unwrap().truncate(2);
+    let text = screen(&on(v.clone(), SIZES[0]), 120, 40);
+    assert!(text.contains("+2 more steps on the card"), "{text}");
+    assert!(
+        !text.contains("Leave the rest"),
+        "it is after the last of them: {text}"
+    );
+    let text = screen(&card(v.clone(), SIZES[0]), 120, 40);
+    assert!(
+        text.contains("▸ Box 4  On") && text.contains("  Leave the rest"),
+        "{text}"
+    );
+    // On a cut list they are among those that are left.
+    let mut many = long(24, 0);
+    many["brief"]["passages"][0]["lines"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"n": 27, "text": "| Box 25 | On |", "extra": true}));
+    let text = screen(&on(many, SIZES[1]), 80, 24);
+    let shown = (1..25)
+        .filter(|n| text.contains(&format!("▸ Box {n} ")))
+        .count();
+    assert!(
+        text.contains(&format!("↓ {} more steps", 25 - shown)),
+        "{text}"
+    );
+    // Another one is another job.
+    let mut a = on(v.clone(), SIZES[0]);
+    ch(&mut a, '1');
+    v["brief"]["passages"][0]["lines"][4]["text"] = json!("| Box 4 | Off |");
+    load(&mut a, overview(vec![v], vec![], vec![]), vec![]);
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.held_text().is_none());
+}
+
+/// Which message the steps are from is said, and that one of them has no line here.
+#[test]
+fn another_message_is_named_with_its_time() {
+    let mut v = more(15);
+    let at = NOW - 40 * 60_000;
+    for s in v["brief"]["todo"].as_array_mut().unwrap() {
+        s["from"] = json!("an earlier message");
+        s.as_object_mut().unwrap().remove("link");
+    }
+    let p = &mut v["brief"]["passages"][0];
+    p["from"] = json!("an earlier message");
+    p["at"] = json!(at);
+    p.as_object_mut().unwrap().remove("link");
+    let said = format!(
+        "an earlier message, {}",
+        crate::fleet::view::assistant::clock(at)
+    );
+    row(&on(v.clone(), SIZES[0]), &format!(", from {said}"));
+    let none = json!({"from": "a later message", "at": at + 60_000, "of": 7});
+    v["brief"]["passages"].as_array_mut().unwrap().push(none);
+    row(&on(v.clone(), SIZES[0]), "→ 7 of 30 lines as written");
+    let mut a = card(v, SIZES[0]);
+    let mut text = screen(&a, 120, 40);
+    press(&mut a, KeyCode::PageUp);
+    text += &screen(&a, 120, 40);
+    assert!(text.contains(&format!("             {said}")), "{text}");
+    let later = text
+        .lines()
+        .position(|l| l.contains("  a later message, "))
+        .unwrap();
+    assert!(
+        text.lines()
+            .nth(later + 1)
+            .unwrap()
+            .contains("… 7 lines left out here"),
+        "{text}"
+    );
+}
+
 /// A value is never changed by reading its markdown.
 #[test]
 fn a_value_stays_as_it_is_written() {
@@ -293,8 +377,8 @@ fn a_value_stays_as_it_is_written() {
     v["brief"]["todo"] = values.iter().enumerate().map(step).collect();
     let line = |(n, w): (usize, &&str)| json!({"n": n + 1, "text": format!("| Box {n} | {w} |"), "step": n});
     let mut lines: Vec<Value> = values.iter().enumerate().map(line).collect();
-    lines.push(json!({"n": 6, "text": "Not *.test.example, nor `a_*_b`.", "after": true}));
-    v["brief"]["passages"] = json!([{"from": "message", "of": 6, "lines": lines}]);
+    lines.push(json!({"n": 8, "text": "Not *.test.example, nor `a_*_b`.", "after": true}));
+    v["brief"]["passages"] = json!([{"from": "message", "of": 8, "lines": lines}]);
     v["asked"]["text"] = json!("*.example.com stays, and dist/*.js too.");
     for a in [on(v.clone(), SIZES[0]), card(v, SIZES[0])] {
         let text = screen(&a, 120, 40);
@@ -306,6 +390,23 @@ fn a_value_stays_as_it_is_written() {
             text.contains("*.example.com stays, and dist/*.js too."),
             "{text}"
         );
+    }
+}
+
+/// What a step sets comes read already: marks that are left are its own.
+#[test]
+fn a_value_keeps_the_marks_it_has() {
+    let mut v = more(15);
+    v["brief"]["todo"] = json!([{"do": "Title: `a` or `b`", "value": "`a` or `b`", "from": "message"},
+        {"do": "Channel: # shop", "value": "# shop", "from": "message"},
+        {"do": "Write **now** there", "from": "message"}]);
+    let text = screen(&on(v, SIZES[0]), 120, 40);
+    for want in [
+        "▸ Title    `a` or `b`",
+        "▸ Channel  # shop",
+        "▸ Write **now** there",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
     }
 }
 

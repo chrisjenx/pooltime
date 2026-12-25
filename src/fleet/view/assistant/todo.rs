@@ -11,9 +11,10 @@ use unicode_width::UnicodeWidthStr;
 use super::asks::cut_cols;
 use super::block::Frame;
 use super::brief::Brief;
-use super::rich::{CardLines, CardLink, Linker};
+use super::rich::{segments, CardLines, CardLink, Linker};
 use super::{AItem, App};
 use crate::fleet::ask::Missing;
+use crate::fleet::claude::passage;
 use crate::fleet::proto::{ItemBrief, TodoAlso, TodoLine, TodoPassage};
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{AMBER, GREY};
@@ -138,60 +139,37 @@ pub(super) fn besides(
     out
 }
 
-/// `text` without its markdown, as the rest of the view shows it: no marks of a heading, of bold or of
-/// code. Only marks around whole words go: `**/*.js`, `5*3` and `__init__` are what they are.
+/// `text` without its markdown, as the rest of the view shows it: no marks of a heading, of emphasis or
+/// of code ([`passage::plain`]). Its links stay, to be opened, and so does what is struck out.
 pub(super) fn plain(text: &str) -> String {
+    // Characters of no script stand for those meanwhile.
+    const STRUCK: &str = "\u{e000}";
+    const LINK: &str = "\u{e001}";
     let body = text.trim();
     let rest = body.trim_start_matches('#');
     let head = rest.len() < body.len() && (rest.is_empty() || rest.starts_with(' '));
-    let mut rest = if head { rest.trim_start() } else { body };
-    let mut out = String::with_capacity(rest.len());
-    while let Some(at) = rest.find(['`', '*']) {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let mark = if rest.starts_with('`') { "`" } else { "**" };
-        let long = rest.len() - rest.trim_start_matches(&mark[..1]).len();
-        let end = (long == mark.len())
-            .then(|| closes(out.chars().next_back(), &rest[long..], mark))
-            .flatten();
-        match end {
-            Some(end) => {
-                let inner = &rest[long..long + end];
-                // Bold may have code in it.
-                match mark {
-                    "`" => out.push_str(inner),
-                    _ => out.push_str(&plain(inner)),
-                }
-                rest = &rest[long + end + long..];
-            }
-            None => {
-                out.push_str(&rest[..long]);
-                rest = &rest[long..];
-            }
+    let body = if head { rest.trim_start() } else { body };
+    if [STRUCK, LINK].iter().any(|c| body.contains(c)) {
+        return body.to_owned();
+    }
+    let mut links = Vec::new();
+    let parts = segments(body).into_iter().map(|(text, to)| match to {
+        Some(to) => {
+            links.push(format!("[{text}]({to})"));
+            LINK.to_owned()
         }
+        None => text.replace("~~", STRUCK),
+    });
+    let read = passage::plain(&parts.collect::<String>()).replace(STRUCK, "~~");
+    let mut links = links.into_iter();
+    let mut out = String::new();
+    for (n, part) in read.split(LINK).enumerate() {
+        if n > 0 {
+            out.push_str(&links.next().unwrap_or_default());
+        }
+        out.push_str(part);
     }
-    out.push_str(rest);
     out
-}
-
-/// Where what `mark` opened after `before` ends in `rest`.
-fn closes(before: Option<char>, rest: &str, mark: &str) -> Option<usize> {
-    if mark == "`" {
-        return rest.find(mark).filter(|end| *end > 0);
-    }
-    let of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "/_*.\\".contains(c));
-    // A sentence may end right after it.
-    let goes_on = |t: &str| {
-        let next = t.trim_start_matches('.').chars().next();
-        of_word(next)
-    };
-    // A path: `**/build/**`.
-    let edge = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '/' || c == '*');
-    if of_word(before) || edge(rest.chars().next()) {
-        return None;
-    }
-    let mut ends = rest.match_indices(mark).map(|(at, _)| at);
-    ends.find(|at| !edge(rest[..*at].chars().next_back()) && !goes_on(&rest[at + mark.len()..]))
 }
 
 /// `text`, of the line `l`, as it is read: code keeps its characters, and only a step has its mark.
@@ -200,10 +178,15 @@ pub(super) fn read(l: &TodoLine, text: &str) -> String {
         true => text.to_owned(),
         false => plain(text),
     };
-    match l.step.is_none() && text.trim_start().starts_with('▸') {
+    match !is_step(l) && text.trim_start().starts_with('▸') {
         true => text.trim_start_matches(['▸', ' ']).to_owned(),
         false => text,
     }
+}
+
+/// Whether `l` is a step, also one that the list has no room for.
+pub(super) fn is_step(l: &TodoLine) -> bool {
+    l.step.is_some() || l.extra
 }
 
 /// `text` without the dash of a list's item: beside the steps only a step looks like one.
@@ -220,7 +203,7 @@ pub(super) fn said_in(l: &TodoLine, text: &str) -> bool {
 
 /// Where a step or a passage stands: what it names, or which message, with its time where that is known
 /// (none for the one that asks).
-fn stands(from: &str, link: Option<&str>, at: Option<u64>) -> String {
+pub(super) fn stands(from: &str, link: Option<&str>, at: Option<u64>) -> String {
     let from = match (link, from) {
         (Some(_), from) if !from.is_empty() => return from.to_owned(),
         (_, "" | "message") if at.is_some() => "another message",
@@ -332,15 +315,7 @@ impl App {
             }
             let first = lead("- ");
             let next = vec![Span::raw(" ".repeat(f.text + 2))];
-            out.wrapped(
-                first,
-                next,
-                &plain(&s.text),
-                linker,
-                text_w - 2,
-                None,
-                Style::new(),
-            );
+            out.wrapped(first, next, &s.text, linker, text_w - 2, None, Style::new());
             // The line after the last step of a passage may turn it around: under where it stands.
             let mut after = |out: &mut CardLines| {
                 for (k, p) in passages.iter().enumerate() {
@@ -441,7 +416,7 @@ fn passage(
         at = l.n;
         let deep = (l.deep as usize).min(8).min(text_w / 4);
         let pad = " ".repeat(f.text + deep);
-        let (mark, style) = match l.step.is_some() || l.extra {
+        let (mark, style) = match is_step(l) {
             true => ("▸ ", Style::new()),
             false => ("  ", grey()),
         };

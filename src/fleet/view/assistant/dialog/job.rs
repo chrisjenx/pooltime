@@ -9,8 +9,10 @@ use unicode_width::UnicodeWidthStr;
 use super::super::asks::cut_cols;
 use super::super::block::Frame;
 use super::super::rich::{CardLines, CardLink, Linker};
-use super::super::todo::{besides, plain, put, read, said_in, undashed, Piece, Says, PLACES};
-use super::super::{clock, one_line, wrap, AItem, App};
+use super::super::todo::{
+    besides, is_step, plain, put, read, said_in, stands, undashed, Piece, Says, PLACES,
+};
+use super::super::{one_line, wrap, AItem, App};
 use super::{Fill, Tab};
 use crate::fleet::proto::{ItemBrief, TodoLine, TodoPassage, TodoStep};
 use crate::fleet::view::model::pad;
@@ -32,20 +34,24 @@ pub(in crate::fleet::view::assistant) fn is_job(i: &AItem) -> bool {
     job_of(i).is_some()
 }
 
+/// Where the step `n` of `b` stands, as [`stands`] says it.
+fn place(b: &ItemBrief, n: usize) -> String {
+    let is = |l: &TodoLine| l.step == Some(n as u32);
+    let p = b.passages.iter().find(|p| p.lines.iter().any(is));
+    let s = &b.todo[n];
+    stands(&s.from, s.link.as_deref(), p.and_then(|p| p.at))
+}
+
 /// `, from #52`: where the steps of a job stand.
-fn from_where(steps: &[TodoStep]) -> String {
-    let mut from: Vec<&str> = Vec::new();
-    for s in steps {
-        let of = match s.link {
-            Some(_) if !s.from.is_empty() => s.from.as_str(),
-            _ => "its message",
-        };
+fn from_where(b: &ItemBrief) -> String {
+    let mut from: Vec<String> = Vec::new();
+    for of in (0..b.todo.len()).map(|n| place(b, n)) {
         if !from.contains(&of) {
             from.push(of);
         }
     }
     let from: Vec<&str> = from
-        .into_iter()
+        .iter()
         .map(|f| f.strip_prefix("issue ").unwrap_or(f))
         .collect();
     match from[..] {
@@ -115,7 +121,7 @@ fn around(b: &ItemBrief, table: bool) -> Around<'_> {
                 }
             }
             has.extend(p.lines.iter().filter(|l| is(l)).map(|l| (k, l.n)));
-            let last = p.lines.iter().rposition(|l| l.step.is_some());
+            let last = p.lines.iter().rposition(is_step);
             let last = last.filter(|at| is(&p.lines[*at]));
             let next = last.and_then(|at| p.lines.get(at + 1));
             if let Some(l) = next.filter(|l| l.after) {
@@ -147,7 +153,9 @@ pub(super) fn deciding(i: &AItem) -> Vec<String> {
     let said = around(b, true);
     let said = said.over.into_iter().chain(said.after);
     let said = said.map(|(n, l)| format!("{n}\n{}", l.text));
-    b.todo.iter().map(step).chain(said).collect()
+    let extra = b.passages.iter().flat_map(|p| &p.lines);
+    let extra = extra.filter(|l| l.extra).map(|l| l.text.clone());
+    b.todo.iter().map(step).chain(said).chain(extra).collect()
 }
 
 impl App {
@@ -175,7 +183,7 @@ impl App {
         let from = out.len();
         let what = b.job_what.as_deref().unwrap_or(title);
         let mut what = one_line(what).trim_end_matches('.').to_owned();
-        what.push_str(&from_where(&b.todo));
+        what.push_str(&from_where(b));
         let urls = self.look_urls(i);
         let looked = self.assistant.looked.get(&i.id);
         let mut key = self.look_key(i, looked, &urls, text_w);
@@ -215,11 +223,8 @@ impl App {
             // One alone is named in the row above.
             if b.passages.len() > 1 || b.todo.is_empty() {
                 let mut piece = Piece::say("", grey);
-                piece.name = match (&p.link, p.at) {
-                    (Some(_), _) => p.from.strip_prefix("issue ").unwrap_or(&p.from).to_owned(),
-                    (None, Some(at)) => format!("another message, {}", clock(at)),
-                    (None, None) => "its message".into(),
-                };
+                let from = stands(&p.from, p.link.as_deref(), p.at);
+                piece.name = from.strip_prefix("issue ").unwrap_or(&from).to_owned();
                 piece.link.clone_from(&p.link);
                 put(out, vec![piece], |_| blank(), self.opens(i), fr);
             }
@@ -305,7 +310,7 @@ fn job_steps(
     // Where the names are short.
     let name = |s: &TodoStep| {
         let named = s.value.is_some() || s.open;
-        named.then(|| plain(&one_line(s.what())))
+        named.then(|| one_line(s.what()))
     };
     let most = if text_w < 78 { 20 } else { 26 };
     let widths = b.todo.iter().filter_map(name).map(|n| n.width());
@@ -331,7 +336,7 @@ fn job_steps(
         out.steps.push(out.len());
         let short = name(s).filter(|n| n.width() + 2 <= col);
         let open = s.open.then(|| match s.note.as_deref().map(one_line) {
-            Some(n) if !n.is_empty() => ("not settled", format!(" · {}", plain(&n))),
+            Some(n) if !n.is_empty() => ("not settled", format!(" · {n}")),
             _ => ("not settled", String::new()),
         });
         let mut first = vec![
@@ -345,7 +350,6 @@ fn job_steps(
             }
             (None, _) => (0, one_line(if s.open { s.what() } else { &s.text })),
         };
-        let text = plain(&text);
         let next = || vec![Span::raw(blank() + &" ".repeat(lead))];
         let room = text_w.saturating_sub(lead).max(8);
         let Some((state, note)) = open else {
@@ -372,6 +376,18 @@ fn job_steps(
             out.wrapped(first, next(), note, linker, room, most, Style::new());
         }
         beside(out, &has.after, true);
+    }
+    let extra = b.passages.iter().flat_map(|p| &p.lines);
+    let extra = extra.filter(|l| l.extra).count();
+    if extra > 0 && !fr.full {
+        let s = if extra == 1 { "" } else { "s" };
+        let said = format!("+{extra} more step{s} on the card");
+        // Each of them counts where this row is cut off.
+        out.steps.extend(std::iter::repeat_n(out.len(), extra));
+        out.push(Line::from(vec![
+            Span::raw(blank()),
+            Span::styled(cut_cols(&said, text_w), grey),
+        ]));
     }
 }
 
@@ -430,7 +446,7 @@ fn passage(
         let mut text = read(l, &l.text);
         // The rest of its paragraph runs on, up to a step.
         while let Some(more) = p.lines.get(n) {
-            if !more.joined || more.step.is_some() || l.step.is_some() || more.n != at + 1 {
+            if !more.joined || is_step(more) || is_step(l) || more.n != at + 1 {
                 break;
             }
             text = format!("{text} {}", plain(&more.text));
@@ -464,15 +480,15 @@ fn line(
     (text_w, at): (usize, usize),
     lead: &mut Option<usize>,
 ) {
-    if l.over || l.step.is_some() {
+    if l.over || is_step(l) {
         lead.get_or_insert(out.len());
     }
     let deep = (l.deep as usize).min(8).min(text_w / 4);
-    let (mark, style) = match l.step {
-        Some(_) => (STEP, Style::new()),
-        None => ("  ", Style::new().fg(GREY)),
+    let (mark, style) = match is_step(l) {
+        true => (STEP, Style::new()),
+        false => ("  ", Style::new().fg(GREY)),
     };
-    if l.step.is_some() {
+    if is_step(l) {
         out.steps.push(out.len());
     }
     let used = first.width();

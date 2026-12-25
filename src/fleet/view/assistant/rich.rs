@@ -247,7 +247,7 @@ impl Linker<'_> {
 
 /// `text` cut into runs outside and inside markdown links (`[label](address)`): each run's text
 /// and, for a link's label, its address.
-fn segments(text: &str) -> Vec<(String, Option<String>)> {
+pub fn segments(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
