@@ -119,6 +119,8 @@ the command. Until moved, an agent updates in place as before.
 - Order: remote machines before local ones, then the fewest running turns. A machine that is
   offline, can't update or has auto-update off is passed over. One that waits for its turns lets the next go first.
 - The next goes when the last is online on the new version and its trial has passed.
+- A machine that doesn't begin, or that Homebrew doesn't offer the version to yet, is passed over
+  and tried again later. A laptop that is closed before it began goes when it is back.
 - The first failure, or a machine not back within 10 minutes of its restart, stops the rollout. It
   goes on with another target version, or when `pooltime fleet update` is run.
 - The state is kept in the fleet dir, so a restart of the server continues it.
