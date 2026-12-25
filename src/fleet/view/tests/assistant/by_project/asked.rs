@@ -497,11 +497,15 @@ fn a_job_has_the_nearest_lines_of_its_message() {
     other["asked"]["text"] = json!("It is one key.\n\nIs it made?");
     let s = screen(&at(other, WIDE), 120, 40);
     assert!(s.contains("It asks    It is one key."), "{s}");
-    assert!(!s.contains("Line 5"), "{s}");
+    // But for the one right before the step.
+    assert!(
+        s.contains("Line 5") && !s.contains("Line 3") && !s.contains("Line 4"),
+        "{s}"
+    );
     // Those of another message are there as they were.
     v["brief"]["passages"][0]["at"] = json!(NOW - 900_000);
     let s = screen(&at(v, WIDE), 120, 40);
-    assert_eq!(s.matches("says a thing.").count(), 5, "all of it: {s}");
+    assert_eq!(s.matches("says a thing.").count(), 6, "all of it: {s}");
     assert!(s.contains("It asks    Line 1 says a thing."), "{s}");
 }
 

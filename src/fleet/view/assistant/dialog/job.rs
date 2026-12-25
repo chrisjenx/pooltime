@@ -10,13 +10,14 @@ use unicode_width::UnicodeWidthStr;
 
 use super::super::asks::cut_cols;
 use super::super::block::Frame;
-use super::super::rich::{CardLines, CardLink, Linker};
+use super::super::rich::{CardLines, CardLink, Linker, Together};
 use super::super::todo::{
-    as_written, besides, coded, is_step, plain, put, read, said_in, stands, undashed, Piece, Says,
-    PLACES,
+    as_written, beside, besides, coded, is_step, left_out, plain, put, read, said_in, stands,
+    undashed, Piece, Says, PLACES,
 };
 use super::super::{code_rows, message_len, one_line, table, AItem, App};
 use super::{Fill, Tab};
+use crate::fleet::claude::passage::denies;
 use crate::fleet::proto::{ItemBrief, TodoLine, TodoPassage, TodoStep};
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{safe_url, AMBER, GREY};
@@ -71,6 +72,14 @@ fn cells(l: &TodoLine) -> Option<Vec<String>> {
     Some(row.iter().map(|c| read(l, c)).collect())
 }
 
+/// Whether `l` is the head of a table that says no more than what its columns are.
+fn names_columns(l: &TodoLine) -> bool {
+    const DONE: &[&str] = &["already", "done", "later"];
+    let low = l.text.to_lowercase();
+    let mut words = low.split(|c: char| !c.is_alphanumeric());
+    l.over && cells(l).is_some() && !denies(&l.text) && !words.any(|w| DONE.contains(&w))
+}
+
 /// The passage of `b` that stands in the message `text` that asks, where the card has it: which it is,
 /// where in the text, and all of its lines there, also those it has no room for.
 pub(super) fn in_message(b: &ItemBrief, text: &str) -> Option<(usize, Range<usize>, TodoPassage)> {
@@ -112,32 +121,55 @@ pub(super) fn in_message(b: &ItemBrief, text: &str) -> Option<(usize, Range<usiz
     })
 }
 
-/// What stands between two steps of a passage, and how many lines of that aren't here.
-struct Between<'a> {
-    lines: Vec<&'a TodoLine>,
-    left: usize,
+/// What stands around a step, where it stands.
+enum Told<'a> {
+    Line(&'a TodoLine),
+    /// That so many lines aren't here, with those the card has.
+    Left(u32, Vec<&'a TodoLine>),
 }
 
-impl Between<'_> {
-    fn len(&self) -> usize {
-        self.lines.len() + self.left
-    }
+/// A row beside a step: of which passage, the place of its first line there, and what it says.
+struct Row<'a> {
+    of: usize,
+    n: u32,
+    told: Told<'a>,
+    /// It leads the steps in: a mark that it has stays.
+    leads: bool,
+}
 
-    /// Whether it is shown, and not only told.
-    fn shows(&self) -> bool {
-        self.left == 0 && self.lines.len() <= 2
+impl Row<'_> {
+    /// The place after its last line.
+    fn end(&self) -> u32 {
+        self.n
+            + match &self.told {
+                Told::Line(_) => 1,
+                Told::Left(n, _) => *n,
+            }
     }
 }
 
-/// What the page has of the passages, but the steps: each line with the number of its step.
+impl Row<'_> {
+    /// Whether it goes on with the paragraph that ends before the place `at` of the passage `of`.
+    fn runs_on(&self, of: usize, at: u32) -> bool {
+        let joined = matches!(self.told, Told::Line(l) if l.joined);
+        joined && self.of == of && self.n == at
+    }
+}
+
+/// What the page has beside a step, each line of a passage once.
+#[derive(Default)]
+struct Near<'a> {
+    before: Vec<Row<'a>>,
+    after: Vec<Row<'a>>,
+    /// Which lines are right before it and right after it, wherever they are told.
+    beside: [Option<(usize, u32)>; 2],
+}
+
+/// What the page has of the passages, but the steps.
 #[derive(Default)]
 struct Around<'a> {
-    /// What leads a step in, once each.
-    over: Vec<(usize, &'a TodoLine)>,
-    /// What stands between a step and the next: it may turn that around, too.
-    between: Vec<(usize, Between<'a>)>,
-    /// The line after the last step of a passage: it may turn the steps around.
-    after: Vec<(usize, &'a TodoLine)>,
+    /// Beside each step.
+    near: Vec<Near<'a>>,
     /// How many lines of the passages the page has, the steps too.
     has: usize,
 }
@@ -151,71 +183,138 @@ fn asks_here(i: &AItem, b: &ItemBrief) -> bool {
     in_message(b, text).is_some()
 }
 
-/// `table`: with the head of a table. `led`: with what stands before the steps in the session's own
-/// message.
+/// What is beside each step of `b`: what leads it in, the lines right before and right after it, whatever they
+/// say, for they may turn it around, and how many are between those. `led`: with what stands before the
+/// steps in the session's own message. `table`: with the head of a table that only names its columns.
 fn around(b: &ItemBrief, table: bool, led: bool) -> Around<'_> {
-    let mut out = Around::default();
+    let mut near: Vec<Near> = b.todo.iter().map(|_| Near::default()).collect();
+    let mut told = std::collections::BTreeSet::new();
     let mut has = std::collections::BTreeSet::new();
-    for (n, s) in b.todo.iter().enumerate() {
-        for (k, p) in b.passages.iter().enumerate() {
-            let is = |l: &TodoLine| l.step == Some(n as u32);
-            let Some(at) = p.lines.iter().position(is) else {
+    for (of, p) in b.passages.iter().enumerate() {
+        let own = led && p.link.is_none() && p.at.is_none();
+        let row = |n: u32, told, leads| Row { of, n, told, leads };
+        let mut was: Option<(&TodoLine, usize)> = None;
+        for (at, l) in p.lines.iter().enumerate().filter(|(_, l)| is_step(l)) {
+            has.insert((of, l.n));
+            let first = !p.lines[..at].iter().any(is_step);
+            let Some(n) = l.step.map(|n| n as usize).filter(|n| *n < near.len()) else {
+                was = None;
                 continue;
             };
-            let own = led && p.link.is_none() && p.at.is_none();
-            let first = own && !p.lines[..at].iter().any(is_step);
+            let is = |l: &TodoLine| l.step == Some(n as u32);
+            let mut before: Vec<Row> = Vec::new();
             let mut far = p.lines[..at].iter().rev().filter(|l| !l.over);
             let far = far.nth(LED).map_or(0, |l| l.n);
-            let leads = |l: &&TodoLine| l.step.is_none() && (l.over || (first && l.n > far));
-            for l in p.lines[..at].iter().filter(leads) {
-                if !table && cells(l).is_some() {
-                    continue;
-                }
-                if has.insert((k, l.n)) && !said_in(l, &s.text) {
-                    out.over.push((n, l));
+            for l in p.lines[..at].iter().filter(|l| !is_step(l)) {
+                let leads = l.over || (own && first && l.n > far);
+                if leads && told.insert((of, l.n)) {
+                    if !table && names_columns(l) {
+                        continue;
+                    }
+                    has.insert((of, l.n));
+                    if !said_in(l, &b.todo[n].text) {
+                        before.push(row(l.n, Told::Line(l), true));
+                    }
                 }
             }
-            has.extend(p.lines.iter().filter(|l| is(l)).map(|l| (k, l.n)));
-            let last = p.lines.iter().rposition(is_step);
-            let last = last.filter(|at| is(&p.lines[*at]));
-            let next = last.and_then(|at| p.lines.get(at + 1));
-            if let Some(l) = next.filter(|l| l.after) {
-                has.insert((k, l.n));
-                out.after.push((n, l));
+            let mut next = |before: bool| {
+                let (said, at) = beside(p, is, before)?;
+                let new = !told.contains(&(of, at));
+                let said = match said {
+                    Ok(l) => {
+                        has.insert((of, l.n));
+                        told.insert((of, l.n));
+                        Told::Line(l)
+                    }
+                    Err(gone) => {
+                        let n = gone.len() as u32;
+                        told.extend(gone.map(|n| (of, n)));
+                        Told::Left(n, Vec::new())
+                    }
+                };
+                Some(((of, at), new.then(|| row(at, said, false))))
+            };
+            if !p.lines[..at].iter().any(is) {
+                if let Some((at, new)) = next(true) {
+                    near[n].beside[0] = Some(at);
+                    before.extend(new);
+                }
             }
+            let after = match p.lines[at + 1..].iter().any(is) {
+                true => None,
+                false => next(false),
+            };
+            // What is left between it and the step before.
+            if let Some((from, last)) = was {
+                let mut left: Vec<Row> = Vec::new();
+                for n in (from.n + 1..l.n).filter(|n| !told.contains(&(of, *n))) {
+                    let here = p.lines.iter().find(|l| l.n == n);
+                    match left.last_mut().filter(|r| r.end() == n) {
+                        Some(Row {
+                            told: Told::Left(many, all),
+                            ..
+                        }) => {
+                            *many += 1;
+                            all.extend(here);
+                        }
+                        _ => left.push(row(n, Told::Left(1, here.into_iter().collect()), false)),
+                    }
+                }
+                told.extend((from.n + 1..l.n).map(|n| (of, n)));
+                for r in &mut left {
+                    // That it is left out takes no less room.
+                    if let Told::Left(1, all) = &r.told {
+                        if let Some(l) = all.first() {
+                            has.insert((of, l.n));
+                            r.told = Told::Line(l);
+                        }
+                    }
+                }
+                before.extend(left);
+                before.sort_by_key(|r| r.n);
+                // Those left out in one place are told as one.
+                let rows = std::mem::take(&mut before);
+                let last = &mut near[last].after;
+                for r in rows {
+                    let to = match before.is_empty() {
+                        true => last.last_mut(),
+                        false => before.last_mut(),
+                    };
+                    match (to.filter(|t| t.of == of && t.end() == r.n), r) {
+                        (
+                            Some(Row {
+                                told: Told::Left(many, all),
+                                ..
+                            }),
+                            Row {
+                                told: Told::Left(more, others),
+                                ..
+                            },
+                        ) => {
+                            *many += more;
+                            all.extend(others);
+                        }
+                        (_, r) => before.push(r),
+                    }
+                }
+            }
+            before.sort_by_key(|r| r.n);
+            near[n].before.extend(before);
+            if let Some((at, new)) = after {
+                near[n].beside[1] = Some(at);
+                near[n].after.extend(new);
+            }
+            was = Some((l, n));
         }
     }
-    for (k, p) in b.passages.iter().enumerate() {
-        let steps: Vec<usize> = (0..p.lines.len())
-            .filter(|n| is_step(&p.lines[*n]))
-            .collect();
-        for w in steps.windows(2) {
-            let (from, to) = (&p.lines[w[0]], &p.lines[w[1]]);
-            let (Some(n), Some(_)) = (from.step, to.step) else {
-                continue;
-            };
-            let all = &p.lines[w[0] + 1..w[1]];
-            let gap = to.n.saturating_sub(from.n + 1) as usize;
-            // What leads the next step in is told as that.
-            let between = Between {
-                lines: all.iter().filter(|l| !l.over).collect(),
-                left: gap.saturating_sub(all.len()),
-            };
-            if between.len() == 0 {
-                continue;
-            }
-            if between.shows() {
-                has.extend(between.lines.iter().map(|l| (k, l.n)));
-            }
-            out.between.push((n as usize, between));
-        }
+    Around {
+        near,
+        has: has.len(),
     }
-    out.has = has.len();
-    out
 }
 
 /// What decides what the owner does: what it is and where, the steps, what leads them in and what
-/// stands between them and right after.
+/// stands beside them.
 pub(super) fn deciding(i: &AItem) -> Vec<String> {
     let Some(b) = job_of(i) else {
         return Vec::new();
@@ -233,22 +332,25 @@ pub(super) fn deciding(i: &AItem) -> Vec<String> {
     let place = b.job_where.as_ref().map(|w| format!("{w:?}"));
     let job = b.job_what.iter().cloned().chain(place);
     // What its message has before the steps changes with that.
-    let said = around(b, true, false);
-    let between = (said.between.iter()).map(|(n, b)| {
-        let lines: Vec<&str> = b.lines.iter().map(|l| l.text.as_str()).collect();
-        format!("{n}\n{}\n{}", b.left, lines.join("\n"))
+    let said = around(b, true, false).near.into_iter().enumerate();
+    let said = said.flat_map(|(n, near)| {
+        let rows = near.before.into_iter().chain(near.after);
+        let rows = rows.map(move |r| match r.told {
+            Told::Line(l) => format!("{n}\n{}", l.text),
+            Told::Left(many, all) => {
+                let all: Vec<&str> = all.iter().map(|l| l.text.as_str()).collect();
+                format!("{n}\n{many}\n{}", all.join("\n"))
+            }
+        });
+        rows.collect::<Vec<_>>()
     });
-    let between: Vec<String> = between.collect();
-    let said = said.over.into_iter().chain(said.after);
-    let said = said.map(|(n, l)| format!("{n}\n{}", l.text));
     let extra = b.passages.iter().flat_map(|p| &p.lines);
     let heading = |l: &TodoLine| !l.code && l.text.trim_start().starts_with('#');
     let extra = extra
         .filter(|l| l.extra || heading(l))
         .map(|l| l.text.clone());
     let steps = b.todo.iter().map(step);
-    let all = job.chain(steps).chain(said).chain(between);
-    all.chain(extra).collect()
+    job.chain(steps).chain(said).chain(extra).collect()
 }
 
 impl App {
@@ -449,47 +551,54 @@ fn job_steps(
     let widths = b.todo.iter().filter_map(name).map(|n| n.width());
     let col = widths.filter(|w| *w <= most).max().unwrap_or(0) + 2;
     let has = around(b, fr.fit.table, led);
+    // Where the lines beside them are.
+    let mut drawn = std::collections::BTreeMap::new();
+    let mut at: Vec<(usize, usize, usize)> = Vec::new();
     for (n, s) in b.todo.iter().enumerate().filter(|(n, _)| shows(*n)) {
-        let beside = |out: &mut CardLines, lines: &[(usize, &TodoLine)], bare: bool| {
-            let mut lines = lines.iter().filter(|(k, _)| *k == n && !fr.full).peekable();
-            while let Some((_, l)) = lines.next() {
-                let mut at = l.n;
+        let mut told = |out: &mut CardLines, rows: &[Row]| {
+            let mut rows = rows.iter().filter(|_| !fr.full).peekable();
+            while let Some(r) = rows.next() {
+                let from = out.len();
+                let mut at = vec![(r.of, r.n)];
+                let l = match &r.told {
+                    Told::Line(l) => *l,
+                    Told::Left(n, _) => {
+                        let said = Span::styled(left_out(*n, text_w), grey);
+                        out.push(Line::from(vec![Span::raw(blank()), said]));
+                        drawn.insert(at[0], (from, out.len()));
+                        continue;
+                    }
+                };
                 let mut text = match cells(l) {
-                    Some(row) if row.len() > 1 => table::lined(&row, &vec![col - 2; row.len() - 1]),
+                    Some(row) if row.len() > 1 => {
+                        let col = col.saturating_sub(2);
+                        table::lined(&row, &vec![col; row.len() - 1])
+                    }
                     Some(row) => (String::new(), row.concat()),
+                    None if r.leads => (String::new(), read(l, &l.text)),
                     // Only a step looks like one.
-                    None if bare => (String::new(), read(l, undashed(&l.text))),
-                    None => (String::new(), read(l, &l.text)),
+                    None => (String::new(), read(l, undashed(&l.text))),
                 };
                 // The rest of its paragraph runs on.
-                while let Some((_, more)) = lines.next_if(|(_, m)| m.joined && m.n == at + 1) {
-                    text.1 = format!("{} {}", text.1, plain(&more.text));
-                    at = more.n;
+                let mut end = r.end();
+                while let Some(more) = rows.next_if(|m| m.runs_on(r.of, end)) {
+                    let Told::Line(m) = &more.told else {
+                        unreachable!()
+                    };
+                    text.1 = format!("{} {}", text.1, plain(&m.text));
+                    at.push((more.of, more.n));
+                    end = more.end();
                 }
                 let first = vec![Span::raw(blank()), Span::styled(text.0.clone(), grey)];
                 let next = vec![Span::raw(blank() + &" ".repeat(text.0.width()))];
                 let room = text_w.saturating_sub(text.0.width()).max(8);
                 out.wrapped(first, next, &text.1, linker, room, None, grey);
+                drawn.extend(at.into_iter().map(|at| (at, (from, out.len()))));
             }
         };
-        // After its last row, whatever that is.
-        let after = |out: &mut CardLines| {
-            beside(out, &has.after, true);
-            for (_, b) in has.between.iter().filter(|(k, _)| *k == n && !fr.full) {
-                if b.shows() {
-                    let lines: Vec<(usize, &TodoLine)> = b.lines.iter().map(|l| (n, *l)).collect();
-                    beside(out, &lines, true);
-                    continue;
-                }
-                let s = if b.len() == 1 { "" } else { "s" };
-                let said = format!("… {} line{s}", b.len());
-                out.push(Line::from(vec![
-                    Span::raw(blank()),
-                    Span::styled(said, grey),
-                ]));
-            }
-        };
-        beside(out, &has.over, false);
+        let near = &has.near[n];
+        told(out, &near.before);
+        let step = out.len();
         out.steps.push(out.len());
         let short = name(s).filter(|n| n.width() + 2 <= col);
         let open = s.open.then(|| match s.note.as_deref().map(one_line) {
@@ -511,7 +620,8 @@ fn job_steps(
         let room = text_w.saturating_sub(lead).max(8);
         let Some((state, note)) = open else {
             out.wrapped(first, next(), &text, linker, room, None, Style::new());
-            after(out);
+            at.push((n, step, out.len()));
+            told(out, &near.after);
             continue;
         };
         if !text.is_empty() {
@@ -532,7 +642,16 @@ fn job_steps(
             let most = (!fr.full && !fr.fit.told).then_some(1);
             out.wrapped(first, next(), note, linker, room, most, Style::new());
         }
-        after(out);
+        at.push((n, step, out.len()));
+        told(out, &near.after);
+    }
+    for (n, from, end) in at {
+        let [before, after] = has.near[n].beside.map(|b| b.and_then(|b| drawn.get(&b)));
+        out.together.push(Together {
+            from: before.map_or(from, |(a, _)| *a).min(from),
+            step: from,
+            end: after.map_or(end, |(_, b)| *b).max(end),
+        });
     }
     let extra = b.passages.iter().flat_map(|p| &p.lines);
     let extra = extra.filter(|l| l.extra).count();
@@ -565,13 +684,13 @@ pub(super) fn passage(
     let text_w = edge.saturating_sub(from + STEP.width()).max(8);
     let blank = || " ".repeat(from + STEP.width());
     let plural = |n: u32| if n == 1 { "" } else { "s" };
+    // Where each of its rows begins, and whether it is a step.
+    let starts = std::cell::RefCell::new(Vec::new());
     let left = |out: &mut CardLines, n: u32| {
         if n > 0 {
-            let said = cut_cols(&format!("… {n} line{} left out here", plural(n)), text_w);
-            out.push(Line::from(vec![
-                Span::raw(blank()),
-                Span::styled(said, grey),
-            ]));
+            starts.borrow_mut().push((out.len(), false));
+            let said = Span::styled(left_out(n, text_w), grey);
+            out.push(Line::from(vec![Span::raw(blank()), said]));
         }
     };
     let (mut lead, mut at, mut n) = (None, 0, 0);
@@ -586,6 +705,7 @@ pub(super) fn passage(
                 }
                 at = l.n;
                 let (first, last) = table::lined(row, &columns);
+                starts.borrow_mut().push((out.len(), is_step(l)));
                 line(
                     out,
                     (l, open(l)),
@@ -609,6 +729,7 @@ pub(super) fn passage(
             text = format!("{text} {}", plain(&more.text));
             (at, n) = (more.n, n + 1);
         }
+        starts.borrow_mut().push((out.len(), is_step(l)));
         line(
             out,
             (l, open(l)),
@@ -619,6 +740,17 @@ pub(super) fn passage(
         );
     }
     left(out, p.of.saturating_sub(at));
+    let mut starts = starts.into_inner();
+    starts.push((out.len(), true));
+    for (n, w) in starts.windows(2).enumerate().filter(|(_, w)| w[0].1) {
+        let before = n.checked_sub(1).map(|n| starts[n]);
+        let after = starts.get(n + 2).filter(|_| !w[1].1);
+        out.together.push(Together {
+            from: before.filter(|b| !b.1).map_or(w[0].0, |b| b.0),
+            step: w[0].0,
+            end: after.map_or(w[1].0, |a| a.0),
+        });
+    }
     if p.rest > 0 {
         let said = format!("+{} line{} around this, not shown", p.rest, plural(p.rest));
         let said = Span::styled(cut_cols(&said, text_w), grey);

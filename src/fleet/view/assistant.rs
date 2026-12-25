@@ -2197,11 +2197,16 @@ impl App {
 
     /// A page of the card: the rows its marks, and what stays in sight over the rest, leave. A
     /// longer step would pass lines that never showed.
-    pub(super) fn card_page(&self) -> isize {
+    pub(super) fn card_page(&self, on: bool) -> isize {
         let card = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
         let stay = card.head.into_iter().chain(card.pinned.last().copied());
         let stay: usize = stay.map(|(from, end)| end - from).sum();
-        (self.page + 1).saturating_sub(2 + stay).max(1) as isize
+        let rows = (self.page + 1).saturating_sub(2 + stay).max(1);
+        let at = self.assistant.card_at(&card, self.page + 1);
+        match on {
+            true => card.page_on(at, at + rows) as isize,
+            false => rows as isize,
+        }
     }
 
     /// The wheel, and the keys that move on the first screen.
@@ -2979,8 +2984,8 @@ impl App {
                     return self.open_session(&i.session_id, now);
                 }
             }
-            KeyCode::PageUp => self.card_scroll(-self.card_page()),
-            KeyCode::PageDown => self.card_scroll(self.card_page()),
+            KeyCode::PageUp => self.card_scroll(-self.card_page(false)),
+            KeyCode::PageDown => self.card_scroll(self.card_page(true)),
             KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
             KeyCode::Tab => return self.page_agree(now),

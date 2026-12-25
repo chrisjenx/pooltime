@@ -179,9 +179,6 @@ fn the_line_after_the_last_step_is_on_the_page() {
             "{lines:?}"
         );
     }
-    // Any other line is only on the card.
-    v["brief"]["passages"][0]["lines"][5]["after"] = json!(false);
-    assert!(!screen(&on(v, SIZES[0]), 120, 40).contains("Or rather"));
 }
 
 /// What it asks stays above its job, from its start; the table's head goes first, then the last steps.
@@ -377,8 +374,8 @@ fn a_value_stays_as_it_is_written() {
     v["brief"]["todo"] = values.iter().enumerate().map(step).collect();
     let line = |(n, w): (usize, &&str)| json!({"n": n + 1, "text": format!("| Box {n} | {w} |"), "step": n});
     let mut lines: Vec<Value> = values.iter().enumerate().map(line).collect();
-    lines.push(json!({"n": 8, "text": "Not *.test.example, nor `a_*_b`.", "after": true}));
-    v["brief"]["passages"] = json!([{"from": "message", "of": 8, "lines": lines}]);
+    lines.push(json!({"n": 6, "text": "Not *.test.example, nor `a_*_b`.", "after": true}));
+    v["brief"]["passages"] = json!([{"from": "message", "of": 6, "lines": lines}]);
     v["asked"]["text"] = json!("*.example.com stays, and dist/*.js too.");
     for a in [on(v.clone(), SIZES[0]), card(v, SIZES[0])] {
         let text = screen(&a, 120, 40);
@@ -806,16 +803,195 @@ fn what_is_between_two_steps_is_on_the_page() {
         assert_eq!(at(two(), 2), "and after ten");
         assert_eq!(at(two(), 3), "▸ Press Save");
         let three = || with_between(&[never, "and after ten", "by hand"]);
-        assert_eq!(at(three(), 1), "… 3 lines");
-        assert_eq!(at(three(), 2), "▸ Press Save");
+        assert_eq!(at(three(), 2), "and after ten");
+        assert_eq!(at(three(), 4), "▸ Press Save");
+        // Of more those right beside a step.
+        let five = || with_between(&[never, "and after ten", "by hand", "alone", "at night"]);
+        let rows = |v: Value| (1..=4).map(|k| at(v.clone(), k)).collect::<Vec<_>>();
+        let want = [never, "… 3 lines left out here", "at night", "▸ Press Save"];
+        assert_eq!(rows(five()), want);
+        let cut = |all: &[u64]| {
+            let mut v = five();
+            let lines = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+            lines.retain(|l| !all.contains(&l["n"].as_u64().unwrap()));
+            rows(v)
+        };
+        let left = |n: u32| format!("… {n} lines left out here");
+        assert_eq!(cut(&[3])[..3], [left(4), want[2].into(), want[3].into()]);
+        assert_eq!(cut(&[7])[..3], [never.to_owned(), left(4), want[3].into()]);
+        assert_eq!(cut(&[3, 7])[..2], [left(5), want[3].into()]);
         // Also of what the server left out.
         let mut left = one();
         let lines = left["brief"]["passages"][0]["lines"]
             .as_array_mut()
             .unwrap();
         lines.remove(2);
-        assert_eq!(at(left, 1), "… 1 line");
+        assert_eq!(at(left, 1), "… 1 line left out here");
         assert_eq!(at(with_between(&[]), 1), "▸ Press Save");
+    }
+}
+
+/// A job of `steps` with `text` as its passage in an issue, a sentence a line, without the places `cut`: as the
+/// server makes it.
+fn from_issue(text: &str, steps: &[&str], cut: &[u32]) -> Value {
+    use crate::fleet::claude::passage::{grounded, Said};
+    use crate::fleet::proto::TodoStep;
+    let said = [Said {
+        text: text.into(),
+        ..Said::default()
+    }];
+    let step = |q: &&str| TodoStep {
+        text: (*q).into(),
+        from: "message".into(),
+        ..TodoStep::default()
+    };
+    let steps: Vec<TodoStep> = steps.iter().map(step).collect();
+    let of = steps.len();
+    let mut got = grounded(steps, &said, &[], Vec::new(), &[]);
+    assert_eq!(got.todo.len(), of, "{text}");
+    let link = || Some(ISSUE.to_owned());
+    for s in &mut got.todo {
+        (s.from, s.link) = ("issue #52".into(), link());
+    }
+    for p in &mut got.passages {
+        (p.from, p.link) = ("issue #52".into(), link());
+        p.lines.retain(|l| !cut.contains(&l.n));
+    }
+    let mut v = more(15);
+    v["brief"]["todo"] = json!(got.todo);
+    v["brief"]["passages"] = json!(got.passages);
+    v["brief"]["also"] = json!([]);
+    v
+}
+
+/// What is right before and right after a step of an issue may turn it around: it is there, dimmed, once.
+#[test]
+fn what_is_right_beside_a_step_is_on_the_page() {
+    let not = "Do not run it inside a container.";
+    let run = "Run node --version now.";
+    let share = "Set Sharing to Everyone.";
+    for (text, step, rows) in [
+        (
+            format!("Don't do this yet.\n\n{share}"),
+            share,
+            ["Don't do this yet.", "▸ Set Sharing to Everyone."],
+        ),
+        (
+            format!("{not} {run}"),
+            run,
+            [not, "▸ Run node --version now."],
+        ),
+        (
+            format!("{run} {not}"),
+            run,
+            ["▸ Run node --version now.", not],
+        ),
+        (
+            format!("{share} Or rather, don't."),
+            share,
+            ["▸ Set Sharing to Everyone.", "Or rather, don't."],
+        ),
+    ] {
+        let v = from_issue(&text, &[step], &[]);
+        for size in SIZES {
+            for a in [on(v.clone(), size), card(v.clone(), size)] {
+                let lines = lines_of(&a, size.0, size.1);
+                let at = row_with(&lines, rows[0]);
+                assert_eq!(lines[at + 1].trim(), rows[1], "{lines:#?}");
+                let beside = if rows[0].starts_with('▸') {
+                    rows[1]
+                } else {
+                    rows[0]
+                };
+                assert_eq!(lines.join("\n").matches(beside).count(), 1, "{lines:#?}");
+                let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+                term.draw(|f| drop(render(f, &a, Instant::now(), NOW)))
+                    .unwrap();
+                let at = row_with(&lines, beside);
+                let x = lines[at].chars().take_while(|c| *c == ' ').count();
+                let cell = &term.backend().buffer()[(x as u16, at as u16)];
+                assert_eq!(cell.fg, GREY, "{beside}");
+            }
+        }
+        // Where it isn't in the passage its place says so.
+        let n = if rows[0].starts_with('▸') { 2 } else { 1 };
+        for size in SIZES {
+            let v = from_issue(&text, &[step], &[n]);
+            for a in [on(v.clone(), size), card(v, size)] {
+                let lines = lines_of(&a, size.0, size.1);
+                let at = row_with(&lines, "… 1 line left out here");
+                let step = row_with(&lines, "▸ ");
+                assert_eq!(at + 1, step + usize::from(n == 2) * 2, "{lines:#?}");
+            }
+        }
+    }
+}
+
+/// Six steps with a line between any two, cut to what fits: the last one there has what is right beside
+/// it, and the others are counted.
+#[test]
+fn a_cut_list_keeps_what_is_beside_its_last_step() {
+    let steps: Vec<String> = (1..=6).map(|n| format!("Set box {n} to on.")).collect();
+    let quotes: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let mut text = "Don't do this yet.".to_owned();
+    for (n, s) in (1..).zip(&steps) {
+        text += &format!("\n\n{s}\n\nOnly on day {n}, never before.");
+    }
+    let v = from_issue(&text, &quotes, &[]);
+    let mut least = 6;
+    // A lower one has no three rows for the steps.
+    for h in 15..=40 {
+        for whole in [false, true] {
+            let size = (80, h);
+            let mut a = match whole {
+                true => card(v.clone(), size),
+                false => on(v.clone(), size),
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for n in 0..14 {
+                let lines = lines_of(&a, size.0, size.1);
+                let text = lines.join("\n");
+                let has = (1..=6).filter(|n| text.contains(&format!("▸ Set box {n} to on.")));
+                let has: Vec<usize> = has.collect();
+                for k in &has {
+                    let after = format!("Only on day {k}, never before.");
+                    assert!(text.contains(&after), "{size:?} card {whole} {n}: {text}");
+                }
+                if let Some(last) = has.last().filter(|l| **l < 6) {
+                    let s = if *last == 5 { "" } else { "s" };
+                    let want = format!("↓ {} more step{s}", 6 - last);
+                    assert!(text.contains(&want), "{size:?} card {whole} {n}: {text}");
+                }
+                if n == 0 && !has.is_empty() {
+                    assert!(text.contains("Don't do this yet."), "{size:?}: {text}");
+                    least = least.min(has.len());
+                }
+                seen.extend(has);
+                press(&mut a, KeyCode::PageDown);
+            }
+            assert_eq!(seen.len(), 6, "{size:?} card {whole}: {seen:?}");
+        }
+    }
+    assert!(least < 4, "it was cut");
+}
+
+/// The head of a table gives way only where it names its columns and no more.
+#[test]
+fn a_head_that_says_not_to_stays() {
+    for (head, stays) in [("| Box | State |", false), ("| Do not set | To |", true)] {
+        let mut v = long(5, 0);
+        v["brief"]["passages"][0]["lines"][0]["text"] = json!(head);
+        let mut cut = false;
+        for h in 18..=40 {
+            let text = screen(&on(v.clone(), (80, h)), 80, h);
+            if !text.contains("▸ Box 1 ") {
+                continue;
+            }
+            let there = text.contains(if stays { "Do not set" } else { "State" });
+            assert!(there || !stays, "{h}: {text}");
+            cut |= !there;
+        }
+        assert_eq!(cut, !stays, "{head}");
     }
 }
 
@@ -858,6 +1034,27 @@ fn what_says_what_to_do_is_looked_at_again() {
         change(&mut is);
         assert!(looks_again(was(), is), "{n}");
     }
+}
+
+/// So is a line right beside a step, before it or after it.
+#[test]
+fn a_change_beside_a_step_is_looked_at_again() {
+    let of = |before: &str, after: &str| {
+        let step = "Set Sharing to Everyone.";
+        from_issue(&format!("{before}\n\n{step}\n\n{after}"), &[step], &[])
+    };
+    let was = || of("Do this today.", "That is all.");
+    assert!(!looks_again(was(), was()));
+    assert!(looks_again(was(), of("Don't do this yet.", "That is all.")));
+    assert!(looks_again(
+        was(),
+        of("Do this today.", "Or rather, don't.")
+    ));
+    // Also that it isn't there any more.
+    let mut is = was();
+    let lines = is["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+    lines.remove(0);
+    assert!(looks_again(was(), is));
 }
 
 /// A step that stands in no passage is on the card, under what is quoted.

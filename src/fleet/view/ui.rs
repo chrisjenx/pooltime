@@ -1522,6 +1522,10 @@ fn card_drawn(
         }
     }
     let end = card.pin_at(offset, last);
+    let end = match down {
+        true => card.cut_steps(offset, end),
+        false => end,
+    };
     let under = card.steps.iter().filter(|l| **l >= end).count();
     let up = up.then(|| match (card.start, offset) {
         (None, _) => "↑ more".to_owned(),

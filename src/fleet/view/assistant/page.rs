@@ -2666,8 +2666,17 @@ impl App {
         }
         let below = count(&blocks[to..]);
         let more = to < blocks.len();
-        let steps = blocks.get(at).map_or(&[][..], |b| &b.out.steps);
-        let steps = steps.iter().filter(|l| **l >= scroll + room).count();
+        let mut steps = 0;
+        if let Some(b) = blocks.get_mut(at).filter(|_| over > 0) {
+            let on = b.out.page_on(scroll, scroll + room);
+            d.step = d.step.min(on);
+            // The last screen of it ends where it does.
+            let end = match scroll < over {
+                true => b.out.cut_steps(scroll, scroll + room),
+                false => scroll + room,
+            };
+            steps = b.out.steps.iter().filter(|l| **l >= end).count();
+        }
         for mut b in blocks.drain(from..to) {
             if over > 0 {
                 b.out.lines = b.out.lines.into_iter().skip(scroll).take(room).collect();

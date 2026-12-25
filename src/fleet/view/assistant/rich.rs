@@ -760,6 +760,15 @@ pub fn steps_more(n: usize) -> String {
     format!("↓ {n} more step{}", if n == 1 { "" } else { "s" })
 }
 
+/// The lines of a step of a job, from `step` to `end`, with what stands right before it and right after it,
+/// which may turn it around: it is never shown without them at the end of a screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Together {
+    pub from: usize,
+    pub step: usize,
+    pub end: usize,
+}
+
 /// The card's lines and the links on them.
 #[derive(Clone, Debug, Default)]
 pub struct CardLines {
@@ -780,6 +789,8 @@ pub struct CardLines {
     pub about: usize,
     /// The first line of each step of a job.
     pub steps: Vec<usize>,
+    /// The steps with what is beside each.
+    pub together: Vec<Together>,
     /// Where the card opens when it is longer than the screen.
     pub start: Option<usize>,
     /// What the card is about, and the line that says so, for where that is scrolled off.
@@ -790,7 +801,59 @@ pub struct CardLines {
     pub cursor: Option<(usize, usize)>,
 }
 
+impl Together {
+    fn moved(self, by: impl Fn(usize) -> usize) -> Together {
+        Together {
+            from: by(self.from),
+            step: by(self.step),
+            end: by(self.end),
+        }
+    }
+}
+
 impl CardLines {
+    /// Where the lines `from..to` of a screen end, so that no step is there without what follows it: the
+    /// last ones go before that does. All of them, where the first one is too long for any screen.
+    fn whole_steps(&self, from: usize, to: usize) -> usize {
+        let mut end = to;
+        for t in self.together.iter().rev() {
+            if (from..end).contains(&t.step) && t.end > end {
+                // What is before it may be what is after the last one.
+                let last = self.together.iter().filter(|o| o.step < t.step);
+                let last = last.map(|o| o.end.min(t.step)).max();
+                end = last.map_or(t.from, |l| l.max(t.from));
+            }
+        }
+        let first = self.together.iter().find(|t| (from..to).contains(&t.step));
+        let long = first.is_some_and(|t| t.step >= end && t.end - t.from > to - from);
+        if long {
+            to
+        } else {
+            end
+        }
+    }
+
+    /// Clear the steps at the end of the lines `from..to` of a screen that have no room there for what
+    /// follows them. The first line that is not in sight for it.
+    pub fn cut_steps(&mut self, from: usize, to: usize) -> usize {
+        let to = to.min(self.lines.len());
+        let end = self.whole_steps(from, to);
+        for l in self.lines.iter_mut().take(to).skip(end) {
+            *l = Line::raw("");
+        }
+        self.links.retain(|l| !(end..to).contains(&l.line));
+        end
+    }
+
+    /// How far to go on from the lines `from..to` of a screen, so that no step is passed over, and the next
+    /// one is there with what is before it.
+    pub fn page_on(&self, from: usize, to: usize) -> usize {
+        let end = self.whole_steps(from, to);
+        let next = self.together.iter().filter(|t| t.step >= end);
+        let next = next.map(|t| t.from).min().filter(|l| *l > from);
+        next.map_or(end, |l| l.min(end)).max(from + 1) - from
+    }
+
     pub fn push(&mut self, mut line: Line<'static>) {
         for s in line.spans.iter_mut().filter(|s| is_coded(&s.content)) {
             s.content = as_written(&s.content).into();
@@ -812,6 +875,8 @@ impl CardLines {
         let whole = more.whole.into_iter();
         self.whole.extend(whole.map(|(a, b)| (a + at, b + at)));
         self.steps.extend(more.steps.into_iter().map(|l| l + at));
+        let of = more.together.into_iter();
+        self.together.extend(of.map(|t| t.moved(|l| l + at)));
         self.start = self.start.or(more.start.map(|l| l + at));
         self.links.extend(more.links.into_iter().map(|mut l| {
             l.line += at;
@@ -856,6 +921,9 @@ impl CardLines {
         self.steps
             .iter_mut()
             .for_each(|l| *l = l.saturating_sub(up));
+        for t in &mut self.together {
+            *t = t.moved(|l| l.saturating_sub(up));
+        }
         self.keep = (self.keep).map(|(from, end)| (from.saturating_sub(up), end.min(len)));
         (title, out)
     }
@@ -922,6 +990,7 @@ impl CardLines {
         self.keep = (self.keep).map(|(from, end)| (moved(from).min(len), moved(end).min(len)));
         self.cursor = self.cursor.map(|(line, col)| (moved(line), col));
         self.steps.iter_mut().for_each(|l| *l = moved(*l));
+        self.together.iter_mut().for_each(|t| *t = t.moved(moved));
         (Some(title), out)
     }
 
