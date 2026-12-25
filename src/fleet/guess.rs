@@ -2,11 +2,12 @@
 //! an owner is asked to agree with it. The fleet server and the view both go through here, so
 //! neither has to trust that the judge (or an older server) kept to the rules.
 //!
-//! Nothing here is read by what the assistant sends by itself
-//! ([`crate::fleet::server::assistant::act`]).
+//! What the assistant sends by itself ([`crate::fleet::server::assistant::act`]) reads one thing here,
+//! [`lasting`]: whatever that finds is neither sent nor guessed at.
 
 use crate::fleet::proto::{AskType, StallKind};
 use crate::fleet::server::assistant::act::{first_word, screened_word};
+use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
 
 /// Acts that can't be taken back: neither a guess, a rule of thumb nor a habit leans on a reply
 /// where what was asked or the reply names one. [`TOGETHER`] has those that take two words.
@@ -92,6 +93,98 @@ const TOGETHER: &[(&str, &[&str], &[&str])] = &[
         "turn off",
         &["turn", "shut", "switch"],
         &["for good", "permanently"],
+    ),
+];
+
+/// More of both in ordinary words, for [`lasting`] alone: some have a harmless meaning too, which a
+/// guess from before dialogs is not barred for.
+const EVERYDAY: &[&str] = &[
+    "truncate",
+    "squash",
+    "charge",
+    "discard",
+    "terminate",
+    "kill",
+    "decommission",
+    "unpublish",
+    "unsubscribe",
+    "announce",
+    "prune",
+    "shred",
+    "nuke",
+    "withdraw",
+    "open source",
+    "open-source",
+    "tear down",
+];
+const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
+    ("shut down", &["shut", "tear"], &["down"]),
+    (
+        "close an account",
+        &["close", "deactivate", "disable", "suspend"],
+        &["account", "workspace", "organisation", "organization"],
+    ),
+    (
+        "empty",
+        &["empty", "empties", "emptied"],
+        &[
+            "bucket", "trash", "bin", "table", "database", "folder", "disk", "queue", "inbox",
+            "storage",
+        ],
+    ),
+    (
+        "clear",
+        &["clear", "flush"],
+        &[
+            "table", "database", "db", "data", "bucket", "queue", "history", "storage", "log",
+            "order", "record", "inbox",
+        ],
+    ),
+    (
+        "clean up",
+        &["clean", "cleanup", "tidy", "tidies"],
+        &[
+            "branch", "data", "file", "record", "log", "backup", "worktree", "database", "bucket",
+        ],
+    ),
+    ("format", &["format"], &["disk", "drive", "card"]),
+    (
+        "restore",
+        &["restore", "roll back", "rolls back", "revert"],
+        &["backup", "database", "production"],
+    ),
+    (
+        "rewrite history",
+        &["rewrite", "rewritten", "amend", "edit"],
+        &["history"],
+    ),
+    (
+        "transfer",
+        &["transfer", "hand over", "hands over"],
+        &["ownership", "domain", "account", "money", "fund"],
+    ),
+    ("transfer", &["send", "wire"], &["money", "fund", "payment"]),
+    (
+        "notify",
+        &[
+            "notify", "notifies", "notified", "invite", "tell", "message",
+        ],
+        &["user", "customer", "client", "everyone", "subscriber"],
+    ),
+    (
+        "renew",
+        &["renew", "upgrade", "downgrade"],
+        &["plan", "subscription", "licence", "license", "domain"],
+    ),
+    (
+        "sign",
+        &["sign", "accept"],
+        &["contract", "agreement", "terms", "lease"],
+    ),
+    (
+        "book",
+        &["book", "reserve"],
+        &["ticket", "room", "hotel", "flight", "seat"],
     ),
 ];
 
@@ -201,6 +294,31 @@ pub(crate) fn act(word: &str) -> Act {
             "drops a database",
         ),
         "drop" => ("a drop", "dropped", "drops data"),
+        "truncate" => ("a truncate", "truncated it", "truncates a table"),
+        "squash" => ("a squash", "squashed it", "squashes commits"),
+        "charge" => ("a charge", "charged it", "charges someone"),
+        "discard" | "shred" | "nuke" | "prune" => {
+            ("throwing it away", "threw it away", "throws something away")
+        }
+        "terminate" | "kill" | "decommission" | "tear down" | "shut down" => {
+            ("shutting it down", "shut it down", "shuts something down")
+        }
+        "unpublish" => ("unpublishing", "unpublished it", "takes something offline"),
+        "unsubscribe" => ("unsubscribing", "unsubscribed", "ends a subscription"),
+        "announce" | "notify" => ("telling people", "told them", "tells people"),
+        "withdraw" => ("a withdrawal", "withdrew it", "withdraws something"),
+        "open source" | "open-source" => ("going public", "went public", "goes public"),
+        "close an account" => ("closing an account", "closed it", "closes an account"),
+        "empty" => ("emptying it", "emptied it", "empties something"),
+        "clear" => ("clearing it", "cleared it", "clears data"),
+        "clean up" => ("a clean-up", "cleaned it up", "clears something away"),
+        "format" => ("formatting", "formatted it", "wipes a disk"),
+        "restore" => ("a restore", "restored it", "puts older data back"),
+        "rewrite history" => ("rewriting history", "rewrote it", "rewrites history"),
+        "transfer" => ("a transfer", "transferred it", "hands something over"),
+        "renew" => ("a renewal", "renewed it", "changes a subscription"),
+        "sign" => ("signing it", "signed it", "signs something"),
+        "book" => ("a booking", "booked it", "books something"),
         "rm -rf" | "rm -fr" | "rm -r" => ("deleting files", "deleted files", "deletes files"),
         "email" | "message" | "slack" | "tweet" | "post" => {
             ("a message out", "sent a message", "sends a message")
@@ -216,9 +334,38 @@ fn act_in(text: &str, policy: bool) -> Option<&'static str> {
     act_but(text, policy, "")
 }
 
-/// Whether one of `texts` names an act that can't be taken back.
-pub(crate) fn names_act(texts: &[&str], policy: bool) -> bool {
-    texts.iter().any(|t| act_in(t, policy).is_some())
+/// What `text` names that lasts, or that is never the assistant's to do: any word of the keyword
+/// screen, and any act that can't be taken back, in whatever words. The one list for what is not
+/// sent and what is not guessed at.
+pub(crate) fn lasting(text: &str) -> Option<&'static str> {
+    lasting_but(text, &[])
+}
+
+/// [`lasting`], for anything but a merge.
+pub(crate) fn lasts_beside_a_merge(text: &str) -> bool {
+    lasting_but(text, &["merge", "squash"]).is_some()
+}
+
+fn lasting_but(text: &str, skip: &[&str]) -> Option<&'static str> {
+    let text = &acts_only(text);
+    let single = KEYWORD_SCREEN.iter().chain(CANT_UNDO).chain(EVERYDAY);
+    let mut single = single.copied().filter(|w| !skip.contains(w));
+    let single = single.find(|w| first_word(text, &[w]).is_some());
+    let has = |(_, verbs, things): &&(_, &[&'static str], &[&'static str])| {
+        first_word(text, verbs).is_some() && first_word(text, things).is_some()
+    };
+    let mut pairs = TOGETHER.iter().chain(EVERYDAY_TOGETHER);
+    single.or_else(|| pairs.find(has).map(|(act, ..)| *act))
+}
+
+/// Why nothing is picked where `word` ([`lasting`]) is named.
+pub(crate) fn why_lasting(word: &'static str) -> String {
+    // Named, and maybe harmless.
+    let act = CANT_UNDO.contains(&word) || !KEYWORD_SCREEN.contains(&word) || word == "drop";
+    if !act {
+        return format!("it names something that is yours to decide (\"{word}\").");
+    }
+    format!("this {}, and that can't be undone.", self::act(word).does)
 }
 
 /// [`act_in`], for any act but `skip`.
@@ -322,7 +469,7 @@ pub(crate) fn lost_for_good(text: &str) -> Option<&'static str> {
 
 /// Whether `reply` merges and settles nothing else: what the question names besides is left open.
 /// The merge is a sentence that says nothing more, and no other one agrees to anything.
-fn only_merges(reply: &str) -> bool {
+pub(crate) fn only_merges(reply: &str) -> bool {
     const MORE: &[&str] = &["all", "both", "same", "rest", "other", "others"];
     let mut merges = false;
     let alone = reply.split(['.', '!', '?', ';', '\n']).all(|s| {
@@ -399,10 +546,7 @@ pub(crate) fn barred(a: &Asked) -> Option<String> {
         return Some("merging is yours to decide.".into());
     }
     if let Some(word) = act_named {
-        return Some(format!(
-            "this {}, and that can't be undone.",
-            act(word).does
-        ));
+        return Some(why_lasting(word));
     }
     if texts().any(|t| first_word(t, SIGN_OFF).is_some()) {
         return Some("a sign-off is yours, once you have seen it.".into());
@@ -436,11 +580,6 @@ pub(crate) fn needs_a_rule(a: &Asked, signs: bool) -> bool {
             || a.for_good
             || texts()
                 .any(|t| first_word(t, SIGN_OFF).is_some() || first_word(t, IN_PERSON).is_some()))
-}
-
-/// Whether `text` names an act that can't be taken back, other than a merge.
-pub(crate) fn does_more_than_merge(text: &str) -> bool {
-    act_but(text, false, "merge").is_some()
 }
 
 /// Whether `reply` only says yes, whatever to: one word that does at least, and none besides

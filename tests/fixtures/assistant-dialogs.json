@@ -735,6 +735,7 @@
     "topic": "Store data form",
     "job": true,
     "job_what": "Update the store's data form",
+    "todo_none": true,
     "dialog": [
      {
       "header": "Data form",
@@ -1411,6 +1412,260 @@
      ]
     }
    ]
+  }
+ ],
+ "more_jobs": [
+  {
+   "id": 15,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000015",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "store-form",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Where does the store's data form stand?",
+   "steps": [],
+   "suggested_answers": [
+    "Done, the form is updated",
+    "Later",
+    "Wait until I say it's updated"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": true,
+   "decision_key": null,
+   "fingerprint": "f6",
+   "created_at": 1798119810000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119720000,
+   "brief": {
+    "summary": "Version 2.4 waits for the form.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "Version 2.4 waits for the form"
+     }
+    ],
+    "needs": "Update the store's data form",
+    "recommend_action": "none",
+    "recommend_why": "only you can do this step.",
+    "topic": "Store data form",
+    "job": true,
+    "job_what": "Set the values of the data form",
+    "job_where": {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    },
+    "todo": [
+     {
+      "do": "Email address: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Name: Collected · account management",
+      "value": "Collected · account management",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     },
+     {
+      "do": "Delivery address: Collected · app functionality",
+      "value": "Collected · app functionality",
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52"
+     }
+    ],
+    "todo_more": [
+     {
+      "from": "message",
+      "maybe": true
+     },
+     {
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "left": 2,
+      "maybe": true
+     }
+    ],
+    "dialog": [
+     {
+      "header": "Data form",
+      "question": "Where does the store's data form stand?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Done, the form is updated",
+        "means": "done"
+       },
+       {
+        "label": "Later",
+        "means": "later"
+       },
+       {
+        "label": "Wait until I say it's updated",
+        "means": "later"
+       }
+      ],
+      "why": "This is yours to do."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119720000,
+    "text": "I can't sign in to the store console, so this one is yours. Version 2.4 can't go to review before the form matches what the app sends.\n\nThe values are in #52.",
+    "dialog": [
+     {
+      "question": "Where does the store's data form stand?",
+      "header": "Data form",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Done, the form is updated"
+       },
+       {
+        "label": "Later"
+       },
+       {
+        "label": "Wait until I say it's updated"
+       }
+      ]
+     }
+    ]
+   },
+   "looks": [
+    {
+     "label": "#52",
+     "target": "https://github.com/acme/shop-app/issues/52"
+    },
+    {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    }
+   ],
+   "hook": true
+  },
+  {
+   "id": 16,
+   "profile": "claude-personal",
+   "text_stored": true,
+   "session_id": "00000000-0000-4000-8000-000000000016",
+   "machine": "mini-1",
+   "project": "acme/shop-app",
+   "name": "store-review",
+   "level": "shadow",
+   "care": "normal",
+   "kind": "held",
+   "stall": "question",
+   "question": "Where does the store's data form stand?",
+   "steps": [],
+   "suggested_answers": [
+    "Done, the form is updated",
+    "Later",
+    "Wait until I say it's updated"
+   ],
+   "reply": null,
+   "reason": "it is yours to pick",
+   "precedent": null,
+   "confidence": "medium",
+   "always_ask": true,
+   "decision_key": null,
+   "fingerprint": "f6",
+   "created_at": 1798119810000,
+   "resolved_at": null,
+   "resolution": null,
+   "owner_text": null,
+   "outcome": null,
+   "asked_at": 1798119720000,
+   "brief": {
+    "summary": "Version 2.4 waits for the form.",
+    "facts": [
+     {
+      "state": "blocked",
+      "text": "Version 2.4 waits for the form"
+     }
+    ],
+    "needs": "Update the store's data form",
+    "recommend_action": "none",
+    "recommend_why": "only you can do this step.",
+    "topic": "Store data form",
+    "job": true,
+    "job_what": "Update the store's data form",
+    "todo_more": [
+     {
+      "from": "issue #52",
+      "link": "https://github.com/acme/shop-app/issues/52",
+      "maybe": true
+     }
+    ],
+    "todo_unread": [
+     "issue #57"
+    ],
+    "dialog": [
+     {
+      "header": "Data form",
+      "question": "Where does the store's data form stand?",
+      "whose": "its",
+      "options": [
+       {
+        "label": "Done, the form is updated",
+        "means": "done"
+       },
+       {
+        "label": "Later",
+        "means": "later"
+       },
+       {
+        "label": "Wait until I say it's updated",
+        "means": "later"
+       }
+      ],
+      "why": "This is yours to do."
+     }
+    ]
+   },
+   "asked": {
+    "at": 1798119720000,
+    "text": "I can't sign in to the store console, so this one is yours. Version 2.4 can't go to review before the form matches what the app sends.\n\nThe values are in #52.",
+    "dialog": [
+     {
+      "question": "Where does the store's data form stand?",
+      "header": "Data form",
+      "multi_select": false,
+      "options": [
+       {
+        "label": "Done, the form is updated"
+       },
+       {
+        "label": "Later"
+       },
+       {
+        "label": "Wait until I say it's updated"
+       }
+      ]
+     }
+    ]
+   },
+   "looks": [
+    {
+     "label": "#52",
+     "target": "https://github.com/acme/shop-app/issues/52"
+    },
+    {
+     "label": "Store console › acme shop › App content › Data safety",
+     "target": "https://store.example/console/data-safety"
+    }
+   ],
+   "hook": true
   }
  ]
 }

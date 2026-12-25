@@ -2376,7 +2376,9 @@ simple endings such as "merged", "keys", "deployment", "migration" or "publicati
 is held with the reason "keyword screen: WORD": merge, release, tag, deploy, publish, public,
 force-push, push --force, push -f, delete, drop, rm -rf, rm -fr, rm -r, purge, migrate, pay,
 paid, purchase, invoice, price, email, message, slack, tweet, post, secret, token, password,
-credential, key. At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
+credential, key. The same goes for an act that can't be taken back in other words, whatever its form and with
+words between: remove, squash, truncate, charge or discard something, close an account, empty a bucket, notify
+your customers. One list decides this and what is [never guessed at](#the-decision-as-a-dialog). At `safe` it always holds, whatever the rules say. At `autopilot` it holds too,
 unless the care is `relaxed` and the reply rests on one of your standing rules that is in the
 profile's file (a new profile's starting file has none, so nothing gets past the screen there until
 you add one). Merge, release, tag, deploy and publish hold even then: those are yours.
@@ -2588,8 +2590,13 @@ there before anything was read:
   (`do` ends in it). `open` says that it is not settled: that part is then its `note`, and `do` begins with
   "Not settled yet: ", for a view that doesn't know `open`. `brief.job_what` is
   the job in one clause, and left out where it has a value that the texts don't; `brief.job_where` the place
-  (`label`, and a web `target`), both only as the texts have them. `brief.todo_unread`
-  names what couldn't be read. Without any step on a job, `ask` offers to ask for the `steps`. Only you ask for a
+  (`label`, and a web `target`), both only as the texts have them.
+  `brief.todo_more` has the texts with more to do than that: `{"from", "link", "left", "maybe"}`, `left` being
+  how many steps of it are not shown (refused by a check, too long, or beyond 24) and `maybe: true` that it says
+  something else that may be a step. A client that shows `todo` must show these too, or a short list looks like
+  a whole one. `brief.todo_unread` names what couldn't be read. `brief.todo_none: true` says that nothing
+  in the message or in what it names reads like a step, and all of it was read: only then does `ask` offer to
+  ask for the `steps`. A job without steps and without it only means that none were found. Only you ask for a
   `link` or `steps`: the assistant doesn't by itself, at any level.
 - `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
   restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
@@ -2654,8 +2661,9 @@ are the ones it read.
   ("It recommends 1; I have nothing of yours on this.").
 - `lasting`: an answer does something that can't simply be taken back. It has a pick only from a rule, or from
   your own words on this very thing (a merge also from your answer to a like one), and a view shows that without
-  choosing it for you. The words of the question, the options and their descriptions decide (a merge, a release,
-  a delete …) as well as the judge; where the judge says it can't be undone and not of which question, all
+  choosing it for you. The words of the question, the options and their descriptions decide, by the list that also
+  holds back what the assistant would send (the keyword screen: also "message", "key" or "price"), as well as
+  the judge. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
   of them last. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
@@ -2677,7 +2685,8 @@ with nothing else said, is only noted (`sent_as: "kept"`). Anything else goes to
 `You asked: "…"` in front where those are its words, else with what the job is, and takes the job off unless it
 puts it off once more. That is refused with `409` while a dialog or permission prompt is open there
 (`code: "dialog"`), and where nothing says any more what the job was. `dismiss` takes it off too, and so does
-the session when it asks for the same job again: the same question or the same `job_what`.
+the session when it asks for the same job again: the same `job_what`, or the same question where one of the two
+has no `job_what`. Two that differ in it stay both ("Is it done?" fits any job).
 
 **Answered in the session.** When an item closed because you wrote to its session yourself, or answered its dialog
 there, it is listed under `answered` with `answered` (`at`, and the start of your `text`); never with what
@@ -3228,7 +3237,7 @@ column:
 - **What it is called**, in bold, with an always-ask risk at the right edge.
 - **What it needs of you**, on the line under it without a label: amber when something is needed (the
   question itself, "Yes or no: …" for an offer, "Allow or deny: npm publish" for a permission prompt,
-  "A nudge: the checks passed and it doesn't know."), grey when nothing is ("Nothing was asked. #412
+  "A nudge: the checks passed and it doesn't know."), grey when nothing is ("I found no question. #412
   is ready and not merged.") or the assistant would leave it. Two lines at most on the page, all of
   it on the card, and none when the title as it is drawn says all of it. For several
   questions, their labels (`Photo · Size · Caption`).
@@ -3316,7 +3325,8 @@ haven't opened. The judge is told so, and the server checks what it can itself: 
 the judge named and whether it can be undone, and by the words of the question, of what it needs and of
 the answer (for a bare "yes", of everything said around it too: every fact, the summary, why, the
 judge's reason and the other answers, before any of it is cut): an act that can't be taken back, an
-approval, a step only you can take. A softer word of the keyword screen ("message", "key") bars nothing. A question about direction may name a payment ("Who pays the late
+approval, a step only you can take. In a decision with a `dialog` any word of the keyword screen bars it, too;
+without one (an older agent) a softer word ("message", "key") bars nothing, and a question about direction may name a payment ("Who pays the late
 fee?"), but not ask to make one ("Pay the invoice now?"). A
 guess that hits one becomes `No pick`, with why; the view checks the same again, for a server from
 before this. A guess changes nothing the assistant does by itself: the judge settles its verdict, reply
@@ -3344,7 +3354,7 @@ the row reads `Maybe` in place of `Look first`. What else the message links to c
 that is gone is no link, and says `(gone)`; one in a folder that macOS guards says `(not checked)`. A session
 on this machine opens the kinds that are only shown: never a script, a program or a file without an ending. The
 closed row says `look first · 3 to see`. Where the session gave nothing to
-open, the row says `it gave no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
+open, the row says `I found no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
 links.
 
 **To do.** Where a question wants you to do something outside the session, or asks whether you did, the steps
@@ -3363,9 +3373,15 @@ named, else the start), 8 KB of each at most, and gives them to the judge as dat
 shows the whole sentence, row or line of code that has the quote word for word, as the source has it, with a
 "not" in it, in what leads it in or in a heading over it. In doubt it shows nothing: one with "Don't do this yet"
 beside it, under "Wrong", "Old values" or "Before this change", or in a hidden comment is dropped. A step that isn't quoted so is dropped, and so is one that is ticked
-off or struck out. For a profile without `store_text` nothing it names is read: only the message counts. Where
-no step is left the row says `it didn't say what to change`, or `couldn't read #163` where that is why, and
-`tab` asks the session for the steps. With an older server or agent, an
+off or struck out. For a profile without `store_text` nothing it names is read: only the message counts.
+A quoted item of a list, or the words that lead one in, brings the whole list, a row its table and a line of code its piece of code, in
+their order and each with the same checks. Under them the row says what is not there, with a link to it:
+`2 more not shown: issue #163` for steps that a check refused or that are too long or too many, and `maybe more:
+docs/ops/shop.md` where a text has something else that may be a step, which code can't tell from a remark. The
+page has 4 steps and `+10 more`; the card has up to 24. Without steps the row says `I found no steps`, with
+where they may be and what couldn't be read (`couldn't read #163`). Only where nothing in the message and in
+what it names reads like a step does it say `it didn't say what to change`, and `tab` asks the session for the
+steps. With an older server or agent, an
 item that offers "Done" says that `the steps are not listed here`.
 
 **Several questions** at once are tabs of [the dialog](#the-question-dialog). Without one (an older fleet server) they are answered one by one, on the page and on the card:
@@ -3488,7 +3504,7 @@ in is left out; Claude Code's own record of who typed a message decides, so word
 whatever they quote, and your `!` and `/` commands are shown as you typed them), the line it is about marked with an
 amber `▸` (when the transcript can't be read, the assistant's activity for the session instead,
 titled "Assistant activity"); and **Notes** in grey, a sentence to a line under a label each: `Here`,
-why it is listed ("The session stopped with a pull request still open. It asked you nothing."); the
+why it is listed ("The session stopped with a pull request still open. I found no question for you."); the
 assistant's own reason when the why-line didn't say it, as `Yours`; `How sure` it was and what that rests on; and at `watch`, `Level`: "At watch I
 only list things. Raise the project to shadow (l) and I read the session before I suggest." An item
 listed before a raise, with no suggestion yet, says "Listed at watch, before the level went up." and

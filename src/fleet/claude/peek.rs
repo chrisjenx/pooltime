@@ -565,8 +565,9 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut owner_said: Option<OwnerWords> = None;
     let owner = |text: &str, row: &Value| {
         let at = written_at(row).filter(|_| !is_pooltimes(text) && !text.trim().is_empty())?;
+        let lines = crate::fleet::grounds::line_keys(text);
         let text = cut(&redact(text.trim()), MAX_OWNER);
-        Some(OwnerWords { text, at })
+        Some(OwnerWords { text, at, lines })
     };
     // How many of `said` came before that answer.
     let mut settled = 0;

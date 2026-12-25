@@ -5781,10 +5781,10 @@ mod assistant {
         assert_eq!(fg_at(&buf, "#412  PR").0, GREY);
         assert_eq!(
             lines[head + 3].trim(),
-            "Nothing was asked. #412 is ready and not merged."
+            "I found no question. #412 is ready and not merged."
         );
         assert_eq!(
-            fg_at(&buf, "Nothing was asked").0,
+            fg_at(&buf, "I found no question").0,
             GREY,
             "nothing needed: grey"
         );
@@ -5804,7 +5804,7 @@ mod assistant {
             &lines,
             " Here        The session stopped with a pull request still open.",
         );
-        assert_eq!(lines[here + 1].trim(), "It asked you nothing.");
+        assert_eq!(lines[here + 1].trim(), "I found no question for you.");
         row_with(&lines, "At watch I only list things.");
         for gone in [
             "What you can do",
@@ -10842,7 +10842,7 @@ mod assistant {
                 vec![open_pr(412, "open", 9, 2, 0)],
                 None,
                 12,
-                "Nothing was asked. #412 has 2 failed checks.",
+                "I found no question. #412 has 2 failed checks.",
                 "say \"The checks failed. Fix them.\"",
             ),
             (
@@ -10856,21 +10856,21 @@ mod assistant {
                 vec![open_pr(412, "open", 3, 0, 2)],
                 None,
                 12,
-                "Nothing was asked. #412 has checks still running.",
+                "I found no question. #412 has checks still running.",
                 "do Leave it until they end.",
             ),
             (
                 vec![open_pr(412, "open", 14, 0, 0)],
                 Some("2 background shells"),
                 120,
-                "Nothing was asked. #412 is ready and not merged.",
+                "I found no question. #412 is ready and not merged.",
                 "no pick: Merging is yours to decide.",
             ),
             (
                 vec![],
                 Some("2 background shells"),
                 120,
-                "Nothing. It asked no question.",
+                "Nothing. I found no question.",
                 "say \"Stop what you left running, unless something still needs it.\"",
             ),
             (

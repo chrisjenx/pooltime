@@ -7,8 +7,8 @@ use pooltime_plugin::Question;
 use super::claude::peek::HIDDEN;
 use super::guess;
 use super::proto::{
-    cut, one_line, AskType, BriefPart, DialogOption, DialogQuestion, ItemBrief, JudgeVerdict,
-    OptionMeans, PickBasis, StallKind, Verdict, Whose,
+    cut, one_line, why_kept, AskType, BriefPart, DialogOption, DialogQuestion, ItemBrief,
+    JudgeVerdict, OptionMeans, PickBasis, StallKind, Verdict, Whose,
 };
 
 /// The most questions a decision has, and the most options of one the assistant writes: as the tool.
@@ -141,12 +141,25 @@ fn names_item(item: &str, label: &str) -> bool {
         Some(_) => item.as_str(),
         None => bare(&item),
     };
+    let item = item.trim_end_matches([',', ';']);
     let Some(rest) = item.strip_prefix(label).filter(|_| !label.is_empty()) else {
         return false;
     };
-    let ends = rest.starts_with(['.', ',', ':', ';', '!', '?']) || rest.is_empty();
-    let on = [" (", " - ", " \u{2013} ", " \u{2014} ", " or "];
-    ends || on.iter().any(|m| rest.starts_with(m))
+    let ends = rest.starts_with(['.', ':', ';', '!', '?']) || rest.is_empty();
+    let on = [" (", " - ", " \u{2013} ", " \u{2014} "];
+    // "Delete the rows (only in the copy)" is another thing than "Delete the rows".
+    const CHANGES: &[&str] = &[
+        "but", "only", "except", "unless", "if", "when", "once", "after", "before", "until",
+        "without", "not", "or", "and", "then", "provided", "as long",
+    ];
+    let next = rest
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let word = |w: &&str| {
+        let after = next.strip_prefix(*w).map(|r| r.chars().next());
+        after.is_some_and(|c| c.is_none_or(|c| !c.is_alphanumeric()))
+    };
+    (ends || on.iter().any(|m| rest.starts_with(m))) && !CHANGES.iter().any(word)
 }
 
 /// Whether `message` has the sentence `text`, whole and word for word: not as a part of one that
@@ -295,13 +308,13 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
         let asked = [q.question.as_str(), q.header.as_str()];
         let direction = of.ask_type == AskType::Direction;
         let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
-        let act = |t: &&str| !guess::all_acts(t).is_empty();
         let does: Vec<&str> = (q.options.iter())
             .map(|o| o.description.as_deref().unwrap_or_default())
             .collect();
-        let named = guess::names_act(&asked, direction) || labels.iter().chain(&does).any(act);
+        let texts = asked.iter().chain(&labels).chain(&does);
+        let named = texts.copied().find_map(guess::lasting);
         let for_good = q.lasting || (unsaid && (!of.reversible || grave));
-        q.lasting = named || for_good;
+        q.lasting = named.is_some() || for_good;
 
         let had = !q.pick.is_empty();
         q.pick.sort_unstable();
@@ -355,15 +368,26 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
                 let needs = guess::needs_a_rule(&a, signs == Some(true));
                 // Words of theirs that only the judge says there are.
                 let claimed = rests.as_deref() == Some("precedent") && q.lasting;
-                if !ruled && (needs || claimed || guess::does_more_than_merge(&does)) {
+                let mut texts = asked.iter().copied().chain([reply.as_str()]);
+                let more = guess::lasts_beside_a_merge(&does)
+                    || (!guess::only_merges(&reply) && texts.any(guess::lasts_beside_a_merge));
+                if !ruled && (needs || claimed || more) {
                     let no_ = guess::barred(&a).or_else(|| guess::barred(&b));
                     no = Some(no_.unwrap_or_else(|| "this can't be undone.".into()));
                 }
             } else if rests.as_deref() == Some("session") {
                 no = Some(recommends(q));
             } else {
-                // For good with no act named: the judge's word is enough to bar a guess.
-                let lasts = || for_good.then(|| "this can't be undone.".to_owned());
+                // For good with no act named: the judge's word is enough to bar a guess. An act in
+                // another option is, too: the harmless one is no guess beside it.
+                let mine = asked.iter().copied().chain([reply.as_str(), does.as_str()]);
+                let mine = mine.into_iter().find_map(guess::lasting);
+                let lasts = || match (mine, named) {
+                    (Some(word), _) => Some(guess::why_lasting(word)),
+                    _ if for_good => Some("this can't be undone.".to_owned()),
+                    (None, Some(_)) => Some("another answer here can't be undone.".to_owned()),
+                    (None, None) => None,
+                };
                 let look = || {
                     let signs = match signs {
                         Some(true) => true,
@@ -511,10 +535,12 @@ pub fn carry(dialog: &mut [DialogQuestion], b: &ItemBrief) {
         let reply = b.recommend_reply.as_deref().filter(|_| reply);
         if let Some(n) = reply.and_then(|r| place(q, r)) {
             let on = basis(b.recommend_basis.as_deref());
-            // It read no descriptions.
-            if !(q.lasting && on == PickBasis::Guess) {
-                (q.pick, q.basis) = (vec![n], Some(on));
+            // It read no descriptions. What argues for that guess goes with it.
+            if q.lasting && on == PickBasis::Guess {
+                q.why = Some("This can't be undone.".into());
+                return;
             }
+            (q.pick, q.basis) = (vec![n], Some(on));
         }
         if b.recommend_action.is_some() {
             q.why.clone_from(&b.recommend_why);
@@ -532,6 +558,34 @@ pub fn carry(dialog: &mut [DialogQuestion], b: &ItemBrief) {
                 (q.pick, q.basis) = (vec![n], Some(on));
             }
         }
+    }
+}
+
+/// Take from the fields that say the same for a view from before dialogs what the dialog of `b` has
+/// no pick for since it lasts, with what argued for it.
+pub fn agree(b: &mut ItemBrief) {
+    let dropped = |q: &DialogQuestion| q.lasting && q.pick.is_empty();
+    if let [q] = b.dialog.as_slice() {
+        let action = b.recommend_action.as_deref();
+        if dropped(q) && matches!(action, Some("reply" | ItemBrief::GUESS)) {
+            b.recommend_action = Some("none".into());
+            (b.recommend_reply, b.recommend_basis) = (None, None);
+            b.recommend_why = Some("this can't be undone.".into());
+        }
+        return;
+    }
+    if b.dialog.len() != b.parts.len() {
+        return;
+    }
+    let mut any = false;
+    for (q, p) in b.dialog.iter().zip(&mut b.parts) {
+        if dropped(q) && p.pick.is_some() {
+            (p.pick, p.basis, any) = (None, None, true);
+        }
+    }
+    if any {
+        let why = b.recommend_why.take().map(|w| why_kept(&b.parts, &w));
+        b.recommend_why = why.filter(|w| !w.is_empty());
     }
 }
 
@@ -642,8 +696,9 @@ pub fn say(dialog: &mut [DialogQuestion], reply: &str, basis: PickBasis) {
 /// whether it is done. It is the assistant's pick: nobody can do what isn't said.
 pub fn add_ask(dialog: &mut [DialogQuestion]) {
     let done = |q: &DialogQuestion| q.options.iter().any(|o| o.means == Some(OptionMeans::Done));
-    let at = dialog.iter().position(done).unwrap_or_default();
-    let Some(q) = dialog.get_mut(at).filter(|q| !q.multi_select) else {
+    let at = dialog.iter().position(done);
+    let q = at.and_then(|n| dialog.get_mut(n));
+    let Some(q) = q.filter(|q| !q.multi_select) else {
         return;
     };
     q.options.push(DialogOption {
@@ -802,9 +857,77 @@ mod tests {
         let q = left(go("guess", "It goes on with the badge."), FINE);
         assert_eq!((q.lasting, q.pick.as_slice()), (false, &[0][..]));
         // Of the other option: it lasts, and nothing is said for this one by a guess.
-        let mut other = go("guess", "It goes on with the badge.");
-        other.options[1].description = Some("Deletes the branch.".into());
-        assert!(left(other, FINE).lasting);
+        for rests in ["guess", "rule"] {
+            let mut other = go(rests, "It goes on with the badge.");
+            other.options[1].description = Some("Deletes the branch.".into());
+            let q = left(other, FINE);
+            assert!(q.lasting);
+            assert_eq!(q.pick.is_empty(), rests == "guess");
+            assert!(q.why.is_some());
+        }
+    }
+
+    /// Whatever the judge says of it: an act in ordinary words lasts, in an option or in what is
+    /// said of one, in any form and with words between.
+    #[test]
+    fn an_act_in_ordinary_words_lasts() {
+        const ACTS: &[&str] = &[
+            "Drop the old table",
+            "Drops the old table.",
+            "Makes the repository public.",
+            "Charges the card on file.",
+            "Truncates the orders table",
+            "Squashes the branch into main",
+            "Closes the account",
+            "Close out the old customer's account",
+            "Empties the bucket",
+            "Emptying the shop's old bucket",
+            "Posts it to the public channel",
+            "Discards what is there",
+            "Shuts the old server down",
+            "Terminates the machine",
+            "Clears all of the orders",
+            "Transfers the domain",
+            "Notifies all users",
+            "Rewrites the history",
+            "Cleans up the old branches",
+            "Renews the plan",
+            "Sign the contract",
+            "Overwrites it",
+        ];
+        for act in ACTS {
+            let mut told = q(
+                "Go on with it?",
+                &["Yes, go ahead", "Not yet"],
+                &[0],
+                "guess",
+            );
+            told.options[0].description = Some((*act).into());
+            let label = q("What next?", &[act, "Not yet"], &[0], "guess");
+            let asked = q(&format!("{act}?"), &["Yes", "Not yet"], &[0], "guess");
+            for (at, one) in [("told", told), ("label", label), ("asked", asked)] {
+                let one = left(one, FINE);
+                assert!(one.lasting && one.pick.is_empty(), "{act}, {at}");
+                assert!(one.why.is_some(), "{act}, {at}");
+            }
+        }
+        for fine in [
+            "Shows the order in a row",
+            "Closes the panel when they tap beside it",
+            "An empty page with a picture",
+            "Uses the wide layout",
+            "Starts with the badge",
+        ] {
+            let mut one = q(
+                "Go on with it?",
+                &["Yes, go ahead", "Not yet"],
+                &[0],
+                "guess",
+            );
+            one.options[0].description = Some(fine.into());
+            let one = left(one, FINE);
+            assert!(!one.lasting && one.pick == [0], "{fine}");
+        }
     }
 
     #[test]
@@ -883,6 +1006,48 @@ mod tests {
         let line = "Shall it be A) red, B) green or C) none?";
         assert_eq!(of(line, line, &["A) red", "B) green", "C) none"]), ItsList);
         assert_eq!(of(line, line, &["A) red", "C) none"]), MyOptions);
+        // One that goes on with what changes it is not that item.
+        let asks = "What about the rows?";
+        for (items, labels, whose) in [
+            (
+                ["Delete the rows, but only in the copy", "Wait"],
+                ["Delete the rows", "Wait"],
+                MyOptions,
+            ),
+            (
+                ["Delete the rows (only in the copy)", "Wait"],
+                ["Delete the rows", "Wait"],
+                MyOptions,
+            ),
+            (
+                ["Delete the rows. But ask first", "Wait"],
+                ["Delete the rows", "Wait"],
+                MyOptions,
+            ),
+            (
+                ["keep it or delete it", "Wait"],
+                ["keep it", "Wait"],
+                MyOptions,
+            ),
+            (
+                ["Delete the rows, unless they are used", "Wait"],
+                ["Delete the rows", "Wait"],
+                MyOptions,
+            ),
+            (
+                ["Keep the rows: they are used", "Wait"],
+                ["Keep the rows", "Wait"],
+                ItsList,
+            ),
+            (
+                ["Keep the rows (as now)", "Wait,"],
+                ["Keep the rows", "Wait"],
+                ItsList,
+            ),
+        ] {
+            let message = format!("{asks}\n\n- {}\n- {}", items[0], items[1]);
+            assert_eq!(of(&message, asks, &labels), whose, "{items:?}");
+        }
         // A question is a whole sentence, not the end of another.
         let not = "I don't delete the rows. Shall I go on? Tell me: is it fine?";
         let yes = &["Yes", "No"][..];
@@ -970,12 +1135,26 @@ mod tests {
         let mut all = [q("Where does the form stand?", &labels, &[], "")];
         screen(&mut all, &of);
         add_ask(&mut all);
+        assert_eq!(all[0].options.len(), 4);
         let asks = &all[0].options[3];
         assert_eq!(
             (all[0].pick.as_slice(), asks.means),
             (&[3][..], Some(OptionMeans::Ask))
         );
         assert_eq!(all[0].basis, None);
+        // Only on the question where an answer says that it is done.
+        let colour = || left(q("Which colour?", &["Red", "Green"], &[1], "rule"), FINE);
+        let mut all = [colour(), all[0].clone()];
+        all[1].options.truncate(3);
+        add_ask(&mut all);
+        assert_eq!(
+            (all[0].pick.as_slice(), all[1].pick.as_slice()),
+            (&[1][..], &[3][..])
+        );
+        assert_eq!((all[0].options.len(), all[1].options.len()), (2, 4));
+        let mut none = [colour(), colour()];
+        add_ask(&mut none);
+        assert_eq!(none, [colour(), colour()]);
     }
 
     #[test]

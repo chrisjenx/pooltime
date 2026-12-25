@@ -1913,10 +1913,17 @@ pub struct ItemBrief {
     /// What the owner wrote to it since, where that answers nothing ("the footer").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yours_about: Option<String>,
-    /// What it names and the agent couldn't read (`issue #163`): the steps may stand there. Set by
-    /// the agent.
+    /// What it names and the agent couldn't read (`issue #163`): steps may stand there. Set by the
+    /// agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todo_unread: Vec<String>,
+    /// Where there is, or may be, more to do than `todo` has. Set by the agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_more: Vec<TodoMore>,
+    /// Nothing the session said, nor anything it names, reads like a step, and all of that was read:
+    /// only then is it known that it didn't say what to do. Set by the agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub todo_none: bool,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -2149,6 +2156,22 @@ impl TodoStep {
         let name = rest.and_then(|r| text.strip_suffix(r)?.strip_suffix(": "));
         name.unwrap_or(text)
     }
+}
+
+/// A text with more to do than is shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoMore {
+    /// As [`TodoStep::from`] and [`TodoStep::link`].
+    pub from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// How many steps of it are not shown: a check refused them, or they are too long or too many.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub left: u32,
+    /// It says something else that may be a step: code can't tell.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub maybe: bool,
 }
 
 /// One thing that is going on.
@@ -2628,13 +2651,20 @@ impl ItemBrief {
             parts,
             look_first: look,
             job: job.filter(|j| *j),
-            todo_unread: match todo.is_empty() && job == Some(true) {
-                true => (self.todo_unread.into_iter())
-                    .take(4)
-                    .map(|t| cut(one_line(&t), 60))
-                    .collect(),
-                false => Vec::new(),
-            },
+            todo_unread: (self.todo_unread.into_iter())
+                .filter(|_| job == Some(true))
+                .take(4)
+                .map(|t| cut(one_line(&t), 60))
+                .collect(),
+            todo_more: (self.todo_more.into_iter())
+                .filter(|_| job == Some(true))
+                .take(8)
+                .map(|m| TodoMore {
+                    from: cut(one_line(&m.from), 60),
+                    ..m
+                })
+                .collect(),
+            todo_none: self.todo_none && job == Some(true) && todo.is_empty(),
             todo,
             job_what: line(self.job_what, 60).filter(|_| job == Some(true)),
             job_where: self.job_where.filter(|_| job == Some(true)).map(|p| Place {
@@ -4271,7 +4301,7 @@ mod tests {
         let all: Value = serde_json::from_str(text).unwrap();
         let mut whose = std::collections::BTreeSet::new();
         let mut seen = 0;
-        for i in ["needs_you", "jobs", "answered", "handled"]
+        for i in ["needs_you", "jobs", "more_jobs", "answered", "handled"]
             .iter()
             .flat_map(|l| all[l].as_array().unwrap())
         {
@@ -4295,7 +4325,7 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!((seen, whose.len()), (14, 5), "{whose:?}");
+        assert_eq!((seen, whose.len()), (16, 5), "{whose:?}");
         // What a later version says, or a judge gets wrong, costs nothing else.
         let odd = serde_json::json!({"topic": "T", "dialog": [
             {"question": "Q?", "whose": "a_friend", "basis": "hunch",

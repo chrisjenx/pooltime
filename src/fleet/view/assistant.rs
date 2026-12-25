@@ -1534,10 +1534,14 @@ fn why_here(i: &AItem, open: Option<&Open>) -> &'static str {
                  you nothing."
             }
             (true, false) => {
-                "the session stopped with a pull request still open. It asked you nothing."
+                "the session stopped with a pull request still open. I found no question for you."
             }
-            (false, true) => "the session stopped with work still running. It asked you nothing.",
-            (false, false) => "the session stopped with something left open. It asked you nothing.",
+            (false, true) => {
+                "the session stopped with work still running. I found no question for you."
+            }
+            (false, false) => {
+                "the session stopped with something left open. I found no question for you."
+            }
         },
         "waiting" => "the session is waiting for something and has no way to hear about it.",
         "offer" => "the session stopped on an offer.",

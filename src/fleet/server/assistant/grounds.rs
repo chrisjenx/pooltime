@@ -233,6 +233,10 @@ mod tests {
         assert_eq!((e.confidence, e.rule_cited), (Confidence::Medium, false));
         let e = earned(&v, Proof::Owner);
         assert_eq!((e.confidence, e.rule_cited), (Confidence::High, false));
+        // Words that were found, but that something sent: not theirs.
+        let sent = resting(Kind::Said, "Use B now.", Some(5));
+        assert!(!theirs(&earned(&sent, Proof::None)) && !theirs(&earned(&sent, Proof::Rule)));
+        assert!(theirs(&earned(&sent, Proof::Owner)));
         assert_eq!(earned(&v, Proof::Rule), v);
         let mut on_rule = v.clone();
         on_rule.brief.recommend_basis = Some("rule".into());

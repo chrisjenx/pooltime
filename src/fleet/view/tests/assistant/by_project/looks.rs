@@ -182,7 +182,7 @@ fn nothing_to_open_says_so_and_offers_to_ask() {
     for (w, h) in [(120, 40), (80, 24)] {
         let text = screen(&a, w, h);
         assert!(
-            text.contains("Look first the drawings: it gave no link"),
+            text.contains("Look first the drawings: I found no link"),
             "{text}"
         );
         assert!(
@@ -199,7 +199,7 @@ fn nothing_to_open_says_so_and_offers_to_ask() {
         .server_capabilities
         .retain(|c| c != "assistant_looks");
     let text = screen(&a, 120, 40);
-    assert!(!text.contains("it gave no link"), "{text}");
+    assert!(!text.contains("I found no link"), "{text}");
     assert!(
         text.contains("no suggestion until you've seen it"),
         "{text}"
@@ -320,6 +320,7 @@ fn a_job_shows_its_steps_above_done() {
 fn done_is_not_offered_without_saying_that_the_steps_are_missing() {
     let mut v = job(json!([]));
     v["ask"] = json!({"missing": ["steps"], "state": "offered"});
+    v["brief"]["todo_none"] = json!(true);
     let text = screen(&app(v), 80, 24);
     assert!(text.contains("it didn't say what to change"), "{text}");
     assert!(
@@ -392,27 +393,122 @@ fn something_else_does_not_hide_that_it_gave_no_link() {
     };
     let a = with_pr(missing(item(json!([]), Some("the drawings"))));
     let text = screen(&a, 120, 40);
-    assert!(text.contains("the drawings: it gave no link"), "{text}");
+    assert!(text.contains("the drawings: I found no link"), "{text}");
     let a = with_pr(missing(item(json!([pull]), Some("the drawings"))));
     for (w, h) in [(120, 40), (80, 24)] {
         let lines = lines_of(&a, w, h);
         let at = row_with(&lines, "Look first");
-        assert!(lines[at].contains("it gave no link"), "{lines:?}");
+        assert!(lines[at].contains("I found no link"), "{lines:?}");
         assert!(lines[at + 1].contains("Look at    #7"), "{lines:?}");
     }
     // A pull request may be the change.
     let a = with_pr(item(json!([]), Some("the change")));
-    assert!(!screen(&a, 120, 40).contains("it gave no link"));
+    assert!(!screen(&a, 120, 40).contains("I found no link"));
+}
+
+const ISSUE: &str = "https://github.com/o/shop/issues/163";
+
+/// That there are none is said only where the agent knows that.
+#[test]
+fn no_steps_found_is_not_told_as_none_said() {
+    let mut v = job(json!([]));
+    v["brief"]["todo_more"] = json!([
+        {"from": "message", "maybe": true},
+        {"from": "issue #163", "link": ISSUE, "maybe": true},
+    ]);
+    for (w, h) in [(120, 40), (80, 24)] {
+        let a = app(v.clone());
+        let lines = lines_of(&a, w, h);
+        let at = row_with(&lines, "To do");
+        let want = "I found no steps · issue #163 may have them";
+        assert!(lines[at].contains(want), "{lines:?}");
+        let next = &lines[if w == 80 { at + 1 } else { at }];
+        assert!(next.contains("→ has what it asked"), "{lines:?}");
+        let links = hits(&a, h).links;
+        assert!(links
+            .iter()
+            .any(|l| l.text == "issue #163" && usize::from(l.y) == at));
+    }
+    // From an agent or server that doesn't tell.
+    let v = job(json!([]));
+    let text = screen(&app(v), 80, 24);
+    assert!(text.contains("I found no steps · → has what"), "{text}");
+    assert!(!text.contains("it didn't say"), "{text}");
 }
 
 #[test]
 fn an_issue_that_could_not_be_read_is_named() {
     let mut v = job(json!([]));
     v["brief"]["todo_unread"] = json!(["issue #163"]);
-    v["ask"] = json!({"missing": ["steps"], "state": "offered"});
-    let text = screen(&app(v), 80, 24);
-    assert!(text.contains("couldn't read #163"), "{text}");
-    assert!(!text.contains("it didn't say what to change"), "{text}");
+    let text = screen(&app(v.clone()), 80, 24);
+    let want = "I found no steps · couldn't read #163 · →";
+    assert!(text.contains(want), "{text}");
+    // Beside those it has, too.
+    v["brief"]["todo"] = json!([step("Press Save", false)]);
+    let lines = lines_of(&app(v), 80, 24);
+    let at = row_with(&lines, "- Press Save");
+    assert!(lines[at + 1].contains("couldn't read #163"), "{lines:?}");
+}
+
+/// A short list never looks like a whole one.
+#[test]
+fn what_is_not_among_the_steps_is_said() {
+    let steps = |n: usize| (0..n).map(|n| step(&format!("Set box {n} on"), true));
+    let with = |n: usize, more: Value| {
+        let mut v = job(steps(n).collect());
+        v["brief"]["todo_more"] = more;
+        v
+    };
+    let left = json!([{"from": "issue #163", "link": ISSUE, "left": 2}]);
+    let least = json!([{"from": "issue #163", "link": ISSUE, "left": 2, "maybe": true}]);
+    let maybe = json!([
+        {"from": "message", "maybe": true},
+        {"from": "issue #163", "link": ISSUE, "maybe": true},
+    ]);
+    for (n, more, want, open) in [
+        (2, left.clone(), "2 more not shown: issue #163", true),
+        (2, least, "at least 2 more not shown: issue #163", true),
+        (
+            2,
+            json!([{"from": "message", "left": 1}]),
+            "1 more not shown: its message · →",
+            false,
+        ),
+        (2, maybe, "maybe more: its message, issue #163 · →", true),
+        // Beside those that the card has.
+        (9, left, "2 more not shown: issue #163", true),
+    ] {
+        let a = app(with(n, more));
+        for (w, h) in [(120, 40), (80, 24)] {
+            let lines = lines_of(&a, w, h);
+            let at = row_with(&lines, want);
+            assert_eq!(lines[at - 1].contains("+5 more"), n == 9, "{lines:?}");
+            let links = hits(&a, h).links;
+            let is = links
+                .iter()
+                .any(|l| l.text == "issue #163" && usize::from(l.y) == at);
+            assert!(w == 120 || is == open, "{want}");
+        }
+    }
+    // The card has them all.
+    let v = with(9, json!([{"from": "issue #163", "link": ISSUE, "left": 2}]));
+    let mut a = app(v.clone());
+    press(&mut a, KeyCode::Right);
+    a.assistant_card_loaded(CardFetched {
+        id: 1,
+        item: serde_json::from_value(v).ok(),
+        recent: vec![],
+    });
+    let text = screen(&a, 80, 60);
+    assert!(
+        (0..9).all(|n| text.contains(&format!("- Set box {n} on"))),
+        "{text}"
+    );
+    assert!(text.contains("2 more not shown: issue #163"), "{text}");
+    assert!(!text.contains("+5 more"), "{text}");
+    // Whole: nothing is said.
+    let text = screen(&app(with(3, json!([]))), 80, 24);
+    assert!(!text.contains("more"), "{text}");
 }
 
 /// On this machine a file is given to the system, which would run a script.
