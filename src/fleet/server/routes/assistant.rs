@@ -28,6 +28,7 @@ use time::OffsetDateTime;
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::ask::{self, Askable, Refusal};
+use crate::fleet::claude::actions::REPLY_QUEUED;
 use crate::fleet::proto::{
     Command, FleetSession, PastedImage, ProjectSummary, ReportAnswer, SessionState, Snapshot,
     StallKind,
@@ -36,7 +37,7 @@ use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::rules::{Change, Rule, Rules};
 use crate::fleet::server::assistant::run::{
-    asked_of, figures_since, looks_of, owner_typed_at, shown_question, JUDGE_SLACK,
+    self, asked_of, figures_since, looks_of, owner_typed_at, shown_question, JUDGE_SLACK,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
@@ -209,26 +210,44 @@ fn holder(
     ))
 }
 
-/// Send the owner's `text` to the session. Errors are fixed text: the agent's own is not passed
-/// on.
+/// The code of an answer that is with the session, which did not start.
+const QUEUED: &str = "queued";
+
+fn moved_on() -> ApiError {
+    let said = "the session has moved on: send with \"force\": true to answer anyway";
+    ApiError::new(StatusCode::CONFLICT, said).coded(Refusal::MovedOn.as_str())
+}
+
+/// Send the owner's `text` to the session, for the open `dialog` alone where that is known
+/// ([`stall::expects`]). Errors are fixed text: the agent's own is not passed on.
 async fn send_reply(
     state: &Shared,
     machine: &str,
     session_id: &str,
-    text: String,
-    images: Vec<PastedImage>,
+    (text, images): (String, Vec<PastedImage>),
+    dialog: Option<String>,
 ) -> Result<(), ApiError> {
     let with_images = !images.is_empty();
     let command = Command::Reply {
         session_id: session_id.to_string(),
         text,
         images,
+        dialog,
     };
     match state
         .call(machine, command, state.settings.command_wait)
         .await
     {
         Ok(r) if r.ok => Ok(()),
+        Ok(r) if run::moved_on(&r) => Err(moved_on()),
+        Ok(r) if run::is_queued(&r) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "{REPLY_QUEUED} but the session did not restart; it is sent when the session \
+                 next starts"
+            ),
+        )
+        .coded(QUEUED)),
         Ok(_) => Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "the session did not take the reply",
@@ -662,18 +681,13 @@ async fn answer(
         ));
     }
     let (machine, policy, _) = holder(&state, &a, &item.session_id)?;
+    let mut dialog = None;
     if !req.force {
-        let fresh = peek_session(&state, &item.session_id)
-            .await
-            .map(|(s, p)| stands_at(&s, &p, &item));
-        match fresh {
-            Some(true) => {}
-            Some(false) => {
+        match peek_session(&state, &item.session_id).await {
+            Some((s, p)) if stands_at(&s, &p, &item) => dialog = stall::expects(&s, &p),
+            Some(_) => {
                 tracing::info!(item = id, "assistant: answer refused, session moved on");
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "the session has moved on: send with \"force\": true to answer anyway",
-                ));
+                return Err(moved_on());
             }
             None => {
                 return Err(ApiError::new(
@@ -692,7 +706,7 @@ async fn answer(
         item,
         machine,
         policy,
-        (req.text, req.images),
+        ((req.text, req.images), dialog),
         claim,
     ));
     match task.await {
@@ -711,16 +725,30 @@ async fn deliver_answer(
     item: Item,
     machine: String,
     policy: ProfilePolicy,
-    (text, images): (String, Vec<PastedImage>),
+    ((text, images), dialog): ((String, Vec<PastedImage>), Option<String>),
     _claim: Claim,
 ) -> Result<Item, ApiError> {
     let id = item.id;
     let with_images = !images.is_empty();
     // Marked before sending, so the loop's check before its own send sees the owner's reply
     // while it is in flight. A failed send only holds the assistant back for a while.
-    a.owner_replied(&item.session_id, now_ms());
-    send_reply(&state, &machine, &item.session_id, text.clone(), images).await?;
-    let resolved = record_answer(&a, &item, &text).await?;
+    let (before, at) = (a.owner_replied_at(&item.session_id), now_ms());
+    a.owner_replied(&item.session_id, at);
+    let words = (text.clone(), images);
+    let sent = send_reply(&state, &machine, &item.session_id, words, dialog).await;
+    if let Err(e) = &sent {
+        if e.code() == Some(Refusal::MovedOn.as_str()) {
+            // Nothing went there, and what is open now is not to wait for the owner to be quiet.
+            a.take_back_reply(&item.session_id, at, before);
+            changed(&state, &a);
+        }
+    }
+    // With the session, though that did not start: a second answer would go after this one.
+    let queued = match sent {
+        Err(e) if e.code() == Some(QUEUED) => Some(e),
+        sent => sent.map(|()| None)?,
+    };
+    let resolved = record_answer(&a, &item, &text, queued.is_some()).await?;
     tracing::info!(item = id, resolved, "assistant: owner answered");
     // With an image it is more than the assistant's own words, whatever those are.
     let agreed = resolved && !with_images && agreed_with(&a, &item, &text).await;
@@ -744,7 +772,10 @@ async fn deliver_answer(
             would,
         ));
     }
-    load(&a, id).await
+    match queued {
+        Some(e) => Err(e),
+        None => load(&a, id).await,
+    }
 }
 
 /// An answer to a would-reply in its own words (the owner agreed to it, `tab` on the card): the
@@ -774,7 +805,13 @@ async fn agreed_with(a: &Arc<Assistant>, item: &Item, text: &str) -> bool {
 /// Resolve `item` as answered with the owner's `text` (first wins, but an answer beats a sweep
 /// that closed it as resolved without you), keep the text where the profile allows, and log it.
 /// Returns whether it was resolved now.
-async fn record_answer(a: &Arc<Assistant>, item: &Item, text: &str) -> Result<bool, ApiError> {
+/// `queued`: the words wait there until the session starts.
+async fn record_answer(
+    a: &Arc<Assistant>,
+    item: &Item,
+    text: &str,
+    queued: bool,
+) -> Result<bool, ApiError> {
     let id = item.id;
     let now = now_ms();
     let entry = owner_entry(item, "answered", format!("You answered: {text}"), now);
@@ -792,6 +829,9 @@ async fn record_answer(a: &Arc<Assistant>, item: &Item, text: &str) -> Result<bo
         }
         if resolved {
             st.set_owner_text(id, &owner_text)?;
+            if queued {
+                st.set_queued(id)?;
+            }
             st.log(&entry)?;
         }
         Ok(resolved)
@@ -858,6 +898,7 @@ async fn ask_session(
         ));
     };
     let typed = owner_typed_at(&a, &item.session_id, peek.last_user_at).await;
+    let dialog = stall::expects(&s, &peek);
     if !stands_at(&s, &peek, &item) {
         return Err(not_asked(Refusal::MovedOn, "the session has moved on"));
     }
@@ -910,7 +951,7 @@ async fn ask_session(
     }
     // Its own task, as an answer's: a view that disconnects can't leave a sent ask unrecorded.
     let (state, a) = (state.clone(), a.clone());
-    let task = tokio::spawn(deliver_ask(state, a, item, machine, typed, claim));
+    let task = tokio::spawn(deliver_ask(state, a, item, (machine, dialog), typed, claim));
     match task.await {
         Ok(r) => r.map(Json),
         Err(_) => Err(ApiError::new(
@@ -927,7 +968,7 @@ async fn deliver_ask(
     state: Shared,
     a: Arc<Assistant>,
     item: Item,
-    machine: String,
+    (machine, dialog): (String, Option<String>),
     typed: Option<u64>,
     _claim: Claim,
 ) -> Result<Item, ApiError> {
@@ -938,13 +979,19 @@ async fn deliver_ask(
         let said = "that session was asked already";
         return Err(barred(&state, &a, id, Refusal::Asked, said).await);
     };
-    let sent = send_reply(&state, &machine, &item.session_id, text, Vec::new()).await;
+    let words = (text, Vec::new());
+    let sent = send_reply(&state, &machine, &item.session_id, words, dialog).await;
     if let Err(e) = &sent {
-        if e.0 != StatusCode::GATEWAY_TIMEOUT {
+        if e.0 != StatusCode::GATEWAY_TIMEOUT && e.code() != Some(QUEUED) {
             let sid = item.session_id.clone();
             db(&a, move |st| st.take_back_ask(&sid, at)).await?;
             changed(&state, &a);
-            return Err(sent.unwrap_err().coded(Refusal::Unreachable.as_str()));
+            let e = sent.unwrap_err();
+            return Err(if e.code() == Some(Refusal::MovedOn.as_str()) {
+                not_asked(Refusal::MovedOn, "the session has moved on")
+            } else {
+                e.coded(Refusal::Unreachable.as_str())
+            });
         }
     }
     a.note_sent(&item.session_id, now_ms());
@@ -1023,18 +1070,19 @@ pub(super) async fn before_owner_reply(
     Some(PendingAnswer { item, policy })
 }
 
-/// The owner's reply went out: resolve the would-reply as answered and compare the two in the
+/// The owner's reply went out (`queued`: it goes once the session starts): resolve the would-reply as answered and compare the two in the
 /// background, as an answer from the Assistant card does.
 pub(super) fn after_owner_reply(
     state: &Shared,
     a: &Arc<Assistant>,
     pending: PendingAnswer,
     text: String,
+    queued: bool,
 ) {
     let (state, a) = (state.clone(), a.clone());
     tokio::spawn(async move {
         let PendingAnswer { item, policy } = pending;
-        let Ok(resolved) = record_answer(&a, &item, &text).await else {
+        let Ok(resolved) = record_answer(&a, &item, &text, queued).await else {
             return;
         };
         tracing::info!(
@@ -1179,8 +1227,8 @@ async fn undo(
         &state,
         &machine,
         &item.session_id,
-        undo_text(item.reply.as_deref()),
-        Vec::new(),
+        (undo_text(item.reply.as_deref()), Vec::new()),
+        None,
     )
     .await?;
     let now = now_ms();
@@ -2294,6 +2342,7 @@ mod tests {
             unread: None,
             place: None,
             asked: None,
+            queued: false,
         }
     }
 
@@ -5099,6 +5148,172 @@ mod tests {
             let (got, _) = send(&state, "POST", &path, &view, body).await;
             assert_eq!(got.as_u16(), status, "{first} / {then}");
             assert_eq!(f.replies().len(), usize::from(status == 200));
+        }
+    }
+
+    fn with_dialog(said: &str, id: &str, question: &str) -> Peek {
+        Peek {
+            said: vec![said.to_owned()],
+            said_ats: vec![Some(1)],
+            transcript: true,
+            question: Some(OpenQuestion {
+                at: Some(2),
+                tool_use_id: id.into(),
+                questions: vec![Question {
+                    question: question.into(),
+                    options: ["A", "B"]
+                        .map(|l| pooltime_plugin::QuestionOption {
+                            label: l.into(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..Question::default()
+                }],
+            }),
+            ..Peek::default()
+        }
+    }
+
+    /// The owner's "Yes" goes to the dialog on the card, or nowhere.
+    #[tokio::test]
+    async fn an_answer_never_reaches_another_dialog() {
+        let table = "The old cart data is still there. Should I delete the old table?";
+        let text = Peek {
+            question: None,
+            ..with_dialog(table, "", "")
+        };
+        let one = with_dialog(table, "t1", "Continue?");
+        for (first, then, status) in [
+            (
+                &text,
+                with_dialog(table, "t1", "Which table layout do you want?"),
+                409,
+            ),
+            (&one, with_dialog(table, "t2", "Drop the database?"), 409),
+            (&one, with_dialog(table, "t2", "Continue?"), 409),
+            (&one, one.clone(), 200),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            let of = |p: &Peek| SessionInfo {
+                needs: (p.question.as_ref())
+                    .map(|q| format!("answer: {} (A / B)", q.questions[0].question)),
+                state: match p.question {
+                    Some(_) => SessionState::Blocked,
+                    None => SessionState::Working,
+                },
+                ..blocked("s1", "default", "o/homelab")
+            };
+            report_default(&state, vec![of(first)]);
+            let it = Item {
+                stall: match first.question {
+                    Some(_) => StallKind::Question,
+                    None => StallKind::BuriedAsk,
+                },
+                ..item("default", "s1", ItemKind::Held, None, true)
+            };
+            let id = insert_for(&state, &it, first);
+            report_default(&state, vec![of(&then)]);
+            let now = then.clone();
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(now.clone()),
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let body = Some(json!({"text": "Yes."}));
+            let (got, _) = send(&state, "POST", &path, &view, body).await;
+            assert_eq!(got.as_u16(), status, "{first:?} / {then:?}");
+            assert_eq!(f.replies().len(), usize::from(status == 200));
+        }
+    }
+
+    /// Its machine looks once more right before it sends, for the dialog the server saw. Refused
+    /// there, nothing went out: the item stays, and the owner did not write there.
+    #[tokio::test]
+    async fn an_answer_names_its_dialog_and_a_refusal_by_the_machine_is_a_409() {
+        for force in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            let s = SessionInfo {
+                needs: Some("answer: Continue? (A / B)".into()),
+                ..blocked("s1", "default", "o/homelab")
+            };
+            report_default(&state, vec![s]);
+            let one = with_dialog("Two are drawn.", "t1", "Continue?");
+            let id = insert_for(
+                &state,
+                &item("default", "s1", ItemKind::Held, None, true),
+                &one,
+            );
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(one.clone()),
+                Command::Reply { .. } => CommandResult::err(crate::fleet::proto::MOVED_ON),
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let body = Some(json!({"text": "Yes.", "force": force}));
+            let (status, v) = send(&state, "POST", &path, &view, body).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(v["code"], "moved_on", "{v}");
+            assert!(v["error"].as_str().unwrap().contains("has moved on"));
+            assert_eq!(stored(&state, id).resolution, None);
+            assert_eq!(a(&state).owner_replied_at("s1"), None);
+            let named = f.commands().into_iter().find_map(|c| match c {
+                Command::Reply { dialog, .. } => Some(dialog),
+                _ => None,
+            });
+            // Forced, it goes to whatever is open.
+            let want = (!force).then(|| "t1".to_owned());
+            assert_eq!(named, Some(want));
+        }
+    }
+
+    /// The machine has the words and could not wake the session: answered, so no other view gives
+    /// a second answer. A plain refusal leaves the item open.
+    #[tokio::test]
+    async fn an_answer_that_waits_for_its_session_is_recorded() {
+        let waits =
+            "the reply is queued but the session did not restart (no such job); it is sent \
+                     when the session next starts";
+        for (error, queued) in [(waits, true), ("could not send the reply: no", false)] {
+            for kind in [ItemKind::Held, ItemKind::WouldReply] {
+                let d = tempfile::tempdir().unwrap();
+                let state = fleet(d.path(), on());
+                report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+                let id = insert(&state, &item("default", "s1", kind, None, true));
+                let f = fake(&state, "m1", move |c| match c {
+                    Command::Peek { .. } => peeked(the_peek()),
+                    _ => CommandResult::err(error),
+                });
+                let view = token(&state, Role::View, "phone");
+                let path = format!("/fleet/v1/assistant/items/{id}/answer");
+                let post = || send(&state, "POST", &path, &view, Some(json!({"text": "use B"})));
+                let (status, v) = post().await;
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert_eq!(v["code"] == "queued", queued, "{v}");
+                let said = v["error"].as_str().unwrap();
+                assert_eq!(said.contains("the reply is queued"), queued);
+                assert!(
+                    !said.contains("no such job"),
+                    "the agent's own words stay there"
+                );
+                let now = stored(&state, id);
+                assert_eq!(now.resolution, queued.then_some(Resolution::Answered));
+                assert_eq!(now.owner_text.as_deref(), queued.then_some("use B"));
+                assert_eq!(now.queued, queued);
+                let open = a(&state).store().open_items().unwrap();
+                assert_eq!(open.is_empty(), queued);
+                let (status, _) = post().await;
+                let again = if queued {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                assert_eq!(status, again);
+                assert_eq!(f.replies().len(), if queued { 1 } else { 2 });
+            }
         }
     }
 

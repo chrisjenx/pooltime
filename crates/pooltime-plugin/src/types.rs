@@ -320,9 +320,12 @@ pub struct Peek {
     pub tools: Vec<ToolCall>,
     /// Local image files the session mentioned since the owner's last message.
     pub images: Vec<String>,
-    /// Unix milliseconds of the owner's last message: typed, or their answer to a dialog (but not
-    /// to one about something else than the question its text still asks).
+    /// Unix milliseconds of the owner's last typed message.
     pub last_user_at: Option<u64>,
+    /// Unix milliseconds of the owner's last answer in a dialog that asked all its text did by
+    /// then: a question from before that is answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<u64>,
     /// Unix milliseconds of the assistant's last message asking the session for something.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked_at: Option<u64>,
@@ -784,6 +787,7 @@ mod tests {
             }],
             images: vec!["/tmp/a.png".into()],
             last_user_at: Some(1),
+            answered_at: None,
             asked_at: None,
             attached: true,
             suggested_reply: Some("yes".into()),

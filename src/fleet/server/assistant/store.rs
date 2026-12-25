@@ -190,24 +190,74 @@ pub struct AskedOf {
     pub text: String,
     /// The questions of the dialog, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub dialog: Vec<pooltime_plugin::Question>,
+    pub dialog: Vec<AskedQuestion>,
+    /// How many more it has.
+    #[serde(skip_serializing_if = "is_none")]
+    pub more: usize,
     /// A list has only the short parts: the text, descriptions and previews are on the item's own
     /// route.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub short: bool,
 }
 
+/// One question of a dialog: [`pooltime_plugin::Question`], no longer than an item keeps.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedQuestion {
+    pub question: String,
+    pub header: Option<String>,
+    pub multi_select: bool,
+    pub options: Vec<AskedOption>,
+    /// How many more it has.
+    #[serde(skip_serializing_if = "is_none")]
+    pub more: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedOption {
+    /// What the option says, word for word. An answer is sent in these words, unless `cut`.
+    pub label: String,
+    /// The label goes on: what is here is no answer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// The most of a question, header or label in a list, in characters.
+const LISTED: usize = 200;
+
 impl AskedOf {
     /// What a list of items says of it.
     pub fn shortened(mut self) -> AskedOf {
         self.short = !self.text.is_empty();
         self.text.clear();
-        for o in self.dialog.iter_mut().flat_map(|q| &mut q.options) {
-            self.short |= o.description.is_some() || o.preview.is_some();
-            (o.description, o.preview) = (None, None);
+        // Whether it was cut.
+        let cut = |t: &mut String| {
+            let end = t.char_indices().nth(LISTED).map(|(i, _)| i);
+            if let Some(end) = end {
+                t.truncate(end);
+                t.push('…');
+            }
+            end.is_some()
+        };
+        for q in &mut self.dialog {
+            self.short |= cut(&mut q.question) | q.header.as_mut().is_some_and(cut);
+            for o in &mut q.options {
+                o.cut |= cut(&mut o.label);
+                self.short |= o.cut || o.description.is_some() || o.preview.is_some();
+                (o.description, o.preview) = (None, None);
+            }
         }
         self
     }
+}
+
+fn is_none(n: &usize) -> bool {
+    *n == 0
 }
 
 fn is_none_yet(n: &u32) -> bool {
@@ -295,6 +345,10 @@ pub struct Item {
     /// What was asked. Text, kept as the other text is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<AskedOf>,
+    /// The owner's answer was with the session's machine, and the session not running: it goes when
+    /// that next starts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 impl Item {
@@ -500,7 +554,7 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask, looks, question_at, in_text, unread, place, asked";
+    judged_at, ask, looks, question_at, in_text, unread, place, asked, queued";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
@@ -613,6 +667,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         asked: row
             .get::<_, Option<String>>(38)?
             .and_then(|s| serde_json::from_str(&s).ok()),
+        queued: row.get(39)?,
     })
 }
 
@@ -797,6 +852,7 @@ impl AssistantStore {
             ("unread", "TEXT"),
             ("place", "TEXT"),
             ("asked", "TEXT"),
+            ("queued", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -891,7 +947,8 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                 ?)",
                 ITEM_COLS
             ),
             params![
@@ -946,6 +1003,7 @@ impl AssistantStore {
                     .filter(|_| keep)
                     .map(serde_json::to_string)
                     .transpose()?,
+                item.queued,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1210,12 +1268,67 @@ impl AssistantStore {
         Ok(n > 0)
     }
 
-    /// The open item `id` is not read, now for this reason. Returns whether that is news.
+    /// The stall `from` of session `sid` is `to` from now on: its open item, and what is marked of
+    /// it (seen, pushed, read again).
+    pub fn rename_stall(&self, sid: &str, from: &str, to: &str) -> anyhow::Result<()> {
+        let conn = self.conn();
+        for mark in ["", "pushed:", "brief:", "facts:"] {
+            conn.execute(
+                "INSERT OR IGNORE INTO assistant_seen (fingerprint, at) \
+                 SELECT ?2, at FROM assistant_seen WHERE fingerprint = ?1",
+                [format!("{mark}{from}"), format!("{mark}{to}")],
+            )?;
+        }
+        conn.execute(
+            "UPDATE assistant_items SET fingerprint = ?3 \
+             WHERE session_id = ?1 AND fingerprint = ?2 AND resolution IS NULL",
+            [sid, from, to],
+        )?;
+        Ok(())
+    }
+
+    /// The open item `id` is a dialog's now, asked in its words and with its answers.
+    pub fn ask_in_dialog(
+        &self,
+        id: i64,
+        place: &str,
+        (question, answers): (Option<&str>, &[String]),
+        brief: Option<&ItemBrief>,
+    ) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET place = ?2, in_text = 0, \
+             question = CASE WHEN text_stored = 1 THEN COALESCE(?3, question) END, \
+             suggested_answers = CASE WHEN text_stored = 1 THEN ?4 END, \
+             brief = CASE WHEN text_stored = 1 THEN ?5 END \
+             WHERE id = ?1 AND resolution IS NULL",
+            params![
+                id,
+                place,
+                question,
+                serde_json::to_string(answers)?,
+                brief.map(serde_json::to_string).transpose()?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The open item `id` was read after all. Returns whether that is news.
+    pub fn clear_unread(&self, id: i64) -> anyhow::Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE assistant_items SET unread = NULL \
+             WHERE id = ?1 AND resolution IS NULL AND unread IS NOT NULL",
+            [id],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The open item `id` is not read, now for this reason. One that was read before keeps its own.
+    /// Returns whether that is news.
     pub fn set_unread(&self, id: i64, unread: &Unread, reason: &str) -> anyhow::Result<bool> {
         let said = serde_json::to_string(unread)?;
         let n = self.conn().execute(
             "UPDATE assistant_items SET unread = ?2, \
-             reason = CASE WHEN text_stored = 1 THEN ?3 ELSE reason END \
+             reason = CASE WHEN text_stored = 1 AND confidence IS NULL THEN ?3 ELSE reason END \
              WHERE id = ?1 AND resolution IS NULL AND unread IS NOT ?2",
             params![id, said, reason],
         )?;
@@ -1407,6 +1520,13 @@ impl AssistantStore {
             "UPDATE assistant_items SET owner_text = ?2 WHERE id = ?1 AND text_stored = 1",
             params![id, text],
         )?;
+        Ok(())
+    }
+
+    /// The owner's answer to item `id` waits there until its session starts.
+    pub fn set_queued(&self, id: i64) -> anyhow::Result<()> {
+        self.conn()
+            .execute("UPDATE assistant_items SET queued = 1 WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -2005,6 +2125,16 @@ impl AssistantStore {
             .is_some())
     }
 
+    /// When `fp` was marked.
+    pub fn seen_at(&self, fp: &str) -> anyhow::Result<Option<u64>> {
+        let at = self.conn().query_row(
+            "SELECT at FROM assistant_seen WHERE fingerprint = ?1",
+            [fp],
+            |r| r.get::<_, i64>(0),
+        );
+        Ok(at.optional()?.and_then(|at| u64::try_from(at).ok()))
+    }
+
     pub fn mark_seen(&self, fp: &str, at: u64) -> anyhow::Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO assistant_seen (fingerprint, at) VALUES (?1, ?2)",
@@ -2202,6 +2332,7 @@ pub(crate) mod tests {
             unread: None,
             place: None,
             asked: None,
+            queued: false,
         }
     }
 

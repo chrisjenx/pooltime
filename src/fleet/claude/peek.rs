@@ -75,6 +75,29 @@ impl ClaudeCli {
     }
 }
 
+/// Whether `want` is the id of the dialog that job `job_id` of `session_id` has open now, or it is
+/// empty and none is: read from the files, for right before words go there. In doubt, no.
+pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want: &str) -> bool {
+    let state = read_state(config_dir, job_id);
+    let path = transcript_path(config_dir, session_id, state.as_ref());
+    let Some((path, text)) = path.and_then(|p| read_tail(&p).map(|t| (p, t))) else {
+        return false;
+    };
+    let live = super::chain::open(&path).ok();
+    let peek = parse_live(&text, 1, |uuid| {
+        live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
+    });
+    match peek.question {
+        Some(q) => q.tool_use_id == want,
+        None => {
+            let needs = state.as_ref().and_then(|s| s.get("needs")?.as_str());
+            // One the transcript doesn't have yet.
+            let opens = needs.is_some_and(|n| n.trim_start().starts_with("answer:"));
+            want.is_empty() && !opens
+        }
+    }
+}
+
 pub(super) fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
     let job = super::jobfiles::job_path(config_dir, job_id)?;
     serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).ok()?).ok()
@@ -315,13 +338,26 @@ fn parse_question(input: &Value) -> Vec<Question> {
         .collect()
 }
 
-/// Whether the failed result of a dialog is the owner's no, not a call Claude Code refused.
-fn turned_down(result: &Value) -> bool {
+/// Whether the `result` of a dialog, in the transcript's `row`, is an answer the owner gave: one
+/// that was turned down, cancelled or left until it timed out is none. In doubt, no.
+fn owner_answered(row: &Value, result: &Value) -> bool {
+    /// How Claude Code tells the session of one.
+    const ANSWERED: [&str; 2] = ["The user answered", "Your questions have been answered"];
+    if result.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if let Some(given) = row
+        .pointer("/toolUseResult/answers")
+        .and_then(Value::as_object)
+    {
+        let said = |v: &Value| !matches!(v, Value::Null) && v.as_str() != Some("");
+        return given.values().any(said);
+    }
     let content = result.get("content");
     let text = content
         .and_then(Value::as_str)
         .or_else(|| content?.pointer("/0/text")?.as_str());
-    text.is_some_and(|t| t.starts_with("The user"))
+    text.is_some_and(|t| ANSWERED.iter().any(|a| t.starts_with(a)))
 }
 
 /// When a row was written (Unix ms).
@@ -354,6 +390,9 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
     let mut asked_at: Option<u64> = None;
+    let mut answered_at: Option<u64> = None;
+    // How many of `said` came before that answer.
+    let mut settled = 0;
     for line in text.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -381,6 +420,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             }
             said.clear();
             said_ats.clear();
+            settled = 0;
             asks = None;
         }
         let Some(content) = row.pointer("/message/content").and_then(Value::as_array) else {
@@ -427,15 +467,11 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     answered.insert(id.to_owned());
                     let failed = c.get("is_error").and_then(Value::as_bool) == Some(true);
                     let dialog = pending.iter().find(|(qid, ..)| qid == id);
-                    if let Some((_, questions, _)) = dialog.filter(|_| !failed || turned_down(c)) {
-                        // The owner answered: as if they had written, unless the text still asks
-                        // something the dialog did not.
-                        if !asks_apart(&said, asks.as_ref(), questions) {
-                            if let Some(t) = written_at(&row) {
-                                last_user_at = Some(last_user_at.map_or(t, |l| l.max(t)));
-                            }
-                            said.clear();
-                            said_ats.clear();
+                    if let Some((_, questions, _)) = dialog.filter(|_| owner_answered(&row, c)) {
+                        // Unless the text still asks something the dialog did not.
+                        if !asks_apart(&said[settled..], asks.as_ref(), questions) {
+                            answered_at = answered_at.max(written_at(&row));
+                            settled = said.len();
                             asks = None;
                         }
                     }
@@ -479,6 +515,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         images,
         last_user_at,
         asked_at,
+        answered_at,
         ..Peek::default()
     }
 }
@@ -727,6 +764,74 @@ mod tests {
         let p = parse(&text, 12);
         assert!(p.question.is_none());
         assert!(p.said.is_empty());
+    }
+
+    /// A dialog that ends as `text`, with the row's own `extra`.
+    fn ends(text: &str, failed: bool, answers: Option<Value>) -> String {
+        let mut row = json!({"type": "user", "timestamp": "2026-12-01T10:09:00Z",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "q1",
+                "is_error": failed, "content": text}]}});
+        if let Some(a) = answers {
+            row["toolUseResult"] = json!({"questions": [], "answers": a});
+        }
+        line(row)
+    }
+
+    #[test]
+    fn only_an_answer_the_owner_gave_answers_a_dialog() {
+        let picked = json!({"Ship it?": "No"});
+        for (row, answered) in [
+            (
+                ends("The user answered: x", false, Some(picked.clone())),
+                true,
+            ),
+            (ends("The user answered: x", false, None), true),
+            (
+                ends("Your questions have been answered: x", false, None),
+                true,
+            ),
+            // Whatever the words are.
+            (ends("Done.", false, Some(picked.clone())), true),
+            (
+                ends(
+                    "The user did not answer the questions.",
+                    false,
+                    Some(json!({})),
+                ),
+                false,
+            ),
+            (
+                ends("The user did not answer the questions.", false, None),
+                false,
+            ),
+            (
+                ends("The user answered: x", false, Some(json!({"Ship it?": ""}))),
+                false,
+            ),
+            (
+                ends(
+                    "The user doesn't want to proceed with this tool use.",
+                    true,
+                    None,
+                ),
+                false,
+            ),
+            (ends("The user answered: x", true, Some(picked)), false),
+            (ends("", false, None), false),
+        ] {
+            let text = [
+                human("go", "2026-12-01T10:00:00Z"),
+                says("Ship it?"),
+                ask("q1"),
+                row.clone(),
+            ];
+            let p = parse(&text.join("\n"), 12);
+            assert!(p.question.is_none());
+            assert_eq!(p.answered_at.is_some(), answered, "{row}");
+            // It is not the owner writing there, and nothing said is lost.
+            assert_eq!(p.last_user_at, Some(1_796_119_200_000));
+            assert_eq!(p.said, ["Ship it?"]);
+        }
     }
 
     #[test]

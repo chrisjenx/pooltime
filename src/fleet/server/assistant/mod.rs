@@ -460,6 +460,18 @@ impl Assistant {
             .insert(session_id.to_string(), at_ms);
     }
 
+    /// The reply noted at `at_ms` was refused before it went anywhere: as it was `before`.
+    pub(crate) fn take_back_reply(&self, session_id: &str, at_ms: u64, before: Option<u64>) {
+        let mut sh = self.shared();
+        if sh.owner_replied.get(session_id) != Some(&at_ms) {
+            return;
+        }
+        match before {
+            Some(b) => sh.owner_replied.insert(session_id.to_string(), b),
+            None => sh.owner_replied.remove(session_id),
+        };
+    }
+
     pub(crate) fn owner_replied_at(&self, session_id: &str) -> Option<u64> {
         self.shared().owner_replied.get(session_id).copied()
     }

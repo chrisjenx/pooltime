@@ -2089,6 +2089,7 @@ mod tests {
             session_id: "s1".into(),
             text: "x".into(),
             images: vec![],
+            dialog: None,
         };
         let r = state.call("m1", reply, Duration::from_millis(20)).await;
         assert!(matches!(

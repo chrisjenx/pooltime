@@ -4573,6 +4573,7 @@ mod tests {
             unread: None,
             place: None,
             asked: None,
+            queued: false,
         }
     }
 

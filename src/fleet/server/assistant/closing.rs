@@ -2,6 +2,8 @@
 //! sentence after it, "reply yes", "pick one"), and the judge decides whether it needs them. What
 //! is quoted, shown as code, answered on the spot or only a courtesy does not.
 
+use std::ops::Range;
+
 use super::stall::{has_cue, is_question, starts_with_cue, words, ANSWER_LEADS};
 
 // Cue lists are as in `stall`: lowercase whole words, single spaces. A quoted text or code span
@@ -408,6 +410,22 @@ const LEAD_INS: &[&str] = &[
 /// the last paragraph, with the one before it when the last is only a list, a table or links, or
 /// is short and asks nothing itself. Code blocks, quoted lines and headings are not read.
 pub fn closing_ask(text: &str) -> Option<String> {
+    closing_raws(text).map(|raw| raw.join(" "))
+}
+
+/// Where [`closing_ask`] stands in `text`.
+pub(super) fn closing_span(text: &str) -> Option<Range<usize>> {
+    let raws = closing_raws(text)?;
+    Some(span_in(text, raws.first()?).start..span_in(text, raws.last()?).end)
+}
+
+/// Where `part`, a slice of `text`, is in it.
+pub(super) fn span_in(text: &str, part: &str) -> Range<usize> {
+    let from = (part.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+    from..from + part.len()
+}
+
+fn closing_raws(text: &str) -> Option<Vec<&str>> {
     let blocks = blocks(text);
     if blocks.is_empty() {
         return None;
@@ -423,8 +441,7 @@ pub fn closing_ask(text: &str) -> Option<String> {
         let said = sentences(blocks.get(from..)?);
         let asks = asking(&said);
         if let (Some(first), Some(last)) = (asks.first(), asks.last()) {
-            let raw: Vec<&str> = said[*first..=*last].iter().map(|s| s.raw).collect();
-            return Some(raw.join(" "));
+            return Some(said[*first..=*last].iter().map(|s| s.raw).collect());
         }
         let size: usize = blocks[from].iter().map(|l| l.len()).sum();
         if from == 0 || size > ASIDE_BYTES {

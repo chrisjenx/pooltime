@@ -1047,7 +1047,7 @@ async fn a_reply_behind_a_rewind_and_a_restart_answers_within_its_deadline() {
     let budget = std::time::Duration::from_secs(2);
     let started = std::time::Instant::now();
     let err = cli
-        .reply_session_within(sid, "carry on", budget)
+        .reply_session_within(sid, "carry on", None, budget)
         .await
         .unwrap_err()
         .to_string();

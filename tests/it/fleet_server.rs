@@ -1289,6 +1289,7 @@ async fn rename_order_and_reply_route_to_the_holder_and_check_capability_and_bod
                 session_id: "b-s0".into(),
                 text: "go on".into(),
                 images: vec![],
+                dialog: None,
             },
         ),
     ];

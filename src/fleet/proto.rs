@@ -60,6 +60,9 @@ pub mod capability {
     pub const JUDGE: &str = "judge";
     /// Its judge writes what is going on as separate facts ([`super::ItemBrief`]'s `facts`).
     pub const JUDGE_FACTS: &str = "judge_facts";
+    /// Its judge says whether the question it is told of ([`super::Command::Judge`]'s `earlier`)
+    /// still stands ([`super::JudgeVerdict::earlier_stands`]).
+    pub const JUDGE_EARLIER: &str = "judge_earlier";
     /// Answers [`super::Command::Summarise`]: two lines on where a project stands.
     pub const SUMMARISE: &str = "summarise";
     /// Opens tunnels to the loopback ports its sessions listen on ([`super::Command::OpenTunnel`]);
@@ -1780,6 +1783,10 @@ pub struct JudgeVerdict {
         deserialize_with = "crate::fleet::ask::known"
     )]
     pub missing: Vec<crate::fleet::ask::Missing>,
+    /// Whether the question it was told is still listed waits for the owner (newer agents, and
+    /// only when it was told of one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_stands: Option<bool>,
     /// The owner's brief, written in the same run (newer agents; absent from older ones).
     #[serde(flatten)]
     pub brief: ItemBrief,
@@ -3309,6 +3316,10 @@ pub fn valid_move_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// An agent's refusal of a [`Command::Reply`] whose dialog is not the one that is open: nothing was
+/// sent.
+pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one open there";
+
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3381,6 +3392,11 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PastedImage>,
+        /// The dialog it answers: the id of its call, or an empty text for words that must not
+        /// reach a dialog. The agent refuses with [`MOVED_ON`] when another one (or one at all) is
+        /// open right before it sends. `None`, or an older agent: sent whatever is open.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dialog: Option<String>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -5337,6 +5353,7 @@ mod tests {
     fn assistant_capabilities_are_named() {
         assert_eq!(capability::JUDGE, "judge");
         assert_eq!(capability::JUDGE_FACTS, "judge_facts");
+        assert_eq!(capability::JUDGE_EARLIER, "judge_earlier");
         assert_eq!(capability::SUMMARISE, "summarise");
         assert_eq!(server_capability::ASSISTANT, "assistant");
     }
@@ -5636,6 +5653,7 @@ mod tests {
                 session_id: "s".into(),
                 text: "t".into(),
                 images: vec![],
+                dialog: None,
             },
         ] {
             let v = serde_json::to_value(&cmd).unwrap();
@@ -5661,6 +5679,7 @@ mod tests {
             session_id: "s".into(),
             text: "t".into(),
             images: vec![],
+            dialog: None,
         };
         assert_eq!(reply.capability(), Some("reply"));
         assert!(!serde_json::to_string(&reply).unwrap().contains("images"));
@@ -5674,6 +5693,7 @@ mod tests {
             session_id: "s".into(),
             text: "[Image #1] this".into(),
             images: vec![img.clone()],
+            dialog: None,
         };
         assert_eq!(reply.capability(), Some("images"));
         let back: Command = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();

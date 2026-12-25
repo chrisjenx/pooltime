@@ -147,6 +147,7 @@ pub fn verdict_schema() -> Value {
             "missing": {"type": "array", "items": {
                 "type": "string", "enum": ["picture", "why", "tested"]
             }},
+            "earlier_stands": {"type": "boolean"},
             "decision_key": {"type": "string"},
             "reversible": {"type": "boolean"},
             "private": {"type": "boolean"},
@@ -602,7 +603,8 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
              on other words. Say only whether the question still waits for them. If the session \
              decided it itself, did it, dropped it or no longer needs it, the verdict is `leave` \
              and `owner_question` is left out. If it still needs their answer, the verdict is \
-             `hold` and `owner_question` is that question.\n{}",
+             `hold` and `owner_question` is that question. Always say which in `earlier_stands`: \
+             true while it waits for them, false once it is settled. If you can't tell, leave it out.\n{}",
             block(q)
         ));
     }
@@ -1875,7 +1877,8 @@ mod tests {
         let p = of(Some("Which layout do you want?"));
         assert!(p.contains("## The question that is still listed"));
         assert!(p.contains("Which layout do you want?"));
-        assert!(!of(None).contains("still listed"));
+        assert!(p.contains("Always say which in `earlier_stands`"));
+        assert!(!of(None).contains("still listed") && !of(None).contains("earlier_stands"));
     }
 
     #[test]
@@ -2106,6 +2109,7 @@ mod tests {
             "confidence",
             "grounds",
             "missing",
+            "earlier_stands",
             "decision_key",
             "reversible",
             "private",

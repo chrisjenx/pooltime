@@ -4021,9 +4021,11 @@ async fn handle(
             session_id,
             text,
             images,
+            dialog,
         } => {
             let text = super::images::attach(&super::images::dir(), text, images)?;
-            cli.reply_session(session_id, &text).await?;
+            cli.reply_to_dialog(session_id, &text, dialog.as_deref())
+                .await?;
             Ok(done(session_id))
         }
         Command::SetModel {
@@ -5280,6 +5282,7 @@ esac
                 session_id: sid.into(),
                 text: "carry on".into(),
                 images: vec![],
+                dialog: None,
             }
         }
 
