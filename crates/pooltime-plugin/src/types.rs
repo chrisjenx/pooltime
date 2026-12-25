@@ -363,10 +363,7 @@ pub struct Shown {
     pub at: Option<u64>,
     /// `message` (in the session's text), `dialog` (in a question), `made` (written by a tool),
     /// `sent` (to the owner), `used` (an issue or pull request of the session's own repository
-    /// that it worked with, `#12`), `tracker` (where the issues of the key `label` are, up to
-    /// their id: `https://linear.app/shop/issue/`, by the tracker's own tools or the owner),
-    /// `tracker_issue` (an issue's address, by the tracker) or `tracker_owner` (the same, typed by the
-    /// owner).
+    /// that it worked with, `#12`) or `typed` (an issue's address, by the owner).
     pub from: String,
     /// Why it does not open: `gone`, `folder`, `big` or `refused`. None where it does, or where
     /// nobody looked.

@@ -282,15 +282,8 @@ impl App {
                 .map(|w| format!(" ({w})"))
                 .or(failed.then(|| " (not opened)".to_owned()))
                 .or(l.unchecked.then(|| " (not checked)".to_owned()))
-                // The session never linked it.
-                .or_else(|| {
-                    let built = match l.from.as_str() {
-                        looks::BUILT => "built, ",
-                        looks::TRACKER_ISSUE | looks::TRACKER_OWNER => "",
-                        _ => return None,
-                    };
-                    looks::workspace(&l.target).map(|w| format!(" ({built}{w})"))
-                })
+                // Two addresses of one issue: which is which.
+                .or_else(|| looks::disputed(l, &i.looks).map(|of| format!(" ({of})")))
         };
         let origin = |l: &Look| {
             let how = if l.from == "made" { "made" } else { "from" };

@@ -2181,7 +2181,7 @@ pub(crate) fn looks_of(
         judged: look_first.is_some(),
     });
     let mut found = looks::find(own, shown, put, meant);
-    looks::both_workspaces(&mut found, shown);
+    looks::both_given(&mut found, shown);
     (found, at)
 }
 
@@ -3954,7 +3954,7 @@ impl Recorder<'_> {
         }
         // The brief may name the page that the session gave.
         if let Some(p) = self.peek {
-            looks::both_workspaces(&mut looks, &p.shown);
+            looks::both_given(&mut looks, &p.shown);
         }
         let said = [d.question.as_deref()].into_iter().flatten();
         let said = said.chain(d.suggested_answers.iter().map(String::as_str));
@@ -10555,30 +10555,31 @@ mod tests {
             Some(&merge),
         );
         assert_eq!(looks.len(), 1);
-        // Another issue of its key says where it is.
-        let mut known = p.clone();
-        known.shown = vec![pooltime_plugin::Shown {
-            label: "ABC".into(),
-            target: "https://linear.app/shop/issue/".into(),
-            from: "tracker".into(),
+        // Nothing is built from where another issue is, and what the owner typed stands beside the session's.
+        let typed = |target: &str| pooltime_plugin::Shown {
+            target: target.into(),
+            from: "typed".into(),
             ..Default::default()
-        }];
-        for first in [Some("the eight mocks"), None] {
-            let (looks, _) = looks_of(&s, &known, StallKind::Question, first);
-            let built = looks.iter().filter(|l| l.from == looks::BUILT);
-            let built: Vec<&str> = built.map(|l| l.target.as_str()).collect();
-            assert_eq!(built, ["https://linear.app/shop/issue/ABC-1711"]);
-        }
-        // The session's message has the issue in another workspace than its tools say: both, its own first.
-        known.shown[0].target = "https://linear.app/other/issue/".into();
+        };
         let given = "https://linear.app/given/issue/ABC-1710";
+        let mine = "https://linear.app/mine/issue/ABC-1710";
+        let mut known = p.clone();
         known.said = vec![format!("Drawn in [the form]({given}).")];
-        let (looks, _) = looks_of(&s, &known, StallKind::Question, Some("ABC-1710"));
-        let got: Vec<_> = (looks.iter().filter(|l| l.target.ends_with("ABC-1710")))
-            .map(|l| (l.target.as_str(), l.from.as_str(), l.maybe))
+        known.shown = vec![
+            typed(mine),
+            pooltime_plugin::Shown {
+                label: "ABC".into(),
+                from: "tracker".into(),
+                ..typed("https://linear.app/other/issue/")
+            },
+        ];
+        let first = Some("ABC-1710 and ABC-1711");
+        let (looks, _) = looks_of(&s, &known, StallKind::Question, first);
+        let got: Vec<_> = (looks.iter())
+            .filter(|l| l.label.starts_with("ABC") || l.target.contains("ABC"))
+            .map(|l| (l.target.as_str(), l.maybe))
             .collect();
-        let other = "https://linear.app/other/issue/ABC-1710";
-        assert_eq!(got, [(given, "", true), (other, looks::BUILT, true)]);
+        assert_eq!(got, [(given, true), (mine, true), ("ABC-1711", false)]);
         // With nothing to look at first, no name without an address.
         assert!(!found(None).iter().any(|l| l.target == "ABC-1711"));
     }
@@ -10629,26 +10630,22 @@ mod tests {
         }
     }
 
-    /// What the brief links to stays too, whatever a tracker or the owner says beside it.
+    /// What the brief links to stays too, beside what the owner typed.
     #[tokio::test]
-    async fn a_briefs_links_stay_beside_another_workspaces() {
+    async fn a_briefs_links_stay_beside_what_the_owner_typed() {
         use crate::fleet::proto::{AskType, TodoAlso};
         let page = |ws: &str| format!("https://linear.app/{ws}/issue/ABC-1710");
-        let known = |from: &str, target: String| pooltime_plugin::Shown {
-            label: "ABC".into(),
-            target,
-            from: from.into(),
-            ..Default::default()
-        };
-        let base = |ws: &str| known("tracker", format!("https://linear.app/{ws}/issue/"));
-        let typed = known("tracker_owner", page("mine"));
-        for (shown, want, maybe) in [
-            (vec![], vec!["given"], false),
-            (vec![base("given")], vec!["given"], false),
-            (vec![base("other")], vec!["given", "other"], true),
-            (vec![base("a"), base("b")], vec!["given"], true),
-            (vec![base("mine"), typed], vec!["given", "mine"], true),
+        for (typed, want, maybe) in [
+            (None, vec!["given"], false),
+            (Some("given"), vec!["given"], false),
+            (Some("mine"), vec!["given", "mine"], true),
         ] {
+            let shown = typed.map(|ws| pooltime_plugin::Shown {
+                target: page(ws),
+                from: "typed".into(),
+                ..Default::default()
+            });
+            let shown = Vec::from_iter(shown);
             let d = tempfile::tempdir().unwrap();
             let mut cfg = on();
             let keeps = ProfileCfg {
