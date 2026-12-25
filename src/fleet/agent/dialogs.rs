@@ -7,6 +7,9 @@
 //! answer, once the dialog was answered elsewhere: Claude Code tells the hook nothing of that. A
 //! hook that is let go prints nothing, which leaves the dialog as it is.
 //!
+//! The transcript has an open dialog only because the plugin has a `PreToolUse` hook for the tool
+//! too (one that does nothing): without any, Claude Code 2.1.358 writes it once it is answered.
+//!
 //! The socket is this user's alone: it is in the fleet folder (0700), only its owner may open it
 //! (0600), and a caller of another user is turned away. What goes over it is never logged.
 

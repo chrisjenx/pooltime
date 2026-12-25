@@ -45,16 +45,14 @@ impl DialogAnswer {
     }
 
     /// The labels and the words, as the dialog itself puts them together. With several to pick,
-    /// words that hold a comma are quoted, as they would read as two.
+    /// one that holds a comma or a quote is written as a JSON string, as it would read as two.
     fn value(&self, labels: &[&str], several: bool) -> String {
-        let mut all: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
-        if let Some(w) = self.words() {
-            all.push(match several && w.contains(',') {
-                true => format!("\"{w}\""),
-                false => w.to_owned(),
-            });
-        }
-        all.join(", ")
+        let part = |p: &str| match several && p.contains([',', '"']) {
+            true => Value::from(p).to_string(),
+            false => p.to_owned(),
+        };
+        let parts = labels.iter().copied().chain(self.words());
+        parts.map(part).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -339,6 +337,25 @@ mod tests {
     }
 
     /// What a view was shown is redacted: the answer still names the question and its option.
+    /// As the dialog of Claude Code 2.1.358 itself put these together, answered by hand.
+    #[test]
+    fn several_parts_are_quoted_as_the_dialog_does_it() {
+        let value = |labels: &[&str], words, several| {
+            a("Which fruits?", &[], Some(words), None).value(labels, several)
+        };
+        assert_eq!(
+            value(&["Apple"], "figs, \"big\" dates", true),
+            r#"Apple, "figs, \"big\" dates""#
+        );
+        assert_eq!(
+            value(&["Apple, red"], "a \"big\" one", true),
+            r#""Apple, red", "a \"big\" one""#
+        );
+        // The only answer to a question stays as it is.
+        let words = "dark \"moss\" green, please";
+        assert_eq!(value(&[], words, false), words);
+    }
+
     #[test]
     fn a_redacted_question_is_answered_in_its_own_words() {
         let real = vec![q("Use key-abc?", "Key", false, &["Yes, key-abc", "No"])];

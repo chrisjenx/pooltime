@@ -4091,6 +4091,20 @@ fn the_dialog_hook_says_nothing_where_pooltime_is_missing_old_or_has_no_agent() 
     quiet("no agent");
 }
 
+/// Claude Code 2.1.358 writes an open dialog's row to the transcript only where a `PreToolUse` hook
+/// matches the tool; without the row neither the agent nor the assistant sees the dialog.
+#[test]
+fn the_plugin_makes_claude_code_write_an_open_dialog_down() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let hook = &v["hooks"]["PreToolUse"][0];
+    assert_eq!(hook["matcher"], "AskUserQuestion");
+    let command = hook["hooks"][0]["command"].as_str().unwrap();
+    let out = procs::output(Command::new("/bin/sh").args(["-c", command]).env_clear());
+    let said = (out.status.code(), out.stdout.len(), out.stderr.len());
+    assert_eq!(said, (Some(0), 0, 0), "it decides nothing: {out:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dialogs_questions_are_answered_one_by_one_end_to_end() {
     use std::io::Write;
