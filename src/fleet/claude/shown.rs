@@ -955,6 +955,22 @@ mod tests {
             ("~/app/c.png", false, true),
         ];
         assert_eq!(got, want);
+        // Nor for a file that is not in the worktree, but may be in its checkout.
+        let tree = home.join("app/.claude/worktrees/t");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(home.join("Desktop/shots/d.png"), "x").unwrap();
+        let mut all = vec![of("~/app/.claude/worktrees/t/shots/d.png")];
+        let mut asked = Vec::new();
+        check(&mut all, Some(&home), |p| {
+            asked.push(p.to_owned());
+            match p.contains("/worktrees/") {
+                true => Err("no".into()),
+                false => Ok(()),
+            }
+        });
+        assert_eq!(asked, ["~/app/.claude/worktrees/t/shots/d.png"]);
+        assert_eq!(all[0].wont.as_deref(), Some("gone"));
+        assert_eq!(all[0].target, "~/app/.claude/worktrees/t/shots/d.png");
         // One the session wrote elsewhere, in such a folder: known only by looking.
         let mut all = vec![of("~/app/c.png")];
         check(&mut all, Some(&home), |_| {

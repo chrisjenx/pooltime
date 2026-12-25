@@ -2175,8 +2175,7 @@ pub(crate) fn looks_of(
         peek.shown.iter().filter(of).map(looks::plain)
     };
     let add = |to: &mut Vec<Look>, mut found: Vec<Look>| {
-        looks::as_found(to, &found, cwd);
-        looks::not_gone(&mut found, to, cwd);
+        looks::as_found(to, &mut found, cwd, looks::repo_of(&s.info.project));
         to.extend(found);
     };
     add(&mut own, there("dialog", opened.flatten()).collect());
@@ -10732,6 +10731,20 @@ mod tests {
                     .map(|l| (l.target.as_str(), l.wont.as_deref()))
                     .collect();
                 assert_eq!(got, [(found.as_str(), wont)], "{from}");
+            }
+        }
+        // The same path in another repository is another file: both are there.
+        for other in [
+            format!("https://github.com/o/other/blob/main/{REL}"),
+            format!("/x/other/{REL}"),
+        ] {
+            for wont in [None, Some("gone")] {
+                let mut p = the_peek(&[&format!("[first.svg]({REL}) and [first.svg]({other})")]);
+                (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+                p.shown = vec![shown(&other, "message", wont)];
+                let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+                let got: Vec<_> = looks.iter().map(|l| l.target.as_str()).collect();
+                assert_eq!(got, [root.as_str(), other.as_str()], "{wont:?}");
             }
         }
         // Both are given: both are there. And a folder it went into on the way says nothing of a
