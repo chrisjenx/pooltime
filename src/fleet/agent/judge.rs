@@ -18,7 +18,7 @@ use crate::config::Care;
 use crate::fleet::claude::actions::valid_model;
 use crate::fleet::claude::named::{self, Named};
 use crate::fleet::claude::{ClaudeCli, CLI_TIMEOUT};
-use crate::fleet::proto::{CompareVerdict, JudgeExample, JudgeVerdict, StallKind};
+use crate::fleet::proto::{AskType, CompareVerdict, JudgeExample, JudgeVerdict, StallKind};
 use crate::fleet::server::assistant::stall::{asking_message, buried_questions};
 
 /// Name of the work folder (last path component), which the pool reports as the project.
@@ -359,10 +359,13 @@ const NAMED_WAIT: Duration = Duration::from_secs(20);
 impl JudgeInput {
     /// The session's own words, those that ask first.
     fn own_words(&self) -> String {
+        self.own_texts().join("\n")
+    }
+
+    fn own_texts(&self) -> Vec<String> {
         let asks = [&self.question, &self.asks, &self.needs];
-        let asks = asks.into_iter().flatten().map(String::as_str);
-        let said = self.said.iter().rev().map(String::as_str);
-        asks.chain(said).collect::<Vec<_>>().join("\n")
+        let asks = asks.into_iter().flatten();
+        asks.chain(self.said.iter().rev()).cloned().collect()
     }
 
     /// Read the issues and documents it names. Its folder is one the run may read by now.
@@ -1181,7 +1184,11 @@ pub async fn judge(
             .await?;
     // Only steps that stand in what it was given.
     let todo = std::mem::take(&mut verdict.brief.todo);
-    verdict.brief.todo = named::grounded(todo, &input.own_words(), &input.named);
+    let own = input.own_texts();
+    let steps = named::grounded(todo, &own, &input.named);
+    (verdict.brief.todo, verdict.brief.todo_more) = (steps.todo, steps.more);
+    let job = verdict.brief.job == Some(true) || verdict.ask_type == AskType::Physical;
+    verdict.brief.todo_none = job && input.unread.is_empty() && named::no_steps(&own, &input.named);
     verdict.brief.todo_unread = input.unread;
     verdict.missing.retain(|m| m.judged());
     // A guess leaves this machine as one, so a server or view that doesn't know guesses never
@@ -2472,6 +2479,10 @@ mod tests {
             let all = [("Retention: set it to 30 days.", true), save];
             assert_eq!(steps, if reads { &all[..] } else { &all[1..] });
             assert!(!format!("{:?}", brief.todo).contains("example.com"));
+            // What it quoted from a text it didn't have is not forgotten.
+            let more: Vec<_> = brief.todo_more.iter().map(|m| m.from.as_str()).collect();
+            assert_eq!(more, [if reads { "docs/store.md" } else { "message" }]);
+            assert!(brief.todo_more.iter().all(|m| m.maybe) && !brief.todo_none);
         }
         let p = judge_prompt_fenced(
             &JudgeInput {

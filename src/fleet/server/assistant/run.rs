@@ -3652,13 +3652,16 @@ impl Recorder<'_> {
         let blind = first.is_some()
             && matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
             && first.is_some_and(|l| looks::owes(&looks, l, !s.info.prs.is_empty()));
-        // The same for something to do that nothing says the steps of.
+        // The same for something to do, where it is known that nothing says the steps of it.
         let unsaid = matches!(d.kind, ItemKind::Held | ItemKind::WouldHold)
-            && (d.brief.as_ref()).is_some_and(|b| b.job == Some(true) && b.todo.is_empty());
-        for step in d.brief.iter().flat_map(|b| &b.todo) {
-            let link = step.link.as_deref().unwrap_or_default();
+            && (d.brief.as_ref()).is_some_and(|b| b.job == Some(true) && b.todo_none);
+        let steps = d.brief.iter().flat_map(|b| &b.todo);
+        let more = d.brief.iter().flat_map(|b| &b.todo_more);
+        let from = steps.map(|s| (&s.from, &s.link));
+        for (from, link) in from.chain(more.map(|m| (&m.from, &m.link))) {
+            let link = link.as_deref().unwrap_or_default();
             if !link.is_empty() && !looks.iter().any(|l| l.target == link) {
-                looks.push(Look::new(step.from.clone(), link.to_owned()));
+                looks.push(Look::new(from.clone(), link.to_owned()));
             }
         }
         let said = [d.question.as_deref()].into_iter().flatten();
@@ -5738,7 +5741,7 @@ mod tests {
         let mut first = owes_a_picture(None);
         first.missing = vec![Missing::Tested];
         first.brief.look_first = Some("the drawings".into());
-        first.brief.job = Some(true);
+        (first.brief.job, first.brief.todo_none) = (Some(true), true);
         let mut second = first.clone();
         second.missing.clear();
         second.reversible = false;
@@ -9586,7 +9589,7 @@ mod tests {
     /// A job has its steps, each source to open, or the session owes them.
     #[tokio::test]
     async fn a_job_has_its_steps_or_owes_them() {
-        use crate::fleet::proto::{AskType, TodoStep};
+        use crate::fleet::proto::{AskType, TodoMore, TodoStep};
         let issue = "https://github.com/o/shop/issues/163";
         let step = TodoStep {
             text: "Set Retention to 30 days".into(),
@@ -9594,11 +9597,21 @@ mod tests {
             link: Some(issue.into()),
         };
         // `job` as the agent says it; an older one doesn't.
-        for (job, todo, owes) in [
-            (Some(true), vec![step.clone()], false),
-            (Some(true), vec![], true),
-            (Some(false), vec![], true),
-            (None, vec![], false),
+        // Without steps only what the agent knows not to be said is owed; else it links to where it
+        // may stand.
+        let more = TodoMore {
+            from: "issue #163".into(),
+            link: Some(issue.into()),
+            maybe: true,
+            ..TodoMore::default()
+        };
+        for (job, todo, more, none, owes) in [
+            (Some(true), vec![step.clone()], vec![], false, false),
+            (Some(true), vec![], vec![], true, true),
+            (Some(true), vec![], vec![], false, false),
+            (Some(true), vec![], vec![more], false, false),
+            (Some(false), vec![], vec![], true, true),
+            (None, vec![], vec![], false, false),
         ] {
             for store_text in [true, false] {
                 let d = tempfile::tempdir().unwrap();
@@ -9614,6 +9627,7 @@ mod tests {
                 let mut v = verdict(Verdict::Hold, Confidence::High, None);
                 v.ask_type = AskType::Physical;
                 (v.brief.job, v.brief.todo) = (job, todo.clone());
+                (v.brief.todo_more, v.brief.todo_none) = (more.clone(), none);
                 let p = the_peek(&["Where does the data form stand?"]);
                 let f = fake(&state, "m1", answers_peek(p, judged(v)));
                 let mut sup = Supervisor::new(a(&state).clone());
@@ -9628,7 +9642,8 @@ mod tests {
                 let kept = if store_text { &todo[..] } else { &[] };
                 assert_eq!(item.brief.unwrap_or_default().todo, kept);
                 let opens = item.looks.iter().any(|l| l.target == issue);
-                assert_eq!(opens, !kept.is_empty());
+                let links = !todo.is_empty() || !more.is_empty();
+                assert_eq!(opens, links && store_text);
                 let owed = item.ask.map(|a| a.missing);
                 assert_eq!(owed, owes.then(|| vec![Missing::Steps]), "{job:?}");
             }

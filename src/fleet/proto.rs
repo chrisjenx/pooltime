@@ -1872,10 +1872,17 @@ pub struct ItemBrief {
         deserialize_with = "steps_or_none"
     )]
     pub todo: Vec<TodoStep>,
-    /// What it names and the agent couldn't read (`issue #163`): the steps may stand there. Set by
-    /// the agent.
+    /// What it names and the agent couldn't read (`issue #163`): steps may stand there. Set by the
+    /// agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todo_unread: Vec<String>,
+    /// Where there is, or may be, more to do than `todo` has. Set by the agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todo_more: Vec<TodoMore>,
+    /// Nothing the session said, nor anything it names, reads like a step, and all of that was read:
+    /// only then is it known that it didn't say what to do. Set by the agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub todo_none: bool,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -1915,6 +1922,22 @@ pub struct TodoStep {
     /// Where that opens. Set by the agent, never by the judge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+}
+
+/// A text with more to do than is shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoMore {
+    /// As [`TodoStep::from`] and [`TodoStep::link`].
+    pub from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// How many steps of it are not shown: a check refused them, or they are too long or too many.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub left: u32,
+    /// It says something else that may be a step: code can't tell.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub maybe: bool,
 }
 
 /// One thing that is going on.
@@ -2077,7 +2100,7 @@ impl ItemBrief {
     pub const FACTS: usize = 4;
     /// The longest step of what the owner is to do, and the most of them.
     pub const STEP_MAX: usize = 280;
-    pub const STEPS: usize = 8;
+    pub const STEPS: usize = 24;
 
     /// Whether it says nothing at all.
     pub fn is_empty(&self) -> bool {
@@ -2379,13 +2402,20 @@ impl ItemBrief {
             parts,
             look_first: look,
             job: job.filter(|j| *j),
-            todo_unread: match todo.is_empty() && job == Some(true) {
-                true => (self.todo_unread.into_iter())
-                    .take(4)
-                    .map(|t| cut(one_line(&t), 60))
-                    .collect(),
-                false => Vec::new(),
-            },
+            todo_unread: (self.todo_unread.into_iter())
+                .filter(|_| job == Some(true))
+                .take(4)
+                .map(|t| cut(one_line(&t), 60))
+                .collect(),
+            todo_more: (self.todo_more.into_iter())
+                .filter(|_| job == Some(true))
+                .take(8)
+                .map(|m| TodoMore {
+                    from: cut(one_line(&m.from), 60),
+                    ..m
+                })
+                .collect(),
+            todo_none: self.todo_none && job == Some(true) && todo.is_empty(),
             todo,
             irreversible: false,
         };

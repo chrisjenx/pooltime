@@ -14,7 +14,7 @@ use super::peek::redact;
 use super::refs::paths_in_text;
 use crate::fleet::git::git_out;
 use crate::fleet::looks;
-use crate::fleet::proto::TodoStep;
+use crate::fleet::proto::{TodoMore, TodoStep};
 use crate::secrets::Secret;
 
 /// The most issues and documents read for one question.
@@ -354,31 +354,229 @@ fn section(doc: &str, said: &str) -> String {
     lines[at..end].join("\n")
 }
 
-/// The steps a judge gave, each as the text it quotes says it, with where that opens. `own`: the
-/// session's words, which it calls `message`. One it doesn't quote word for word is left out.
-pub fn grounded(steps: Vec<TodoStep>, own: &str, named: &[Named]) -> Vec<TodoStep> {
-    let mut out: Vec<TodoStep> = Vec::new();
+/// The steps a judge pointed at, and where there is more to do.
+#[derive(Debug, Default, PartialEq)]
+pub struct Steps {
+    pub todo: Vec<TodoStep>,
+    pub more: Vec<TodoMore>,
+}
+
+/// Whether nothing the session said (`own`), nor anything it names (`named`), reads like a step,
+/// and all of that was there to read: only then didn't it say what to do.
+pub fn no_steps(own: &[String], named: &[Named]) -> bool {
+    let has = |name: &str| {
+        let name = name.trim_start_matches("./").to_lowercase();
+        named
+            .iter()
+            .any(|n| n.title.to_lowercase().ends_with(&name))
+    };
+    let number = |t: &str, at: usize| {
+        let n = t[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0).then(|| t[at..at + 1 + n].to_owned())
+    };
+    // Steps may be behind a link, too.
+    let read = |t: &String| {
+        let mut numbers = t.match_indices('#').filter_map(|(at, _)| number(t, at));
+        let mut docs = paths_in_text(t).into_iter();
+        let doc = |p: &String| p.to_lowercase().ends_with(".md");
+        !t.contains("https://") && numbers.all(|n| has(&n)) && docs.all(|p| !doc(&p) || has(&p))
+    };
+    let mut texts = own.iter().chain(named.iter().map(|n| &n.text));
+    own.iter().all(read) && !texts.any(|t| may_say_more(t, &blocks(&without_hidden(t)), &[]))
+}
+
+/// A text the judge was given, and what came of the steps it gave from it.
+struct Source<'a> {
+    from: &'a str,
+    link: Option<&'a str>,
+    texts: Vec<(&'a str, Vec<Block>)>,
+    /// The texts that a step was quoted from.
+    used: Vec<usize>,
+    left: u32,
+    maybe: bool,
+}
+
+impl<'a> Source<'a> {
+    fn new(
+        from: &'a str,
+        link: Option<&'a str>,
+        texts: impl Iterator<Item = &'a String>,
+    ) -> Source<'a> {
+        let texts = texts.map(|t| (t.as_str(), blocks(&without_hidden(t))));
+        Source {
+            from,
+            link,
+            texts: texts.collect(),
+            used: Vec::new(),
+            left: 0,
+            maybe: false,
+        }
+    }
+}
+
+/// The steps a judge gave, each as the text it quotes says it, with where that opens: `own`, what
+/// the session said, is `message`, each message by itself. One that is an item of a list, a row of a
+/// table or a line of code brings all of those, in their order: a judge that names some of them
+/// means them all. What is not shown is told ([`Steps::more`]), and so is a text that may say more.
+pub fn grounded(steps: Vec<TodoStep>, own: &[String], named: &[Named]) -> Steps {
+    let mut all = vec![Source::new("message", None, own.iter())];
+    for n in named {
+        all.push(Source::new(
+            &n.title,
+            Some(&n.link),
+            std::iter::once(&n.text),
+        ));
+    }
+    let mut out = Steps::default();
+    // What was shown, counted or done, as its text says it.
+    let mut seen: Vec<String> = Vec::new();
     for s in steps {
         let from = s.from.trim();
-        let found = named.iter().find(|n| n.title.eq_ignore_ascii_case(from));
-        let text = match found {
-            Some(n) => n.text.as_str(),
-            None if from.eq_ignore_ascii_case("message") => own,
-            None => continue,
-        };
-        let Some(text) = said_in(&s.text, text) else {
+        let at = all.iter().position(|a| a.from.eq_ignore_ascii_case(from));
+        let source = &mut all[at.unwrap_or(0)];
+        let Some((t, n, at)) = find(&s.text, &source.texts).filter(|_| at.is_some()) else {
+            // It means something that isn't there so.
+            source.maybe = true;
             continue;
         };
-        if out.iter().any(|o| o.text == text) {
-            continue;
+        source.used.push(t);
+        let blocks = &source.texts[t].1;
+        let mut parts: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+        parts.extend(group(blocks, n).into_iter().map(|n| (n, None)));
+        if !parts.iter().any(|p| p.0 == n) {
+            parts = vec![(n, Some(at))];
         }
-        out.push(TodoStep {
-            text,
-            from: found.map_or_else(|| "message".to_owned(), |n| n.title.clone()),
-            link: found.map(|n| n.link.clone()),
-        });
+        let ends = (parts[0].0, parts[parts.len() - 1].0);
+        for (n, at) in parts {
+            let block = &blocks[n];
+            let raw = plain(block.said());
+            let (from, to) = at.unwrap_or((0, raw.len()));
+            let raw = raw[from..to].trim().to_lowercase();
+            if raw.is_empty() || block.dropped() || block.remark() || seen.contains(&raw) {
+                continue;
+            }
+            seen.push(raw);
+            let Some(text) = stands(blocks, n, (from, to), ends) else {
+                source.left += 1;
+                continue;
+            };
+            // "Do not:" is said again with each of what it is about.
+            if block.leads() && denies(&text) || out.todo.iter().any(|o| o.text == text) {
+                continue;
+            }
+            if out.todo.len() == crate::fleet::proto::ItemBrief::STEPS {
+                source.left += 1;
+                continue;
+            }
+            out.todo.push(TodoStep {
+                text,
+                from: source.from.to_owned(),
+                link: source.link.map(str::to_owned),
+            });
+        }
+    }
+    for (k, s) in all.iter().enumerate() {
+        // Of what it said, the messages it quoted from and the one that asks.
+        let of = |n: usize| k > 0 || n == 0 || s.used.contains(&n);
+        let mut texts = s.texts.iter().enumerate().filter(|(n, _)| of(*n));
+        let maybe = s.maybe || texts.any(|(_, (t, b))| may_say_more(t, b, &seen));
+        if s.left > 0 || maybe {
+            out.more.push(TodoMore {
+                from: s.from.to_owned(),
+                link: s.link.map(str::to_owned),
+                left: s.left,
+                maybe,
+            });
+        }
     }
     out
+}
+
+/// Whether `text`, which is `blocks`, has more that may be a step than what is `seen` of it. Rather
+/// once too often: code can't tell an instruction from a remark in every case.
+fn may_say_more(text: &str, blocks: &[Block], seen: &[String]) -> bool {
+    let known = |t: &str| {
+        let t = t.trim().to_lowercase();
+        // "Set A to 1" isn't in "Set A to 10".
+        let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        let is = |s: &String| {
+            let mut at = s.match_indices(&t);
+            at.any(|(a, _)| {
+                let after = s[a + t.len()..].chars().next();
+                edge(s[..a].chars().next_back()) && edge(after)
+            })
+        };
+        t.is_empty() || seen.iter().any(is)
+    };
+    let reads = |(n, b): (usize, &Block)| {
+        let row = b.text.starts_with('|') && b.code == 0;
+        let head = row && !group(blocks, n).contains(&n);
+        let said = plain(b.said());
+        if head || b.dropped() || b.remark() || b.heading().is_some() || b.rule() || known(&said) {
+            return false;
+        }
+        let listed = b.code > 0 || b.number().is_some() || row || b.open();
+        // "Retention: 30 days" is an answer to fill in.
+        let value = b.listed() && said.contains(": ") && said.split(' ').count() <= 10;
+        // "Fill in the form:" only leads what follows in; "Sign in, then set:" is a step too.
+        let led = |s: &str| {
+            let also = [" and ", " then ", ","].iter().any(|w| s.contains(w));
+            let mut next = blocks[n + 1..].iter();
+            let next = next.find(|b| !b.text.is_empty() && !b.remark());
+            s.ends_with(':') && !also && next.is_some_and(|b| known(&plain(b.said())))
+        };
+        let mut all = sentences(&said).into_iter();
+        listed || value || all.any(|s| !known(s) && !led(s) && instructs(s))
+    };
+    let cut = text.ends_with("[more is left out]") || text.ends_with('\u{2026}');
+    cut || blocks.iter().enumerate().any(reads)
+}
+
+/// Whether the sentence `text` reads as something for its reader to do.
+fn instructs(text: &str) -> bool {
+    const DO: &str = " accept add allow answer approve ask assign attach book buy call cancel change \
+        charge check choose clear click close confirm connect copy create delete deny disable \
+        disconnect do double download drag edit email enable enter export fill find follow get give go \
+        grant hold import insert install invite join keep leave link log look make merge message move \
+        open order pair paste pay pick plug point post press publish pull push put reboot register \
+        reload remove rename renew reopen replace reply reset restart revoke rotate run save scan \
+        select send set share show sign start stop submit switch take tap tell test tick transfer try \
+        turn type uncheck uninstall unlink unlock unplug untick update upgrade upload use verify visit \
+        wait watch write ";
+    const FIRST: &str =
+        " after afterwards again also and finally first just last lastly next now once \
+        or please second so that then third ";
+    // "Pull request #12", "Update: it is done", "Check 3 passed".
+    const NOUN: &str = " are has is passed question questions request requests was ";
+    const YOU: &[&str] = &[
+        "you need",
+        "you'll need",
+        "you will need",
+        "you also need",
+        "you still need",
+        "you have to",
+        "you'll have to",
+        "you'd have to",
+        "you must",
+        "you should",
+        "you can",
+        "you could",
+        "needs you to",
+        "need you to",
+        "for you to",
+        "please",
+        "your turn",
+        "yours to",
+    ];
+    let is = |all: &str, w: &str| all.contains(&format!(" {w} "));
+    let opens = |part: &str| {
+        let words = words(part);
+        let mut rest = words.iter().skip_while(|w| is(FIRST, w));
+        rest.next().is_some_and(|w| is(DO, w)) && !rest.next().is_some_and(|w| is(NOUN, w))
+    };
+    let said = format!(" {} ", words(text).join(" "));
+    // "On the phone: open Settings", "When it asks, press Allow".
+    YOU.iter().any(|y| is(&said, y)) || text.split([':', ',', ';']).any(opens)
 }
 
 /// `text` on one line, without markdown's marks and links' addresses.
@@ -569,6 +767,10 @@ struct Block {
     item: bool,
     /// How far in it begins.
     deep: usize,
+    /// Which piece of code it is a line of; 0: none.
+    code: usize,
+    /// Nothing is between it and the line before.
+    joins: bool,
 }
 
 impl Block {
@@ -577,9 +779,9 @@ impl Block {
         (self.item && (1..=6).contains(&n)).then_some(n)
     }
 
-    /// An item of a list, not a row, a quoted line or a heading.
+    /// An item of a list, not a row, a quoted line, a line of code or a heading.
     fn listed(&self) -> bool {
-        self.item && !self.text.starts_with(['#', '|', '>', '`'])
+        self.item && self.code == 0 && !self.text.starts_with(['#', '|', '>', '`'])
     }
 
     /// What it says, without its mark.
@@ -588,6 +790,40 @@ impl Block {
             true => self.text.split_once(' ').map_or("", |(_, b)| b),
             false => self.text.trim_start_matches(['#', '>', ' ']),
         }
+    }
+
+    /// [`Block::body`] without the box to tick.
+    fn said(&self) -> &str {
+        let body = self.body();
+        body.strip_prefix("[ ]").unwrap_or(body)
+    }
+
+    /// Done, or struck out.
+    fn dropped(&self) -> bool {
+        let body = self.body();
+        body.starts_with("[x]") || body.starts_with("[X]") || body.contains("~~")
+    }
+
+    /// Still to be ticked.
+    fn open(&self) -> bool {
+        self.body().starts_with("[ ]")
+    }
+
+    /// A remark in code.
+    fn remark(&self) -> bool {
+        let body = self.body();
+        self.code > 0 && (body.starts_with("# ") || body.starts_with("//"))
+    }
+
+    /// The line under a table's head, or one across the page.
+    fn rule(&self) -> bool {
+        self.code == 0 && self.text.chars().all(|c| "|-: *_".contains(c))
+    }
+
+    fn number(&self) -> Option<u32> {
+        let mark = self.text.split(' ').next()?;
+        let n = mark.strip_suffix(['.', ')'])?.parse().ok();
+        n.filter(|_| self.code == 0)
     }
 
     fn leads(&self) -> bool {
@@ -608,21 +844,33 @@ fn blocks(source: &str) -> Vec<Block> {
             || (number.len() < l.len() && number.starts_with([')', '.']))
     };
     let mut out: Vec<Block> = Vec::new();
-    let mut code = false;
+    let (mut code, mut pieces, mut joins) = (false, 0, false);
     for l in source.lines() {
         let line = l.trim();
         let deep = l.len() - l.trim_start().len();
         if line.starts_with("```") {
             code = !code;
+            pieces += usize::from(code);
+            joins = false;
             out.push(Block::default());
             continue;
         }
         if code {
-            out.push(Block {
-                text: format!("{CODE}{line}"),
-                item: true,
-                deep,
-            });
+            match out.last_mut().filter(|b| b.code == pieces) {
+                // One command over lines.
+                Some(b) if b.text.ends_with(" \\") => {
+                    b.text.truncate(b.text.len() - 1);
+                    b.text.push_str(line);
+                }
+                _ if line.is_empty() => {}
+                _ => out.push(Block {
+                    text: format!("{CODE}{line}"),
+                    item: true,
+                    deep,
+                    code: pieces,
+                    joins: true,
+                }),
+            }
             continue;
         }
         let item = starts(line);
@@ -644,8 +892,11 @@ fn blocks(source: &str) -> Vec<Block> {
                 text: line.to_owned(),
                 item,
                 deep,
+                code: 0,
+                joins,
             }),
         }
+        joins = !line.is_empty();
     }
     out.retain(|b| !b.text.is_empty());
     out
@@ -681,87 +932,177 @@ fn over(blocks: &[Block], n: usize) -> Vec<String> {
     out.into_iter().map(|b| plain(b.body())).collect()
 }
 
-/// The sentence (or the row, or the item of a list) of `source` that has `quote` word for word, as
-/// it stands there, with what stands over it where that denies it. None where nothing has it, it is
-/// struck out or ticked off, there is too much of it to show, or what stands around it says that it
-/// is not to be done, or no longer so. In doubt none: a step that isn't shown is asked for, one that
-/// must not be done may be done.
-fn said_in(quote: &str, source: &str) -> Option<String> {
+/// The blocks that block `n` is one of: the items of its list with all that is in them, the rows of
+/// its table without the head, or the lines of its piece of code. None for a paragraph.
+fn group(blocks: &[Block], n: usize) -> Vec<usize> {
+    let me = &blocks[n];
+    if me.code > 0 {
+        let of = |i: &usize| blocks[*i].code == me.code;
+        return (0..blocks.len()).filter(of).collect();
+    }
+    if me.text.starts_with('|') {
+        let row = |i: usize| blocks[i].text.starts_with('|') && blocks[i].code == 0;
+        let mut from = n;
+        while from > 0 && blocks[from].joins && row(from - 1) {
+            from -= 1;
+        }
+        let more = (from + 1..blocks.len()).take_while(|i| row(*i) && blocks[*i].joins);
+        let all: Vec<usize> = std::iter::once(from).chain(more).collect();
+        let head = all.iter().position(|i| blocks[*i].rule());
+        return all[head.map_or(0, |r| r + 1)..].to_vec();
+    }
+    if !me.listed() {
+        return Vec::new();
+    }
+    let ends = |b: &Block, deep: usize| b.heading().is_some() || (b.listed() && b.deep < deep);
+    // A numbered list around it is all of what there is to do.
+    let (mut top, mut deep) = (n, me.deep);
+    for i in (0..n).rev() {
+        let b = &blocks[i];
+        if b.heading().is_some() || (b.code == 0 && !b.item && b.deep == 0) {
+            break;
+        }
+        if b.listed() && b.deep < deep {
+            deep = b.deep;
+            if b.number().is_some() {
+                top = i;
+            }
+        }
+    }
+    let deep = blocks[top].deep;
+    // Whether the item `b` goes on with the list of `a`; `apart`: a paragraph is between them.
+    let on = |a: &Block, b: &Block, apart: bool| match (a.number(), b.number()) {
+        (Some(a), Some(b)) => b == a + 1 || (a == b && !apart),
+        (None, None) => !apart,
+        _ => false,
+    };
+    let (mut from, mut apart) = (top, false);
+    for i in (0..top).rev().take_while(|i| !ends(&blocks[*i], deep)) {
+        let b = &blocks[i];
+        if b.listed() && b.deep == deep {
+            if !on(b, &blocks[from], apart) {
+                break;
+            }
+            (from, apart) = (i, false);
+        } else {
+            apart |= !b.item && b.deep <= deep;
+        }
+    }
+    let (mut to, mut last, mut apart) = (top, top, false);
+    for i in (top + 1..blocks.len()).take_while(|i| !ends(&blocks[*i], deep)) {
+        let b = &blocks[i];
+        if b.listed() && b.deep == deep {
+            if !on(&blocks[last], b, apart) {
+                break;
+            }
+            (to, last, apart) = (i, i, false);
+        } else {
+            apart |= !b.item && b.deep <= deep;
+            // Of the item above it, unless a paragraph came between.
+            if b.item && !apart {
+                to = i;
+            }
+        }
+    }
+    (from..=to).filter(|i| blocks[*i].item).collect()
+}
+
+/// Where `quote` stands word for word: which of `texts`, which block, and the sentences of its plain
+/// text that have it. Not where that is struck out or ticked off.
+fn find(quote: &str, texts: &[(&str, Vec<Block>)]) -> Option<(usize, usize, (usize, usize))> {
     let quote = plain(quote.trim_start_matches(['-', '>', '#', ' '])).to_ascii_lowercase();
     // Less than that stands anywhere.
     if quote.split(' ').count() < 2 || quote.chars().count() < 8 {
         return None;
     }
-    let blocks = blocks(&without_hidden(source));
     let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    let all = texts.iter().enumerate();
+    let all = all.flat_map(|(t, (_, b))| b.iter().enumerate().map(move |(n, b)| (t, n, b)));
+    let all: Vec<_> = all.filter(|(_, _, b)| !b.dropped()).collect();
     // The line that is just that, before one that only has it ("update", "update --check").
-    let all = || blocks.iter().enumerate();
-    let both = all().map(|b| (true, b)).chain(all().map(|b| (false, b)));
-    for (whole, (n, block)) in both {
-        let body = block.body();
-        let ticked = body.starts_with("[x]") || body.starts_with("[X]");
-        let body = body.strip_prefix("[ ]").unwrap_or(body);
-        let text = plain(body);
-        let low = text.to_ascii_lowercase();
-        let found = low.match_indices(&quote).find(|(at, _)| {
-            let after = text[at + quote.len()..].chars().next();
-            let before = text[..*at].chars().next_back();
-            // `-5` is no `5`, and `30.5` no `30`.
-            let part = |c: Option<char>| c.is_some_and(|c| "-−+.,$€£".contains(c));
-            let number = quote.starts_with(|c: char| c.is_ascii_digit());
-            let just = low.trim_end_matches(['.', '!', '?']) == quote;
-            edge(before) && !(number && part(before)) && edge(after) && (just || !whole)
-        });
-        let Some((at, _)) = found.filter(|_| !ticked && !body.contains("~~")) else {
-            continue;
-        };
-        let stops = match block.text.starts_with(CODE) {
-            true => Vec::new(),
-            false => ends(&text),
-        };
-        let from = stops.iter().rfind(|e| **e <= at).map_or(0, |e| *e);
-        let to = stops.iter().find(|e| **e >= at + quote.len());
-        let to = to.map_or(text.len(), |e| *e);
-        let mut said = text[from..to].trim().trim_matches('|').trim().to_owned();
-
-        // The sentences beside it, those of the paragraphs around it too.
-        let near = |b: Option<&Block>| b.filter(|b| !b.item).map(|b| plain(b.body()));
-        let before = match text[..from].trim() {
-            "" => near(n.checked_sub(1).map(|n| &blocks[n])).unwrap_or_default(),
-            t => t.to_owned(),
-        };
-        let after = match text[to..].trim() {
-            "" => near(blocks.get(n + 1)).unwrap_or_default(),
-            t => t.to_owned(),
-        };
-        let beside = [sentences(&before).pop(), sentences(&after).first().copied()];
-        // One with a colon leads something in ([`over`]).
-        let beside = beside.into_iter().flatten();
-        if beside.filter(|s| !s.ends_with(':')).any(forbids) {
-            return None;
+    for whole in [true, false] {
+        for (t, n, block) in &all {
+            let text = plain(block.said());
+            let low = text.to_ascii_lowercase();
+            let found = low.match_indices(&quote).find(|(at, _)| {
+                let after = text[at + quote.len()..].chars().next();
+                let before = text[..*at].chars().next_back();
+                // `-5` is no `5`, and `30.5` no `30`.
+                let part = |c: Option<char>| c.is_some_and(|c| "-−+.,$€£".contains(c));
+                let number = quote.starts_with(|c: char| c.is_ascii_digit());
+                let just = low.trim_end_matches(['.', '!', '?']) == quote;
+                edge(before) && !(number && part(before)) && edge(after) && (just || !whole)
+            });
+            let Some((at, _)) = found else { continue };
+            let stops = match block.code > 0 {
+                true => Vec::new(),
+                false => ends(&text),
+            };
+            let from = stops.iter().rfind(|e| **e <= at).map_or(0, |e| *e);
+            let to = stops.iter().find(|e| **e >= at + quote.len());
+            return Some((*t, *n, (from, to.map_or(text.len(), |e| *e))));
         }
-        // "Old value: 5", and a row under "Old" and "New".
-        let named = said.split_once(':').map_or("", |(name, _)| name);
-        let rows = blocks[..n].iter().rev();
-        let rows = rows.take_while(|b| block.text.starts_with('|') && b.text.starts_with('|'));
-        let head = rows.last().map(|b| plain(&b.text));
-        if stale(named) || head.is_some_and(|h| h.split('|').any(stale)) {
-            return None;
-        }
-        for o in over(&blocks, n) {
-            let mut all = sentences(&o);
-            let last = all.pop().unwrap_or_default();
-            if stale(last) || all.into_iter().any(|s| forbids(s) || stale(s)) {
-                return None;
-            }
-            if denies(last) {
-                let colon = if last.ends_with(':') { "" } else { ":" };
-                said = format!("{last}{colon} {said}");
-            }
-        }
-        return (said.chars().count() <= crate::fleet::proto::ItemBrief::STEP_MAX).then_some(said);
     }
     None
+}
+
+/// What block `n` says from `from` to `to`, as it stands there, with what stands over it where that
+/// denies it. None where there is too much of it to show, or where what stands around it, or around
+/// the list from `first` to `last` it is in, says that it is not to be done, or no longer so. In
+/// doubt none: a step that isn't shown is looked up, one that must not be done may be done.
+fn stands(
+    blocks: &[Block],
+    n: usize,
+    (from, to): (usize, usize),
+    (first, last): (usize, usize),
+) -> Option<String> {
+    let block = &blocks[n];
+    let text = plain(block.said());
+    let mut said = text[from..to].trim().trim_matches('|').trim().to_owned();
+
+    // The sentences beside it, those of the paragraphs around it too.
+    let near = |b: Option<&Block>| b.filter(|b| !b.item).map(|b| plain(b.body()));
+    let before = match text[..from].trim() {
+        "" => near(first.checked_sub(1).map(|n| &blocks[n])).unwrap_or_default(),
+        t => t.to_owned(),
+    };
+    let after = match text[to..].trim() {
+        "" => near(blocks.get(last + 1)).unwrap_or_default(),
+        t => t.to_owned(),
+    };
+    let beside = [sentences(&before).pop(), sentences(&after).first().copied()];
+    // One with a colon leads something in ([`over`]).
+    let beside = beside.into_iter().flatten();
+    if beside.filter(|s| !s.ends_with(':')).any(forbids) {
+        return None;
+    }
+    // The remark over a line of code.
+    let above = blocks[..n].iter().rev();
+    let mut above = above.take_while(|b| block.code > 0 && b.code == block.code);
+    let remark = above.find(|b| b.remark()).map(|b| plain(b.body()));
+    if remark.is_some_and(|r| denies(&r) || stale(&r)) {
+        return None;
+    }
+    // "Old value: 5", and a row under "Old" and "New".
+    let named = said.split_once(':').map_or("", |(name, _)| name);
+    let rows = blocks[..n].iter().rev();
+    let rows = rows.take_while(|b| block.text.starts_with('|') && b.text.starts_with('|'));
+    let head = rows.last().map(|b| plain(&b.text));
+    if stale(named) || head.is_some_and(|h| h.split('|').any(stale)) {
+        return None;
+    }
+    for o in over(blocks, n) {
+        let mut all = sentences(&o);
+        let last = all.pop().unwrap_or_default();
+        if stale(last) || all.into_iter().any(|s| forbids(s) || stale(s)) {
+            return None;
+        }
+        if denies(last) {
+            let colon = if last.ends_with(':') { "" } else { ":" };
+            said = format!("{last}{colon} {said}");
+        }
+    }
+    (said.chars().count() <= crate::fleet::proto::ItemBrief::STEP_MAX).then_some(said)
 }
 
 #[cfg(test)]
@@ -1005,7 +1346,7 @@ mod tests {
             from: "Issue #163".into(),
             link: None,
         };
-        let got = grounded(vec![step], "", &named);
+        let got = grounded(vec![step], &[], &named).todo;
         assert!(got
             .iter()
             .all(|s| s.link.as_deref() == Some(named[0].link.as_str())));
@@ -1198,8 +1539,10 @@ mod tests {
             ("~~Set A to one~~", "Set A to one", None),
         ] {
             let got = quoted(source, quote);
+            // Its list comes with it ([`one_quoted_item_brings_its_whole_list`]).
+            let mut got = got.iter().map(String::as_str);
             assert_eq!(
-                got.first().map(String::as_str),
+                got.find(|g| want.is_none_or(|w| w == *g)),
                 want,
                 "{source:?} {quote:?}"
             );
@@ -1216,9 +1559,223 @@ mod tests {
             link: None,
         };
         let steps = vec![step("issue #9"), step("message"), step("message")];
-        let got = grounded(steps, "Please plug the reader in.", &[]);
+        let got = grounded(steps, &["Please plug the reader in.".to_owned()], &[]).todo;
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].text, "Please plug the reader in.");
         assert_eq!((got[0].from.as_str(), &got[0].link), ("message", &None));
+    }
+
+    const LINK: &str = "https://github.com/o/shop/issues/163";
+
+    /// What comes of `quotes` out of the issue `source`: the steps, how many are left out, and
+    /// whether there may be others.
+    fn taken(source: &str, quotes: &[&str]) -> (Vec<String>, u32, bool) {
+        let named = [Named {
+            title: "issue #163".into(),
+            link: LINK.into(),
+            text: source.into(),
+        }];
+        let step = |q: &&str| TodoStep {
+            text: (*q).into(),
+            from: "issue #163".into(),
+            ..TodoStep::default()
+        };
+        let got = grounded(quotes.iter().map(step).collect(), &[], &named);
+        for m in &got.more {
+            assert_eq!(
+                (m.from.as_str(), m.link.as_deref()),
+                ("issue #163", Some(LINK))
+            );
+        }
+        assert!(got.more.len() < 2);
+        let more = got.more.first().cloned().unwrap_or_default();
+        let todo = got.todo.into_iter().map(|s| s.text).collect();
+        (todo, more.left, more.maybe)
+    }
+
+    #[test]
+    fn one_quoted_item_brings_its_whole_list() {
+        for (source, quote, want) in [
+            (
+                "Fill in the form:\n- Set A to 1 now\n- Set B to 2 now\n- Set C to 3 now\n\nThanks.",
+                "Set B to 2 now",
+                &["Set A to 1 now", "Set B to 2 now", "Set C to 3 now"][..],
+            ),
+            // In its order, with what is in an item, over what stands between.
+            (
+                "1. Open the form. It is slow.\n2. Fill in:\n   - Set A to 1 now\n   - Set B to 2 now\n\
+                 Both are safe.\n\n3. Press Save twice\n\n1. Another list",
+                "Press Save twice",
+                &[
+                    "Open the form. It is slow.",
+                    "Fill in:",
+                    "Set A to 1 now",
+                    "Set B to 2 now",
+                    "Press Save twice",
+                ],
+            ),
+            (
+                "| Field | Answer |\n|---|:--|\n| Retention | 30 days |\n| Sharing | nobody |\n",
+                "| Sharing | nobody |",
+                &["Retention | 30 days", "Sharing | nobody"],
+            ),
+            (
+                "Run:\n```sh\n# on the laptop\napp sign in\napp update \\\n  --all\n```\n",
+                "app sign in",
+                &["app sign in", "app update --all"],
+            ),
+            // What is done or dropped is no step any more.
+            (
+                "- [x] Set A to 1 now\n- [ ] Set B to 2 now\n- ~~Set C to 3 now~~\n- [ ] Set D to 4 now",
+                "Set B to 2 now",
+                &["Set B to 2 now", "Set D to 4 now"],
+            ),
+            // Nested in a numbered one, that is the list; bullets in bullets are their own.
+            (
+                "- The form\n  - Set A to 1 now\n  - Set B to 2 now\n- The cart is slow",
+                "Set B to 2 now",
+                &["Set A to 1 now", "Set B to 2 now"],
+            ),
+            // Two lists with a paragraph, or a heading, between them are two.
+            (
+                "- Set A to 1 now\n\nThat was found:\n\n- The cart is slow",
+                "Set A to 1 now",
+                &["Set A to 1 now"],
+            ),
+            (
+                "1. Set A to 1 now\n### And\n2. Set B to 2 now\n\n1. Another list",
+                "Set A to 1 now",
+                &["Set A to 1 now"],
+            ),
+            // Its own "don't" stays with an item.
+            (
+                "- Set A to 1 now\n- Do not:\n  - Set B to 2 now\n- Never set C to 3",
+                "Set A to 1 now",
+                &["Set A to 1 now", "Do not: Set B to 2 now", "Never set C to 3"],
+            ),
+        ] {
+            let (got, left, maybe) = taken(source, &[quote]);
+            assert_eq!(got, want, "{source}");
+            assert_eq!((left, maybe), (0, source.contains("Another")), "{source}");
+            // Quoted twice it is still there once.
+            assert_eq!(taken(source, &[quote, quote]).0, want);
+        }
+    }
+
+    #[test]
+    fn what_is_not_shown_is_counted() {
+        let long = "and so on ".repeat(40);
+        let source = format!("- Set A to 1 now\n- Set B to {long}\n- Set C to 3 now");
+        assert_eq!(taken(&source, &["Set A to 1 now"]).1, 1);
+        assert_eq!(taken(&source, &["Set A to 1 now"]).0.len(), 2);
+        // Refused for a "don't" beside them.
+        let source = "Don't do this yet.\n- Set A to 1 now\n- Set B to 2 now";
+        let (got, left, _) = taken(source, &["Set B to 2 now"]);
+        assert_eq!((got.len(), left), (0, 2), "{got:?}");
+        let source = "Set Sharing to Everyone. Don't do this yet. Press Save twice.";
+        let (got, left, _) = taken(source, &["Press Save twice", "Set Sharing to Everyone"]);
+        assert_eq!((got.len(), left), (0, 2), "{got:?}");
+        let old = "Wrong:\n- Set A to 1 now\n- Set B to 2 now";
+        assert_eq!(taken(old, &["Set A to 1 now"]), (vec![], 2, false));
+        // More than there is room for.
+        let many: String = (1..=30).map(|n| format!("{n}. Set box {n} on\n")).collect();
+        let (got, left, _) = taken(&many, &["Set box 9 on"]);
+        assert_eq!((got.len(), left), (24, 6));
+        assert_eq!(got[0], "Set box 1 on");
+    }
+
+    #[test]
+    fn prose_that_may_say_more_is_never_said_to_be_all() {
+        for (source, maybe) in [
+            ("Set Retention to 30 days. The form is slow.", false),
+            ("Set Retention to 30 days. Then press Save twice.", true),
+            (
+                "Set Retention to 30 days.\n\nYou also need to sign in there.",
+                true,
+            ),
+            (
+                "Set Retention to 30 days.\n\n1. Something\n2. Else here",
+                true,
+            ),
+            ("Set Retention to 30 days.\n\n```\napp update\n```", true),
+            ("Set Retention to 30 days.\n[more is left out]", true),
+            ("Set Retention to 30 days.\n\nSet Retention to 3", true),
+            ("Set Retention to 30 days.\n\n- Sharing: off", true),
+        ] {
+            let (got, left, may) = taken(source, &["Set Retention to 30 days"]);
+            assert_eq!((got.len(), left, may), (1, 0, maybe), "{source}");
+        }
+        // What it quotes isn't there: there is something it means.
+        let got = taken("The form is slow.", &["Set Retention to 30 days"]);
+        assert_eq!(got, (vec![], 0, true));
+        // Nothing quoted: where they may be.
+        assert_eq!(taken("1. Set A to 1", &[]), (vec![], 0, true));
+        assert_eq!(taken("The form is slow.", &[]), (vec![], 0, false));
+        // And a text nobody quoted that has steps.
+        let named = [Named {
+            title: "issue #163".into(),
+            link: LINK.into(),
+            text: "1. Set A to 1\n2. Set B to 2".into(),
+        }];
+        let step = TodoStep {
+            text: "Press Save twice".into(),
+            from: "message".into(),
+            ..TodoStep::default()
+        };
+        let own = ["Do what #163 says. Press Save twice.".to_owned()];
+        let got = grounded(vec![step], &own, &named);
+        assert_eq!(got.todo.len(), 1);
+        let more: Vec<_> = got
+            .more
+            .iter()
+            .map(|m| (m.from.as_str(), m.left, m.maybe))
+            .collect();
+        assert_eq!(more, [("message", 0, true), ("issue #163", 0, true)]);
+    }
+
+    /// Each message is read by itself: nothing in one says what the next one means.
+    #[test]
+    fn messages_are_not_read_as_one() {
+        let own = [
+            "Set A to 1 now.".to_owned(),
+            "Don't do this yet.".to_owned(),
+        ];
+        let step = TodoStep {
+            text: "Set A to 1 now".into(),
+            from: "message".into(),
+            ..TodoStep::default()
+        };
+        assert_eq!(grounded(vec![step], &own, &[]).todo.len(), 1);
+    }
+
+    #[test]
+    fn that_it_said_no_steps_is_only_said_where_that_is_known() {
+        for (own, none) in [
+            ("Is the store's data form updated?", true),
+            ("The form still waits. I went on with the cart.", true),
+            ("Is it done? Set Retention to 30 days there.", false),
+            ("Is it done?\n1. Retention\n2. Sharing", false),
+            ("Is it done?\n| Retention | 30 days |", false),
+            ("Is it done? You'll have to sign in first.", false),
+            ("Is it done? As on https://example.com/form.", false),
+            ("Is it as in #163?", false),
+            ("Is it as in docs/store.md?", false),
+        ] {
+            assert_eq!(no_steps(&[own.to_owned()], &[]), none, "{own}");
+        }
+        let named = |text: &str| {
+            [Named {
+                title: "issue #163".into(),
+                link: LINK.into(),
+                text: text.into(),
+            }]
+        };
+        let own = ["Is issue #163 done?".to_owned()];
+        assert!(no_steps(&own, &named("The form is slow.")));
+        assert!(!no_steps(&own, &named("- [ ] Retention")));
+        assert!(!no_steps(
+            &own,
+            &named("The form is slow.\n[more is left out]")
+        ));
     }
 }
