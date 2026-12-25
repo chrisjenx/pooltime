@@ -4043,7 +4043,7 @@ whenever the server's target changes, and every hour:
     old version still works), then `brew upgrade chrisjenx/tap/pooltime`, non-interactively. An
     upgrade that takes over 5 minutes is stuck: brew and everything it started is ended. When an
     upgrade fails or was killed and left no working `pooltime` command, the newest version in the
-    Cellar that runs is linked back. The version before stays in the Cellar for that until the next
+    Cellar that runs is linked back, within a minute or so. The version before stays in the Cellar for that until the next
     upgrade. With `HOMEBREW_NO_AUTO_UPDATE` set in the agent's
     environment `brew update` is left out, and the agent reports the version Homebrew still offers.
     Homebrew installs only the tap's newest release: a machine can end up newer than the target,

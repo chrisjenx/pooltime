@@ -208,7 +208,8 @@ jobs:
           chmod 755 "$stage/pooltime"
           mkdir -p dist
           tar -C "$stage" -czf "dist/${asset}" pooltime LICENSE README.md
-          if [ "$TARGET" = aarch64-apple-darwin ]; then
+          # A tag from before the bottle has no such script; its formula goes without.
+          if [ "$TARGET" = aarch64-apple-darwin ] && [ -x packaging/homebrew/make-bottle.sh ]; then
             packaging/homebrew/make-bottle.sh "$VERSION" "dist/${asset}" dist
           fi
           cd dist

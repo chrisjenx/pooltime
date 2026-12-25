@@ -602,8 +602,7 @@ pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
         crate::cli::update::this_install()
     {
         let bin = crate::cli::update::installed_bin(&method, &exe);
-        let limit = super::update::BREW_UPGRADE_TIMEOUT;
-        let stuck = crate::brew::stuck(&crate::brew::ps(), limit);
+        let stuck = crate::brew::stuck(&crate::brew::ps(), crate::brew::STUCK_AFTER);
         lines.extend(check_homebrew(&bin, bin.exists(), &stuck));
     }
     lines
@@ -632,7 +631,7 @@ pub fn check_homebrew(bin: &Path, there: bool, stuck: &[u32]) -> Option<Check> {
 /// The service check: installed and running is fine; installed but stopped is broken; not
 /// installed is worth a look (the agent may run in a terminal on purpose).
 pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Check {
-    use crate::fleet::service::Status;
+    use crate::fleet::service::{Status, Trouble};
     match status {
         Status::NotInstalled => Check::warn(
             "agent service not installed: nothing runs the agent after a restart (pooltime agent service install --headless)",
@@ -644,12 +643,22 @@ pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Chec
         } => Check::ok(format!("agent service running ({kind})")),
         Status::Installed {
             kind,
-            refused: true,
+            trouble: Some(t),
             ..
-        } => Check::fail(format!(
-            "launchd refuses to start the agent service ({kind}): it still expects the binary an \
-             update replaced (EX_CONFIG): pooltime agent restart"
-        )),
+        } => Check::fail(match t {
+            Trouble::Refused => format!(
+                "launchd refuses to start the agent service ({kind}): it still expects the binary \
+                 an update replaced (EX_CONFIG): pooltime agent restart"
+            ),
+            Trouble::Missing(p) => format!(
+                "the agent service ({kind}) can't start: {} is missing (with Homebrew: brew link \
+                 pooltime; else reinstall pooltime)",
+                p.display()
+            ),
+            Trouble::CantStart => format!(
+                "launchd can't start the agent service ({kind}, EX_CONFIG): pooltime agent restart"
+            ),
+        }),
         Status::Installed {
             kind,
             at,
@@ -708,7 +717,7 @@ mod tests {
             kind: "headless launchd daemon",
             at: "/Library/LaunchDaemons/dev.pooltime.fleet-agent.plist".into(),
             running,
-            refused: false,
+            trouble: None,
         };
         assert_eq!(check_service(&installed(Some(true)), log).mark, Mark::Ok);
         let refused = check_service(
@@ -716,7 +725,7 @@ mod tests {
                 kind: "login-session launchd agent",
                 at: "/x.plist".into(),
                 running: Some(false),
-                refused: true,
+                trouble: Some(crate::fleet::service::Trouble::Refused),
             },
             log,
         );

@@ -36,6 +36,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use tokio::sync::Notify;
 
+use crate::brew::Relinked;
 use crate::cli::update::{installed_bin, latest_release_tag, this_install, Method, FORMULA};
 use crate::fleet::proto::{
     ActivityKind, FleetUpdate, MachineUpdate, SessionInfo, SessionState, SessionStatus,
@@ -77,7 +78,9 @@ const BREW_UPDATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The download, before anything installed changes.
 const BREW_FETCH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A prebuilt binary installs in seconds; past this brew is stuck and is ended ([`crate::brew`]).
-pub const BREW_UPGRADE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const BREW_UPGRADE_TIMEOUT: Duration = crate::brew::STUCK_AFTER;
+/// How often [`keep_command`] looks.
+const COMMAND_EVERY: Duration = Duration::from_secs(60);
 /// `pooltime update --service-only`, which waits for the pool supervisor's verdict.
 pub const POOL_MOVE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The last attempt, beside `agent.toml`.
@@ -434,9 +437,9 @@ pub trait UpdateSys: Send + Sync {
     /// `brew upgrade chrisjenx/tap/pooltime`, keeping the version it replaces. Older ones than
     /// `current` go first.
     async fn brew_upgrade(&self, brew: &Path, current: &Version) -> anyhow::Result<()>;
-    /// Link the newest version that runs back when Homebrew left `bin` missing or (unless
-    /// `only_missing`) broken ([`crate::brew::relink`]); which one, if it did.
-    async fn relink(&self, bin: &Path, only_missing: bool) -> anyhow::Result<Option<Version>>;
+    /// Link the newest version that runs back when Homebrew left `bin` missing or broken
+    /// ([`crate::brew::relink`]).
+    async fn relink(&self, bin: &Path) -> anyhow::Result<Relinked>;
     /// Download `version`, check it against the release's signed `SHA256SUMS` and install it in
     /// `dir`.
     async fn install_release(&self, dir: &Path, version: &Version) -> anyhow::Result<()>;
@@ -484,16 +487,6 @@ pub async fn check(
     }
     let bin = installed_bin(&ctx.method, &ctx.exe);
     let homebrew = matches!(ctx.method, Method::Homebrew { .. });
-    // An upgrade that was killed (this agent with it, or by hand) left no command behind.
-    if homebrew {
-        match sys.relink(&bin, true).await {
-            Ok(Some(v)) => {
-                tracing::warn!("{} was gone; pooltime {v} is linked back", bin.display())
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("{} is gone: {e:#}", bin.display()),
-        }
-    }
     // Decided once: a long install doesn't make the restart wait for turns again.
     let hurried = shared.hurried();
     // No answer from the server yet: nothing to go by.
@@ -592,7 +585,11 @@ pub async fn check(
                     "running `brew fetch` (up to {} min)",
                     BREW_FETCH_TIMEOUT.as_secs() / 60
                 ));
-                sys.brew_fetch(brew).await?;
+                // Only to have it early: `brew upgrade` downloads what is missing, and is allowed
+                // some things `brew fetch` isn't (a tap Homebrew wasn't told to trust).
+                if let Err(e) = sys.brew_fetch(brew).await {
+                    tracing::warn!("pooltime update: {e:#}; going on to `brew upgrade`");
+                }
                 step(format!(
                     "running `brew upgrade` (up to {} min)",
                     BREW_UPGRADE_TIMEOUT.as_secs() / 60
@@ -633,9 +630,15 @@ pub async fn check(
         Ok(v) => v,
         Err(mut why) => {
             if homebrew {
-                match sys.relink(&bin, false).await {
-                    Ok(Some(v)) => why.push_str(&format!("; pooltime {v} was linked back")),
-                    Ok(None) => {}
+                match sys.relink(&bin).await {
+                    Ok(Relinked::To(v)) => {
+                        why.push_str(&format!("; pooltime {v} was linked back"));
+                    }
+                    Ok(Relinked::Fine) => {}
+                    // [`keep_command`] sees to it once that is done.
+                    Ok(Relinked::Busy) => {
+                        why.push_str("; the `pooltime` command is gone while another brew runs");
+                    }
                     Err(e) => why.push_str(&format!("; the `pooltime` command is gone: {e:#}")),
                 }
             }
@@ -756,6 +759,41 @@ fn after_restart(prev: Option<MachineUpdate>, current: &Version) -> Option<Machi
         s.target = None;
     }
     Some(s)
+}
+
+/// Keep a Homebrew install's `pooltime` command there, whether or not this agent updates itself:
+/// an upgrade that was killed, or one run by hand that got stuck, leaves none, and nothing else
+/// puts it back.
+pub async fn keep_command(state_dir: PathBuf) {
+    let Ok((exe, method @ Method::Homebrew { .. })) = this_install() else {
+        return std::future::pending().await;
+    };
+    let bin = installed_bin(&method, &exe);
+    let dir = bin.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let mut said = String::new();
+    loop {
+        tokio::time::sleep(COMMAND_EVERY).await;
+        if bin.exists() {
+            said.clear();
+            continue;
+        }
+        // An update under way links its own.
+        let Ok(Some(_lock)) = crate::release::try_lock(&dir, &state_dir) else {
+            continue;
+        };
+        let b = bin.clone();
+        let now = match tokio::task::spawn_blocking(move || crate::brew::relink_now(&b)).await {
+            Ok(Ok(Relinked::To(v))) => format!("pooltime {v} is linked back"),
+            Ok(Ok(Relinked::Busy)) => "a brew is at work; looking again in a minute".into(),
+            Ok(Ok(Relinked::Fine)) => continue,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(e) => e.to_string(),
+        };
+        if now != said {
+            tracing::warn!("{} was gone: {now}", bin.display());
+            said = now;
+        }
+    }
 }
 
 /// Check now and then forever.
@@ -1017,22 +1055,21 @@ impl UpdateSys for RealSys {
     }
 
     async fn brew_upgrade(&self, brew: &Path, current: &Version) -> anyhow::Result<()> {
-        if let Some(prefix) = crate::brew::prefix_of(brew) {
-            crate::brew::prune(&prefix, current);
-        }
-        crate::brew::run(
+        let prefix = crate::brew::prefix_of(brew).context("brew has no prefix")?;
+        crate::brew::prune(&prefix, current);
+        let undo = crate::brew::Undo::new(&prefix, current);
+        let r = crate::brew::run(
             brew,
             &["upgrade", FORMULA],
             crate::brew::KEEP_OLD,
             BREW_UPGRADE_TIMEOUT,
         )
-        .await
+        .await;
+        undo.done();
+        r
     }
 
-    async fn relink(&self, bin: &Path, only_missing: bool) -> anyhow::Result<Option<Version>> {
-        if only_missing && bin.exists() {
-            return Ok(None);
-        }
+    async fn relink(&self, bin: &Path) -> anyhow::Result<Relinked> {
         let bin = bin.to_path_buf();
         tokio::task::spawn_blocking(move || crate::brew::relink_now(&bin)).await?
     }
@@ -1381,7 +1418,8 @@ mod tests {
         }
         async fn brew_fetch(&self, _: &Path) -> anyhow::Result<()> {
             self.call("brew fetch");
-            Ok(())
+            // `brew upgrade` is tried all the same.
+            anyhow::bail!("Refusing to load formula")
         }
         async fn brew_upgrade(&self, _: &Path, _: &Version) -> anyhow::Result<()> {
             self.call("brew upgrade");
@@ -1390,12 +1428,9 @@ mod tests {
             }
             Ok(())
         }
-        async fn relink(&self, _: &Path, only_missing: bool) -> anyhow::Result<Option<Version>> {
-            if only_missing {
-                return Ok(None);
-            }
+        async fn relink(&self, _: &Path) -> anyhow::Result<Relinked> {
             self.call("relink");
-            Ok(self.relinks.clone())
+            Ok(self.relinks.clone().map_or(Relinked::Busy, Relinked::To))
         }
         async fn install_release(&self, dir: &Path, version: &Version) -> anyhow::Result<()> {
             self.call(format!("install {} {version}", dir.display()));
@@ -1519,6 +1554,8 @@ mod tests {
         };
         let s = run(&sys, &ctx(brew(), "1.19.0"), &told("1.20.0")).await;
         assert!(s.detail.unwrap().ends_with("was linked back"));
+        let s = run(&Fake::default(), &ctx(brew(), "1.19.0"), &told("1.20.0")).await;
+        assert!(s.detail.unwrap().ends_with("while another brew runs"));
     }
 
     #[tokio::test]
