@@ -55,6 +55,9 @@ impl Look {
     /// Whether it may be the `what` a judge says to look at. An issue or a pull request only
     /// where that names it, or one of its sort.
     pub fn may_be(&self, what: &str) -> bool {
+        if self.named_in(what) {
+            return true;
+        }
         if let Some(n) = Numbered::at(&self.target) {
             let said = words(what);
             let sort = if self.target.contains("/pull/") {
@@ -67,6 +70,29 @@ impl Look {
                 .any(|w| sort.contains(&w.as_str()) || *w == n.n.to_string());
         }
         Wants::of(what).fits(&self.label, &self.target)
+    }
+
+    /// Whether `what` has its file name, its address or its id: a name no other thing has by chance.
+    fn named_in(&self, what: &str) -> bool {
+        let what = what.to_lowercase();
+        [self.label.as_str(), name_of(&self.target), &self.target]
+            .iter()
+            .map(|n| n.to_lowercase())
+            .filter(|n| n.len() > 3 && !n.contains(' ') && n.contains(['.', '-', '/']))
+            .any(|n| {
+                what.match_indices(&n).any(|(at, _)| {
+                    let word = char::is_alphanumeric;
+                    !what[..at].ends_with(word) && !what[at + n.len()..].starts_with(word)
+                })
+            })
+    }
+
+    /// An issue of a tracker that nothing gives the address of: only named.
+    fn unaddressed(id: String) -> Look {
+        Look {
+            wont: Some(NO_ADDRESS.into()),
+            ..Look::new(id.clone(), id)
+        }
     }
 
     pub fn new(label: String, target: String) -> Look {
@@ -902,6 +928,91 @@ pub fn numbers(text: &str, repo: &str, known: &[u64], looks: &mut Vec<Look>) {
     }
 }
 
+/// Why an issue of a tracker does not open ([`Look::wont`]).
+pub const NO_ADDRESS: &str = "no address";
+
+/// Names of standards and the like that look like a tracker's.
+const NO_TRACKER: &[&str] = &[
+    "AES", "ANSI", "ARM", "BASE", "COVID", "CVE", "CWE", "EC", "EN", "FIPS", "GMT", "GPT", "HTTP",
+    "IEC", "IEEE", "IPV", "ISO", "MD", "MP", "PEP", "RFC", "RSA", "SHA", "TLS", "UCS", "USB",
+    "UTC", "UTF",
+];
+
+/// The ids of a tracker's issues that `text` names ("ABC-1710"), each once. None in an address or
+/// a path, nor one that goes on ("ABC-1710-fix").
+fn tracker_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices('-') {
+        let key = text[..at].bytes().rev();
+        let key = key.take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        let start = at - key.count();
+        let digits = text[at + 1..].bytes().take_while(u8::is_ascii_digit);
+        let end = at + 1 + digits.count();
+        let (key, rest) = (&text[start..at], &text[end..]);
+        let part = |c: char| c.is_alphanumeric() || "-_/\\@#=&%+.~".contains(c);
+        let more = {
+            let mut after = rest.chars();
+            let (one, two) = (after.next(), after.next());
+            // A stop ends it, "ABC-1.5" goes on.
+            one.is_some_and(|c| match c {
+                '.' => two.is_some_and(char::is_alphanumeric),
+                c => c.is_alphanumeric() || "-_@=".contains(c),
+            })
+        };
+        let id = &text[start..end];
+        let fine = (2..=10).contains(&key.len())
+            && key.starts_with(|c: char| c.is_ascii_uppercase())
+            && (1..=6).contains(&(end - at - 1))
+            && !text[at + 1..].starts_with('0')
+            && !text[..start].ends_with(part)
+            && !more
+            && !NO_TRACKER.contains(&key);
+        if fine && !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
+}
+
+/// Whether the web address `target` is the page of the issue `id`. A branch of that name on a code
+/// host is none.
+fn is_page_of(target: &str, id: &str) -> bool {
+    let host = host_of(target).map(|h| h.split('/').next().unwrap_or_default());
+    let fine = target.starts_with("https://")
+        && host.is_some_and(|h| !["github.com", "gitlab.com", "bitbucket.org"].contains(&h));
+    let parts = target.split(['/', '?', '#', '=', '&']).skip(3);
+    fine && parts.into_iter().any(|p| p.eq_ignore_ascii_case(id))
+}
+
+/// Add the issues of a tracker that `text` names and `looks` doesn't have: with the address that the
+/// session gave of them, in `looks` or `shown`; `all`: also those without one, by their names.
+pub fn trackers(text: &str, shown: &[Shown], all: bool, looks: &mut Vec<Look>) {
+    let ids = tracker_ids(text).into_iter();
+    let has =
+        |l: &Look, id: &String| is_page_of(&l.target, id) || tracker_ids(&l.label).contains(id);
+    let new: Vec<String> = ids
+        .filter(|id| !looks.iter().any(|l| has(l, id)))
+        .take(MAX_NUMBERS)
+        .collect();
+    for id in new {
+        let said = |s: &&Shown| ["message", "dialog"].contains(&s.from.as_str());
+        let page = shown
+            .iter()
+            .filter(said)
+            .rfind(|s| is_page_of(&s.target, &id));
+        match page {
+            Some(s) => looks.push(Look::new(id, s.target.clone())),
+            None if all => looks.push(Look::unaddressed(id)),
+            None => {}
+        }
+    }
+}
+
+/// Whether one of `looks` opens and may be meant, though nothing says so.
+pub fn maybe(looks: &[Look]) -> bool {
+    looks.iter().any(|l| l.maybe && l.wont.is_none())
+}
+
 /// Whether one of `looks` may be the `what` a judge says to look at, and opens as far as anyone
 /// looked.
 pub fn shows(looks: &[Look], what: &str) -> bool {
@@ -1020,6 +1131,8 @@ pub struct Meant<'a> {
     pub what: &'a str,
     /// All the question says.
     pub question: &'a str,
+    /// How many of its own looks stand in the question itself, not only in its message.
+    pub inside: usize,
     /// A judge says so; else only its words read as if ([`speaks_of`]).
     pub judged: bool,
 }
@@ -1072,7 +1185,8 @@ fn of_kind(s: &Shown, kinds: &[String]) -> bool {
 /// something is `meant` and none of them is that, what came before it: linked to in a message,
 /// else made. `at`: when the question was put. Nothing is better than the wrong thing: what came
 /// before is taken only where it shares a telling word with the question, or where the question
-/// says its kind and it is the last of that kind; and it is a `maybe` where only that much fits.
+/// says its kind and it is the last of that kind; and it is a `maybe` where only that much fits. What
+/// the question or its message links to is one too, where nothing is what a judge names.
 pub fn find(
     asking: Vec<Look>,
     shown: &[Shown],
@@ -1090,7 +1204,8 @@ pub fn find(
         return own;
     };
     let wants = Wants::of(meant.what);
-    let opens = |l: &Look| l.wont.is_none() && wants.fits(&l.label, &l.target);
+    let fits = |l: &Look| wants.fits(&l.label, &l.target) || l.named_in(meant.what);
+    let opens = |l: &Look| l.wont.is_none() && fits(l);
     if own.iter().any(opens) {
         // What is meant first.
         own.sort_by_key(|l| !l.may_be(meant.what));
@@ -1196,10 +1311,21 @@ pub fn find(
     let gone = || {
         named(false)
             .or_else(|| last_of_kind(false))
-            .filter(|_| own.is_empty())
+            .filter(|_| own.iter().all(|l| l.wont.as_deref() == Some(NO_ADDRESS)))
     };
     let mut found = found.or_else(gone).unwrap_or_default();
     found.retain(|f| !own.iter().any(|o| o.target == f.target));
+    let sure = found.iter().any(|l| !l.maybe);
+    if meant.judged && !sure {
+        own.iter_mut().for_each(|l| l.maybe = l.wont.is_none());
+        // What the question itself links to is nearer than a weak match from before.
+        let rest = own.split_off(meant.inside.min(own.len()));
+        let (first, dead): (Vec<_>, Vec<_>) = own.into_iter().partition(|l| l.maybe);
+        found.splice(0..0, first);
+        own = rest;
+        own.sort_by_key(|l| !l.maybe);
+        own.extend(dead);
+    }
     found.extend(own);
     found.truncate(MAX_LOOKS);
     found
@@ -1614,6 +1740,7 @@ mod tests {
         Some(Meant {
             what,
             question,
+            inside: 0,
             judged: true,
         })
     }
@@ -1652,6 +1779,101 @@ mod tests {
             mine
         );
         assert_eq!(find(own.clone(), &all, at, None), own);
+    }
+
+    /// What a judge names isn't there by that name, but there are links: each may be it.
+    #[test]
+    fn links_that_nothing_matches_are_maybes() {
+        let at = Some(60 * MIN);
+        let own = || looks("[log](/w/log.md) https://example.com/x", "/w");
+        let maybes = |all: &[Look]| all.iter().map(|l| l.maybe).collect::<Vec<_>>();
+        let got = find(own(), &[], at, judged("the eight mocks", ""));
+        assert_eq!(targets(&got), ["/w/log.md", "https://example.com/x"]);
+        assert_eq!(maybes(&got), [true, true]);
+        assert!(maybe(&got) && owes(&got, "the eight mocks", false));
+        // One that is gone may not be it, and comes last.
+        let mut gone = shown("log", "/w/log.md", 60 * MIN, "message");
+        gone.wont = Some("gone".into());
+        let got = find(own(), &[gone], at, judged("the eight mocks", ""));
+        assert_eq!(targets(&got), ["https://example.com/x", "/w/log.md"]);
+        assert_eq!(maybes(&got), [true, false]);
+        // Only the words of the question say so: nothing was looked for in vain.
+        let words = judged("the eight mocks", "").map(|m| Meant { judged: false, ..m });
+        assert_eq!(find(own(), &[], at, words), own());
+        // What the question itself links to comes before a weak match, a sure one before that.
+        let weak = [shown("The cart", "/w/cart.png", 50 * MIN, "message")];
+        for (inside, want) in [
+            (1, ["/w/log.md", "/w/cart.png", "https://example.com/x"]),
+            (0, ["/w/cart.png", "/w/log.md", "https://example.com/x"]),
+        ] {
+            let meant = judged("the eight mocks", "").map(|m| Meant { inside, ..m });
+            let got = find(own(), &weak, at, meant);
+            assert_eq!(targets(&got), want);
+            assert_eq!(maybes(&got), [true; 3]);
+        }
+        let meant = judged("the cart mock", "Is the cart mock fine?");
+        let got = find(own(), &weak, at, meant.map(|m| Meant { inside: 1, ..m }));
+        assert_eq!(targets(&got)[0], "/w/cart.png");
+        assert_eq!(maybes(&got), [false; 3]);
+        // It is called by its name.
+        let got = find(own(), &[], at, judged("the mocks in log.md", ""));
+        assert_eq!(maybes(&got), [false; 2]);
+        assert!(shows(&got, "the mocks in log.md"));
+    }
+
+    #[test]
+    fn a_trackers_issues_are_links_only_with_their_address() {
+        for (text, want) in [
+            ("Sign off ABC-1710 (and AB2-7)?", &["ABC-1710", "AB2-7"][..]),
+            ("ABC-1710: fine? `ABC-9`, ABC-1710.", &["ABC-1710", "ABC-9"]),
+            ("**ABC-1**\u{2019}s mocks, ABC-3/ABC-4", &["ABC-1", "ABC-3"]),
+            ("UTF-8, SHA-256, ISO-8601, A-1, abc-12, ABC-012", &[]),
+            (
+                "ABC-12-fix ABC-1.5 x/ABC-12 ABC-12x XABCDEFGHIJ-1 ABC-1234567 -",
+                &[],
+            ),
+            ("https://t.example/issue/ABC-5 caf\u{e9}-1 \u{c9}ABC-1", &[]),
+        ] {
+            assert_eq!(tracker_ids(text), want, "{text}");
+        }
+        let page = "https://t.example/w/issue/ABC-1710/the-form";
+        let said = [
+            shown("t.example", page, 5, "message"),
+            shown("x", "https://t.example/w/issue/ABC-17", 6, "message"),
+            shown("made", "https://t.example/browse/ABC-2", 7, "made"),
+            shown(
+                "branch",
+                "https://github.com/o/shop/tree/ABC-3",
+                8,
+                "message",
+            ),
+            shown("plain", "http://t.example/browse/ABC-4", 9, "message"),
+        ];
+        let text = "Is ABC-1710 fine, and ABC-2, ABC-3, ABC-4?";
+        let mut got = Vec::new();
+        trackers(text, &said, false, &mut got);
+        assert_eq!(got, [Look::new("ABC-1710".into(), page.into())]);
+        // By their names where there is something to look at.
+        let mut got = Vec::new();
+        trackers(text, &said, true, &mut got);
+        let wont: Vec<_> = got.iter().map(|l| (&*l.label, l.wont.as_deref())).collect();
+        let none = Some(NO_ADDRESS);
+        let want = [
+            ("ABC-1710", None),
+            ("ABC-2", none),
+            ("ABC-3", none),
+            ("ABC-4", none),
+        ];
+        assert_eq!(wont, want);
+        assert!(got[1].may_be("the mocks in ABC-2") && !shows(&got[1..], "ABC-2"));
+        assert!(!maybe(&got));
+        // One that is linked to is there already.
+        let mut got = looks(
+            &format!("[the form]({page}) [ABC-2](https://t.example/x)"),
+            "/w",
+        );
+        trackers("ABC-1710 ABC-2", &said, true, &mut got);
+        assert_eq!(got.len(), 2);
     }
 
     #[test]
@@ -1825,6 +2047,7 @@ mod tests {
         let ask = |question: &str, all: &[Shown], at: u64| {
             let what = speaks_of(question);
             let meant = what.as_deref().map(|what| Meant {
+                inside: 0,
                 what,
                 question,
                 judged: false,

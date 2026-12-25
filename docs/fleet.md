@@ -2627,12 +2627,15 @@ there before anything was read:
 
 - `asked_at`: when the session wrote the message that asks (Unix ms). Left out when its machine does
   not say (an older agent); `created_at` is when it was listed.
-- `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog and the message
-  link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`),
+- `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog (each question, its
+  options, their descriptions and previews) and the message link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`),
   any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then the
   issues and pull requests that the question, the brief, the answers and the message name: `owner/repo#12`,
   and `#12` where the text calls it an issue or a pull request, or the session worked with that number
-  itself, and names no other project beside it ("infra #36" is nobody's). A label that looks like a file on
+  itself, and names no other project beside it ("infra #36" is nobody's). An issue of another tracker
+  that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens where the session's messages or dialogs gave the `https://`
+  address of that very issue. Else it is only named, with `wont: "no address"`, and only where the judge says to
+  look at something first. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
   after the session's folder, and one in its home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens. Kept as the other text is, so not for a profile without `store_text`
@@ -2645,7 +2648,9 @@ there before anything was read:
   links of the last message within the hour that has any of the kind the question names; else files that the
   session's tools wrote or sent. Nothing else is taken: no link is better than another one. `maybe: true`
   says that the match is weak: only the kind fits and the question doesn't name it, one word of several
-  fits, it is more than an hour old, or there are fewer than the question counts. Such a one has `at`, when
+  fits, it is more than an hour old, or there are fewer than the question counts. Where nothing sure is found, what the
+  question and its message link to is a `maybe` too, whatever it is called; the `ask` for the `link` is then offered,
+  not suggested. What was found in an earlier message a one has `at`, when
   it was written (Unix ms), and `from: "made"` for a file: one that `Write` or `Edit` wrote or a command's
   output names (`-o`, `>`, the target of `cp` and `mv`) and that is newer than that command, never one that
   was only read. A folder a message names stands for its `index.html`, or for the files in it. The judge
@@ -3247,11 +3252,12 @@ session's machine first and then comes [as the links in a session do](#files-fro
 says `opening…`, then `opened 15:01`, or under it why one did not: `couldn't open "The page on a phone": the
 file is gone` (or too big, a folder, not shared, or the machine is offline). What was linked to in an earlier
 message says so (`from 14:08`), and so does a file that was only made (`made 14:08`). Where the match is weak
-the row reads `Maybe` in place of `Look first`. What else the message links to comes after `also`. Something
+the row reads `Maybe` in place of `Look first`, and so it does where nothing is called what you are to look at but
+the question or its message has links: `Maybe      the log · ABC-1710 (no address)`, with asking for the link as `Or`. What else the message links to comes after `also`. Something
 that is gone is no link, and says `(gone)`; one in a folder that macOS guards says `(not checked)`. A session
 on this machine opens the kinds that are only shown: never a script, a program or a file without an ending. The
 closed row says `look first · 3 to see`. Where the session gave nothing to
-open, the row says `I found no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
+open that may be it, the row says `I found no link`, and `tab` asks it for one. `→` has all of the message that asks, with its
 links.
 
 **To do.** Where a question wants you to do something outside the session, or asks whether you did, the steps
