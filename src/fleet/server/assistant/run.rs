@@ -2053,7 +2053,12 @@ pub(crate) fn looks_of(
             move |x: &&pooltime_plugin::Shown| x.from == from && when.is_some() && x.at == when;
         peek.shown.iter().filter(of).map(looks::plain)
     };
-    own.extend(there("dialog", opened.flatten()));
+    let add = |to: &mut Vec<Look>, mut found: Vec<Look>| {
+        looks::as_found(to, &found, cwd);
+        looks::not_gone(&mut found, to, cwd);
+        to.extend(found);
+    };
+    add(&mut own, there("dialog", opened.flatten()).collect());
     looks::once(&mut own);
     let before = said_before(peek, cwd, at);
     let shown = if peek.shown.is_empty() {
@@ -2062,7 +2067,7 @@ pub(crate) fn looks_of(
         &peek.shown
     };
     let mut linked = looks::looks(text, cwd);
-    linked.extend(there("message", at));
+    add(&mut linked, there("message", at).collect());
     // Issues of a tracker: named without an address only where there is something to look at.
     let ids = match asks {
         [] => near_question(text).to_owned(),
@@ -9621,6 +9626,75 @@ mod tests {
         };
         let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
         assert_eq!(looks, [look("the log", "/w/log.md")]);
+    }
+
+    /// A path in the words of a session at work in a worktree is one look, where its agent found
+    /// it, and gone where that says so.
+    #[test]
+    fn a_path_from_a_worktree_is_one_look() {
+        const REL: &str = "docs/badge/first.svg";
+        let tree = format!("/w/.claude/worktrees/badges/{REL}");
+        let root = format!("/w/{REL}");
+        let hub = format!("https://github.com/o/shop/blob/main/{REL}");
+        let mut s = done("s1", "o/shop");
+        s.cwd = "/w".into();
+        let s = crate::fleet::proto::FleetSession {
+            machine: "m1".into(),
+            info: s,
+            offline_since: None,
+            placement: None,
+        };
+        let shown = |target: &str, from: &str, wont: Option<&str>| pooltime_plugin::Shown {
+            label: "first.svg".into(),
+            target: target.into(),
+            from: from.into(),
+            at: Some(if from == "dialog" { 80 } else { 77 }),
+            wont: wont.map(str::to_owned),
+            ..Default::default()
+        };
+        let text = format!("Drawn: [first.svg]({REL}).");
+        let ask = format!("Do you sign off [first.svg]({REL})?");
+        for (found, wont) in [
+            (&tree, None),
+            (&tree, Some("gone")),
+            (&root, None),
+            (&hub, None),
+        ] {
+            for in_dialog in [false, true] {
+                let mut p = the_peek(&[if in_dialog { "Drawn." } else { &text }]);
+                (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+                let from = if in_dialog { "dialog" } else { "message" };
+                p.shown = vec![shown(found, from, wont)];
+                if in_dialog {
+                    p.question = Some(pooltime_plugin::OpenQuestion {
+                        at: Some(80),
+                        questions: vec![asks(&ask, "Badge", &["Approve", "Reject"])],
+                        ..Default::default()
+                    });
+                }
+                let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+                let got: Vec<_> = (looks.iter())
+                    .map(|l| (l.target.as_str(), l.wont.as_deref()))
+                    .collect();
+                assert_eq!(got, [(found.as_str(), wont)], "{from}");
+            }
+        }
+        // Both are given: both are there. And a folder it went into on the way says nothing of a
+        // file that isn't there.
+        let mut p = the_peek(&[&format!("[one](/w/{REL}) and [two]({tree})")]);
+        (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+        p.shown = vec![shown(&root, "message", None), shown(&tree, "message", None)];
+        assert_eq!(looks_of(&s, &p, StallKind::Question, None).0.len(), 2);
+        let mut p = the_peek(&[&text]);
+        (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+        p.shown = vec![shown(
+            "/w/docs/docs/badge/first.svg",
+            "message",
+            Some("gone"),
+        )];
+        let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+        assert_eq!(looks.len(), 1);
+        assert_eq!(looks[0].target, root);
     }
 
     /// All that a dialog says is read for what there is to look at: each question, its options and

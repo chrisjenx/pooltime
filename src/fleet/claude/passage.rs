@@ -236,7 +236,7 @@ impl Text {
             if all.into_iter().any(forbids) {
                 return None;
             }
-            if denies(last) {
+            if denies(last) && !tells_to_do(last) {
                 said = format!("{}: {said}", last.trim_end_matches([':', '.']));
             }
         }
@@ -569,7 +569,9 @@ fn places(
         why,
         ..TodoAlso::default()
     };
-    if missed.contains(&0) {
+    // One that the owner has the steps of before them already is no other place.
+    let read = (said.iter().zip(shown)).any(|(s, l)| s.when == When::Asks && !l.is_empty());
+    if missed.contains(&0) && !read {
         let asks = said.first().map(|_| its(&Said::default(), Vec::new()));
         out.extend(asks.map(|a| (Some(Near::Asks), a)));
     }
@@ -1229,6 +1231,15 @@ fn find(quote: &str, texts: &[Text], from: Option<usize>) -> Vec<Hit> {
     let just = out.iter().any(|h| h.just);
     out.retain(|h| h.just || !just);
     out
+}
+
+/// Whether the line `text` over some steps tells to do them, and only then how not to ("Run these in
+/// your own terminal, not in a container:"). In doubt, no.
+fn tells_to_do(text: &str) -> bool {
+    let parts = text.split([',', ';', '(', '\u{2013}', '\u{2014}']);
+    let mut parts = parts.map(str::trim).filter(|p| !p.is_empty()).peekable();
+    let does = parts.peek().is_some_and(|p| instructs(p) && !denies(p));
+    does && !parts.any(|p| opens_with_no(&words(p).join(" ")))
 }
 
 /// Whether `text` says that something is not so, or not to be done.
