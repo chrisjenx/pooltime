@@ -15,6 +15,9 @@
 # A formula from before Intel Macs were dropped (an on_macos block with on_arm and on_intel) gets
 # its on_macos block replaced with the template's shape: the Apple silicon url and sha256, and
 # `depends_on arch: :arm64`.
+#
+# The macOS bottle (make-bottle.sh) goes in a `bottle do` block after the license when the release
+# has one; a release without one gets a formula without the block.
 set -eu
 
 die() {
@@ -49,10 +52,20 @@ for target in aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-lin
     printf '%s %s\n' "$target" "$sum" >>"$tmp/sums"
 done
 
+# The bottle block of the release before goes (its root_url is a release URL too), with the blank
+# line above it; this release's own is added at the end.
+awk '
+    $0 == "  bottle do" { skip = 1; held = 0; next }
+    skip { if ($0 == "  end") skip = 0; next }
+    held { print ""; held = 0 }
+    $0 == "" { held = 1; next }
+    { print }
+' "$formula" >"$tmp/unbottled.rb"
+
 # Drop the Intel Mac build from an older formula: its on_macos block (two-space indent, as
 # `brew style` keeps it) becomes the Apple silicon url and sha256 (filled below) and the arm64
 # requirement. A formula already in that shape passes through unchanged.
-if grep -q 'x86_64-apple-darwin\.tar\.gz"' "$formula"; then
+if grep -q 'x86_64-apple-darwin\.tar\.gz"' "$tmp/unbottled.rb"; then
     awk '
         $0 == "  on_macos do" {
             print
@@ -67,11 +80,11 @@ if grep -q 'x86_64-apple-darwin\.tar\.gz"' "$formula"; then
         skip && $0 == "  end" { skip = 0 }
         !skip { print }
         END { if (!replaced) exit 1 }
-    ' "$formula" >"$tmp/migrated.rb" || die "$formula names an Intel Mac build but has no '  on_macos do' block to replace"
+    ' "$tmp/unbottled.rb" >"$tmp/migrated.rb" || die "$formula names an Intel Mac build but has no '  on_macos do' block to replace"
     grep -q 'x86_64-apple-darwin' "$tmp/migrated.rb" && die "could not drop the Intel Mac build from $formula"
     src="$tmp/migrated.rb"
 else
-    src="$formula"
+    src="$tmp/unbottled.rb"
 fi
 
 # Rewrite every release URL (the formula's version comes from them), then the sha256 that follows each URL
@@ -110,5 +123,19 @@ awk -v version="$version" -v sums="$tmp/sums" '
     }
 ' "$src" >"$tmp/pooltime.rb" || die "could not update $formula"
 
-cp "$tmp/pooltime.rb" "$formula"
+tag=arm64_sonoma
+bottle=$(awk -v a="pooltime-${version}.${tag}.bottle.tar.gz" '$2 == a || $2 == "*" a { print $1 }' "$tmp/SHA256SUMS")
+if [ -n "$bottle" ]; then
+    printf '%s' "$bottle" | grep -Eq '^[0-9a-f]{64}$' || die "bad sha256 for the bottle in SHA256SUMS"
+fi
+awk -v root="https://github.com/chrisjenx/pooltime/releases/download/v${version}" -v tag="$tag" -v sum="$bottle" '
+    { print }
+    /^  license / && sum != "" {
+        printf "\n  bottle do\n    root_url \"%s\"\n    sha256 cellar: :any_skip_relocation, %s: \"%s\"\n  end\n", root, tag, sum
+        done = 1
+    }
+    END { if (sum != "" && !done) exit 1 }
+' "$tmp/pooltime.rb" >"$tmp/bottled.rb" || die "$formula has no license line to put the bottle after"
+
+cp "$tmp/bottled.rb" "$formula"
 printf 'update-formula: %s now installs pooltime %s\n' "$formula" "$version"

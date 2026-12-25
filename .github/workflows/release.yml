@@ -208,13 +208,18 @@ jobs:
           chmod 755 "$stage/pooltime"
           mkdir -p dist
           tar -C "$stage" -czf "dist/${asset}" pooltime LICENSE README.md
-          cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$asset" > "${asset}.sha256"
-          else
-            shasum -a 256 "$asset" > "${asset}.sha256"
+          if [ "$TARGET" = aarch64-apple-darwin ]; then
+            packaging/homebrew/make-bottle.sh "$VERSION" "dist/${asset}" dist
           fi
-          cat "${asset}.sha256"
+          cd dist
+          for f in *.tar.gz; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$f" > "${f}.sha256"
+            else
+              shasum -a 256 "$f" > "${f}.sha256"
+            fi
+            cat "${f}.sha256"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

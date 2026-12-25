@@ -95,13 +95,13 @@ the command. Until moved, an agent updates in place as before.
 
 ### Homebrew
 
-- Each release ships a bottle per platform, `cellar: :any_skip_relocation`, and the tap's formula
-  names them. The formula keeps its `install` for anything a bottle doesn't cover.
+- Each release ships a macOS bottle, `cellar: :any_skip_relocation`, and the tap's formula names it.
+  The formula keeps its `install` for Linux and older macOS (the hang is a launchd lookup).
 - The agent runs `brew fetch` first, then `brew upgrade` with cleanup off, limited to 5 minutes.
 - At the limit it ends the whole process tree, collected before the first signal: `TERM`, then `KILL`.
 - After any failure: if the command is gone or doesn't run, it is linked to the newest version in
   the Cellar that runs. The links are written directly, since `brew` may be what is stuck.
-- The old keg is removed after the trial has passed.
+- One older keg stays to go back to, and is removed at the next upgrade.
 
 ### One machine first
 

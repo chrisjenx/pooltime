@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 
@@ -570,42 +571,139 @@ pub fn uninstall(
     Ok((had, pending))
 }
 
-/// Restart an installed service onto whatever binary its definition names (`launchctl
-/// kickstart -k`, `systemctl --user restart`), and wait up to 15 seconds for it to run again.
-/// `Ok(false)`: none is installed. A headless macOS daemon needs root to restart, so this only
-/// says how.
+/// How long a booted-out service may take to go: launchd kills it after its `ExitTimeOut` (20
+/// seconds unless the plist says otherwise).
+const GONE_WITHIN: Duration = Duration::from_secs(40);
+/// How long `launchctl bootstrap` is tried again: it is refused while the old job is torn down,
+/// and until it works nothing runs at all.
+const BOOTSTRAP_WITHIN: Duration = Duration::from_secs(60);
+/// How long the service may take to run again.
+const BACK_WITHIN: Duration = Duration::from_secs(15);
+
+/// `launchctl` with these arguments: whether it succeeded, and what it printed (stderr when it
+/// failed).
+type Launchctl<'a> = &'a mut dyn FnMut(&[&str]) -> anyhow::Result<(bool, String)>;
+
+/// Boot the job `label` out of `domain`, wait for it to go, load `plist` and wait for it to run.
+///
+/// Not `kickstart -k`: launchd can hold a loaded job to the exact binary it was loaded with, and
+/// once an update changed that file it refuses each start (`EX_CONFIG`, "needs LWCR update").
+/// Loading the job again makes it look at the binary anew.
+fn reload(
+    label: &str,
+    domain: &str,
+    plist: &str,
+    launchctl: Launchctl<'_>,
+    pause: &mut dyn FnMut(Duration),
+) -> anyhow::Result<()> {
+    let target = format!("{domain}/{label}");
+    let step = Duration::from_secs(1);
+    let tries = |d: Duration| d.as_secs() / step.as_secs();
+    // Fails when it isn't loaded, which is fine.
+    launchctl(&["bootout", &target])?;
+    for _ in 0..tries(GONE_WITHIN) {
+        if !launchctl(&["print", &target])?.0 {
+            break;
+        }
+        pause(step);
+    }
+    let mut said = String::new();
+    let mut loaded = false;
+    for n in 0..tries(BOOTSTRAP_WITHIN) {
+        if n > 0 {
+            pause(step);
+        }
+        let (ok, out) = launchctl(&["bootstrap", domain, plist])?;
+        if ok {
+            loaded = true;
+            break;
+        }
+        said = out;
+    }
+    if !loaded {
+        bail!(
+            "launchd doesn't load it again ({}); try: launchctl bootstrap {domain} {plist}",
+            said.trim()
+        );
+    }
+    let mut last = String::new();
+    for _ in 0..tries(BACK_WITHIN) {
+        pause(step);
+        last = launchctl(&["print", &target])?.1;
+        if launchd_running(&last) {
+            return Ok(());
+        }
+    }
+    bail!(
+        "it did not come back within {} seconds{}; check its log",
+        BACK_WITHIN.as_secs(),
+        if launchd_refuses(&last) {
+            " (launchd refuses its binary)"
+        } else {
+            ""
+        }
+    )
+}
+
+/// Restart an installed service onto whatever binary its definition names ([`reload`],
+/// `systemctl --user restart`), and wait for it to run again. `Ok(false)`: none is installed. A
+/// headless macOS daemon needs root to restart, so this only says how.
+///
+/// Not from a process that ends with the service: see [`detached`].
 pub fn restart(job: &Job, paths: &Paths) -> anyhow::Result<bool> {
-    let Status::Installed { kind, .. } = status(job, paths)? else {
+    let Status::Installed { kind, at, .. } = status(job, paths)? else {
         return Ok(false);
     };
     let env = Env::from_process(paths)?;
-    let out = if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
+        let label = job.label();
         if daemon_path(job).exists() {
-            let target = format!("system/{}", job.label());
+            let plist = at.to_string_lossy().into_owned();
+            let lines: Vec<String> = [
+                vec!["bootout".to_owned(), format!("system/{label}")],
+                vec!["bootstrap".into(), "system".into(), plist],
+            ]
+            .into_iter()
+            .map(|mut s| {
+                s.insert(0, "launchctl".into());
+                sudo_line(&s)
+            })
+            .collect();
             bail!(
                 "it is a headless launchd daemon, which only root can restart: {}",
-                sudo_line(&["launchctl".into(), "kickstart".into(), "-k".into(), target])
+                lines.join("; sleep 3; ")
             );
         }
-        run(
-            "launchctl",
-            &[
-                "kickstart",
-                "-k",
-                &format!("gui/{}/{}", env.uid, job.label()),
-            ],
-        )?
-    } else {
-        run("systemctl", &["--user", "restart", &job.unit()])?
-    };
+        reload(
+            &label,
+            &format!("gui/{}", env.uid),
+            &at.to_string_lossy(),
+            &mut |args| {
+                let o = run("launchctl", args)?;
+                let text = if o.status.success() {
+                    o.stdout
+                } else {
+                    o.stderr
+                };
+                Ok((
+                    o.status.success(),
+                    String::from_utf8_lossy(&text).into_owned(),
+                ))
+            },
+            &mut std::thread::sleep,
+        )
+        .with_context(|| format!("restarting the {kind}"))?;
+        return Ok(true);
+    }
+    let out = run("systemctl", &["--user", "restart", &job.unit()])?;
     if !out.status.success() {
         bail!(
             "restarting the {kind} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    for _ in 0..15 {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+    for _ in 0..BACK_WITHIN.as_secs() {
+        std::thread::sleep(Duration::from_secs(1));
         if let Status::Installed {
             running: Some(true) | None,
             ..
@@ -615,6 +713,41 @@ pub fn restart(job: &Job, paths: &Paths) -> anyhow::Result<bool> {
         }
     }
     bail!("the {kind} did not come back within 15 seconds; check its log")
+}
+
+/// The binary the services run, for a process that has to outlive this one.
+pub fn own_bin(paths: &Paths) -> anyhow::Result<PathBuf> {
+    let bin = Env::from_process(paths)?.bin;
+    let stable = stable_bin(&bin);
+    Ok(if stable.exists() { stable } else { bin })
+}
+
+/// Run `bin ARGS` in a session of its own, writing to `log`, and wait for it. A shell opened with
+/// `pooltime ssh` ends with the agent; a restart asked for in one must not end halfway, with the
+/// service booted out. Returns whether it succeeded, and what it wrote.
+pub fn detached(bin: &Path, args: &[&str], log: &Path) -> anyhow::Result<(bool, String)> {
+    use std::os::unix::process::CommandExt;
+    if let Some(dir) = log.parent() {
+        crate::fsutil::create_private_dir(dir)?;
+    }
+    let out = std::fs::File::create(log).with_context(|| format!("create {}", log.display()))?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
+    // SAFETY: setsid only, between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("run {}", bin.display()))?;
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    Ok((status.success(), text))
 }
 
 /// Whether a service is installed, and running, as `agent doctor` reports it.
@@ -628,12 +761,24 @@ pub enum Status {
         at: PathBuf,
         /// `None`: couldn't ask launchd or systemd.
         running: Option<bool>,
+        /// launchd won't start it: it holds the job to a binary an update has replaced.
+        refused: bool,
     },
 }
 
 /// Whether `launchctl print` output says the job runs now.
 pub fn launchd_running(print: &str) -> bool {
     print.lines().any(|l| l.trim() == "state = running")
+}
+
+/// Whether `launchctl print` output says launchd refuses to start the job's binary: it is stopped,
+/// and the job "needs LWCR update" or ended with `EX_CONFIG`.
+pub fn launchd_refuses(print: &str) -> bool {
+    !launchd_running(print)
+        && print.lines().map(str::trim).any(|l| {
+            (l.starts_with("properties = ") && l.contains("needs LWCR update"))
+                || l == "last exit code = 78: EX_CONFIG"
+        })
 }
 
 /// The service's [`Status`], from its definition and launchd or systemd.
@@ -657,10 +802,15 @@ pub fn status(job: &Job, paths: &Paths) -> anyhow::Result<Status> {
         } else {
             return Ok(Status::NotInstalled);
         };
-        let running = run("launchctl", &["print", &target])
+        let print = run("launchctl", &["print", &target])
             .ok()
-            .map(|o| o.status.success() && launchd_running(&String::from_utf8_lossy(&o.stdout)));
-        return Ok(Status::Installed { kind, at, running });
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        return Ok(Status::Installed {
+            kind,
+            at,
+            running: print.as_deref().map(launchd_running),
+            refused: print.as_deref().is_some_and(launchd_refuses),
+        });
     }
     if !path.exists() {
         return Ok(Status::NotInstalled);
@@ -672,6 +822,7 @@ pub fn status(job: &Job, paths: &Paths) -> anyhow::Result<Status> {
         kind: "systemd user unit",
         at: path,
         running,
+        refused: false,
     })
 }
 
@@ -693,6 +844,93 @@ mod tests {
             e.contains("sudo rm -f /Library/LaunchDaemons/dev.pooltime.fleet-agent.plist"),
             "{e}"
         );
+    }
+
+    /// A launchd whose job is still there for `leaving` looks, refuses `refusals` loads, and then
+    /// prints `after`.
+    fn fake_reload(leaving: u32, refusals: u32, after: &str) -> (anyhow::Result<()>, Vec<String>) {
+        let (mut leaving, mut refusals, mut loaded) = (leaving, refusals, false);
+        let mut calls = Vec::new();
+        let r = reload(
+            "l",
+            "gui/501",
+            "/p.plist",
+            &mut |a| {
+                calls.push(a.join(" "));
+                Ok(match a[0] {
+                    "print" if loaded => (true, after.to_owned()),
+                    "print" => {
+                        let there = leaving > 0;
+                        leaving = leaving.saturating_sub(1);
+                        (there, "\tstate = running\n".into())
+                    }
+                    "bootstrap" if refusals > 0 => {
+                        refusals -= 1;
+                        (false, "Bootstrap failed: 5: Input/output error".into())
+                    }
+                    "bootstrap" => {
+                        loaded = true;
+                        (true, String::new())
+                    }
+                    _ => (true, String::new()),
+                })
+            },
+            &mut |_| {},
+        );
+        (r, calls)
+    }
+
+    #[test]
+    fn a_restart_loads_the_job_again() {
+        let running = "\tstate = running\n";
+        let (r, calls) = fake_reload(1, 1, running);
+        r.unwrap();
+        assert_eq!(
+            calls,
+            [
+                "bootout gui/501/l",
+                "print gui/501/l",
+                "print gui/501/l",
+                "bootstrap gui/501 /p.plist",
+                "bootstrap gui/501 /p.plist",
+                "print gui/501/l"
+            ]
+        );
+        // One that never seems to go is loaded all the same: nothing may stay booted out.
+        assert!(fake_reload(1000, 0, running).0.is_ok());
+        let e = fake_reload(0, 1000, "").0.unwrap_err().to_string();
+        assert!(e.contains("launchctl bootstrap gui/501 /p.plist"), "{e}");
+        let e = fake_reload(0, 0, REFUSED).0.unwrap_err().to_string();
+        assert!(e.contains("launchd refuses its binary"), "{e}");
+    }
+
+    #[test]
+    fn a_detached_command_says_how_it_went() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("logs/restart.log");
+        let sh = Path::new("/bin/sh");
+        let (ok, out) = detached(sh, &["-c", "echo hi; echo no >&2; exit 3"], &log).unwrap();
+        assert!(!ok);
+        assert_eq!(out, "hi\nno\n");
+        assert!(detached(sh, &["-c", "true"], &log).unwrap().0);
+    }
+
+    /// As the laptop's agent printed it on 2026-12-25.
+    const REFUSED: &str = "gui/501/l = {\n\tstate = spawn scheduled\n\truns = 137\n\tlast exit code = 78: EX_CONFIG\n\tproperties = keepalive | runatload | inferred program | needs LWCR update | managed LWCR | has LWCR\n}\n";
+
+    #[test]
+    fn a_job_launchd_refuses_is_told_from_one_that_stopped() {
+        assert!(launchd_refuses(REFUSED));
+        assert!(launchd_refuses(
+            "\tstate = waiting\n\tlast exit code = 78: EX_CONFIG\n"
+        ));
+        assert!(!launchd_refuses(
+            "\tstate = waiting\n\tlast exit code = 1\n"
+        ));
+        // It runs: what happened before doesn't matter.
+        assert!(!launchd_refuses(
+            &REFUSED.replace("spawn scheduled", "running")
+        ));
     }
 
     #[test]
