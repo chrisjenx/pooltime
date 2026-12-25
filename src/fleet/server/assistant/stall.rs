@@ -157,6 +157,10 @@ pub fn confirm(s: &FleetSession, peek: &Peek) -> Option<StallKind> {
         if peek.question.is_none() && tool_running {
             return Some(StallKind::Permission);
         }
+        let needs = s.info.needs.as_deref().unwrap_or_default();
+        if open_dialog(peek).is_some_and(|q| waits_on(needs, q)) {
+            return Some(StallKind::Question);
+        }
         return suspect(s);
     }
     match s.info.state {
@@ -220,7 +224,7 @@ pub fn takes_a_message(s: &FleetSession, peek: &Peek, stall: StallKind) -> bool 
         && !tool_running
         && !is_permission(Some(needs))
         // How Claude Code puts an open dialog.
-        && !needs.trim_start().starts_with("answer:")
+        && !is_dialog(needs)
 }
 
 /// [`takes_a_message`], with an open dialog named as why not.
@@ -238,7 +242,7 @@ pub fn askable(s: &FleetSession, peek: &Peek, stall: StallKind) -> Askable {
         || (waits && running)
         || peek.question.is_some()
         || is_permission(Some(needs))
-        || needs.trim_start().starts_with("answer:");
+        || is_dialog(needs);
     Askable::No(dialog.then_some(Refusal::Dialog))
 }
 
@@ -669,7 +673,7 @@ pub fn renamed(s: &FleetSession, peek: &Peek) -> Vec<(String, String)> {
 /// Whether what a session `needs`, by Claude Code's word, is an answer to an open dialog or
 /// permission prompt.
 pub fn prompts(needs: &str) -> bool {
-    is_permission(Some(needs)) || needs.trim_start().starts_with("answer:")
+    is_permission(Some(needs)) || is_dialog(needs)
 }
 
 /// A tool that still runs while the session waits: one that waits for approval.
@@ -1015,9 +1019,31 @@ fn activity_kind(s: &FleetSession) -> Option<ActivityKind> {
     s.info.activity.as_ref().map(|a| a.kind)
 }
 
+/// How Claude Code puts an open `AskUserQuestion` dialog in what a session `needs`: the question
+/// and its options follow.
+fn is_dialog(needs: &str) -> bool {
+    needs.trim_start().starts_with("answer:")
+}
+
+/// Whether what the session `needs` is an answer to its open dialog `q`, and not to a prompt of
+/// another call.
+fn waits_on(needs: &str, q: &OpenQuestion) -> bool {
+    let said = words(needs);
+    let asks = |q: &pooltime_plugin::Question| {
+        let asked = words(&q.question);
+        !asked.trim().is_empty() && said.contains(asked.trim())
+    };
+    needs.trim().is_empty() || is_dialog(needs) || q.questions.iter().any(asks)
+}
+
 /// Wide on purpose: a permission prompt taken for a question could be answered by the assistant.
+/// Never a dialog, whatever its question and options say.
 fn is_permission(needs: Option<&str>) -> bool {
-    let Some(needs) = needs else { return false };
+    needs.is_some_and(|n| !is_dialog(n) && speaks_of_approval(n))
+}
+
+/// Whether what a session `needs` is to have something approved or allowed.
+pub fn speaks_of_approval(needs: &str) -> bool {
     let needs = words(needs);
     has_cue(&needs, PERMISSION_CUES) || starts_with_cue(&needs, PERMISSION_LEADS)
 }
@@ -1299,6 +1325,54 @@ mod tests {
     fn blocked_on_approval_is_permission() {
         assert_eq!(
             suspect(&sess(Blocked, Some("approve Bash: rm -rf build"))),
+            Some(StallKind::Permission)
+        );
+    }
+
+    /// Told apart by the tool: only `AskUserQuestion` opens a dialog, whatever its options say.
+    #[test]
+    fn a_dialog_is_no_permission_prompt() {
+        let ask = "Do the new badges look right?";
+        let mut open = peek(&["Here they are."]);
+        open.tools = vec![tool(ToolStatus::Running)];
+        open.question = Some(OpenQuestion {
+            tool_use_id: "t".into(),
+            questions: vec![pooltime_plugin::Question {
+                question: ask.into(),
+                header: None,
+                multi_select: false,
+                options: Vec::new(),
+            }],
+            ..OpenQuestion::default()
+        });
+        let dialog = "answer: Do the new badges look right? (Approve \u{b7} Reject)";
+        let approve = "Approve the new badges?";
+        assert_eq!(
+            suspect(&sess(Blocked, Some(dialog))),
+            Some(StallKind::Question)
+        );
+        for needs in [None, Some(dialog)] {
+            let s = sess(Blocked, needs);
+            assert_eq!(confirm(&s, &open), Some(StallKind::Question), "{needs:?}");
+            assert_eq!(
+                askable(&s, &open, StallKind::Question),
+                Askable::No(Some(Refusal::Dialog))
+            );
+        }
+        // By its own words alone, too.
+        let mut own = open.clone();
+        own.question.as_mut().unwrap().questions[0].question = approve.into();
+        let s = sess(Blocked, Some(approve));
+        assert_eq!(confirm(&s, &own), Some(StallKind::Question));
+        assert!(prompts(dialog) && prompts(approve));
+        // Another call of the same turn waits for approval.
+        let s = sess(Blocked, Some("approve Bash: rm -rf build"));
+        assert_eq!(confirm(&s, &open), Some(StallKind::Permission));
+        // Its dialog's words with no dialog there are a prompt's.
+        let mut none = open.clone();
+        none.question = None;
+        assert_eq!(
+            confirm(&sess(Blocked, Some(approve)), &none),
             Some(StallKind::Permission)
         );
     }
