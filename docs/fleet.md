@@ -3171,7 +3171,7 @@ shows the whole sentence, row or line of code that has the quote word for word, 
 "not" in it, in what leads it in or in a heading over it. In doubt it shows nothing: one with "Don't do this yet"
 beside it, under "Wrong", "Old values" or "Before this change", or in a hidden comment is dropped. A step that isn't quoted so is dropped, and so is one that is ticked
 off or struck out. For a profile without `store_text` nothing it names is read: only the message counts.
-A quoted item of a list brings the whole list, a row its table and a line of code its piece of code, in
+A quoted item of a list, or the words that lead one in, brings the whole list, a row its table and a line of code its piece of code, in
 their order and each with the same checks. Under them the row says what is not there, with a link to it:
 `2 more not shown: issue #163` for steps that a check refused or that are too long or too many, and `maybe more:
 docs/ops/shop.md` where a text has something else that may be a step, which code can't tell from a remark. The

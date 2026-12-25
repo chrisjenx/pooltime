@@ -382,7 +382,7 @@ pub fn no_steps(own: &[String], named: &[Named]) -> bool {
         !t.contains("https://") && numbers.all(|n| has(&n)) && docs.all(|p| !doc(&p) || has(&p))
     };
     let mut texts = own.iter().chain(named.iter().map(|n| &n.text));
-    own.iter().all(read) && !texts.any(|t| may_say_more(t, &blocks(&without_hidden(t)), &[]))
+    own.iter().all(read) && !texts.any(|t| may_say_more(t, &blocks(&without_hidden(t)), &[], false))
 }
 
 /// A text the judge was given, and what came of the steps it gave from it.
@@ -428,6 +428,7 @@ pub fn grounded(steps: Vec<TodoStep>, own: &[String], named: &[Named]) -> Steps 
         ));
     }
     let mut out = Steps::default();
+    let any = !steps.is_empty();
     // What was shown, counted or done, as its text says it.
     let mut seen: Vec<String> = Vec::new();
     for s in steps {
@@ -441,13 +442,23 @@ pub fn grounded(steps: Vec<TodoStep>, own: &[String], named: &[Named]) -> Steps 
         };
         source.used.push(t);
         let blocks = &source.texts[t].1;
-        let mut parts: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
-        parts.extend(group(blocks, n).into_iter().map(|n| (n, None)));
+        // The items to show, each with the part of it that is meant (all of a list's), and with the
+        // first and the last of what it is one of.
+        let whole = |list: Vec<usize>| {
+            let ends = list.first().copied().zip(list.last().copied());
+            list.into_iter().map(move |n| (n, None, ends))
+        };
+        let mut parts: Vec<_> = whole(group(blocks, n)).collect();
         if !parts.iter().any(|p| p.0 == n) {
-            parts = vec![(n, Some(at))];
+            parts = vec![(n, Some(at), Some((n, n)))];
+            // "Set these:" means what it leads in.
+            let next = (n + 1..blocks.len()).find(|i| !blocks[*i].text.is_empty());
+            let led = blocks[n].leads() && at.1 == plain(blocks[n].said()).len();
+            let next = next.filter(|_| led).map(|i| group(blocks, i));
+            parts.extend(whole(next.unwrap_or_default()));
         }
-        let ends = (parts[0].0, parts[parts.len() - 1].0);
-        for (n, at) in parts {
+        for (n, at, ends) in parts {
+            let ends = ends.unwrap_or((n, n));
             let block = &blocks[n];
             let raw = plain(block.said());
             let (from, to) = at.unwrap_or((0, raw.len()));
@@ -479,7 +490,9 @@ pub fn grounded(steps: Vec<TodoStep>, own: &[String], named: &[Named]) -> Steps 
         // Of what it said, the messages it quoted from and the one that asks.
         let of = |n: usize| k > 0 || n == 0 || s.used.contains(&n);
         let mut texts = s.texts.iter().enumerate().filter(|(n, _)| of(*n));
-        let maybe = s.maybe || texts.any(|(_, (t, b))| may_say_more(t, b, &seen));
+        // One that no step is from while others are: a change is told in orders too ("Add the field").
+        let strict = any && s.used.is_empty() && k > 0;
+        let maybe = s.maybe || texts.any(|(_, (t, b))| may_say_more(t, b, &seen, strict));
         if s.left > 0 || maybe {
             out.more.push(TodoMore {
                 from: s.from.to_owned(),
@@ -493,8 +506,9 @@ pub fn grounded(steps: Vec<TodoStep>, own: &[String], named: &[Named]) -> Steps 
 }
 
 /// Whether `text`, which is `blocks`, has more that may be a step than what is `seen` of it. Rather
-/// once too often: code can't tell an instruction from a remark in every case.
-fn may_say_more(text: &str, blocks: &[Block], seen: &[String]) -> bool {
+/// once too often: code can't tell an instruction from a remark in every case. `strict`: only what is
+/// laid out as steps, or says that it is for the reader.
+fn may_say_more(text: &str, blocks: &[Block], seen: &[String], strict: bool) -> bool {
     let known = |t: &str| {
         let t = t.trim().to_lowercase();
         // "Set A to 1" isn't in "Set A to 10".
@@ -517,16 +531,25 @@ fn may_say_more(text: &str, blocks: &[Block], seen: &[String]) -> bool {
         }
         let listed = b.code > 0 || b.number().is_some() || row || b.open();
         // "Retention: 30 days" is an answer to fill in.
-        let value = b.listed() && said.contains(": ") && said.split(' ').count() <= 10;
-        // "Fill in the form:" only leads what follows in; "Sign in, then set:" is a step too.
+        let value = said.split_once(": ").filter(|(name, value)| {
+            let short = name.split(' ').count() <= 4 && value.split(' ').count() <= 8;
+            short && b.listed() && !value.ends_with(['.', '!', '?'])
+        });
+        // "In the form, set:" only leads what follows in; "Sign in, then set:" is a step too.
         let led = |s: &str| {
-            let also = [" and ", " then ", ","].iter().any(|w| s.contains(w));
             let mut next = blocks[n + 1..].iter();
             let next = next.find(|b| !b.text.is_empty() && !b.remark());
+            let parts: Vec<&str> = s.split([',', ';']).collect();
+            let first = parts[..parts.len() - 1].iter().any(|p| instructs(p));
+            let also = first || [" and ", " then "].iter().any(|w| s.contains(w));
             s.ends_with(':') && !also && next.is_some_and(|b| known(&plain(b.said())))
         };
+        let does = |s: &str| match strict {
+            true => for_you(s),
+            false => for_you(s) || instructs(s),
+        };
         let mut all = sentences(&said).into_iter();
-        listed || value || all.any(|s| !known(s) && !led(s) && instructs(s))
+        listed || value.is_some() || all.any(|s| !known(s) && !led(s) && does(s))
     };
     let cut = text.ends_with("[more is left out]") || text.ends_with('\u{2026}');
     cut || blocks.iter().enumerate().any(reads)
@@ -547,7 +570,39 @@ fn instructs(text: &str) -> bool {
         " after afterwards again also and finally first just last lastly next now once \
         or please second so that then third ";
     // "Pull request #12", "Update: it is done", "Check 3 passed".
-    const NOUN: &str = " are has is passed question questions request requests was ";
+    const NOUN: &str = " are has is of passed question questions request requests was ";
+    let is = |all: &str, w: &str| all.contains(&format!(" {w} "));
+    let opens = |part: &str| {
+        // "Post-quantum" is no "post".
+        let first = part
+            .split_whitespace()
+            .find(|w| !is(FIRST, &w.to_lowercase()));
+        let words = words(part);
+        let mut rest = words.iter().skip_while(|w| is(FIRST, w));
+        !first.is_some_and(|w| w.contains('-'))
+            && rest.next().is_some_and(|w| is(DO, w))
+            && !rest.next().is_some_and(|w| is(NOUN, w))
+    };
+    // "Tell me when it is done" is an answer to give here.
+    let here = |part: &str| {
+        let words = words(part);
+        let mut rest = words.iter().skip_while(|w| is(FIRST, w));
+        rest.next().is_some_and(|w| w == "tell") && rest.next().is_some_and(|w| w == "me")
+    };
+    // "On the phone: open Settings", "When it asks, press Allow".
+    let parts = text.split([':', ',', ';']);
+    // "I'll mark it ready, merge it": the writer goes on.
+    let own = |p: &&str| {
+        words(p)
+            .iter()
+            .any(|w| w == "i'll" || w == "i" || w == "we'll" || w == "we")
+    };
+    let mut parts = parts.take_while(|p| !own(p));
+    parts.any(|p| opens(p) && !here(p))
+}
+
+/// Whether `text` says that something is its reader's to do.
+fn for_you(text: &str) -> bool {
     const YOU: &[&str] = &[
         "you need",
         "you'll need",
@@ -568,15 +623,8 @@ fn instructs(text: &str) -> bool {
         "your turn",
         "yours to",
     ];
-    let is = |all: &str, w: &str| all.contains(&format!(" {w} "));
-    let opens = |part: &str| {
-        let words = words(part);
-        let mut rest = words.iter().skip_while(|w| is(FIRST, w));
-        rest.next().is_some_and(|w| is(DO, w)) && !rest.next().is_some_and(|w| is(NOUN, w))
-    };
     let said = format!(" {} ", words(text).join(" "));
-    // "On the phone: open Settings", "When it asks, press Allow".
-    YOU.iter().any(|y| is(&said, y)) || text.split([':', ',', ';']).any(opens)
+    YOU.iter().any(|y| said.contains(&format!(" {y} ")))
 }
 
 /// `text` on one line, without markdown's marks and links' addresses.
@@ -706,7 +754,7 @@ fn forbids(text: &str) -> bool {
 }
 
 fn words(text: &str) -> Vec<String> {
-    let low = text.to_lowercase();
+    let low = text.to_lowercase().replace('\u{2019}', "'");
     low.split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
         .map(str::to_owned)
@@ -1624,6 +1672,12 @@ mod tests {
                 "app sign in",
                 &["app sign in", "app update --all"],
             ),
+            // What leads a list in brings it.
+            (
+                "On the mini, run:\n\n1. app sign in\n2. app update\n\nTell me when it is done.",
+                "On the mini, run",
+                &["On the mini, run:", "app sign in", "app update"],
+            ),
             // What is done or dropped is no step any more.
             (
                 "- [x] Set A to 1 now\n- [ ] Set B to 2 now\n- ~~Set C to 3 now~~\n- [ ] Set D to 4 now",
@@ -1701,6 +1755,27 @@ mod tests {
             ("Set Retention to 30 days.\n[more is left out]", true),
             ("Set Retention to 30 days.\n\nSet Retention to 3", true),
             ("Set Retention to 30 days.\n\n- Sharing: off", true),
+            (
+                "Set Retention to 30 days. Once it is, I\u{2019}ll mark it ready, merge it, and cut it.",
+                false,
+            ),
+            ("Set Retention to 30 days. Post-quantum signatures are in.", false),
+            ("Set Retention to 30 days. When it asks, press Allow.", true),
+            // An answer to give here, a remark, and what only leads something in.
+            ("Set Retention to 30 days. Tell me when it's done.", false),
+            (
+                "Set Retention to 30 days. The row is there, clear of the other ones.",
+                false,
+            ),
+            ("In the form, set this:\n\nSet Retention to 30 days.", false),
+            (
+                "Set Retention to 30 days.\n\n- Signatures: now two (above).",
+                false,
+            ),
+            (
+                "Set Retention to 30 days. Tell the shop when it's done.",
+                true,
+            ),
         ] {
             let (got, left, may) = taken(source, &["Set Retention to 30 days"]);
             assert_eq!((got.len(), left, may), (1, 0, maybe), "{source}");
@@ -1711,6 +1786,24 @@ mod tests {
         // Nothing quoted: where they may be.
         assert_eq!(taken("1. Set A to 1", &[]), (vec![], 0, true));
         assert_eq!(taken("The form is slow.", &[]), (vec![], 0, false));
+        // A change is told as an order: in a text nobody quoted that says nothing.
+        let said = |text: &str| {
+            let named = [Named {
+                title: "issue #163".into(),
+                link: LINK.into(),
+                text: text.into(),
+            }];
+            let step = TodoStep {
+                text: "Press Save twice".into(),
+                from: "message".into(),
+                ..TodoStep::default()
+            };
+            let own = ["#163 is open. Press Save twice.".to_owned()];
+            grounded(vec![step], &own, &named).more.len()
+        };
+        assert_eq!(said("Add the field.\n\nMake the row wider."), 0);
+        assert_eq!(said("- [ ] Add the field"), 1);
+        assert_eq!(said("You need to add the field."), 1);
         // And a text nobody quoted that has steps.
         let named = [Named {
             title: "issue #163".into(),
