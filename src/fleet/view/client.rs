@@ -689,12 +689,19 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
-    /// Dismiss the flag a session shows ([`crate::fleet::proto::SessionInfo::needs_you`]).
-    pub async fn dismiss_flag(&self, session_id: &str) -> anyhow::Result<(String, CommandResult)> {
+    /// Dismiss the flag of a session that began at `since`, if it still shows that one
+    /// ([`crate::fleet::proto::SessionInfo::needs_you`]).
+    pub async fn dismiss_flag(
+        &self,
+        session_id: &str,
+        since: Option<u64>,
+    ) -> anyhow::Result<(String, CommandResult)> {
         let path = format!("/sessions/{session_id}/needs-you");
-        let o = self
-            .command(&path, Some(json!({ "dismiss": true })))
-            .await?;
+        let mut body = json!({ "dismiss": true });
+        if let Some(since) = since {
+            body["since"] = json!(since);
+        }
+        let o = self.command(&path, Some(body)).await?;
         Ok((o.machine, o.result))
     }
 

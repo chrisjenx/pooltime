@@ -1123,6 +1123,8 @@ struct AutomatedRequest {
 #[derive(Deserialize)]
 struct NeedsYouRequest {
     dismiss: bool,
+    /// The `since` of the flag it is for; the one that shows without it.
+    since: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1212,7 +1214,8 @@ fn tag_session(
 }
 
 /// `POST /fleet/v1/sessions/{id}/needs-you`: the owner dismisses the flag a session shows. The
-/// server's own; nothing goes to the session's machine, which may be offline.
+/// server's own; nothing goes to the session's machine, which may be offline. With `since`, only
+/// the flag that began then: fine, and nothing done, when another shows or none.
 fn dismiss_flag(
     state: &FleetState,
     session_id: &str,
@@ -1229,7 +1232,8 @@ fn dismiss_flag(
     let row = state.registry().listed(session_id, Instant::now());
     let row =
         row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no machine has that session"))?;
-    state.dismiss_flag(&row.info.session_id).map_err(|e| {
+    let done = state.dismiss_flag(&row.info.session_id, req.since);
+    done.map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("that couldn't be saved: {e:#}"),

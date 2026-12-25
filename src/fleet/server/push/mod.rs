@@ -5043,7 +5043,7 @@ mod tests {
         assert_eq!(state.snapshot().offline_sessions.len(), 1);
         a_tick().await;
         assert_eq!(bodies(&fake).len(), 1, "it stays while the flag stands");
-        state.dismiss_flag("s0").unwrap();
+        state.dismiss_flag("s0", None).unwrap();
         told(&fake, 2).await;
         assert_eq!(bodies(&fake)[1], "clear");
     }

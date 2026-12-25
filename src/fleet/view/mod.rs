@@ -984,8 +984,9 @@ fn send_answer(
         }),
         Action::DismissFlag(s) => {
             let id = s.info.session_id.clone();
+            let since = s.info.needs_you.as_ref().map(|f| f.since);
             spawn_change(rt, &tx, s, "dismiss", None, async move {
-                c.dismiss_flag(&id).await
+                c.dismiss_flag(&id, since).await
             })
         }
         _ => return None,

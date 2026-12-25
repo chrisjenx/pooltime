@@ -198,14 +198,18 @@ impl FleetState {
 
     /// The owner dismisses the flag `session_id` shows now: the agent's, or else the shell's,
     /// which doesn't come back for that shell. One behind it shows next. The session's machine
-    /// may be offline.
-    pub fn dismiss_flag(&self, session_id: &str) -> anyhow::Result<()> {
+    /// may be offline. `since`: when the flag it is for began; nothing changes unless that one
+    /// shows.
+    pub fn dismiss_flag(&self, session_id: &str, since: Option<u64>) -> anyhow::Result<()> {
         let store = self.needs_you();
         let row = self
             .registry()
             .listed(session_id, std::time::Instant::now());
-        let shell = row
-            .and_then(|s| s.info.needs_you)
+        let flag = row.and_then(|s| s.info.needs_you);
+        if since.is_some() && flag.as_ref().map(|f| f.since) != since {
+            return Ok(());
+        }
+        let shell = flag
             .filter(|f| f.source == FlagSource::Shell)
             .and_then(|f| f.shell_id);
         let Some(shell) = shell else {
@@ -376,8 +380,8 @@ mod tests {
         let st = open(d.path());
         let seen = *st.changed.borrow();
         st.settle_flag("s1").unwrap();
-        st.dismiss_flag("s1").unwrap();
-        st.dismiss_flag("gone").unwrap();
+        st.dismiss_flag("s1", None).unwrap();
+        st.dismiss_flag("gone", None).unwrap();
         assert_eq!(*st.changed.borrow(), seen);
         // Settling is the agent's word on its own flag, not on a shell's.
         report(&st, &["b1"]);
@@ -391,7 +395,7 @@ mod tests {
         let st = open(d.path());
         report(&st, &["b1"]);
         let seen = *st.changed.borrow();
-        st.dismiss_flag("s1").unwrap();
+        st.dismiss_flag("s1", None).unwrap();
         assert_eq!(listed(&st), None);
         assert_eq!(*st.changed.borrow(), seen + 1);
         report(&st, &["b1"]);
@@ -406,9 +410,9 @@ mod tests {
         let st = open(d.path());
         report(&st, &["b1"]);
         st.raise_flag("s1", "Add the key", false).unwrap();
-        st.dismiss_flag("s1").unwrap();
+        st.dismiss_flag("s1", None).unwrap();
         assert_eq!(what(&st).as_deref(), Some("Look at b1"));
-        st.dismiss_flag("s1").unwrap();
+        st.dismiss_flag("s1", None).unwrap();
         assert_eq!(listed(&st), None);
         // The agent's is deleted, not dismissed for good: it may ask again.
         st.raise_flag("s1", "Add the key", false).unwrap();
@@ -426,7 +430,7 @@ mod tests {
         assert_eq!(listed(&st), flag);
         st.settle_flag("s1").unwrap();
         report(&st, &["b1"]);
-        st.dismiss_flag("s1").unwrap();
+        st.dismiss_flag("s1", None).unwrap();
         drop(st);
         let st = open(d.path());
         report(&st, &["b1"]);
@@ -550,6 +554,32 @@ mod tests {
         assert_eq!(listed(&st), None);
     }
 
+    #[tokio::test]
+    async fn a_dismissal_that_names_its_flag_leaves_another() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        let view = token(&st, Role::View, "phone");
+        let dismiss = async |since: u64| {
+            let body = format!(r#"{{"dismiss": true, "since": {since}}}"#);
+            post(&st, &view, "sessions/s1/needs-you", &body).await
+        };
+        report(&st, &["b1"]);
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        let agents = listed(&st).unwrap().since;
+        let seen = *st.changed.borrow();
+        assert_eq!(dismiss(agents - 1).await, StatusCode::OK);
+        assert_eq!(what(&st).as_deref(), Some("Add the key"));
+        assert_eq!(*st.changed.borrow(), seen, "nothing changed");
+        // Two views at once: the second doesn't take the script's behind it.
+        for _ in 0..2 {
+            assert_eq!(dismiss(agents).await, StatusCode::OK);
+            assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+        }
+        assert_eq!(dismiss(100).await, StatusCode::OK);
+        assert_eq!(listed(&st), None);
+        assert_eq!(dismiss(100).await, StatusCode::OK, "none shows");
+    }
+
     /// Remove `s1` as a view does, `m1` answering `ok` or not.
     async fn removed(st: &Arc<FleetState>, ok: bool) {
         let (machine, view) = (
@@ -576,7 +606,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let st = open(d.path());
         report(&st, &["b1"]);
-        st.dismiss_flag("s1").unwrap();
+        st.dismiss_flag("s1", None).unwrap();
         st.raise_flag("s1", "Add the key", false).unwrap();
         removed(&st, false).await;
         assert_eq!(what(&st).as_deref(), Some("Add the key"), "not removed");

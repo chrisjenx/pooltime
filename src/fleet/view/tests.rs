@@ -13012,6 +13012,11 @@ mod assistant_settings {
         assert!(dismiss(&s, action.clone()).await.is_none(), "silent");
         refresh(&mut app, &s).await;
         assert_eq!(group(&app), [false, true]);
+        // One raised since is not the one it was for.
+        s.state.raise_flag("s1", "Add the key", false).unwrap();
+        assert!(dismiss(&s, action.clone()).await.is_none());
+        refresh(&mut app, &s).await;
+        assert_eq!(group(&app), [true, false]);
         let Action::DismissFlag(mut gone) = action else {
             panic!("{action:?}")
         };
