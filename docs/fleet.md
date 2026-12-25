@@ -2846,12 +2846,17 @@ on the row with why: the machine is offline, the session is being moved, or it i
 
 When the machine has the words and could not wake the session, they stay on the row as a **note** with that machine:
 `queued on mini-1 · goes when it next starts`. No key sends them again, and nothing you write, send or take back after
-them changes them. The note goes once the session is seen to run there. When the session left the fleet, or is on another
-machine, it can't go: the row says `queued on mini-1, but the session is no longer there` until it is back. `space` then
-copies the words into what you write, before what there is (`copied`; the note goes when that is delivered), and `x`
-clears the note, the oldest first, and says its words once more. If the session is back on the first machine meanwhile, a
-copy says `also queued on mini-1` beside `enter`, as both would go. A decision's queued
-answer is on its row the same way. What you have not cleared, and is not known to have arrived, is listed when you quit.
+them changes them. The note goes once the session is seen to start there. While the session is missing from the list it
+says `queued on mini-1, which doesn't list the session now`. `x` only takes the note off the row, as the words can't be
+stopped: `hidden here; mini-1 may still send it`.
+
+A move leaves the queue behind. Once the session is seen on another machine the words don't go any more, also if it comes
+back: the note reads `queued on mini-1, but the session moved: not sent`, and it counts as something that needs you, on
+the first screen and on the page. `space` moves its words into what you write, before what there is, and from then on they
+are a draft like any other. `x` clears the note, the oldest first, and says its words once more.
+
+A decision's queued answer is on its row the same way, and once that is lost the decision is open again, with the note
+under it. What you have not cleared, and is not known to have arrived, is listed when you quit.
 
 #### The item card
 
@@ -2909,7 +2914,10 @@ to do. **Anything else the keyword screen names** (a message out, a post, a tag,
 price, going public): the suggestion stays. For both, [the line under the answers](#what-sending-does) says what sending
 does. Its words are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
 to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later").
-Everything else that names one only `mentions a merge`. What the line says is settled when `tab` ticks
+Everything else that names one only `mentions a merge`. An answer `sends a message` when it
+is to email, notify, tell or reply to people, or to send or post a message (a mail, a newsletter, an invite, an
+announcement) to them, and it `goes to a client` when those are customers or clients; "Publish the post" only
+`mentions a message`. What the line says is settled when `tab` ticks
 the answer, so a brief that changes before `enter` doesn't drop it. Only what
 was asked and the reply count,
 never the rest of what the session said. A reply the judge read itself may be suggested even for an act that

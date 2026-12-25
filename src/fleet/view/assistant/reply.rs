@@ -28,8 +28,6 @@ pub(super) struct Given {
     pub words: Input,
     /// It is no longer asked: its words are kept, and never sent.
     pub gone: bool,
-    /// The notes whose words were copied into them ([`super::sends::Note`]).
-    pub copies: Vec<u64>,
 }
 
 impl Given {
@@ -113,12 +111,6 @@ impl Reply {
             key: None,
             shut: None,
         }
-    }
-
-    /// The notes that were copied into its words.
-    pub fn copies(&self) -> Vec<u64> {
-        let typed = self.of.iter().filter(|g| g.typed().is_some());
-        typed.flat_map(|g| g.copies.iter().copied()).collect()
     }
 
     /// Whether what was given here earlier waits for a key of the owner's: the cursor came here by
@@ -451,8 +443,15 @@ impl State {
             return Some(r);
         }
         let r = self.returned.get(&id)?;
-        let up = self.replies.get(&id).is_some_and(|r| r.answers() > 0);
-        (!up && !self.says_at(id)).then_some(&r.words.reply)
+        (!self.is_up(id) && !self.says_at(id)).then_some(&r.words.reply)
+    }
+
+    /// Whether what came back for `id` is taken up again: answers are given there, or its words are
+    /// among those kept, also of a question that is gone.
+    pub(super) fn is_up(&self, id: i64) -> bool {
+        let taken = self.returned.get(&id).is_some_and(|r| r.taken_up);
+        let r = self.replies.get(&id);
+        r.is_some_and(|r| r.answers() > 0 || (taken && r.has_words()))
     }
 
     /// The decision `id` is off the list with nothing given: words that came back or rest stay,
@@ -463,7 +462,7 @@ impl State {
         }
         self.replies.retain(|k, r| *k != id || r.has_words());
         // As it was taken up, or else it is back beside what is kept there.
-        let up = self.replies.get(&id).is_some_and(Reply::has_typed);
+        let up = self.is_up(id);
         let back = self.returned.remove(&id).map(|r| r.words.reply);
         if let Some(r) = back.filter(|r| !up && r.has_typed()) {
             self.put_back(id, r);
@@ -484,8 +483,8 @@ impl State {
         self.replies.insert(id, r);
     }
 
-    /// Put `words`, copied from the notes `ids`, before what is being written.
-    pub(super) fn write_before(&mut self, mut words: Vec<String>, ids: Vec<u64>) {
+    /// Put `words` before what is being written.
+    pub(super) fn write_before(&mut self, mut words: Vec<String>) {
         let Some(Field::Say(id)) = self.field else {
             return;
         };
@@ -497,7 +496,6 @@ impl State {
         let g = &mut r.of[n];
         words.extend(g.typed().map(str::to_owned));
         g.words.set(&words.join("\n"));
-        g.copies.extend(ids);
     }
 
     /// Nothing is typed any more. The words stay where they are.
@@ -644,6 +642,9 @@ impl App {
             *r.item = i;
         }
         self.assistant.put_back(id, r);
+        if let Some(r) = self.assistant.returned.get_mut(&id) {
+            r.taken_up = true;
+        }
         self.asks_fit();
         self.reply_fit(now);
         true
@@ -697,14 +698,6 @@ impl App {
         r.asks.clone().or_else(|| self.reply_asks(r, &b))
     }
 
-    /// Where words that were copied into what is written here are queued still: they would go twice.
-    pub(super) fn also_queued(&self) -> Option<String> {
-        let st = &self.assistant;
-        let copies = st.with_copies(st.reply()?.copies());
-        let note = (st.notes.iter()).find(|n| copies.contains(&n.id) && !self.note_lost(n))?;
-        Some(format!("also {}", note.on()))
-    }
-
     /// The answers of decision `i` as its block shows them.
     pub(super) fn shown_of(&self, i: &AItem, b: &Brief) -> Shown {
         let st = &self.assistant;
@@ -730,9 +723,7 @@ impl App {
             writing,
             noting: st.compose.as_ref().is_some_and(|c| c.id == i.id),
             asked: st.confirm.as_ref().is_some_and(|c| c.id == i.id),
-            tells: st.here() == Some(i.id)
-                && self.enter_sends()
-                && (self.send_asks().is_some() || self.also_queued().is_some()),
+            tells: st.here() == Some(i.id) && self.enter_sends() && self.send_asks().is_some(),
             reply,
         }
     }
@@ -773,14 +764,7 @@ impl App {
 
     /// After an edit of the owner's own words.
     pub(in crate::fleet::view) fn say_edited(&mut self) {
-        if let Some(Field::Say(id)) = self.assistant.field {
-            // With all of them erased none is a copy any more.
-            let r = self.assistant.replies.get_mut(&id);
-            if let Some(g) = r.and_then(|r| r.of.get_mut(r.at?)) {
-                if g.typed().is_none() {
-                    g.copies.clear();
-                }
-            }
+        if matches!(self.assistant.field, Some(Field::Say(_))) {
             self.note_asks();
             self.part_in_sight();
         }
@@ -800,9 +784,7 @@ impl App {
         };
         let mut text = r.of[at].words.take_killed();
         if text.is_empty() {
-            let kept = r.of.pop().unwrap_or_default();
-            text = kept.words.text;
-            r.of[at].copies.extend(kept.copies);
+            text = r.of.pop().map(|g| g.words.text).unwrap_or_default();
         }
         for c in text.chars() {
             r.of[at].words.insert(c);
@@ -903,7 +885,6 @@ impl App {
         let g = &mut r.of[at];
         if writing || g.typed().is_some() {
             g.words.clear();
-            g.copies.clear();
         } else {
             g.pick = None;
         }
@@ -975,13 +956,34 @@ impl State {
         held.map(|a| (a.item.id, a.words.text.clone())).collect()
     }
 
-    /// The notes: what each is told by, its session, its machine and its words.
-    pub fn notes_all(&self) -> Vec<(u64, String, String, String)> {
+    /// The notes: what each is told by, its session, its machine, its words and whether it is lost.
+    pub fn notes_all(&self) -> Vec<(u64, String, String, String, bool)> {
         let all = self.notes.iter().map(|n| {
             let on = n.machine.clone().unwrap_or_default();
-            (n.id, n.item.session_id.clone(), on, n.text.clone())
+            (n.id, n.item.session_id.clone(), on, n.text.clone(), n.lost)
         });
         all.collect()
+    }
+
+    /// `text` for item `id` was queued on a machine, and its session has moved since.
+    pub fn lose_note(&mut self, id: i64, text: &str) {
+        let item = self.listed(id).expect("a listed item").clone();
+        self.notes.push(super::sends::Note {
+            id: 0,
+            item: Box::new(item),
+            text: text.to_owned(),
+            machine: Some("laptop".into()),
+            at: 0,
+            idle: true,
+            lost: true,
+            hidden: false,
+        });
+    }
+
+    /// The session that item `id` of the view's own stands for.
+    pub fn session_of_say(&self, id: i64) -> &str {
+        let mut all = self.says.iter();
+        all.find(|(_, say)| **say == id).map_or("", |(sid, _)| sid)
     }
 
     /// Everything of the owner's that is somewhere: given, held, on its way or back from it.

@@ -221,8 +221,19 @@ fn joins(u: &Unit) -> bool {
     const JOINS: &[&str] = &[
         "and", "or", "let", "also", "plus", "then", "with", "too", "but", "both", "while",
     ];
+    // More after the end of a sentence.
+    let sentences = |t: &str| {
+        let ends = t.match_indices(['.', '?', '!', '…']);
+        let mut after = ends.map(|(at, c)| &t[at + c.len()..]);
+        after.any(|t| t.starts_with(char::is_whitespace) && t.contains(char::is_alphanumeric))
+    };
     let more = |t: &&str| {
-        t.contains([',', ';', '&', '+', '/'])
+        t.contains([
+            ',', ';', ':', '&', '+', '/', '(', ')', '[', ']', '{', '}', '–', '—',
+        ]) || t.contains(" - ")
+            || t.contains("--")
+            || t.trim().contains('\n')
+            || sentences(t)
             || words_at(t).iter().any(|(_, w)| JOINS.contains(&w.as_str()))
     };
     // "Yes, delete them" is one thing.
@@ -252,7 +263,8 @@ fn mention(word: &str) -> &'static str {
     match word {
         TRUNCATES => "a truncate",
         CLEARS => "clearing it out",
-        WRITES | SENDS | CLIENT => "a message",
+        SENDS => "a message",
+        CLIENT => "a client",
         "email" | "message" | "slack" | "tweet" | "post" => "a message",
         "invoice" | "price" => "money",
         "delete" => "a delete",
@@ -265,7 +277,6 @@ const SIGNS: &str = "sign off";
 
 const TRUNCATES: &str = "truncate";
 const CLEARS: &str = "clear out";
-const WRITES: &str = "write to";
 const SENDS: &str = "send to";
 const PUSHES: &str = "push";
 /// The pseudo-word of a message to one, as [`guess::all_acts`] gives it.
@@ -276,20 +287,12 @@ const CLIENT: &str = "send to a client";
 const MORE: &[(&str, &[&str], &[&str])] = &[
     (TRUNCATES, &["truncate"], &[]),
     (CLEARS, &["clear"], &["out"]),
-    (
-        WRITES,
-        &["send", "write"],
-        &["newsletter", "announcement", "invite", "invites"],
-    ),
-    (
-        SENDS,
-        &["send", "reply", "respond", "write", "notify", "tell"],
-        PEOPLE,
-    ),
+    // The verbs that say it for sure ([`sends_to`]), and "send" with one of these.
+    (SENDS, &["send", "post", "reply", "notify", "tell"], &[]),
     (PUSHES, &["push"], &[]),
 ];
 
-/// Whom a message goes to.
+/// Whom a message goes to, those who are clients, and what it is called.
 const PEOPLE: &[&str] = &[
     "people",
     "everyone",
@@ -302,12 +305,24 @@ const PEOPLE: &[&str] = &[
     "client",
     "clients",
 ];
+const CLIENTS: &[&str] = &["customer", "customers", "client", "clients"];
+const MAIL: &[&str] = &[
+    "message",
+    "messages",
+    "mail",
+    "email",
+    "emails",
+    "newsletter",
+    "invite",
+    "invites",
+    "announcement",
+];
 
-/// Whether `text` sends something to people for sure: "to all 1,200 people", "email the users". Not
-/// "send the users to the new page", nor "to the users table".
-fn reaches(text: &str) -> bool {
-    const TO: &[&str] = &["to", "email", "mail", "message", "notify", "tell"];
-    const BETWEEN: &[&str] = &[
+/// Whether `text` says that a message goes to `whom`: "email the users", "reply to the customer",
+/// "send the invite to all 1,200 people". Not "send the users to the new page", nor "tell me which
+/// users".
+fn sends_to(text: &str, whom: &[&str]) -> bool {
+    const THE: &[&str] = &[
         "the", "a", "an", "all", "our", "my", "your", "their", "these", "those", "every", "each",
         "of",
     ];
@@ -316,29 +331,51 @@ fn reaches(text: &str) -> bool {
         "first", "please",
     ];
     let words = words_at(text);
+    let at = |n: Option<usize>| n.map_or("", |n| words[n].1.as_str());
+    let number = |w: &str| w.chars().all(|c| c.is_ascii_digit());
     (0..words.len()).any(|n| {
-        let (at, w) = &words[n];
-        let rest = text[at.end..].trim_start();
-        let ends = rest.is_empty() || !rest.starts_with(char::is_alphanumeric);
-        let after = words
-            .get(n + 1)
-            .is_none_or(|(_, w)| ends || AFTER.contains(&w.as_str()));
-        let before = words[..n].iter().rev().map(|(_, w)| w.as_str());
-        let number = |w: &str| w.chars().all(|c| c.is_ascii_digit() || c == ',');
-        let mut before = before.skip_while(|w| BETWEEN.contains(w) || number(w));
-        PEOPLE.contains(&w.as_str()) && after && before.next().is_some_and(|w| TO.contains(&w))
+        let rest = text[words[n].0.end..].trim_start();
+        let ends = !rest.starts_with(char::is_alphanumeric);
+        // Not "the users table".
+        if !whom.contains(&at(Some(n))) || !(ends || AFTER.contains(&at(Some(n + 1)))) {
+            return false;
+        }
+        let told = (0..n).rev().find(|k| {
+            let w = at(Some(*k));
+            !THE.contains(&w) && !number(w)
+        });
+        let before = |n: Option<usize>| n.and_then(|n| n.checked_sub(1));
+        match at(told) {
+            // Not "the email users".
+            "email" | "notify" | "tell" => !THE.contains(&at(before(told))),
+            "to" if at(before(told)) == "reply" => true,
+            "to" => {
+                let mail = before(told);
+                let sent = (0..mail.unwrap_or(0)).any(|k| matches!(at(Some(k)), "send" | "post"));
+                sent && MAIL.contains(&at(mail))
+            }
+            _ => false,
+        }
     })
 }
 
-/// `text` without the nouns that hold the word of an act: "the buyers".
+/// `text` without the nouns that hold the word of an act: "the buyers", "the post".
 fn no_nouns(text: &str) -> String {
+    const THE: &[&str] = &[
+        "the", "a", "an", "this", "that", "these", "those", "our", "my", "your", "each", "every",
+        "blog", "new", "next", "last", "old", "draft",
+    ];
     let mut out = text.to_owned();
+    let mut last = String::new();
     for (at, w) in words_at(text) {
+        let before = std::mem::replace(&mut last, w.clone());
+        let post = matches!(w.as_str(), "post" | "posts") && THE.contains(&before.as_str());
         let w = w.trim_end_matches("'s").trim_end_matches("’s");
         if matches!(
             w,
             "buyer" | "buyers" | "payer" | "payers" | "poster" | "posters"
-        ) {
+        ) || post
+        {
             let blank = " ".repeat(at.len());
             out.replace_range(at, &blank);
         }
@@ -358,6 +395,7 @@ fn verbs(word: &'static str) -> Vec<&'static str> {
 fn things(word: &str) -> Vec<&'static str> {
     match word {
         TRUNCATES => vec!["table", "tables", "rows", "log", "logs", "data"],
+        SENDS => PEOPLE.to_vec(),
         PUSHES => vec!["branch", "commit", "commits", "changes"],
         _ => match MORE.iter().find(|(w, ..)| *w == word) {
             Some((.., things)) => things.to_vec(),
@@ -371,7 +409,7 @@ fn does_it(word: &str) -> &'static str {
     match word {
         TRUNCATES => "truncates it",
         CLEARS => "clears it out",
-        WRITES | SENDS => "sends a message",
+        SENDS => "sends a message",
         PUSHES => "pushes",
         _ => act(word).does,
     }
@@ -402,11 +440,13 @@ fn acts(text: &str) -> Vec<&'static str> {
         // Said better already: a push to main, a message to a client.
         let said = match *w {
             PUSHES => out.iter().any(|w| w.contains("push")),
-            WRITES => out.iter().any(|w| mention(w) == "a message"),
-            // To tell or write is as often no message: "Tell me which users".
+            // To tell is as often no message: "Tell me which users".
             SENDS => {
-                let sends = first_word(text, &["send"]).is_some();
-                !(sends || reaches(text)) || out.iter().any(|w| mention(w) == "a message")
+                let of = [PEOPLE, MAIL].concat();
+                let send = first_word(text, &["send"]).is_some();
+                let sends = send && first_word(text, &of).is_some();
+                let said = |w: &&str| mention(w) == "a message" || *w == CLIENT;
+                !(sends || sends_to(text, PEOPLE)) || out.iter().any(said)
             }
             _ => false,
         };
@@ -473,8 +513,16 @@ fn does(u: &Unit, word: &'static str) -> bool {
         };
         clear && (word == SIGNS || (0..words.len()).any(told)) && acts(s).contains(&word)
     };
-    if matches!(word, SENDS | CLIENT) && !u.asked.iter().chain([&u.reply]).any(|t| reaches(t)) {
-        return false;
+    let to = |whom| {
+        let mut all = u.asked.iter().chain([&u.reply]);
+        all.any(|t| sends_to(t, whom))
+    };
+    match word {
+        SENDS if !to(PEOPLE) => return false,
+        CLIENT if !to(CLIENTS) => return false,
+        // Anywhere else it may be no message to anyone: "Post it on the wall?"
+        "message" | "slack" | "tweet" | "post" => return false,
+        _ => {}
     }
     told(u.reply, word).is_some() || (guess::bare_yes(u.reply) && u.asked.iter().any(asks_to))
 }
@@ -518,32 +566,30 @@ fn said(u: &Unit, word: &'static str) -> String {
 }
 
 /// The pull requests in `texts`, each once: an open one of the session's (`prs`), or a number that
-/// is written as one ("PR #12", "PRs #12 and #13") and not known to be closed. Any other may be an
-/// issue's.
+/// is written "PR #12" and not known to be closed. Any other may be an issue's. One that goes on
+/// from such a number ("PR #12 and #13") counts too, so that not the first alone is named.
 fn numbers<'a>(texts: impl IntoIterator<Item = &'a str>, prs: &[(u64, bool)]) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
     for t in texts {
-        let mut pr = false;
-        for token in t.split(|c: char| c.is_whitespace() || matches!(c, '/' | ',' | '(' | ')')) {
-            let (lead, number) = token.split_once('#').unwrap_or((token, ""));
-            let lead = lead.trim_matches(|c: char| !c.is_alphanumeric());
-            match lead.to_lowercase().as_str() {
-                "" | "and" | "pull" => {}
-                "pr" | "prs" | "request" | "requests" => pr = true,
-                _ => pr = false,
-            }
-            let end = number.find(|c: char| !c.is_ascii_digit());
-            let n = number[..end.unwrap_or(number.len())].parse::<u64>().ok();
-            if let Some(n) = n {
-                let open = prs.iter().find(|(of, _)| *of == n).map(|(_, open)| *open);
-                // One that goes on from it is of the same kind: "#12 and #13".
-                pr = open.unwrap_or(pr);
-                if pr && !out.contains(&n) {
+        let mut last = None;
+        for (at, _) in t.match_indices('#') {
+            let digits = t[at + 1..].chars().take_while(char::is_ascii_digit).count();
+            let Ok(n) = t[at + 1..at + 1 + digits].parse::<u64>() else {
+                continue;
+            };
+            let before = t[..at].trim_end_matches(' ');
+            let word = before.rsplit(|c: char| !c.is_alphanumeric()).next();
+            let written = word.is_some_and(|w| w.eq_ignore_ascii_case("pr"));
+            let goes_on = last.is_some_and(|end: usize| {
+                let between = t[end..at].trim_matches([' ', ',']);
+                matches!(between, "" | "and" | "&" | "+" | "or")
+            });
+            let open = prs.iter().find(|(of, _)| *of == n).map(|(_, open)| *open);
+            if open.unwrap_or(written || goes_on) {
+                last = Some(at + 1 + digits);
+                if !out.contains(&n) {
                     out.push(n);
                 }
-            }
-            if token.ends_with(['.', '!', '?', ';', ':']) {
-                pr = false;
             }
         }
     }
@@ -637,7 +683,7 @@ mod tests {
             (
                 &["Send customers to the new page?"],
                 "Yes",
-                "mentions a message",
+                "mentions a client",
             ),
             (&["Can you tell me how many users we have?"], "Yes", ""),
             (&["Do the buyers hear it?"], "Yes", ""),
@@ -645,7 +691,7 @@ mod tests {
             (
                 &["Delete the old rows and email or call the customers?"],
                 "Yes, email them",
-                "sends a message · mentions a delete",
+                "sends a message · mentions a delete · mentions a client",
             ),
             (
                 &["Merge #12 and drop the old table?"],
@@ -655,8 +701,36 @@ mod tests {
             (
                 &["Send it to all 1,200 people on the list?"],
                 "Yes",
+                "mentions a message",
+            ),
+            (
+                &["Send the invite to all 1,200 people on the list?"],
+                "Yes",
                 "sends a message",
             ),
+            (
+                &["Send the newsletter to the customers?"],
+                "Yes",
+                "can't be undone: goes to a client",
+            ),
+            (
+                &["Send the order table to the client folder?"],
+                "Yes",
+                "mentions a client",
+            ),
+            (
+                &["Send the email users to the new page?"],
+                "Yes",
+                "mentions a message",
+            ),
+            (&["Email the report?"], "Yes", "sends a message"),
+            (&["Publish the post?"], "Yes", "can't be undone: publishes"),
+            (&["Post it on the wall?"], "Yes", "mentions a message"),
+            (&["PR, #41. Merge it?"], "Merge it", "merges"),
+            (&["Merge PR (#41)?"], "Yes", "merges"),
+            (&["Merge PR/#41?"], "Yes", "merges"),
+            (&["Merge PR#41?"], "Yes", "merges #41"),
+            (&["Merge PR #41 and #42?"], "Yes", "merges"),
             (
                 &["Merge #12, or drop the branch?"],
                 "Drop the branch",
@@ -677,7 +751,7 @@ mod tests {
                 "Truncate long names",
                 "mentions a truncate",
             ),
-            (&["Ready?"], "Send the newsletter", "sends a message"),
+            (&["Ready?"], "Send the newsletter", "mentions a message"),
             (&["What now?"], "Reply to the customer", "sends a message"),
             (&["The branch"], "Push it", "pushes"),
             (&["Push the branch?"], "Yes", "pushes"),

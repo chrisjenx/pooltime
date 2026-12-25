@@ -314,7 +314,7 @@ impl App {
             .filter(|a| a.way == Way::Sending)
             .map(|a| &a.item)
             .chain(st.returned.values().map(|r| &r.item))
-            .chain(st.notes.iter().map(|n| &n.item))
+            .chain(st.notes.iter().filter(|n| n.shows()).map(|n| &n.item))
             .chain(
                 st.replies
                     .values()
@@ -437,6 +437,14 @@ impl App {
             });
             again.extend(old.map(|old| (*old, i.id)));
         }
+        // Words that were queued and don't go have their decision's row, whatever became of that.
+        for n in st.notes.iter().filter(|n| n.lost && n.item.id > 0) {
+            let i = &n.item;
+            if (&i.profile, &i.project) == (&key.0, &key.1) && !p.order.contains(&i.id) {
+                p.order.push(i.id);
+                p.items.insert(i.id, (**i).clone());
+            }
+        }
         let mut follow = None;
         for (old, new) in again {
             for id in p.order.iter_mut().filter(|id| **id == old) {
@@ -538,6 +546,16 @@ impl App {
             _ => false,
         })
         .collect()
+    }
+
+    /// How many notes of the page's project are lost.
+    fn page_lost(&self) -> usize {
+        let Some(key) = self.page_key_of() else {
+            return 0;
+        };
+        let here = |i: &AItem| i.profile == key.0 && i.project == key.1;
+        let notes = self.assistant.notes.iter();
+        notes.filter(|n| n.lost && here(&n.item)).count()
     }
 
     /// The page's decisions whose session was asked first and has not come back, or is being asked.
@@ -680,7 +698,7 @@ impl App {
             st.has_words(*id)
                 || st.says_at(*id)
                 || st.returned.contains_key(id)
-                || st.noted(*id)
+                || st.note_shows(*id)
                 || st.answer_of(*id).is_some_and(out)
         })
     }
@@ -1187,11 +1205,12 @@ impl App {
                     }
                 };
             }
-            'x' if !self.lost_here().is_empty() => self.clear_lost(now),
+            'x' if self.clear_note(now) => {}
             ' ' | 'r' => {
-                if self.page_can_write() {
+                if let Some(id) = self.lost_to_take() {
+                    self.take_lost(id);
+                } else if self.page_can_write() {
                     self.say_open();
-                    self.copy_lost();
                 } else {
                     self.set_status(self.page_no_write(), false, now);
                 }
@@ -1234,6 +1253,14 @@ impl App {
             }
         }
         Action::None
+    }
+
+    /// The item under the cursor, where `space` takes up what was queued and doesn't go: not while
+    /// other words of the owner's are on their way from there.
+    fn lost_to_take(&self) -> Option<i64> {
+        let id = self.lost_here()?;
+        let closed = matches!(self.page_stand(id), Stand::Gone | Stand::Off);
+        (closed || self.page_can_write()).then_some(id)
     }
 
     fn page_no_write(&self) -> &'static str {
@@ -1348,9 +1375,10 @@ impl App {
                 } else {
                     Sel::Item(id)
                 };
-                self.page_land(Some(sel), None);
-                // Every answer at its question, as it was.
+                // Every answer at its question, as it was. Before the cursor is there: what came back
+                // earlier, which these were made from, is not to be taken up beside them.
                 self.assistant.put_back(id, a.words.reply);
+                self.page_land(Some(sel), None);
                 self.asks_fit();
                 self.reply_fit(now);
             }
@@ -1690,8 +1718,9 @@ impl App {
         let mut keys: Vec<(String, u8)> = Vec::new();
         let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
         let holding = self.assistant_holding();
-        let lost = !self.lost_here().is_empty();
-        let copies = self.lost_to_copy() && self.page_can_write();
+        let lost = self.lost_here().is_some();
+        let takes = self.lost_to_take().is_some();
+        let queued = (st.here()).is_some_and(|id| !lost && st.note_shows(id));
         // With something given `enter` is about that.
         let does = self.enter_does();
         let next = self.page_next().filter(|_| does == Enter::Empty);
@@ -1710,7 +1739,7 @@ impl App {
                 } else if given {
                     if does == Enter::Send {
                         add(&format!("enter send to {}", self.say_name(*id)), 0);
-                        add(if copies { COPIES } else { "space edit" }, 1);
+                        add("space edit", 1);
                     }
                     add("ctrl+c clear", 0);
                 } else if st.waiting(*id).is_some() {
@@ -1737,8 +1766,6 @@ impl App {
                         }
                     }
                     add("→ card", card);
-                } else if copies {
-                    add(COPIES, 0);
                 } else if self.page_can_write() && !given {
                     add("↑↓ move", 1);
                     add("space say more", 0);
@@ -1774,10 +1801,9 @@ impl App {
                 match st.here().filter(|_| st.reply().is_some()) {
                     Some(id) => {
                         add(&format!("enter send to {}", self.say_name(id)), 0);
-                        add(if copies { COPIES } else { "space edit" }, 1);
+                        add("space edit", 1);
                         add("ctrl+c clear", 0);
                     }
-                    None if copies => add(COPIES, 0),
                     None if self.page_can_write() => add("space write", 0),
                     None => {}
                 }
@@ -1790,6 +1816,9 @@ impl App {
             }
             _ => add("↑↓ move", 0),
         }
+        if queued {
+            add("x hide", 4);
+        }
         if lost {
             add("x clear the queued words", 0);
         }
@@ -1798,6 +1827,15 @@ impl App {
         }
         add("← back", 0);
         add(if wide { "? keys" } else { "?" }, 0);
+        if lost {
+            keys.retain(|(k, _)| k != "x off the list");
+        }
+        if takes {
+            // In the place of what `space` does without them.
+            let at = keys.iter().position(|(k, _)| k.starts_with("space "));
+            keys.retain(|(k, _)| !k.starts_with("space "));
+            keys.insert(at.unwrap_or(0), (TAKES.to_owned(), 0));
+        }
         self.fit_undo(keys, width.saturating_sub(3), now)
     }
 
@@ -2209,7 +2247,11 @@ impl App {
         let leaves = open.iter().filter_map(|id| self.assistant.listed(*id));
         let leaves = leaves.filter(|i| self.assistant_leaves(i)).count();
         let needs = open.len() - leaves;
-        if needs > 0 {
+        // Words that were queued and don't go need the owner too.
+        let lost = self.page_lost();
+        if needs == 0 && lost > 0 {
+            // Said below.
+        } else if needs > 0 {
             let mut n = if !wide && out > 0 {
                 needs.to_string()
             } else {
@@ -2261,7 +2303,8 @@ impl App {
             .order
             .iter()
             .filter(|id| self.assistant.returned.contains_key(id))
-            .count();
+            .count()
+            + lost;
         if back > 0 {
             left.extend([sep(), Span::styled(format!("{back} not sent"), amber)]);
         }
@@ -2308,7 +2351,7 @@ impl App {
             ),
             None,
         );
-        let settled = open.is_empty();
+        let settled = open.is_empty() && lost == 0;
         let key = (p.profile.clone(), p.project.clone());
         // A narrow page has the facts: the sentence is on the first screen.
         let standing = self.standing_of(&key, h, now_ms).filter(|_| wide);
@@ -2409,7 +2452,23 @@ impl App {
             let title = titles.get(id).cloned().unwrap_or_default();
             // Its notes are first, and have the title.
             let room = edge.saturating_sub(title_w + 4);
-            let notes = self.note_lines(*id, selected, room, title_w + 4, edge);
+            let stand = self.page_stand(*id);
+            // Under an open decision its lost ones are its last lines.
+            let beside =
+                self.assistant.noted(*id) || matches!(stand, Stand::Answered(_) | Stand::Queued);
+            let (notes, below) = match beside {
+                true => (
+                    self.note_lines(*id, selected, room, title_w + 4, edge),
+                    Vec::new(),
+                ),
+                false => {
+                    let room = edge.saturating_sub(INDENT);
+                    (
+                        Vec::new(),
+                        self.note_lines(*id, selected, room, INDENT, edge),
+                    )
+                }
+            };
             let (whole_title, on) = (title.clone(), selected && notes.is_empty());
             let title = if notes.is_empty() {
                 title
@@ -2427,7 +2486,6 @@ impl App {
                 l
             };
             let line = |rest: Vec<Span<'static>>| line_at(title_w, rest);
-            let stand = self.page_stand(*id);
             let is_open = notes.is_empty() && matches!(stand, Stand::Open | Stand::Returned);
             let mut block = match stand {
                 Stand::Answered(a) if a.words.reply.asking().is_some() => {
@@ -2595,6 +2653,12 @@ impl App {
                 l.lines.append(&mut block.lines);
                 block = l;
             }
+            for (n, mut l) in below.into_iter().enumerate() {
+                if n == 0 {
+                    l.spans.insert(0, Span::raw(" ".repeat(INDENT)));
+                }
+                block.push(l);
+            }
             if selected && !is_open && !matches!(self.page_stand(*id), Stand::Theirs) {
                 self.words_under(&mut block, *id, edge);
             }
@@ -2621,7 +2685,7 @@ impl App {
                 ..CardLines::default()
             },
         };
-        if self.page_open_ids().is_empty() {
+        if self.page_open_ids().is_empty() && self.page_lost() == 0 {
             let short = p.project.rsplit('/').next().unwrap_or_default();
             let what = if p.order.is_empty() { "" } else { "else " };
             let place = if short.is_empty() {
@@ -2923,8 +2987,8 @@ impl App {
     ) -> Vec<Line<'static>> {
         let grey = Style::new().fg(GREY);
         let mut out: Vec<Line<'static>> = Vec::new();
-        for n in self.assistant.notes_of(id) {
-            let (tail, lost) = self.note_tail(n, false);
+        for n in self.assistant.notes_of(id).filter(|n| n.shows()) {
+            let (tail, lost) = (self.note_tail(n, false), n.lost);
             let color = if lost { Style::new().fg(AMBER) } else { grey };
             let words = one_line(&n.text);
             let left = room.saturating_sub("you said \"\" · ".width() + tail.width());
@@ -2940,7 +3004,7 @@ impl App {
                 under = said_lines(&n.text, edge);
                 wrap_spans(vec![Span::styled(tail, color)], room.max(8))
             } else {
-                let short = self.note_tail(n, true).0;
+                let short = self.note_tail(n, true);
                 let left = room.saturating_sub("you said \"\" · ".width() + short.width());
                 vec![match left >= NAME_MIN.min(words.width()) {
                     true => vec![
@@ -3555,8 +3619,8 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
     }
 }
 
-/// The key in a footer that copies words which are queued and can't go.
-const COPIES: &str = "space take them up again";
+/// The key in a footer that takes up words which were queued and don't go.
+const TAKES: &str = "space take them up again";
 
 /// The key in a footer that takes back what is held.
 pub(super) const TAKE: &str = "u take back";

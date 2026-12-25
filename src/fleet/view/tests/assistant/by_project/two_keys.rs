@@ -98,7 +98,12 @@ fn a_tick_and_enter_hold_an_answer_of_every_kind() {
             "",
         ),
         (mock, KeyCode::Char('1'), "Yes", "signs off \"Mock v2\""),
-        (post.clone(), KeyCode::Char('1'), "Yes", "sends a message"),
+        (
+            post.clone(),
+            KeyCode::Char('1'),
+            "Yes",
+            "mentions a message",
+        ),
         (post, KeyCode::Char('2'), "No", "mentions a message"),
         (guess, KeyCode::Tab, "The red kettle", ""),
         (
@@ -725,6 +730,11 @@ fn a_mark_goes_only_for_the_one_act_that_is_asked() {
         ("Delete the old labels?", false),
         ("Delete the old labels and let the photos go?", true),
         ("Delete the old labels, the photos too?", true),
+        ("Delete the old labels? Do the photos go?", true),
+        ("Delete the old labels - photos as well?", true),
+        ("Delete the old labels — photos as well?", true),
+        ("Delete the old labels (photos as well)?", true),
+        ("Delete the old labels?\nPhotos as well", true),
     ] {
         let v = marked("destructive", "Old labels", question, ["Yes", "No"]);
         let mut a = paged(home(vec![v, plain(2)]));

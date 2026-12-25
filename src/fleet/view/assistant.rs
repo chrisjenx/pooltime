@@ -578,6 +578,8 @@ pub struct State {
     notes: Vec<Note>,
     /// How many notes there were: what the next one is told by.
     note_ids: u64,
+    /// The machine each session was last listed on, by session id.
+    last_on: HashMap<String, String>,
     /// What came of asking a session first, by item, until the lists show it.
     ended: BTreeMap<i64, Ended>,
     /// Answers to ask the server about: nobody confirmed them.
@@ -790,6 +792,7 @@ impl State {
             returned: std::mem::take(&mut self.returned),
             notes: std::mem::take(&mut self.notes),
             note_ids: self.note_ids,
+            last_on: std::mem::take(&mut self.last_on),
             replies: std::mem::take(&mut self.replies),
             says: std::mem::take(&mut self.says),
             starts: std::mem::take(&mut self.starts),

@@ -11572,7 +11572,7 @@ mod assistant {
         let (_, lean, _) = brief_rows(&a);
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
         tab(&mut a);
-        assert_eq!(act_line(&a, 140, 45), "sends a message");
+        assert_eq!(act_line(&a, 140, 45), "mentions a message");
         assert_eq!(
             send_held(&mut a),
             Action::AssistantAnswer {
@@ -11643,9 +11643,9 @@ mod assistant {
         );
         assert!(a.assistant.card_open());
         assert!(brief_rows(&a).1.starts_with("do Take it off the list."));
-        assert_eq!(act_line(&a, 140, 45), "sends a message");
+        assert_eq!(act_line(&a, 140, 45), "mentions a message");
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(screen(&a, 140, 45).contains("\" · sends a message · sends in "));
+        assert!(screen(&a, 140, 45).contains("\" · mentions a message · sends in "));
     }
 
     #[test]

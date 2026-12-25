@@ -663,99 +663,248 @@ fn queued() -> App {
     a
 }
 
-/// The snapshot from before the words were queued says nothing of whether they went.
+/// A session that ran when its words were queued has them only once it starts again.
 #[test]
-fn a_queued_row_waits_for_a_newer_look_at_its_session() {
+fn a_note_goes_when_its_session_starts_after_it() {
     let mut a = page(vec![busy("the-one"), done("two", 9)]);
     go(&mut a, "the-one");
     say_here(&mut a, "and the blog");
     later(&mut a, KeyCode::Enter);
     let sent = held_out(&mut a);
     answered(&mut a, &sent, QUEUED);
-    a.assistant_tick(Instant::now());
-    assert!(line(&a, 120, 40, "the-one").contains("queued on laptop"));
-    changed(&mut a, "the-one", |s| {
-        s.info = over("the-one", SessionState::Stopped, 5, "").info
-    });
-    assert!(line(&a, 120, 40, "the-one").contains("queued on laptop"));
-    changed(&mut a, "the-one", |s| s.info = busy("the-one").info);
-    assert!(!line(&a, 120, 40, "the-one").contains("queued on laptop"));
+    let shows = |a: &App| line(a, 120, 40, "the-one").contains("queued on laptop");
+    let stop = |s: &mut FleetSession| s.info = over("the-one", SessionState::Stopped, 5, "").info;
+    let run = |s: &mut FleetSession| s.info = busy("the-one").info;
+    assert!(shows(&a));
+    changed(&mut a, "the-one", run);
+    assert!(shows(&a), "it runs still");
+    changed(&mut a, "the-one", stop);
+    assert!(shows(&a));
+    changed(&mut a, "the-one", run);
+    assert!(!shows(&a));
+    assert_eq!(a.assistant_unsent(), Vec::<String>::new());
 }
 
-/// Its session left or is on another machine: the words can't go any more, which is said, and they
-/// are there to read, to take up again or to clear.
+/// Words queued for a session that is missing from the list: it did not run then, so once it is seen
+/// to run on the machine it was last listed on they went. On another one they did not.
 #[test]
-fn queued_words_that_cannot_go_are_the_owners_again() {
-    let left = |a: &mut App| {
+fn words_queued_for_a_missing_session_go_with_its_start() {
+    for (on, went) in [("laptop", true), ("mini-2", false)] {
+        let mut one = over("one", SessionState::Stopped, 5, "");
+        one.info.session_id = three(1)["session_id"].as_str().unwrap().into();
+        let mut back = busy("one");
+        back.info.session_id.clone_from(&one.info.session_id);
+        back.machine = on.into();
+        let mut a = paged(open_app(vec![one, done("two", 9)], vec![three(1)], vec![]));
         let mut snap = a.snap.clone();
-        snap.sessions.retain(|s| s.info.name != "the-one");
+        snap.sessions.retain(|s| s.info.name != "one");
+        a.set_snapshot(snap.clone());
+        say_here(&mut a, "red");
+        later(&mut a, KeyCode::Enter);
+        assert_eq!(held_out(&mut a).len(), 1);
+        a.assistant_queued(1, Instant::now());
+        assert_eq!(a.assistant.notes_all().len(), 1);
+        snap.sessions.push(back);
         a.set_snapshot(snap);
-    };
-    let moved = |a: &mut App| {
-        let mut snap = a.snap.clone();
-        for s in snap
-            .sessions
-            .iter_mut()
-            .filter(|s| s.info.name == "the-one")
-        {
-            s.machine = "mini-2".into();
-            // It runs there, without them.
-            s.info = busy("the-one").info;
-        }
-        a.set_snapshot(snap);
-    };
-    let ways: [&dyn Fn(&mut App); 2] = [&left, &moved];
-    for lose in ways {
-        let lost = || {
-            let mut a = queued();
-            lose(&mut a);
-            a.assistant_tick(Instant::now());
-            reread(&mut a, vec![ask(1, "one", "A?")]);
-            go(&mut a, "the-one");
-            a
-        };
-        let a = lost();
-        for (w, h) in [(120, 40), (80, 24)] {
-            let whole = screen(&a, w, h);
-            let text = whole.clone();
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(
-                text.contains("queued on laptop, but the session is")
-                    && text.contains("no longer there"),
-                "{whole}"
-            );
-            assert!(text.contains("and the blog"), "{text}");
-        }
-        assert!(
-            a.assistant_footer(80).contains("space take them up again"),
-            "{}",
-            a.assistant_footer(80)
-        );
-        let quit = a.assistant_unsent().join(" ");
-        assert!(
-            quit.contains("no longer there") && quit.contains("and the blog"),
-            "{quit}"
-        );
-        // Taken up again they are a draft, and `esc` keeps them.
-        let mut a = lost();
-        later(&mut a, KeyCode::Char(' '));
-        assert!(a.assistant.writing());
-        assert_eq!(a.assistant.reply_text(), "and the blog");
-        later(&mut a, KeyCode::Esc);
-        assert_eq!(a.assistant.reply_text(), "and the blog");
-        assert!(screen(&a, 120, 40).contains("no longer there · copied"));
-        // `x` clears them, and says them once more; `esc` does what it does anywhere.
-        let mut a = lost();
-        assert_eq!(later(&mut a, KeyCode::Char('x')), Action::None);
-        assert!(a.assistant.on_page());
-        assert_eq!(footer(&a), "cleared: \"and the blog\"");
-        assert!(!screen(&a, 120, 40).contains("queued on"));
-        assert_eq!(a.assistant.every_word().trim(), "");
-        let mut a = lost();
-        later(&mut a, KeyCode::Esc);
-        assert!(!a.assistant.on_page());
-        assert!(a.assistant.every_word().contains("and the blog"));
+        let notes = a.assistant.notes_all();
+        assert_eq!(notes.is_empty(), went, "{notes:?}");
+        assert!(went || notes[0].4, "{notes:?}");
     }
+}
+
+/// A session that is only missing from the list may still have its words: they can't be taken up, and
+/// `x` takes them off the page alone.
+#[test]
+fn a_note_of_a_session_that_is_not_listed_stays_queued() {
+    let mut a = queued();
+    put(&mut a, None);
+    go(&mut a, "the-one");
+    let says = "queued on laptop, which doesn't list the session now";
+    assert!(
+        screen(&a, 120, 40).contains(says),
+        "{}",
+        screen(&a, 120, 40)
+    );
+    assert!(!a.assistant_footer(120).contains("take them up"));
+    later(&mut a, KeyCode::Char(' '));
+    assert_eq!(a.assistant.reply_text(), "");
+    later(&mut a, KeyCode::Esc);
+    later(&mut a, KeyCode::Char('x'));
+    assert_eq!(footer(&a), "hidden here; laptop may still send it");
+    assert!(!screen(&a, 120, 40).contains(says));
+    assert!(a.assistant_unsent().join(" ").contains("and the blog"));
+    // Seen on another machine they don't go any more: that is said again.
+    put(&mut a, Some("mini-2"));
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("but the session moved: not sent"), "{text}");
+}
+
+/// Its session moved: the words don't go any more, also when it comes back, and are the owner's to
+/// take up or to clear.
+#[test]
+fn queued_words_of_a_session_that_moved_are_the_owners_again() {
+    let lost = || {
+        let mut a = queued();
+        put(&mut a, Some("mini-2"));
+        put(&mut a, Some("laptop"));
+        // It runs there again, without them.
+        changed(&mut a, "the-one", |s| s.info = busy("the-one").info);
+        go(&mut a, "the-one");
+        a
+    };
+    let says = "queued on laptop, but the session moved: not sent";
+    let a = lost();
+    for (w, h) in [(120, 40), (80, 24)] {
+        let whole = screen(&a, w, h);
+        assert!(whole.contains("and the blog"), "{whole}");
+        let foot = a.assistant_footer(w.into());
+        assert!(foot.contains("space take them up again"), "{foot}");
+        assert!(foot.contains("x clear the queued words"), "{foot}");
+    }
+    assert!(
+        screen(&a, 120, 40).contains(says),
+        "{}",
+        screen(&a, 120, 40)
+    );
+    let quit = a.assistant_unsent().join(" ");
+    assert!(
+        quit.contains("not sent to the-one: \"and the blog\""),
+        "{quit}"
+    );
+    // Taken up they are a draft like any other, once.
+    let mut a = lost();
+    later(&mut a, KeyCode::Char(' '));
+    assert!(a.assistant.writing());
+    assert_eq!(a.assistant.reply_text(), "and the blog");
+    assert!(!screen(&a, 120, 40).contains("queued on"));
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(said(&held_out(&mut a)).1, "and the blog");
+    assert_eq!(a.assistant.notes_all(), []);
+    // Before what is written there already.
+    let mut a = queued();
+    say_here(&mut a, "draft");
+    press(&mut a, KeyCode::Esc);
+    put(&mut a, Some("mini-2"));
+    later(&mut a, KeyCode::Char(' '));
+    assert_eq!(a.assistant.reply_text(), "and the blog\ndraft");
+    // `x` clears them, and says them once more; `esc` does what it does anywhere.
+    let mut a = lost();
+    assert_eq!(later(&mut a, KeyCode::Char('x')), Action::None);
+    assert!(a.assistant.on_page());
+    assert_eq!(footer(&a), "cleared: \"and the blog\"");
+    assert!(!screen(&a, 120, 40).contains("queued on"));
+    assert_eq!(a.assistant.every_word().trim(), "");
+    let mut a = lost();
+    later(&mut a, KeyCode::Esc);
+    assert!(!a.assistant.on_page());
+    assert!(a.assistant.every_word().contains("and the blog"));
+}
+
+/// Words that don't go need the owner: no screen says that nothing does.
+#[test]
+fn a_lost_note_is_counted() {
+    let mut a = queued();
+    put(&mut a, Some("mini-2"));
+    reread(&mut a, vec![]);
+    let nothing = |text: &str| {
+        for t in [
+            "othing needs you",
+            "needs you.",
+            "nothing open",
+            "nothing left",
+        ] {
+            assert!(!text.contains(t), "{t}: {text}");
+        }
+    };
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        nothing(&text);
+        assert!(text.contains("1 not sent"), "{text}");
+    }
+    press(&mut a, KeyCode::Esc);
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        nothing(&text);
+        assert!(text.contains("1 not sent"), "{text}");
+    }
+}
+
+/// A decision whose answer was queued and doesn't go is to be made again, with the words there.
+#[test]
+fn a_decision_with_a_lost_answer_is_open() {
+    let sid = ask(1, "one", "A?")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let on = |machine: &str| {
+        let mut s = over("one", SessionState::Stopped, 5, "");
+        s.info.session_id = sid.clone();
+        s.machine = machine.into();
+        s
+    };
+    let mut a = paged(open_app(
+        vec![on("laptop"), done("two", 9)],
+        vec![ask(1, "one", "A?")],
+        vec![],
+    ));
+    say_here(&mut a, "the short one");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    a.assistant_queued(1, Instant::now());
+    let text = screen(&a, 120, 40);
+    assert!(
+        text.contains("nothing left") && text.contains("1 answered"),
+        "{text}"
+    );
+    // Further words are no answer to it.
+    say_here(&mut a, "and soon");
+    later(&mut a, KeyCode::Enter);
+    let more = held_out(&mut a);
+    assert!(
+        matches!(&more[..], [Action::AssistantSay { id: 1, text, .. }] if text == "and soon"),
+        "{more:?}"
+    );
+    a.assistant_queued(1, Instant::now());
+    let mut snap = a.snap.clone();
+    snap.sessions.retain(|s| s.info.session_id != sid);
+    snap.sessions.push(on("mini-2"));
+    a.set_snapshot(snap);
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        assert!(
+            text.contains("1 decision") && !text.contains("nothing left"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the short one") && text.contains("and soon"),
+            "{text}"
+        );
+        assert!(text.contains("2 not sent"), "{text}");
+    }
+    later(&mut a, KeyCode::Char(' '));
+    assert_eq!(a.assistant.reply_text(), "the short one\nand soon");
+    later(&mut a, KeyCode::Enter);
+    let again = held_out(&mut a);
+    assert!(
+        matches!(&again[..], [Action::AssistantAnswer { id: 1, .. }]),
+        "{again:?}"
+    );
+}
+
+/// Only what was sent is queued: words that are held again since are not.
+#[test]
+fn only_words_on_their_way_become_a_note() {
+    let mut a = page(vec![over("the-one", SessionState::Stopped, 5, "")]);
+    go(&mut a, "the-one");
+    say_here(&mut a, "first");
+    later(&mut a, KeyCode::Enter);
+    let (id, _) = said(&held_out(&mut a));
+    a.assistant_sent(id, Instant::now());
+    say_here(&mut a, "second");
+    later(&mut a, KeyCode::Enter);
+    a.assistant_queued(id, Instant::now());
+    assert_eq!(a.assistant.notes_all(), []);
+    assert_eq!(a.assistant.held_text().unwrap().1, "second");
 }
 
 /// `the-one` is on machine `on` now, stopped; with none it left the fleet.
@@ -834,7 +983,7 @@ fn each_note_has_its_own_machine() {
     answered(&mut a, &more, QUEUED);
     let text = screen(&a, 120, 40);
     assert!(
-        text.contains("queued on laptop, but the session is no longer there"),
+        text.contains("queued on laptop, but the session moved: not sent"),
         "{text}"
     );
     assert!(
@@ -842,63 +991,13 @@ fn each_note_has_its_own_machine() {
         "{text}"
     );
     assert!(text.contains("and the blog"), "{text}");
-    // Back on the first machine the first is queued again, and the other lost.
+    // Back on the first machine neither goes.
     put(&mut a, Some("laptop"));
     let text = screen(&a, 120, 40);
-    assert!(
-        text.contains("\"and the blog\" · queued on laptop · goes when"),
-        "{text}"
-    );
-    assert!(
-        text.contains("queued on mini-2, but the session is no longer there"),
-        "{text}"
-    );
-}
-
-/// `space` copies: the note stays until the copy was delivered, and `enter` says where the words are
-/// queued still.
-#[test]
-fn a_copy_leaves_its_note_until_it_is_delivered() {
-    let copied = || {
-        let mut a = queued();
-        say_here(&mut a, "draft");
-        press(&mut a, KeyCode::Esc);
-        put(&mut a, None);
-        go(&mut a, "the-one");
-        assert_eq!(a.assistant.reply_text(), "draft");
-        later(&mut a, KeyCode::Char(' '));
-        assert_eq!(a.assistant.reply_text(), "and the blog\ndraft");
-        later(&mut a, KeyCode::Esc);
-        // Once is enough.
-        later(&mut a, KeyCode::Char(' '));
-        later(&mut a, KeyCode::Esc);
-        assert_eq!(a.assistant.reply_text(), "and the blog\ndraft");
-        assert_eq!(act_line(&a, 120, 40), "");
-        a
-    };
-    let mut a = copied();
-    put(&mut a, Some("laptop"));
-    assert_eq!(act_line(&a, 120, 40), "also queued on laptop");
-    later(&mut a, KeyCode::Enter);
-    let (id, text) = said(&held_out(&mut a));
-    assert_eq!(text, "and the blog\ndraft");
-    assert!(screen(&a, 120, 40).contains("queued on laptop · goes when it next starts · copied"));
-    a.assistant_sent(id, Instant::now());
-    assert!(!screen(&a, 120, 40).contains("queued on laptop"));
-    // With the copy cleared the note is as it was.
-    let mut a = copied();
-    a.handle_key(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        Instant::now(),
-    );
-    assert_eq!(a.assistant.reply_text(), "");
-    let text = screen(&a, 120, 40);
-    assert!(
-        text.contains("no longer there") && !text.contains("copied"),
-        "{text}"
-    );
-    later(&mut a, KeyCode::Char(' '));
-    assert_eq!(a.assistant.reply_text(), "and the blog");
+    for on in ["laptop", "mini-2"] {
+        let says = format!("queued on {on}, but the session moved: not sent");
+        assert!(text.contains(&says), "{text}");
+    }
 }
 
 /// The shop's page with decision 1 of the session `one`, which asks the first `n` of three things.
@@ -914,9 +1013,9 @@ fn three(n: usize) -> Value {
     v
 }
 
-/// The words kept of a question that went are no note's, and no copy touches them.
+/// The words kept of a question that went are no note's, and taking one up leaves them.
 #[test]
-fn kept_words_outlive_a_note_and_its_copy() {
+fn kept_words_outlive_a_note() {
     let mut one = over("one", SessionState::Stopped, 5, "");
     one.info.session_id = three(3)["session_id"].as_str().unwrap().into();
     let mut a = paged(open_app(vec![one, done("two", 9)], vec![three(3)], vec![]));
@@ -939,7 +1038,7 @@ fn kept_words_outlive_a_note_and_its_copy() {
     press(&mut a, KeyCode::Home);
     let text = screen(&a, 120, 40);
     assert!(
-        text.contains("queued on laptop, but the session is no longer there"),
+        text.contains("queued on laptop, but the session moved: not sent"),
         "{text}"
     );
     t += Duration::from_secs(1);
@@ -954,44 +1053,156 @@ fn kept_words_outlive_a_note_and_its_copy() {
     );
 }
 
-/// Queueing, refusals, deliveries, moves, questions that go and keys, in any order: every word the
-/// owner typed is in a draft, held, in a note, delivered, or cleared by them, and the lines at the
-/// end have all that did not arrive.
+/// Its decision closed with a draft at several questions: the words go before all of that.
 #[test]
-fn no_word_is_lost_in_any_order() {
+fn a_lost_note_goes_before_a_draft_of_several_answers() {
+    let mut one = over("one", SessionState::Stopped, 5, "");
+    one.info.session_id = three(2)["session_id"].as_str().unwrap().into();
+    let mut a = paged(open_app(vec![one, done("two", 9)], vec![three(2)], vec![]));
+    let answer = |a: &mut App, words: [&str; 2]| {
+        for w in words {
+            say_here(a, w);
+            later(a, KeyCode::Enter);
+        }
+    };
+    answer(&mut a, ["navy", "huge"]);
+    // They came back as a draft, and what was written instead is queued.
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Char('u'));
+    let draft = a.assistant.reply_text();
+    assert_eq!(draft, "Colour: navy\nSize: huge");
+    a.assistant.lose_note(1, "crimson");
+    reread(&mut a, vec![ask(2, "other", "B?")]);
+    press(&mut a, KeyCode::Home);
+    later(&mut a, KeyCode::Char(' '));
+    assert_eq!(a.assistant.notes_all(), []);
+    let words = a.assistant.reply_text();
+    assert_eq!(words, format!("crimson\n{draft}"));
+    let quit = a.assistant_unsent().join("\n");
+    assert_eq!(quit.matches("navy").count(), 1, "{quit}");
+}
+
+/// An answer that came back, taken up, changed and held again is there once after `u`.
+#[test]
+fn undone_words_that_came_back_before_are_there_once() {
+    let mut a = page(vec![done("two", 9)]);
+    say_here(&mut a, "the short one");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    let t = Instant::now();
+    a.assistant_restore(1, "the short one".into(), "no server".into(), false, t);
+    later(&mut a, KeyCode::Tab);
+    say_here(&mut a, " please");
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Char('u'));
+    assert_eq!(a.assistant.reply_text(), "the short one please");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    a.assistant_sent(1, t);
+    assert_eq!(a.assistant_unsent(), Vec::<String>::new());
+}
+
+/// Words that came back and were taken up are kept when their question goes: they are not taken up
+/// a second time beside that.
+#[test]
+fn words_that_came_back_are_taken_up_once() {
+    let mut a = paged(open_app(vec![done("two", 9)], vec![three(3)], vec![]));
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Char('1'));
+    say_here(&mut a, "trolley");
+    later(&mut a, KeyCode::Enter);
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(held_out(&mut a).len(), 1);
+    let t = Instant::now();
+    let text = String::from("Colour: red.\nSize: small.\nName: trolley");
+    a.assistant_restore(1, text.clone(), "no server".into(), false, t);
+    later(&mut a, KeyCode::Tab);
+    assert_eq!(a.assistant.reply_text(), text);
+    reread(&mut a, vec![three(1)]);
+    later(&mut a, KeyCode::Tab);
+    let quit = a.assistant_unsent().join("\n");
+    assert_eq!(quit.matches("trolley").count(), 1, "{quit}");
+    // Asked again, it is at its question as it was, once.
+    reread(&mut a, vec![three(3)]);
+    let reply = a.assistant.reply_text();
+    assert_eq!(reply.matches("trolley").count(), 1, "{reply}");
+    let quit = a.assistant_unsent().join("\n");
+    assert_eq!(quit.matches("trolley").count(), 1, "{quit}");
+}
+
+/// A session as its machines have it, which the view only learns of from a snapshot.
+struct World {
+    name: &'static str,
+    id: String,
+    on: &'static str,
+    runs: bool,
+    listed: bool,
+    /// What waits on its machine for it to start.
+    queue: Vec<String>,
+}
+
+/// Queueing, refusals, deliveries, starts, moves, questions that go and keys, in any order, with two
+/// machines that each have their own queue and a move that leaves none behind. Every word the owner
+/// typed is in a draft, held, in a note, delivered or cleared by them; none is delivered twice; and
+/// the lines at the end have all that did not arrive.
+#[test]
+fn no_word_is_lost_or_goes_twice_in_any_order() {
     fn next(s: &mut u64) -> usize {
         *s ^= *s << 13;
         *s ^= *s >> 7;
         *s ^= *s << 17;
         (*s >> 8) as usize
     }
-    const SEEDS: u64 = 120;
+    fn words(text: &str) -> Vec<String> {
+        let all = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        all.filter(|w| w.ends_with('_'))
+            .map(str::to_owned)
+            .collect()
+    }
+    const SEEDS: u64 = 300;
     let sid = three(3)["session_id"].as_str().unwrap().to_owned();
-    let (mut queues, mut copies, mut clears, mut runs) = (0, 0, 0, 0);
+    let (mut queues, mut taken, mut clears, mut starts, mut hides) = (0, 0, 0, 0, 0);
     for seed in 1..SEEDS {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut one = over("one", SessionState::Stopped, 5, "");
-        one.info.session_id = sid.clone();
-        let mut a = paged(open_app(
-            vec![one, over("the-one", SessionState::Stopped, 5, "")],
-            vec![three(3)],
-            vec![],
-        ));
+        let mut world =
+            [("one", sid.clone()), ("the-one", "s-the-one".to_owned())].map(|(name, id)| World {
+                name,
+                id,
+                on: "laptop",
+                runs: false,
+                listed: true,
+                queue: Vec::new(),
+            });
+        let look = |world: &[World]| -> Vec<FleetSession> {
+            let listed = world.iter().filter(|w| w.listed);
+            let all = listed.map(|w| {
+                let mut x = match w.runs {
+                    true => busy(w.name),
+                    false => over(w.name, SessionState::Stopped, 5, ""),
+                };
+                x.info.session_id.clone_from(&w.id);
+                x.machine = w.on.into();
+                x
+            });
+            all.collect()
+        };
+        let mut a = paged(open_app(look(&world), vec![three(3)], vec![]));
         let mut t = Instant::now() + Duration::from_secs(1000);
-        let (mut typed, mut gone, mut out, mut log) = (0, String::new(), Vec::new(), Vec::new());
+        let mut typed: Vec<String> = Vec::new();
+        let (mut gone, mut cleared): (Vec<String>, Vec<String>) = Default::default();
+        // What is on its way: the item, its words, the session, and where that was then.
+        let mut out: Vec<(i64, String, usize, &str)> = Vec::new();
+        let mut log: Vec<String> = Vec::new();
         for _ in 0..90 {
             t += Duration::from_millis([200, 700, 2500, 6000][next(&mut s) % 4]);
             let before = a.assistant.notes_all();
-            let mut looked = false;
-            let mut delivered = false;
-            let op = next(&mut s) % 20;
             let mut key = None;
-            match op {
+            match next(&mut s) % 22 {
                 0..=3 => key = Some(KeyCode::Enter),
                 4 => key = Some(KeyCode::Down),
                 5 => key = Some(KeyCode::Up),
                 6 => key = Some(KeyCode::Char('u')),
-                7 => key = Some(KeyCode::Char('x')),
+                7 | 21 => key = Some(KeyCode::Char('x')),
                 8 => key = Some(KeyCode::Esc),
                 9 => key = Some(KeyCode::Char('1')),
                 10 => key = Some(KeyCode::Tab),
@@ -1000,47 +1211,60 @@ fn no_word_is_lost_in_any_order() {
                         key_at(&mut a, KeyCode::Char(' '), t);
                     }
                     if a.assistant.writing() {
-                        typed += 1;
-                        a.paste(&format!(" w{typed}_ "), t);
+                        // Not into the middle of a word.
+                        key_at(&mut a, KeyCode::End, t);
+                        let w = format!("w{}_", typed.len());
+                        a.paste(&format!(" {w} "), t);
+                        log.push(format!("type {w}"));
+                        typed.push(w);
                     }
-                    log.push(format!("type {typed}"));
                 }
                 14..=16 if !out.is_empty() => {
-                    let (id, text): (i64, String) = out.remove(0);
+                    let (id, text, n, on) = out.remove(0);
                     let how = next(&mut s) % 6;
                     log.push(format!("{how} for {id} {text:?}"));
                     match how {
                         0 => a.assistant_restore(id, text, "no server".into(), false, t),
                         1 => a.assistant_restore(id, text, "no answer".into(), true, t),
                         2 => {
-                            gone.push_str(&text);
-                            delivered = true;
+                            gone.extend(words(&text));
                             a.assistant_sent(id, t);
                         }
                         _ => {
                             queues += 1;
+                            // Nothing is queued for one that runs. The view may not know that one
+                            // it lists has stopped; one it doesn't list has to start for it.
+                            world[n].runs &= world[n].listed;
+                            // A move since took the queue there with it.
+                            if world[n].on == on {
+                                world[n].queue.push(text);
+                            }
                             a.assistant_queued(id, t);
                         }
                     }
                 }
-                17 | 18 => {
-                    let mut snap = a.snap.clone();
-                    let (name, id) =
-                        [("one", sid.as_str()), ("the-one", "s-the-one")][next(&mut s) % 2];
-                    snap.sessions.retain(|x| x.info.session_id != id);
-                    let on = ["laptop", "mini-2"][next(&mut s) % 2];
-                    let how = next(&mut s) % 6;
-                    if how > 0 {
-                        let mut x = match how {
-                            1 => busy(name),
-                            _ => over(name, SessionState::Stopped, 5, ""),
-                        };
-                        x.info.session_id = id.into();
-                        x.machine = on.into();
-                        snap.sessions.push(x);
+                17..=19 => {
+                    let w = &mut world[next(&mut s) % 2];
+                    match next(&mut s) % 6 {
+                        0 | 1 => {
+                            w.listed = true;
+                            if !w.runs {
+                                starts += w.queue.len();
+                                gone.extend(w.queue.drain(..).flat_map(|t| words(&t)));
+                            }
+                            w.runs = true;
+                        }
+                        2 => w.runs = false,
+                        3 => w.listed = !w.listed,
+                        _ if w.listed => {
+                            w.on = if w.on == "laptop" { "mini-2" } else { "laptop" };
+                            w.queue.clear();
+                        }
+                        _ => {}
                     }
-                    looked = true;
-                    log.push(format!("{name} {how} on {on}"));
+                    log.push(format!("{} on {} {} {}", w.name, w.on, w.runs, w.listed));
+                    let mut snap = a.snap.clone();
+                    snap.sessions = look(&world);
                     a.set_snapshot(snap);
                 }
                 _ => {
@@ -1055,68 +1279,57 @@ fn no_word_is_lost_in_any_order() {
             }
             if let Some(key) = key {
                 log.push(format!("{key:?}"));
+                if matches!(key, KeyCode::Char(_)) && a.assistant.writing() {
+                    key_at(&mut a, KeyCode::End, t);
+                }
                 key_at(&mut a, key, t);
                 if !a.assistant.on_page() {
                     key_at(&mut a, KeyCode::Enter, t);
                 }
             }
             for act in a.assistant_tick(t) {
-                match act {
+                let (id, text) = match act {
                     Action::AssistantSay { id, text, .. }
-                    | Action::AssistantAnswer { id, text, .. } => out.push((id, text)),
-                    _ => {}
-                }
+                    | Action::AssistantAnswer { id, text, .. } => (id, text),
+                    _ => continue,
+                };
+                // Decision 2 is of a session nobody has: as good as that of the other one.
+                let n = usize::from(id < 0 && a.assistant.session_of_say(id) == "s-the-one");
+                out.push((id, text, n, world[n].on));
             }
             let after = a.assistant.notes_all();
-            if op == 11 {
-                copies += usize::from(screen(&a, 120, 60).contains("· copied"));
-            }
-            let went = before.iter().filter(|n| !after.iter().any(|o| o.0 == n.0));
-            let mut rest = Vec::new();
-            for n in went {
-                let (_, session, on, text) = n;
-                let runs_there = looked
-                    && a.snap.sessions.iter().any(|x| {
-                        let i = &x.info;
-                        let there = on.is_empty() || x.machine == *on;
-                        i.session_id == *session && there && i.status.is_some()
-                    });
-                let x = key == Some(KeyCode::Char('x'));
-                if !(runs_there || x || delivered) {
-                    rest.push(n);
-                    continue;
+            let all = words(&a.assistant.every_word());
+            for (_, _, _, text, was_lost) in
+                (before.iter()).filter(|n| !after.iter().any(|o| o.0 == n.0))
+            {
+                for w in words(text) {
+                    if gone.contains(&w) {
+                        continue;
+                    }
+                    assert!(was_lost, "{seed}: {w} of a queued note {log:#?}");
+                    if all.contains(&w) {
+                        taken += 1;
+                    } else {
+                        assert_eq!(key, Some(KeyCode::Char('x')), "{seed}: {w} {log:#?}");
+                        clears += 1;
+                        cleared.push(w);
+                    }
                 }
-                runs += usize::from(runs_there);
-                clears += usize::from(x);
-                gone.push_str(text);
             }
-            // A copy of it was in one that went.
-            for n in rest {
-                let mut words = n.3.split_whitespace().filter(|w| w.ends_with('_'));
-                assert!(
-                    looked && words.all(|w| gone.contains(w)),
-                    "{seed}: {n:?} {log:?}"
-                );
-            }
-            for n in &after {
-                let known = |o: &(u64, String, String, String)| o.2.is_empty() && o.3 == n.3;
-                let same = before.iter().all(|o| o.0 != n.0 || o == n || known(o));
-                assert!(same, "{seed}: {n:?} changed {log:?}");
-            }
-            let (all, quit) = (a.assistant.every_word(), a.assistant_unsent().join("\n"));
-            for w in (1..=typed).map(|n| format!("w{n}_")) {
-                assert!(
-                    all.contains(&w) || gone.contains(&w),
-                    "{seed}: {w} {log:#?}"
-                );
-                assert!(
-                    quit.contains(&w) || gone.contains(&w),
-                    "{seed}: {w} at the end {quit} {log:#?}"
-                );
+            let said = a.status.as_ref().map_or("", |s| s.text.as_str());
+            hides += usize::from(said.starts_with("hidden here"));
+            let quit = words(&a.assistant_unsent().join("\n"));
+            for w in &typed {
+                let went = gone.iter().filter(|g| *g == w).count();
+                assert!(went <= 1, "{seed}: {w} went {went} times {log:#?}");
+                if went == 0 && !cleared.contains(w) {
+                    assert!(all.contains(w), "{seed}: {w} {log:#?}");
+                    assert!(quit.contains(w), "{seed}: {w} at the end {log:#?}");
+                }
             }
         }
     }
-    let all = [queues, copies, clears, runs];
+    let all = [queues, taken, clears, starts, hides];
     assert!(all.iter().all(|n| *n > 2), "{all:?}");
 }
 
