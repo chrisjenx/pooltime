@@ -240,12 +240,7 @@ fn the_pointer_starts_where_the_owner_would_have_it() {
             "Not read · mini-1 is offline. I read it when it is back.",
         ),
         // Asking the session for what is missing is neither lasting nor a guess.
-        (
-            7,
-            Some(4),
-            &[4],
-            "✦ I'd say · I found no steps for this.",
-        ),
+        (7, Some(4), &[4], "✦ I'd say · I found no steps for this."),
     ];
     for (id, at, marked, why) in cases {
         let mut a = sample(id);
@@ -855,7 +850,7 @@ fn a_job_that_does_not_fit_is_a_tab() {
         (120, 40, 25, true),
         (100, 30, 3, false),
         (100, 30, 10, true),
-        (80, 24, 3, false),
+        (80, 24, 1, false),
         (80, 24, 10, true),
     ] {
         let mut v = samples("needs_you", &[6]);
@@ -937,7 +932,7 @@ fn a_step_without_a_value_is_its_whole_sentence() {
     v[0]["brief"]["job_what"] = json!("Fill in the form.");
     let mut a = page_of(v);
     sized(&mut a, 120, 40);
-    row(&a, &format!("- {never}"));
+    row(&a, &format!("▸ {never}"));
     row(&a, "Your job   Fill in the form, from its message");
 }
 
@@ -1065,7 +1060,7 @@ fn a_question_without_its_link_offers_to_ask_for_it() {
     v[0]["ask"] = json!({"missing": ["link"], "state": "offered"});
     let mut a = page_of(v);
     row(&a, "❯ ✦ 3. Ask it for the link first");
-    row(&a, "✦ I'd say · It asks without the link.");
+    row(&a, "✦ I'd say · I couldn't find the link.");
     later(&mut a, KeyCode::Enter);
     let all = held_out(&mut a);
     assert!(matches!(&all[..], [Action::AssistantAsk(3)]), "{all:?}");

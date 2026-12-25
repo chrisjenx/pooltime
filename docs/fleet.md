@@ -3047,9 +3047,31 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
 - `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
 
 **A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,
-and `not settled` for what is still open. Where they don't fit they are a tab of their own (`Ask  Job   Data form`), shown first. "Done" is never
-picked for you. "Later" puts the job under `Your jobs`, where only `Is it done now?` is left to answer. Where nothing says what
-to change, the pick is to ask the session first; `enter` sends that and the job stays here.
+and `not settled` for what is still open.
+
+```
+    Your job   Set these 3 values, from #52
+    Where      Store console › Data safety
+                 Field           Answer
+               ▸ Email address   Collected
+               ▸ Payment card    Not collected
+               ▸ Advertising ID  not settled · #52 waits for marketing's answer
+                 The rest of the form stays as it is.
+               → all 13 lines as written · Also see: #57 (not looked at)
+```
+
+- `▸` marks a step, and nothing else has it. Dimmed around them are the line that leads them in and the one right after
+  the last, which may turn them around. `→ all 13 lines as written`: the card has the whole passage, its other lines
+  dimmed, with what is left out of it said (`… 2 lines left out here`, `+14 lines around this, not shown`).
+- `Also see` names the other places that may have steps, as in the `To do` row of [the card](#the-item-card).
+- Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
+  question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
+  steps`), with `Also see` in sight. A card too small for all of it opens on the job: the session's message is above.
+- When a step, what leads them in or the line after them changes, the first `enter` says `look again`.
+- `I found no steps` only means that: there may be some. To ask the session is then an option, and the pick only where
+  the question points to no other place; `enter` sends that and the job stays here.
+
+"Done" is never picked for you. "Later" puts the job under `Your jobs`, where only `Is it done now?` is left to answer.
 
 **A question nobody read** (at `watch`, or while a read waits) is a dialog too, with the session's own list, "Yes, go ahead" and "No,
 leave it" for an offer, or only your own words, and says why there is no pick.

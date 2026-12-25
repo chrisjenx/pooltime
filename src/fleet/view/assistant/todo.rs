@@ -21,7 +21,7 @@ use crate::fleet::view::ui::{AMBER, GREY};
 /// The most steps on the page. None is cut: what is left out may be what it must not be.
 const STEPS: usize = 4;
 /// The most other places on the page.
-const PLACES: usize = 4;
+pub(super) const PLACES: usize = 4;
 
 /// Whether `answer` says that something was done.
 fn says_done(answer: &str) -> bool {
@@ -44,7 +44,7 @@ fn says_done(answer: &str) -> bool {
 }
 
 /// What the row of a decision says.
-enum Says {
+pub(super) enum Says {
     Steps,
     /// None was found, which is not to say that there are none.
     NotFound,
@@ -53,11 +53,11 @@ enum Says {
 }
 
 /// Something said of the steps, kept on one line: `text`, then a name that may open.
-struct Piece {
+pub(super) struct Piece {
     before: String,
-    name: String,
+    pub name: String,
     /// Where the name opens.
-    link: Option<String>,
+    pub link: Option<String>,
     after: String,
     style: Style,
     /// What is between it and the one before.
@@ -65,7 +65,7 @@ struct Piece {
 }
 
 impl Piece {
-    fn say(before: impl Into<String>, style: Style) -> Piece {
+    pub fn say(before: impl Into<String>, style: Style) -> Piece {
         Piece {
             before: before.into(),
             name: String::new(),
@@ -87,6 +87,7 @@ impl Piece {
         }
         p.link.clone_from(&a.link);
         let said = [
+            (TodoAlso::SKIPPED, "not looked at"),
             (TodoAlso::CUT, "cut"),
             (TodoAlso::SECTION, "one section read"),
             (TodoAlso::COMMENTS, "more comments"),
@@ -107,7 +108,12 @@ fn grey() -> Style {
 
 /// What is said of the steps besides themselves: that none were found, that the card has more of
 /// what is around them (`hidden`), and where else some may be. `full`: on the card.
-fn besides(says: &Says, b: Option<&ItemBrief>, hidden: Option<String>, full: bool) -> Vec<Piece> {
+pub(super) fn besides(
+    says: &Says,
+    b: Option<&ItemBrief>,
+    hidden: Option<String>,
+    full: bool,
+) -> Vec<Piece> {
     let amber = Style::new().fg(AMBER);
     let mut out = Vec::new();
     match says {
@@ -115,8 +121,6 @@ fn besides(says: &Says, b: Option<&ItemBrief>, hidden: Option<String>, full: boo
         Says::NotFound => out.push(Piece::say("I found no steps", amber)),
         Says::Unknown => out.push(Piece::say("the steps are not listed here", amber)),
     }
-    let none = !matches!(says, Says::Steps);
-    let asked = none && !full && hidden.is_none();
     out.extend(hidden.map(|h| Piece::say(h, grey())));
     let also = b.map_or(&[][..], |b| &b.also);
     let most = if full { usize::MAX } else { PLACES };
@@ -131,14 +135,45 @@ fn besides(says: &Says, b: Option<&ItemBrief>, hidden: Option<String>, full: boo
     if more > 0 {
         out.push(Piece::say(format!("+{more}"), grey()));
     }
-    if asked {
-        out.push(Piece::say("→ has what it asked", grey()));
-    }
     out
 }
 
+/// `text` without its markdown, as the rest of the view shows it: no marks of a heading, of bold or
+/// of code, whose own characters stay.
+pub(super) fn plain(text: &str) -> String {
+    let body = text.trim();
+    let rest = body.trim_start_matches('#');
+    let head = rest.len() < body.len() && (rest.is_empty() || rest.starts_with(' '));
+    let body = if head { rest.trim_start() } else { body };
+    let parts: Vec<&str> = body.split('`').collect();
+    let last = parts.len() - 1;
+    let read = |(n, p): (usize, &&str)| match n % 2 == 1 && n < last {
+        true => (*p).to_owned(),
+        false => p.replace("**", ""),
+    };
+    parts.iter().enumerate().map(read).collect()
+}
+
+/// `text`, of the line `l`, as it is read: code keeps its characters, and only a step has its mark.
+pub(super) fn read(l: &TodoLine, text: &str) -> String {
+    let text = match l.code {
+        true => text.to_owned(),
+        false => plain(text),
+    };
+    match l.step.is_none() && text.trim_start().starts_with('▸') {
+        true => text.trim_start_matches(['▸', ' ']).to_owned(),
+        false => text,
+    }
+}
+
+/// `text` without the dash of a list's item: beside the steps only a step looks like one.
+pub(super) fn undashed(text: &str) -> &str {
+    let mut dashes = ["- ", "* ", "+ "].iter();
+    dashes.find_map(|m| text.strip_prefix(m)).unwrap_or(text)
+}
+
 /// The line `l` of a passage says what the step `text` does already ("Never do these: ...").
-fn said_in(l: &TodoLine, text: &str) -> bool {
+pub(super) fn said_in(l: &TodoLine, text: &str) -> bool {
     let said = l.text.replace(['*', '#'], "");
     text.starts_with(said.trim().trim_end_matches([':', '.']))
 }
@@ -217,7 +252,15 @@ impl App {
                 for l in p.lines[..at].iter().filter(|l| l.over) {
                     if !shown.contains(&(k, l.n)) && l.step.is_none() && !said_in(l, &s.text) {
                         let next = vec![Span::raw(" ".repeat(f.text))];
-                        out.wrapped(lead(""), next, &l.text, linker, text_w, None, grey);
+                        out.wrapped(
+                            lead(""),
+                            next,
+                            &read(l, &l.text),
+                            linker,
+                            text_w,
+                            None,
+                            grey,
+                        );
                     }
                     shown.push((k, l.n));
                 }
@@ -225,7 +268,15 @@ impl App {
             }
             let first = lead("- ");
             let next = vec![Span::raw(" ".repeat(f.text + 2))];
-            out.wrapped(first, next, &s.text, linker, text_w - 2, None, Style::new());
+            out.wrapped(
+                first,
+                next,
+                &plain(&s.text),
+                linker,
+                text_w - 2,
+                None,
+                Style::new(),
+            );
             // The line after the last step of a passage may turn it around: under where it stands.
             let mut after = |out: &mut CardLines| {
                 for (k, p) in passages.iter().enumerate() {
@@ -234,12 +285,8 @@ impl App {
                     let next = next.and_then(|at| p.lines.get(at + 1)).filter(|l| l.after);
                     if let Some(l) = next {
                         let next = vec![Span::raw(" ".repeat(f.text))];
-                        // Another item has no dash here: each with one is a step.
-                        let said = ["- ", "* ", "+ "]
-                            .iter()
-                            .find_map(|m| l.text.strip_prefix(m));
-                        let said = said.unwrap_or(&l.text);
-                        out.wrapped(next.clone(), next, said, linker, text_w, None, grey);
+                        let said = read(l, undashed(&l.text));
+                        out.wrapped(next.clone(), next, &said, linker, text_w, None, grey);
                         shown.push((k, l.n));
                     }
                 }
@@ -292,7 +339,9 @@ impl App {
             true => format!("→ {has} of {of} lines as written"),
             false => format!("→ all {of} lines as written"),
         });
-        let pieces = besides(&says, i.brief.as_deref(), hidden, f.full);
+        let asked = !matches!(says, Says::Steps) && !f.full && hidden.is_none();
+        let mut pieces = besides(&says, i.brief.as_deref(), hidden, f.full);
+        pieces.extend(asked.then(|| Piece::say("→ has what it asked", grey)));
         put(out, pieces, lead, opens, f);
     }
 }
@@ -336,7 +385,15 @@ fn passage(
         };
         let first = vec![Span::raw(pad.clone()), Span::styled(mark, grey())];
         let next = vec![Span::raw(format!("{pad}  "))];
-        out.wrapped(first, next, &l.text, linker, text_w - 2 - deep, None, style);
+        out.wrapped(
+            first,
+            next,
+            &read(l, &l.text),
+            linker,
+            text_w - 2 - deep,
+            None,
+            style,
+        );
     }
     left(out, p.of.saturating_sub(at));
     if p.rest > 0 {
@@ -349,7 +406,7 @@ fn passage(
 }
 
 /// The pieces of [`besides`], as many to a line as there is room for.
-fn put(
+pub(super) fn put(
     out: &mut CardLines,
     pieces: Vec<Piece>,
     mut lead: impl FnMut(&'static str) -> Vec<Span<'static>>,

@@ -6,6 +6,7 @@
 //! [`ItemBrief::dialog`]: crate::fleet::proto::ItemBrief::dialog
 
 pub(super) mod draw;
+mod job;
 mod made;
 
 use std::time::{Duration, Instant};
@@ -466,6 +467,8 @@ pub(super) struct Saw {
     free: bool,
     /// The session's message above them.
     said: Option<String>,
+    /// The steps of a job.
+    steps: Vec<String>,
 }
 
 /// `q` with only what decides an answer.
@@ -522,6 +525,7 @@ impl App {
             of: self.dialog_of(i).into_iter().map(deciding).collect(),
             free: self.dialog_free(i),
             said: i.asked.as_deref().map(|a| a.text.trim().to_owned()),
+            steps: job::deciding(i),
         })
     }
 
@@ -544,7 +548,10 @@ impl App {
             return false;
         };
         let own = st.looked.get(&i.id).is_some_and(|l| l.at.is_some());
-        was.of != is.of || was.said != is.said || (is.free && !was.free && !own)
+        was.of != is.of
+            || was.said != is.said
+            || was.steps != is.steps
+            || (is.free && !was.free && !own)
     }
 
     /// `enter` on a dialog that changed: this one is only a look.
@@ -619,10 +626,11 @@ impl App {
             description: Some("I send that; this stays here until it answers.".into()),
             means: Some(OptionMeans::Ask),
         });
-        if q.pick.is_empty() {
+        // What may stand elsewhere is looked for there first.
+        if q.pick.is_empty() && !o.option {
             q.pick = vec![q.options.len() - 1];
             q.basis = None;
-            q.why = Some(format!("It asks without {what}."));
+            q.why = Some(format!("I couldn't find {what}."));
         }
     }
 
@@ -754,7 +762,7 @@ impl App {
             };
             let s = if b.todo.len() == 1 { "" } else { "s" };
             let how = match (b.todo.len(), self.job_seen_at(i)) {
-                (0, _) => "steps missing".to_owned(),
+                (0, _) => "no steps found".to_owned(),
                 (_, Some(at)) => format!("seen {}", clock(at)),
                 (n, _) if open > 0 => format!("{n} {what}{s}, {open} not settled"),
                 (n, _) => format!("{n} {what}{s}"),
@@ -1007,7 +1015,7 @@ impl App {
         let (asked, hint) = (of(card.head), of(card.pinned.last().copied()));
         // The rows its marks, the question and the keys leave.
         let left = rows.saturating_sub(2 + hint);
-        let scroll = self.assistant.card_scroll();
+        let scroll = self.assistant.card_at(&card, rows);
         let sees = |scroll: usize| {
             let from = if scroll == 0 { 0 } else { scroll + asked };
             (from..scroll + left).contains(&at)

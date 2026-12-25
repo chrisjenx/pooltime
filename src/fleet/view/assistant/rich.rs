@@ -599,6 +599,11 @@ pub struct CardLink {
     pub bold: bool,
 }
 
+/// That `n` steps are under what is in sight.
+pub fn steps_more(n: usize) -> String {
+    format!("↓ {n} more step{}", if n == 1 { "" } else { "s" })
+}
+
 /// The card's lines and the links on them.
 #[derive(Clone, Debug, Default)]
 pub struct CardLines {
@@ -613,6 +618,12 @@ pub struct CardLines {
     pub pinned: Vec<(usize, usize)>,
     /// The lines of the question that is answered: with the title, over the rest.
     pub head: Option<(usize, usize)>,
+    /// The first line of each step of a job.
+    pub steps: Vec<usize>,
+    /// Where the card opens when it is longer than the screen.
+    pub start: Option<usize>,
+    /// What the card is about, and the line that says so, for where that is scrolled off.
+    pub title: Option<(usize, String)>,
     /// What has to be in sight for an answer to go: what is picked and written.
     pub must: Vec<(usize, usize)>,
     /// Where the cursor is (line, column), in what is being typed.
@@ -637,6 +648,8 @@ impl CardLines {
         }
         let whole = more.whole.into_iter();
         self.whole.extend(whole.map(|(a, b)| (a + at, b + at)));
+        self.steps.extend(more.steps.into_iter().map(|l| l + at));
+        self.start = self.start.or(more.start.map(|l| l + at));
         self.links.extend(more.links.into_iter().map(|mut l| {
             l.line += at;
             l
@@ -677,6 +690,9 @@ impl CardLines {
         });
         let up = usize::from(titled);
         let len = self.lines.len();
+        self.steps
+            .iter_mut()
+            .for_each(|l| *l = l.saturating_sub(up));
         self.keep = (self.keep).map(|(from, end)| (from.saturating_sub(up), end.min(len)));
         (title, out)
     }
@@ -742,18 +758,19 @@ impl CardLines {
         let moved = |n: usize| n.saturating_sub(if n < asked.end { 1 } else { up });
         self.keep = (self.keep).map(|(from, end)| (moved(from).min(len), moved(end).min(len)));
         self.cursor = self.cursor.map(|(line, col)| (moved(line), col));
+        self.steps.iter_mut().for_each(|l| *l = moved(*l));
         (Some(title), out)
     }
 
     /// Put the last pinned lines at the end of the screen that shows the lines `from..to`, where
     /// they are not in it, and the question above what is left: over what is there, but never over
-    /// what is being typed.
-    pub fn pin_at(&mut self, from: usize, to: usize) {
+    /// what is being typed. The first line that is not in sight for it.
+    pub fn pin_at(&mut self, from: usize, to: usize) -> usize {
         let Some((a, b)) = self.pinned.last().copied() else {
-            return;
+            return to;
         };
         if to > self.lines.len() {
-            return;
+            return to;
         }
         // Before anything is drawn over them.
         let question = self.head.map(|at| self.part(at));
@@ -762,12 +779,12 @@ impl CardLines {
         if a < from || b > to {
             at = to.saturating_sub(b - a).max(from);
             if typed.is_some_and(|l| (at..to).contains(&l)) {
-                return;
+                return to;
             }
             self.cover(at, self.part((a, b)), to);
         }
         let Some((q, end)) = self.head.filter(|(q, end)| *q < from || *end > at) else {
-            return;
+            return at;
         };
         let rows = end - q;
         let on = if q < from {
@@ -778,9 +795,14 @@ impl CardLines {
         let covers = |l: usize| (on..on + rows).contains(&l);
         // Something else is in sight too.
         if at.saturating_sub(from) <= rows || typed.is_some_and(covers) {
-            return;
+            return at;
         }
         self.cover(on, question.unwrap_or_default(), at);
+        if on > from {
+            on
+        } else {
+            at
+        }
     }
 
     /// Draw `part` over the lines from `at` on, up to `to`.

@@ -20,7 +20,7 @@ use super::home::{
 use super::images::hidden_images;
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
-use super::rich::{CardLines, Linker};
+use super::rich::{steps_more, CardLines, Linker};
 use super::sends::{Answered, Way, Words, HOLD};
 use super::{
     card_said, card_said_at, checks_short, clock, has_question, is_draft, item_peek, message_lines,
@@ -878,6 +878,7 @@ impl App {
         p.scroll = None;
         if let Some(mut old) = st.card.take() {
             old.scroll = 0;
+            old.moved = false;
             old.full = false;
             p.read.insert(old.id, old);
         }
@@ -2290,6 +2291,8 @@ impl App {
         }
         let below = count(&blocks[to..]);
         let more = to < blocks.len();
+        let steps = blocks.get(at).map_or(&[][..], |b| &b.out.steps);
+        let steps = steps.iter().filter(|l| **l >= scroll + room).count();
         for mut b in blocks.drain(from..to) {
             if over > 0 {
                 b.out.lines = b.out.lines.into_iter().skip(scroll).take(room).collect();
@@ -2307,7 +2310,9 @@ impl App {
         d.over = over;
         if pinned.len() > 0 {
             let left = over - scroll;
-            if left > 0 {
+            if steps > 0 {
+                d.line(mark(steps_more(steps)), None);
+            } else if left > 0 {
                 let s = if left == 1 { "" } else { "s" };
                 d.line(mark(format!("↓ {left} more line{s}")), None);
             }

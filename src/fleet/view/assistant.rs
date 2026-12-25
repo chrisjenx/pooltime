@@ -1006,6 +1006,8 @@ struct Card {
     loading: bool,
     /// How many lines of the body are scrolled off the top (short terminals).
     scroll: usize,
+    /// The owner scrolled it; until then a job opens at its steps.
+    moved: bool,
     /// When it opened from the list: an agree this soon after is dropped ([`AGREE_AFTER`]).
     opened: Option<Instant>,
 }
@@ -1023,6 +1025,7 @@ impl Card {
             requested: false,
             loading: false,
             scroll: 0,
+            moved: false,
             opened: None,
         }
     }
@@ -1186,6 +1189,13 @@ impl State {
     /// How far the card's body is scrolled.
     pub fn card_scroll(&self) -> usize {
         self.card.as_ref().map_or(0, |c| c.scroll)
+    }
+
+    /// The same as `card` is drawn on `rows`: where it starts until it is scrolled.
+    pub fn card_at(&self, card: &CardLines, rows: usize) -> usize {
+        let moved = self.card.as_ref().is_none_or(|c| c.moved);
+        let start = card.start.filter(|_| !moved && card.len() > rows);
+        start.unwrap_or_else(|| self.card_scroll())
     }
 
     /// The card's item as the lists have it now, with what the card's own fetch adds (the live
@@ -2041,15 +2051,15 @@ impl App {
             card.peek = peek;
             // Lines came in above where it was scrolled to: back to the top.
             card.scroll = 0;
+            card.moved = false;
         }
         self.reply_fit(Instant::now());
     }
 
     /// Scroll the card's body by `delta` lines, as far as it has lines past the screen.
     pub(super) fn card_scroll(&mut self, delta: isize) {
-        let len = self
-            .assistant_card_lines(self.width as usize, self.page, self.wall_ms())
-            .len();
+        let lines = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
+        let len = lines.len();
         // The screen's rows (`page` + 1); a card taller than that gives two of them to its
         // "more" markers.
         let rows = self.page + 1;
@@ -2058,8 +2068,10 @@ impl App {
         } else {
             0
         };
+        let was = self.assistant.card_at(&lines, rows).min(most);
         if let Some(card) = self.assistant.card.as_mut() {
-            card.scroll = (card.scroll as isize + delta).clamp(0, most as isize) as usize;
+            card.scroll = (was as isize + delta).clamp(0, most as isize) as usize;
+            card.moved = true;
         }
     }
 
@@ -3749,6 +3761,11 @@ impl App {
         let must = std::mem::take(&mut block.must).into_iter();
         out.must = must.map(|(from, end)| (from + at, end + at)).collect();
         out.append(block);
+        out.title = Some((at, title));
+        // No further than to the end of it, which is in sight from its start where it fits.
+        let past = out.len().saturating_sub(rows.saturating_sub(1));
+        let fits = out.len() <= rows;
+        out.start = out.start.filter(|_| !fits).map(|s| s.min(past));
 
         // What it has open: its PRs, and the work still running.
         let mut lead = Some(label(if o.prs.len() == 1 { "PR" } else { "PRs" }));

@@ -12,14 +12,14 @@ use super::super::first::Stage;
 use super::super::home::{clip, ends};
 use super::super::page::page_frame;
 use super::super::reply::CHANGED;
-use super::super::rich::{CardLines, CardLink, Linker};
+use super::super::rich::{CardLines, Linker};
 use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open};
 use super::{rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
 use crate::fleet::guess;
-use crate::fleet::proto::{DialogQuestion, ItemBrief, OptionMeans, TodoStep, Whose};
+use crate::fleet::proto::{DialogQuestion, ItemBrief, OptionMeans, Whose};
 use crate::fleet::view::model::pad;
-use crate::fleet::view::ui::{safe_url, AMBER, GREEN, GREY, LAVENDER};
+use crate::fleet::view::ui::{AMBER, GREEN, GREY, LAVENDER};
 
 /// The assistant's own colour, used for its choice alone.
 const MINE: Color = Color::Rgb(0x56, 0xd6, 0xc2);
@@ -52,30 +52,6 @@ fn span_of(n: usize) -> String {
     match n {
         1 => "1".into(),
         n => format!("1-{n}"),
-    }
-}
-
-/// `, from #52`: where the steps of a job stand.
-fn from_where(steps: &[TodoStep]) -> String {
-    let mut from: Vec<&str> = Vec::new();
-    for s in steps {
-        let of = match s.link {
-            Some(_) if !s.from.is_empty() => s.from.as_str(),
-            _ => "its message",
-        };
-        if !from.contains(&of) {
-            from.push(of);
-        }
-    }
-    let from: Vec<&str> = from
-        .into_iter()
-        .map(|f| f.strip_prefix("issue ").unwrap_or(f))
-        .collect();
-    match from[..] {
-        [] => String::new(),
-        [one] => format!(", from {one}"),
-        [one, two] => format!(", from {one} and {two}"),
-        [one, ..] => format!(", from {one} and {} more", from.len() - 1),
     }
 }
 
@@ -213,9 +189,16 @@ impl App {
         };
         gap(&mut out);
         self.dialog_title(&mut out, f, fr);
+        let job = out.len();
         if !f.job || f.tab == Tab::Job {
             self.dialog_job(&mut out, i, title, linker, fr);
         }
+        // On a tab of its own the steps scroll: this stays with the keys.
+        let elsewhere = out.len();
+        if !f.job {
+            self.dialog_elsewhere(&mut out, i, f, fr);
+        }
+        let stays = fr.full && out.len() > elsewhere;
         gap(&mut out);
         let from = out.len();
         match f.slot() {
@@ -231,6 +214,12 @@ impl App {
                     linker,
                     fr,
                 );
+                // The card scrolls, too: it stays with the question there.
+                // That no steps were found says nothing without the job.
+                let first = if out.steps.is_empty() { job } else { elsewhere };
+                if let Some((from, _)) = out.head.as_mut().filter(|_| stays) {
+                    *from = first;
+                }
                 self.dialog_advice(&mut out, i, s, linker, fr);
             }
             None if f.tab == Tab::Job => out.keep = Some((0, 1)),
@@ -243,6 +232,9 @@ impl App {
             out.push(Line::raw(""));
         }
         let hint = out.len();
+        if f.tab == Tab::Job {
+            self.dialog_elsewhere(&mut out, i, f, fr);
+        }
         self.dialog_hint(&mut out, i, f, fr, waits);
         out.pinned.push((hint, out.len()));
         out.keep = Some((first, out.len()));
@@ -318,7 +310,9 @@ impl App {
         // What a job names is on its own rows.
         let named = |l: &crate::fleet::looks::Look| {
             job.is_some_and(|b| {
-                let mut links = b.todo.iter().filter_map(|s| s.link.as_ref());
+                let steps = b.todo.iter().map(|s| &s.link);
+                let steps = steps.chain(b.passages.iter().map(|p| &p.link));
+                let mut links = steps.chain(b.also.iter().map(|a| &a.link)).flatten();
                 let there = b.job_where.as_ref().is_some_and(|w| w.target == l.target);
                 there || links.any(|t| *t == l.target)
             })
@@ -496,112 +490,6 @@ impl App {
             }
         }
         out.push(Line::from(spans));
-    }
-
-    /// What there is to do for the owner: what, where, and each step with the value its source has.
-    fn dialog_job(&self, out: &mut CardLines, i: &AItem, title: &str, linker: Linker, fr: &Frame) {
-        let Some(b) = i.brief.as_deref().filter(|b| b.job == Some(true)) else {
-            return;
-        };
-        let grey = Style::new().fg(GREY);
-        let amber = Style::new().fg(AMBER);
-        let bold = Style::new().add_modifier(Modifier::BOLD);
-        let text_w = fr.edge.saturating_sub(fr.text).max(8);
-        let label = |l: &str, style: Style| {
-            let l = pad(l, fr.text - fr.indent);
-            Span::styled(format!("{}{l}", " ".repeat(fr.indent)), style)
-        };
-        let blank = || vec![Span::raw(" ".repeat(fr.text))];
-        let what = b.job_what.as_deref().unwrap_or(title);
-        let mut what = one_line(what).trim_end_matches('.').to_owned();
-        what.push_str(&from_where(&b.todo));
-        let urls = self.look_urls(i);
-        let looked = self.assistant.looked.get(&i.id);
-        let mut key = self.look_key(i, looked, &urls, text_w);
-        if let Some(s) = key.last_mut().filter(|s| s.content.starts_with(" look")) {
-            s.content = " open it".into();
-        }
-        let first = vec![label("Your job", amber)];
-        let at = (text_w, fr.edge);
-        out.wrapped_right(first, blank(), &what, linker, at, key, bold);
-        if let Some(w) = b.job_where.as_ref().filter(|w| !w.label.trim().is_empty()) {
-            let known = i.looks.iter().position(|l| l.target == w.target);
-            let url = known.and_then(|n| urls.get(n).cloned().flatten());
-            let web = w.target.starts_with("https://") && safe_url(&w.target);
-            let url = url.or(web.then(|| w.target.clone()));
-            let text = cut_cols(&one_line(&w.label), text_w);
-            let mut style = Style::new();
-            if let Some(url) = url {
-                style = style.add_modifier(Modifier::UNDERLINED);
-                out.links.push(CardLink {
-                    line: out.lines.len(),
-                    col: fr.text,
-                    text: text.clone(),
-                    url,
-                    fg: None,
-                    bold: false,
-                });
-            }
-            let row = vec![label("Where", grey), Span::styled(text, style)];
-            out.push(Line::from(row));
-        }
-        if b.todo.is_empty() {
-            let text = "I found no steps.";
-            let style = Style::new();
-            out.wrapped(blank(), blank(), text, linker, text_w, None, style);
-            return;
-        }
-        // Names and values in two columns, where the names are short.
-        let name = |s: &TodoStep| {
-            let named = s.value.is_some() || s.open;
-            named.then(|| one_line(s.what()))
-        };
-        let most = if text_w < 80 { 20 } else { 26 };
-        let widths = b.todo.iter().filter_map(name).map(|n| n.width());
-        let col = widths.filter(|w| *w <= most).max().unwrap_or(0) + 2;
-        for s in &b.todo {
-            let short = name(s).filter(|n| n.width() + 2 <= col);
-            let open = s.open.then(|| match s.note.as_deref().map(one_line) {
-                Some(n) if !n.is_empty() => ("not settled", format!(" · {n}")),
-                _ => ("not settled", String::new()),
-            });
-            let mut first = blank();
-            let (lead, text) = match (&short, &s.value) {
-                (Some(n), v) => {
-                    first.push(Span::raw(pad(n, col)));
-                    (col, v.as_deref().map(one_line).unwrap_or_default())
-                }
-                (None, _) => {
-                    first.push(Span::styled("- ", grey));
-                    let all = if s.open { s.what() } else { &s.text };
-                    (2, one_line(all))
-                }
-            };
-            let next = || vec![Span::raw(" ".repeat(fr.text + lead))];
-            let room = text_w.saturating_sub(lead).max(8);
-            let Some((state, note)) = open else {
-                out.wrapped(first, next(), &text, linker, room, None, Style::new());
-                continue;
-            };
-            if !text.is_empty() {
-                // Too long for the column: how it stands goes under it.
-                out.wrapped(first, next(), &text, linker, room, None, Style::new());
-                first = next();
-            }
-            first.push(Span::styled(state, bold));
-            let used = state.width();
-            let (row, room) = (first.clone(), room.saturating_sub(used).max(8));
-            if note.is_empty() {
-                out.push(Line::from(row));
-            } else {
-                first.push(Span::styled(" · ", grey));
-                let note = note.trim_start_matches(" · ");
-                let room = room.saturating_sub(3).max(8);
-                // Where rows are short its card has the rest.
-                let most = (!fr.full && !fr.fit.told).then_some(1);
-                out.wrapped(first, next(), note, linker, room, most, Style::new());
-            }
-        }
     }
 
     /// Whether the job of `i` and its question need a tab each: they don't fit the page together.

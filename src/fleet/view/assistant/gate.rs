@@ -147,7 +147,10 @@ impl App {
         }
         let at = |app: &App| {
             let page = app.assistant.page.as_ref().map(super::page::Page::scrolled);
-            (app.assistant.card_scroll(), page)
+            (
+                app.assistant.card.as_ref().map(|c| (c.scroll, c.moved)),
+                page,
+            )
         };
         let was = at(self);
         self.part_seen();

@@ -6354,6 +6354,7 @@ mod assistant {
         mod first;
         mod footer;
         mod gate;
+        mod jobs;
         mod line;
         mod looks;
         mod random;

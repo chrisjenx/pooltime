@@ -1,0 +1,417 @@
+//! A job for the owner: its steps on the page, the passage they stand in on the card, and what is
+//! not here said on both.
+
+use super::dialog::{page_of, page_with, row, samples, sent, sized};
+use super::*;
+
+const SIZES: [(u16, u16); 2] = [(120, 40), (80, 24)];
+const ISSUE: &str = "https://github.com/acme/shop-app/issues/52";
+
+/// Item `id` of the jobs whose steps are not all known.
+fn more(id: i64) -> Value {
+    samples("more_jobs", &[id]).remove(0)
+}
+
+/// Item 15 with `n` steps, `above` lines before them and one after.
+fn long(n: usize, above: usize) -> Value {
+    let mut v = more(15);
+    let steps = (1..=n).map(|n| {
+        json!({"do": format!("Box {n}: On"), "value": "On", "from": "issue #52", "link": ISSUE})
+    });
+    v["brief"]["todo"] = steps.collect();
+    let line = |n: usize, text: String| json!({"n": n, "text": text});
+    let mut lines: Vec<Value> = (1..=above)
+        .map(|k| line(k, format!("Before {k}.")))
+        .collect();
+    let mut head = line(above + 1, "| Box | State |".into());
+    head["over"] = json!(true);
+    lines.push(head);
+    for k in 0..n {
+        let mut l = line(above + 2 + k, format!("| Box {} | On |", k + 1));
+        l["step"] = json!(k);
+        lines.push(l);
+    }
+    lines.push(line(above + 2 + n, "Leave the **rest**.".into()));
+    v["brief"]["passages"] =
+        json!([{"from": "issue #52", "link": ISSUE, "of": above + 2 + n, "lines": lines}]);
+    v
+}
+
+fn on(v: Value, (w, h): (u16, u16)) -> App {
+    let mut a = page_of(vec![v]);
+    sized(&mut a, w, h);
+    a
+}
+
+/// The same with its card open.
+fn card(v: Value, size: (u16, u16)) -> App {
+    let mut a = on(v, size);
+    for _ in 0..3 {
+        if !a.assistant.card_open() {
+            press(&mut a, KeyCode::Right);
+        }
+    }
+    assert!(a.assistant.card_open());
+    a
+}
+
+/// The text the screen has links on, with their rows.
+fn links(a: &App, (w, h): (u16, u16)) -> Vec<(usize, String)> {
+    let area = ratatui::layout::Rect::new(0, 0, w, h);
+    let hit = crate::fleet::view::ui::hit(a, area, Instant::now(), NOW);
+    let all = hit.links.iter();
+    all.map(|l| (usize::from(l.y), l.text.clone())).collect()
+}
+
+/// The steps stand out, lined up, under what leads them in; what is around them and where else to
+/// look is under them.
+#[test]
+fn the_page_has_the_steps_and_says_what_is_around_them() {
+    let when =
+        crate::fleet::view::assistant::clock(more(15)["brief"]["also"][1]["at"].as_u64().unwrap());
+    for size in SIZES {
+        let a = on(more(15), size);
+        let lines = lines_of(&a, size.0, size.1);
+        let at = row_with(&lines, "  Field             Answer");
+        let want = [
+            "▸ Email address     Collected · account management",
+            "▸ Name              Collected · account management",
+            "▸ Delivery address  Collected · app functionality",
+            "  Photos            asked the lawyer",
+        ];
+        for (n, w) in want.iter().enumerate() {
+            assert!(lines[at + 1 + n].contains(w), "{w}: {lines:?}");
+        }
+        let text = lines.join("\n");
+        assert!(
+            text.contains(&format!("an earlier message, {when}")),
+            "{text}"
+        );
+        // On a tab of its own the question is before the card, and this stays with the keys.
+        let more = "→ 7 of 9 lines as written · Also see: #57 (not looked at)";
+        let more = row_with(&lines, more);
+        assert_eq!(more == at + 5, size == SIZES[0], "{lines:?}");
+        assert_eq!(lines[more].contains("→ → "), size == SIZES[1], "{lines:?}");
+        assert!(links(&a, size).contains(&(more, "#57".into())));
+        assert!(!text.contains("▸ Photos"), "no step: {text}");
+        assert!(text.contains("4 named in its other messages"), "{text}");
+        assert!(!text.contains('|'), "{text}");
+    }
+    // Nothing around them, and nowhere else: nothing is said.
+    let mut v = more(15);
+    v["brief"]["passages"] = json!([]);
+    v["brief"]["also"] = json!([]);
+    let text = screen(&on(v, SIZES[0]), 120, 40);
+    assert!(
+        !text.contains("as written") && !text.contains("Also see"),
+        "{text}"
+    );
+}
+
+/// The card has the whole passage in its order, only the steps marked, and says what is left out.
+#[test]
+fn the_card_has_the_passage_as_written() {
+    let a = card(more(15), (120, 40));
+    let lines = lines_of(&a, 120, 40);
+    let at = row_with(&lines, "  The data form");
+    let want = [
+        "    Field             Answer",
+        "  ▸ Email address     Collected · account management",
+        "  ▸ Name              Collected · account management",
+        "  ▸ Delivery address  Collected · app functionality",
+        "    Photos            asked the lawyer",
+        "    … 2 lines left out here",
+        "    Skip the photos until I say so.",
+        "    +14 lines around this, not shown",
+        "    Also see: #57 (not looked at)",
+    ];
+    for (n, w) in want.iter().enumerate() {
+        assert!(lines[at + 1 + n].contains(w), "{w}: {lines:?}");
+    }
+    // Told apart by more than the mark: the rest is dimmed.
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| drop(render(f, &a, Instant::now(), NOW)))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let color = |row: usize, text: &str| {
+        let x = lines[row]
+            .find(text)
+            .map(|b| lines[row][..b].chars().count());
+        buf[(x.unwrap() as u16, row as u16)].fg
+    };
+    assert_ne!(color(at + 2, "Email"), color(at + 5, "Photos"));
+}
+
+/// Its markdown is read, but for a line of code.
+#[test]
+fn a_passage_shows_no_markdown() {
+    let mut v = more(15);
+    let l = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+    l[0]["text"] = json!("### Under **Policy**:");
+    l[5] = json!({"n": 6, "text": "- Run `a**b` in **bold**, see [the list](https://x.example/l)"});
+    l[6] = json!({"n": 9, "text": "## a **b** `c`", "code": true});
+    let text = screen(&card(v.clone(), (120, 40)), 120, 40);
+    assert!(text.contains("  Under Policy:"), "{text}");
+    assert!(text.contains("- Run a**b in bold, see the list"), "{text}");
+    assert!(text.contains("## a **b** `c`"), "{text}");
+    // The same of a step and what leads it in, on the page.
+    v["brief"]["passages"][0]["lines"][1]["text"] = json!("Set **these** in `Data safety`:");
+    v["brief"]["todo"][0] = json!({"do": "Press **Save** in `Policy`", "from": "message"});
+    let text = screen(&on(v, (120, 40)), 120, 40);
+    assert!(text.contains("  Set these in Data safety:"), "{text}");
+    assert!(text.contains("▸ Press Save in Policy"), "{text}");
+}
+
+/// The line right after the last step is on the page too, dimmed and with no mark: it may turn the
+/// steps around.
+#[test]
+fn the_line_after_the_last_step_is_on_the_page() {
+    let mut v = more(15);
+    let l = &mut v["brief"]["passages"][0]["lines"][5];
+    l["text"] = json!("- Or rather, **don't**.");
+    for size in SIZES {
+        let lines = lines_of(&on(v.clone(), size), size.0, size.1);
+        let at = row_with(&lines, "▸ Delivery address");
+        assert!(
+            lines[at + 1].contains("                 Or rather, don't."),
+            "{lines:?}"
+        );
+    }
+    // Any other line is only on the card.
+    v["brief"]["passages"][0]["lines"][5]["after"] = json!(false);
+    assert!(!screen(&on(v, SIZES[0]), 120, 40).contains("Or rather"));
+}
+
+/// Only a step has its mark, whatever a source writes; code keeps its indent.
+#[test]
+fn no_other_line_looks_like_a_step() {
+    let mut v = more(15);
+    let l = v["brief"]["passages"][0]["lines"].as_array_mut().unwrap();
+    l[1]["text"] = json!("▸ Set these:");
+    l[5]["text"] = json!("| ▸ Photos | asked the lawyer |");
+    l[6] = json!({"n": 9, "text": "  indented();", "code": true});
+    let page = screen(&on(v.clone(), SIZES[0]), 120, 40);
+    let card = screen(&card(v, SIZES[0]), 120, 40);
+    for text in [&page, &card] {
+        assert_eq!(text.matches('▸').count(), 3, "{text}");
+        assert!(
+            text.contains("  Set these:") && text.contains("Photos"),
+            "{text}"
+        );
+    }
+    assert!(card.contains("                 indented();"), "{card}");
+}
+
+/// More places than there is room for are counted, each with what it stands for.
+#[test]
+fn places_that_are_not_named_are_counted() {
+    let mut v = more(15);
+    let mut also: Vec<Value> = (60..65)
+        .map(|n| json!({"label": format!("#{n}")}))
+        .collect();
+    also.push(json!({"label": "7 named in its other messages", "other": true, "more": 7}));
+    v["brief"]["also"] = json!(also);
+    let text = screen(&on(v.clone(), SIZES[0]), 120, 40);
+    assert!(text.contains("#63 · +8"), "{text}");
+    let text = screen(&card(v, SIZES[0]), 120, 40);
+    assert!(
+        text.contains("#64 · 7 named in its other messages"),
+        "{text}"
+    );
+}
+
+/// The sentences of one paragraph run on, but for those that are steps.
+#[test]
+fn a_paragraph_stays_one() {
+    let mut v = more(15);
+    v["brief"]["passages"][0]["lines"] = json!([
+        {"n": 1, "text": "First this."},
+        {"n": 2, "text": "Then that.", "joined": true},
+        {"n": 3, "text": "Press Save.", "joined": true, "step": 0},
+        {"n": 4, "text": "Not twice.", "joined": true},
+    ]);
+    v["brief"]["passages"][0]["of"] = json!(4);
+    let lines = lines_of(&card(v, (120, 40)), 120, 40);
+    let at = row_with(&lines, "    First this. Then that.");
+    assert!(lines[at + 1].contains("▸ Press Save."), "{lines:?}");
+    assert!(lines[at + 2].contains("  Not twice."), "{lines:?}");
+}
+
+/// Without steps it says what it knows: that it found none, and where they may be.
+#[test]
+fn no_steps_found_says_where_to_look() {
+    for size in SIZES {
+        for a in [on(more(16), size), card(more(16), size)] {
+            let lines = lines_of(&a, size.0, size.1);
+            let text = lines.join("\n");
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let want = "I found no steps · Also see: #52 (cut";
+            assert!(flat.contains(want), "{text}");
+            assert!(
+                flat.contains("Your job Update the store's data form"),
+                "{text}"
+            );
+            assert!(flat.contains("couldn't read #57"), "{text}");
+            assert!(!text.contains("didn't say"), "{text}");
+        }
+    }
+    // To ask is an option there, and the pick only where there is nowhere else to look.
+    let a = on(more(16), SIZES[0]);
+    assert!(row(&a, "4. Ask it first").starts_with("4."), "no mark");
+    assert!(row(
+        &on(samples("needs_you", &[7]).remove(0), SIZES[0]),
+        "I'd say"
+    )
+    .contains("no steps"));
+    // The same where the view adds that option.
+    for (also, picks) in [(json!([]), true), (json!([{"label": "#57"}]), false)] {
+        let mut v = more(16);
+        v["brief"]["also"] = also;
+        v["brief"]["dialog"][0]["options"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let text = screen(&on(v, SIZES[0]), 120, 40);
+        assert!(text.contains("4. Ask it for the steps first"), "{text}");
+        assert_eq!(text.contains("✦ 4."), picks, "{text}");
+        assert!(!text.contains("It asks without"), "{text}");
+    }
+}
+
+/// Where the screen cuts the list it says how many steps are left; that, and where else to look, stay
+/// wherever it is scrolled to, and no step is passed over.
+#[test]
+fn a_cut_list_says_how_many_are_left() {
+    for (steps, size) in [(24, (80, 24)), (30, (120, 40)), (14, (80, 24))] {
+        for whole in [false, true] {
+            let mut a = match whole {
+                true => card(long(steps, 0), size),
+                false => on(long(steps, 0), size),
+            };
+            let mut seen = std::collections::BTreeSet::<usize>::new();
+            for n in 0..40 {
+                let text = screen(&a, size.0, size.1);
+                assert!(text.contains("Also see: #57"), "card: {whole}, {n}: {text}");
+                let has = (1..=steps).filter(|n| text.contains(&format!("▸ Box {n} ")));
+                let has: Vec<usize> = has.collect();
+                if let Some(last) = has.last().filter(|l| **l < steps) {
+                    let s = if steps - last == 1 { "" } else { "s" };
+                    let want = format!("↓ {} more step{s}", steps - last);
+                    assert!(text.contains(&want), "card: {whole}, {n}: {want} {text}");
+                } else if has.last() == Some(&steps) {
+                    assert!(!text.contains("more step"), "{text}");
+                }
+                seen.extend(has);
+                press(
+                    &mut a,
+                    [KeyCode::Down, KeyCode::PageDown][usize::from(whole)],
+                );
+            }
+            assert_eq!(seen.len(), steps, "card: {whole}: {seen:?}");
+        }
+    }
+}
+
+/// However small the screen, the card opens on the steps: from what leads them in, with what is
+/// above them told.
+#[test]
+fn a_small_card_opens_on_the_steps() {
+    for above in [0, 1, 9, 30] {
+        let mut a = card(long(24, above), (80, 24));
+        let s = screen(&a, 80, 24);
+        assert!(
+            s.contains("▸ Box 1 ") && s.contains("▸ Box 5 "),
+            "{above}: {s}"
+        );
+        assert!(s.contains("Box     State"), "{above}: {s}");
+        assert!(s.contains("Store data form"), "its title: {s}");
+        let up = s.lines().find(|l| l.contains('↑')).unwrap_or_default();
+        assert!(up.contains(" lines"), "{above}: {s}");
+        // The message is above it.
+        for _ in 0..12 {
+            press(&mut a, KeyCode::PageUp);
+        }
+        let s = screen(&a, 80, 24);
+        assert!(s.contains("I can't sign in to the store console"), "{s}");
+        press(&mut a, KeyCode::PageDown);
+        assert_ne!(screen(&a, 80, 24), s);
+    }
+    // With room for all of it, it starts at its start.
+    let s = screen(&card(more(15), (120, 40)), 120, 40);
+    assert!(s.contains("I can't sign in") && !s.contains('↑'), "{s}");
+}
+
+/// A long job is answered on its card, and where its steps are a tab.
+#[test]
+fn a_long_job_is_answered_where_it_is_read() {
+    let mut a = card(long(24, 3), (80, 24));
+    ch(&mut a, '1');
+    later(&mut a, KeyCode::Enter);
+    if a.assistant.held_text().is_none() {
+        later(&mut a, KeyCode::Enter);
+    }
+    assert_eq!(sent(&mut a)[0].picked, ["Done, the form is updated"]);
+}
+
+/// Other steps are another question.
+#[test]
+fn a_change_to_the_steps_is_looked_at_first() {
+    type Change = fn(&mut Value);
+    let changes: [(&str, bool, Change); 6] = [
+        ("a value", true, |b| {
+            b["todo"][1]["value"] = json!("Not collected")
+        }),
+        ("one less", true, |b| {
+            drop(b["todo"].as_array_mut().unwrap().pop())
+        }),
+        ("what leads them in", true, |b| {
+            b["passages"][0]["lines"][1]["text"] = json!("Never do these:");
+        }),
+        ("the line right after", true, |b| {
+            b["passages"][0]["lines"][5]["text"] = json!("| Photos | later |");
+        }),
+        ("a line around them", false, |b| {
+            b["passages"][0]["lines"][6]["text"] = json!("Photos can wait.");
+        }),
+        ("another place", false, |b| b["also"] = json!([])),
+    ];
+    for (what, asks, change) in changes {
+        let mut a = on(more(15), SIZES[0]);
+        ch(&mut a, '1');
+        let mut v = more(15);
+        change(&mut v["brief"]);
+        load(&mut a, overview(vec![v], vec![], vec![]), vec![]);
+        later(&mut a, KeyCode::Enter);
+        assert_eq!(a.assistant.held_text().is_none(), asks, "{what}");
+        if asks {
+            later(&mut a, KeyCode::Enter);
+            assert!(a.assistant.held_text().is_some(), "{what}");
+        }
+    }
+}
+
+/// A closed job says how many steps it has, or that none were found.
+#[test]
+fn a_closed_job_says_what_it_has() {
+    for (v, want) in [
+        (more(15), "3 values"),
+        (more(16), "no steps found"),
+        (samples("needs_you", &[7]).remove(0), "no steps found"),
+        (
+            samples("needs_you", &[6]).remove(0),
+            "10 values, 1 not settled",
+        ),
+    ] {
+        let mut a = page_with(samples("needs_you", &[4]), vec![v], vec![]);
+        sized(&mut a, 120, 40);
+        for _ in 0..12 {
+            if screen(&a, 120, 40).contains("❯ Your jobs") {
+                break;
+            }
+            press(&mut a, KeyCode::Down);
+        }
+        press(&mut a, KeyCode::Right);
+        let line = row(&a, "Store data form  ");
+        assert!(line.contains(&format!("a job for you · {want} ")), "{line}");
+    }
+}

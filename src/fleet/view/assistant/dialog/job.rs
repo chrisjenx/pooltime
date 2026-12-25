@@ -1,0 +1,474 @@
+//! A job for the owner, above its question. The page has its steps with what leads them in; the card
+//! the passages they stand in, as written. Only the steps have a mark: what is around them is dimmed,
+//! and whatever is not here is said.
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+use super::super::asks::cut_cols;
+use super::super::block::Frame;
+use super::super::rich::{CardLines, CardLink, Linker};
+use super::super::todo::{besides, plain, put, read, said_in, undashed, Piece, Says, PLACES};
+use super::super::{clock, one_line, wrap, AItem, App};
+use super::{Fill, Tab};
+use crate::fleet::proto::{ItemBrief, TodoLine, TodoPassage, TodoStep};
+use crate::fleet::view::model::pad;
+use crate::fleet::view::ui::{safe_url, AMBER, GREY};
+
+/// What tells a step from what is around it, without colour too.
+const STEP: &str = "▸ ";
+/// How many rows may stand between what the job is and its first step where the card opens on the
+/// first of them; else it opens on what leads the steps in.
+const NEAR: usize = 6;
+
+/// The job of `i`, where it is one.
+pub(super) fn job_of(i: &AItem) -> Option<&ItemBrief> {
+    i.brief.as_deref().filter(|b| b.job == Some(true))
+}
+
+/// `, from #52`: where the steps of a job stand.
+fn from_where(steps: &[TodoStep]) -> String {
+    let mut from: Vec<&str> = Vec::new();
+    for s in steps {
+        let of = match s.link {
+            Some(_) if !s.from.is_empty() => s.from.as_str(),
+            _ => "its message",
+        };
+        if !from.contains(&of) {
+            from.push(of);
+        }
+    }
+    let from: Vec<&str> = from
+        .into_iter()
+        .map(|f| f.strip_prefix("issue ").unwrap_or(f))
+        .collect();
+    match from[..] {
+        [] => String::new(),
+        [one] => format!(", from {one}"),
+        [one, two] => format!(", from {one} and {two}"),
+        [one, ..] => format!(", from {one} and {} more", from.len() - 1),
+    }
+}
+
+/// The cells of a table's row.
+fn cells(l: &TodoLine) -> Option<Vec<String>> {
+    let row = l.text.trim().strip_prefix('|')?.strip_suffix('|')?;
+    let row = row.replace("\\|", "\u{0}");
+    let cell = |c: &str| read(l, &c.replace('\u{0}', "|"));
+    (!l.code).then(|| row.split('|').map(cell).collect())
+}
+
+/// How wide each column of these rows but the last is; none where they have no room beside it.
+fn columns(rows: &[Vec<String>], text_w: usize) -> Option<Vec<usize>> {
+    let n = rows.first()?.len();
+    let wide = |c: usize| {
+        rows.iter()
+            .filter_map(|r| r.get(c))
+            .map(|t| t.width())
+            .max()
+    };
+    let of: Vec<usize> = (0..n.saturating_sub(1)).filter_map(wide).collect();
+    let fits = of.iter().map(|w| w + 2).sum::<usize>() * 2 <= text_w;
+    (n > 1 && fits && rows.iter().all(|r| r.len() == n)).then_some(of)
+}
+
+/// The cells of `row` but the last, in their columns; and the last.
+fn lined(row: &[String], columns: &[usize]) -> (String, String) {
+    let first = row.iter().zip(columns);
+    let first = first.map(|(t, w)| pad(t, t.width().max(*w) + 2));
+    (first.collect(), row.last().cloned().unwrap_or_default())
+}
+
+/// What the page has of the passages, but the steps: each line with the number of its step.
+#[derive(Default)]
+struct Around<'a> {
+    /// What leads a step in, once each.
+    over: Vec<(usize, &'a TodoLine)>,
+    /// The line after the last step of a passage: it may turn the steps around.
+    after: Vec<(usize, &'a TodoLine)>,
+    /// How many lines of the passages the page has, the steps too.
+    has: usize,
+}
+
+fn around(b: &ItemBrief) -> Around<'_> {
+    let mut out = Around::default();
+    let mut has = std::collections::BTreeSet::new();
+    for (n, s) in b.todo.iter().enumerate() {
+        for (k, p) in b.passages.iter().enumerate() {
+            let is = |l: &TodoLine| l.step == Some(n as u32);
+            let Some(at) = p.lines.iter().position(is) else {
+                continue;
+            };
+            for l in p.lines[..at].iter().filter(|l| l.over && l.step.is_none()) {
+                if has.insert((k, l.n)) && !said_in(l, &s.text) {
+                    out.over.push((n, l));
+                }
+            }
+            has.extend(p.lines.iter().filter(|l| is(l)).map(|l| (k, l.n)));
+            let last = p.lines.iter().rposition(|l| l.step.is_some());
+            let last = last.filter(|at| is(&p.lines[*at]));
+            let next = last.and_then(|at| p.lines.get(at + 1));
+            if let Some(l) = next.filter(|l| l.after) {
+                has.insert((k, l.n));
+                out.after.push((n, l));
+            }
+        }
+    }
+    out.has = has.len();
+    out
+}
+
+/// What decides what the owner does: the steps, what leads them in and what
+/// comes right after.
+pub(super) fn deciding(i: &AItem) -> Vec<String> {
+    let Some(b) = job_of(i) else {
+        return Vec::new();
+    };
+    let step = |s: &TodoStep| {
+        let part = |t: &Option<String>| t.clone().unwrap_or_default();
+        format!(
+            "{}\n{}\n{}\n{}",
+            s.text,
+            part(&s.value),
+            s.open,
+            part(&s.note)
+        )
+    };
+    let said = around(b);
+    let said = said.over.into_iter().chain(said.after);
+    let said = said.map(|(n, l)| format!("{n}\n{}", l.text));
+    b.todo.iter().map(step).chain(said).collect()
+}
+
+impl App {
+    /// What there is to do for the owner: what, where, and the steps.
+    pub(super) fn dialog_job(
+        &self,
+        out: &mut CardLines,
+        i: &AItem,
+        title: &str,
+        linker: Linker,
+        fr: &Frame,
+    ) {
+        let Some(b) = job_of(i) else {
+            return;
+        };
+        let grey = Style::new().fg(GREY);
+        let amber = Style::new().fg(AMBER);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let text_w = fr.edge.saturating_sub(fr.text).max(8);
+        let label = |l: &str, style: Style| {
+            let l = pad(l, fr.text - fr.indent);
+            Span::styled(format!("{}{l}", " ".repeat(fr.indent)), style)
+        };
+        let blank = || vec![Span::raw(" ".repeat(fr.text))];
+        let from = out.len();
+        let what = b.job_what.as_deref().unwrap_or(title);
+        let mut what = one_line(what).trim_end_matches('.').to_owned();
+        what.push_str(&from_where(&b.todo));
+        let urls = self.look_urls(i);
+        let looked = self.assistant.looked.get(&i.id);
+        let mut key = self.look_key(i, looked, &urls, text_w);
+        if let Some(s) = key.last_mut().filter(|s| s.content.starts_with(" look")) {
+            s.content = " open it".into();
+        }
+        let first = vec![label("Your job", amber)];
+        let at = (text_w, fr.edge);
+        out.wrapped_right(first, blank(), &what, linker, at, key, bold);
+        if let Some(w) = b.job_where.as_ref().filter(|w| !w.label.trim().is_empty()) {
+            let known = i.looks.iter().position(|l| l.target == w.target);
+            let url = known.and_then(|n| urls.get(n).cloned().flatten());
+            let web = w.target.starts_with("https://") && safe_url(&w.target);
+            let url = url.or(web.then(|| w.target.clone()));
+            let text = cut_cols(&one_line(&w.label), text_w);
+            let mut style = Style::new();
+            if let Some(url) = url {
+                style = style.add_modifier(Modifier::UNDERLINED);
+                out.links.push(CardLink {
+                    line: out.lines.len(),
+                    col: fr.text,
+                    text: text.clone(),
+                    url,
+                    fg: None,
+                    bold: false,
+                });
+            }
+            let row = vec![label("Where", grey), Span::styled(text, style)];
+            out.push(Line::from(row));
+        }
+        if !fr.full || b.passages.is_empty() {
+            job_steps(out, b, |_| true, linker, fr);
+            return;
+        }
+        let mut lead = None;
+        for p in &b.passages {
+            // One alone is named in the row above.
+            if b.passages.len() > 1 || b.todo.is_empty() {
+                let mut piece = Piece::say("", grey);
+                piece.name = match (&p.link, p.at) {
+                    (Some(_), _) => p.from.strip_prefix("issue ").unwrap_or(&p.from).to_owned(),
+                    (None, Some(at)) => format!("another message, {}", clock(at)),
+                    (None, None) => "its message".into(),
+                };
+                piece.link.clone_from(&p.link);
+                put(out, vec![piece], |_| blank(), self.opens(i), fr);
+            }
+            let first = passage(out, p, linker, fr);
+            lead = lead.or(first);
+        }
+        // A step that stands in none of them.
+        let stands = |n: usize| {
+            let mut all = b.passages.iter().flat_map(|p| &p.lines);
+            all.any(|l| l.step == Some(n as u32))
+        };
+        job_steps(out, b, |n| !stands(n), linker, fr);
+        out.start = match (lead, out.steps.first()) {
+            (Some(lead), Some(step)) if step - from > NEAR => Some(lead),
+            (_, Some(_)) => Some(from),
+            _ => None,
+        };
+    }
+
+    /// Where a link of the job of `i` opens.
+    fn opens(&self, i: &AItem) -> impl Fn(&str) -> Option<String> {
+        let urls = self.look_urls(i);
+        let all: Vec<(String, Option<String>)> = (i.looks.iter())
+            .map(|l| l.target.clone())
+            .zip(urls)
+            .collect();
+        move |link| match all.iter().find(|(t, _)| t == link) {
+            Some((_, url)) => url.clone(),
+            // One that nobody looked at.
+            None => (link.starts_with("https://") && safe_url(link)).then(|| link.to_owned()),
+        }
+    }
+
+    /// Under the steps: that there is more around them, and where else some may be; or that none were
+    /// found.
+    pub(super) fn dialog_elsewhere(&self, out: &mut CardLines, i: &AItem, f: &Fill, fr: &Frame) {
+        let Some(b) = job_of(i) else {
+            return;
+        };
+        let says = match b.todo.is_empty() {
+            true => Says::NotFound,
+            false => Says::Steps,
+        };
+        let of: usize = b.passages.iter().map(|p| p.of as usize).sum();
+        let has: usize = b.passages.iter().map(|p| p.lines.len()).sum();
+        let hidden = (!fr.full && of > around(b).has).then(|| {
+            let lines = match of > has {
+                true => format!("{has} of {of} lines as written"),
+                false => format!("all {of} lines as written"),
+            };
+            match f.tab {
+                // `→` is the question there, and then the card.
+                Tab::Job if f.several() => format!("its card has {lines}"),
+                Tab::Job => format!("→ → {lines}"),
+                _ => format!("→ {lines}"),
+            }
+        });
+        let lead = |_| vec![Span::raw(" ".repeat(fr.text))];
+        if fr.full && b.also.len() > PLACES {
+            // Every one of them once; the row that stays has the first.
+            let all = besides(&Says::Steps, Some(b), None, true);
+            put(out, all, lead, self.opens(i), fr);
+        }
+        let few = fr.full && b.also.len() <= PLACES;
+        let pieces = besides(&says, Some(b), hidden, few);
+        put(out, pieces, lead, self.opens(i), fr);
+    }
+}
+
+/// The steps of `b` that `shows`, under what leads them in, names and values in two columns.
+fn job_steps(
+    out: &mut CardLines,
+    b: &ItemBrief,
+    shows: impl Fn(usize) -> bool,
+    linker: Linker,
+    fr: &Frame,
+) {
+    let grey = Style::new().fg(GREY);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let text_w = fr.edge.saturating_sub(fr.text + STEP.width()).max(8);
+    let blank = || " ".repeat(fr.text + STEP.width());
+    // Where the names are short.
+    let name = |s: &TodoStep| {
+        let named = s.value.is_some() || s.open;
+        named.then(|| plain(&one_line(s.what())))
+    };
+    let most = if text_w < 78 { 20 } else { 26 };
+    let widths = b.todo.iter().filter_map(name).map(|n| n.width());
+    let col = widths.filter(|w| *w <= most).max().unwrap_or(0) + 2;
+    let has = around(b);
+    for (n, s) in b.todo.iter().enumerate().filter(|(n, _)| shows(*n)) {
+        let beside = |out: &mut CardLines, lines: &[(usize, &TodoLine)], bare: bool| {
+            for (_, l) in lines.iter().filter(|(k, _)| *k == n && !fr.full) {
+                let text = match cells(l) {
+                    Some(row) if row.len() > 1 => lined(&row, &vec![col - 2; row.len() - 1]),
+                    Some(row) => (String::new(), row.concat()),
+                    // Only a step looks like one.
+                    None if bare => (String::new(), read(l, undashed(&l.text))),
+                    None => (String::new(), read(l, &l.text)),
+                };
+                let first = vec![Span::raw(blank()), Span::styled(text.0.clone(), grey)];
+                let next = vec![Span::raw(blank() + &" ".repeat(text.0.width()))];
+                let room = text_w.saturating_sub(text.0.width()).max(8);
+                out.wrapped(first, next, &text.1, linker, room, None, grey);
+            }
+        };
+        beside(out, &has.over, false);
+        out.steps.push(out.len());
+        let short = name(s).filter(|n| n.width() + 2 <= col);
+        let open = s.open.then(|| match s.note.as_deref().map(one_line) {
+            Some(n) if !n.is_empty() => ("not settled", format!(" · {}", plain(&n))),
+            _ => ("not settled", String::new()),
+        });
+        let mut first = vec![
+            Span::raw(" ".repeat(fr.text)),
+            Span::styled(STEP.to_owned(), grey),
+        ];
+        let (lead, text) = match (&short, &s.value) {
+            (Some(n), v) => {
+                first.push(Span::raw(pad(n, col)));
+                (col, v.as_deref().map(one_line).unwrap_or_default())
+            }
+            (None, _) => (0, one_line(if s.open { s.what() } else { &s.text })),
+        };
+        let text = plain(&text);
+        let next = || vec![Span::raw(blank() + &" ".repeat(lead))];
+        let room = text_w.saturating_sub(lead).max(8);
+        let Some((state, note)) = open else {
+            out.wrapped(first, next(), &text, linker, room, None, Style::new());
+            beside(out, &has.after, true);
+            continue;
+        };
+        if !text.is_empty() {
+            // Too long for the column: how it stands goes under it.
+            out.wrapped(first, next(), &text, linker, room, None, Style::new());
+            first = next();
+        }
+        first.push(Span::styled(state, bold));
+        let used = state.width();
+        let (row, room) = (first.clone(), room.saturating_sub(used).max(8));
+        if note.is_empty() {
+            out.push(Line::from(row));
+        } else {
+            first.push(Span::styled(" · ", grey));
+            let note = note.trim_start_matches(" · ");
+            let room = room.saturating_sub(3).max(8);
+            // Where rows are short its card has the rest.
+            let most = (!fr.full && !fr.fit.told).then_some(1);
+            out.wrapped(first, next(), note, linker, room, most, Style::new());
+        }
+        beside(out, &has.after, true);
+    }
+}
+
+/// The passage `p` as written: its steps marked, the rest dimmed, and what is left out of it told. The
+/// first line of what leads the steps in.
+fn passage(out: &mut CardLines, p: &TodoPassage, linker: Linker, fr: &Frame) -> Option<usize> {
+    let grey = Style::new().fg(GREY);
+    let text_w = fr.edge.saturating_sub(fr.text + STEP.width()).max(8);
+    let blank = || " ".repeat(fr.text + STEP.width());
+    let plural = |n: u32| if n == 1 { "" } else { "s" };
+    let left = |out: &mut CardLines, n: u32| {
+        if n > 0 {
+            let said = cut_cols(&format!("… {n} line{} left out here", plural(n)), text_w);
+            out.push(Line::from(vec![
+                Span::raw(blank()),
+                Span::styled(said, grey),
+            ]));
+        }
+    };
+    let (mut lead, mut at, mut n) = (None, 0, 0);
+    while let Some(l) = p.lines.get(n) {
+        left(out, l.n.saturating_sub(at + 1));
+        // The rows of one table together.
+        let rows: Vec<Vec<String>> = p.lines[n..].iter().map_while(cells).collect();
+        if let Some(columns) = columns(&rows, text_w) {
+            for (l, row) in p.lines[n..].iter().zip(&rows) {
+                if l.n > at + 1 && at >= p.lines[n].n {
+                    left(out, l.n - at - 1);
+                }
+                at = l.n;
+                let (first, last) = lined(row, &columns);
+                line(out, l, (first, last), linker, (text_w, fr.text), &mut lead);
+            }
+            n += rows.len();
+            continue;
+        }
+        at = l.n;
+        n += 1;
+        let mut text = read(l, &l.text);
+        // The rest of its paragraph runs on, up to a step.
+        while let Some(more) = p.lines.get(n) {
+            if !more.joined || more.step.is_some() || l.step.is_some() || more.n != at + 1 {
+                break;
+            }
+            text = format!("{text} {}", plain(&more.text));
+            (at, n) = (more.n, n + 1);
+        }
+        line(
+            out,
+            l,
+            (String::new(), text),
+            linker,
+            (text_w, fr.text),
+            &mut lead,
+        );
+    }
+    left(out, p.of.saturating_sub(at));
+    if p.rest > 0 {
+        let said = format!("+{} line{} around this, not shown", p.rest, plural(p.rest));
+        let said = Span::styled(cut_cols(&said, text_w), grey);
+        out.push(Line::from(vec![Span::raw(blank()), said]));
+    }
+    lead
+}
+
+/// The line `l` of a passage, as `(first, text)`: `first` stays before the text where that wraps.
+fn line(
+    out: &mut CardLines,
+    l: &TodoLine,
+    (first, text): (String, String),
+    linker: Linker,
+    (text_w, at): (usize, usize),
+    lead: &mut Option<usize>,
+) {
+    if l.over || l.step.is_some() {
+        lead.get_or_insert(out.len());
+    }
+    let deep = (l.deep as usize).min(8).min(text_w / 4);
+    let (mark, style) = match l.step {
+        Some(_) => (STEP, Style::new()),
+        None => ("  ", Style::new().fg(GREY)),
+    };
+    if l.step.is_some() {
+        out.steps.push(out.len());
+    }
+    let used = first.width();
+    let row = vec![
+        Span::raw(" ".repeat(at + deep)),
+        Span::styled(mark.to_owned(), Style::new().fg(GREY)),
+        Span::styled(first, style),
+    ];
+    let next = Span::raw(" ".repeat(at + deep + STEP.width() + used));
+    let room = text_w.saturating_sub(deep + used).max(8);
+    if !l.code {
+        out.wrapped(row, vec![next], &text, linker, room, None, style);
+        return;
+    }
+    // Code opens nothing and is read as it is.
+    let mut row = Some(row);
+    let text = text.replace('\t', "    ");
+    let rows = match text.width() <= room {
+        true => vec![text],
+        false => wrap(&text, room),
+    };
+    for t in rows {
+        let mut spans = row.take().unwrap_or_else(|| vec![next.clone()]);
+        spans.push(Span::styled(t, style));
+        out.push(Line::from(spans));
+    }
+}

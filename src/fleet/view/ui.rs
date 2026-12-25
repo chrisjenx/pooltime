@@ -1391,8 +1391,11 @@ enum Assist {
         cursor: Option<(usize, usize)>,
         body: Rect,
         offset: usize,
-        up: bool,
-        down: bool,
+        /// What the rows above and below the body say.
+        up: Option<String>,
+        down: Option<String>,
+        /// What it is about, where its title is scrolled off.
+        title: Option<String>,
     },
 }
 
@@ -1429,10 +1432,15 @@ fn card_drawn(
     app: &App,
     area: Rect,
     now_ms: u64,
-) -> (super::assistant::rich::CardLines, Rect, usize, bool, bool) {
+) -> (
+    super::assistant::rich::CardLines,
+    Rect,
+    usize,
+    [Option<String>; 2],
+) {
     let rows = (area.height as usize).saturating_sub(1);
     let mut card = app.assistant_card_lines(area.width as usize, rows, now_ms);
-    let (total, scroll) = (card.lines.len(), app.assistant.card_scroll());
+    let (total, scroll) = (card.lines.len(), app.assistant.card_at(&card, rows + 1));
     let (body, offset, up, down) = card_window(area, total, scroll, &card.whole);
     let last = offset + body.height as usize;
     if let Some(l) = card.lines.get_mut(last.wrapping_sub(1)).filter(|_| down) {
@@ -1441,8 +1449,18 @@ fn card_drawn(
             *l = Line::raw("");
         }
     }
-    card.pin_at(offset, last);
-    (card, body, offset, up, down)
+    let end = card.pin_at(offset, last);
+    let under = card.steps.iter().filter(|l| **l >= end).count();
+    let up = up.then(|| match (card.start, offset) {
+        (None, _) => "↑ more".to_owned(),
+        (_, 1) => "↑ 1 line".to_owned(),
+        (_, n) => format!("↑ {n} lines"),
+    });
+    let down = down.then(|| match under {
+        0 => "↓ more".to_owned(),
+        n => super::assistant::rich::steps_more(n),
+    });
+    (card, body, offset, [up, down])
 }
 
 /// A card's links where they are on screen: its lines from `offset` on, in `body`.
@@ -1660,10 +1678,13 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     });
     let assist = (app.mode == ViewMode::Assistant).then(|| {
         if app.assistant.card_open() {
-            let (card, body, offset, up, down) = card_drawn(app, areas.list, now_ms);
+            let (card, body, offset, [up, down]) = card_drawn(app, areas.list, now_ms);
             // Its links, where they are on screen.
             hit.links.extend(card_links(card.links, body, offset));
             Assist::Card {
+                title: (card.title)
+                    .filter(|(at, _)| card.start.is_some() && offset > *at)
+                    .map(|(_, title)| title),
                 cursor: card.cursor,
                 lines: card.lines,
                 body,
@@ -1771,6 +1792,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                 offset,
                 up,
                 down,
+                title,
             }) => {
                 frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), body);
                 let line = cursor.and_then(|(line, col)| Some((line.checked_sub(offset)?, col)));
@@ -1788,11 +1810,21 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
                         at,
                     );
                 };
-                if up {
-                    mark(frame, "↑ more", a.list.y);
+                if let Some(title) = title {
+                    let used = up.as_ref().map_or(0, |u| u.width() + 3);
+                    let room = usize::from(right - a.list.x).saturating_sub(used + 1);
+                    let title = Line::styled(
+                        format!(" {}", truncate(&title, room)),
+                        Style::new().add_modifier(Modifier::BOLD),
+                    );
+                    let at = Rect::new(a.list.x, a.list.y, right - a.list.x, 1);
+                    frame.render_widget(Paragraph::new(title), at);
                 }
-                if down {
-                    mark(frame, "↓ more", a.list.bottom() - 1);
+                if let Some(up) = up {
+                    mark(frame, &up, a.list.y);
+                }
+                if let Some(down) = down {
+                    mark(frame, &down, a.list.bottom() - 1);
                 }
             }
             Some(Assist::Screen {
