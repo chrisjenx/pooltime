@@ -9,7 +9,7 @@ use super::brief::{self, Brief, Rec};
 #[cfg(test)]
 use super::sends::Way;
 use super::sends::Words;
-use super::{item_peek, AItem, App, Field, Sel, State, AGREE_AFTER, OWN_MOVE_FOR, REPEAT_GAP};
+use super::{item_peek, AItem, App, Field, State, AGREE_AFTER, OWN_MOVE_FOR, REPEAT_GAP};
 use crate::fleet::ask::{self, Missing};
 use crate::fleet::proto::{BriefPart, PrInfo};
 use crate::fleet::view::input::Input;
@@ -372,10 +372,8 @@ impl State {
         if let Some(c) = &self.card {
             return Some(c.id);
         }
-        match self.page.as_ref()?.cursor.as_ref()? {
-            Sel::Session(s) => self.says.get(s).copied(),
-            _ => None,
-        }
+        let s = self.page.as_ref()?.session_here()?;
+        self.says.get(s).copied()
     }
 
     /// The answers given where the cursor is, that the keys act on.
@@ -803,7 +801,7 @@ impl App {
         let Some(p) = &st.page else {
             return;
         };
-        let Some(Sel::Session(sid)) = p.cursor.clone() else {
+        let Some(sid) = p.session_here().map(str::to_owned) else {
             return;
         };
         let kept = st.says.get(&sid).copied();
@@ -933,7 +931,7 @@ impl App {
     /// Whether the session under the cursor can be written to.
     pub(super) fn session_can_say(&self) -> bool {
         let st = &self.assistant;
-        let on = |p: &super::page::Page| matches!(p.cursor, Some(Sel::Session(_)));
+        let on = |p: &super::page::Page| p.session_here().is_some();
         if st.card.is_some() || !st.page.as_ref().is_some_and(on) {
             return false;
         }

@@ -114,11 +114,11 @@ Push notifications to the phone app through your own Firebase project. See
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | `false` | send pushes when a session needs input or finishes |
+| `enabled` | `false` | send pushes when a session needs input or you, has news for you, or finishes |
 | `service_account` | (none) | path of the Firebase service account JSON (never its contents) |
 | `events` | `["needs_input", "finished"]` | which transitions to announce |
-| `include_names` | `false` | put the session name in the notification instead of generic wording |
-| `min_interval` | `60s` | at most one push per device, session and event this often |
+| `include_names` | `false` | put the session name in the notification instead of generic wording, and the words of a flag or of an agent's news ([push.md](push.md#flags-and-news)) |
+| `min_interval` | `60s` | at most one push per device, session and event this often: it delays flags and news, and drops repeated questions |
 | `idle_after` | `5m` | hold pushes while you used a pooltime view less than this long ago; `"0s"` never holds ([push.md](push.md)) |
 | `android` | (none) | table with the Firebase Android app's `app_id`, `api_key`, `project_id`, `sender_id`, served to views |
 

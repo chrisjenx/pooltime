@@ -1,5 +1,5 @@
 {
-  "description": "Marks the iOS simulators a session boots as its own, so that pooltime can show whose they are and shut down forgotten ones.",
+  "description": "Marks the iOS simulators a session boots as its own, so that pooltime can show whose they are and shut down forgotten ones. Hands what Claude tells you with PushNotification to pooltime, which sends it to your phone.",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,18 @@
             "type": "command",
             "command": "[ \"$(uname)\" = Darwin ] && [ -n \"$CLAUDE_ENV_FILE\" ] && echo 'export SIMCTL_CHILD_CLAUDE_CODE_SESSION_ID=\"$CLAUDE_CODE_SESSION_ID\"' >> \"$CLAUDE_ENV_FILE\"; exit 0",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "PushNotification",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v pooltime >/dev/null 2>&1 && pooltime agent notify-hook 2>/dev/null; exit 0",
+            "timeout": 10
           }
         ]
       }

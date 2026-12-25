@@ -6,6 +6,7 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.MachineInfo
 import dev.pooltime.core.proto.PastedImage
 import dev.pooltime.core.repo.ConnectionRepository
+import dev.pooltime.core.repo.Dismissals
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.repo.TranscriptCache
@@ -13,7 +14,7 @@ import dev.pooltime.core.repo.TranscriptRepository
 import dev.pooltime.core.markdown.MdBlock
 import dev.pooltime.core.markdown.parseMarkdown
 import dev.pooltime.core.transcript.NoticeKind
-import dev.pooltime.core.sessions.pulses
+import dev.pooltime.core.sessions.atWork
 import dev.pooltime.core.sessions.SessionFollower
 import dev.pooltime.core.sessions.runningTurn
 import dev.pooltime.core.drafts.Draft
@@ -67,7 +68,7 @@ import dev.pooltime.core.sessions.OfflineMark
 import dev.pooltime.core.sessions.offlineMark
 import dev.pooltime.core.sessions.offlineMessage
 import dev.pooltime.core.net.machineOffline
-import dev.pooltime.core.sessions.stateGroup
+import dev.pooltime.core.sessions.workGroup
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.transcript.slashSuggestions
@@ -80,6 +81,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -297,8 +299,9 @@ class SessionDetailViewModel(
         // A pending question holds Claude Code's turn, but its job file often still says
         // "working" (not "blocked"), so a running session counts too; a finished one does not.
         val live = session?.let { needsInput(it) || it.state == SessionState.Working || it.state == SessionState.Unknown } ?: !offline
-        // Choices in plain text: only once the turn ended (the session waits, idles or is done).
-        val idle = session?.let { stateGroup(it) != Group.Working } ?: false
+        // Choices in plain text: only once the turn ended (the session waits, idles or is done). A
+        // flag says nothing of the turn.
+        val idle = session?.let { workGroup(it) != Group.Working } ?: false
         // A cached copy may be behind: no cards or chips from it until the server answers.
         val question = openQuestion(items)?.takeIf { live && it.id !in done && !t.cached }
         val plan = openPlan(items)?.takeIf { live && it.id !in done && !t.cached }
@@ -313,7 +316,7 @@ class SessionDetailViewModel(
                 markdown = md,
                 cached = t.cached,
                 working = working,
-                live = session?.let(::pulses) == true,
+                live = session?.let(::atWork) == true,
                 loaded = t.loaded,
                 loadError = t.loadError,
                 canLoadOlder = t.before != null,
@@ -728,6 +731,22 @@ class SessionDetailViewModel(
         val started = repo.move(currentId, to)
         _messages.tryEmit("Moving to ${started.to.ifEmpty { to }}…")
     }
+
+    /** The flag dismissed on this screen, while it can be taken back. */
+    val dismissed: StateFlow<Dismissals.Held?> = repo.dismissals.heldBy(this).stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Why a dismissal was refused (the flag is back). */
+    val refusedDismissals: Flow<String> = repo.dismissals.refused
+
+    /** Dismiss the session's flag: the server's own, so also while its machine is offline. */
+    fun dismissFlag() {
+        ui.value.session?.let { repo.dismissals.dismiss(it, by = this) }
+    }
+
+    fun undoDismiss() = repo.dismissals.undo(by = this)
+
+    /** The screen is left: what was dismissed on it goes now. */
+    fun sendDismissed() = repo.dismissals.sendNow(by = this)
 
     /** Give up the move the session is in (it stays where it is). */
     fun abortMove() {

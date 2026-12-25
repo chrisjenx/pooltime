@@ -130,7 +130,7 @@ private fun Main() {
             haptics.confirm()
             cue.currentSnackbarData?.dismiss()
             launch {
-                val r = cue.showSnackbar("${alert.title} needs you", actionLabel = "Open", withDismissAction = true, duration = SnackbarDuration.Short)
+                val r = cue.showSnackbar(alert.cue, actionLabel = "Open", withDismissAction = true, duration = SnackbarDuration.Short)
                 if (r == SnackbarResult.ActionPerformed) nav = nav.openSession(alert.sessionId)
             }
         }

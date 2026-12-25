@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.ServerCapability
+import dev.pooltime.core.repo.Dismissals
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.repo.ProfileFilterStore
 import dev.pooltime.core.sessions.ProfileCount
@@ -33,6 +34,7 @@ import dev.pooltime.core.sessions.sections
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -239,6 +241,19 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
         val on = s.automated == null
         if (!refused(s)) act(if (on) "Marked ${s.name} automated" else "${s.name} is yours again") { repo.setAutomated(s.sessionId, on) }
     }
+
+    /** The flag dismissed in the list, while it can be taken back. */
+    val dismissed: StateFlow<Dismissals.Held?> = repo.dismissals.heldBy(this).stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Why a dismissal was refused (the flag is back). */
+    val refusedDismissals: Flow<String> = repo.dismissals.refused
+
+    fun dismissFlag(s: FleetSession) = repo.dismissals.dismiss(s, by = this)
+
+    fun undoDismiss() = repo.dismissals.undo(by = this)
+
+    /** The list is left: what was dismissed in it goes now. */
+    fun sendDismissed() = repo.dismissals.sendNow(by = this)
 
     fun stop(s: FleetSession) {
         if (!refused(s)) act("Stopped ${s.name}") { repo.stopSession(s.sessionId) }

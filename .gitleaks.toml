@@ -31,6 +31,11 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "The masking tests' made-up password, alone or after a made-up user"
+regexTarget = "secret"
+regexes = ['''^([a-z]+:|\$KEY:)?hunter2x$''']
+
+[[allowlists]]
 description = "Code that names PEM markers to parse or redact them, not a key"
 condition = "AND"
 regexTarget = "line"
