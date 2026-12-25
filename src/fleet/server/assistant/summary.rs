@@ -21,11 +21,11 @@ use super::store::{Item, StoredSummary, StoredTry};
 use super::{own_folder, repo_project, Assistant, NoSummary, Standing};
 use crate::config::ProfilePolicy;
 use crate::fleet::proto::{
-    capability, summary_text, Command, FleetSession, PrInfo, ProjectSummary, Snapshot, StallKind,
-    SummaryInput, SummaryItem, SummaryPr, SummarySession,
+    capability, summary_text, Command, FleetSession, PrInfo, ProjectSummary, SessionInfo, Snapshot,
+    StallKind, SummaryInput, SummaryItem, SummaryPr, SummarySession,
 };
 use crate::fleet::server::{CallError, FleetState};
-use crate::fleet::view::model::{state_group, Group};
+use crate::fleet::view::model::{state_group, still_working, work_group, Group};
 use crate::util::now_ms;
 
 /// How long a project has to hold still before it is written about, and how long at most that
@@ -290,7 +290,7 @@ struct Seen<'a> {
     /// Those and the offline ones it may be told of.
     known: HashSet<&'a str>,
     items: Vec<&'a Item>,
-    /// A decision is listed under the project, whether the run is told of it or not.
+    /// A decision or a flag is listed under the project, whether the run is told of it or not.
     waits: bool,
     hidden: Hidden,
 }
@@ -532,6 +532,7 @@ fn seen(survey: &Survey) -> BTreeMap<Key, Seen<'_>> {
                 all.len() - 1
             });
         let s = &mut all[at].1;
+        s.waits |= r.session.info.needs_you.is_some();
         let sid = &r.session.info.session_id;
         if kept(r) {
             s.rows.push(r);
@@ -591,6 +592,15 @@ fn machine_for(a: &Assistant, snap: &Snapshot, s: &Seen) -> Option<String> {
         .map(|m| m.name.clone())
 }
 
+/// How a session stands, as it is told: one with a flag up that goes on with other work is at it.
+fn stands(i: &SessionInfo) -> Group {
+    if still_working(i) {
+        work_group(i)
+    } else {
+        state_group(i)
+    }
+}
+
 fn finished(s: &FleetSession) -> bool {
     state_group(&s.info) == Group::Completed
 }
@@ -640,7 +650,8 @@ impl Seen<'_> {
             }
         }
         for s in self.sessions(now) {
-            let at = match state_group(&s.info) {
+            // A flag stops no work: raising or settling one is no reason to write again.
+            let at = match work_group(&s.info) {
                 Group::Completed => At::Finished,
                 Group::Working => At::Working,
                 _ => At::Still,
@@ -684,7 +695,7 @@ impl Seen<'_> {
         let items = items.iter().map(|i| self.item(i, now)).collect();
 
         let mut sessions: Vec<&FleetSession> = self.sessions(now).collect();
-        let order = |s: &FleetSession| match state_group(&s.info) {
+        let order = |s: &FleetSession| match stands(&s.info) {
             Group::Working => 0,
             Group::NeedsInput => 1,
             Group::Completed => 4,
@@ -825,7 +836,7 @@ fn stall_name(s: StallKind) -> String {
 /// A session as the summary is told of it; a pull request `told` of already is left out.
 fn session(s: &FleetSession, told: &mut HashSet<String>) -> SummarySession {
     let i = &s.info;
-    let state = match state_group(i) {
+    let state = match stands(i) {
         Group::Working => "working",
         Group::NeedsInput => "waiting",
         Group::Scheduled => "scheduled",
@@ -868,7 +879,7 @@ struct Job {
     machine: String,
     policy: ProfilePolicy,
     input: SummaryInput,
-    /// A decision is listed under the project.
+    /// A decision or a flag is listed under the project.
     waits: bool,
     facts: Facts,
     counted: OffsetDateTime,

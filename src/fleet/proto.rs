@@ -786,10 +786,25 @@ pub struct SessionInfo {
     /// question ([`Command::Answer`]). `None`: no hook waits, or an older agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog_hook: Option<String>,
+    /// What the session needs from its owner, though it may still be working. The server's to
+    /// say: what an agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_you: Option<NeedsYou>,
+    /// The session's background shells that wait on its owner. The agent's to say, for the
+    /// server to make [`SessionInfo::needs_you`] of; not sent on to views.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shell_waits: Vec<ShellWait>,
+    /// No turn runs, and nothing is pending but one background shell, whatever that does: a flag
+    /// of the session's agent blocks it then. As with `shell_waits`, not sent on to views.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub only_shell: bool,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
     pub pid: Option<u32>,
+    /// Its running shells, which the agent makes [`SessionInfo::shell_waits`] of. Not sent.
+    #[serde(skip)]
+    pub background: crate::fleet::claude::state::Background,
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -863,7 +878,11 @@ impl Default for SessionInfo {
             claude: None,
             automated: None,
             dialog_hook: None,
+            needs_you: None,
+            shell_waits: Vec::new(),
+            only_shell: false,
             pid: None,
+            background: Default::default(),
             extra: serde_json::Map::new(),
         }
     }
@@ -883,6 +902,93 @@ pub struct Automated {
     /// It has had a repeating schedule: never removed, even once the schedule is gone.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub repeats: bool,
+}
+
+/// Something only the owner can do that a session waits for ([`SessionInfo::needs_you`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NeedsYou {
+    /// One line that starts with a verb (`Plug in your iPhone`), at most 120 characters.
+    pub what: String,
+    /// The session has nothing else to do meanwhile.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+    pub source: FlagSource,
+    /// The shell that waits, when `source` is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell_id: Option<String>,
+    /// Unix milliseconds.
+    pub since: u64,
+    /// Its shell has ended ([`ShellWait::ended`]). Not sent.
+    #[serde(skip)]
+    pub ended: bool,
+    /// The owner was told of it, also before this server started, or needs no telling. Not sent.
+    #[serde(skip)]
+    pub told: bool,
+    /// It came up when the agent's flag before it went, and may say the same in other words: not
+    /// pushed before then, by when that wait is over. Not sent.
+    #[serde(skip)]
+    pub not_before: Option<std::time::Instant>,
+}
+
+/// `POST /fleet/v1/notify`: a session's agent has news for its owner (Claude Code's
+/// `PushNotification`). No `Debug`: the message is never logged.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NotifyRequest {
+    /// Any id the session goes by ([`SessionInfo::is`]).
+    pub session_id: String,
+    pub message: String,
+}
+
+/// The answer to a [`NotifyRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyAnswer {
+    pub delivered: NewsOutcome,
+}
+
+/// What became of a session's news.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewsOutcome {
+    /// At least one device got it.
+    Sent,
+    /// It waits: the owner is at a view, or a limit delays it.
+    Held,
+    /// It goes nowhere: push is off, no device wants it, the session is automated, or the push
+    /// failed.
+    Off,
+}
+
+/// Who says a session needs its owner ([`NeedsYou::source`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagSource {
+    /// The session's agent said so.
+    Agent,
+    /// A background shell of the session waits on the owner.
+    Shell,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A background shell that waits on the session's owner ([`SessionInfo::shell_waits`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellWait {
+    /// The shell's id: the first one's, for a command started over soon after it ended.
+    pub shell_id: String,
+    /// As [`NeedsYou::what`].
+    pub what: String,
+    /// Unix milliseconds that shell started.
+    pub since: u64,
+    /// The session has no running turn and no other pending work than this shell, and others that
+    /// wait on its owner too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub only_work: bool,
+    /// The shell has ended. It is still told of for a while: started again, it is the same wait.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// The Claude Code a running session is on ([`SessionInfo::claude`]).
@@ -3271,6 +3377,10 @@ pub struct ReportAnswer {
     /// names with its port, `inference_url`). A profile using one of them moves to the relay.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inference_relay_urls: Vec<String>,
+    /// The machine's sessions tagged automated, whose shells it needn't check. Left out by
+    /// older servers, which ignore such a session's flag all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automated: Vec<String>,
 }
 
 /// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
@@ -5967,6 +6077,7 @@ mod tests {
             update: None,
             inference_relay: false,
             inference_relay_urls: Vec::new(),
+            automated: Vec::new(),
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,

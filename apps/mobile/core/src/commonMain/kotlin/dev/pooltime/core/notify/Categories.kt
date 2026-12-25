@@ -7,7 +7,7 @@ package dev.pooltime.core.notify
  * notifications stack per category.
  */
 enum class NotifyCategory(val key: String, val channel: String, val label: String, val description: String) {
-    NeedsInput("needs_input", "waiting", "Needs you", "A Claude Code session asks a question or waits for approval"),
+    NeedsInput("needs_input", "waiting", "Needs you", "A Claude Code session asks a question, waits for approval or needs something from you"),
     Reminder("reminder", "reminders", "Reminders", "A session still waits for you some minutes later"),
     Finished("finished", "finished", "Finished", "A session finished its work"),
     System("system", "system", "System", "Test notifications and problems with notifications"),

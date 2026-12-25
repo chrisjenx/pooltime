@@ -38,6 +38,7 @@ class NotificationChannelsTest {
         assertEquals(NotificationManager.IMPORTANCE_HIGH, channels.getValue("reminders").importance)
         assertEquals(NotificationManager.IMPORTANCE_LOW, channels.getValue("finished").importance)
         assertEquals(NotificationManager.IMPORTANCE_DEFAULT, channels.getValue("system").importance)
+        assertEquals("A Claude Code session asks a question, waits for approval or needs something from you", channels.getValue("waiting").description)
     }
 
     @Test
@@ -134,6 +135,19 @@ class NotificationChannelsTest {
         // s2 answered: gone.
         n.remote(mapOf("event" to "clear", "session" to "s2"))
         assertTrue(manager.activeNotifications.isEmpty())
+    }
+
+    @Test
+    fun an_agents_news_shows_its_text_under_needs_you_and_opens_its_session() {
+        val n = AndroidNotifier(app)
+        n.remote(push("s1", "news", "device tests", "body" to "All 40 tests passed"))
+        val shown = manager.activeNotifications.single()
+        assertEquals("s1", shown.tag)
+        assertEquals(NotifyCategory.NeedsInput.channel, shown.notification.channelId)
+        assertEquals("device tests", shown.notification.extras.getString("android.title"))
+        assertEquals("All 40 tests passed", shown.notification.extras.getString("android.text"))
+        val opens = org.robolectric.Shadows.shadowOf(shown.notification.contentIntent).savedIntent
+        assertEquals("pooltime://session/s1", opens.dataString)
     }
 
     @Test

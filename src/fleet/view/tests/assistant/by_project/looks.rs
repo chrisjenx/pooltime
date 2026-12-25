@@ -447,6 +447,41 @@ fn no_steps_found_names_where_they_may_be() {
     assert!(text.contains("I found no steps · → has what"), "{text}");
 }
 
+/// Code that looks like a link is no link, in a step and on the card.
+#[test]
+fn code_in_a_step_is_shown_as_written() {
+    let mut v = job(json!([
+        step("Run a[b](c) and [d](e)", true),
+        step("x [f](g)", true)
+    ]));
+    v["brief"]["passages"] = json!([{"from": "issue #163", "link": ISSUE, "of": 2, "rest": 0,
+    "lines": [
+        {"n": 1, "text": "- Run `a[b](c)` and `[d](e)`", "step": 0},
+        {"n": 2, "text": "x [f](g)", "step": 1, "code": true},
+    ]}]);
+    let mut a = app(v);
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("- Run a[b](c) and [d](e)"), "{text}");
+    assert!(text.contains("- x [f](g)"), "{text}");
+    press(&mut a, KeyCode::Right);
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("- Run `a[b](c)` and `[d](e)`"), "{text}");
+    assert!(text.contains("▸ x [f](g)"), "{text}");
+}
+
+/// A page without encryption opens from anywhere; a server of the session's own doesn't.
+#[test]
+fn a_page_without_encryption_opens() {
+    let mut v = job(json!([]));
+    let (page, own) = ("http://wiki.example/a", "http://localhost:3000/a");
+    v["looks"] = json!([{"label": "wiki", "target": page}, {"label": "mine", "target": own}]);
+    v["brief"]["also"] = json!([{"label": "wiki", "link": page}, {"label": "mine", "link": own}]);
+    let a = app(v);
+    let links = hits(&a, 40).links;
+    assert!(links.iter().any(|l| l.url == page));
+    assert!(!links.iter().any(|l| l.url == own));
+}
+
 /// The row has the steps with what leads them in, and says that there is more around them; the card
 /// has it all, in order, with only the steps marked.
 #[test]
