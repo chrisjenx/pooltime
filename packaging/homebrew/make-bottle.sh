@@ -1,7 +1,7 @@
 #!/bin/sh
 # Repack a macOS release tarball as a Homebrew bottle, which `brew` unpacks instead of running the
 # formula's install step (that step hung on a Mac after the old version was unlinked, and left it
-# without `pooltime`; a bottle is unpacked before that; see
+# without `pooltime`; with a bottle only a short step comes after that; see
 # docs/superpowers/specs/2026-12-25-safe-upgrades-design.md):
 #
 #   packaging/homebrew/make-bottle.sh <version> <pooltime-VERSION-aarch64-apple-darwin.tar.gz> <dir>

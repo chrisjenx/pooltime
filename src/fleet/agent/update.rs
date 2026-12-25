@@ -629,8 +629,11 @@ pub async fn check(
     let now = match now {
         Ok(v) => v,
         Err(mut why) => {
+            let mut newer = None;
             if homebrew {
                 match sys.relink(&bin).await {
+                    // Installed, only not linked: brew doesn't link what it found unlinked.
+                    Ok(Relinked::To(v)) if v > ctx.current => newer = Some(v),
                     Ok(Relinked::To(v)) => {
                         why.push_str(&format!("; pooltime {v} was linked back"));
                     }
@@ -642,7 +645,10 @@ pub async fn check(
                     Err(e) => why.push_str(&format!("; the `pooltime` command is gone: {e:#}")),
                 }
             }
-            return failed(status, why);
+            match newer {
+                Some(v) => v,
+                None => return failed(status, why),
+            }
         }
     };
     let arrived = now == target || (now > ctx.current && target > ctx.current);
@@ -1065,7 +1071,10 @@ impl UpdateSys for RealSys {
             BREW_UPGRADE_TIMEOUT,
         )
         .await;
-        undo.done();
+        // Failed: dropped, it links this version back at once if the command is gone.
+        if r.is_ok() {
+            undo.done();
+        }
         r
     }
 
@@ -1556,6 +1565,14 @@ mod tests {
         assert!(s.detail.unwrap().ends_with("was linked back"));
         let s = run(&Fake::default(), &ctx(brew(), "1.19.0"), &told("1.20.0")).await;
         assert!(s.detail.unwrap().ends_with("while another brew runs"));
+        // Brew installed the new one and didn't link it: linked, that is the update.
+        let sys = Fake {
+            relinks: Some(v("1.20.0")),
+            ..Default::default()
+        };
+        run(&sys, &ctx(brew(), "1.19.0"), &told("1.20.0")).await;
+        let restarts = |c: &String| c.starts_with("restart ");
+        assert!(sys.calls().iter().any(restarts), "{:?}", sys.calls());
     }
 
     #[tokio::test]

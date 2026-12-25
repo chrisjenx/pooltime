@@ -614,7 +614,10 @@ impl Sys for RealSys {
             let back = tokio::task::spawn_blocking(move || crate::brew::relink_now(&bin)).await?;
             let back = match back {
                 Ok(crate::brew::Relinked::To(v)) => format!("; pooltime {v} was linked back"),
-                Ok(_) => String::new(),
+                Ok(crate::brew::Relinked::Fine) => String::new(),
+                Ok(crate::brew::Relinked::Busy) => {
+                    "; the `pooltime` command is gone while another brew runs".into()
+                }
                 Err(e) => format!("; the `pooltime` command is gone: {e:#}"),
             };
             return Err(anyhow!("`brew upgrade {FORMULA}` failed ({st}){back}"));
