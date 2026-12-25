@@ -1108,6 +1108,31 @@ fn sending_anyway_says_what_gets_the_words() {
                 "{text}"
             );
         }
+        // And so do its held row and the footer, for as long as it can be taken back.
+        later(&mut a, KeyCode::Char('y'));
+        let own = says.contains("y merges");
+        for (w, h) in [(120, 40), (80, 24), (60, 24)] {
+            let lines = lines_of(&a, w, h);
+            let row = lines
+                .iter()
+                .find(|l| l.contains("s · u ") && l.contains(topic));
+            let row = row.unwrap_or_else(|| panic!("{w}: {lines:#?}"));
+            let foot = foot_of(&lines);
+            for l in [row, &foot] {
+                assert_eq!(l.contains("merges #12"), own, "{w}: {l}");
+            }
+            let goes = match open {
+                _ if own => "merges #12",
+                None => "goes to whatever it asks now",
+                Some(_) => "answers \"",
+            };
+            assert!(w < 80 || row.contains(goes), "{w}: {row}");
+            let deletes = says.contains("can't be undone");
+            assert!(!deletes || row.contains("deletes"), "{w}: {row}");
+        }
+        // Taken back, they are for their own question again.
+        later(&mut a, KeyCode::Char('u'));
+        assert!(!screen(&a, 120, 40).contains("answers \""));
     }
 }
 

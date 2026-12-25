@@ -293,10 +293,15 @@ fn asks_of(
         true => (all_asked(i, question.as_deref()), held_for),
         false => (Vec::new(), None),
     };
-    // A matter of taste or direction is no risk, and nor is what only is always the owner's.
-    let mark = super::risk_tag(i).filter(|(tag, red)| *red && tag != "your call");
-    let mark = mark.as_ref().map(|(tag, _)| tag.as_str());
-    asks(units, around, held_for, for_good, (mark, alone))
+    let mark = red_mark(i);
+    asks(units, around, held_for, for_good, (mark.as_deref(), alone))
+}
+
+/// The risk item `i` is marked with. A matter of taste or direction is none, and nor is what only is
+/// always the owner's.
+pub(super) fn red_mark(i: &AItem) -> Option<String> {
+    let tag = super::risk_tag(i).filter(|(tag, red)| *red && tag != "your call");
+    tag.map(|(tag, _)| tag)
 }
 
 /// What a brief is made from, besides the item.

@@ -1339,7 +1339,7 @@ impl App {
     /// out of sight. `max`: how much of a name there is room for.
     fn undo_says(&self, max: usize) -> String {
         let says = self.undo_of().map(|a| {
-            let asks = a.words.reply.asks.as_ref();
+            let asks = a.words.asks();
             let words = || format!("\"{}\"", cut_cols(&one_line(&a.words.text), max));
             match a.words.reply.asking() {
                 Some(what) => asking_words(what),
@@ -1609,7 +1609,7 @@ impl App {
         };
         // Asking the session decides nothing: there is nothing to send past the refusal.
         let Some(refused) = returned.filter(|r| r.force && !asking) else {
-            self.page_hold(item, false, now);
+            self.page_hold(item, None, now);
             return;
         };
         let confirm = Confirm {
@@ -1627,18 +1627,21 @@ impl App {
         self.page_follow();
     }
 
-    /// Hold the answers to `item`, and go on.
-    pub(super) fn page_hold(&mut self, item: AItem, force: bool, now: Instant) {
+    /// Hold the answers to `item`, and go on. `past`: the y/n that sends them past a refusal.
+    pub(super) fn page_hold(&mut self, item: AItem, past: Option<&Confirm>, now: Instant) {
         let id = item.id;
         self.assistant.stop_writing();
         // Its row says what it does.
         let asks = self.send_asks();
+        let anyway = past.and_then(|c| self.anyway_held(c, asks.as_ref()));
+        let force = past.is_some();
         if let Some(r) = self.assistant.replies.get_mut(&id) {
             r.asks = asks;
         }
-        let Some(words) = self.reply_words(id) else {
+        let Some(mut words) = self.reply_words(id) else {
             return;
         };
+        words.anyway = anyway;
         if id < 0 {
             // The session's row says it, and the cursor stays there.
             self.assistant_give(item, words, force, now);
@@ -2526,7 +2529,7 @@ impl App {
                         n => format!(" · {n} kept, not sent"),
                     };
                     let whole = option_label(&one_line(&a.words.text));
-                    let (mut l, cut) = match a.words.reply.asks.as_ref().filter(|_| back) {
+                    let (mut l, cut) = match a.words.asks().filter(|_| back) {
                         Some(asks) => {
                             let row = HeldRow {
                                 words: &whole,
