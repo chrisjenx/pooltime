@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::fleet::git::git_out;
 use crate::fleet::proto::{PrBadge, PrInfo, SessionInfo};
+use crate::secrets::Secret;
 
 /// PRs reported per session.
 pub const MAX_PRS: usize = 50;
@@ -75,18 +76,25 @@ pub struct BranchPr {
 }
 
 /// The PRs of `owner/repo` whose head is `branch`, newest first; `None` when GitHub could not
-/// be asked.
-pub type BranchLookup = fn(repo: &str, branch: &str) -> Option<Vec<BranchPr>>;
+/// be asked. `signin` is the profile's, for a machine without its own.
+pub type BranchLookup =
+    fn(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Vec<BranchPr>>;
 
 struct BranchScan {
     checked: Instant,
     failed: bool,
     prs: Vec<BranchPr>,
+    /// The profile's sign-in it was asked with.
+    signin: Option<Secret>,
 }
 
 impl BranchScan {
-    /// Open PRs (or none yet) change soon; merged or closed ones, and failures, rarely.
-    fn stale(&self) -> bool {
+    /// Open PRs (or none yet) change soon; merged or closed ones, and failures, rarely. A failure
+    /// under another sign-in than `signin` is asked again at once.
+    fn stale(&self, signin: Option<&Secret>) -> bool {
+        if self.failed && self.signin.as_ref() != signin {
+            return true;
+        }
         let live = self.prs.is_empty()
             || self
                 .prs
@@ -103,38 +111,38 @@ impl BranchScan {
 
 const BRANCH_RECHECK: Duration = Duration::from_secs(120);
 const BRANCH_RECHECK_SETTLED: Duration = Duration::from_secs(600);
-const GH_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn gh_branch_prs(repo: &str, branch: &str, signin: Option<&Secret>) -> Option<Vec<BranchPr>> {
+    branch_prs_by(Path::new("gh"), repo, branch, signin)
+}
 
 /// `gh pr list --head BRANCH` on `repo`.
-fn gh_branch_prs(repo: &str, branch: &str) -> Option<Vec<BranchPr>> {
-    let mut child = std::process::Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--repo",
-            repo,
-            "--head",
-            branch,
-            "--state",
-            "all",
-            "--limit",
-            "5",
-            "--json",
-            "number,url,title,state,isDraft",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let status = crate::util::wait_with_deadline(&mut child, GH_TIMEOUT, Duration::from_millis(50))
-        .ok()??;
-    if !status.success() {
-        return None;
-    }
-    let mut out = String::new();
-    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
-    let rows: Vec<Value> = serde_json::from_str(&out).ok()?;
+fn branch_prs_by(
+    gh: &Path,
+    repo: &str,
+    branch: &str,
+    signin: Option<&Secret>,
+) -> Option<Vec<BranchPr>> {
+    let args = [
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--head",
+        branch,
+        "--state",
+        "all",
+        "--limit",
+        "5",
+        "--json",
+        "number,url,title,state,isDraft",
+    ];
+    // A call that fails prints no list.
+    let rows = super::pr_status::ask_gh(gh, &args, signin, |out, err| {
+        serde_json::from_str::<Vec<Value>>(out)
+            .map_err(|_| super::pr_status::failure_reason(&format!("{out}\n{err}")))
+    })
+    .ok()?;
     Some(
         rows.iter()
             .filter_map(|r| {
@@ -217,22 +225,23 @@ impl PrScanner {
 
     /// What is known of `branch`'s PRs on `repo`, asking GitHub again in the background when
     /// that is out of date.
-    fn branch_prs(&self, repo: &str, branch: &str) -> Vec<BranchPr> {
+    fn branch_prs(&self, repo: &str, branch: &str, signin: Option<&Secret>) -> Vec<BranchPr> {
         let key = (repo.to_owned(), branch.to_owned());
         let map = self.branches.lock().unwrap_or_else(|e| e.into_inner());
-        let stale = map.get(&key).is_none_or(BranchScan::stale);
+        let stale = map.get(&key).is_none_or(|b| b.stale(signin));
         if stale && !self.looking.swap(true, Ordering::AcqRel) {
             let (branches, looking, lookup) =
                 (self.branches.clone(), self.looking.clone(), self.lookup);
-            let key = key.clone();
+            let (key, signin) = (key.clone(), signin.cloned());
             std::thread::spawn(move || {
-                let found = lookup(&key.0, &key.1);
+                let found = lookup(&key.0, &key.1, signin.as_ref());
                 branches.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     key,
                     BranchScan {
                         checked: Instant::now(),
                         failed: found.is_none(),
                         prs: found.unwrap_or_default(),
+                        signin,
                     },
                 );
                 looking.store(false, Ordering::Release);
@@ -247,6 +256,7 @@ impl PrScanner {
         sessions: &mut [(SessionInfo, Option<PathBuf>)],
         cache: &mut Option<Arc<HashMap<String, CacheEntry>>>,
         config_dir: &Path,
+        signin: Option<&Secret>,
     ) {
         let mut wanted = std::collections::HashSet::new();
         for (info, _) in sessions.iter_mut() {
@@ -260,7 +270,7 @@ impl PrScanner {
             let Some(repo) = self.own_repo(&info.cwd) else {
                 continue;
             };
-            let found = self.branch_prs(&repo, &branch);
+            let found = self.branch_prs(&repo, &branch, signin);
             wanted.insert((repo, branch));
             let cache = cache.get_or_insert_with(|| self.status_cache(config_dir));
             let mut prs: Vec<PrInfo> = found
@@ -355,15 +365,21 @@ impl PrScanner {
             });
         }
         drop(files);
-        self.add_branch_prs(sessions, &mut cache, config_dir);
-        self.add_looked_up(sessions);
+        // This profile's own, whatever other profiles the machine serves.
+        let signin = super::pr_status::profile_signin(config_dir);
+        self.add_branch_prs(sessions, &mut cache, config_dir, signin.as_ref());
+        self.add_looked_up(sessions, signin);
     }
 
     /// Title and state from GitHub for every listed PR: what was looked up wins over the
     /// cache (which can be days old), and PRs still unknown or possibly changed (open ones)
     /// are asked about in the background, the listed order (each session's newest first)
     /// first. A PR still unknown carries why lookups fail, if they do.
-    fn add_looked_up(&self, sessions: &mut [(SessionInfo, Option<PathBuf>)]) {
+    fn add_looked_up(
+        &self,
+        sessions: &mut [(SessionInfo, Option<PathBuf>)],
+        signin: Option<Secret>,
+    ) {
         let failure = self.lookups.failure();
         let mut wanted: Vec<String> = Vec::new();
         for (info, _) in sessions.iter_mut() {
@@ -389,7 +405,7 @@ impl PrScanner {
                 badge.state = first.state.clone();
             }
         }
-        self.lookups.want(&wanted);
+        self.lookups.want(&wanted, signin);
     }
 }
 
@@ -770,7 +786,7 @@ mod tests {
             });
             s
         };
-        let scanner = PrScanner::with_lookup(|_, _| None);
+        let scanner = PrScanner::with_lookup(|_, _, _| None);
         let mut s = scheduled();
         scanner.apply(dir.path(), &mut s);
         let a = s[0].0.activity.clone().unwrap();
@@ -827,7 +843,7 @@ mod tests {
             });
             s
         };
-        let scanner = PrScanner::with_lookup(|_, _| None);
+        let scanner = PrScanner::with_lookup(|_, _, _| None);
         let mut s = working(SessionStatus::Busy);
         scanner.apply(dir.path(), &mut s);
         let a = s[0].0.activity.clone().unwrap();
@@ -862,7 +878,7 @@ mod tests {
         let tool_result = r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#;
         let side_peer = r#"{"type":"user","isSidechain":true,"origin":{"kind":"peer"},"message":{"role":"user","content":"x"}}"#;
         let other = r#"{"type":"user","isSidechain":false,"origin":{"kind":"task-notification"},"message":{"role":"user","content":"x"}}"#;
-        let scanner = PrScanner::with_lookup(|_, _| None);
+        let scanner = PrScanner::with_lookup(|_, _, _| None);
         let origin = |scanner: &PrScanner| {
             let mut s = sessions(&path);
             scanner.apply(dir.path(), &mut s);
@@ -882,7 +898,7 @@ mod tests {
         assert_eq!(origin(&scanner).as_deref(), Some("peer"));
         // A fresh scanner reading the whole file agrees.
         assert_eq!(
-            origin(&PrScanner::with_lookup(|_, _| None)).as_deref(),
+            origin(&PrScanner::with_lookup(|_, _, _| None)).as_deref(),
             Some("peer")
         );
     }
@@ -953,7 +969,7 @@ mod tests {
         assert_eq!(scanner.project_of(""), "");
     }
 
-    fn stub_lookup(repo: &str, branch: &str) -> Option<Vec<BranchPr>> {
+    fn stub_lookup(repo: &str, branch: &str, _: Option<&Secret>) -> Option<Vec<BranchPr>> {
         (repo == "acme/app" && branch == "feat/x").then(|| {
             vec![BranchPr {
                 number: 7,
@@ -1151,7 +1167,7 @@ mod tests {
         append(&t, &format!("{}\n{}\n", link(A), link(B)));
         let answer = r#"{"data":{"repository":{"p22":{"number":22,"title":"Ship","state":"MERGED","isDraft":false}}}}"#;
         let gh = fake_gh(dir.path(), &format!("echo '{answer}'"));
-        let scanner = PrScanner::with_lookups(|_, _| None, PrStatus::with_gh(gh));
+        let scanner = PrScanner::with_lookups(|_, _, _| None, PrStatus::with_gh(gh));
         let mut s = sessions(&t);
         scanner.apply(dir.path(), &mut s);
         // Unknown for now, with no failure to show: the view shows a placeholder.
@@ -1180,6 +1196,75 @@ mod tests {
     }
 
     #[test]
+    fn each_profiles_prs_are_looked_up_with_its_own_signin() {
+        use crate::fleet::claude::pr_status::tests::{gh_without_signin, settle, signed_in_as};
+        use crate::fleet::claude::pr_status::PrStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let answer = r#"{"data":{"repository":{"p22":{"number":22,"title":"Ship","state":"OPEN","isDraft":false}}}}"#;
+        let gh = gh_without_signin(dir.path(), answer);
+        std::fs::write(dir.path().join("good"), "made-up-1").unwrap();
+        let profile = |name: &str, settings: &str| {
+            let d = dir.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("settings.json"), settings).unwrap();
+            append(&d.join("t.jsonl"), &format!("{}\n", link(B)));
+            let scanner = PrScanner::with_lookups(|_, _, _| None, PrStatus::with_gh(gh.clone()));
+            (d, scanner)
+        };
+        let state = |(d, scanner): &(PathBuf, PrScanner)| {
+            scanner.apply(d, &mut sessions(&d.join("t.jsonl")));
+            settle(&scanner.lookups);
+            let mut s = sessions(&d.join("t.jsonl"));
+            scanner.apply(d, &mut s);
+            settle(&scanner.lookups);
+            let p = s[0].0.prs[0].clone();
+            (p.state, p.lookup_error, signed_in_as(dir.path()))
+        };
+        let home = profile("home", r#"{"env": {"GH_TOKEN": "made-up-1"}}"#);
+        let work = profile("work", r#"{"env": {}}"#);
+        let (st, why, by) = state(&home);
+        assert_eq!((st.as_str(), why.as_str()), ("open", ""));
+        assert_eq!(by, ["none", "given"]);
+        // The other profile has none, and is not lent the first one's.
+        let (st, why, by) = state(&work);
+        assert_eq!((st.as_str(), why.as_str()), ("", "gh not signed in"));
+        assert_eq!(by, ["none"]);
+        // Delivered to it too: asked at once.
+        let env = r#"{"env": {"GH_TOKEN": "made-up-1"}}"#;
+        std::fs::write(work.0.join("settings.json"), env).unwrap();
+        assert_eq!(state(&work).0, "open");
+    }
+
+    #[test]
+    fn a_branchs_prs_are_found_with_the_profiles_signin() {
+        use crate::fleet::claude::pr_status::tests::{calls, gh_without_signin, signed_in_as};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("good"), "made-up-1").unwrap();
+        let list = format!(
+            r#"[{{"number":22,"url":"{B}","title":"Ship","state":"OPEN","isDraft":true}}]"#
+        );
+        let gh = gh_without_signin(dir.path(), &list);
+        let find = |t: Option<&str>| branch_prs_by(&gh, "a/b", "fix", t.map(Secret::new).as_ref());
+        assert_eq!(find(None), None);
+        assert_eq!(find(Some("made-up-0")), None);
+        assert_eq!(find(Some("made-up-1")).unwrap()[0].state, "DRAFT");
+        assert_eq!(
+            signed_in_as(dir.path()),
+            ["none", "none", "refused", "none", "given"]
+        );
+        assert!(!calls(dir.path()).join(" ").contains("made-up"));
+        // A failure is asked again at once when another sign-in is there, else after a while.
+        let failed = BranchScan {
+            checked: Instant::now(),
+            failed: true,
+            prs: vec![],
+            signin: None,
+        };
+        assert!(!failed.stale(None));
+        assert!(failed.stale(Some(&Secret::new("made-up-1"))));
+    }
+
+    #[test]
     fn a_failed_lookup_says_why_on_the_unknown_prs() {
         use crate::fleet::claude::pr_status::tests::{fake_gh, settle};
         use crate::fleet::claude::pr_status::PrStatus;
@@ -1187,7 +1272,7 @@ mod tests {
         let t = dir.path().join("t.jsonl");
         append(&t, &format!("{}\n", link(B)));
         let gh = fake_gh(dir.path(), "echo 'gh: API rate limit exceeded' >&2; exit 1");
-        let scanner = PrScanner::with_lookups(|_, _| None, PrStatus::with_gh(gh));
+        let scanner = PrScanner::with_lookups(|_, _, _| None, PrStatus::with_gh(gh));
         scanner.apply(dir.path(), &mut sessions(&t));
         settle(&scanner.lookups);
         let mut s = sessions(&t);

@@ -707,8 +707,8 @@ impl Default for AssistantCfg {
             grace: SECS(90),
             owner_quiet: SECS(600),
             allowance: 0.15,
-            daily_judge_cap: 100,
-            daily_summary_cap: 60,
+            daily_judge_cap: 500,
+            daily_summary_cap: 200,
             routine_model: Some("sonnet".into()),
             judge_timeout: SECS(600),
             buried_scan_every: SECS(300),
@@ -1420,8 +1420,8 @@ mod tests {
         assert_eq!(c.grace, Duration::from_secs(90));
         assert_eq!(c.owner_quiet, Duration::from_secs(600));
         assert_eq!(c.allowance, 0.15);
-        assert_eq!(c.daily_judge_cap, 100);
-        assert_eq!(c.daily_summary_cap, 60);
+        assert_eq!(c.daily_judge_cap, 500);
+        assert_eq!(c.daily_summary_cap, 200);
         assert_eq!(c.routine_model.as_deref(), Some("sonnet"));
         assert_eq!(c.judge_timeout, Duration::from_secs(600));
         assert_eq!(c.buried_scan_every, Duration::from_secs(300));
@@ -1498,7 +1498,7 @@ mod tests {
         );
         assert_eq!(w.daily_summary_cap, 5);
         let p = f.assistant.policy(Some("default"), true);
-        assert_eq!((p.daily_judge_cap, p.daily_summary_cap), (100, 60));
+        assert_eq!((p.daily_judge_cap, p.daily_summary_cap), (500, 200));
         assert!(!w.store_text); // not set: off for a profile outside the pool
     }
 
@@ -1513,7 +1513,7 @@ mod tests {
                 p.store_text,
                 p.daily_judge_cap
             ),
-            (Level::Autopilot, Level::Watch, true, 100)
+            (Level::Autopilot, Level::Watch, true, 500)
         );
         let w = c.policy(Some("claude-work"), false);
         assert_eq!((w.max_level, w.store_text), (Level::Off, false));

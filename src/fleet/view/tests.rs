@@ -5099,10 +5099,12 @@ mod assistant {
         let opt = |label: &str, d: &str| QuestionOption {
             label: label.into(),
             description: Some(d.into()),
+            preview: None,
         };
         Peek {
             question: Some(OpenQuestion {
                 tool_use_id: "t1".into(),
+                at: None,
                 questions: vec![Question {
                     question: PLAN_Q.into(),
                     header: Some("Plan".into()),

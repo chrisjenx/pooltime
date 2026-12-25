@@ -10,18 +10,23 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use pooltime_plugin::{OpenQuestion, Peek, Question, QuestionOption, ToolCall, ToolStatus};
+use pooltime_plugin::{
+    AskingMessage, OpenQuestion, Peek, Question, QuestionOption, ToolCall, ToolStatus,
+};
 use serde_json::Value;
 
 use super::ClaudeCli;
+use crate::fleet::server::assistant::stall::{asks_apart, owner_questions, prompts, reads_as};
 
 /// How much of the transcript's end is read.
 const TAIL_BYTES: u64 = 2_000_000;
 pub const DEFAULT_TOOLS: usize = 12;
 pub const MAX_TOOLS: usize = 50;
 /// Messages kept in `said` (the newest).
-const MAX_SAID: usize = 20;
+pub(crate) const MAX_SAID: usize = 20;
 const MAX_TEXT: usize = 20_000;
+/// The most of an option's preview that is kept.
+const MAX_PREVIEW: usize = 2_000;
 const MAX_IMAGES: usize = 8;
 
 impl ClaudeCli {
@@ -67,6 +72,32 @@ impl ClaudeCli {
         peek.session_id = session_id.to_owned();
         peek.attached = attached(&self.resolved_config_dir(), &job_id, session_id).await;
         Ok(peek)
+    }
+}
+
+/// Whether `want` is the id of the dialog that job `job_id` of `session_id` has open now, or it is
+/// empty and none is: read from the files, for right before words go there. In doubt, no.
+pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want: &str) -> bool {
+    let state = read_state(config_dir, job_id);
+    let path = transcript_path(config_dir, session_id, state.as_ref());
+    let Some((path, text)) = path.and_then(|p| read_tail(&p).map(|t| (p, t))) else {
+        return false;
+    };
+    let live = super::chain::open(&path).ok();
+    let peek = parse_live(&text, 1, |uuid| {
+        live.as_ref().is_none_or(|ix| ix.get().shows(uuid))
+    });
+    match peek.question {
+        Some(q) => q.tool_use_id == want,
+        None => {
+            let of = |k: &str| state.as_ref().and_then(|s| s.get(k)?.as_str());
+            let running = (peek.tools.last()).is_some_and(|t| t.status == ToolStatus::Running);
+            // One the transcript doesn't have yet, or a permission prompt: by its words, or a tool
+            // that runs while the session waits.
+            want.is_empty()
+                && !of("needs").is_some_and(prompts)
+                && !(running && of("state") == Some("blocked"))
+        }
     }
 }
 
@@ -296,6 +327,11 @@ fn parse_question(input: &Value) -> Vec<Question> {
                                     .get("description")
                                     .and_then(Value::as_str)
                                     .map(redact),
+                                preview: o
+                                    .get("preview")
+                                    .and_then(Value::as_str)
+                                    .filter(|p| !p.trim().is_empty())
+                                    .map(|p| cut(&redact(p), MAX_PREVIEW)),
                             })
                             .collect()
                     })
@@ -303,6 +339,77 @@ fn parse_question(input: &Value) -> Vec<Question> {
             }
         })
         .collect()
+}
+
+/// A dialog the transcript opens.
+struct Dialog {
+    id: String,
+    questions: Vec<Question>,
+    /// Its questions word for word, as its answers name them.
+    names: Vec<String>,
+    at: Option<u64>,
+    /// When the message was written that it follows directly, where that asks the same.
+    lead: Option<u64>,
+}
+
+impl Dialog {
+    fn opened(id: String, input: &Value, at: Option<u64>, lead: Option<(u64, String)>) -> Dialog {
+        let questions = parse_question(input);
+        let lead = lead.filter(|(_, text)| reads_as(text, &questions));
+        let asked = input.get("questions").and_then(Value::as_array);
+        let name = |q: &Value| {
+            let name = q.get("question").and_then(Value::as_str);
+            name.unwrap_or_default().to_owned()
+        };
+        Dialog {
+            id,
+            questions,
+            names: (asked.into_iter().flatten()).map(name).collect(),
+            at,
+            lead: lead.map(|(at, _)| at),
+        }
+    }
+
+    /// Those of its questions the owner answered, by its `result` in the transcript's `row`: none
+    /// when it was turned down, cancelled or left until it timed out, and none of several where the
+    /// result doesn't say which. In doubt, none.
+    fn answered(&self, row: &Value, result: &Value) -> Vec<Question> {
+        /// How Claude Code tells the session of an answer.
+        const ANSWERED: [&str; 2] = ["The user answered", "Your questions have been answered"];
+        if result.get("is_error").and_then(Value::as_bool) == Some(true) {
+            return Vec::new();
+        }
+        if let Some(given) = row
+            .pointer("/toolUseResult/answers")
+            .and_then(Value::as_object)
+        {
+            // Words of the owner's own are there too, as the question's answer.
+            let said = |name: &String| match given.get(name) {
+                Some(Value::String(s)) => !s.trim().is_empty(),
+                Some(Value::Array(a)) => !a.is_empty(),
+                _ => false,
+            };
+            let all = self.questions.iter().zip(&self.names);
+            return all
+                .filter(|(_, name)| said(name))
+                .map(|(q, _)| q.clone())
+                .collect();
+        }
+        let content = result.get("content");
+        let text = content
+            .and_then(Value::as_str)
+            .or_else(|| content?.pointer("/0/text")?.as_str());
+        let told = text.is_some_and(|t| ANSWERED.iter().any(|a| t.starts_with(a)));
+        match self.questions.as_slice() {
+            [q] if told => vec![q.clone()],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// When a row was written (Unix ms).
+fn written_at(row: &Value) -> Option<u64> {
+    super::state::parse_iso_ms(row.get("timestamp")?.as_str()?)
 }
 
 /// The first text of a message row, a plain string or its first block.
@@ -321,13 +428,22 @@ pub fn parse(text: &str, max_tools: usize) -> Peek {
 
 /// [`parse`], reading only the rows whose uuid `keep` accepts (rows without one are read).
 pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bool) -> Peek {
-    let mut pending: Vec<(String, Vec<Question>)> = Vec::new();
+    let mut pending: Vec<Dialog> = Vec::new();
     let mut answered: HashSet<String> = HashSet::new();
     let mut tools: Vec<(String, ToolCall)> = Vec::new();
     let mut said: Vec<String> = Vec::new();
+    let mut said_ats: Vec<Option<u64>> = Vec::new();
+    let mut asks: Option<AskingMessage> = None;
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
     let mut asked_at: Option<u64> = None;
+    let mut answered_at: Option<u64> = None;
+    // How many of `said` came before that answer.
+    let mut settled = 0;
+    // The message just written, with nothing after it yet, and those that led into a dialog
+    // with what they ask.
+    let mut lead: Option<(u64, String)> = None;
+    let mut asked_in_dialog: Vec<u64> = Vec::new();
     for line in text.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -350,14 +466,17 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             } else {
                 &mut last_user_at
             };
-            if let Some(t) = row
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(super::state::parse_iso_ms)
-            {
+            if let Some(t) = written_at(&row) {
                 *last = Some(last.map_or(t, |l| l.max(t)));
             }
             said.clear();
+            said_ats.clear();
+            settled = 0;
+            asks = None;
+            asked_in_dialog.clear();
+        }
+        if kind == Some("user") {
+            lead = None;
         }
         let Some(content) = row.pointer("/message/content").and_then(Value::as_array) else {
             continue;
@@ -370,15 +489,26 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     if !t.is_empty() {
                         let t = cut(&redact(t), MAX_TEXT);
                         last_text = Some(t.clone());
+                        let at = written_at(&row);
+                        if !owner_questions(std::slice::from_ref(&t)).is_empty() {
+                            asks = Some(AskingMessage {
+                                text: t.clone(),
+                                at,
+                            });
+                        }
+                        lead = at.map(|at| (at, t.clone()));
                         said.push(t);
+                        said_ats.push(at);
                     }
                 }
                 Some("tool_use") if assistant => {
                     let name = c.get("name").and_then(Value::as_str).unwrap_or("?");
                     let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                     let input = c.get("input").unwrap_or(&Value::Null);
+                    let lead = lead.take();
                     if name == "AskUserQuestion" {
-                        pending.push((id.clone(), parse_question(input)));
+                        let at = written_at(&row);
+                        pending.push(Dialog::opened(id.clone(), input, at, lead));
                     }
                     let (name, summary) = summarize(name, input);
                     tools.push((
@@ -394,6 +524,19 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     let id = c.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                     answered.insert(id.to_owned());
                     let failed = c.get("is_error").and_then(Value::as_bool) == Some(true);
+                    if let Some(d) = pending.iter().find(|d| d.id == id) {
+                        let given = d.answered(&row, c);
+                        // Unless the text still asks something that was not answered there.
+                        if !given.is_empty() && !asks_apart(&said[settled..], asks.as_ref(), &given)
+                        {
+                            answered_at = answered_at.max(written_at(&row));
+                            settled = said.len();
+                            asks = None;
+                        }
+                        if !given.is_empty() && given.len() == d.questions.len() {
+                            asked_in_dialog.extend(d.lead);
+                        }
+                    }
                     if let Some((_, t)) = tools.iter_mut().rev().find(|(tid, _)| tid == id) {
                         t.status = if failed {
                             ToolStatus::Error
@@ -409,14 +552,19 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let question = pending
         .into_iter()
         .rev()
-        .find(|(id, _)| !answered.contains(id))
-        .map(|(tool_use_id, questions)| OpenQuestion {
-            tool_use_id,
-            questions,
-        });
+        .find(|d| !answered.contains(&d.id));
+    asked_in_dialog.extend(question.as_ref().and_then(|d| d.lead));
+    let question = question.map(|d| OpenQuestion {
+        tool_use_id: d.id,
+        questions: d.questions,
+        at: d.at,
+    });
     let skip = tools.len().saturating_sub(max_tools);
     let skip_said = said.len().saturating_sub(MAX_SAID);
     let said: Vec<String> = said.into_iter().skip(skip_said).collect();
+    let said_ats: Vec<Option<u64>> = said_ats.into_iter().skip(skip_said).collect();
+    let kept = asks.as_ref().and_then(|a| a.at);
+    asked_in_dialog.retain(|at| kept == Some(*at) || said_ats.contains(&Some(*at)));
     let mut images = Vec::new();
     for t in &said {
         local_images(t, &mut images);
@@ -425,10 +573,15 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         question,
         last_text,
         said,
+        said_at: said_ats.last().copied().flatten(),
+        said_ats,
+        asks,
         tools: tools.into_iter().skip(skip).map(|(_, t)| t).collect(),
         images,
         last_user_at,
         asked_at,
+        answered_at,
+        asked_in_dialog,
         ..Peek::default()
     }
 }
@@ -578,6 +731,31 @@ mod tests {
     }
 
     #[test]
+    fn a_question_stays_in_the_peek_however_much_is_said_after_it() {
+        let row = |n: usize, kind: &str, text: &str| {
+            serde_json::json!({
+                "type": kind, "origin": {"kind": "human"},
+                "timestamp": format!("2026-12-01T10:{n:02}:00Z"),
+                "message": {"role": kind, "content": [{"type": "text", "text": text}]},
+            })
+            .to_string()
+        };
+        const ASK: &str = "Drawn: [Voice](/w/voice.png)\n\nAre you happy with the screens?";
+        let mut rows = vec![row(1, "user", "Draw it."), row(2, "assistant", ASK)];
+        rows.extend((3..40).map(|n| row(n, "assistant", &format!("Step {n} is done."))));
+        let p = parse(&rows.join("\n"), 5);
+        let at = |n: usize| super::super::state::parse_iso_ms(&format!("2026-12-01T10:{n:02}:00Z"));
+        assert!(!p.said.iter().any(|s| s == ASK), "{}", p.said.len());
+        let asks = p.asks.unwrap();
+        assert_eq!((asks.text.as_str(), asks.at), (ASK, at(2)));
+        assert_eq!(p.said_at, at(39));
+        // The owner wrote since: it is answered.
+        rows.push(row(41, "user", "Yes."));
+        let p = parse(&rows.join("\n"), 5);
+        assert_eq!((p.asks, p.said_at), (None, None));
+    }
+
+    #[test]
     fn open_question_said_and_last_typed() {
         let text = [
             says("before your message"),
@@ -652,6 +830,74 @@ mod tests {
         let p = parse(&text, 12);
         assert!(p.question.is_none());
         assert!(p.said.is_empty());
+    }
+
+    /// A dialog that ends as `text`, with the row's own `extra`.
+    fn ends(text: &str, failed: bool, answers: Option<Value>) -> String {
+        let mut row = json!({"type": "user", "timestamp": "2026-12-01T10:09:00Z",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "q1",
+                "is_error": failed, "content": text}]}});
+        if let Some(a) = answers {
+            row["toolUseResult"] = json!({"questions": [], "answers": a});
+        }
+        line(row)
+    }
+
+    #[test]
+    fn only_an_answer_the_owner_gave_answers_a_dialog() {
+        let picked = json!({"Ship it?": "No"});
+        for (row, answered) in [
+            (
+                ends("The user answered: x", false, Some(picked.clone())),
+                true,
+            ),
+            (ends("The user answered: x", false, None), true),
+            (
+                ends("Your questions have been answered: x", false, None),
+                true,
+            ),
+            // Whatever the words are.
+            (ends("Done.", false, Some(picked.clone())), true),
+            (
+                ends(
+                    "The user did not answer the questions.",
+                    false,
+                    Some(json!({})),
+                ),
+                false,
+            ),
+            (
+                ends("The user did not answer the questions.", false, None),
+                false,
+            ),
+            (
+                ends("The user answered: x", false, Some(json!({"Ship it?": ""}))),
+                false,
+            ),
+            (
+                ends(
+                    "The user doesn't want to proceed with this tool use.",
+                    true,
+                    None,
+                ),
+                false,
+            ),
+            (ends("The user answered: x", true, Some(picked)), false),
+            (ends("", false, None), false),
+        ] {
+            let text = [
+                human("go", "2026-12-01T10:00:00Z"),
+                says("Ship it?"),
+                ask("q1"),
+                row.clone(),
+            ];
+            let p = parse(&text.join("\n"), 12);
+            assert!(p.question.is_none());
+            assert_eq!(p.answered_at.is_some(), answered, "{row}");
+            // It is not the owner writing there, and nothing said is lost.
+            assert_eq!(p.last_user_at, Some(1_796_119_200_000));
+            assert_eq!(p.said, ["Ship it?"]);
+        }
     }
 
     #[test]

@@ -28,19 +28,21 @@ use time::OffsetDateTime;
 use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::ask::{self, Askable, Refusal};
+use crate::fleet::claude::actions::REPLY_QUEUED;
 use crate::fleet::proto::{
-    Command, FleetSession, ProjectSummary, ReportAnswer, SessionState, Snapshot, StallKind,
+    Command, FleetSession, PastedImage, ProjectSummary, ReportAnswer, SessionState, Snapshot,
+    StallKind,
 };
 use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::rules::{Change, Rule, Rules};
 use crate::fleet::server::assistant::run::{
-    figures_since, owner_typed_at, shown_question, JUDGE_SLACK,
+    self, asked_of, figures_since, looks_of, owner_typed_at, shown_question, JUDGE_SLACK,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
-    answer_key, ActivityEntry, AskState, AssistantStore, Figures, Habit, Item, ItemKind, Outcome,
-    Reopen, Resolution, Scope, Setting,
+    answer_key, ActivityEntry, AskState, AskedOf, AssistantStore, Figures, Habit, Item, ItemKind,
+    Outcome, Reopen, Resolution, Scope, Setting,
 };
 use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -60,7 +62,10 @@ pub(super) fn routes() -> Router<Shared> {
     Router::new()
         .route("/fleet/v1/assistant", get(overview))
         .route("/fleet/v1/assistant/items/{id}", get(item_get))
-        .route("/fleet/v1/assistant/items/{id}/answer", post(answer))
+        .route(
+            "/fleet/v1/assistant/items/{id}/answer",
+            post(answer).layer(axum::extract::DefaultBodyLimit::max(super::PASTE_LIMIT)),
+        )
         .route("/fleet/v1/assistant/items/{id}/ask", post(ask_session))
         .route("/fleet/v1/assistant/items/{id}/undo", post(undo))
         .route("/fleet/v1/assistant/items/{id}/wrong", post(wrong))
@@ -205,24 +210,44 @@ fn holder(
     ))
 }
 
-/// Send the owner's `text` to the session. Errors are fixed text: the agent's own is not passed
-/// on.
+/// The code of an answer that is with the session, which did not start.
+const QUEUED: &str = "queued";
+
+fn moved_on() -> ApiError {
+    let said = "the session has moved on: send with \"force\": true to answer anyway";
+    ApiError::new(StatusCode::CONFLICT, said).coded(Refusal::MovedOn.as_str())
+}
+
+/// Send the owner's `text` to the session, for the open `dialog` alone where that is known
+/// ([`stall::expects`]). Errors are fixed text: the agent's own is not passed on.
 async fn send_reply(
     state: &Shared,
     machine: &str,
     session_id: &str,
-    text: String,
+    (text, images): (String, Vec<PastedImage>),
+    dialog: Option<String>,
 ) -> Result<(), ApiError> {
+    let with_images = !images.is_empty();
     let command = Command::Reply {
         session_id: session_id.to_string(),
         text,
-        images: Vec::new(),
+        images,
+        dialog,
     };
     match state
         .call(machine, command, state.settings.command_wait)
         .await
     {
         Ok(r) if r.ok => Ok(()),
+        Ok(r) if run::moved_on(&r) => Err(moved_on()),
+        Ok(r) if run::is_queued(&r) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "{REPLY_QUEUED} but the session did not restart; it is sent when the session \
+                 next starts"
+            ),
+        )
+        .coded(QUEUED)),
         Ok(_) => Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "the session did not take the reply",
@@ -237,7 +262,11 @@ async fn send_reply(
         )),
         Err(CallError::Enqueue(EnqueueError::Unsupported(_))) => Err(ApiError::new(
             StatusCode::CONFLICT,
-            "the session's machine cannot take replies",
+            if with_images {
+                "the session's machine cannot take images: its pooltime is too old"
+            } else {
+                "the session's machine cannot take replies"
+            },
         )),
     }
 }
@@ -340,6 +369,13 @@ struct SessionLevels {
     care: crate::config::Care,
 }
 
+/// [`shown`], as a list has it: of what was asked only the short parts.
+fn brief_shown(a: &Assistant, item: Item) -> Item {
+    let mut item = shown(a, item);
+    item.asked = item.asked.map(AskedOf::shortened);
+    item
+}
+
 /// Open items split the way the loop counts them: one item per session needs the owner, its
 /// newest that waits ([`Item::waits`]: held and would-hold items, and its open would-reply);
 /// loose ends that ask nothing, guesses not yet kept and any older waiting item are to check.
@@ -415,7 +451,7 @@ async fn overview(
     let rereads = a.rereads();
     let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
     for i in open {
-        let i = shown(&a, i);
+        let i = brief_shown(&a, i);
         let listed = Listed {
             habit: habits.remove(&i.id),
             reread: rereads.contains(&i.id),
@@ -440,7 +476,7 @@ async fn overview(
     let handled = handled
         .into_iter()
         .filter(|i| kept(&filter, &i.profile))
-        .map(|i| shown(&a, i))
+        .map(|i| brief_shown(&a, i))
         .collect();
     let profile_of: HashMap<String, String> = snap
         .sessions
@@ -528,7 +564,7 @@ fn session_levels(
 // ---- GET /fleet/v1/assistant/items/{id} ----
 
 /// The item. An open one whose profile keeps no text, and whose text the server no longer has
-/// in memory, gets its question fetched live with a peek: returned, never stored.
+/// in memory, gets its question and links fetched live with a peek: returned, never stored.
 async fn item_get(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -538,7 +574,11 @@ async fn item_get(
     let id = item_id(&raw)?;
     let mut item = load(&a, id).await?;
     if !item.text_stored && a.item_text(id).is_none() && item.resolution.is_none() {
-        item.question = live_question(&state, &a, &item).await;
+        if let Some((s, peek)) = live_peek(&state, &a, &item).await {
+            item.question = shown_question(&s, &peek, item.stall);
+            (item.looks, item.question_at) = looks_of(&s, &peek, item.stall);
+            item.asked = asked_of(&s, &peek, item.stall);
+        }
     }
     Ok(Json(item))
 }
@@ -564,10 +604,20 @@ async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession,
     }
 }
 
-/// The session's own question now, from a quiet peek of its machine. None when the session is
+/// Whether the owner's words would answer `item` as its session stands ([`stall::still_at`]).
+fn stands_at(s: &FleetSession, peek: &Peek, item: &Item) -> bool {
+    let place = item.place.as_deref();
+    stall::still_at(s, peek, item.stall, &item.fingerprint, place)
+}
+
+/// The item's session now, with a quiet peek of its machine. None when the session is
 /// not online, is `off` (never read), the peek fails, or the session has moved on from the
 /// item's stall (its question now is not this item's).
-async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Option<String> {
+async fn live_peek(
+    state: &Shared,
+    a: &Arc<Assistant>,
+    item: &Item,
+) -> Option<(FleetSession, Peek)> {
     let snap = state.snapshot();
     let s = snap
         .sessions
@@ -585,14 +635,14 @@ async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Optio
         tracing::debug!(item = item.id, "assistant: live question unavailable");
         return None;
     };
-    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+    if !stands_at(&s, &peek, item) {
         tracing::debug!(
             item = item.id,
             "assistant: session moved on; no live question"
         );
         return None;
     }
-    shown_question(&s, &peek, item.stall)
+    Some((s, peek))
 }
 
 // ---- POST /fleet/v1/assistant/items/{id}/answer ----
@@ -600,6 +650,9 @@ async fn live_question(state: &Shared, a: &Arc<Assistant>, item: &Item) -> Optio
 #[derive(Deserialize)]
 struct AnswerRequest {
     text: String,
+    /// Images that go with the words, as with a plain reply.
+    #[serde(default)]
+    images: Vec<PastedImage>,
     /// Send even though the session has moved on from the item's stall.
     #[serde(default)]
     force: bool,
@@ -628,18 +681,13 @@ async fn answer(
         ));
     }
     let (machine, policy, _) = holder(&state, &a, &item.session_id)?;
+    let mut dialog = None;
     if !req.force {
-        let fresh = peek_session(&state, &item.session_id)
-            .await
-            .map(|(s, p)| stall::fingerprint_for(&s, &p, item.stall) == item.fingerprint);
-        match fresh {
-            Some(true) => {}
-            Some(false) => {
+        match peek_session(&state, &item.session_id).await {
+            Some((s, p)) if stands_at(&s, &p, &item) => dialog = stall::expects(&s, &p),
+            Some(_) => {
                 tracing::info!(item = id, "assistant: answer refused, session moved on");
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "the session has moved on: send with \"force\": true to answer anyway",
-                ));
+                return Err(moved_on());
             }
             None => {
                 return Err(ApiError::new(
@@ -658,7 +706,7 @@ async fn answer(
         item,
         machine,
         policy,
-        req.text,
+        ((req.text, req.images), dialog),
         claim,
     ));
     match task.await {
@@ -677,17 +725,48 @@ async fn deliver_answer(
     item: Item,
     machine: String,
     policy: ProfilePolicy,
-    text: String,
+    ((text, images), dialog): ((String, Vec<PastedImage>), Option<String>),
     _claim: Claim,
 ) -> Result<Item, ApiError> {
     let id = item.id;
+    let with_images = !images.is_empty();
     // Marked before sending, so the loop's check before its own send sees the owner's reply
     // while it is in flight. A failed send only holds the assistant back for a while.
-    a.owner_replied(&item.session_id, now_ms());
-    send_reply(&state, &machine, &item.session_id, text.clone()).await?;
-    let resolved = record_answer(&a, &item, &text).await?;
+    let (before, at) = (a.owner_replied_at(&item.session_id), now_ms());
+    a.owner_replied(&item.session_id, at);
+    // Before it goes: a look at the session meanwhile, or after it, doesn't list it once more.
+    let fp = item.fingerprint.clone();
+    let seen = db(&a, move |st| {
+        let seen = st.seen(&fp)?;
+        if !seen {
+            st.mark_seen(&fp, at)?;
+        }
+        Ok(seen)
+    })
+    .await?;
+    let words = (text.clone(), images);
+    let sent = send_reply(&state, &machine, &item.session_id, words, dialog).await;
+    if let Err(e) = &sent {
+        if !seen && e.code() != Some(QUEUED) {
+            // Still open, to be read as before.
+            let fp = item.fingerprint.clone();
+            db(&a, move |st| st.forget_seen(&fp)).await?;
+        }
+        if e.code() == Some(Refusal::MovedOn.as_str()) {
+            // Nothing went there, and what is open now is not to wait for the owner to be quiet.
+            a.take_back_reply(&item.session_id, at, before);
+            changed(&state, &a);
+        }
+    }
+    // With the session, though that did not start: a second answer would go after this one.
+    let queued = match sent {
+        Err(e) if e.code() == Some(QUEUED) => Some(e),
+        sent => sent.map(|()| None)?,
+    };
+    let resolved = record_answer(&a, &item, &text, queued.is_some()).await?;
     tracing::info!(item = id, resolved, "assistant: owner answered");
-    let agreed = resolved && agreed_with(&a, &item, &text).await;
+    // With an image it is more than the assistant's own words, whatever those are.
+    let agreed = resolved && !with_images && agreed_with(&a, &item, &text).await;
     changed(&state, &a);
     let compares = matches!(
         item.kind,
@@ -708,7 +787,10 @@ async fn deliver_answer(
             would,
         ));
     }
-    load(&a, id).await
+    match queued {
+        Some(e) => Err(e),
+        None => load(&a, id).await,
+    }
 }
 
 /// An answer to a would-reply in its own words (the owner agreed to it, `tab` on the card): the
@@ -738,11 +820,18 @@ async fn agreed_with(a: &Arc<Assistant>, item: &Item, text: &str) -> bool {
 /// Resolve `item` as answered with the owner's `text` (first wins, but an answer beats a sweep
 /// that closed it as resolved without you), keep the text where the profile allows, and log it.
 /// Returns whether it was resolved now.
-async fn record_answer(a: &Arc<Assistant>, item: &Item, text: &str) -> Result<bool, ApiError> {
+/// `queued`: the words wait there until the session starts.
+async fn record_answer(
+    a: &Arc<Assistant>,
+    item: &Item,
+    text: &str,
+    queued: bool,
+) -> Result<bool, ApiError> {
     let id = item.id;
     let now = now_ms();
     let entry = owner_entry(item, "answered", format!("You answered: {text}"), now);
     let owner_text = text.to_string();
+    let fp = item.fingerprint.clone();
     db(a, move |st| {
         let mut resolved = st.resolve_open(id, Resolution::Answered, now)?;
         if !resolved
@@ -755,7 +844,11 @@ async fn record_answer(a: &Arc<Assistant>, item: &Item, text: &str) -> Result<bo
             resolved = true;
         }
         if resolved {
+            st.mark_seen(&fp, now)?;
             st.set_owner_text(id, &owner_text)?;
+            if queued {
+                st.set_queued(id)?;
+            }
             st.log(&entry)?;
         }
         Ok(resolved)
@@ -822,7 +915,8 @@ async fn ask_session(
         ));
     };
     let typed = owner_typed_at(&a, &item.session_id, peek.last_user_at).await;
-    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+    let dialog = stall::expects(&s, &peek);
+    if !stands_at(&s, &peek, &item) {
         return Err(not_asked(Refusal::MovedOn, "the session has moved on"));
     }
     // Woken by work of its own, with nothing said since. It is no dialog, and it will stop again.
@@ -874,7 +968,7 @@ async fn ask_session(
     }
     // Its own task, as an answer's: a view that disconnects can't leave a sent ask unrecorded.
     let (state, a) = (state.clone(), a.clone());
-    let task = tokio::spawn(deliver_ask(state, a, item, machine, typed, claim));
+    let task = tokio::spawn(deliver_ask(state, a, item, (machine, dialog), typed, claim));
     match task.await {
         Ok(r) => r.map(Json),
         Err(_) => Err(ApiError::new(
@@ -891,7 +985,7 @@ async fn deliver_ask(
     state: Shared,
     a: Arc<Assistant>,
     item: Item,
-    machine: String,
+    (machine, dialog): (String, Option<String>),
     typed: Option<u64>,
     _claim: Claim,
 ) -> Result<Item, ApiError> {
@@ -902,13 +996,19 @@ async fn deliver_ask(
         let said = "that session was asked already";
         return Err(barred(&state, &a, id, Refusal::Asked, said).await);
     };
-    let sent = send_reply(&state, &machine, &item.session_id, text).await;
+    let words = (text, Vec::new());
+    let sent = send_reply(&state, &machine, &item.session_id, words, dialog).await;
     if let Err(e) = &sent {
-        if e.0 != StatusCode::GATEWAY_TIMEOUT {
+        if e.0 != StatusCode::GATEWAY_TIMEOUT && e.code() != Some(QUEUED) {
             let sid = item.session_id.clone();
             db(&a, move |st| st.take_back_ask(&sid, at)).await?;
             changed(&state, &a);
-            return Err(sent.unwrap_err().coded(Refusal::Unreachable.as_str()));
+            let e = sent.unwrap_err();
+            return Err(if e.code() == Some(Refusal::MovedOn.as_str()) {
+                not_asked(Refusal::MovedOn, "the session has moved on")
+            } else {
+                e.coded(Refusal::Unreachable.as_str())
+            });
         }
     }
     a.note_sent(&item.session_id, now_ms());
@@ -972,7 +1072,7 @@ pub(super) async fn before_owner_reply(
         return None;
     };
     let (s, peek) = peeked?;
-    if stall::fingerprint_for(&s, &peek, item.stall) != item.fingerprint {
+    if !stands_at(&s, &peek, &item) {
         tracing::debug!(
             item = item.id,
             "assistant: owner reply after the session moved on"
@@ -987,18 +1087,19 @@ pub(super) async fn before_owner_reply(
     Some(PendingAnswer { item, policy })
 }
 
-/// The owner's reply went out: resolve the would-reply as answered and compare the two in the
+/// The owner's reply went out (`queued`: it goes once the session starts): resolve the would-reply as answered and compare the two in the
 /// background, as an answer from the Assistant card does.
 pub(super) fn after_owner_reply(
     state: &Shared,
     a: &Arc<Assistant>,
     pending: PendingAnswer,
     text: String,
+    queued: bool,
 ) {
     let (state, a) = (state.clone(), a.clone());
     tokio::spawn(async move {
         let PendingAnswer { item, policy } = pending;
-        let Ok(resolved) = record_answer(&a, &item, &text).await else {
+        let Ok(resolved) = record_answer(&a, &item, &text, queued).await else {
             return;
         };
         tracing::info!(
@@ -1143,7 +1244,8 @@ async fn undo(
         &state,
         &machine,
         &item.session_id,
-        undo_text(item.reply.as_deref()),
+        (undo_text(item.reply.as_deref()), Vec::new()),
+        None,
     )
     .await?;
     let now = now_ms();
@@ -2029,6 +2131,7 @@ mod tests {
     const ALL: &[&str] = &[
         capability::PEEK,
         capability::REPLY,
+        capability::IMAGES,
         capability::JUDGE,
         capability::STOP,
     ];
@@ -2250,6 +2353,13 @@ mod tests {
             brief: None,
             judged_at: None,
             ask: None,
+            looks: vec![],
+            question_at: None,
+            in_text: false,
+            unread: None,
+            place: None,
+            asked: None,
+            queued: false,
         }
     }
 
@@ -2281,6 +2391,7 @@ mod tests {
             .find(|s| s.info.session_id == item.session_id)
         {
             item.fingerprint = stall::fingerprint_for(s, peek, item.stall);
+            item.place = Some(stall::place(s, peek, item.stall));
         }
         a(state).store().insert_item(&item).unwrap()
     }
@@ -3813,26 +3924,30 @@ mod tests {
     async fn what_a_view_sends_is_never_the_owners_typed_word() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path(), on());
-        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        // A session each: the first reply closes what is open in its own, in the background.
+        let sessions = ["s1", "s2"].map(|s| blocked(s, "default", "o/homelab"));
+        report_default(&state, sessions.to_vec());
         let _f = fake(&state, "m1", agent(true));
         let view = token(&state, Role::View, "phone");
         let id = insert(
             &state,
-            &item("default", "s1", ItemKind::WouldReply, Some("B"), true),
+            &item("default", "s2", ItemKind::WouldReply, Some("B"), true),
         );
         let later = now_ms() + 60 * 60_000;
-        for (path, text) in [
+        for (sid, path, text) in [
             (
+                "s1",
                 "/fleet/v1/sessions/s1/reply".to_owned(),
                 "Use region C now.",
             ),
             (
+                "s2",
                 format!("/fleet/v1/assistant/items/{id}/answer"),
                 "Use region B now.",
             ),
         ] {
             let lines = crate::fleet::grounds::line_keys(text);
-            let typed = || a(&state).store().was_typed("s1", later, &lines).unwrap();
+            let typed = || a(&state).store().was_typed(sid, later, &lines).unwrap();
             assert!(typed());
             let body = json!({"text": text, "force": true});
             let (status, v) = send(&state, "POST", &path, &view, Some(body)).await;
@@ -4268,6 +4383,7 @@ mod tests {
         it.project = "o/work-app".into();
         let marker_peek = Peek {
             question: Some(OpenQuestion {
+                at: None,
                 tool_use_id: "t1".into(),
                 questions: vec![Question {
                     question: format!("Drop the {MARKER}?"),
@@ -5005,6 +5121,256 @@ mod tests {
         assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
     }
 
+    /// Whatever the session says on the way: an answer goes only to the question it was given to.
+    #[tokio::test]
+    async fn an_answer_never_goes_to_another_question_in_the_same_words() {
+        let at_work = SessionInfo {
+            needs: None,
+            state: SessionState::Working,
+            ..blocked("s1", "default", "o/homelab")
+        };
+        let ended = SessionInfo {
+            state: SessionState::Done,
+            ..at_work.clone()
+        };
+        let merge = "PR #12 (cart) is up.\n\nCan I merge it for you?";
+        let drops = "Dropped #12. PR #13 (drops the old table) is up.\n\nCan I merge it for you?";
+        let rename = "Do you want me to rename the cart page?";
+        let table = "I left the cart page. Do you want me to drop the old table?";
+        let peek = |said: &[&str]| Peek {
+            said: said.iter().map(|s| (*s).to_owned()).collect(),
+            transcript: true,
+            ..Peek::default()
+        };
+        for (s, stall, first, then, status) in [
+            (&ended, StallKind::BuriedAsk, rename, "Checked: fine.", 409),
+            (&ended, StallKind::Question, merge, drops, 409),
+            (&at_work, StallKind::BuriedAsk, merge, drops, 409),
+            (&at_work, StallKind::BuriedAsk, rename, table, 409),
+            (&ended, StallKind::Question, merge, "Checked: fine.", 409),
+            (&at_work, StallKind::BuriedAsk, rename, "Fixed a test.", 200),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            report_default(&state, vec![s.clone()]);
+            let it = Item {
+                stall,
+                ..item("default", "s1", ItemKind::Held, None, true)
+            };
+            let id = insert_for(&state, &it, &peek(&[first]));
+            let now = peek(&[first, then]);
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(now.clone()),
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let body = Some(json!({"text": "yes"}));
+            let (got, _) = send(&state, "POST", &path, &view, body).await;
+            assert_eq!(got.as_u16(), status, "{first} / {then}");
+            assert_eq!(f.replies().len(), usize::from(status == 200));
+        }
+    }
+
+    fn with_dialog(said: &str, id: &str, question: &str) -> Peek {
+        Peek {
+            said: vec![said.to_owned()],
+            said_ats: vec![Some(1)],
+            transcript: true,
+            question: Some(OpenQuestion {
+                at: Some(2),
+                tool_use_id: id.into(),
+                questions: vec![Question {
+                    question: question.into(),
+                    options: ["A", "B"]
+                        .map(|l| pooltime_plugin::QuestionOption {
+                            label: l.into(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..Question::default()
+                }],
+            }),
+            ..Peek::default()
+        }
+    }
+
+    /// The owner's "Yes" goes to the dialog on the card, or nowhere.
+    #[tokio::test]
+    async fn an_answer_never_reaches_another_dialog() {
+        let table = "The old cart data is still there. Should I delete the old table?";
+        let text = Peek {
+            question: None,
+            ..with_dialog(table, "", "")
+        };
+        let one = with_dialog(table, "t1", "Continue?");
+        for (first, then, status) in [
+            (
+                &text,
+                with_dialog(table, "t1", "Which table layout do you want?"),
+                409,
+            ),
+            (&one, with_dialog(table, "t2", "Drop the database?"), 409),
+            (&one, with_dialog(table, "t2", "Continue?"), 409),
+            (&one, one.clone(), 200),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            let of = |p: &Peek| SessionInfo {
+                needs: (p.question.as_ref())
+                    .map(|q| format!("answer: {} (A / B)", q.questions[0].question)),
+                state: match p.question {
+                    Some(_) => SessionState::Blocked,
+                    None => SessionState::Working,
+                },
+                ..blocked("s1", "default", "o/homelab")
+            };
+            report_default(&state, vec![of(first)]);
+            let it = Item {
+                stall: match first.question {
+                    Some(_) => StallKind::Question,
+                    None => StallKind::BuriedAsk,
+                },
+                ..item("default", "s1", ItemKind::Held, None, true)
+            };
+            let id = insert_for(&state, &it, first);
+            report_default(&state, vec![of(&then)]);
+            let now = then.clone();
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(now.clone()),
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let body = Some(json!({"text": "Yes."}));
+            let (got, _) = send(&state, "POST", &path, &view, body).await;
+            assert_eq!(got.as_u16(), status, "{first:?} / {then:?}");
+            assert_eq!(f.replies().len(), usize::from(status == 200));
+        }
+    }
+
+    /// Its machine looks once more right before it sends, for the dialog the server saw. Refused
+    /// there, nothing went out: the item stays, and the owner did not write there.
+    #[tokio::test]
+    async fn an_answer_names_its_dialog_and_a_refusal_by_the_machine_is_a_409() {
+        for force in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            let s = SessionInfo {
+                needs: Some("answer: Continue? (A / B)".into()),
+                ..blocked("s1", "default", "o/homelab")
+            };
+            report_default(&state, vec![s]);
+            let one = with_dialog("Two are drawn.", "t1", "Continue?");
+            let id = insert_for(
+                &state,
+                &item("default", "s1", ItemKind::Held, None, true),
+                &one,
+            );
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(one.clone()),
+                Command::Reply { .. } => CommandResult::err(crate::fleet::proto::MOVED_ON),
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let body = Some(json!({"text": "Yes.", "force": force}));
+            let (status, v) = send(&state, "POST", &path, &view, body).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(v["code"], "moved_on", "{v}");
+            assert!(v["error"].as_str().unwrap().contains("has moved on"));
+            assert_eq!(stored(&state, id).resolution, None);
+            assert_eq!(a(&state).owner_replied_at("s1"), None);
+            let named = f.commands().into_iter().find_map(|c| match c {
+                Command::Reply { dialog, .. } => Some(dialog),
+                _ => None,
+            });
+            // Forced, it goes to whatever is open.
+            let want = (!force).then(|| "t1".to_owned());
+            assert_eq!(named, Some(want));
+        }
+    }
+
+    /// One listed after a read that failed is not marked as seen: once answered, it is, or the next
+    /// look would list it again.
+    #[tokio::test]
+    async fn an_answered_question_is_not_listed_again() {
+        let queued = "the reply is queued but the session did not restart (x)";
+        for (answer, seen) in [
+            (ok(), true),
+            (CommandResult::err(queued), true),
+            (CommandResult::err("no"), false),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+            let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+            let fp = stored(&state, id).fingerprint;
+            assert!(!a(&state).store().seen(&fp).unwrap());
+            let (st, print) = (state.clone(), fp.clone());
+            let _f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(the_peek()),
+                Command::Reply { .. } => {
+                    // Before it goes, so no look in between lists it.
+                    assert!(a(&st).store().seen(&print).unwrap());
+                    answer.clone()
+                }
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
+            assert_eq!(a(&state).store().seen(&fp).unwrap(), seen);
+        }
+    }
+
+    /// The machine has the words and could not wake the session: answered, so no other view gives
+    /// a second answer. A plain refusal leaves the item open.
+    #[tokio::test]
+    async fn an_answer_that_waits_for_its_session_is_recorded() {
+        let waits =
+            "the reply is queued but the session did not restart (no such job); it is sent \
+                     when the session next starts";
+        for (error, queued) in [(waits, true), ("could not send the reply: no", false)] {
+            for kind in [ItemKind::Held, ItemKind::WouldReply] {
+                let d = tempfile::tempdir().unwrap();
+                let state = fleet(d.path(), on());
+                report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+                let id = insert(&state, &item("default", "s1", kind, None, true));
+                let f = fake(&state, "m1", move |c| match c {
+                    Command::Peek { .. } => peeked(the_peek()),
+                    _ => CommandResult::err(error),
+                });
+                let view = token(&state, Role::View, "phone");
+                let path = format!("/fleet/v1/assistant/items/{id}/answer");
+                let post = || send(&state, "POST", &path, &view, Some(json!({"text": "use B"})));
+                let (status, v) = post().await;
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert_eq!(v["code"] == "queued", queued, "{v}");
+                let said = v["error"].as_str().unwrap();
+                assert_eq!(said.contains("the reply is queued"), queued);
+                assert!(
+                    !said.contains("no such job"),
+                    "the agent's own words stay there"
+                );
+                let now = stored(&state, id);
+                assert_eq!(now.resolution, queued.then_some(Resolution::Answered));
+                assert_eq!(now.owner_text.as_deref(), queued.then_some("use B"));
+                assert_eq!(now.queued, queued);
+                let open = a(&state).store().open_items().unwrap();
+                assert_eq!(open.is_empty(), queued);
+                let (status, _) = post().await;
+                let again = if queued {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                assert_eq!(status, again);
+                assert_eq!(f.replies().len(), if queued { 1 } else { 2 });
+            }
+        }
+    }
+
     #[tokio::test]
     async fn answer_refused_when_the_session_cant_be_checked() {
         let d = tempfile::tempdir().unwrap();
@@ -5047,6 +5413,7 @@ mod tests {
             Command::Peek { .. } => peeked(Peek {
                 said: vec!["Should I delete the cache?".into()],
                 question: Some(OpenQuestion {
+                    at: None,
                     tool_use_id: "t2".into(),
                     questions: vec![Question {
                         question: "Should I delete the cache?".into(),
@@ -5100,6 +5467,47 @@ mod tests {
         assert_eq!(v["question"], Value::Null);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(f.peeks(), 0, "an off session is never read");
+    }
+
+    /// The images of an answer go with its words, as a reply's do, however large the reply route
+    /// takes them, and once.
+    #[tokio::test]
+    async fn an_answers_images_go_with_it_once() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+        let it = item("default", "s1", ItemKind::WouldReply, Some("use A"), true);
+        let id = insert(&state, &it);
+        let f = fake(&state, "m1", agent(true));
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let data = "A".repeat(3 << 20);
+        let body = json!({"text": "use A", "images": [{"id": 1, "ext": "png", "data": data}]});
+        let (status, v) = send(&state, "POST", &path, &view, Some(body.clone())).await;
+        assert_eq!(
+            (status, &v["resolution"]),
+            (StatusCode::OK, &json!("answered"))
+        );
+        let (again, _) = send(&state, "POST", &path, &view, Some(body)).await;
+        assert_eq!(again, StatusCode::CONFLICT);
+        let sent = f.commands().into_iter().filter_map(|c| match c {
+            Command::Reply { text, images, .. } => Some((text, images)),
+            _ => None,
+        });
+        let [(text, images)] = &sent.collect::<Vec<_>>()[..] else {
+            panic!("one reply");
+        };
+        assert_eq!((text.as_str(), images.len()), ("use A", 1));
+        assert_eq!(
+            (images[0].ext.as_str(), images[0].data.len()),
+            ("png", 3 << 20)
+        );
+        // With an image it is not the assistant's own reply agreed to as it was.
+        until("the compare's outcome", || {
+            stored(&state, id).outcome.is_some()
+        })
+        .await;
+        assert_eq!(f.compares().len(), 1);
     }
 
     #[tokio::test]

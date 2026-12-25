@@ -1999,6 +1999,7 @@ mod tests {
             model: None,
             timeout_secs: None,
             examples: Vec::new(),
+            earlier: None,
         };
         let (r, _) = tokio::join!(
             state.call("m1", judge, Duration::from_secs(5)),
@@ -2088,6 +2089,7 @@ mod tests {
             session_id: "s1".into(),
             text: "x".into(),
             images: vec![],
+            dialog: None,
         };
         let r = state.call("m1", reply, Duration::from_millis(20)).await;
         assert!(matches!(

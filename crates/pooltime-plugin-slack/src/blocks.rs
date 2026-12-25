@@ -701,6 +701,7 @@ mod tests {
                 .map(|l| QuestionOption {
                     label: l.to_string(),
                     description: None,
+                    preview: None,
                 })
                 .collect(),
         }
@@ -712,6 +713,7 @@ mod tests {
             machine: "mini-1".into(),
             question: Some(OpenQuestion {
                 tool_use_id: "tu1".into(),
+                at: None,
                 questions,
             }),
             transcript: true,
@@ -785,10 +787,12 @@ mod tests {
                 QuestionOption {
                     label: "A".into(),
                     description: Some("the first".into()),
+                    preview: None,
                 },
                 QuestionOption {
                     label: "B (Recommended)".into(),
                     description: None,
+                    preview: None,
                 },
             ],
             ..q("Which way?", "Approach", false, &[])
@@ -1040,10 +1044,12 @@ mod tests {
                 QuestionOption {
                     label: long.into(),
                     description: Some("Also a long description that would never fit inside Slack's seventy-five character option limit".into()),
+                    preview: None,
                 },
                 QuestionOption {
                     label: "B".into(),
                     description: None,
+                    preview: None,
                 },
             ],
             ..q("Which way?", "H", false, &[])

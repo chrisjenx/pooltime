@@ -146,6 +146,57 @@ pub fn page_after(
         page.reset = true;
         return Ok(page);
     }
+    page_from(&keep, path, after, limit, agent_id)
+}
+
+/// Entries from the first one written at `at` (Unix ms) or later, as [`page_after`] of where it
+/// stands; empty when nothing is that new.
+pub fn page_at(
+    path: &Path,
+    at: u64,
+    limit: Option<u32>,
+    agent_id: Option<&str>,
+) -> Result<TranscriptPage> {
+    let keep = Keep::of(path, agent_id);
+    let mut reader = BufReader::new(std::fs::File::open(path).context("open the transcript")?);
+    let (mut pos, mut line) = (0, Vec::new());
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        if written_at(&line).is_some_and(|t| t >= at) && keep.entry(&line, pos, agent_id).is_some()
+        {
+            break;
+        }
+        pos += n as u64;
+    }
+    let mut page = page_from(&keep, path, pos, limit, agent_id)?;
+    page.before = Some(pos).filter(|p| *p > 0);
+    Ok(page)
+}
+
+/// When the row `line` was written, without reading all of it: a quoted `timestamp` in a message
+/// has its quotes escaped, one inside a tool's result does no harm (the row is read after).
+fn written_at(line: &[u8]) -> Option<u64> {
+    const KEY: &[u8] = b"\"timestamp\":\"";
+    let mut times = memchr::memmem::find_iter(line, KEY).filter_map(|i| {
+        let rest = &line[i + KEY.len()..];
+        let end = rest.iter().take(40).position(|b| *b == b'"')?;
+        super::state::parse_iso_ms(std::str::from_utf8(&rest[..end]).ok()?)
+    });
+    let last = times.next()?;
+    Some(times.fold(last, u64::max))
+}
+
+fn page_from(
+    keep: &Keep,
+    path: &Path,
+    after: u64,
+    limit: Option<u32>,
+    agent_id: Option<&str>,
+) -> Result<TranscriptPage> {
     let limit = page_limit(limit);
     let mut f = std::fs::File::open(path).context("open the transcript")?;
     let len = f.metadata()?.len();
@@ -1282,6 +1333,44 @@ mod tests {
             .as_object()
             .unwrap()
             .contains_key("queued"));
+    }
+
+    #[test]
+    fn a_page_can_start_at_a_time() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("t.jsonl");
+        let row = |n: u32, parent: Option<u32>, text: &str| {
+            json!({"type": "assistant", "uuid": format!("u{n}"),
+                "parentUuid": parent.map(|p| format!("u{p}")),
+                "timestamp": format!("2026-12-01T10:0{n}:00.500Z"),
+                "message": {"role": "assistant", "id": format!("m{n}"),
+                    "content": [{"type": "text", "text": text}]}})
+            .to_string()
+        };
+        let quoted = r#"it says "timestamp":"2026-12-01T23:00:00Z" there"#;
+        let rows = [
+            row(1, None, quoted),
+            row(2, Some(1), "Are you happy?"),
+            row(3, Some(2), "Merged."),
+            row(4, Some(3), "Done."),
+        ];
+        std::fs::write(&p, rows.join("\n") + "\n").unwrap();
+        let ms = |s: &str| super::super::state::parse_iso_ms(s).unwrap();
+        let ids = |at: u64, limit| {
+            let page = page_at(&p, at, limit, None).unwrap();
+            let ids: Vec<String> = page.entries.iter().map(|e| e.uuid.clone()).collect();
+            (ids.join(" "), page.more, page.before.is_some())
+        };
+        let asked = ms("2026-12-01T10:02:00.500Z");
+        assert_eq!(ids(asked, None), ("u2 u3 u4".into(), false, true));
+        assert_eq!(ids(asked, Some(2)), ("u2 u3".into(), true, true));
+        assert_eq!(ids(asked - 1, Some(1)), ("u2".into(), true, true));
+        assert_eq!(ids(0, None), ("u1 u2 u3 u4".into(), false, false));
+        assert_eq!(ids(asked + 3_600_000, None), (String::new(), false, true));
+        // Older entries are a page before it, as from any page.
+        let page = page_at(&p, asked, None, None).unwrap();
+        let older = page_before(&p, page.before, None, None).unwrap();
+        assert_eq!(older.entries.len(), 1);
     }
 
     #[test]

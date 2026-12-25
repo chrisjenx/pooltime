@@ -71,6 +71,40 @@ pub enum Delivery {
     Unreachable(String),
     /// The service answered with an error, or the reply may or may not have arrived.
     Failed(String),
+    /// Not sent: the dialog open there is not the one it is for.
+    MovedOn,
+}
+
+/// What to send, and the one dialog it may answer, where that is known.
+#[derive(Clone, Copy)]
+pub struct Words<'a> {
+    pub text: &'a str,
+    pub only: Option<&'a ForDialog>,
+}
+
+impl<'a> From<&'a str> for Words<'a> {
+    fn from(text: &'a str) -> Words<'a> {
+        Words { text, only: None }
+    }
+}
+
+/// The dialog of job `job_id` that a reply is for: the id of its call, empty for a reply that is
+/// for none.
+#[derive(Clone, Debug)]
+pub struct ForDialog {
+    pub config_dir: PathBuf,
+    pub session_id: String,
+    pub job_id: String,
+    pub id: String,
+}
+
+impl ForDialog {
+    /// Whether it is what is open there now.
+    pub async fn open(&self) -> bool {
+        let d = self.clone();
+        let is = move || super::peek::dialog_is(&d.config_dir, &d.session_id, &d.job_id, &d.id);
+        tokio::task::spawn_blocking(is).await.unwrap_or(false)
+    }
 }
 
 /// `/tmp/cc-daemon-<uid>/<first 8 hex of sha256(absolute config dir)>/control.sock`.
@@ -172,11 +206,20 @@ pub async fn reply_at(
     sock: &Path,
     config_dir: &Path,
     job_id: &str,
-    text: &str,
+    words: Words<'_>,
     deadline: Instant,
     trace: &mut Trace,
 ) -> Delivery {
-    send(sock, config_dir, job_id, text, RETRY_EVERY, deadline, trace).await
+    send(
+        sock,
+        config_dir,
+        job_id,
+        words,
+        RETRY_EVERY,
+        deadline,
+        trace,
+    )
+    .await
 }
 
 /// Whether the service has a live worker for job `job_id` (`has`: present and alive, even if it
@@ -211,12 +254,12 @@ impl super::ClaudeCli {
         &self,
         config_dir: &Path,
         job_id: &str,
-        text: &str,
+        words: Words<'_>,
         deadline: Instant,
         trace: &mut Trace,
     ) -> Delivery {
         match self.service_socket(config_dir) {
-            Ok(sock) => reply_at(&sock, config_dir, job_id, text, deadline, trace).await,
+            Ok(sock) => reply_at(&sock, config_dir, job_id, words, deadline, trace).await,
             Err(e) => Delivery::Unreachable(e),
         }
     }
@@ -232,11 +275,12 @@ async fn send(
     sock: &Path,
     config_dir: &Path,
     job_id: &str,
-    text: &str,
+    words: impl Into<Words<'_>>,
     retry_every: Duration,
     deadline: Instant,
     trace: &mut Trace,
 ) -> Delivery {
+    let Words { text, only } = words.into();
     let mut key = control_key(config_dir);
     let mut busy = 0;
     let mut reauthed = false;
@@ -254,6 +298,13 @@ async fn send(
                 Some(e) => gave_up(e),
                 None => Delivery::Failed("no time left to send the reply".into()),
             };
+        }
+        // Before every try: the dialog may have been answered while the session was busy.
+        if let Some(d) = only {
+            if !d.open().await {
+                trace.push("moved-on", Duration::ZERO);
+                return Delivery::MovedOn;
+            }
         }
         let asked = Instant::now();
         let answer = request(sock, &body, REQUEST_TIMEOUT.min(left)).await;
@@ -401,6 +452,59 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("daemon")).unwrap();
         std::fs::write(dir.path().join("daemon/control.key"), format!("{key}\n")).unwrap();
         dir
+    }
+
+    /// While the session was busy its dialog was answered and another one opened: the retry sees it.
+    #[tokio::test]
+    async fn every_try_looks_whether_the_dialog_is_still_the_one() {
+        let cfg = config_with_key("k1");
+        let sock = cfg.path().join("c.sock");
+        let project = cfg.path().join("projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        let ask = |id: &str| {
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id,
+                "name": "AskUserQuestion", "input": {"questions": []}}]}})
+            .to_string()
+        };
+        let file = project.join("s-1.jsonl");
+        std::fs::write(&file, ask("t1")).unwrap();
+        let seen = serve(
+            sock.clone(),
+            vec![
+                r#"{"ok":false,"code":"ESTARTING","error":"starting"}"#,
+                r#"{"ok":true}"#,
+            ],
+        );
+        let only = ForDialog {
+            config_dir: cfg.path().to_path_buf(),
+            session_id: "s-1".into(),
+            job_id: "aacb3435".into(),
+            id: "t1".into(),
+        };
+        let words = Words {
+            text: "Yes.",
+            only: Some(&only),
+        };
+        let mut trace = Trace::default();
+        let wait = Duration::from_millis(400);
+        let sent = send(
+            &sock,
+            cfg.path(),
+            "aacb3435",
+            words,
+            wait,
+            far(),
+            &mut trace,
+        );
+        let next = async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::fs::write(&file, ask("t2")).unwrap();
+        };
+        let (got, ()) = tokio::join!(sent, next);
+        assert_eq!(got, Delivery::MovedOn);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

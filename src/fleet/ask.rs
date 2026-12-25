@@ -195,6 +195,24 @@ pub fn is_pooltimes(text: &str) -> bool {
     [POOLTIME, UNDO, MOVE].iter().any(|l| text.starts_with(l))
 }
 
+/// How each of pooltime's own notes to a session starts.
+const NOTES: &[&str] = &[
+    "[pooltime] This session moved from ",
+    "[pooltime] The move to ",
+    "[pooltime] Your schedules did not come back",
+    "[pooltime] This automatic notice is from pooltime",
+    "[pooltime] message to ",
+    UNDO,
+    MOVE,
+];
+
+/// Whether `text` is one of pooltime's notes to a session. Closer than [`is_pooltimes`]: an owner
+/// may well start a message with "[pooltime]" of their own.
+pub fn is_note(text: &str) -> bool {
+    let text = text.trim_start();
+    NOTES.iter().any(|l| text.starts_with(l))
+}
+
 /// Whether it is the assistant asking for something ([`message`]).
 pub fn is_ask(text: &str) -> bool {
     text.trim_start().starts_with(LEAD)
@@ -286,5 +304,31 @@ mod tests {
             assert!(!is_ask(m));
         }
         assert!(!is_pooltimes("Use pooltime for it"));
+    }
+
+    #[test]
+    fn every_note_pooltime_writes_is_known_and_the_owners_words_are_not() {
+        let mut found = 0;
+        for source in [
+            include_str!("agent/moves/source.rs"),
+            include_str!("agent/moves/target.rs"),
+            include_str!("agent/peers.rs"),
+        ] {
+            let code = source.split("mod tests").next().unwrap();
+            for rest in code.split("\"[pooltime] ").skip(1) {
+                if rest.starts_with('"') {
+                    continue;
+                }
+                found += 1;
+                assert!(is_note(&format!("[pooltime] {rest}")), "{rest:.60}");
+            }
+        }
+        assert!(found >= 5, "{found}");
+        for own in [
+            "[pooltime] is broken again",
+            "[pooltime] messages do not arrive",
+        ] {
+            assert!(!is_note(own), "{own}");
+        }
     }
 }
