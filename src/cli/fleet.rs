@@ -366,7 +366,7 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     let Some(since) = answer.nudge_ms else {
         return Ok(1);
     };
-    println!("every machine's agent was asked to update now");
+    println!("machines update now, one at a time");
     if let Some(cut) = cut {
         println!("{cut}");
     }
@@ -374,7 +374,7 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     let mut watch = Watch::new(names, since, server_moves);
-    let started = Instant::now();
+    let mut moved = Instant::now();
     let mut last_ok = Instant::now();
     let mut shown: BTreeMap<String, String> = BTreeMap::new();
     let mut said_down = false;
@@ -382,7 +382,9 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         if shown.get(key).map(String::as_str) != Some(line) {
             println!("{line}");
             shown.insert(key.to_owned(), line.to_owned());
+            return true;
         }
+        false
     };
     loop {
         tokio::time::sleep(POLL_EVERY).await;
@@ -412,12 +414,23 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         };
         let server = watch.server(&st);
         match &server {
-            Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => show("", l),
+            Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => {
+                if show("", l) {
+                    moved = Instant::now();
+                }
+            }
         }
         let goal = watch.agents_target(&st);
-        let machines = watch.machines(goal.as_ref(), &snap.machines, Instant::now());
+        let machines = watch.machines(
+            goal.as_ref(),
+            &snap.machines,
+            st.rollout.as_ref(),
+            Instant::now(),
+        );
         for (name, m) in &machines {
-            show(name, m.line());
+            if show(name, m.line()) {
+                moved = Instant::now();
+            }
         }
         let server_done = !matches!(server, Server::Waiting(_));
         let all = machines.iter().all(|(_, m)| m.finished());
@@ -444,8 +457,11 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             println!("{end}");
             return Ok(i32::from(failed));
         }
-        if started.elapsed() >= GIVE_UP {
-            println!("\nstill not there after {GIVE_UP:?}:");
+        if moved.elapsed() >= GIVE_UP {
+            println!(
+                "\nnothing has changed for {} minutes:",
+                GIVE_UP.as_secs() / 60
+            );
             for (_, m) in machines.iter().filter(|(_, m)| !m.finished()) {
                 println!("  {}", m.line());
             }

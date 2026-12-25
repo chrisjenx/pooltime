@@ -2212,6 +2212,7 @@ mod tests {
             server_version: "1.20.0".into(),
             claude_code_newest: Some("2.1.1".into()),
             nudge_ms: None,
+            waits: None,
         }));
         assert!(!woke(&s));
         s.heard(Some(FleetUpdate {

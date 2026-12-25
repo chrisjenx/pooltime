@@ -311,7 +311,9 @@ pub fn check_pooltime_update(
         Some(Target::Latest) => (None, false, "the newest release"),
         None => (None, false, "a policy this agent doesn't know"),
     };
+    let waits = fleet.and_then(|f| f.waits.as_deref());
     let fleet_words = match &target {
+        _ if waits.is_some() => format!("waits to update: {}", waits.unwrap_or_default()),
         Some(t) => format!("fleet: {t}, {policy}"),
         None => format!("fleet: {policy}"),
     };
@@ -1012,6 +1014,16 @@ mod tests {
         assert!(c.text.contains("needs root"), "{c}");
         assert!(
             c.text.contains("last update: failed: checksum mismatch ("),
+            "{c}"
+        );
+        let waits = FleetUpdate {
+            waits: Some("mini updates first".into()),
+            ..fleet(&own)
+        };
+        let c = check_pooltime_update(true, Some(&script), Some(&waits), None);
+        assert_eq!(c.mark, Mark::Ok);
+        assert!(
+            c.text.contains("(waits to update: mini updates first)"),
             "{c}"
         );
         let c = check_pooltime_update(false, Some(&script), Some(&fleet(&own)), None);

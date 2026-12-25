@@ -63,6 +63,8 @@ pub struct RemoteUpdate {
     nudge: Mutex<Option<u64>>,
     latest: tokio::sync::Mutex<Option<(tokio::time::Instant, Version)>>,
     last: Mutex<Option<(Instant, ServerUpdate)>>,
+    /// When [`RemoteUpdate::latest_known`] last asked.
+    asked: Mutex<Option<Instant>>,
 }
 
 impl RemoteUpdate {
@@ -80,6 +82,7 @@ impl RemoteUpdate {
             nudge: Mutex::new(nudge),
             latest: tokio::sync::Mutex::new(None),
             last: Mutex::new(None),
+            asked: Mutex::new(None),
         }
     }
 
@@ -115,6 +118,27 @@ impl RemoteUpdate {
                 stale
             }
         }
+    }
+
+    /// Whether this server can find out the newest release at all.
+    pub fn finds_releases(&self) -> bool {
+        self.starter.is_some()
+    }
+
+    /// The newest release as last heard, asking again in the background once that is old.
+    pub fn latest_known(self: &Arc<Self>) -> Option<Version> {
+        let known = self.latest.try_lock().ok()?.clone();
+        let old = known
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= LATEST_TTL);
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        // Every report comes by here: a lookup that fails isn't tried again at each.
+        if old && asked.is_none_or(|t| t.elapsed() >= FRESH_EVERY) {
+            *asked = Some(Instant::now());
+            let me = self.clone();
+            tokio::spawn(async move { me.latest(false).await });
+        }
+        known.map(|(_, v)| v)
     }
 
     /// Where things stand, for `GET /fleet/v1/update`.
@@ -157,6 +181,7 @@ impl RemoteUpdate {
             action: None,
             reason: None,
             keeps_ssh: false,
+            rollout: None,
         }
     }
 

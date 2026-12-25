@@ -3972,7 +3972,7 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   only moves and restarts. A host that can't update itself this way (Homebrew, a root-owned or
   source-built binary, no pool or fleet server service to restart, or macOS without the
   self-update timer: `pooltime server self-update --timer on` once) is reported with what to do.
-- **Every machine's agent** is asked to update now (for 30 minutes after the command): it doesn't
+- **Every machine's agent** is asked to update now, [one at a time](#one-machine-first): it doesn't
   wait for session turns (sessions keep running; only a command changing sessions still holds it
   for its few seconds), and what didn't work yet is tried again every minute instead of hourly.
   Before it restarts, an agent lets the answers its inference relay carries finish (up to 5
@@ -3985,14 +3985,33 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   ([below](#ssh-connections-and-restarts)).
 - **Progress:** one line per machine listed when the command started, as it changes; it ends
   when the server and every machine are there. Machines that are offline, have auto-update off or
-  run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
-  who is still behind and why, and exits 1. While a machine installs, its line says which step
+  run an agent too old to update itself are listed but not waited for. When an update fails, the
+  machines after it stay on their version and the command exits 1. So it does, listing who is
+  still behind, when nothing has changed for 20 minutes. While a machine installs, its line says which step
   runs (`running \`brew upgrade\` (up to 5 min)`).
 - **The server's self-update failed:** the server keeps running, and naming, its old version, so
   machines that follow it (the default) stay there too. The command says so and waits for them
   only up to that version: fix the server (the line says why it failed) and run it again.
 - **First time:** a server older than this command answers that it can't be updated from here;
   run `pooltime server self-update` on its host once.
+
+### One machine first
+
+Machines go to a new version one at a time, whether or not anyone ran `pooltime fleet update`, so
+a bad release reaches one machine and not all of them. The server decides whose turn it is:
+
+- Remote machines go before local ones (`location`), and of those the one with the fewest running
+  turns. One whose update waits for its turns lets a machine without any go first. Machines that
+  are offline, have auto-update off or can't update themselves are passed over.
+- The next one goes once the last has been online on the new version for a minute.
+- **The first failure stops it**: an update that fails, isn't done within 45 minutes, or leaves the
+  machine offline for 10. The others stay on the version they run. It goes on with the next
+  release, or when you run `pooltime fleet update` again.
+
+A waiting machine's agent is told the version it already runs, so agents from before this wait too;
+`pooltime agent doctor` there says what it waits for. The state is in `rollout.json` in the server's
+fleet dir. With `--target latest` on a server that can't look up releases itself, each machine
+still finds the newest one on its own, all at once.
 
 ### What the machines follow
 

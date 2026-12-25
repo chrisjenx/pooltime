@@ -6,13 +6,16 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::fleet::proto::{MachineInfo, SelfUpdateAttempt, ServerUpdate, Snapshot, UpdateState};
+use crate::fleet::proto::{
+    MachineInfo, RolloutStatus, SelfUpdateAttempt, ServerUpdate, Snapshot, UpdateState,
+};
 use crate::version::Version;
 
 /// A machine missing from the server's list this long (it restarted and the machine hasn't
 /// reported since) counts as offline.
 pub const MISSING_FOR: Duration = Duration::from_secs(2 * 60);
-/// How long the whole update may take before the stragglers are listed.
+/// How long nothing may change before the stragglers are listed: machines go one at a time, so
+/// the whole takes as long as there are machines.
 pub const GIVE_UP: Duration = Duration::from_secs(20 * 60);
 /// The server unreachable this long in a row (it should be back within seconds of a restart).
 pub const UNREACHABLE_FOR: Duration = Duration::from_secs(2 * 60);
@@ -128,6 +131,7 @@ impl Watch {
         &mut self,
         target: Option<&Version>,
         list: &[MachineInfo],
+        rollout: Option<&RolloutStatus>,
         now: Instant,
     ) -> Vec<(String, Machine)> {
         let mut out = Vec::new();
@@ -144,7 +148,7 @@ impl Watch {
                 }
                 Some(m) => {
                     self.missing.remove(&name);
-                    self.machine(m, target)
+                    in_turn(self.machine(m, target), m, target, rollout)
                 }
             };
             out.push((name, state));
@@ -230,6 +234,37 @@ impl Watch {
     }
 }
 
+/// What `m`'s line says given whose turn it is: one still on its way waits for its turn, or stays
+/// where it is because the update stopped.
+fn in_turn(
+    said: Machine,
+    m: &MachineInfo,
+    target: Option<&Version>,
+    rollout: Option<&RolloutStatus>,
+) -> Machine {
+    let (Machine::Waiting(_), Some(r), Some(target)) = (&said, rollout, target) else {
+        return said;
+    };
+    // The server hasn't moved on to this target yet.
+    if r.target != target.to_string() {
+        return said;
+    }
+    let (name, on) = (&m.name, m.pooltime_version.as_deref().unwrap_or("?"));
+    match (&r.stopped, &r.turn) {
+        (Some(s), _) if s == name => Machine::Failed(format!(
+            "{name}: update failed, still on {on}: {}",
+            r.why.as_deref().unwrap_or("")
+        )),
+        (Some(s), _) => Machine::Skipped(format!(
+            "{name}: stays on {on}, because the update failed on {s}"
+        )),
+        (None, Some(t)) if t != name => {
+            Machine::Waiting(format!("{name}: {on}, waits for its turn (now {t})"))
+        }
+        _ => said,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,11 +292,11 @@ mod tests {
     fn an_empty_list_after_the_restart_is_not_done() {
         let mut w = Watch::new(vec!["a".into(), "b".into()], 100, true);
         let t0 = Instant::now();
-        let got = w.machines(Some(&v("1.24.0")), &[], t0);
+        let got = w.machines(Some(&v("1.24.0")), &[], None, t0);
         assert!(got.iter().all(|(_, s)| !s.finished()), "{got:?}");
         // One comes back updated, the other never does: offline after a while.
         let list = [m("a", "1.24.0", UpdateState::Updated)];
-        let got = w.machines(Some(&v("1.24.0")), &list, t0 + MISSING_FOR);
+        let got = w.machines(Some(&v("1.24.0")), &list, None, t0 + MISSING_FOR);
         assert!(matches!(got[0].1, Machine::Done(_)));
         assert!(matches!(&got[1].1, Machine::Skipped(s) if s.contains("offline")));
     }
@@ -312,6 +347,45 @@ mod tests {
         let mut gone = m("a", "1.23.0", UpdateState::Behind);
         gone.online = false;
         assert!(matches!(st(&gone), Machine::Skipped(_)));
+    }
+
+    #[test]
+    fn machines_wait_for_their_turn_and_stay_when_it_stopped() {
+        let mut w = Watch::new(vec!["a".into(), "b".into()], 100, true);
+        let list = [
+            m("a", "1.23.0", UpdateState::Behind),
+            m("b", "1.23.0", UpdateState::Current),
+        ];
+        let mut r = RolloutStatus {
+            target: "1.24.0".into(),
+            turn: Some("a".into()),
+            ..Default::default()
+        };
+        let t = v("1.24.0");
+        let mut lines = |r: &RolloutStatus| -> Vec<Machine> {
+            w.machines(Some(&t), &list, Some(r), Instant::now())
+                .into_iter()
+                .map(|x| x.1)
+                .collect()
+        };
+        let got = lines(&r);
+        assert_eq!(got[0].line(), "a: 1.23.0 → 1.24.0: updating…");
+        assert_eq!(got[1].line(), "b: 1.23.0, waits for its turn (now a)");
+        assert!(!got[1].finished());
+        r.turn = None;
+        r.stopped = Some("a".into());
+        r.why = Some("no".into());
+        let got = lines(&r);
+        assert_eq!(
+            got,
+            [
+                Machine::Failed("a: update failed, still on 1.23.0: no".into()),
+                Machine::Skipped("b: stays on 1.23.0, because the update failed on a".into()),
+            ]
+        );
+        // About the version before: it says nothing about this one yet.
+        r.target = "1.23.0".into();
+        assert!(!lines(&r)[1].finished());
     }
 
     #[test]
