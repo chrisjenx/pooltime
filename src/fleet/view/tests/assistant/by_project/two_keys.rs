@@ -23,7 +23,12 @@ fn told(id: i64, topic: &str, question: &str, answers: [&str; 2]) -> Value {
 }
 
 fn merge(id: i64) -> Value {
-    told(id, "Merge #12", "Merge #12 now?", ["Merge it", "Not yet"])
+    told(
+        id,
+        "Merge #12",
+        "Merge PR #12 now?",
+        ["Merge it", "Not yet"],
+    )
 }
 
 fn delete(id: i64, topic: &str) -> Value {
@@ -223,7 +228,7 @@ fn a_long_name_wraps_and_the_line_never_gives_way() {
 fn several_questions_say_it_once_when_enter_would_send() {
     let mut v = several(1, "one");
     v["brief"]["parts"] = json!([
-        {"label": "Merge #31", "ask": "Merge #31 now?", "options": ["Yes, merge it", "Not yet"]},
+        {"label": "Merge #31", "ask": "Merge PR #31 now?", "options": ["Yes, merge it", "Not yet"]},
         {"label": "Old photos", "ask": "Do they go?", "options": ["Delete them", "Keep them"]},
         {"label": "Name", "ask": "What is it called?", "options": ["Cart", "Basket"]}
     ]);
@@ -670,7 +675,7 @@ fn a_marked_risk_is_said_beside_other_acts() {
     let v = marked(
         "destructive",
         "Both",
-        "Merge #12 and drop the old table?",
+        "Merge PR #12 and drop the old table?",
         ["Yes", "No"],
     );
     let mut a = ticked(v, "1");
@@ -697,6 +702,74 @@ fn a_marked_risk_is_said_beside_other_acts() {
         act_line(&a, 120, 40),
         "can't be undone: deletes \"Old rows\""
     );
+}
+
+/// An act of the marked kind may be another one than that the decision is marked for.
+#[test]
+fn a_mark_goes_only_for_the_one_act_that_is_asked() {
+    let mut v = several(1, "one");
+    v["always_ask"] = json!(true);
+    v["reason"] = json!("hard limit: destructive: the owner's.");
+    v["brief"]["parts"] = json!([
+        {"label": "Old labels", "ask": "Delete the old labels?", "options": ["Yes", "No"]},
+        {"label": "Photos", "ask": "Do the photos go?", "options": ["Yes", "No"]}]);
+    let mut a = paged(home(vec![v, plain(2)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Char('1'));
+    assert_eq!(
+        act_line(&a, 120, 40),
+        "marked \"deletes data\" · can't be undone: deletes \"Old labels\""
+    );
+    for (question, mark) in [
+        ("Delete the old labels?", false),
+        ("Delete the old labels and let the photos go?", true),
+        ("Delete the old labels, the photos too?", true),
+    ] {
+        let v = marked("destructive", "Old labels", question, ["Yes", "No"]);
+        let mut a = paged(home(vec![v, plain(2)]));
+        to(&mut a, 1);
+        later(&mut a, KeyCode::Char('1'));
+        let says = act_line(&a, 120, 40);
+        assert_eq!(says.contains("marked"), mark, "{question}: {says}");
+    }
+}
+
+/// What the owner read as the question may be the judge's sentence alone.
+#[test]
+fn a_tick_comes_off_with_the_sentence_that_was_the_question() {
+    let bare = |needs: &str, question: Option<&str>| {
+        let mut v = merge(1);
+        v["question"] = json!(question);
+        v["brief"]["needs"] = json!(needs);
+        v
+    };
+    let (was, other) = (
+        "Say whether the copy goes in.",
+        "Say whether the table goes.",
+    );
+    for (from, to_, stays) in [
+        (bare(was, None), bare(was, None), true),
+        (bare(was, None), bare(other, None), false),
+        (bare(was, None), bare(was, Some("Merge it?")), false),
+        (bare(was, Some("Merge it?")), bare(was, None), false),
+        (
+            bare(was, Some("Merge it?")),
+            bare(other, Some("Merge it?")),
+            true,
+        ),
+    ] {
+        let mut a = paged(home(vec![from, plain(2)]));
+        to(&mut a, 1);
+        later(&mut a, KeyCode::Char('1'));
+        assert_eq!(a.assistant.reply_text(), "Merge it");
+        load(
+            &mut a,
+            overview(vec![to_.clone(), plain(2)], vec![], vec![]),
+            vec![],
+        );
+        assert_eq!(!a.assistant.reply_text().is_empty(), stays, "{to_}");
+    }
 }
 
 /// With the field open and empty, `enter` never sends the tick that does not show: it closes the
@@ -802,11 +875,14 @@ fn a_merge_names_no_issue() {
     for (question, says) in [
         ("The fix for issue #398 is ready. Merge it?", "merges"),
         ("PR #41 fixes #398. Merge it?", "merges #41"),
-        ("The fix for #398 is ready. Merge #41?", "merges #41"),
+        ("The fix for #398 is ready. Merge PR #41?", "merges #41"),
+        ("Merge #398, the fix for coupons?", "merges"),
+        ("Merge #398 (coupon fix)?", "merges"),
+        ("Merge #398: coupon fix?", "merges"),
         ("Merge the #398 fix?", "merges"),
         ("Merge #398's fix?", "merges"),
         ("Merge #398 fix now?", "merges"),
-        ("Merge #41 now?", "merges #41"),
+        ("Merge PR #41 now?", "merges #41"),
     ] {
         let v = told(1, "The fix", question, ["Merge it", "Not yet"]);
         let mut a = paged(home(vec![v, plain(2)]));
@@ -981,7 +1057,7 @@ fn a_tick_comes_off_when_its_question_reads_otherwise() {
     );
     assert_eq!(a.assistant.reply_text(), "Merge it", "nothing changed");
     let mut other = merge(1);
-    other["question"] = json!("Merge #12 and close the branch?");
+    other["question"] = json!("Merge PR #12 and close the branch?");
     load(
         &mut a,
         overview(vec![other, plain(2)], vec![], vec![]),

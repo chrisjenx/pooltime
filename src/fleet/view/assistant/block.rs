@@ -303,14 +303,18 @@ impl App {
         let st = &self.assistant;
         let asked = st.confirming();
         let from = out.len();
-        let asks = self.send_asks().filter(|_| asked || self.enter_sends());
-        if let Some(asks) = asks {
+        let sends = asked || self.enter_sends();
+        let asks = self.send_asks().filter(|_| sends);
+        let also = self.also_queued().filter(|_| sends);
+        let mut pieces = asks.map_or_else(Vec::new, |asks| asks.pieces(NAME_MOST, false));
+        pieces.extend(also.map(|also| (also, true)));
+        if !pieces.is_empty() {
             let key = if asked { "y" } else { "enter" };
             let mut lead = vec![
                 Span::raw(" ".repeat(indent)),
                 Span::styled(pad(key, text - indent), Style::new().fg(LAVENDER)),
             ];
-            let pieces = act_spans(asks.pieces(NAME_MOST, false));
+            let pieces = act_spans(pieces);
             for l in wrap_spans(pieces, edge.saturating_sub(text).max(8)) {
                 lead.extend(l);
                 out.push(Line::from(lead));

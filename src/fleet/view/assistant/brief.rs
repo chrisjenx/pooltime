@@ -237,7 +237,7 @@ pub(super) fn asks_built(
             })
         })
         .collect();
-    asks_of(i, peek, &units, !own)
+    asks_of(i, peek, &units, (!own, b.parts.len() == 1))
 }
 
 /// What sending `reply` to item `i` does: the same for one agreed with and one picked by its number.
@@ -255,10 +255,16 @@ pub(super) fn asks_one(
         reply,
         prs,
     };
-    asks_of(i, peek, &[unit], true)
+    asks_of(i, peek, &[unit], (true, true))
 }
 
-fn asks_of(i: &AItem, peek: Option<&Peek>, units: &[Unit], whole: bool) -> Option<Asks> {
+/// `whole`: what the decision as a whole names is about `units`. `alone`: it asks one thing.
+fn asks_of(
+    i: &AItem,
+    peek: Option<&Peek>,
+    units: &[Unit],
+    (whole, alone): (bool, bool),
+) -> Option<Asks> {
     let question = question_text(i, peek);
     // What a judge held it for.
     let held_for = i.reason.trim().strip_prefix("keyword screen: ");
@@ -271,7 +277,7 @@ fn asks_of(i: &AItem, peek: Option<&Peek>, units: &[Unit], whole: bool) -> Optio
     // A matter of taste or direction is no risk, and nor is what only is always the owner's.
     let mark = super::risk_tag(i).filter(|(tag, red)| *red && tag != "your call");
     let mark = mark.as_ref().map(|(tag, _)| tag.as_str());
-    asks(units, around, held_for, for_good, mark)
+    asks(units, around, held_for, for_good, (mark, alone))
 }
 
 /// What a brief is made from, besides the item.

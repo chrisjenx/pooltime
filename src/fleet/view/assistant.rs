@@ -45,7 +45,7 @@ use home::Key;
 use page::{Page, Section};
 use reply::Reply;
 use rich::{CardLines, Linker};
-use sends::{Answered, Returned};
+use sends::{Answered, Note, Returned};
 pub use sends::{ALREADY, UNCONFIRMED};
 
 /// Undo is only for a reply the assistant sent ("that was wrong" and `k` also for a
@@ -574,6 +574,10 @@ pub struct State {
     /// The answers that did not go through, by item: kept until sent again or cleared, also
     /// after the page is left.
     returned: BTreeMap<i64, Returned>,
+    /// The words that are queued on a session's machine, oldest first.
+    notes: Vec<Note>,
+    /// How many notes there were: what the next one is told by.
+    note_ids: u64,
     /// What came of asking a session first, by item, until the lists show it.
     ended: BTreeMap<i64, Ended>,
     /// Answers to ask the server about: nobody confirmed them.
@@ -784,6 +788,8 @@ impl State {
         *self = State {
             answered: std::mem::take(&mut self.answered),
             returned: std::mem::take(&mut self.returned),
+            notes: std::mem::take(&mut self.notes),
+            note_ids: self.note_ids,
             replies: std::mem::take(&mut self.replies),
             says: std::mem::take(&mut self.says),
             starts: std::mem::take(&mut self.starts),

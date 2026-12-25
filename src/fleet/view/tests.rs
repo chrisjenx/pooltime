@@ -6853,7 +6853,7 @@ mod assistant {
         /// Taken back or returned, the tick is there with what it does, and goes with `enter`.
         #[test]
         fn a_reply_taken_back_or_returned_says_again_what_it_does() {
-            let mut one = ready(1, "one", "Merge #12?", "Yes, merge it");
+            let mut one = ready(1, "one", "Merge PR #12?", "Yes, merge it");
             one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
             let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
             let give = |a: &mut App| {
@@ -7366,7 +7366,7 @@ mod assistant {
         /// again.
         #[test]
         fn what_came_back_is_sent_again_only_from_its_own_row_and_asks_again() {
-            let mut one = ask(1, "one", "Merge #12?");
+            let mut one = ask(1, "one", "Merge PR #12?");
             one["suggested_answers"] = json!(["Yes, merge it", "No"]);
             let mut a = paged(home(vec![one, ask(2, "two", "Which side?")]));
             later(&mut a, KeyCode::Char('1'));
@@ -8716,7 +8716,7 @@ mod assistant {
                 }
                 act_line(&a, 120, 40)
             };
-            let merge = ("Merge #12", ["Yes, merge it", "No, hold it"]);
+            let merge = ("Merge PR #12", ["Yes, merge it", "No, hold it"]);
             let s = line("hard limit: direction", merge, ['1', '2']);
             assert_eq!(s, "merges #12 · mentions a delete");
             let size = ("Page size", ["Small", "Large"]);
@@ -8801,7 +8801,7 @@ mod assistant {
         #[test]
         fn a_question_without_a_pick_says_why_only_where_it_cant_be_undone() {
             for (ask, note) in [
-                ("Merge #12 now?", false),
+                ("Merge PR #12 now?", false),
                 ("Which side?", false),
                 ("Delete the old table?", true),
                 ("Merge #12 and delete the old table?", true),
@@ -8910,14 +8910,14 @@ mod assistant {
         #[test]
         fn the_line_under_a_tick_names_the_act() {
             let foot = |always: bool, parts: bool, label: &str, reply: &str, width: u16| {
-                let mut v = ask(1, "one", "Merge #12 now?");
+                let mut v = ask(1, "one", "Merge PR #12 now?");
                 v["suggested_answers"] = json!([reply, "Show me"]);
                 v["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
                     "recommend_reply": reply, "recommend_basis": "rule"});
                 if parts {
                     v = several(1, "one");
                     v["brief"]["parts"] = json!([
-                        {"label": label, "ask": "Merge #12 now?",
+                        {"label": label, "ask": "Merge PR #12 now?",
                          "options": [reply, "Show me"], "pick": 0, "basis": "rule"},
                         {"label": "Colour", "ask": "Which colour?",
                          "options": ["Red", "Blue"], "pick": 0, "basis": "rule"}
@@ -8976,7 +8976,7 @@ mod assistant {
         #[test]
         fn a_habit_picks_no_answer_that_cant_be_undone() {
             for (basis, ask, option, kept) in [
-                ("habit", "Merge #12 now?", "Yes, merge it", true),
+                ("habit", "Merge PR #12 now?", "Yes, merge it", true),
                 ("habit", "Delete the old table?", "Yes", false),
                 ("habit", "What about the old table?", "Delete it", false),
                 ("habit", "Is the mock signed off?", "Yes", false),

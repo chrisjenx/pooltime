@@ -15,7 +15,7 @@ fn two_things(id: i64, name: &str) -> Value {
         "summary": "The lid is drawn.", "needs": "Settle both.", "topic": "Merge and lid",
         "recommend_action": "none",
         "parts": [
-            {"label": "Merge #12", "ask": "Merge #12 now?",
+            {"label": "Merge #12", "ask": "Merge PR #12 now?",
              "options": ["Yes, merge it", "Not yet"], "pick": 0, "basis": "rule"},
             {"label": "Lid colour", "ask": "Which colour for the lid?",
              "options": ["Orange", "Red"]}
@@ -1596,7 +1596,7 @@ fn ctrl_c_on_kept_words_leaves_the_answer_that_came_back() {
 #[test]
 fn a_tick_that_goes_as_further_words_says_what_it_does() {
     for card in [false, true] {
-        let mut one = ask(1, "one", "Merge #12 now?");
+        let mut one = ask(1, "one", "Merge PR #12 now?");
         one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
         let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
         later(&mut a, KeyCode::Char('2'));
@@ -1629,7 +1629,7 @@ fn a_tick_that_goes_as_further_words_says_what_it_does() {
 fn a_tick_beside_kept_words_goes_when_its_decision_closes() {
     let mut a = paged(home(vec![two_things(1, "one"), ask(2, "two", "B?")]));
     say(&mut a, "after lunch");
-    let mut one = ask(1, "one", "Merge #12 now?");
+    let mut one = ask(1, "one", "Merge PR #12 now?");
     one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
     reread(&mut a, vec![one, ask(2, "two", "B?")]);
     press(&mut a, KeyCode::Esc);

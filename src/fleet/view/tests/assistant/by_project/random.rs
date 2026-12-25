@@ -205,7 +205,7 @@ fn no_enter_sends_what_the_owner_did_not_just_give_or_see() {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut all = some(&mut s);
         for id in 4..=6 {
-            let mut v = ask(id, &format!("m{id}"), &format!("Merge #{id} now?"));
+            let mut v = ask(id, &format!("m{id}"), &format!("Merge PR #{id} now?"));
             v["suggested_answers"] = json!(["Merge it", "Not yet"]);
             all.push(v);
         }

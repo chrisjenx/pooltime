@@ -5,7 +5,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::home::{clip, ends, first_sentence, Has, Key};
-use super::sends::Way;
+use super::sends::{Note, Way};
 use super::{as_of, one_line, App};
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::GREY;
@@ -68,6 +68,8 @@ impl App {
                     _ => true,
                 }
         });
+        let here = |n: &Note| (&n.item.profile, &n.item.project) == (&key.0, &key.1);
+        let answered = answered || self.assistant.notes.iter().any(|n| here(n) && n.at > at);
         let filed = h.decisions.iter().any(|i| i.created_at > at);
         let stale = row.summary_stale || answered || filed;
         let age = now_ms.saturating_sub(at);

@@ -2748,11 +2748,12 @@ questions, when what is asked or the answer names an act that can't be taken bac
 screen, or the judge said that it can't be undone. It is amber for what the answer does for sure (`merges #12`,
 `signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named (`mentions a
 merge`). A number is
-named only after the verb or "PR", or when it is one of the session's open pull requests: any other may be an issue's.
+named only when it is one of the session's open pull requests or is written `PR #12`: any other may be an issue's, and the
+line just says `merges`.
 Where the judge marked the decision with a risk (deletes data, spends money, goes public, contacts someone, a risky
 deploy, secrets, a physical step), the line always says so, whatever you ticked: `this decision is marked "deletes
-data"`, or beside other acts `merges #12 · marked "deletes data"`. Only an answer that is named as doing that same act
-(`deletes "Old backups"`) goes without. "Keep them" has it too: the line never says that something will not happen, as a
+data"`, or beside other acts `merges #12 · marked "deletes data"`. It goes without only where the decision asks one
+thing, and the answer is named as doing that same act and no more (`deletes "Old backups"`). "Keep them" has it too: the line never says that something will not happen, as a
 "No" may be what lets it. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
 Where there is little room a mark is `deletes data?`. Words you type yourself have none. With nothing ticked, nothing marks
 a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
@@ -2841,11 +2842,16 @@ the cursor leaves.
 `space` on a session's row writes to that session: the footer names it, and the words are held like an answer, on its row.
 Where they don't fit there they are whole under it (`you said`). They go the way `pooltime view reply` sends them: a session that
 runs gets them, and one that is done, idle, failed or stopped is started again with them. Where that can't be done the words are back
-on the row with why: the machine is offline, the session is being moved, or it is gone. When the machine has the words and
-could not wake the session, they are with it: the row says `queued on mini-1 · goes when it next starts` until the session
-runs, and no key sends them again. When the session leaves the fleet or is on another machine by then, they can't go: the
-row says `queued on mini-1, but the session is no longer there` with your words, `space` takes them up again to send, and
-`x` or `esc` clears them.
+on the row with why: the machine is offline, the session is being moved, or it is gone.
+
+When the machine has the words and could not wake the session, they stay on the row as a **note** with that machine:
+`queued on mini-1 · goes when it next starts`. No key sends them again, and nothing you write, send or take back after
+them changes them. The note goes once the session is seen to run there. When the session left the fleet, or is on another
+machine, it can't go: the row says `queued on mini-1, but the session is no longer there` until it is back. `space` then
+copies the words into what you write, before what there is (`copied`; the note goes when that is delivered), and `x`
+clears the note, the oldest first, and says its words once more. If the session is back on the first machine meanwhile, a
+copy says `also queued on mini-1` beside `enter`, as both would go. A decision's queued
+answer is on its row the same way. What you have not cleared, and is not known to have arrived, is listed when you quit.
 
 #### The item card
 

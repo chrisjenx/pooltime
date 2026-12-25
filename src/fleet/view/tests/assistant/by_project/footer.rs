@@ -15,7 +15,7 @@ fn merge_and_lid() -> Value {
         "summary": "The lid is drawn.", "needs": "Settle both.", "topic": "Merge and lid",
         "recommend_action": "none",
         "parts": [
-            {"label": "Merge #12", "ask": "Merge #12 now?",
+            {"label": "Merge #12", "ask": "Merge PR #12 now?",
              "options": ["Yes, merge it", "Not yet"], "pick": 0, "basis": "rule"},
             {"label": "Lid colour", "ask": "Which colour for the lid?",
              "options": ["Orange", "Red"]}
@@ -326,7 +326,7 @@ fn small_words_say_what_the_key_does() {
     assert!(row.ends_with(" · u undo"), "{row}");
     assert!(row.contains("sends in"), "{row}");
     // `tab` where there is nothing to agree with names the numbers that work.
-    let mut one = ask(1, "one", "Merge #12 now?");
+    let mut one = ask(1, "one", "Merge PR #12 now?");
     one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
     let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
     later(&mut a, KeyCode::Tab);

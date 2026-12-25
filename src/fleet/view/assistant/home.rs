@@ -261,7 +261,7 @@ impl App {
             .overview
             .iter()
             .flat_map(|ov| self.assistant_items(&ov.needs_you))
-            .filter(|i| self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id))
+            .filter(|i| !self.assistant.taken(i.id) && !self.assistant.is_off(i.id))
     }
 
     /// Whether nothing is needed for item `i`: the assistant would leave it. Not one with an
@@ -291,7 +291,7 @@ impl App {
         }
         if let Some(ov) = &self.assistant.overview {
             for i in self.assistant_items(&ov.to_check) {
-                if self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id) {
+                if !self.assistant.taken(i.id) && !self.assistant.is_off(i.id) {
                     out.entry(key(i)).or_default().to_check.push(i);
                 }
             }
@@ -315,6 +315,11 @@ impl App {
             if let Some(h) = out.get_mut(&key(&a.item)) {
                 h.answered.insert(a.item.session_id.as_str());
                 h.asking += usize::from(a.words.reply.asking().is_some());
+            }
+        }
+        for n in &self.assistant.notes {
+            if let Some(h) = out.get_mut(&key(&n.item)) {
+                h.answered.insert(n.item.session_id.as_str());
             }
         }
         for r in self.assistant.returned.values() {

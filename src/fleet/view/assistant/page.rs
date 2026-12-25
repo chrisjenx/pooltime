@@ -126,6 +126,8 @@ impl Page {
 enum Stand<'a> {
     Open,
     Answered(&'a Answered),
+    /// Its answer is with the session's machine ([`super::sends::Note`]).
+    Queued,
     /// Its answer came back.
     Returned,
     /// `x` took it off the list.
@@ -309,9 +311,10 @@ impl App {
         // An answer still on its way, or back from it, has its line whatever the lists say.
         // So have words of the owner's own to one that closed before they were sent.
         let mine = (st.answered.iter())
-            .filter(|a| matches!(a.way, Way::Sending | Way::Queued { .. }))
+            .filter(|a| a.way == Way::Sending)
             .map(|a| &a.item)
             .chain(st.returned.values().map(|r| &r.item))
+            .chain(st.notes.iter().map(|n| &n.item))
             .chain(
                 st.replies
                     .values()
@@ -417,6 +420,7 @@ impl App {
             (on && (busy || st.card.as_ref().is_some_and(|c| c.full)))
                 || st.answered.iter().any(|a| a.item.id == *id)
                 || st.returned.contains_key(id)
+                || st.notes.iter().any(|n| n.item.id == *id)
                 || st.replies.get(id).is_some_and(Reply::has_words)
                 || st.off.contains_key(id)
                 || p.off.contains(id)
@@ -507,6 +511,9 @@ impl App {
         }
         if let Some(a) = st.answer_of(id) {
             return Stand::Answered(a);
+        }
+        if st.noted(id) {
+            return Stand::Queued;
         }
         if st.is_off(id) {
             return Stand::Off;
@@ -599,11 +606,7 @@ impl App {
                 return true;
             };
             let st = &self.assistant;
-            let said = |id: &String| {
-                st.says
-                    .get(id)
-                    .is_some_and(|say| st.answer_of(*say).is_some())
-            };
+            let said = |id: &String| st.says.get(id).is_some_and(|say| st.taken(*say));
             n <= OTHER_MOST
                 || self.page_on(id)
                 || self.session_out(id)
@@ -677,6 +680,7 @@ impl App {
             st.has_words(*id)
                 || st.says_at(*id)
                 || st.returned.contains_key(id)
+                || st.noted(*id)
                 || st.answer_of(*id).is_some_and(out)
         })
     }
@@ -714,6 +718,7 @@ impl App {
         (st.replies.get(&id).map(|r| &*r.item))
             .or_else(|| st.answer_of(id).map(|a| &*a.item))
             .or_else(|| st.returned.get(&id).map(|r| &*r.item))
+            .or_else(|| st.notes_of(id).next().map(|n| &*n.item))
     }
 
     /// Where the cursor can rest, in the order they show.
@@ -750,6 +755,7 @@ impl App {
             .or_else(|| st.returned.get(&id).map(|r| (*r.item).clone()))
             .or_else(|| st.answer_of(id).map(|a| (*a.item).clone()))
             .or_else(|| st.replies.get(&id).map(|r| (*r.item).clone()))
+            .or_else(|| st.notes_of(id).next().map(|n| (*n.item).clone()))
     }
 
     /// The PR `b` opens for a decision: the one to look at first, else the one its summary
@@ -1065,7 +1071,7 @@ impl App {
             return self.session_can_say();
         };
         match self.page_stand(id) {
-            Stand::Open | Stand::Returned | Stand::Theirs => true,
+            Stand::Open | Stand::Returned | Stand::Theirs | Stand::Queued => true,
             Stand::Answered(a) => a.way.there(),
             Stand::Off | Stand::Gone => false,
         }
@@ -1104,11 +1110,6 @@ impl App {
         match key.code {
             KeyCode::Esc if self.help => self.help = false,
             KeyCode::Esc if self.reply_esc(now) => {}
-            KeyCode::Esc if self.lost_here().is_some() => {
-                if let Some(id) = self.lost_here() {
-                    self.lost_clear(id, now);
-                }
-            }
             KeyCode::Esc => self.close_page(),
             KeyCode::Left if key.modifiers.is_empty() => self.close_page(),
             KeyCode::Right if key.modifiers.is_empty() => return self.page_deeper(now),
@@ -1134,7 +1135,7 @@ impl App {
             Some(Sel::Section(s)) => self.page_toggle(s),
             Some(Sel::Session(id)) => return self.open_session(&id, now),
             Some(Sel::Item(id)) => {
-                if self.assistant.listed(id).is_none() || self.assistant.answer_of(id).is_some() {
+                if self.assistant.listed(id).is_none() || self.assistant.taken(id) {
                     self.set_status("nothing left to read here: o opens the session", false, now);
                     return Action::None;
                 }
@@ -1186,17 +1187,11 @@ impl App {
                     }
                 };
             }
-            'x' if self.lost_here().is_some() => {
-                if let Some(id) = self.lost_here() {
-                    self.lost_clear(id, now);
-                }
-            }
+            'x' if !self.lost_here().is_empty() => self.clear_lost(now),
             ' ' | 'r' => {
-                if let Some(id) = self.lost_here() {
-                    self.lost_take_up(id, now);
+                if self.page_can_write() {
                     self.say_open();
-                } else if self.page_can_write() {
-                    self.say_open();
+                    self.copy_lost();
                 } else {
                     self.set_status(self.page_no_write(), false, now);
                 }
@@ -1250,7 +1245,7 @@ impl App {
                 }
             }
             Some(Stand::Answered(a)) if a.way == Way::Sending => "the answer is on its way",
-            Some(Stand::Answered(_)) => "answered: space says more",
+            Some(Stand::Answered(_) | Stand::Queued) => "answered: space says more",
             Some(_) => "this one is no longer open",
             None if self.assistant.here().is_some() => "u takes the words back first",
             None => "pick a decision first",
@@ -1459,6 +1454,7 @@ impl App {
         let takes = match self.page_stand(id) {
             _ if id < 0 => self.session_can_say(),
             Stand::Answered(a) => a.way.there(),
+            Stand::Queued => true,
             Stand::Returned if st.returned.get(&id).is_some_and(|r| r.more) => true,
             Stand::Off => false,
             _ => st.card_item().is_some_and(|i| i.resolution.is_none()),
@@ -1496,15 +1492,7 @@ impl App {
         if self.enter_too_soon(now) || self.page_dropped(false, now) {
             return Action::None;
         }
-        let does = self.enter_does();
-        // What was queued and can't go any more is not left behind by words after it.
-        if let Some(id) = self.lost_here().filter(|_| does == Enter::Send) {
-            self.lost_take_up(id, now);
-            self.assistant
-                .pause(now, "with the words that were queued: press again");
-            return Action::None;
-        }
-        match does {
+        match self.enter_does() {
             Enter::Empty => self.page_nothing(now),
             Enter::Gone => {
                 let why = match self.assistant.reply().is_some_and(Reply::at_gone) {
@@ -1577,7 +1565,7 @@ impl App {
         };
         let returned = st.returned.get(&id);
         // To a session, or more words for one already answered.
-        let more = id < 0 || st.answer_of(id).is_some() || returned.is_some_and(|r| r.more);
+        let more = id < 0 || st.taken(id) || returned.is_some_and(|r| r.more);
         let asking = st.reply().is_some_and(|r| r.asking().is_some());
         let item = match st.card_item().filter(|_| !more) {
             Some(i) => Some(i),
@@ -1702,7 +1690,8 @@ impl App {
         let mut keys: Vec<(String, u8)> = Vec::new();
         let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
         let holding = self.assistant_holding();
-        let lost = self.lost_here().is_some();
+        let lost = !self.lost_here().is_empty();
+        let copies = self.lost_to_copy() && self.page_can_write();
         // With something given `enter` is about that.
         let does = self.enter_does();
         let next = self.page_next().filter(|_| does == Enter::Empty);
@@ -1721,7 +1710,7 @@ impl App {
                 } else if given {
                     if does == Enter::Send {
                         add(&format!("enter send to {}", self.say_name(*id)), 0);
-                        add("space edit", 1);
+                        add(if copies { COPIES } else { "space edit" }, 1);
                     }
                     add("ctrl+c clear", 0);
                 } else if st.waiting(*id).is_some() {
@@ -1748,9 +1737,8 @@ impl App {
                         }
                     }
                     add("→ card", card);
-                } else if lost {
-                    add("space take it up again", 0);
-                    add("x clear", 0);
+                } else if copies {
+                    add(COPIES, 0);
                 } else if self.page_can_write() && !given {
                     add("↑↓ move", 1);
                     add("space say more", 0);
@@ -1786,13 +1774,10 @@ impl App {
                 match st.here().filter(|_| st.reply().is_some()) {
                     Some(id) => {
                         add(&format!("enter send to {}", self.say_name(id)), 0);
-                        add("space edit", 1);
+                        add(if copies { COPIES } else { "space edit" }, 1);
                         add("ctrl+c clear", 0);
                     }
-                    None if lost => {
-                        add("space take it up again", 0);
-                        add("x clear", 0);
-                    }
+                    None if copies => add(COPIES, 0),
                     None if self.page_can_write() => add("space write", 0),
                     None => {}
                 }
@@ -1804,6 +1789,9 @@ impl App {
                 }
             }
             _ => add("↑↓ move", 0),
+        }
+        if lost {
+            add("x clear the queued words", 0);
         }
         if holding && !matches!(p.cursor, Some(Sel::Item(_))) {
             add(TAKE, 0);
@@ -1915,8 +1903,7 @@ impl App {
         let Some(id) = st.here() else {
             return String::new();
         };
-        let to_session =
-            id < 0 || st.answer_of(id).is_some() || st.returned.get(&id).is_some_and(|r| r.more);
+        let to_session = id < 0 || st.taken(id) || st.returned.get(&id).is_some_and(|r| r.more);
         let does = self.enter_does();
         let mut keys: Vec<(String, u8)> = Vec::new();
         match does {
@@ -2206,12 +2193,13 @@ impl App {
         let open = self.page_open_ids();
         let asked = self.page_asked_ids().len();
         let out = (p.order.iter())
-            .filter(|id| matches!(self.page_stand(**id), Stand::Answered(_)))
+            .filter(|id| matches!(self.page_stand(**id), Stand::Answered(_) | Stand::Queued))
             .count();
         // An ask that is held or on its way is off the list, but no answer.
         let answered = (p.order.iter())
             .filter(|id| match self.page_stand(**id) {
                 Stand::Answered(a) => a.words.reply.asking().is_none(),
+                Stand::Queued => true,
                 _ => false,
             })
             .count();
@@ -2419,9 +2407,18 @@ impl App {
             let sel = Sel::Item(*id);
             let selected = p.cursor.as_ref() == Some(&sel);
             let title = titles.get(id).cloned().unwrap_or_default();
+            // Its notes are first, and have the title.
+            let room = edge.saturating_sub(title_w + 4);
+            let notes = self.note_lines(*id, selected, room, title_w + 4, edge);
+            let (whole_title, on) = (title.clone(), selected && notes.is_empty());
+            let title = if notes.is_empty() {
+                title
+            } else {
+                String::new()
+            };
             let line_at = |title_w: usize, rest: Vec<Span<'static>>| {
                 let mut spans = vec![
-                    Span::styled(if selected { "❯ " } else { "  " }, lavender),
+                    Span::styled(if on { "❯ " } else { "  " }, lavender),
                     Span::styled(pad_cols(&clip_cols(&title, title_w), title_w + 2), grey),
                 ];
                 spans.extend(rest);
@@ -2430,9 +2427,8 @@ impl App {
                 l
             };
             let line = |rest: Vec<Span<'static>>| line_at(title_w, rest);
-            let room = edge.saturating_sub(title_w + 4);
             let stand = self.page_stand(*id);
-            let is_open = matches!(stand, Stand::Open | Stand::Returned);
+            let is_open = notes.is_empty() && matches!(stand, Stand::Open | Stand::Returned);
             let mut block = match stand {
                 Stand::Answered(a) if a.words.reply.asking().is_some() => {
                     let (tail, back) = self.answer_tail(a, width < WIDE, now);
@@ -2462,25 +2458,12 @@ impl App {
                     } else {
                         " · u take it back"
                     };
-                    let lost = self.queued_lost(a);
                     let kept = match self.assistant.replies.get(id).map_or(0, Reply::words) {
                         0 => String::new(),
                         n => format!(" · {n} kept, not sent"),
                     };
                     let whole = option_label(&one_line(&a.words.text));
                     let (mut l, cut) = match a.words.reply.asks.as_ref().filter(|_| back) {
-                        _ if lost => {
-                            // All of it is read, and the words are under it.
-                            let amber = Style::new().fg(AMBER);
-                            let mut all = super::wrap(&tail, room.max(8)).into_iter();
-                            let first = all.next().unwrap_or_default();
-                            let mut l = line(vec![Span::styled(first, amber)]);
-                            for t in all {
-                                let lead = Span::raw(" ".repeat(title_w + 4));
-                                l.push(Line::from(vec![lead, Span::styled(t, amber)]));
-                            }
-                            (l, true)
-                        }
                         Some(asks) => {
                             let row = HeldRow {
                                 words: &whole,
@@ -2504,11 +2487,6 @@ impl App {
                                 false => self.undo_key_of(width),
                             };
                             let back = back && !key.is_empty() && (undo || fits(key));
-                            let tail = match &a.way {
-                                // The rest is on the row of its session.
-                                Way::Queued { on, .. } if width < WIDE => format!("queued on {on}"),
-                                _ => tail,
-                            };
                             let after = 3
                                 + tail.width()
                                 + kept.width()
@@ -2529,7 +2507,7 @@ impl App {
                         }
                     };
                     // Under the cursor, all of what was cut.
-                    if (selected && cut) || lost {
+                    if selected && cut {
                         let whole = crate::fleet::guess::plain(&a.words.text);
                         let all = super::wrap(&whole, edge.saturating_sub(INDENT + LABEL).max(8));
                         let more = all.len() > 3;
@@ -2553,6 +2531,21 @@ impl App {
                     },
                     grey,
                 )]),
+                Stand::Returned if !notes.is_empty() => {
+                    let r = self.assistant.returned.get(id);
+                    let said = r.map(|r| one_line(&r.said())).unwrap_or_default();
+                    line(vec![Span::styled(
+                        clip_cols(&said, room),
+                        Style::new().fg(AMBER),
+                    )])
+                }
+                Stand::Queued => match self.assistant.has_words(*id) && !selected {
+                    true => line(vec![Span::styled(
+                        "your words, not sent",
+                        Style::new().fg(AMBER),
+                    )]),
+                    false => CardLines::default(),
+                },
                 Stand::Gone => match self.assistant.has_words(*id) {
                     true => line(vec![
                         Span::styled("resolved without you · ", grey),
@@ -2586,6 +2579,22 @@ impl App {
                     None => continue,
                 },
             };
+            if !notes.is_empty() {
+                let mut l = CardLines::default();
+                for (n, rest) in notes.into_iter().enumerate() {
+                    if n > 0 {
+                        l.push(rest);
+                        continue;
+                    }
+                    let mark = if selected { "❯ " } else { "  " };
+                    let title = pad_cols(&clip_cols(&whole_title, title_w), title_w + 2);
+                    let mut spans = vec![Span::styled(mark, lavender), Span::styled(title, grey)];
+                    spans.extend(rest.spans);
+                    l.push(Line::from(spans));
+                }
+                l.lines.append(&mut block.lines);
+                block = l;
+            }
             if selected && !is_open && !matches!(self.page_stand(*id), Stand::Theirs) {
                 self.words_under(&mut block, *id, edge);
             }
@@ -2801,6 +2810,11 @@ impl App {
         let when = s.map(|s| age(now_ms, row_age(&s.info)));
         let when = when.unwrap_or_default();
         let whole = edge.saturating_sub(SAID_AT + 2);
+        // Its notes come first; the row's own line is the first of all there is.
+        let notes = say.map_or_else(Vec::new, |say| {
+            let room = whole.saturating_sub(if width >= WIDE { when.len() + 2 } else { 0 });
+            self.note_lines(say, selected, room, SAID_AT, edge)
+        });
         let mut room = whole.saturating_sub(when.chars().count());
         let mut most = SAID_MOST;
         let mut under = Vec::new();
@@ -2823,8 +2837,6 @@ impl App {
                 false => "",
             };
             let back = back && !key.is_empty();
-            let lost = self.queued_lost(a);
-            let said = if lost { amber } else { grey };
             let after = n("you said \"\" · ") + n(&tail) + n(key);
             // The owner's words need the room where it is narrow.
             aged = width >= WIDE;
@@ -2834,18 +2846,14 @@ impl App {
                 // Said once: whole, under the row.
                 aged = true;
                 under = said_lines(&a.words.text, edge);
-                spans.push(Span::styled(tail, said));
             } else {
                 room = wide;
                 let left = room.saturating_sub(after);
-                // One that is queued says where first: it is no longer the owner's to change.
-                if left >= NAME_MIN.min(n(&words)) || !matches!(a.way, Way::Queued { .. }) {
-                    spans.push(Span::styled("you said \"", grey));
-                    spans.push(Span::raw(clip_cols(&words, left.max(4))));
-                    spans.push(Span::styled("\" · ", grey));
-                }
-                spans.push(Span::styled(tail, said));
+                spans.push(Span::styled("you said \"", grey));
+                spans.push(Span::raw(clip_cols(&words, left.max(4))));
+                spans.push(Span::styled("\" · ", grey));
             }
+            spans.push(Span::styled(tail, grey));
             if back {
                 spans.extend(undo_key(key));
             }
@@ -2861,10 +2869,13 @@ impl App {
                     vec![Span::styled(one_line(&r.said()), amber)]
                 }
                 (None, Some(r)) => vec![Span::styled(format!("{}, not sent", r.count()), amber)],
+                _ if !notes.is_empty() => Vec::new(),
                 _ => self.session_says(s),
             }
         };
-        let mut lines = if selected {
+        let mut lines = if said.is_empty() {
+            Vec::new()
+        } else if selected {
             wrap_spans(said, room.max(8))
         } else {
             vec![cut_spans(said, room)]
@@ -2879,18 +2890,80 @@ impl App {
                 *last = cut_spans(std::mem::take(last), room);
             }
         }
+        if !notes.is_empty() {
+            aged = width >= WIDE;
+        }
+        let mut notes = notes.into_iter();
         let mut lines = lines.into_iter();
-        let first = lines.next().unwrap_or_default();
+        let first = notes.next().map(|l| l.spans).or_else(|| lines.next());
         let mut out = CardLines::default();
-        let left = session_line(&self.session_name(id), selected, first).spans;
+        let left = session_line(&self.session_name(id), selected, first.unwrap_or_default()).spans;
         let when = if aged { when } else { String::new() };
         out.push(ends(left, vec![Span::styled(when, grey)], edge));
+        out.lines.extend(notes);
         for l in lines {
             let mut spans = vec![Span::raw(" ".repeat(SAID_AT))];
             spans.extend(l);
             out.push(Line::from(spans));
         }
         out.lines.extend(under);
+        out
+    }
+
+    /// The notes of `id`, each with the machine that has it: the first line goes on after a title,
+    /// the others start at column `at`. The words are beside that in `room` columns, else whole under
+    /// it: always under the cursor.
+    fn note_lines(
+        &self,
+        id: i64,
+        selected: bool,
+        room: usize,
+        at: usize,
+        edge: usize,
+    ) -> Vec<Line<'static>> {
+        let grey = Style::new().fg(GREY);
+        let mut out: Vec<Line<'static>> = Vec::new();
+        for n in self.assistant.notes_of(id) {
+            let (tail, lost) = self.note_tail(n, false);
+            let color = if lost { Style::new().fg(AMBER) } else { grey };
+            let words = one_line(&n.text);
+            let left = room.saturating_sub("you said \"\" · ".width() + tail.width());
+            let mut under = Vec::new();
+            let mut rows = if words.width() <= left || (!selected && left >= NAME_MIN) {
+                vec![vec![
+                    Span::styled("you said \"", grey),
+                    Span::raw(clip_cols(&words, left)),
+                    Span::styled("\" · ", grey),
+                    Span::styled(tail, color),
+                ]]
+            } else if selected || lost {
+                under = said_lines(&n.text, edge);
+                wrap_spans(vec![Span::styled(tail, color)], room.max(8))
+            } else {
+                let short = self.note_tail(n, true).0;
+                let left = room.saturating_sub("you said \"\" · ".width() + short.width());
+                vec![match left >= NAME_MIN.min(words.width()) {
+                    true => vec![
+                        Span::styled("you said \"", grey),
+                        Span::raw(clip_cols(&words, left)),
+                        Span::styled("\" · ", grey),
+                        Span::styled(short, grey),
+                    ],
+                    false => cut_spans(vec![Span::styled(tail, grey)], room),
+                }]
+            }
+            .into_iter();
+            let lead = |spans: Vec<Span<'static>>| {
+                let mut all = vec![Span::raw(" ".repeat(at))];
+                all.extend(spans);
+                Line::from(all)
+            };
+            if out.is_empty() {
+                out.extend(rows.next().map(Line::from));
+            }
+            out.extend(rows.map(lead));
+            out.extend(under);
+        }
         out
     }
 
@@ -3481,6 +3554,9 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
         keys.retain(|(_, d)| *d != soonest);
     }
 }
+
+/// The key in a footer that copies words which are queued and can't go.
+const COPIES: &str = "space take them up again";
 
 /// The key in a footer that takes back what is held.
 pub(super) const TAKE: &str = "u take back";

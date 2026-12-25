@@ -28,6 +28,8 @@ pub(super) struct Given {
     pub words: Input,
     /// It is no longer asked: its words are kept, and never sent.
     pub gone: bool,
+    /// The notes whose words were copied into them ([`super::sends::Note`]).
+    pub copies: Vec<u64>,
 }
 
 impl Given {
@@ -111,6 +113,12 @@ impl Reply {
             key: None,
             shut: None,
         }
+    }
+
+    /// The notes that were copied into its words.
+    pub fn copies(&self) -> Vec<u64> {
+        let typed = self.of.iter().filter(|g| g.typed().is_some());
+        typed.flat_map(|g| g.copies.iter().copied()).collect()
     }
 
     /// Whether what was given here earlier waits for a key of the owner's: the cursor came here by
@@ -454,9 +462,12 @@ impl State {
             r.drop_picks();
         }
         self.replies.retain(|k, r| *k != id || r.has_words());
+        // As it was taken up, or else it is back beside what is kept there.
+        let up = self.replies.get(&id).is_some_and(Reply::has_typed);
         let back = self.returned.remove(&id).map(|r| r.words.reply);
-        self.replies
-            .extend(back.filter(Reply::has_typed).map(|r| (id, r)));
+        if let Some(r) = back.filter(|r| !up && r.has_typed()) {
+            self.put_back(id, r);
+        }
     }
 
     /// Answers that were on their way are at their questions again, before the words kept there.
@@ -471,6 +482,22 @@ impl State {
             kept.typed().is_some().then_some(kept)
         }));
         self.replies.insert(id, r);
+    }
+
+    /// Put `words`, copied from the notes `ids`, before what is being written.
+    pub(super) fn write_before(&mut self, mut words: Vec<String>, ids: Vec<u64>) {
+        let Some(Field::Say(id)) = self.field else {
+            return;
+        };
+        let Some(r) = self.replies.get_mut(&id) else {
+            return;
+        };
+        let n = r.at.filter(|_| !r.at_gone()).unwrap_or(r.asked().len() - 1);
+        r.at = Some(n);
+        let g = &mut r.of[n];
+        words.extend(g.typed().map(str::to_owned));
+        g.words.set(&words.join("\n"));
+        g.copies.extend(ids);
     }
 
     /// Nothing is typed any more. The words stay where they are.
@@ -522,7 +549,10 @@ impl App {
         let Some(id) = st.card.as_ref().map(|c| c.id) else {
             return Vec::new();
         };
-        if st.answer_of(id).is_some() || st.returned.get(&id).is_some_and(|r| r.more) {
+        if st.answer_of(id).is_some()
+            || st.noted(id)
+            || st.returned.get(&id).is_some_and(|r| r.more)
+        {
             return Vec::new();
         }
         match self.card_brief() {
@@ -554,13 +584,21 @@ impl App {
         };
         let moved = r.item.fingerprint != i.fingerprint;
         let any = writing || !r.is_empty();
-        // The one question it asks, or its answers, are others: a tick was not for that. (How the
-        // judge sums it up is no part of either.)
+        // The one question it asks, or its answers, are others: a tick was not for that. Where it
+        // has none the owner read how the judge puts it; beside one, that may be reworded.
+        let read = |i: &AItem| {
+            let q = i
+                .question
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty());
+            let b = i.brief.as_deref().filter(|_| q.is_none());
+            let said = b.map(|b| (b.topic.clone(), b.needs.clone()));
+            (q.map(str::to_owned), said)
+        };
         let others = |a: &AItem, b: &AItem| {
             let (was, are) = (&a.suggested_answers, &b.suggested_answers);
-            let asked = a.question.is_some() && b.question.is_some();
-            (asked && a.question != b.question)
-                || (!was.is_empty() && !are.is_empty() && was != are)
+            read(a) != read(b) || (!was.is_empty() && !are.is_empty() && was != are)
         };
         let other = !r.several() && r.has_picks() && r.ask.is_none() && others(&r.item, &i);
         if other {
@@ -659,6 +697,14 @@ impl App {
         r.asks.clone().or_else(|| self.reply_asks(r, &b))
     }
 
+    /// Where words that were copied into what is written here are queued still: they would go twice.
+    pub(super) fn also_queued(&self) -> Option<String> {
+        let st = &self.assistant;
+        let copies = st.with_copies(st.reply()?.copies());
+        let note = (st.notes.iter()).find(|n| copies.contains(&n.id) && !self.note_lost(n))?;
+        Some(format!("also {}", note.on()))
+    }
+
     /// The answers of decision `i` as its block shows them.
     pub(super) fn shown_of(&self, i: &AItem, b: &Brief) -> Shown {
         let st = &self.assistant;
@@ -672,7 +718,9 @@ impl App {
                 .extend(kept.into_iter().flat_map(|r| r.kept().iter().cloned()));
         }
         let parts = match b.rec {
-            Rec::Parts if !st.returned.get(&i.id).is_some_and(|r| r.more) => &b.parts[..],
+            Rec::Parts if !st.noted(i.id) && !st.returned.get(&i.id).is_some_and(|r| r.more) => {
+                &b.parts[..]
+            }
             _ => &[],
         };
         let writing = st.here() == Some(i.id) && st.says_at(i.id);
@@ -682,7 +730,9 @@ impl App {
             writing,
             noting: st.compose.as_ref().is_some_and(|c| c.id == i.id),
             asked: st.confirm.as_ref().is_some_and(|c| c.id == i.id),
-            tells: st.here() == Some(i.id) && self.enter_sends() && self.send_asks().is_some(),
+            tells: st.here() == Some(i.id)
+                && self.enter_sends()
+                && (self.send_asks().is_some() || self.also_queued().is_some()),
             reply,
         }
     }
@@ -723,7 +773,14 @@ impl App {
 
     /// After an edit of the owner's own words.
     pub(in crate::fleet::view) fn say_edited(&mut self) {
-        if matches!(self.assistant.field, Some(Field::Say(_))) {
+        if let Some(Field::Say(id)) = self.assistant.field {
+            // With all of them erased none is a copy any more.
+            let r = self.assistant.replies.get_mut(&id);
+            if let Some(g) = r.and_then(|r| r.of.get_mut(r.at?)) {
+                if g.typed().is_none() {
+                    g.copies.clear();
+                }
+            }
             self.note_asks();
             self.part_in_sight();
         }
@@ -743,7 +800,9 @@ impl App {
         };
         let mut text = r.of[at].words.take_killed();
         if text.is_empty() {
-            text = r.of.pop().map(|g| g.words.text).unwrap_or_default();
+            let kept = r.of.pop().unwrap_or_default();
+            text = kept.words.text;
+            r.of[at].copies.extend(kept.copies);
         }
         for c in text.chars() {
             r.of[at].words.insert(c);
@@ -844,6 +903,7 @@ impl App {
         let g = &mut r.of[at];
         if writing || g.typed().is_some() {
             g.words.clear();
+            g.copies.clear();
         } else {
             g.pick = None;
         }
@@ -915,6 +975,15 @@ impl State {
         held.map(|a| (a.item.id, a.words.text.clone())).collect()
     }
 
+    /// The notes: what each is told by, its session, its machine and its words.
+    pub fn notes_all(&self) -> Vec<(u64, String, String, String)> {
+        let all = self.notes.iter().map(|n| {
+            let on = n.machine.clone().unwrap_or_default();
+            (n.id, n.item.session_id.clone(), on, n.text.clone())
+        });
+        all.collect()
+    }
+
     /// Everything of the owner's that is somewhere: given, held, on its way or back from it.
     pub fn every_word(&self) -> String {
         let mut out: Vec<String> = Vec::new();
@@ -923,6 +992,7 @@ impl State {
         }
         out.extend(self.answered.iter().map(|a| a.words.text.clone()));
         out.extend(self.returned.values().map(|r| r.words.text.clone()));
+        out.extend(self.notes.iter().map(|n| n.text.clone()));
         out.join("\n")
     }
 }
