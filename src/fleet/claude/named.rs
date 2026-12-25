@@ -379,7 +379,13 @@ pub fn no_steps(own: &[String], named: &[Named]) -> bool {
         let mut numbers = t.match_indices('#').filter_map(|(at, _)| number(t, at));
         let mut docs = paths_in_text(t).into_iter();
         let doc = |p: &String| p.to_lowercase().ends_with(".md");
-        !t.contains("https://") && numbers.all(|n| has(&n)) && docs.all(|p| !doc(&p) || has(&p))
+        // A command in a sentence, too.
+        let mut spans = t.split('`').skip(1).step_by(2);
+        let command = spans.any(|s| s.trim().contains(' '));
+        !command
+            && !t.contains("https://")
+            && numbers.all(|n| has(&n))
+            && docs.all(|p| !doc(&p) || has(&p))
     };
     let mut texts = own.iter().chain(named.iter().map(|n| &n.text));
     own.iter().all(read) && !texts.any(|t| may_say_more(t, &blocks(&without_hidden(t)), &[], false))
@@ -529,7 +535,9 @@ fn may_say_more(text: &str, blocks: &[Block], seen: &[String], strict: bool) -> 
         if head || b.dropped() || b.remark() || b.heading().is_some() || b.rule() || known(&said) {
             return false;
         }
-        let listed = b.code > 0 || b.number().is_some() || row || b.open();
+        // A command on a line of its own.
+        let command = b.text.starts_with('`') && b.text.ends_with('`') && b.text.contains(' ');
+        let listed = command || b.code > 0 || b.number().is_some() || row || b.open();
         // "Retention: 30 days" is an answer to fill in.
         let value = said.split_once(": ").filter(|(name, value)| {
             let short = name.split(' ').count() <= 4 && value.split(' ').count() <= 8;
@@ -592,11 +600,7 @@ fn instructs(text: &str) -> bool {
     // "On the phone: open Settings", "When it asks, press Allow".
     let parts = text.split([':', ',', ';']);
     // "I'll mark it ready, merge it": the writer goes on.
-    let own = |p: &&str| {
-        words(p)
-            .iter()
-            .any(|w| w == "i'll" || w == "i" || w == "we'll" || w == "we")
-    };
+    let own = |p: &&str| words(p).iter().any(|w| w == "i'll" || w == "we'll");
     let mut parts = parts.take_while(|p| !own(p));
     parts.any(|p| opens(p) && !here(p))
 }
@@ -621,6 +625,8 @@ fn for_you(text: &str) -> bool {
         "for you to",
         "please",
         "your turn",
+        "your side",
+        "from you",
         "yours to",
     ];
     let said = format!(" {} ", words(text).join(" "));
@@ -1761,6 +1767,8 @@ mod tests {
             ),
             ("Set Retention to 30 days. Post-quantum signatures are in.", false),
             ("Set Retention to 30 days. When it asks, press Allow.", true),
+            ("Set Retention to 30 days. All I need is one command, run in your folder.", true),
+            ("Set Retention to 30 days.\n\n`app sync --all`", true),
             // An answer to give here, a remark, and what only leads something in.
             ("Set Retention to 30 days. Tell me when it's done.", false),
             (
@@ -1851,6 +1859,12 @@ mod tests {
             ("Is it done?\n| Retention | 30 days |", false),
             ("Is it done? You'll have to sign in first.", false),
             ("Is it done? As on https://example.com/form.", false),
+            // A command, or something of theirs, however it is told.
+            ("Is it done? It gets it ready:\n\n`app sync --all`", false),
+            ("Is it done? That is `app sync --all`, by the way.", false),
+            ("Is it done? One thing I need from you is a key.", false),
+            ("Is it done? The form is on your side.", false),
+            ("Is `Retention` right?", true),
             ("Is it as in #163?", false),
             ("Is it as in docs/store.md?", false),
         ] {
