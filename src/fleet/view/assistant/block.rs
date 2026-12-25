@@ -75,6 +75,16 @@ impl Fit {
         [Fit::ALL, tight, two, bare, Fit { facts: 0, ..bare }]
     };
 
+    /// The least of a dialog on the page.
+    pub const LEAST: Fit = Fit {
+        gap: false,
+        facts: 0,
+        why: false,
+        said: 0,
+        since: 1,
+        told: false,
+    };
+
     /// The same of a dialog.
     pub const DIALOG: [Fit; 4] = {
         let tight = Fit {

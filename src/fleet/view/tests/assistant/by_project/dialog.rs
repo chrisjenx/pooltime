@@ -68,7 +68,31 @@ pub fn page_of(needs: Vec<Value>) -> App {
     let t = Instant::now() - Duration::from_secs(5);
     a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t);
     go(&mut a, first);
+    sized(&mut a, 120, 40);
     a
+}
+
+/// The same with more lists: the jobs that were put off, and what was answered in the session.
+pub fn page_with(needs: Vec<Value>, jobs: Vec<Value>, answered: Vec<Value>) -> App {
+    let mut a = page_of(needs.clone());
+    let mut snap = a.snap.clone();
+    snap.sessions
+        .extend(sessions_of(&[jobs.clone(), answered.clone()].concat()));
+    a.set_snapshot(snap);
+    let mut o = overview(needs, vec![], vec![]);
+    o.jobs = serde_json::from_value(json!(jobs)).unwrap();
+    o.answered = serde_json::from_value(json!(answered)).unwrap();
+    load(&mut a, o, vec![]);
+    a
+}
+
+/// The view knows its screen, as it does once it drew one.
+pub fn sized(a: &mut App, w: u16, h: u16) {
+    let area = ratatui::layout::Rect::new(0, 0, w, h);
+    a.width = w;
+    a.page = 0;
+    let hit = crate::fleet::view::ui::hit(a, area, Instant::now(), NOW);
+    a.page = hit.list_rows().saturating_sub(1).max(1);
 }
 
 /// Put the cursor on decision `id`, long enough ago for every key.
@@ -753,4 +777,183 @@ fn each_refusal_of_an_answer_is_said() {
     );
     let moved = "the session has moved on: send with \"force\": true to answer anyway";
     assert_eq!(said("moved_on", moved), "? the session has moved on");
+}
+
+/// A job says what to do before it asks whether that is done: its steps in the source's order,
+/// each with the value as it stands there.
+#[test]
+fn a_job_has_its_steps_above_the_question() {
+    let mut a = sample(6);
+    sized(&mut a, 120, 40);
+    let rows = shape(&a, 120, 40);
+    let at = |text: &str| rows.iter().position(|r| r.contains(text)).expect(text);
+    assert!(
+        rows[1].starts_with("    Your job   Set these 10 values, from #52"),
+        "{rows:?}"
+    );
+    assert!(rows[1].ends_with("v open it"), "{rows:?}");
+    assert!(
+        rows[2].starts_with("    Where      Store console › acme shop"),
+        "{rows:?}"
+    );
+    let steps = [
+        "Email address         Collected · account management",
+        "Payment card          Not collected",
+        "Advertising ID        not settled · #52 waits for marketing's answer",
+        "Deletion requests     https://acme.example/privacy/delete",
+        "Where does the store's data form stand?",
+        "1. Done, the form is updated",
+    ];
+    let order: Vec<usize> = steps.iter().map(|s| at(s)).collect();
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(row(&a, "Store data form").contains("a job for you · release-prep"));
+    // Every number and address on it is a link.
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
+    let links = format!("{hit:?}");
+    for url in ["issues/52", "console/data-safety", "privacy/delete"] {
+        assert!(links.contains(url), "{url}: {links}");
+    }
+}
+
+/// With no room for both, the job is a tab before the question, and is passed once.
+#[test]
+fn a_job_that_does_not_fit_is_a_tab() {
+    for (w, h, steps, apart) in [
+        (120, 40, 10, false),
+        (120, 40, 25, true),
+        (100, 30, 3, false),
+        (100, 30, 10, true),
+        (80, 24, 3, false),
+        (80, 24, 10, true),
+    ] {
+        let mut v = samples("needs_you", &[6]);
+        let todo = v[0]["brief"]["todo"].as_array().unwrap().clone();
+        let many: Vec<Value> = todo.iter().cycle().take(steps).cloned().collect();
+        v[0]["brief"]["todo"] = json!(many);
+        let mut a = page_of(v);
+        sized(&mut a, w, h);
+        let title = shape(&a, w, h)[0].trim().to_owned();
+        let tab = title.starts_with("Ask  Job   Data form");
+        assert_eq!(tab, apart, "{steps} steps at {w}x{h}: {title}");
+    }
+    let mut a = sample(6);
+    sized(&mut a, 80, 24);
+    assert!(!screen(&a, 80, 24).contains("1. Done"), "the job first");
+    later(&mut a, KeyCode::Enter);
+    assert!(screen(&a, 80, 24).contains("1. Done, the form is updated"));
+    assert!(nothing_goes(&mut a), "it only opens the question");
+    press(&mut a, KeyCode::Left);
+    assert!(!screen(&a, 80, 24).contains("1. Done"), "and back");
+    // Coming back it opens on the question.
+    let mut a = page_of(samples("needs_you", &[6, 4]));
+    sized(&mut a, 80, 24);
+    press(&mut a, KeyCode::Right);
+    go(&mut a, 4);
+    let s = screen(&a, 120, 40);
+    assert!(s.contains("a job for you · seen "), "{s}");
+    go(&mut a, 6);
+    assert!(screen(&a, 80, 24).contains("1. Done"));
+    // The server is told once.
+    let saw = held_out(&mut a);
+    assert_eq!(saw, [Action::AssistantSaw { id: 6, job: true }]);
+}
+
+/// The arrows scroll a job that is longer than its tab, then go on.
+#[test]
+fn a_long_job_scrolls_on_its_tab() {
+    let mut v = samples("needs_you", &[6, 4]);
+    let todo = v[0]["brief"]["todo"].as_array().unwrap().clone();
+    let many: Vec<Value> = todo.iter().cycle().take(25).cloned().collect();
+    v[0]["brief"]["todo"] = json!(many);
+    let mut a = page_of(v);
+    sized(&mut a, 80, 24);
+    let was = screen(&a, 80, 24);
+    assert!(was.contains("→ or enter for the question"), "{was}");
+    press(&mut a, KeyCode::Down);
+    assert_ne!(screen(&a, 80, 24), was);
+    for _ in 0..40 {
+        press(&mut a, KeyCode::Down);
+    }
+    let end = screen(&a, 80, 24);
+    assert!(!end.contains("↓") && end.contains("↑"), "{end}");
+    // Past its first line the cursor goes to the decision above.
+    let ups = (0..60).take_while(|_| {
+        press(&mut a, KeyCode::Up);
+        !screen(&a, 80, 24).contains("❯ Coupon stacking")
+    });
+    let ups = ups.count();
+    assert!((5..59).contains(&ups), "{ups}");
+}
+
+/// The steps can be missing: then asking for them comes first, and what is known is said.
+#[test]
+fn a_job_without_steps_says_so() {
+    let a = sample(7);
+    row(&a, "Your job   Update the store's data form");
+    row(&a, "It didn't say what to change");
+    let mut v = samples("needs_you", &[7]);
+    v[0]["brief"]["todo_unread"] = json!(["issue #52"]);
+    v[0]["brief"].as_object_mut().unwrap().remove("job_what");
+    let a = page_of(v);
+    row(&a, "Your job   Store data form");
+    row(&a, "I couldn't read #52: the steps may stand there.");
+}
+
+/// A step is the source's own sentence where it has no value of its own.
+#[test]
+fn a_step_without_a_value_is_its_whole_sentence() {
+    let mut v = samples("needs_you", &[6]);
+    let never = "Never tick \"Shared with third parties\", also not for the photos.";
+    v[0]["brief"]["todo"] = json!([{"do": never, "from": "message"}]);
+    v[0]["brief"]["job_what"] = json!("Fill in the form.");
+    let mut a = page_of(v);
+    sized(&mut a, 120, 40);
+    row(&a, &format!("- {never}"));
+    row(&a, "Your job   Fill in the form, from its message");
+}
+
+/// A job that was put off stays under the decisions with its steps, and is only asked for again.
+#[test]
+fn a_job_put_off_waits_under_the_decisions() {
+    let jobs = samples("jobs", &[11]);
+    let mut a = page_with(samples("needs_you", &[4]), jobs, vec![]);
+    sized(&mut a, 120, 40);
+    let line = row(&a, "Your jobs");
+    assert!(
+        line.contains("Your jobs  1 ▸  Store data form · you said \"Later\" at "),
+        "{line}"
+    );
+    assert!(
+        screen(&a, 120, 40).contains("1 decision ·"),
+        "it is not counted"
+    );
+    for _ in 0..3 {
+        press(&mut a, KeyCode::Down);
+    }
+    press(&mut a, KeyCode::Right);
+    press(&mut a, KeyCode::Down);
+    let rows = shape(&a, 120, 40);
+    assert_eq!(rows[0].trim(), "Ask · Data form · my question, its option");
+    row(&a, "Is it done now?");
+    assert!(!rows.iter().any(|r| r.contains("2. Later")), "{rows:?}");
+    ch(&mut a, '1');
+    later(&mut a, KeyCode::Enter);
+    let went = sent(&mut a);
+    // The server puts the session's question in front.
+    assert_eq!(went[0].question, "Where does the store's data form stand?");
+    assert_eq!(went[0].picked, ["Done, the form is updated"]);
+}
+
+/// A decision that was answered in the session closes to what was said there.
+#[test]
+fn answered_in_the_session_says_what() {
+    let mut a = page_of(samples("needs_you", &[4, 14]));
+    let mut v = samples("answered", &[12]).remove(0);
+    v["id"] = json!(4);
+    let mut o = overview(samples("needs_you", &[14]), vec![], vec![]);
+    o.answered = serde_json::from_value(json!([v])).unwrap();
+    load(&mut a, o, vec![]);
+    let line = row(&a, "answered in the session");
+    assert!(line.ends_with("\"under €20 only\""), "{line}");
 }

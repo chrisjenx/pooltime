@@ -608,10 +608,32 @@ pub struct Overview {
     pub needs_you: Vec<AItem>,
     pub to_check: Vec<AItem>,
     pub handled: Vec<AItem>,
+    /// The jobs the owner put off, and what they answered in the session itself (a newer server).
+    pub jobs: Vec<AItem>,
+    pub answered: Vec<AItem>,
     pub judging: Vec<String>,
     pub budgets: Vec<Budget>,
     /// Each online session's levels (a newer server; empty from an older one).
     pub sessions: BTreeMap<String, SessionLevels>,
+}
+
+impl Overview {
+    /// Every item of its lists.
+    fn items(&self) -> impl Iterator<Item = &AItem> {
+        (self.needs_you.iter())
+            .chain(&self.to_check)
+            .chain(&self.jobs)
+            .chain(&self.handled)
+            .chain(&self.answered)
+    }
+
+    fn items_mut(&mut self) -> impl Iterator<Item = &mut AItem> {
+        (self.needs_you.iter_mut())
+            .chain(&mut self.to_check)
+            .chain(&mut self.jobs)
+            .chain(&mut self.handled)
+            .chain(&mut self.answered)
+    }
 }
 
 /// A session's level in effect, its own stored level (none when it inherits) and its profile's
@@ -858,6 +880,8 @@ pub struct State {
     arrived: Option<Instant>,
     /// What the owner saw of a decision (`true`: its job's steps), to tell the server.
     saw: Vec<(i64, bool)>,
+    /// The jobs whose steps were seen here, and when.
+    jobs_seen: HashMap<i64, u64>,
     /// The item that stands for each session the owner wrote to that asked nothing.
     says: HashMap<String, i64>,
     /// What is written on each project's line and not started, also after its page is left.
@@ -1062,6 +1086,7 @@ impl State {
             replies: std::mem::take(&mut self.replies),
             fills: std::mem::take(&mut self.fills),
             saw: std::mem::take(&mut self.saw),
+            jobs_seen: std::mem::take(&mut self.jobs_seen),
             says: std::mem::take(&mut self.says),
             starts: std::mem::take(&mut self.starts),
             tally: std::mem::take(&mut self.tally),
@@ -1145,13 +1170,7 @@ impl State {
         let Some(ov) = &self.overview else {
             return card.fetched.clone();
         };
-        let mut item = ov
-            .needs_you
-            .iter()
-            .chain(&ov.to_check)
-            .chain(&ov.handled)
-            .find(|i| i.id == card.id)?
-            .clone();
+        let mut item = ov.items().find(|i| i.id == card.id)?.clone();
         if let Some(f) = &card.fetched {
             if item.question.is_none() {
                 item.question.clone_from(&f.question);
@@ -2296,6 +2315,10 @@ impl App {
 
     pub fn assistant_loaded(&mut self, mut f: Fetched) {
         no_folders(&mut f.overview, f.projects.as_mut());
+        for i in &mut f.overview.jobs {
+            // What was answered is that it is not done.
+            i.resolution = None;
+        }
         let st = &mut self.assistant;
         st.in_flight = false;
         st.retry_at = None;
@@ -4362,8 +4385,7 @@ fn listed_as(project: String) -> String {
 /// List every session in a folder of its own under one name. The rows of the folders go: what is
 /// set for one is its session's, and the server says it with the session.
 fn no_folders(ov: &mut Overview, projects: Option<&mut Vec<ProjectRow>>) {
-    let lists = [&mut ov.needs_you, &mut ov.to_check, &mut ov.handled];
-    for i in lists.into_iter().flatten() {
+    for i in ov.items_mut() {
         i.project = listed_as(std::mem::take(&mut i.project));
     }
     if let Some(p) = projects {
@@ -4424,6 +4446,9 @@ pub fn report(mut ov: Overview, mut projects: Vec<ProjectRow>, now_ms: u64) -> S
         items(&mut out, "To leave", &leave, "");
     }
     items(&mut out, "To check", &ov.to_check, "nothing to check");
+    if !ov.jobs.is_empty() {
+        items(&mut out, "Your jobs", &ov.jobs, "");
+    }
     if !ov.handled.is_empty() {
         out.push_str(&format!("Handled: {}\n\n", ov.handled.len()));
     }

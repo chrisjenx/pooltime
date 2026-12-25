@@ -51,6 +51,8 @@ const NAME_LEAST: usize = 24;
 /// A section under the decisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
+    /// What only the owner can do and said they do later.
+    Jobs,
     Working,
     /// Every other session that has no line above or under To check.
     Other,
@@ -61,7 +63,8 @@ pub enum Section {
     Older,
 }
 
-const SECTIONS: [Section; 4] = [
+const SECTIONS: [Section; 5] = [
+    Section::Jobs,
     Section::Working,
     Section::Other,
     Section::ToCheck,
@@ -478,10 +481,7 @@ impl App {
             p.items.insert(i.id, i);
         }
         // The rest of its lines, where their item is listed elsewhere now.
-        for i in ov
-            .iter()
-            .flat_map(|ov| ov.needs_you.iter().chain(&ov.to_check).chain(&ov.handled))
-        {
+        for i in ov.iter().flat_map(|ov| ov.items()) {
             if p.order.contains(&i.id) || p.cursor == Some(Sel::Item(i.id)) {
                 p.items.insert(i.id, i.clone());
             }
@@ -605,6 +605,7 @@ impl App {
         match s {
             Section::ToCheck => items(&h.to_check),
             Section::Handled => items(&h.handled),
+            Section::Jobs => items(&h.jobs),
             Section::Working | Section::Other => {
                 let mut rows: Vec<(Stay, String)> = (h.sessions.iter())
                     .filter_map(|s| Some((self.session_stay(h, s)?, s.info.session_id.clone())))
@@ -852,13 +853,10 @@ impl App {
             None => p.displaced = None,
         }
         if let Some(Sel::Item(id)) = &sel {
-            let listed = st.overview.iter().flat_map(|ov| {
-                ov.needs_you
-                    .iter()
-                    .chain(&ov.to_check)
-                    .chain(&ov.handled)
-                    .find(|i| i.id == *id)
-            });
+            let listed = st
+                .overview
+                .iter()
+                .flat_map(|ov| ov.items().find(|i| i.id == *id));
             p.items.extend(listed.map(|i| (*id, i.clone())));
         }
         p.cursor.clone_from(&sel);
@@ -2458,7 +2456,8 @@ impl App {
         } else {
             head
         };
-        let dialog = self.dialog_here().is_some();
+        let open = self.assistant.card_item();
+        let dialog = open.is_some_and(|i| !self.dialog_of(&i).is_empty());
         let note = if (settled && !self.assistant_holding()) || !self.undo_works() || dialog {
             ""
         } else if wide {
@@ -2687,10 +2686,16 @@ impl App {
                         Span::styled("resolved without you · ", grey),
                         Span::styled("your words, not sent", Style::new().fg(AMBER)),
                     ]),
-                    false => line(vec![Span::styled(
-                        clip("resolved without you · the session moved on", room),
-                        grey,
-                    )]),
+                    false => {
+                        let i = self.assistant.listed(*id);
+                        let said = i.and_then(|i| i.answered.as_ref()).map(|a| {
+                            let text = one_line(&a.text);
+                            format!("answered in the session at {}: \"{text}\"", clock(a.at))
+                        });
+                        let moved = "resolved without you · the session moved on";
+                        let said = said.unwrap_or_else(|| moved.to_owned());
+                        line(vec![Span::styled(clip(&said, room), grey)])
+                    }
                 },
                 Stand::Theirs if !selected => {
                     let said = p
@@ -2788,6 +2793,7 @@ impl App {
                 Section::Other | Section::Older => "Other sessions".to_owned(),
                 Section::ToCheck => "To check".to_owned(),
                 Section::Handled => format!("Handled since {}", clock(self.assistant.since)),
+                Section::Jobs => "Your jobs".to_owned(),
             };
             let of = rows.len() + older;
             let text = format!("{name}  {of} {}", if open { "▾" } else { "▸" });
@@ -2800,6 +2806,12 @@ impl App {
                 let used = head.iter().map(Span::width).sum::<usize>() + 2;
                 head.push(Span::raw("  "));
                 head.extend(self.session_names(s, edge.saturating_sub(used)));
+            }
+            if let (Section::Jobs, false, Some(Sel::Item(id))) = (s, open, rows.first()) {
+                let job = self.page_item(*id).map(|i| self.job_line(&i, now_ms));
+                let used = head.iter().map(Span::width).sum::<usize>() + 4;
+                let job = clip(&job.unwrap_or_default(), edge.saturating_sub(used));
+                head.push(Span::styled(format!("  {job}"), grey));
             }
             let mut l = CardLines::default();
             l.push(Line::from(head));
@@ -3350,6 +3362,34 @@ impl App {
         out
     }
 
+    /// A job the owner put off, on the line of its folded section.
+    fn job_line(&self, i: &AItem, now_ms: u64) -> String {
+        let title = self.assistant_title(i, now_ms);
+        match &i.later {
+            Some(l) => format!(
+                "{title} · you said \"{}\" at {}",
+                one_line(&l.text),
+                clock(l.at)
+            ),
+            None => title,
+        }
+    }
+
+    /// How wide the page is and how many lines an open decision can have on it without scrolling,
+    /// with the least around it.
+    pub(super) fn page_space(&self) -> Option<(usize, usize)> {
+        let key = self.page_key_of()?;
+        let (width, height) = (page_width(self.width as usize), self.page + 1);
+        let all = self.assistant_has();
+        let last = rooms(width < WIDE, height < SHORT, false, Some(0)).pop()?;
+        let mut d = Drawn::default();
+        let h = all.get(&key)?;
+        self.page_head(&mut d, h, width, (last.form(), 0), self.wall_ms());
+        // A line for what is above and one for what is below, where there is any.
+        let marks = if self.page_stops().len() > 1 { 2 } else { 0 };
+        Some((width, height.saturating_sub(d.out.len() + marks)))
+    }
+
     /// The decision under the cursor, as its card has it.
     fn page_open_decision(
         &self,
@@ -3376,17 +3416,19 @@ impl App {
                     let said = clip(said, (edge * 2) / 3);
                     vec![Span::styled(said, Style::new().fg(AMBER))]
                 }
-                None => self.page_meta(i, wide, now_ms),
+                None => {
+                    let mut meta = self.page_meta(i, wide, now_ms);
+                    let job = i.brief.as_deref().is_some_and(|b| b.job == Some(true));
+                    if job && !self.dialog_of(i).is_empty() {
+                        let amber = Style::new().fg(AMBER);
+                        meta.insert(0, Span::styled(" · ", Style::new().fg(GREY)));
+                        meta.insert(0, Span::styled("a job for you", amber));
+                    }
+                    meta
+                }
             },
         };
-        let frame = Frame {
-            lead: Span::styled("❯ ", Style::new().fg(LAVENDER)),
-            indent: INDENT,
-            text: INDENT + LABEL,
-            edge,
-            fit,
-            full: false,
-        };
+        let frame = page_frame(width, fit);
         match self.dialog_fill(i) {
             Some(f) => self.dialog_block(i, title, &b, &f, right, &frame, self.dialog_waits(now)),
             None => self.decision_block(i, title, &b, card, right, &frame, now_ms),
@@ -3456,6 +3498,18 @@ impl App {
         out.lines.truncate(height);
         out.links.retain(|l| l.line < height);
         Some(out)
+    }
+}
+
+/// Where the open decision's lines go on a page of `width`.
+pub(super) fn page_frame(width: usize, fit: Fit) -> Frame {
+    Frame {
+        lead: Span::styled("❯ ", Style::new().fg(LAVENDER)),
+        indent: INDENT,
+        text: INDENT + LABEL,
+        edge: width.saturating_sub(1),
+        fit,
+        full: false,
     }
 }
 

@@ -422,7 +422,7 @@ impl App {
     }
 
     /// What stands at the right of the row: its key, or what became of it.
-    fn look_key(
+    pub(super) fn look_key(
         &self,
         i: &AItem,
         looked: Option<&Looked>,

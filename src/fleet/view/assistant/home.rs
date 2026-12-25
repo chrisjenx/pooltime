@@ -84,6 +84,8 @@ pub(super) struct Has<'a> {
     pub asking: usize,
     pub to_check: Vec<&'a AItem>,
     pub handled: Vec<&'a AItem>,
+    /// The jobs they put off.
+    pub jobs: Vec<&'a AItem>,
     pub sessions: Vec<&'a FleetSession>,
     pub row: Option<&'a ProjectRow>,
     /// Answers that came back and wait on their decision.
@@ -301,6 +303,11 @@ impl App {
             for i in self.assistant_items(&ov.to_check) {
                 if !self.assistant.taken(i.id) && !self.assistant.is_off(i.id) {
                     out.entry(key(i)).or_default().to_check.push(i);
+                }
+            }
+            for i in self.assistant_items(&ov.jobs) {
+                if !self.assistant.is_off(i.id) {
+                    out.entry(key(i)).or_default().jobs.push(i);
                 }
             }
         }

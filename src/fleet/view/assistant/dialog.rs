@@ -14,9 +14,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::asks::{Asks, Unit};
 use super::reply::Reply;
 use super::sends::Words;
-use super::{brief, item_peek, AItem, App, Field, State, SENT_KINDS};
+use super::{brief, clock, item_peek, AItem, App, Field, State, SENT_KINDS};
 use crate::fleet::dialog::{as_text, DialogAnswer};
-use crate::fleet::proto::{server_capability, DialogQuestion, OptionMeans, PickBasis};
+use crate::fleet::proto::{
+    server_capability, DialogOption, DialogQuestion, OptionMeans, PickBasis,
+};
 use crate::fleet::view::app::Action;
 use crate::fleet::view::input::Input;
 use pooltime_plugin::Question;
@@ -53,6 +55,8 @@ fn is_guess(q: &DialogQuestion) -> bool {
 /// What of a dialog is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
+    /// What there is to do, where that and the question don't fit a screen together.
+    Job,
     Question(usize),
     /// Every answer of a dialog with several questions, to send them.
     Submit,
@@ -197,6 +201,8 @@ pub(super) struct Fill {
     pub asleep: bool,
     /// Its questions changed under the owner's answers.
     pub changed: bool,
+    /// Its job has a tab of its own ([`Tab::Job`]).
+    pub job: bool,
 }
 
 impl Fill {
@@ -210,6 +216,7 @@ impl Fill {
             given: false,
             asleep: false,
             changed: false,
+            job: false,
         };
         f.tab = match f.unanswered() {
             Some(n) => Tab::Question(n),
@@ -231,14 +238,14 @@ impl Fill {
     pub fn slot(&self) -> Option<&Slot> {
         match self.tab {
             Tab::Question(n) => self.of.get(n),
-            Tab::Submit => None,
+            Tab::Job | Tab::Submit => None,
         }
     }
 
     pub fn slot_mut(&mut self) -> Option<&mut Slot> {
         match self.tab {
             Tab::Question(n) => self.of.get_mut(n),
-            Tab::Submit => None,
+            Tab::Job | Tab::Submit => None,
         }
     }
 
@@ -272,19 +279,12 @@ impl Fill {
 
     /// The tab `by` further on; `None` past either end.
     pub fn beside(&self, by: isize) -> Option<Tab> {
-        let last = if self.several() { self.of.len() } else { 0 } as isize;
-        let at = match self.tab {
-            Tab::Question(n) => n as isize,
-            Tab::Submit => last,
-        };
-        let to = at + by;
-        if !(0..=last).contains(&to) {
-            return None;
-        }
-        Some(match to as usize {
-            n if n == self.of.len() => Tab::Submit,
-            n => Tab::Question(n),
-        })
+        let all: Vec<Tab> = (self.job.then_some(Tab::Job).into_iter())
+            .chain((0..self.of.len()).map(Tab::Question))
+            .chain(self.several().then_some(Tab::Submit))
+            .collect();
+        let at = all.iter().position(|t| *t == self.tab)?;
+        all.get(at.checked_add_signed(by)?).copied()
     }
 
     /// After an answer to the open question: the next one that has none, else [`Tab::Submit`].
@@ -392,18 +392,55 @@ impl State {
 }
 
 impl App {
-    /// The questions of decision `i`, when it is drawn and answered as a dialog.
-    pub(super) fn dialog_of<'a>(&self, i: &'a AItem) -> &'a [DialogQuestion] {
+    /// The questions of decision `i`, when it is drawn and answered as a dialog. A job that was put
+    /// off is only asked whether it is done.
+    pub(super) fn dialog_of(&self, i: &AItem) -> Vec<DialogQuestion> {
         let st = &self.assistant;
         let open = i.id > 0
             && i.resolution.is_none()
             && !SENT_KINDS.contains(&i.kind.as_str())
             && !st.taken(i.id)
             && !st.returned.get(&i.id).is_some_and(|r| r.more);
-        match i.brief.as_deref().filter(|_| open) {
-            Some(b) => &b.dialog,
-            None => &[],
+        let brief = i.brief.as_deref().filter(|_| open);
+        let mut all = brief.map_or(Vec::new(), |b| b.dialog.clone());
+        let done = |o: &DialogOption| o.means == Some(OptionMeans::Done);
+        for q in all.iter_mut().filter(|_| i.later.is_some()) {
+            if q.options.iter().any(done) {
+                q.options.retain(done);
+                q.pick.clear();
+            }
         }
+        all
+    }
+
+    /// The dialog of `i` with `questions` as it opens.
+    fn dialog_opens(&self, i: &AItem, questions: &[DialogQuestion]) -> Fill {
+        let mut f = Fill::open(i, questions, self.dialog_free(i));
+        f.job = self.job_apart(i, &f);
+        if f.job && !self.job_seen(i) {
+            f.tab = Tab::Job;
+        }
+        f
+    }
+
+    /// Whether the owner was at the steps of the job of `i`, and when.
+    fn job_seen(&self, i: &AItem) -> bool {
+        self.job_seen_at(i).is_some()
+    }
+
+    fn job_seen_at(&self, i: &AItem) -> Option<u64> {
+        i.job_seen_at
+            .or(self.assistant.jobs_seen.get(&i.id).copied())
+    }
+
+    /// The owner was at the steps of the job of `i`.
+    fn job_saw(&mut self, i: &AItem) {
+        if self.job_seen(i) || i.brief.as_deref().is_none_or(|b| b.todo.is_empty()) {
+            return;
+        }
+        let at = self.wall_ms();
+        self.assistant.jobs_seen.insert(i.id, at);
+        self.assistant.saw.push((i.id, true));
     }
 
     /// Whether the assistant's pick may stand at `i` already: not while there is something to look
@@ -425,15 +462,15 @@ impl App {
         if questions.is_empty() {
             return None;
         }
-        let free = self.dialog_free(i);
-        let kept = self.assistant.fills.get(&i.id).cloned();
-        Some(match kept {
-            Some(mut f) => {
-                f.fit(i, questions, free);
-                f
-            }
-            None => Fill::open(i, questions, free),
-        })
+        let Some(mut f) = self.assistant.fills.get(&i.id).cloned() else {
+            return Some(self.dialog_opens(i, &questions));
+        };
+        f.fit(i, &questions, self.dialog_free(i));
+        f.job = self.job_apart(i, &f);
+        if f.tab == Tab::Job && !f.job {
+            f.tab = Tab::Question(0);
+        }
+        Some(f)
     }
 
     /// The open decision with its dialog.
@@ -479,6 +516,21 @@ impl App {
         if i.unread.is_some() {
             return Some("not read yet".into());
         }
+        if let Some(b) = i.brief.as_deref().filter(|b| b.job == Some(true)) {
+            let open = b.todo.iter().filter(|s| s.open).count();
+            let what = match b.todo.iter().all(|s| s.value.is_some() || s.open) {
+                true => "value",
+                false => "step",
+            };
+            let s = if b.todo.len() == 1 { "" } else { "s" };
+            let how = match (b.todo.len(), self.job_seen_at(i)) {
+                (0, _) => "steps missing".to_owned(),
+                (_, Some(at)) => format!("seen {}", clock(at)),
+                (n, _) if open > 0 => format!("{n} {what}{s}, {open} not settled"),
+                (n, _) => format!("{n} {what}{s}"),
+            };
+            return Some(format!("a job for you · {how}"));
+        }
         if !self.dialog_free(i) {
             return Some(match (n, f.of.first().map_or(0, Slot::own)) {
                 (1, 0) => "look first".into(),
@@ -522,6 +574,38 @@ impl App {
             self.assistant.arrived = None;
         }
         let was = f.clone();
+        if f.tab == Tab::Job {
+            // It has nothing to pick: what would, opens the question.
+            let step = match key.code {
+                KeyCode::Up => Some(-1),
+                KeyCode::Down => Some(1),
+                KeyCode::Right | KeyCode::Enter | KeyCode::Tab => None,
+                KeyCode::Char(c) if c == ' ' || c.is_ascii_digit() => None,
+                _ => Some(0),
+            };
+            match step {
+                None => {
+                    self.job_saw(&i);
+                    f.tab = f.unanswered().map_or(Tab::Question(0), Tab::Question);
+                    self.dialog_put(f);
+                    self.part_seen();
+                    // The same key does something there.
+                    self.assistant
+                        .pause(now, "its question: press again to answer it");
+                    return Some(Action::None);
+                }
+                Some(0) => {}
+                Some(by) => {
+                    if !self.page_scroll(by, false, now) {
+                        self.page_move(by);
+                    }
+                    return Some(Action::None);
+                }
+            }
+        } else if !f.job {
+            // Its steps stand above the question.
+            self.job_saw(&i);
+        }
         let own = f.slot().map(Slot::own);
         match key.code {
             KeyCode::Up | KeyCode::Down => {
@@ -618,7 +702,7 @@ impl App {
                 f.asleep = false;
             }
             KeyCode::Esc => {
-                let mut open = Fill::open(&i, self.dialog_of(&i), self.dialog_free(&i));
+                let mut open = self.dialog_opens(&i, &self.dialog_of(&i));
                 for (s, was) in open.of.iter_mut().zip(&f.of) {
                     s.words = was.words.clone();
                 }
@@ -675,7 +759,7 @@ impl App {
         };
         f.asleep = false;
         f.given = true;
-        if f.tab == Tab::Submit {
+        if matches!(f.tab, Tab::Job | Tab::Submit) {
             f.tab = Tab::Question(0);
         }
         if let Some(s) = f.slot_mut() {

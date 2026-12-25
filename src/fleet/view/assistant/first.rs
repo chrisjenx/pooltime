@@ -194,10 +194,7 @@ impl State {
         let Some(ov) = self.overview.as_mut() else {
             return;
         };
-        let mut all: Vec<&mut AItem> = (ov.needs_you.iter_mut())
-            .chain(&mut ov.to_check)
-            .chain(&mut ov.handled)
-            .collect();
+        let mut all: Vec<&mut AItem> = ov.items_mut().collect();
         self.ended.retain(|id, e| {
             let old = seq <= e.seq;
             let Some(i) = all.iter_mut().find(|i| i.id == *id) else {

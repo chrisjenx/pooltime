@@ -216,11 +216,7 @@ impl State {
     /// Item `id` as the lists have it now.
     pub(super) fn listed(&self, id: i64) -> Option<&AItem> {
         let ov = self.overview.as_ref()?;
-        ov.needs_you
-            .iter()
-            .chain(&ov.to_check)
-            .chain(&ov.handled)
-            .find(|i| i.id == id)
+        ov.items().find(|i| i.id == id)
     }
 
     /// How many answers came back and wait on their decision.
@@ -988,8 +984,12 @@ impl App {
         // Words in the dialog of a decision that closed are words to its session.
         let here = |i: &AItem| profile.as_ref().is_none_or(|p| *p == i.profile);
         let writes = st.dialog_writes().map(|(id, _)| id);
+        let jobs: Vec<i64> = (st.overview.iter())
+            .flat_map(|ov| ov.jobs.iter().map(|i| i.id))
+            .collect();
+        let gone = |id: &i64| !listed.contains(id) && !jobs.contains(id);
         let closed: Vec<i64> = (st.fills.iter())
-            .filter(|(id, f)| here(&f.item) && !listed.contains(id) && writes != Some(**id))
+            .filter(|(id, f)| here(&f.item) && gone(id) && writes != Some(**id))
             .map(|(id, _)| *id)
             .collect();
         for id in closed {
