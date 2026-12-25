@@ -346,6 +346,11 @@ pub(crate) fn display_name(s: &FleetSession) -> String {
 pub const GLOBAL_CAP: usize = 20;
 pub const GLOBAL_WINDOW: Duration = Duration::from_secs(600);
 
+/// The wait after a flag's push that failed ([`Limiter::flag_failed`]): the first, at least, and
+/// the longest it doubles to.
+const RETRY_MIN: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(900);
+
 /// Per device: one push per session and event each `min_interval`, and at most [`GLOBAL_CAP`] in
 /// any [`GLOBAL_WINDOW`]. Flags keep an interval of their own, which delays them.
 pub struct Limiter {
@@ -353,6 +358,9 @@ pub struct Limiter {
     last: HashMap<(String, String, PushEvent), Instant>,
     /// The last push that told a device of a session's flag.
     flags: HashMap<(String, String), Instant>,
+    /// (device, session) whose flag's push failed: when it may be tried again, and the wait that
+    /// made.
+    retries: HashMap<(String, String), (Instant, Duration)>,
     recent: HashMap<String, VecDeque<Instant>>,
 }
 
@@ -362,6 +370,7 @@ impl Limiter {
             min_interval,
             last: HashMap::new(),
             flags: HashMap::new(),
+            retries: HashMap::new(),
             recent: HashMap::new(),
         }
     }
@@ -407,6 +416,40 @@ impl Limiter {
             .retain(|_, t| now.saturating_duration_since(*t) < keep);
         self.flags
             .insert((device.to_owned(), session.to_owned()), now);
+    }
+
+    /// Whether a push of `session`'s flag failed to reach `device` too short ago to try again.
+    pub fn retry_waits(&self, device: &str, session: &str, now: Instant) -> bool {
+        self.retries
+            .get(&(device.to_owned(), session.to_owned()))
+            .is_some_and(|(at, _)| now < *at)
+    }
+
+    /// A push of `session`'s flag failed to reach `device`: the wait until the next try doubles
+    /// with each failure, until some push reaches the device ([`Limiter::reached`]).
+    pub fn flag_failed(&mut self, device: &str, session: &str, now: Instant) {
+        // Flags not tried again for long were settled.
+        self.retries
+            .retain(|_, (at, wait)| now.saturating_duration_since(*at) < *wait);
+        let first = self.min_interval.max(RETRY_MIN);
+        let key = (device.to_owned(), session.to_owned());
+        let wait = self
+            .retries
+            .get(&key)
+            .map_or(first, |(_, w)| (*w * 2).min(RETRY_MAX.max(first)));
+        self.retries.insert(key, (now + wait, wait));
+    }
+
+    /// A push reached `device`.
+    pub fn reached(&mut self, device: &str) {
+        self.retries.retain(|k, _| k.0 != device);
+    }
+
+    /// The push to `device` just allowed failed: it does not count toward the cap.
+    pub fn give_back(&mut self, device: &str) {
+        if let Some(q) = self.recent.get_mut(device) {
+            q.pop_back();
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -455,6 +498,7 @@ impl Limiter {
         self.recent.remove(device);
         self.last.retain(|k, _| k.0 != device);
         self.flags.retain(|k, _| k.0 != device);
+        self.retries.retain(|k, _| k.0 != device);
     }
 }
 

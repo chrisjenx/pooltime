@@ -33,8 +33,10 @@ const RESTART_KEEP: std::time::Duration = std::time::Duration::from_secs(86_400)
 pub struct Reminders {
     sent: HashMap<(String, String), Sent>,
     /// Sessions whose reminder clock starts over at a later moment than their wait began: the
-    /// owner was at a view, or the push that told of the wait went late ([`Reminders::restart`]).
+    /// owner was at a view ([`Reminders::restart`]).
     restarted: HashMap<String, Instant>,
+    /// The same for one device, `(token, session)`: it was just told ([`Reminders::told`]).
+    told: HashMap<(String, String), Instant>,
 }
 
 /// A reminder that is due: [`Reminders::sent`] counts it once it was handed to the sender.
@@ -69,6 +71,10 @@ impl Reminders {
             for d in devices {
                 let key = (d.token.clone(), w.session_id.clone());
                 live.insert(key.clone());
+                let mut w = w.clone();
+                if let Some(at) = self.told.get(&key) {
+                    w.since = w.since.max(*at);
+                }
                 if !d.wants(Category::Reminder) {
                     continue;
                 }
@@ -106,13 +112,21 @@ impl Reminders {
         out
     }
 
-    /// Count session `session_id`'s reminders from `now` on (the owner just saw it, or was just
-    /// told): its next one is an interval away. A wait that begins later counts from its start.
+    /// Count session `session_id`'s reminders from `now` on (the owner just saw it): its next one
+    /// is an interval away. A wait that begins later counts from its start.
     pub fn restart(&mut self, session_id: &str, now: Instant) {
         // A restart older than a wait's start changes nothing: those are only kept for a while.
         self.restarted
             .retain(|_, at| now.saturating_duration_since(*at) < RESTART_KEEP);
         self.restarted.insert(session_id.to_owned(), now);
+    }
+
+    /// [`Reminders::restart`] for device `token` only: a push that went late just told it.
+    pub fn told(&mut self, token: &str, session_id: &str, now: Instant) {
+        self.told
+            .retain(|_, at| now.saturating_duration_since(*at) < RESTART_KEEP);
+        self.told
+            .insert((token.to_owned(), session_id.to_owned()), now);
     }
 
     /// Count `due` as sent (it was handed to the sender), unless its wait has ended since.

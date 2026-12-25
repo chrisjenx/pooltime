@@ -605,7 +605,8 @@ pub enum Shown {
     /// Needs input or a reminder of that: removed once the session no longer needs its owner.
     Waiting,
     /// A flag alone, or a reminder of one: removed once the session shows no flag, even while its
-    /// machine is offline. It may have replaced a question's, and then stays until that ends too.
+    /// machine is offline. It may have replaced a question's or an item's, and then stays until that
+    /// ends too.
     Flag,
     /// The assistant's held item ("Needs you"): removed once the item closes or the session is
     /// gone, whether or not the session waits for input (a finished session's stall).
@@ -664,7 +665,7 @@ impl Dispatcher {
                 !known(id)
                     || match kind {
                         Shown::Waiting => live(id) && !waiting(id),
-                        Shown::Flag => !flagged(id) && !self.asked.contains(id),
+                        Shown::Flag => !flagged(id) && !self.asked.contains(id) && !item_open(id),
                         Shown::Item => !item_open(id) && !flagged(id),
                         Shown::Finished | Shown::Other => false,
                     }
@@ -1187,8 +1188,8 @@ pub fn spawn(state: &Arc<FleetState>) {
                         tally.dropped += t.dropped;
                         tally.failed += t.failed;
                         tally.skipped += t.skipped;
-                        // Not for one that only waits for a limit: that is every tick.
-                        if tally.sent + tally.dropped + tally.failed > 0 {
+                        // Not for one that waits for a limit or another try: that is every tick.
+                        if tally.sent > 0 {
                             tracing::info!(
                                 held = due.len() + moves.len(),
                                 sent = tally.sent,
@@ -1681,9 +1682,6 @@ fn quiet_reminders(
     Vec::new()
 }
 
-/// The least time between two tries of a flag's push that failed.
-const FLAG_RETRY_MIN: Duration = Duration::from_secs(60);
-
 /// What a catch-up, or a round of reminders, works with.
 struct CatchUp<'a> {
     held: &'a mut Held,
@@ -1694,10 +1692,11 @@ struct CatchUp<'a> {
 
 /// Send the held pushes `due` now that the owner left: one per session and device, past the
 /// per-session interval but within each device's cap. One the cap (or a backoff) holds back
-/// for a device stays held and is retried on the next tick; the rest is done with, and the
-/// reminders of its wait count from now. A flag alone also waits out `min_interval` since the
-/// device last heard of one of that session, and one that failed is tried again, since a session
-/// that works on gets no reminder. Only the first push to a device in one batch sounds.
+/// for a device stays held and is retried on the next tick; the rest is done with. A device's
+/// reminders of the wait count from when it was told. A flag alone also waits out `min_interval`
+/// since the device last heard of one of that session, and one that failed is tried again, less
+/// and less often, since a session that works on gets no reminder. Only the first push to a
+/// device in one batch sounds.
 async fn catch_up(
     auth: &FleetAuth,
     cfg: &PushCfg,
@@ -1727,14 +1726,14 @@ async fn catch_up(
     for t in due {
         let notice = Notice::of(t, cfg.include_names, profiles);
         let mut short = false;
-        let mut told_flag = false;
         for device in devices.iter().filter(|d| d.wants(notice.category)) {
             if held.reached(&t.session_id, &device.token) {
                 continue;
             }
-            if held.retry_waits(&t.session_id, &device.token, now)
-                || (t.flag_alone() && limiter.flag_waits(&device.token, &t.session_id, now))
-            {
+            let too_soon = (t.what.is_some()
+                && limiter.retry_waits(&device.token, &t.session_id, now))
+                || (t.flag_alone() && limiter.flag_waits(&device.token, &t.session_id, now));
+            if too_soon {
                 short = true;
                 continue;
             }
@@ -1750,16 +1749,21 @@ async fn catch_up(
             };
             let o = dispatcher.send(auth, &n, device).await;
             dispatcher.note(t, &device.token, &o);
-            if o == Outcome::Sent && t.what.is_some() {
-                limiter.flag_sent(&device.token, &t.session_id, now);
-                told_flag = true;
+            if o == Outcome::Sent {
+                limiter.reached(&device.token);
+                reminders.told(&device.token, &t.session_id, now);
+                if t.what.is_some() {
+                    limiter.flag_sent(&device.token, &t.session_id, now);
+                }
+            }
+            if matches!(o, Outcome::Failed(_)) {
+                limiter.give_back(&device.token);
             }
             match o {
                 Outcome::RetryLater(_) => short = true,
                 Outcome::Unregistered => limiter.forget(&device.token),
                 Outcome::Failed(_) if t.what.is_some() => {
-                    let at = now + cfg.min_interval.max(FLAG_RETRY_MIN);
-                    held.retry_at(&t.session_id, &device.token, at);
+                    limiter.flag_failed(&device.token, &t.session_id, now);
                     short = true;
                 }
                 _ => held.mark_reached(&t.session_id, &device.token),
@@ -1768,9 +1772,6 @@ async fn catch_up(
         }
         if !short {
             held.sent(&t.session_id, t.event);
-        }
-        if !short || told_flag {
-            reminders.restart(&t.session_id, now);
         }
     }
     tally
@@ -1816,6 +1817,7 @@ async fn remind(
         let o = dispatcher.send(auth, &notice, device).await;
         dispatcher.note(t, &device.token, &o);
         if o == Outcome::Sent {
+            limiter.reached(&device.token);
             held.reminded(t, &device.token);
         }
         reminders.sent(&due);
@@ -1858,6 +1860,11 @@ async fn deliver(
             }
             let o = dispatcher.send(auth, &notice, device).await;
             dispatcher.note(t, &device.token, &o);
+            match o {
+                Outcome::Sent => limiter.reached(&device.token),
+                Outcome::Failed(_) => limiter.give_back(&device.token),
+                _ => {}
+            }
             if o == Outcome::Unregistered {
                 limiter.forget(&device.token);
                 gone.push(i);
@@ -4339,12 +4346,13 @@ mod tests {
             assert_eq!(look(&state, &mut r, at(wait - 1)).await, Tally::default());
             let t = look(&state, &mut r, at(wait)).await;
             assert_eq!((t.sent, t.failed), (0, 1), "still refused");
+            // The wait doubles.
             fake.refuse(&[]);
             assert_eq!(
-                look(&state, &mut r, at(2 * wait - 1)).await,
+                look(&state, &mut r, at(3 * wait - 1)).await,
                 Tally::default()
             );
-            assert_eq!(look(&state, &mut r, at(2 * wait)).await.sent, 1);
+            assert_eq!(look(&state, &mut r, at(3 * wait)).await.sent, 1);
             assert_eq!(look(&state, &mut r, at(9 * wait)).await, Tally::default());
             assert_eq!(to(&fake, "live-token").len(), 1);
             assert_eq!(to(&fake, "other").len(), 1);
@@ -4380,7 +4388,136 @@ mod tests {
         let mut r = Reminders::default();
         let t = look(&state, &mut r, Instant::now()).await;
         assert_eq!((t.sent, t.failed), (1, 1));
-        assert_eq!(remind_of_flag(&state, &mut r).await, Tally::default());
+        assert_eq!(remind_of_flag(&state, &mut r).await.sent, 0);
+        assert_eq!(to(&fake, "live-token").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_device_is_tried_less_and_less_often() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        fake.refuse(&["live-token"]);
+        let mut r = Reminders::default();
+        let t0 = Instant::now();
+        let mut tries = Vec::new();
+        for s in (0..=3600).step_by(10) {
+            let now = t0 + Duration::from_secs(s);
+            if look(&state, &mut r, now).await.failed > 0 {
+                tries.push(s / 60);
+            }
+        }
+        assert_eq!(tries, [0, 1, 3, 7, 15, 30, 45, 60]);
+        // Another flag of the session is no reason to start over; a push that gets there is.
+        let flag = |what: &str| Transition {
+            what: Some(what.into()),
+            asks: false,
+            ..needs("s0")
+        };
+        let hold = async |what| {
+            let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+            sender.held.hold(flag(what), t0);
+        };
+        let at = |m: u64| t0 + Duration::from_secs(60 * m);
+        hold(KEY).await;
+        assert_eq!(look(&state, &mut r, at(61)).await.failed, 0);
+        fake.refuse(&[]);
+        assert_eq!(look(&state, &mut r, at(75)).await.sent, 1);
+        fake.refuse(&["live-token"]);
+        hold(PLUG).await;
+        assert_eq!(look(&state, &mut r, at(80)).await.failed, 1);
+        assert_eq!(look(&state, &mut r, at(81)).await.failed, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_pushes_leave_room_for_a_question() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        let many = 2 * watch::GLOBAL_CAP;
+        {
+            let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+            for i in 0..many {
+                let flag = Transition {
+                    what: Some(PLUG.into()),
+                    asks: false,
+                    ..needs(&format!("s{i}"))
+                };
+                sender.held.hold(flag, Instant::now());
+            }
+        }
+        let ask = async |ids: Vec<String>| {
+            let mut sender = state.push.sender.as_ref().unwrap().lock().await;
+            let Sender {
+                limiter,
+                dispatcher,
+                ..
+            } = &mut *sender;
+            let all: Vec<Transition> = ids.iter().map(|id| needs(id)).collect();
+            deliver(&state.auth, &state.push.cfg, &all, 1, limiter, dispatcher).await
+        };
+        fake.refuse(&["live-token", "other"]);
+        let t = look(&state, &mut Reminders::default(), Instant::now()).await;
+        assert_eq!((t.failed, t.skipped), (2 * many, 0));
+        let t = ask((0..many).map(|i| format!("q{i}")).collect()).await;
+        assert_eq!((t.failed, t.skipped), (2 * many, 0));
+        fake.refuse(&[]);
+        assert_eq!(ask(vec!["question".into()]).await.sent, 2);
+    }
+
+    #[tokio::test]
+    async fn a_device_told_late_does_not_restart_the_others_reminders() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_for_two(d.path(), &fake, Duration::ZERO).await;
+        let devices = state.auth.push_tokens(None).unwrap();
+        let mut r = Reminders::default();
+        let t0 = Instant::now();
+        let wait = Wait {
+            session_id: "s0".into(),
+            since: t0,
+            baseline: false,
+        };
+        let mut reminded: Vec<(u64, String)> = Vec::new();
+        for m in 0..=180 {
+            // `other` is refused for the first 50 minutes.
+            fake.refuse(if m < 50 { &["other"] } else { &[] });
+            let now = t0 + Duration::from_secs(60 * m);
+            look(&state, &mut r, now).await;
+            for due in r.due(now, std::slice::from_ref(&wait), &devices) {
+                r.sent(&due);
+                reminded.push((m, due.token));
+            }
+        }
+        let of = |token: &str| -> Vec<u64> {
+            let mine = reminded.iter().filter(|(_, t)| t == token);
+            mine.map(|(m, _)| *m).collect()
+        };
+        assert_eq!(of("live-token"), [15, 30, 45]);
+        // Told at 60: its own count from then.
+        assert_eq!(of("other"), [15, 30, 45, 75, 90, 105]);
+    }
+
+    #[tokio::test]
+    async fn a_settled_flag_leaves_the_notification_of_an_open_item() {
+        use crate::fleet::server::assistant::store::{tests::held as an_item, Resolution};
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, true).await;
+        let store = state.assistant.as_ref().unwrap().store();
+        let id = store.insert_item(&an_item("s0", "fp")).unwrap();
+        held(&state, "s0", "fix-login").await;
+        told(&fake, 1).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 2).await;
+        state.settle_flag("s0").unwrap();
+        a_tick().await;
+        let so_far = ["Needs you", "Needs you: Plug in your iPhone"];
+        assert_eq!(bodies(&fake), so_far, "the item is still open");
+        store.resolve(id, Resolution::Answered, 1).unwrap();
+        state.bump();
+        told(&fake, 3).await;
+        assert_eq!(bodies(&fake)[2], "clear");
     }
 
     #[tokio::test]
