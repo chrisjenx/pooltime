@@ -155,6 +155,26 @@ fn names_item(item: &str, label: &str, told: Option<&str>) -> bool {
     between && (rest.is_empty() || told.match_indices(&rest).any(whole))
 }
 
+/// Which of the `words` of `text` is the "in" or "out" of its "fill": right after that, or right after
+/// what is filled, where that ends what is said of it ("Fill the form in", not "Fill the box in the
+/// shop" or "Fill the bucket and sign in").
+fn way_filled(text: &str, words: &[(std::ops::Range<usize>, String)]) -> Option<usize> {
+    const NEXT: &[&str] = &[
+        "and", "then", "or", "but", "so", "to", "before", "after", "when", "while", "once",
+        "until", "if", "as", "now", "please",
+    ];
+    let fill = words.iter().position(|(_, w)| w == "fill")?;
+    let next = |n: usize| NEXT.contains(&words[n].1.as_str());
+    let apart = |n: usize| !text[words[n - 1].0.end..words[n].0.start].trim().is_empty();
+    let is_way = |n: &usize| matches!(words[*n].1.as_str(), "in" | "out");
+    let way = (fill + 1..words.len())
+        .take_while(|n| !apart(*n) && !next(*n))
+        .find(is_way)?;
+    let after = way + 1;
+    let ends = after == words.len() || apart(after) || next(after);
+    (way == fill + 1 || ends).then_some(way)
+}
+
 /// Whether `a` and `b`, the judge's words for the job of one question, are one job told in two ways:
 /// "Set the data form", "Fill in the store's data form". In doubt they are two.
 pub fn one_job(a: &str, b: &str) -> bool {
@@ -166,15 +186,13 @@ pub fn one_job(a: &str, b: &str) -> bool {
     ];
     // Which words are left, and whose the thing is.
     let main = |t: &str| {
-        let words = guess::words_at(t).into_iter().map(|(_, w)| w);
-        let (whose, mut words): (Vec<String>, Vec<String>) = words.partition(|w| w.ends_with("'s"));
+        let mut words = guess::words_at(t);
         // To fill in and to fill out are one; to sign in and to sign out are not.
-        if let Some(fill) = words.iter().position(|w| w == "fill") {
-            let way = words[fill..].iter().position(|w| w == "in" || w == "out");
-            if let Some(way) = way {
-                words.remove(fill + way);
-            }
+        if let Some(way) = way_filled(t, &words) {
+            words.remove(way);
         }
+        let words = words.into_iter().map(|(_, w)| w);
+        let (whose, words): (Vec<String>, Vec<String>) = words.partition(|w| w.ends_with("'s"));
         let left = words
             .into_iter()
             .filter(|w| !SAY_NOTHING.contains(&w.as_str()));
@@ -990,6 +1008,7 @@ mod tests {
             "Set the data forms",
             "Fill out the data form",
             "Fill the data form in",
+            "Please fill the data form out now",
         ] {
             assert!(one_job(form, same), "{same}");
         }
@@ -1001,6 +1020,20 @@ mod tests {
             ("Update the store's form", "Update the shop's form"),
             ("Set it", "Update it"),
             ("Sign in on the phone", "Sign out on the phone"),
+            (
+                "Fill the bucket and sign in",
+                "Fill the bucket and sign out",
+            ),
+            ("Fill the bucket, sign in", "Fill the bucket, sign out"),
+            (
+                "Fill the bucket then sign in",
+                "Fill the bucket then sign out",
+            ),
+            (
+                "Fill in the form and sign in",
+                "Fill in the form and sign out",
+            ),
+            ("Fill the box in the shop", "Fill the box out the shop"),
             ("Turn the light on", "Turn the light off"),
             ("Set the volume up", "Set the volume down"),
         ] {
