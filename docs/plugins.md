@@ -201,13 +201,13 @@ A **session** is the fleet's session: `session_id` (its identity), `machine`, `n
 waiting session asks, one line), `detail`, `cwd`, `project` (`owner/repo` for a GitHub checkout),
 `prs`, `created_at`, … New fields may appear.
 
-A **peek** is `{session_id, machine, question, said, said_at, asks, last_text, tools, images, last_user_at,
+A **peek** is `{session_id, machine, question, said, said_at, said_ats, asks, last_text, tools, images, last_user_at,
 attached, suggested_reply, transcript}`: `question` is the open question prompt (`questions`, each
-with `question`, `header`, `multi_select` and `options` of `{label, description}`; Claude Code marks
+with `question`, `header`, `multi_select` and `options` of `{label, description, preview}`, and `at`, when it was opened; Claude Code marks
 its recommendation with "(Recommended)" in the label), `said` what the session wrote since your
-last message, `said_at` when it wrote the last of that (Unix ms), `asks` its newest message since then
+last message, `said_at` when it wrote the last of that and `said_ats` when each (Unix ms), `asks` its newest message since then
 that asks you something (`{text, at}`; absent when none does), `tools` its last tool calls (`{name, summary, status: running|ok|error}`), `images`
-local image files it mentioned, `last_user_at` when you last typed into it (Unix ms), `attached`
+local image files it mentioned, `last_user_at` when you last typed into it or answered a dialog there (Unix ms; not a dialog about something else than its text still asks), `attached`
 whether a terminal or view has it open. `transcript: false` means only the session's `needs` is
 known. Text is redacted (token-shaped strings are masked).
 

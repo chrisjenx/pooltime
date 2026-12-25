@@ -36,12 +36,12 @@ use crate::fleet::server::assistant::budget::BudgetView;
 use crate::fleet::server::assistant::levels::{self, Suggestion};
 use crate::fleet::server::assistant::rules::{Change, Rule, Rules};
 use crate::fleet::server::assistant::run::{
-    figures_since, looks_of, owner_typed_at, shown_question, JUDGE_SLACK,
+    asked_of, figures_since, looks_of, owner_typed_at, shown_question, JUDGE_SLACK,
 };
 use crate::fleet::server::assistant::stall;
 use crate::fleet::server::assistant::store::{
-    answer_key, ActivityEntry, AskState, AssistantStore, Figures, Habit, Item, ItemKind, Outcome,
-    Reopen, Resolution, Scope, Setting,
+    answer_key, ActivityEntry, AskState, AskedOf, AssistantStore, Figures, Habit, Item, ItemKind,
+    Outcome, Reopen, Resolution, Scope, Setting,
 };
 use crate::fleet::server::assistant::{repo_project, Assistant, Lookup};
 use crate::fleet::server::auth::Role;
@@ -350,6 +350,13 @@ struct SessionLevels {
     care: crate::config::Care,
 }
 
+/// [`shown`], as a list has it: of what was asked only the short parts.
+fn brief_shown(a: &Assistant, item: Item) -> Item {
+    let mut item = shown(a, item);
+    item.asked = item.asked.map(AskedOf::shortened);
+    item
+}
+
 /// Open items split the way the loop counts them: one item per session needs the owner, its
 /// newest that waits ([`Item::waits`]: held and would-hold items, and its open would-reply);
 /// loose ends that ask nothing, guesses not yet kept and any older waiting item are to check.
@@ -425,7 +432,7 @@ async fn overview(
     let rereads = a.rereads();
     let needing: HashSet<i64> = best.values().map(|&(_, id)| id).collect();
     for i in open {
-        let i = shown(&a, i);
+        let i = brief_shown(&a, i);
         let listed = Listed {
             habit: habits.remove(&i.id),
             reread: rereads.contains(&i.id),
@@ -450,7 +457,7 @@ async fn overview(
     let handled = handled
         .into_iter()
         .filter(|i| kept(&filter, &i.profile))
-        .map(|i| shown(&a, i))
+        .map(|i| brief_shown(&a, i))
         .collect();
     let profile_of: HashMap<String, String> = snap
         .sessions
@@ -551,6 +558,7 @@ async fn item_get(
         if let Some((s, peek)) = live_peek(&state, &a, &item).await {
             item.question = shown_question(&s, &peek, item.stall);
             (item.looks, item.question_at) = looks_of(&s, &peek, item.stall);
+            item.asked = asked_of(&s, &peek, item.stall);
         }
     }
     Ok(Json(item))
@@ -575,6 +583,12 @@ async fn peek_session(state: &Shared, session_id: &str) -> Option<(FleetSession,
         Ok(r) if r.ok => r.peek.map(|p| (s, p)),
         _ => None,
     }
+}
+
+/// Whether the owner's words would answer `item` as its session stands ([`stall::still_at`]).
+fn stands_at(s: &FleetSession, peek: &Peek, item: &Item) -> bool {
+    let place = item.place.as_deref();
+    stall::still_at(s, peek, item.stall, &item.fingerprint, place)
 }
 
 /// The item's session now, with a quiet peek of its machine. None when the session is
@@ -602,7 +616,7 @@ async fn live_peek(
         tracing::debug!(item = item.id, "assistant: live question unavailable");
         return None;
     };
-    if !stall::still_at(&s, &peek, item.stall, &item.fingerprint) {
+    if !stands_at(&s, &peek, item) {
         tracing::debug!(
             item = item.id,
             "assistant: session moved on; no live question"
@@ -651,7 +665,7 @@ async fn answer(
     if !req.force {
         let fresh = peek_session(&state, &item.session_id)
             .await
-            .map(|(s, p)| stall::still_at(&s, &p, item.stall, &item.fingerprint));
+            .map(|(s, p)| stands_at(&s, &p, &item));
         match fresh {
             Some(true) => {}
             Some(false) => {
@@ -844,7 +858,7 @@ async fn ask_session(
         ));
     };
     let typed = owner_typed_at(&a, &item.session_id, peek.last_user_at).await;
-    if !stall::still_at(&s, &peek, item.stall, &item.fingerprint) {
+    if !stands_at(&s, &peek, &item) {
         return Err(not_asked(Refusal::MovedOn, "the session has moved on"));
     }
     // Woken by work of its own, with nothing said since. It is no dialog, and it will stop again.
@@ -994,7 +1008,7 @@ pub(super) async fn before_owner_reply(
         return None;
     };
     let (s, peek) = peeked?;
-    if !stall::still_at(&s, &peek, item.stall, &item.fingerprint) {
+    if !stands_at(&s, &peek, &item) {
         tracing::debug!(
             item = item.id,
             "assistant: owner reply after the session moved on"
@@ -2278,6 +2292,8 @@ mod tests {
             question_at: None,
             in_text: false,
             unread: None,
+            place: None,
+            asked: None,
         }
     }
 
@@ -2309,6 +2325,7 @@ mod tests {
             .find(|s| s.info.session_id == item.session_id)
         {
             item.fingerprint = stall::fingerprint_for(s, peek, item.stall);
+            item.place = Some(stall::place(s, peek, item.stall));
         }
         a(state).store().insert_item(&item).unwrap()
     }
@@ -4296,6 +4313,7 @@ mod tests {
         it.project = "o/work-app".into();
         let marker_peek = Peek {
             question: Some(OpenQuestion {
+                at: None,
                 tool_use_id: "t1".into(),
                 questions: vec![Question {
                     question: format!("Drop the {MARKER}?"),
@@ -5033,6 +5051,57 @@ mod tests {
         assert_eq!(stored(&state, id).resolution, Some(Resolution::Answered));
     }
 
+    /// Whatever the session says on the way: an answer goes only to the question it was given to.
+    #[tokio::test]
+    async fn an_answer_never_goes_to_another_question_in_the_same_words() {
+        let at_work = SessionInfo {
+            needs: None,
+            state: SessionState::Working,
+            ..blocked("s1", "default", "o/homelab")
+        };
+        let ended = SessionInfo {
+            state: SessionState::Done,
+            ..at_work.clone()
+        };
+        let merge = "PR #12 (cart) is up.\n\nCan I merge it for you?";
+        let drops = "Dropped #12. PR #13 (drops the old table) is up.\n\nCan I merge it for you?";
+        let rename = "Do you want me to rename the cart page?";
+        let table = "I left the cart page. Do you want me to drop the old table?";
+        let peek = |said: &[&str]| Peek {
+            said: said.iter().map(|s| (*s).to_owned()).collect(),
+            transcript: true,
+            ..Peek::default()
+        };
+        for (s, stall, first, then, status) in [
+            (&ended, StallKind::BuriedAsk, rename, "Checked: fine.", 409),
+            (&ended, StallKind::Question, merge, drops, 409),
+            (&at_work, StallKind::BuriedAsk, merge, drops, 409),
+            (&at_work, StallKind::BuriedAsk, rename, table, 409),
+            (&ended, StallKind::Question, merge, "Checked: fine.", 409),
+            (&at_work, StallKind::BuriedAsk, rename, "Fixed a test.", 200),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            report_default(&state, vec![s.clone()]);
+            let it = Item {
+                stall,
+                ..item("default", "s1", ItemKind::Held, None, true)
+            };
+            let id = insert_for(&state, &it, &peek(&[first]));
+            let now = peek(&[first, then]);
+            let f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(now.clone()),
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let body = Some(json!({"text": "yes"}));
+            let (got, _) = send(&state, "POST", &path, &view, body).await;
+            assert_eq!(got.as_u16(), status, "{first} / {then}");
+            assert_eq!(f.replies().len(), usize::from(status == 200));
+        }
+    }
+
     #[tokio::test]
     async fn answer_refused_when_the_session_cant_be_checked() {
         let d = tempfile::tempdir().unwrap();
@@ -5075,6 +5144,7 @@ mod tests {
             Command::Peek { .. } => peeked(Peek {
                 said: vec!["Should I delete the cache?".into()],
                 question: Some(OpenQuestion {
+                    at: None,
                     tool_use_id: "t2".into(),
                     questions: vec![Question {
                         question: "Should I delete the cache?".into(),

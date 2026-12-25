@@ -2477,9 +2477,26 @@ An open item closes by itself ("resolved without you") when its stall is over: y
 session, or it stopped again on something else, or it went back to work or finished with nothing
 left of that stall. A question the session wrote in its own text is not over because the session
 works on, sleeps until a wake-up, finishes, or only repeats that it is still waiting for you: it
-stays listed as one item, read by the judge once and pushed once, until you write there, the
-session asks something else, or it stops on other words. A question in a dialog goes as soon as the
-dialog does.
+stays listed as one item, read by the judge once and pushed once (also when the first read failed or
+had to wait). A question is the message that asks it: the same closing words in another message
+("Can I merge it for you?" about the next pull request) are another question, with an item, a read
+and a push of its own. What ends one:
+
+| What happens | When its item closes |
+|---|---|
+| you write in the session, from anywhere | at the next look (from a view: at once) |
+| you answer or turn down a dialog that asks the same | when the dialog goes |
+| the session puts a newer question to you in its text | at the next look, which lists that one |
+| it stops on other words (finished, or asleep until a wake-up) | after one more read, which is told the question: it closes unless the judge says that it still waits for you. At `watch`, and when that read fails twice, it closes without one |
+| it only talks on while it works | not; it is looked at again when it stops |
+| a dialog about something else opens | not; it waits beside the dialog's item |
+
+At most three such reads are made for one question that keeps standing. A question in a dialog goes as
+soon as the dialog does.
+
+An answer from an item goes only to the question it is for: when the session has said something else
+since it was last looked at, or asks something newer, the answer is refused ("moved on") unless you
+force it.
 
 **A finished session that asks you something** is a question like any other, whatever its form: a
 question in the last paragraph of its last message, also with a sentence after it ("Are these screens
@@ -2503,8 +2520,15 @@ there before anything was read:
   not say (an older agent); `created_at` is when it was listed.
 - `looks`: up to 8 `{"label", "target"}` that message links to, in its order: `https://` addresses, and
   the pictures, pages, `md` and `pdf` files it names by a link or a whole path. A relative path is put
-  after the session's folder. Kept as the other text is, so not for a profile without `store_text`
+  after the session's folder, and one in its home starts with `~/`. A label that is or names an address
+  gives way to the name of the host it opens. Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
+- `asked`: what was asked, as it was when the item was filed. It stays through newer messages and
+  restarts, and in `handled`, as long as the question is the item's. `at` (Unix ms); `text`: the message
+  that asks, or what the session wrote just before a dialog, as markdown (8 KB at most: a longer one is
+  cut at its start, never the question); `dialog`: each question of an `AskUserQuestion` call with
+  `header`, `question`, `multi_select` and `options` (`label`, `description`, `preview`). The lists have
+  only the short parts (`short: true`: no `text`, descriptions or previews); `…/items/{id}` has it all.
 - `unread`: `{"why", "next_at", "final"}` while no judge has read it (and nothing at `watch`, where
   none does). `next_at` (Unix ms) is left out where the time is not known; `final` means it is not
   tried again. `failures` counts failed reads, when there were any.
@@ -2526,7 +2550,10 @@ offline shows once that is back. The item's `reason` says the same in words ("co
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
 `server_capabilities`). An item is answered once: a repeated request is refused with `409` and sends
-nothing.
+nothing. With a dialog open, `text` becomes the answer to its first question, whatever it says, and the
+dialog closes with the others unanswered. So for one question send the option's label, several labels
+with `, ` between them, your own words, or both in one text; for several questions send one text with a
+line to each (`Header: answer`).
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
 session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any

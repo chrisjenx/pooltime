@@ -3488,6 +3488,11 @@ pub enum Command {
         /// server; an older agent ignores them). They show habit, never permission.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         examples: Vec<JudgeExample>,
+        /// A question the owner still has listed, which the session's last words don't repeat:
+        /// whether it stands is all that is asked (a newer server; an older agent reads the session
+        /// as it is).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earlier: Option<String>,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -4752,6 +4757,7 @@ mod tests {
             model: None,
             timeout_secs: None,
             examples: Vec::new(),
+            earlier: None,
         };
         let v = serde_json::to_value(&j).unwrap();
         assert!(!v.to_string().contains("examples"), "{v}");
@@ -4889,6 +4895,7 @@ mod tests {
                 owner: "agreed".into(),
                 ..JudgeExample::default()
             }],
+            earlier: None,
         };
         let c = Command::Compare {
             session_id: "s1".into(),

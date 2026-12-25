@@ -299,6 +299,8 @@ pub struct JudgeInput {
     pub memory_dirs: Vec<PathBuf>,
     /// How the owner settled past like stalls (the server's record of this profile).
     pub examples: Vec<JudgeExample>,
+    /// The question they still have listed: whether it stands is all that is asked.
+    pub earlier: Option<String>,
 }
 
 impl Default for JudgeInput {
@@ -318,6 +320,7 @@ impl Default for JudgeInput {
             cwd: None,
             memory_dirs: Vec::new(),
             examples: Vec::new(),
+            earlier: None,
         }
     }
 }
@@ -591,6 +594,17 @@ pub fn judge_prompt_fenced(input: &JudgeInput, fence: &str) -> String {
     }
     if let Some(q) = input.question.as_deref().filter(|q| !q.trim().is_empty()) {
         p.push_str(&format!("\n## The question it has open\n{}", block(q)));
+    }
+    if let Some(q) = input.earlier.as_deref().filter(|q| !q.trim().is_empty()) {
+        p.push_str(&format!(
+            "\n## The question that is still listed\n\
+             The session asked this earlier, the owner has not written since, and it has now stopped \
+             on other words. Say only whether the question still waits for them. If the session \
+             decided it itself, did it, dropped it or no longer needs it, the verdict is `leave` \
+             and `owner_question` is left out. If it still needs their answer, the verdict is \
+             `hold` and `owner_question` is that question.\n{}",
+            block(q)
+        ));
     }
     let mut room = MAX_SAID_BYTES;
     if let Some(m) = input.asks.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -1195,6 +1209,7 @@ pub async fn gather(
         cwd,
         memory_dirs,
         examples: Vec::new(),
+        earlier: None,
     })
 }
 
@@ -1847,6 +1862,20 @@ mod tests {
         let at = p.find("## The message that asks").unwrap();
         assert!(p[at..].contains("[Voice](/w/voice.png)\nAre you happy with it? And later"));
         assert!(p.len() - at < MAX_ASK_BYTES + MIN_SAID_BYTES + 1500);
+    }
+
+    #[test]
+    fn a_question_still_listed_is_named_and_only_that_is_asked() {
+        let of = |earlier: Option<&str>| {
+            judge_prompt(&JudgeInput {
+                earlier: earlier.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        let p = of(Some("Which layout do you want?"));
+        assert!(p.contains("## The question that is still listed"));
+        assert!(p.contains("Which layout do you want?"));
+        assert!(!of(None).contains("still listed"));
     }
 
     #[test]

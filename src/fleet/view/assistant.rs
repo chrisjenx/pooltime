@@ -4571,6 +4571,8 @@ mod tests {
             question_at: None,
             in_text: false,
             unread: None,
+            place: None,
+            asked: None,
         }
     }
 

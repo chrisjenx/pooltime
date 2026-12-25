@@ -244,6 +244,9 @@ pub struct Machine {
 pub struct QuestionOption {
     pub label: String,
     pub description: Option<String>,
+    /// What the option would look like, where Claude Code shows that beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 impl QuestionOption {
@@ -269,6 +272,9 @@ pub struct Question {
 pub struct OpenQuestion {
     pub tool_use_id: String,
     pub questions: Vec<Question>,
+    /// When it was opened (Unix milliseconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +307,9 @@ pub struct Peek {
     /// When the last of `said` was written (Unix milliseconds).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub said_at: Option<u64>,
+    /// When each of `said` was written, in the same order (none from an older agent).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub said_ats: Vec<Option<u64>>,
     /// The newest message since the owner's last one that asks them something, also when so much
     /// was said since that `said` no longer has it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,7 +320,8 @@ pub struct Peek {
     pub tools: Vec<ToolCall>,
     /// Local image files the session mentioned since the owner's last message.
     pub images: Vec<String>,
-    /// Unix milliseconds of the owner's last typed message.
+    /// Unix milliseconds of the owner's last message: typed, or their answer to a dialog (but not
+    /// to one about something else than the question its text still asks).
     pub last_user_at: Option<u64>,
     /// Unix milliseconds of the assistant's last message asking the session for something.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -727,6 +737,7 @@ mod tests {
         let o = QuestionOption {
             label: "Yes (Recommended)".into(),
             description: None,
+            preview: None,
         };
         assert!(o.recommended());
     }
@@ -746,6 +757,7 @@ mod tests {
             machine: "m".into(),
             question: Some(OpenQuestion {
                 tool_use_id: "t".into(),
+                at: None,
                 questions: vec![Question {
                     question: "Which?".into(),
                     header: Some("Pick".into()),
@@ -753,11 +765,13 @@ mod tests {
                     options: vec![QuestionOption {
                         label: "A".into(),
                         description: Some("first".into()),
+                        preview: None,
                     }],
                 }],
             }),
             said: vec!["hi".into()],
             said_at: Some(2),
+            said_ats: vec![Some(2)],
             asks: Some(AskingMessage {
                 text: "ok?".into(),
                 at: Some(1),

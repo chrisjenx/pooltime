@@ -51,6 +51,7 @@ pub struct ItemText {
     pub decision_key: Option<String>,
     pub brief: Option<crate::fleet::proto::ItemBrief>,
     pub looks: Vec<crate::fleet::looks::Look>,
+    pub asked: Option<store::AskedOf>,
     /// Unix milliseconds the item was made (texts go with the retention).
     pub created_at: u64,
 }
@@ -717,6 +718,7 @@ impl Assistant {
             item.decision_key = t.decision_key;
             item.brief = t.brief;
             item.looks = t.looks;
+            item.asked = t.asked;
         }
         item
     }

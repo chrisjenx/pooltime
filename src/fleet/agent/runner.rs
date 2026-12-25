@@ -4242,9 +4242,11 @@ async fn handle(
             model,
             timeout_secs,
             examples,
+            earlier,
         } => {
             let mut input = judge::gather(cli, session_id, *stall, *care, rules).await?;
             input.examples = examples.clone();
+            input.earlier = earlier.clone();
             // The session's folder is read only when it is not the home folder or a folder
             // holding (or inside) a profile's or this agent's own.
             let guard = judge::Guard::new(
@@ -5365,6 +5367,7 @@ esac
                 model: Some("sonnet".into()),
                 timeout_secs: None,
                 examples: Vec::new(),
+                earlier: None,
             }
         }
 

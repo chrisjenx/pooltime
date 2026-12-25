@@ -16,7 +16,7 @@ use pooltime_plugin::{
 use serde_json::Value;
 
 use super::ClaudeCli;
-use crate::fleet::server::assistant::stall::owner_questions;
+use crate::fleet::server::assistant::stall::{asks_apart, owner_questions};
 
 /// How much of the transcript's end is read.
 const TAIL_BYTES: u64 = 2_000_000;
@@ -25,6 +25,8 @@ pub const MAX_TOOLS: usize = 50;
 /// Messages kept in `said` (the newest).
 pub(crate) const MAX_SAID: usize = 20;
 const MAX_TEXT: usize = 20_000;
+/// The most of an option's preview that is kept.
+const MAX_PREVIEW: usize = 2_000;
 const MAX_IMAGES: usize = 8;
 
 impl ClaudeCli {
@@ -299,6 +301,11 @@ fn parse_question(input: &Value) -> Vec<Question> {
                                     .get("description")
                                     .and_then(Value::as_str)
                                     .map(redact),
+                                preview: o
+                                    .get("preview")
+                                    .and_then(Value::as_str)
+                                    .filter(|p| !p.trim().is_empty())
+                                    .map(|p| cut(&redact(p), MAX_PREVIEW)),
                             })
                             .collect()
                     })
@@ -306,6 +313,15 @@ fn parse_question(input: &Value) -> Vec<Question> {
             }
         })
         .collect()
+}
+
+/// Whether the failed result of a dialog is the owner's no, not a call Claude Code refused.
+fn turned_down(result: &Value) -> bool {
+    let content = result.get("content");
+    let text = content
+        .and_then(Value::as_str)
+        .or_else(|| content?.pointer("/0/text")?.as_str());
+    text.is_some_and(|t| t.starts_with("The user"))
 }
 
 /// When a row was written (Unix ms).
@@ -329,11 +345,11 @@ pub fn parse(text: &str, max_tools: usize) -> Peek {
 
 /// [`parse`], reading only the rows whose uuid `keep` accepts (rows without one are read).
 pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bool) -> Peek {
-    let mut pending: Vec<(String, Vec<Question>)> = Vec::new();
+    let mut pending: Vec<(String, Vec<Question>, Option<u64>)> = Vec::new();
     let mut answered: HashSet<String> = HashSet::new();
     let mut tools: Vec<(String, ToolCall)> = Vec::new();
     let mut said: Vec<String> = Vec::new();
-    let mut said_at: Option<u64> = None;
+    let mut said_ats: Vec<Option<u64>> = Vec::new();
     let mut asks: Option<AskingMessage> = None;
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
@@ -364,7 +380,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                 *last = Some(last.map_or(t, |l| l.max(t)));
             }
             said.clear();
-            (said_at, asks) = (None, None);
+            said_ats.clear();
+            asks = None;
         }
         let Some(content) = row.pointer("/message/content").and_then(Value::as_array) else {
             continue;
@@ -377,14 +394,15 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     if !t.is_empty() {
                         let t = cut(&redact(t), MAX_TEXT);
                         last_text = Some(t.clone());
-                        said_at = written_at(&row);
+                        let at = written_at(&row);
                         if !owner_questions(std::slice::from_ref(&t)).is_empty() {
                             asks = Some(AskingMessage {
                                 text: t.clone(),
-                                at: said_at,
+                                at,
                             });
                         }
                         said.push(t);
+                        said_ats.push(at);
                     }
                 }
                 Some("tool_use") if assistant => {
@@ -392,7 +410,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                     let input = c.get("input").unwrap_or(&Value::Null);
                     if name == "AskUserQuestion" {
-                        pending.push((id.clone(), parse_question(input)));
+                        pending.push((id.clone(), parse_question(input), written_at(&row)));
                     }
                     let (name, summary) = summarize(name, input);
                     tools.push((
@@ -408,6 +426,19 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     let id = c.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                     answered.insert(id.to_owned());
                     let failed = c.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let dialog = pending.iter().find(|(qid, ..)| qid == id);
+                    if let Some((_, questions, _)) = dialog.filter(|_| !failed || turned_down(c)) {
+                        // The owner answered: as if they had written, unless the text still asks
+                        // something the dialog did not.
+                        if !asks_apart(&said, asks.as_ref(), questions) {
+                            if let Some(t) = written_at(&row) {
+                                last_user_at = Some(last_user_at.map_or(t, |l| l.max(t)));
+                            }
+                            said.clear();
+                            said_ats.clear();
+                            asks = None;
+                        }
+                    }
                     if let Some((_, t)) = tools.iter_mut().rev().find(|(tid, _)| tid == id) {
                         t.status = if failed {
                             ToolStatus::Error
@@ -423,14 +454,16 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let question = pending
         .into_iter()
         .rev()
-        .find(|(id, _)| !answered.contains(id))
-        .map(|(tool_use_id, questions)| OpenQuestion {
+        .find(|(id, ..)| !answered.contains(id))
+        .map(|(tool_use_id, questions, at)| OpenQuestion {
             tool_use_id,
             questions,
+            at,
         });
     let skip = tools.len().saturating_sub(max_tools);
     let skip_said = said.len().saturating_sub(MAX_SAID);
     let said: Vec<String> = said.into_iter().skip(skip_said).collect();
+    let said_ats: Vec<Option<u64>> = said_ats.into_iter().skip(skip_said).collect();
     let mut images = Vec::new();
     for t in &said {
         local_images(t, &mut images);
@@ -439,7 +472,8 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         question,
         last_text,
         said,
-        said_at,
+        said_at: said_ats.last().copied().flatten(),
+        said_ats,
         asks,
         tools: tools.into_iter().skip(skip).map(|(_, t)| t).collect(),
         images,

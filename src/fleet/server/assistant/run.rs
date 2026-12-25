@@ -23,8 +23,8 @@ use super::grounds::Unfound;
 use super::levels::{self, Suggestion};
 use super::stall::{self, Gate};
 use super::store::{
-    ActivityEntry, AskState, AssistantStore, Item, ItemKind, Resolution, SessionAsk, Unread,
-    UnreadWhy, AGREED_GUESS,
+    ActivityEntry, AskState, AskedOf, AssistantStore, Item, ItemKind, Resolution, SessionAsk,
+    Unread, UnreadWhy, AGREED_GUESS,
 };
 use super::summary::Summaries;
 use super::{db_path, Assistant, ItemText, Lookup};
@@ -70,6 +70,8 @@ const BUDGET_RETRY: Duration = Duration::ZERO;
 const REREAD: Duration = Duration::from_secs(5 * 60);
 #[cfg(test)]
 const REREAD: Duration = Duration::ZERO;
+/// Endings after which the judge may say that a question still stands before it is asked no more.
+const MAX_STANDS: u32 = 3;
 /// Reads of one question that may fail before it is left to the owner.
 const MAX_FAILURES: u32 = 2;
 /// An owner message in the transcript up to this long before the assistant's own send was noted
@@ -284,7 +286,27 @@ async fn settle_ask(
         .into_iter()
         .find(|s| s.info.session_id == item.session_id);
     if let Some(s) = session.filter(|_| !quiet && level.sends() && !driving) {
-        push_held(state, a, &s);
+        push_once(state, a, &s, &item.fingerprint).await;
+    }
+}
+
+/// The mark that the owner's phone was told of the question with this fingerprint.
+fn push_mark(fp: &str) -> String {
+    format!("pushed:{fp}")
+}
+
+/// [`push_held`], once per question, whatever became of its item since.
+async fn push_once(state: &Arc<FleetState>, a: &Arc<Assistant>, s: &FleetSession, fp: &str) {
+    let mark = push_mark(fp);
+    let told = db(a, move |st| {
+        let told = st.seen(&mark)?;
+        if !told {
+            st.mark_seen(&mark, now_ms())?;
+        }
+        Ok(told)
+    });
+    if !matches!(told.await, Ok(true)) {
+        push_held(state, a, s);
     }
 }
 
@@ -1313,6 +1335,10 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         stall: StallKind::Question,
         fp: String::new(),
         exact: String::new(),
+        place: String::new(),
+        in_text: false,
+        beside: None,
+        asked: None,
         own: None,
         shown: None,
         answers: Vec::new(),
@@ -1338,7 +1364,15 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         // It has the message and has said nothing since.
         return End::Retry(ASK_LOOK);
     }
-    let Some(stall) = stall::confirm(&job.session, &peek) else {
+    let confirmed = stall::confirm(&job.session, &peek);
+    let asks_now = matches!(confirmed, Some(StallKind::Question | StallKind::Offer));
+    if job.session.info.state == SessionState::Done && !asks_now && asked.is_none() {
+        // It stopped on other words than its question.
+        if let Some(end) = rec.still_waits(&peek, &wrote_since).await {
+            return end;
+        }
+    }
+    let Some(stall) = confirmed else {
         match asked {
             // It answered and asks nothing: what it asked before is still the owner's.
             Some(item) if state_of(&item) != Some(AskState::Answered) => {
@@ -1352,13 +1386,18 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     };
     let fp = stall::fingerprint_for(&job.session, &peek, stall);
     let exact = stall::fingerprint(&job.session, &peek);
+    let place = stall::place(&job.session, &peek, stall);
+    let in_text = fp != exact && peek.question.is_none();
     if job.scan && rec.newer_question(&peek, &fp).await {
         // What it asked last is listed, and an earlier question gives way to that.
         return End::Settled;
     }
     // Where it stood before is over, whatever comes of this look.
     let kept = asked.as_ref().map(|i| i.id);
-    rec.moved_on_from(&fp, &exact, kept).await;
+    let beside = stall::beside(&job.session, &peek);
+    let here = [Some(fp.clone()), Some(place.clone()), beside.clone()];
+    rec.moved_on_from(here.into_iter().flatten().collect(), kept)
+        .await;
     let now = now_ms();
     if !a.owner_quiet(typed, replied, now) {
         let latest = typed.max(replied).unwrap_or(now);
@@ -1372,11 +1411,19 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     // is filed ([`Recorder::record`], a "left" note, or just before a reply goes out), so a
     // job cut short (a restart while the judge runs) looks at it again; `busy` keeps a second
     // job off the session meanwhile.
-    let mut marks = vec![fp.clone(), exact.clone()];
+    let mut marks = vec![fp.clone()];
     if asked.as_ref().is_some_and(waits) {
         marks.push(words_mark(&exact));
     }
+    let (sid, older) = (job.sid().to_string(), place.clone());
     let seen = db(&a, move |st| {
+        // Filed before a question had a fingerprint of its own.
+        let filed = st
+            .item_for(&sid, &older)?
+            .is_some_and(|i| i.place.is_none());
+        if filed && st.seen(&older)? {
+            return Ok(true);
+        }
         for mark in &marks {
             if st.seen(mark)? {
                 return Ok(true);
@@ -1396,7 +1443,16 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
             settle_ask(&state, &a, &item, AskState::Answered, job.level, false).await;
             return End::Settled;
         }
-        Ok(true) => return End::Settled,
+        Ok(true) => {
+            // Their phone has this question already, wherever its session goes on to wait.
+            let mark = push_mark(&fp);
+            if matches!(db(&a, move |st| st.seen(&mark)).await, Ok(true)) {
+                a.note_held(job.sid());
+            }
+            let asked = asked_of(&job.session, &peek, stall);
+            rec.stands_here(&fp, stall, &place, in_text, asked).await;
+            return End::Settled;
+        }
         Err(e) => {
             tracing::warn!(error = %e, "assistant: fingerprint store failed");
             return End::Retry(RETRY);
@@ -1420,6 +1476,10 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
         stall,
         fp: fp.clone(),
         exact,
+        place,
+        in_text,
+        beside,
+        asked: asked_of(&job.session, &peek, stall),
         own: own_question(&job.session, &peek, stall),
         shown: shown_question(&job.session, &peek, stall),
         answers: dialog_answers(&peek, stall),
@@ -1448,7 +1508,7 @@ async fn run_job(state: Arc<FleetState>, a: Arc<Assistant>, job: Job) -> End {
     }
     // `_judging` keeps the session marked (and its pushes deferred) until the job ends,
     // through the send.
-    let (mut verdict, examples, _judging) = match judge(&state, &a, &job, stall).await {
+    let (mut verdict, examples, _judging) = match judge(&state, &a, &job, stall, None).await {
         Ok(v) => v,
         // Listed for the owner meanwhile, but not settled: read when its machine is back, or
         // when the budget is.
@@ -1645,6 +1705,7 @@ async fn judge<'a>(
     a: &'a Arc<Assistant>,
     job: &'a Job,
     stall: StallKind,
+    earlier: Option<String>,
 ) -> Result<(JudgeVerdict, Examples, Judging<'a>), Fail> {
     if !job.judges {
         return Err(Fail::Why(UnreadWhy::Agent));
@@ -1693,6 +1754,7 @@ async fn judge<'a>(
         model: job.policy.model_for(job.care).map(str::to_owned),
         timeout_secs: Some(u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX)),
         examples,
+        earlier,
     };
     // Checked and counted in one step, so jobs running side by side cannot both take the last
     // run.
@@ -1806,6 +1868,69 @@ pub(crate) fn looks_of(
     })
 }
 
+/// The most kept of a message that asks, and of a description or preview in a dialog.
+const MAX_ASKED: usize = 8 * 1024;
+const MAX_OPTION: usize = 2 * 1024;
+
+/// What the session asked, to keep with the item: the message the stall is about, and all the
+/// owner would see in its dialog.
+pub(crate) fn asked_of(s: &FleetSession, peek: &Peek, stall: StallKind) -> Option<AskedOf> {
+    let home = |t: &str| looks::from_home(t, &s.info.cwd);
+    let short = |t: &String| cut_bytes(&home(t), MAX_OPTION);
+    let mut dialog = dialog(peek, stall).to_vec();
+    for q in &mut dialog {
+        q.question = home(&q.question);
+        for o in &mut q.options {
+            o.label = home(&o.label);
+            o.description = o.description.as_ref().map(short);
+            o.preview = o.preview.as_ref().map(short);
+        }
+    }
+    let message = stall::asking_message(Some(s), peek, stall);
+    let opened = peek.question.as_ref().and_then(|q| q.at);
+    let at = opened
+        .filter(|_| !dialog.is_empty())
+        .or(message.and_then(|m| m.1));
+    let text = message.map_or(String::new(), |(m, _)| around_question(&home(m)));
+    (!text.is_empty() || !dialog.is_empty()).then_some(AskedOf {
+        at,
+        text,
+        dialog,
+        short: false,
+    })
+}
+
+/// `text` whole up to [`MAX_ASKED`], else its end: from the question on, where that would cut it.
+fn around_question(text: &str) -> String {
+    if text.len() <= MAX_ASKED {
+        return text.to_owned();
+    }
+    // A question longer than that by itself keeps its end.
+    let asks = stall::question_of(text).and_then(|q| {
+        Some(
+            text.rfind(&q)?
+                .max((text.rfind(&q)? + q.len()).saturating_sub(MAX_ASKED)),
+        )
+    });
+    let end = text.len() - MAX_ASKED;
+    let mut from = asks.map_or(end, |q| q.min(end));
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    format!("…{}", cut_bytes(&text[from..], MAX_ASKED))
+}
+
+fn cut_bytes(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// The answers the open dialog offers, when it asks one thing and takes one of them.
 fn dialog_answers(peek: &Peek, stall: StallKind) -> Vec<String> {
     match dialog(peek, stall) {
@@ -1890,6 +2015,14 @@ struct Recorder<'a> {
     /// The fingerprint of all it said ([`stall::fingerprint`]): nothing is sent once that changed,
     /// though the question is the same.
     exact: String,
+    /// Where the session stands ([`stall::place`]).
+    place: String,
+    /// It is a question in the session's text, with no dialog open that asks it.
+    in_text: bool,
+    /// The question in its text that waits beside a dialog about something else.
+    beside: Option<String>,
+    /// What it asked, as the owner reads it.
+    asked: Option<AskedOf>,
     /// The session's own question, for the keyword screen.
     own: Option<String>,
     /// The same as the owner reads it ([`shown_question`]).
@@ -2519,7 +2652,7 @@ impl Recorder<'_> {
         }
         self.a.changed();
         self.state.bump();
-        push_held(self.state, self.a, &s);
+        push_once(self.state, self.a, &s, &self.fp).await;
         Some(End::Settled)
     }
 
@@ -2720,29 +2853,178 @@ impl Recorder<'_> {
         self.close_where(|_| true).await;
     }
 
-    /// Close the session's open items made for another stall than the one with these fingerprints,
+    /// Close the session's open items about another stall than those with the fingerprints `here`,
     /// but for `kept`, whose answer this may be: the session moved on from them (an owner who
     /// answered through a view had it compared first).
-    async fn moved_on_from(&self, fp: &str, exact: &str, kept: Option<i64>) {
-        let here = [fp.to_string(), exact.to_string()];
+    async fn moved_on_from(&self, here: Vec<String>, kept: Option<i64>) {
         self.close_where(move |i| !here.contains(&i.fingerprint) && Some(i.id) != kept)
             .await;
     }
 
-    /// [`Recorder::sweep`], but for a question in the text of a session that goes on, while the
-    /// owner has not written there: one it asked in what is read of it, or before all of that.
+    /// The open item with the fingerprint `fp`, read before, is still where the session stands:
+    /// `place` now. A dialog that has come to ask it is `asked`.
+    async fn stands_here(
+        &self,
+        fp: &str,
+        stall: StallKind,
+        place: &str,
+        in_text: bool,
+        asked: Option<AskedOf>,
+    ) {
+        let (sid, fp, place) = (
+            self.job.sid().to_string(),
+            fp.to_string(),
+            place.to_string(),
+        );
+        let asked = asked.filter(|a| !a.dialog.is_empty());
+        let dialog = asked.clone();
+        let news = db(self.a, move |st| {
+            let open = st.open_items_for_session(&sid)?.into_iter();
+            let mut same = open.filter(|i| about_a_stall(i.kind) && i.fingerprint == fp);
+            let Some(item) = same.next().filter(|i| i.place.is_some()) else {
+                return Ok(None);
+            };
+            let news = st.set_place(item.id, stall, &place, in_text, dialog.as_ref())?;
+            Ok(news.then_some(item))
+        })
+        .await;
+        let Ok(Some(item)) = news else { return };
+        if let (false, Some(asked), Some(mut t)) =
+            (item.text_stored, asked, self.a.item_text(item.id))
+        {
+            t.asked = Some(asked);
+            self.a.keep_text(item.id, t);
+        }
+        self.a.changed();
+        self.state.bump();
+    }
+
+    /// The session stopped on other words than its listed question: the judge is asked, once per
+    /// ending and [`MAX_STANDS`] times at most, whether that still waits for the owner. Unless it
+    /// says so, the item closes. `None`: nothing is listed from before (any more), and what the
+    /// session stands on now is looked at as ever.
+    async fn still_waits(
+        &self,
+        peek: &Peek,
+        wrote_since: &(dyn Fn(u64) -> bool + Sync),
+    ) -> Option<End> {
+        let s = &self.job.session;
+        if !self.job.level.judges() {
+            return None;
+        }
+        let item = self.in_text().await.into_iter().find(|i| {
+            if wrote_since(i.created_at) {
+                return false;
+            }
+            match stall::asked_there(s, peek, &i.fingerprint) {
+                Some((_, newest)) => newest,
+                None => peek.said.len() >= MAX_SAID,
+            }
+        })?;
+        let fp = item.fingerprint.clone();
+        let kind = StallKind::Question;
+        let place = stall::place(s, peek, kind);
+        if stall::fingerprint_for(s, peek, kind) == fp {
+            // Asleep on the very words that ask.
+            self.stands_here(&fp, kind, &place, true, None).await;
+            return Some(End::Settled);
+        }
+        let ending = stall::fingerprint(s, peek);
+        let (stood, failed) = (
+            format!("stands:{fp}:{ending}"),
+            format!("unsettled:{fp}:{ending}"),
+        );
+        let times = |n: u32| format!("stands:{fp}#{n}");
+        let marks = [stood.clone(), times(MAX_STANDS), failed.clone()];
+        let known = db(self.a, move |st| {
+            Ok([
+                st.seen(&marks[0])?,
+                st.seen(&marks[1])?,
+                st.seen(&marks[2])?,
+            ])
+        });
+        let failed_before = match known.await {
+            Ok([false, false, failed]) => failed,
+            Ok(_) => {
+                self.stands_here(&fp, kind, &place, true, None).await;
+                return Some(End::Settled);
+            }
+            Err(_) => return Some(End::Retry(RETRY)),
+        };
+        let asked = stall::asked_there(s, peek, &fp).and_then(|(a, _)| stall::question_of(a.text));
+        let question = asked.or_else(|| self.a.with_text(item.clone()).question);
+        let read = judge(
+            self.state,
+            self.a,
+            self.job,
+            StallKind::Question,
+            question.or_else(|| Some("the question it asked before".into())),
+        )
+        .await;
+        let stands = match read {
+            Ok((v, ..)) => {
+                let named = v.owner_question.as_deref().unwrap_or_default();
+                v.verdict != Verdict::Leave && !named.trim().is_empty()
+            }
+            Err(Fail::Offline) => return Some(End::Retry(RETRY)),
+            Err(Fail::Paused(_)) => return Some(End::Unpaid),
+            Err(Fail::Why(why)) => {
+                tracing::info!(session = self.job.sid(), ?why, "assistant: not settled");
+                if !failed_before && why != UnreadWhy::Agent {
+                    let marked = db(self.a, move |st| st.mark_seen(&failed, now_ms())).await;
+                    return Some(match marked {
+                        Ok(()) => End::Reread(REREAD),
+                        Err(_) => End::Settled,
+                    });
+                }
+                false
+            }
+        };
+        tracing::info!(
+            session = self.job.sid(),
+            item = item.id,
+            stands,
+            "assistant: looked again"
+        );
+        if !stands {
+            let id = item.id;
+            self.close_where(move |i| i.id == id).await;
+            return None;
+        }
+        let counts: Vec<String> = (1..=MAX_STANDS).map(times).collect();
+        let marked = db(self.a, move |st| {
+            let now = now_ms();
+            st.mark_seen(&stood, now)?;
+            for c in counts {
+                if !st.seen(&c)? {
+                    return st.mark_seen(&c, now);
+                }
+            }
+            Ok(())
+        });
+        if marked.await.is_err() {
+            return Some(End::Retry(RETRY));
+        }
+        // An answer goes to where it stands now.
+        self.stands_here(&fp, kind, &place, true, None).await;
+        Some(End::Settled)
+    }
+
+    /// [`Recorder::sweep`], but for a question in the text of a session at work, while the owner has
+    /// not written there and it has asked nothing newer: one in what is read of it, or before all
+    /// of that.
     async fn sweep_but_open(&self, peek: &Peek, wrote_since: &(dyn Fn(u64) -> bool + Sync)) {
         let s = &self.job.session;
-        if !stall::goes_on(s) {
+        if s.info.state != SessionState::Working {
             return self.sweep().await;
         }
         let kept: Vec<i64> = self
             .in_text()
             .await
             .into_iter()
-            .filter(|i| {
-                stall::asked_at_place(s, peek, &i.fingerprint).is_some()
-                    || (peek.said.len() >= MAX_SAID && !wrote_since(i.created_at))
+            .filter(|i| match stall::asked_there(s, peek, &i.fingerprint) {
+                Some((_, newest)) => newest,
+                None => peek.said.len() >= MAX_SAID && !wrote_since(i.created_at),
             })
             .map(|i| i.id)
             .collect();
@@ -2753,11 +3035,9 @@ impl Recorder<'_> {
     /// fingerprint `fp`.
     async fn newer_question(&self, peek: &Peek, fp: &str) -> bool {
         let s = &self.job.session;
-        let place = |print: &str| stall::asked_at_place(s, peek, print);
-        let buried = place(fp);
+        let when = |print: &str| stall::asked_there(s, peek, print).is_some_and(|(_, n)| n);
         let open = self.in_text().await;
-        open.iter()
-            .any(|i| i.fingerprint != fp && place(&i.fingerprint) > buried)
+        !open.iter().any(|i| i.fingerprint == fp) && open.iter().any(|i| when(&i.fingerprint))
     }
 
     /// The session's open items about a question in its text.
@@ -2883,7 +3163,9 @@ impl Recorder<'_> {
             unread: d.unread,
             looks: self.looks.clone(),
             question_at: self.question_at,
-            in_text: self.stall == StallKind::BuriedAsk || self.fp != self.exact,
+            in_text: self.in_text,
+            place: Some(self.place.clone()),
+            asked: self.asked.clone(),
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -2896,6 +3178,7 @@ impl Recorder<'_> {
             decision_key: item.decision_key.clone(),
             brief: item.brief.clone(),
             looks: item.looks.clone(),
+            asked: item.asked.clone(),
             created_at: now,
         });
         let (label, line) = activity_of(&item);
@@ -2907,13 +3190,24 @@ impl Recorder<'_> {
         let replied = self.a.owner_replied_at(self.job.sid());
         let (wrote, askable) = (self.wrote.max(replied), self.askable);
         let exact = self.exact.clone();
+        let beside = self.beside.clone();
         let stored = db(self.a, move |st| {
             // The session's newest stall replaces what was held, or would have been said, for
             // an earlier one: one item per session stands for where it is now.
             let mut item = item;
             let mut closed = Vec::new();
+            let mut before = None;
             for old in st.open_items_for_session(&item.session_id)? {
-                if about_a_stall(old.kind) {
+                // But for a question that waits beside a dialog about something else.
+                if about_a_stall(old.kind) && beside.as_ref() != Some(&old.fingerprint) {
+                    if old.fingerprint == item.fingerprint {
+                        // What was asked stays as it was, but for a dialog that asks it since.
+                        let since = item.asked.as_ref().is_some_and(|a| !a.dialog.is_empty());
+                        if !since && old.asked.is_some() {
+                            item.asked.clone_from(&old.asked);
+                        }
+                        before = (!since).then_some(old.id);
+                    }
                     // The same stall, read again: the owner has waited since it was first seen.
                     if about_a_stall(item.kind) && old.fingerprint == item.fingerprint {
                         item.created_at = item.created_at.min(old.created_at);
@@ -2940,12 +3234,23 @@ impl Recorder<'_> {
                 by_owner: false,
                 text_stored: store_text,
             })?;
-            Ok((id, item.ask))
+            let waits = item
+                .ask
+                .as_ref()
+                .is_some_and(|a| a.state == AskState::Waiting);
+            let mark = push_mark(&item.fingerprint);
+            let tells = pushes && !waits && !st.seen(&mark)?;
+            if tells {
+                st.mark_seen(&mark, now)?;
+            }
+            Ok((id, item.ask, tells, before))
         })
         .await;
         match stored {
-            Ok((id, ask)) => {
-                if let Some(text) = text {
+            Ok((id, ask, tells, before)) => {
+                if let Some(mut text) = text {
+                    let kept = before.and_then(|b| self.a.item_text(b)?.asked);
+                    text.asked = kept.or(text.asked);
                     self.a.keep_text(id, text);
                 }
                 tracing::info!(
@@ -2963,8 +3268,8 @@ impl Recorder<'_> {
                 // Held again after a raise, the claim says whether this stall had its needs-input
                 // push already (the push path notes every one it sends).
                 // One whose session was asked pushes when that has answered.
-                let waits = ask.as_ref().is_some_and(|a| a.state == AskState::Waiting);
-                if pushes && !waits {
+                // And one per question, also when this item takes the place of one that was not read.
+                if tells {
                     push_held(self.state, self.a, &self.job.session);
                 }
                 let asked = ask.and_then(|a| a.at);
@@ -3890,6 +4195,7 @@ mod tests {
                 .map(|l| pooltime_plugin::QuestionOption {
                     label: (*l).into(),
                     description: None,
+                    preview: None,
                 })
                 .collect(),
         }
@@ -3911,6 +4217,7 @@ mod tests {
         let mut peek = the_peek(&["Here it is."]);
         peek.question = Some(pooltime_plugin::OpenQuestion {
             tool_use_id: "t".into(),
+            at: None,
             questions,
         });
         let _f = fake(&state, "m1", move |c| match c {
@@ -8355,7 +8662,7 @@ mod tests {
 
     #[tokio::test]
     async fn nothing_goes_into_a_finished_session_whose_words_the_judge_finds_no_question_in() {
-        let last: &[&str] = &["Merged. Let me know how it goes."];
+        let last: &[&str] = &["Merged. Let me know what your phone shows."];
         let ends = [(done("s1", "o/shop"), last)];
         let owes = |q: Option<&str>| JudgeVerdict {
             missing: vec![Missing::Tested],
@@ -8946,6 +9253,8 @@ mod tests {
             question_at: None,
             in_text: false,
             unread: None,
+            place: None,
+            asked: None,
         }
     }
 
@@ -9992,6 +10301,407 @@ mod tests {
         fcm.wait_for(1).await;
         tokio::time::sleep(Duration::from_millis(1800)).await;
         assert_eq!(fcm.events(), [ev("needs_input", "s-auto")], "once");
+    }
+
+    /// A session's transcript as its machine reads it, a minute to a row.
+    #[derive(Default)]
+    struct Told {
+        rows: Vec<serde_json::Value>,
+    }
+
+    impl Told {
+        fn row(&mut self, kind: &str, content: serde_json::Value) -> &mut Self {
+            let n = self.rows.len();
+            let mut row = serde_json::json!({
+                "type": kind, "uuid": format!("u{n}"),
+                "timestamp": format!("2026-12-01T10:{n:02}:00Z"),
+                "message": {"role": kind, "content": content},
+            });
+            if kind == "human" {
+                row["type"] = "user".into();
+                row["origin"] = serde_json::json!({"kind": "human"});
+            }
+            self.rows.push(row);
+            self
+        }
+
+        fn says(&mut self, text: &str) -> &mut Self {
+            self.row(
+                "assistant",
+                serde_json::json!([{"type": "text", "text": text}]),
+            )
+        }
+
+        fn dialog(&mut self, question: &str) -> &mut Self {
+            let options = [("A", "Two columns"), ("B", "One")].map(
+                |(l, d)| serde_json::json!({"label": l, "description": d, "preview": "[ ][ ]"}),
+            );
+            let input = serde_json::json!({"questions": [
+                {"question": question, "header": "Pick", "multiSelect": false, "options": options}]});
+            let ask = serde_json::json!([
+                {"type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": input}]);
+            self.row("assistant", ask)
+        }
+
+        fn picks(&mut self) -> &mut Self {
+            let text = "The user answered: \"A\"";
+            let done = serde_json::json!([
+                {"type": "tool_result", "tool_use_id": "q", "content": text}]);
+            self.row("user", done)
+        }
+
+        fn peek(&self) -> Peek {
+            let text: Vec<String> = self.rows.iter().map(|r| r.to_string()).collect();
+            Peek {
+                transcript: true,
+                ..crate::fleet::claude::peek::parse(&text.join("\n"), 12)
+            }
+        }
+    }
+
+    /// One session at `safe` with a phone that is told, whatever was sent a moment ago.
+    struct Story {
+        state: Arc<FleetState>,
+        sup: Supervisor,
+        fcm: FakeFcm,
+        fake: Fake,
+        told: Told,
+        peek: Arc<Mutex<Peek>>,
+        judge: Arc<Mutex<CommandResult>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Story {
+        async fn new() -> Story {
+            let (dir, fcm) = (tempfile::tempdir().unwrap(), fake_fcm().await);
+            let cfg = AssistantCfg {
+                buried_scan_every: Duration::ZERO,
+                ..on()
+            };
+            let (state, sup) = pushing_fleet_with(dir.path(), &fcm, cfg, &[SAFE], |s| {
+                s.push.min_interval = Duration::ZERO;
+            })
+            .await;
+            let peek: Arc<Mutex<Peek>> = Arc::default();
+            let judge = Arc::new(Mutex::new(judged(hold_it())));
+            let (p, j) = (peek.clone(), judge.clone());
+            let fake = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => CommandResult {
+                    ok: true,
+                    peek: Some(p.lock().unwrap().clone()),
+                    ..CommandResult::default()
+                },
+                Command::Judge { .. } => j.lock().unwrap().clone(),
+                _ => ok(),
+            });
+            Story {
+                state,
+                sup,
+                fcm,
+                fake,
+                told: Told::default(),
+                peek,
+                judge,
+                _dir: dir,
+            }
+        }
+
+        /// The judge finds that a question listed from before is settled.
+        fn settled(&mut self) {
+            *self.judge.lock().unwrap() = judged(JudgeVerdict {
+                owner_question: None,
+                ..verdict(Verdict::Leave, Confidence::High, None)
+            });
+        }
+
+        async fn goes(&mut self, state: SessionState, needs: Option<&str>) {
+            self.is(session("s-safe", "default", "o/shop", state, needs))
+                .await;
+        }
+
+        async fn is(&mut self, s: SessionInfo) {
+            *self.peek.lock().unwrap() = self.told.peek();
+            report_default(&self.state, vec![s]);
+            for _ in 0..4 {
+                run(&mut self.sup, &self.state).await;
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        }
+
+        async fn pushes(&self) -> usize {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let sent = self.fcm.events();
+            sent.iter().filter(|e| e.0 != "finished").count()
+        }
+
+        /// The one open item, the runs and the pushes there were.
+        async fn at(&self) -> (Option<Item>, usize, usize) {
+            let mut items = open(&self.state);
+            assert!(items.len() < 2, "{items:?}");
+            (items.pop(), self.fake.judges().len(), self.pushes().await)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_closing_words_about_something_else_are_another_question() {
+        let mut t = Story::new().await;
+        t.told
+            .says("PR #12 (cart) is up.\n\nCan I merge it for you?");
+        t.goes(SessionState::Done, None).await;
+        let (first, runs, pushes) = t.at().await;
+        let first = first.unwrap();
+        assert_eq!((runs, pushes), (1, 1));
+        t.goes(SessionState::Working, None).await;
+        t.told
+            .says("Dropped #12. PR #13 (drops the old table) is up.\n\nCan I merge it for you?");
+        t.goes(SessionState::Done, None).await;
+        let (item, runs, pushes) = t.at().await;
+        let item = item.unwrap();
+        assert_ne!(item.id, first.id);
+        assert!(item.asked.unwrap().text.contains("#13"));
+        assert_eq!((runs, pushes), (2, 2));
+    }
+
+    /// What was asked is kept where the other text is: in memory only for a profile that keeps none.
+    #[tokio::test]
+    async fn what_was_asked_and_its_links_are_kept_as_the_other_text_is() {
+        for keeps in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = work_raised(Level::Shadow);
+            cfg.profiles.get_mut("claude-work").unwrap().store_text = Some(keeps);
+            let state = fleet_in(d.path(), cfg);
+            level(&state, "claude-work", "o/shop", Level::Shadow, Care::Normal);
+            let ends = SessionInfo {
+                profile: Some("claude-work".into()),
+                ..done("s1", "o/shop")
+            };
+            report(
+                &state,
+                "m1",
+                ALL,
+                vec![profile("claude-work", false)],
+                vec![ends],
+            );
+            let said: &[&str] = &["See [the cart](/w/cart.png). Is it good to merge?"];
+            let _f = fake(&state, "m1", answers(said, judged(hold_it())));
+            let mut sup = Supervisor::new(a(&state).clone());
+            run(&mut sup, &state).await;
+            let stored = open(&state).remove(0);
+            let kept = stored.asked.is_some() && !stored.looks.is_empty();
+            assert_eq!(kept, keeps, "{stored:?}");
+            assert_eq!(stored.looks.is_empty(), !keeps);
+            let whole = a(&state).with_text(stored);
+            assert_eq!(whole.asked.unwrap().text, said[0]);
+            assert_eq!(whole.looks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_very_long_message_keeps_its_question() {
+        let (x, q) = ("é".repeat(6000), "Which layout do you want?");
+        assert_eq!(around_question(q), q);
+        for text in [
+            format!("{x} {q}"),
+            format!("{x} {q} {x}"),
+            format!("{q} {x}"),
+        ] {
+            let kept = around_question(&text);
+            assert!(
+                kept.contains(q) && kept.len() < MAX_ASKED + 8,
+                "{}",
+                kept.len()
+            );
+        }
+        let asked = AskedOf {
+            text: "x".into(),
+            dialog: vec![pooltime_plugin::Question {
+                question: q.into(),
+                options: vec![pooltime_plugin::QuestionOption {
+                    label: "A".into(),
+                    description: Some("d".into()),
+                    preview: Some("p".into()),
+                }],
+                ..Default::default()
+            }],
+            ..AskedOf::default()
+        };
+        let short = asked.shortened();
+        assert!(short.short && short.text.is_empty());
+        let o = &short.dialog[0].options[0];
+        assert_eq!(
+            (o.label.as_str(), &o.description, &o.preview),
+            ("A", &None, &None)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dialogs_answer_settles_the_question_its_text_asked_too() {
+        for text_first in [false, true] {
+            let mut t = Story::new().await;
+            t.told
+                .says("Two layouts are drawn. Which layout do you want?");
+            if text_first {
+                t.goes(SessionState::Working, None).await;
+            }
+            t.told.dialog("Which layout do you want?");
+            let needs = "answer: Which layout do you want? (A / B)";
+            t.goes(SessionState::Blocked, Some(needs)).await;
+            let (item, runs, pushes) = t.at().await;
+            let asked = item.unwrap().asked.unwrap();
+            assert_eq!((runs, pushes), (1, 1), "{text_first}");
+            assert_eq!(
+                asked.text,
+                "Two layouts are drawn. Which layout do you want?"
+            );
+            assert_eq!(
+                asked.dialog[0].options[0].preview.as_deref(),
+                Some("[ ][ ]")
+            );
+            t.settled();
+            t.told.picks();
+            t.goes(SessionState::Working, None).await;
+            t.told.says("Layout A it is. Building.");
+            t.goes(SessionState::Working, None).await;
+            assert_eq!(t.at().await, (None, 1, 1), "{text_first}");
+            t.told.says("Built with layout A and merged.");
+            t.is(with_activity(
+                done("s-safe", "o/shop"),
+                ActivityKind::Scheduled,
+            ))
+            .await;
+            assert_eq!(t.at().await, (None, 1, 1), "{text_first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_about_something_else_loses_no_question_in_the_text() {
+        let mut t = Story::new().await;
+        t.told.says("Two are drawn. Which layout do you want?");
+        t.goes(SessionState::Working, None).await;
+        let id = open(&t.state)[0].id;
+        t.told.dialog("Which region should I deploy to?");
+        let needs = "answer: Which region should I deploy to? (A / B)";
+        t.goes(SessionState::Blocked, Some(needs)).await;
+        let open_now = open(&t.state);
+        assert_eq!(open_now.len(), 2, "{open_now:?}");
+        t.told.picks();
+        t.told.says("Deploying there.");
+        t.goes(SessionState::Working, None).await;
+        let (item, runs, _) = t.at().await;
+        assert_eq!((item.unwrap().id, runs), (id, 2));
+    }
+
+    #[tokio::test]
+    async fn a_question_the_session_settled_itself_closes_when_it_stops() {
+        let scheduled = || with_activity(done("s-safe", "o/shop"), ActivityKind::Scheduled);
+        for ends in [scheduled(), done("s-safe", "o/shop")] {
+            let mut t = Story::new().await;
+            t.told.says("Which layout do you want?");
+            t.goes(SessionState::Working, None).await;
+            t.told
+                .says("No answer yet, so I decided on layout A myself.");
+            t.goes(SessionState::Working, None).await;
+            let (item, runs, pushes) = t.at().await;
+            assert!(item.is_some());
+            assert_eq!((runs, pushes), (1, 1));
+            t.settled();
+            t.told
+                .says("All is built with A, merged and released. Next check in an hour.");
+            t.is(ends.clone()).await;
+            let (item, runs, pushes) = t.at().await;
+            assert!(item.is_none(), "{item:?}");
+            assert_eq!(pushes, 1);
+            let earlier = t.fake.judges().into_iter().find_map(|c| match c {
+                Command::Judge { earlier, .. } => earlier,
+                _ => None,
+            });
+            assert_eq!(earlier.as_deref(), Some("Which layout do you want?"));
+            t.goes(SessionState::Working, None).await;
+            t.told.says("Checked: fine.");
+            t.is(ends.clone()).await;
+            let after = t.at().await;
+            assert_eq!((after.0, after.2), (None, 1));
+            if ends.activity.is_some() {
+                assert_eq!((runs, after.1), (2, 2));
+            }
+        }
+    }
+
+    /// The judge says it still stands: one item, no push, and not asked at every wake for ever.
+    #[tokio::test]
+    async fn a_question_that_still_stands_stays_and_takes_an_answer_where_it_is() {
+        let scheduled = || with_activity(done("s-safe", "o/shop"), ActivityKind::Scheduled);
+        let mut t = Story::new().await;
+        t.told.says("Which layout do you want?");
+        t.goes(SessionState::Working, None).await;
+        let id = open(&t.state)[0].id;
+        for n in 0..6 {
+            t.told.says(&format!("Check {n}: fine."));
+            t.is(scheduled()).await;
+            let i = open(&t.state).remove(0);
+            let (s, p) = (fleet_session(&t.state, "s-safe"), t.told.peek());
+            let answers = stall::still_at(&s, &p, i.stall, &i.fingerprint, i.place.as_deref());
+            assert!(answers, "{n}: where it was found to stand");
+            t.goes(SessionState::Working, None).await;
+        }
+        let (item, runs, pushes) = t.at().await;
+        assert_eq!((item.unwrap().id, runs, pushes), (id, 1 + 3, 1));
+        // The owner writes there.
+        t.told
+            .row("human", serde_json::json!([{"type": "text", "text": "A"}]));
+        t.told.says("Good, A.");
+        t.goes(SessionState::Working, None).await;
+        assert!(t.at().await.0.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_question_is_pushed_once_whatever_kept_it_from_being_read() {
+        for why in ["failed", "budget", "no_machine"] {
+            let mut t = Story::new().await;
+            t.told.says("Which region?");
+            let policy = {
+                let s = fleet_session(&t.state, "s-safe");
+                a(&t.state).policy_for(&s, &t.state.snapshot())
+            };
+            let today = OffsetDateTime::now_utc();
+            if why == "failed" {
+                *t.judge.lock().unwrap() = CommandResult::default();
+                // Reads that fail end after two: the second is the good one.
+                *t.peek.lock().unwrap() = t.told.peek();
+                let s = blocked("s-safe", "default", "o/shop", "Which region?");
+                report_default(&t.state, vec![s]);
+                run(&mut t.sup, &t.state).await;
+            } else {
+                for _ in 0..500 {
+                    let mut b = a(&t.state).budgets().lock().await;
+                    b.for_profile(&policy).ran(today);
+                }
+                t.goes(SessionState::Blocked, Some("Which region?")).await;
+            }
+            let (item, _, pushes) = t.at().await;
+            let item = item.unwrap();
+            assert!(item.unread.is_some());
+            assert_eq!(pushes, 1, "{why}");
+            if why == "no_machine" {
+                let unread = Unread {
+                    why: UnreadWhy::NoMachine,
+                    ..item.unread.unwrap()
+                };
+                let st = a(&t.state).store();
+                assert!(st.set_unread(item.id, &unread, "offline").unwrap());
+            }
+            *t.judge.lock().unwrap() = judged(hold_it());
+            a(&t.state)
+                .budgets()
+                .lock()
+                .await
+                .for_profile(&policy)
+                .refund(today);
+            t.goes(SessionState::Blocked, Some("Which region?")).await;
+            let (item, _, pushes) = t.at().await;
+            assert_eq!(item.unwrap().unread, None, "{why}");
+            assert_eq!(pushes, 1, "{why}");
+        }
     }
 
     /// The machine goes offline while its session's push is held back, then returns with the

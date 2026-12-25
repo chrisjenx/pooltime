@@ -177,6 +177,39 @@ pub struct Unread {
     pub failures: u32,
 }
 
+/// What an item's session asked, as it was when the item was filed: taken by code from its
+/// messages and its dialog, and kept while the question is the item's.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskedOf {
+    /// When the message was written, or the dialog opened (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// The message that asks, as markdown; before a dialog, what the session wrote just before it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// The questions of the dialog, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dialog: Vec<pooltime_plugin::Question>,
+    /// A list has only the short parts: the text, descriptions and previews are on the item's own
+    /// route.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
+}
+
+impl AskedOf {
+    /// What a list of items says of it.
+    pub fn shortened(mut self) -> AskedOf {
+        self.short = !self.text.is_empty();
+        self.text.clear();
+        for o in self.dialog.iter_mut().flat_map(|q| &mut q.options) {
+            self.short |= o.description.is_some() || o.preview.is_some();
+            (o.description, o.preview) = (None, None);
+        }
+        self
+    }
+}
+
 fn is_none_yet(n: &u32) -> bool {
     *n == 0
 }
@@ -255,6 +288,13 @@ pub struct Item {
     /// until the owner writes or it asks another.
     #[serde(skip)]
     pub in_text: bool,
+    /// Where its session stood when it was last looked at ([`super::stall::place`]): words of the
+    /// owner's answer it only there. `None`: `fingerprint` says it (older rows).
+    #[serde(skip)]
+    pub place: Option<String>,
+    /// What was asked. Text, kept as the other text is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<AskedOf>,
 }
 
 impl Item {
@@ -460,7 +500,7 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask, looks, question_at, in_text, unread";
+    judged_at, ask, looks, question_at, in_text, unread, place, asked";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
@@ -568,6 +608,10 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
         in_text: row.get(35)?,
         unread: row
             .get::<_, Option<String>>(36)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        place: row.get(37)?,
+        asked: row
+            .get::<_, Option<String>>(38)?
             .and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
@@ -751,6 +795,8 @@ impl AssistantStore {
             ("question_at", "INTEGER"),
             ("in_text", "INTEGER NOT NULL DEFAULT 0"),
             ("unread", "TEXT"),
+            ("place", "TEXT"),
+            ("asked", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -845,7 +891,7 @@ impl AssistantStore {
         conn.execute(
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -892,6 +938,12 @@ impl AssistantStore {
                 item.in_text,
                 item.unread
                     .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                item.place,
+                item.asked
+                    .as_ref()
+                    .filter(|_| keep)
                     .map(serde_json::to_string)
                     .transpose()?,
             ],
@@ -1128,6 +1180,34 @@ impl AssistantStore {
                 item_from_row,
             )
             .optional()?)
+    }
+
+    /// The open item `id` is still what its session stands on, now with this stall and from this
+    /// place; `dialog`: a dialog asks it too, as this has it. Returns whether that is news.
+    pub fn set_place(
+        &self,
+        id: i64,
+        stall: StallKind,
+        place: &str,
+        in_text: bool,
+        dialog: Option<&AskedOf>,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn();
+        let mut n = conn.execute(
+            "UPDATE assistant_items SET stall = ?2, place = ?3, in_text = ?4 \
+             WHERE id = ?1 AND resolution IS NULL \
+             AND (stall != ?2 OR place IS NOT ?3 OR in_text != ?4)",
+            params![id, enc(&stall)?, place, in_text],
+        )?;
+        if let Some(asked) = dialog {
+            let asked = serde_json::to_string(asked)?;
+            n += conn.execute(
+                "UPDATE assistant_items SET asked = ?2 \
+                 WHERE id = ?1 AND resolution IS NULL AND text_stored = 1 AND asked IS NOT ?2",
+                params![id, asked],
+            )?;
+        }
+        Ok(n > 0)
     }
 
     /// The open item `id` is not read, now for this reason. Returns whether that is news.
@@ -2120,6 +2200,8 @@ pub(crate) mod tests {
             question_at: None,
             in_text: false,
             unread: None,
+            place: None,
+            asked: None,
         }
     }
 

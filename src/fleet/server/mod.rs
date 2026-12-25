@@ -1999,6 +1999,7 @@ mod tests {
             model: None,
             timeout_secs: None,
             examples: Vec::new(),
+            earlier: None,
         };
         let (r, _) = tokio::join!(
             state.call("m1", judge, Duration::from_secs(5)),

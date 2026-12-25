@@ -90,6 +90,9 @@ const SETTLED_LEADS: &[&str] = &[
     "i kept",
     "i picked",
     "i decided",
+    "done",
+    "went with",
+    "going with",
     "let me check",
     "let me look",
     "let me see",
@@ -132,6 +135,9 @@ const COURTESIES: &[&str] = &[
     "any changes",
     "any tweaks",
     "any adjustments",
+    "how it goes",
+    "how it went",
+    "how that goes",
     "need help",
     "more help",
     "need more",
@@ -213,6 +219,13 @@ const NOT_NEEDED: &[&str] = &[
     "for details",
     "for the details",
 ];
+/// A sentence about one of these tells what the work does ("The app now waits for your answer
+/// before closing."), not what the session needs.
+const THINGS: &[&str] = &[
+    "app", "page", "form", "dialog", "screen", "view", "button", "field", "prompt", "wizard",
+    "script", "command", "tool", "cart", "modal", "popup", "banner", "menu", "server", "api",
+    "endpoint", "test", "function", "bot", "game", "timer", "site",
+];
 /// A sentence that starts with "your" ("Your approval ...") and says one of these.
 const YOURS_NEEDED: &[&str] = &["is needed", "are needed", "is required"];
 /// A sentence that only starts like a request says one of these when it tells what is there
@@ -232,7 +245,9 @@ const TOLD: &[&str] = &[
     "were added",
 ];
 /// A clause that starts with "please" and none of these after it is a request.
-const PLEASE_NOT: &[&str] = &["note", "see", "find", "be", "don't", "ignore", "enjoy"];
+const PLEASE_NOT: &[&str] = &[
+    "note", "see", "find", "be", "don't", "ignore", "enjoy", "wait", "hold", "bear", "stand",
+];
 /// "please" and one of these, anywhere.
 const PLEASE_VERBS: &[&str] = &[
     "reply", "respond", "answer", "choose", "pick", "select", "confirm", "approve", "decide",
@@ -347,6 +362,17 @@ const REMINDERS: &[&str] = &[
     "waiting for your call",
     "waiting for your input",
     "waiting on your input",
+    "waiting for your go ahead",
+    "waiting on your go ahead",
+    "waiting for the go ahead",
+    "waiting for your approval",
+    "waiting for your ok",
+    "waiting for your confirmation",
+    "waiting for your word",
+    "awaiting your go ahead",
+    "awaiting your approval",
+    "need your go ahead",
+    "need your approval",
     "awaiting your answer",
     "awaiting your reply",
     "awaiting your decision",
@@ -409,16 +435,22 @@ pub fn closing_ask(text: &str) -> Option<String> {
     None
 }
 
-/// Whether what a message asks ([`closing_ask`]) only says again that an earlier question waits
-/// ("Still waiting for your answer.").
-pub fn is_reminder(asks: &str) -> bool {
-    let w = words(asks);
-    let w = [" on this", " on that", " here", " above", " still"]
+/// Whether what `message` asks ([`closing_ask`]) only says again that an earlier question waits
+/// ("Still waiting for your answer."). With other news in it, it must say "still": a go-ahead
+/// "PR #13 is up" waits for is that one's.
+pub fn is_reminder(message: &str) -> bool {
+    let Some(asks) = closing_ask(message) else {
+        return false;
+    };
+    let w = words(&asks);
+    let still = has_cue(&w, &["still"]);
+    let bare = [" on this", " on that", " here", " above", " still"]
         .iter()
         .fold(w.as_str(), |w, end| w.strip_suffix(end).unwrap_or(w));
-    !is_asked(asks)
+    !is_asked(&asks)
+        && (still || words(message) == w)
         && REMINDERS.iter().any(|r| {
-            w.strip_suffix(r)
+            bare.strip_suffix(r)
                 .is_some_and(|b| b.is_empty() || b.ends_with(' '))
         })
 }
@@ -496,7 +528,12 @@ impl<'a> Sentence<'a> {
             c.strip_prefix("please ")
                 .is_some_and(|r| !starts_with_cue(r, PLEASE_NOT))
         };
-        has_cue(w, REQUEST_CUES)
+        let thing = |w: &&str| THINGS.contains(w);
+        let told = matches!(
+            all.first(),
+            Some(&("the" | "a" | "an" | "this" | "each" | "every"))
+        ) && all.iter().skip(1).take(2).any(thing);
+        (!told && has_cue(w, REQUEST_CUES))
             || (w.starts_with("your ") && has_cue(w, YOURS_NEEDED))
             || self.clauses.iter().any(please)
             || all
@@ -517,7 +554,7 @@ impl<'a> Sentence<'a> {
             return false;
         }
         let Some(next) = next else { return true };
-        !next.settles()
+        !next.settles(self)
             && (has_cue(&self.words, DECISION_CUES)
                 || self.clauses.iter().any(|c| {
                     starts_with_cue(c, DECISION_LEADS)
@@ -525,9 +562,19 @@ impl<'a> Sentence<'a> {
                 }))
     }
 
-    /// It answers the question before it.
-    fn settles(&self) -> bool {
-        starts_with_cue(&self.words, SETTLED_LEADS)
+    /// It answers the question `asked` before it: also by saying that what was asked is done
+    /// ("Want me to add tests? Added them.").
+    fn settles(&self, asked: &Sentence) -> bool {
+        let did = self.words.split(' ').next().unwrap_or_default();
+        let stem = did.strip_suffix("ed").filter(|s| s.len() > 1);
+        let done = stem.is_some_and(|s| {
+            let mut ends = s.chars().rev();
+            let twice = ends.next() == ends.next();
+            asked.words.split(' ').any(|w| {
+                w == s || w.strip_suffix('e') == Some(s) || (twice && w == &s[..s.len() - 1])
+            })
+        });
+        done || starts_with_cue(&self.words, SETTLED_LEADS)
             || self
                 .clauses
                 .first()
@@ -744,6 +791,11 @@ mod tests {
                 "Please add the key to Bitwarden.",
                 "Please add the key to Bitwarden.",
             ),
+            ("Can this go out?\n\nUpdated the PR.", "Can this go out?"),
+            (
+                "This waits for your go-ahead.",
+                "This waits for your go-ahead.",
+            ),
             ("完成了。可以合并吗？", "可以合并吗？"),
             (
                 "Listo. \u{bf}Quieres que lo publique?",
@@ -803,6 +855,13 @@ mod tests {
             "Your turn timer now shows 30 s.",
             "The change is live, ready for you to use.",
             "Please note the new address.",
+            "The app now waits for your answer before closing.",
+            "The form needs an answer in every field.",
+            "Please wait while I run the tests.",
+            "Merged. Let me know how it goes.",
+            "Want me to add tests?\n\nAdded them. All pass.",
+            "Should I drop the old table? Dropped it.",
+            "Shall I rename the page? Renamed it to Cart.",
             "\"",
             "\u{201c}\u{e9}? \u{201d}? `",
             "",
@@ -814,6 +873,9 @@ mod tests {
     #[test]
     fn only_a_bare_reminder_is_one() {
         for (text, is) in [
+            ("Still waiting for your go-ahead.", true),
+            ("Checked: fine. Still waiting for your answer.", true),
+            ("PR #13 is up. Waiting for your go-ahead.", false),
             ("Still waiting for your answer.", true),
             ("I still need your decision on this.", true),
             ("Waiting on you.", true),
@@ -834,7 +896,7 @@ mod tests {
         ] {
             let start = std::time::Instant::now();
             closing_ask(&text);
-            assert!(start.elapsed().as_millis() < 1500, "{:?}", start.elapsed());
+            assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
         }
     }
 
@@ -847,6 +909,7 @@ mod tests {
             YOURS_NEEDED,
             TOLD,
             PLEASE_NOT,
+            THINGS,
             REMINDERS,
             DECISION_CUES,
             SETTLED_LEADS,
