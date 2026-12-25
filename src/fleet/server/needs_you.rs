@@ -245,7 +245,8 @@ impl FleetState {
 
     /// The owner dismisses the flag `session_id` shows now: the agent's, or else the shell's,
     /// which doesn't come back for that shell. With the agent's goes that of a shell behind it
-    /// that has ended: they often say the same in other words. One that still runs shows next. The
+    /// that says the same, or that has ended: they often say it in other words. Another that still
+    /// runs shows next. The
     /// session's machine may be offline. `since`: when the flag it is for began; nothing changes
     /// unless that one shows.
     pub fn dismiss_flag(&self, session_id: &str, since: Option<u64>) -> anyhow::Result<()> {
@@ -262,7 +263,12 @@ impl FleetState {
         };
         let shells = match flag.source {
             FlagSource::Shell => flag.shell_id.into_iter().collect(),
-            _ => self.registry().waiting_shells(session_id, true),
+            _ => {
+                let reg = self.registry();
+                let mut shells = reg.waiting_shells(session_id, true);
+                shells.extend(reg.shells_saying(session_id, &flag.what));
+                shells
+            }
         };
         for shell in &shells {
             if let Some(store) = store.as_ref() {
@@ -282,10 +288,17 @@ impl FleetState {
     pub(super) fn flag_told(&self, session_id: &str, what: &str) -> anyhow::Result<()> {
         let store = self.needs_you();
         let flags = self.registry().untold(session_id, what);
-        self.registry().tell_flags(session_id, &flags);
-        store
-            .as_ref()
-            .map_or(Ok(()), |s| s.tell(session_id, &flags))
+        self.tell(store.as_ref(), session_id, &flags)
+    }
+
+    fn tell(
+        &self,
+        store: Option<&NeedsYouStore>,
+        session_id: &str,
+        flags: &[String],
+    ) -> anyhow::Result<()> {
+        self.registry().tell_flags(session_id, flags);
+        store.map_or(Ok(()), |s| s.tell(session_id, flags))
     }
 
     /// `session_id` was removed: its flag goes, and what the owner dismissed of it.
@@ -325,11 +338,17 @@ impl FleetState {
             let same = |n: &NeedsYou| (&n.what, n.since) == (&o.what, o.since);
             new.as_ref().is_some_and(same)
         };
-        if old.as_ref().is_some_and(|o| !goes_on(o)) {
+        if let Some(old) = old.as_ref().filter(|o| !goes_on(o)) {
+            // In the same words it is the same wait: told of with this one, or else still to be.
+            let same = self.registry().shells_saying(session_id, &old.what);
+            if self.registry().told_of(session_id, AGENTS) {
+                self.tell(store, session_id, &same)?;
+            }
             // A shell's flag behind it often says the same in other words, but may be of another
             // wait: it is told of unless its shell ends soon too. One that has just ended may be
             // started again by the very turn that settles this flag.
-            let behind = self.registry().waiting_shells(session_id, false);
+            let mut behind = self.registry().waiting_shells(session_id, false);
+            behind.retain(|s| !same.contains(s));
             let until = std::time::Instant::now() + DELAY;
             self.registry().delay_shells(session_id, &behind, until);
             if let Some(store) = store {
@@ -607,6 +626,43 @@ mod tests {
         st.raise_flag("s1", "Add the key", false).unwrap();
         st.settle_flag("s1").unwrap();
         assert!(listed(&st).unwrap().told);
+    }
+
+    #[test]
+    fn a_shells_flag_in_the_same_words_is_the_same_wait() {
+        let d = tempfile::tempdir().unwrap();
+        for tell in [true, false] {
+            let st = open(d.path());
+            st.raise_flag("s1", "Look at b1", false).unwrap();
+            if tell {
+                st.flag_told("s1", "Look at b1").unwrap();
+            }
+            report(&st, &["b1"]);
+            st.settle_flag("s1").unwrap();
+            let f = listed(&st).unwrap();
+            assert_eq!((f.told, f.not_before), (tell, None));
+            drop(st);
+            let st = open(d.path());
+            report(&st, &["b1"]);
+            assert_eq!(listed(&st).unwrap().told, tell, "after a restart");
+            st.forget_flag("s1").unwrap();
+        }
+    }
+
+    #[test]
+    fn dismissing_a_flag_takes_only_the_shells_in_the_same_words() {
+        let d = tempfile::tempdir().unwrap();
+        for tell in [true, false] {
+            let st = open(d.path());
+            report(&st, &["b1", "b2"]);
+            st.raise_flag("s1", "Look at b1", false).unwrap();
+            if tell {
+                st.flag_told("s1", "Look at b1").unwrap();
+            }
+            st.dismiss_flag("s1", None).unwrap();
+            assert_eq!(what(&st).as_deref(), Some("Look at b2"), "{tell}");
+            st.forget_flag("s1").unwrap();
+        }
     }
 
     #[test]

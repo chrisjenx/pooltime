@@ -55,7 +55,8 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
   agent's is settled, replaced or dismissed, one that runs is listed as soon as no other covers it, and
   pushed 2 minutes later if the shell still runs then and the owner was not told of it before. So is one
   that has just ended, if it is started again: a poll's end often wakes the turn that settles the flag.
-  Only the owner's dismissal takes an ended one along.
+  Only the owner's dismissal takes an ended one along. In the same words it is the same wait: told of,
+  or dismissed, with the agent's.
 - It moves with the session and outlasts a server restart, without a second push. Which flags the owner
   was told of is kept too, so one not pushed yet goes after the restart.
 

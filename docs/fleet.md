@@ -715,7 +715,7 @@ A session shows one flag at a time: its agent's first, then a waiting shell's. A
 dismissed flag again. A shell's stays away for that shell. When the agent's is settled, replaced or dismissed,
 that of a shell running behind it shows once no other covers it. The two often say the same in other words, so it is
 pushed only if the shell runs 2 minutes later. One whose shell has just ended shows if it is started again, unless
-you dismissed the agent's: then it goes with that. An agent's flag follows a
+you dismissed the agent's: then it goes with that. So does one in the same words as the flag you dismissed. An agent's flag follows a
 session that moves. The fleet server
 keeps the agents' flags, which shells you dismissed and which flags you were told of in `fleet.db`, so a restart
 loses none of them and pushes each flag once.

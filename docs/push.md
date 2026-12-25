@@ -168,10 +168,10 @@ needs you"). The session's agent raises it, or a script of its that waits for yo
   not pushed. If the session also asks a question, that notification stays.
 - A session that already waits for you when it raises a flag pushes no second time, once you were told of
   the question.
-- An agent and its script often ask for the same thing in other words. When the agent's flag is settled,
-  replaced or dismissed, that of a script behind it is pushed only if the script runs 2 minutes later, also when it
-  had just ended and was started again, and you were not told of it before. If you dismissed the agent's, one whose
-  script had ended goes with it for good.
+- An agent and its script often ask for the same thing. In the same words it is one flag. In other words, when
+  the agent's flag is settled, replaced or dismissed, that of a script behind it is pushed only if the script
+  runs 2 minutes later, also when it had just ended and was started again, and you were not told of it before.
+  If you dismissed the agent's, one whose script had ended goes with it for good.
 - No "finished" comes from a session while its flag stands. A script's that has ended keeps none back.
 
 **News** is what an agent tells you with Claude Code's `PushNotification` tool: "The build is on the test

@@ -539,17 +539,20 @@ impl Registry {
         }
     }
 
+    /// The shells of [`Registry::waiting_shells`] that wait for `what`, in these very words.
+    pub fn shells_saying(&self, session_id: &str, what: &str) -> Vec<String> {
+        let says = |w: &&ShellWait| super::needs_you::one_line(&w.what).as_deref() == Some(what);
+        let waits = self.waits_of(session_id).filter(says);
+        waits.map(|w| w.shell_id.clone()).collect()
+    }
+
     /// The flags of `session_id` that say `what`, of which the owner was not told yet.
     pub fn untold(&self, session_id: &str, what: &str) -> Vec<String> {
-        let says = |w: &&ShellWait| super::needs_you::one_line(&w.what).as_deref() == Some(what);
         let agents = self.needs_you(session_id).filter(|f| f.what == what);
-        let shells = self.waits_of(session_id).filter(says);
-        let flags = agents.map(|_| AGENTS.to_owned());
+        let mut flags = self.shells_saying(session_id, what);
+        flags.extend(agents.map(|_| AGENTS.to_owned()));
+        flags.retain(|f| !self.told_of(session_id, f));
         flags
-            .into_iter()
-            .chain(shells.map(|w| w.shell_id.clone()))
-            .filter(|f| !self.told_of(session_id, f))
-            .collect()
     }
 
     /// `session_id` was removed: its flag and its dismissed shells go. So do the shell waits

@@ -4777,6 +4777,65 @@ mod tests {
         tokio::join!(case(false, false), case(true, false), case(false, true));
     }
 
+    /// "s0" at work, its shell `b1` waiting in the very words of the agent's flag [`PLUG`].
+    fn s0_same_words(state: &FleetState) {
+        let mut s = info("s0", SessionState::Working, "claude-work", "Work");
+        s.shell_waits = vec![crate::fleet::proto::ShellWait {
+            shell_id: "b1".into(),
+            what: PLUG.into(),
+            ..Default::default()
+        }];
+        report(state, vec![s]);
+    }
+
+    #[tokio::test]
+    async fn a_held_flag_settled_before_a_shell_s_in_the_same_words_is_pushed_and_stays() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        typing(&state);
+        state.raise_flag("s0", PLUG, false).unwrap();
+        s0_same_words(&state);
+        a_look().await;
+        state.settle_flag("s0").unwrap();
+        told(&fake, 1).await;
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone"]);
+    }
+
+    #[tokio::test]
+    async fn a_told_flag_settled_before_a_shell_s_in_the_same_words_stays_on_the_phone() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 1).await;
+        s0_same_words(&state);
+        a_look().await;
+        state.settle_flag("s0").unwrap();
+        a_tick().await;
+        may_go(&state);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone"]);
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_flag_takes_a_shell_s_in_the_same_words_along() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(&fake, 1).await;
+        s0_same_words(&state);
+        a_look().await;
+        state.dismiss_flag("s0", None).unwrap();
+        assert_eq!(state.snapshot().sessions[0].info.needs_you, None);
+        a_tick().await;
+        may_go(&state);
+        a_tick().await;
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone", "clear"]);
+    }
+
     #[tokio::test]
     async fn a_question_meanwhile_does_not_swallow_a_wait_that_is_told_of_later() {
         let fake = fake::fake_fcm().await;
