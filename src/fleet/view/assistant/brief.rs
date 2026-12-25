@@ -12,6 +12,7 @@ use super::{
     stall_label, strip_question, AItem, Habit, Open, NOT_KEPT, SENT_KINDS,
 };
 use crate::config::Level;
+use crate::fleet::asking::asking;
 use crate::fleet::guess::{self, act, cant_undo};
 use crate::fleet::proto::{why_kept, BriefFact, BriefPart, FactState, ItemBrief};
 
@@ -416,6 +417,31 @@ fn no_guess(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
         direction: about_direction(i),
         for_good: jb.irreversible,
     })
+    .map(|_| why_barred(i, jb, reply).unwrap_or_else(|| judges_why(jb)))
+}
+
+/// Why, by what is asked and the answers alone: an act that is only told on the way to the question is
+/// no reason.
+fn why_barred(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
+    let asks: Vec<String> = (all_asked(i, None).into_iter())
+        .map(|t| asking(t).ask)
+        .collect();
+    let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
+    let answers: Vec<&str> = i.suggested_answers.iter().map(String::as_str).collect();
+    guess::barred(&guess::Asked {
+        asked: &asks,
+        reply,
+        around: &answers,
+        direction: about_direction(i),
+        for_good: jb.irreversible,
+    })
+}
+
+/// What the judge says of its answer, for where nothing else says why there is none.
+fn judges_why(jb: &ItemBrief) -> String {
+    let why = jb.recommend_why.as_deref().map(one_line);
+    why.filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "this one is yours.".into())
 }
 
 /// Whether what `basis` rests on is only like this: a habit, or a past answer nobody cited.
@@ -443,8 +469,11 @@ fn no_ground(i: &AItem, jb: &ItemBrief, reply: &str) -> Option<String> {
         direction: about_direction(i),
         for_good: jb.irreversible,
     };
-    guess::needs_a_rule(&of, false)
-        .then(|| guess::barred(&of).unwrap_or_else(|| "this can't be undone.".into()))
+    guess::needs_a_rule(&of, false).then(|| {
+        let for_good = || jb.irreversible.then(|| "this can't be undone.".into());
+        let why = why_barred(i, jb, reply).or_else(for_good);
+        why.unwrap_or_else(|| judges_why(jb))
+    })
 }
 
 /// What is said around a question, for a bare yes to it: as much as the server reads.

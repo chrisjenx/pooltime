@@ -510,7 +510,7 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
 
 /// Whether an act that can't be undone is named in what leads up to the question `q`, and neither
 /// where it is asked nor in an answer.
-fn named_on_the_way(q: &DialogQuestion) -> bool {
+pub(crate) fn named_on_the_way(q: &DialogQuestion) -> bool {
     let lasts = |t: &str| guess::lasting(t).is_some();
     let does = |o: &DialogOption| lasts(&o.label) || o.description.as_deref().is_some_and(lasts);
     lasts(&q.question)

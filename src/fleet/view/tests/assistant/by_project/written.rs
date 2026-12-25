@@ -365,8 +365,11 @@ fn a_row_has_what_is_asked() {
         let q = format!("{MORE} {last}");
         let mut v = only(&q);
         v["brief"]["topic"] = json!("Old database");
-        let cut: String = q.chars().take(159).collect();
-        v["brief"]["needs"] = json!(format!("{cut}…"));
+        // As the server sends it.
+        let ask = crate::fleet::asking::asking(&q).ask;
+        let cut: String = ask.chars().take(159).collect();
+        let long = ask.chars().count() > 160;
+        v["brief"]["needs"] = json!(if long { format!("{cut}…") } else { ask });
         let mut a = page_of(vec![samples("needs_you", &[4]).remove(0), v]);
         go(&mut a, 4);
         let lines = lines_of(&a, 120, 40);

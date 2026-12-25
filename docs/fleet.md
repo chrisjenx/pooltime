@@ -3286,7 +3286,9 @@ deploy, secrets, a physical step), the line always says so, whatever you ticked:
 data"`, or beside other acts `merges #12 · marked "deletes data"`. It goes without only where the decision asks one
 thing, and the answer is named as doing that same act and no more (`deletes "Old backups"`). "Keep them" has it too: the line never says that something will not happen, as a
 "No" may be what lets it. Where a question has an answer that lasts and the act has no name here, it says `does something
-that lasts` for the assistant's pick and `may do something that lasts` for another. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
+that lasts` for the assistant's pick and `may do something that lasts` for another. An act that is only told on the
+way to a long question ("none of them is deployed yet, … Which goes first?") is no more than mentioned; `can't be undone` takes
+one that is named in the sentence that asks, in the question's header or in the answer. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
 Where there is little room a mark is `deletes data?`. Words you type yourself have none. With nothing ticked, nothing marks
 a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
 answers are longer than the screen, on the page and on the card.

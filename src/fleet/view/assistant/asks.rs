@@ -7,6 +7,7 @@
 use unicode_width::UnicodeWidthStr;
 
 use super::one_line;
+use crate::fleet::asking::asking;
 use crate::fleet::guess::{self, act, words_at, CANT_UNDO};
 use crate::fleet::server::assistant::act::first_word;
 use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
@@ -542,7 +543,9 @@ fn told<'a>(reply: &'a str, word: &'static str) -> Option<&'a str> {
 /// Whether the answer does `word` for sure: it opens with the verb, or says a plain yes to a
 /// question that asks to do it.
 fn does(u: &Unit, word: &'static str) -> bool {
+    // Not by what is only told on the way to it.
     let asks_to = |s: &&str| {
+        let s = &asking(s).ask;
         let words = words_at(s);
         let at = |n: usize| words[n].1.as_str();
         let clear = !(0..words.len()).any(|n| matches!(at(n), "or" | "not" | "don't"));
@@ -662,6 +665,21 @@ mod tests {
             .map(|(t, _)| t)
             .collect();
         all.join(" · ")
+    }
+
+    /// A yes to a long question is to the sentence that asks: what is only told on the way to it is not done by it.
+    #[test]
+    fn a_yes_does_what_the_asking_sentence_names() {
+        let way = "Can I delete the old rows? I asked you that on Monday, and you said no. They \
+                   stay, then, and I made the list of them shorter, with those of April left out \
+                   and the rest by date.";
+        let q = format!("{way} Is the shorter list fine?");
+        assert_eq!(says("List", &[&q], "Yes"), "mentions a delete");
+        let q = "They are from May. Can I delete the old rows?";
+        assert_eq!(
+            says("Rows", &[q], "Yes"),
+            "can't be undone: deletes \"Rows\""
+        );
     }
 
     #[test]

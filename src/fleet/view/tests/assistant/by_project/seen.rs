@@ -366,6 +366,40 @@ fn something_that_lasts_is_said_to_the_end() {
     }
 }
 
+/// What an act named only on the way to the question says of an answer: that it is mentioned. A yes
+/// may be to that act.
+#[test]
+fn an_act_on_the_way_to_the_question_is_not_what_an_answer_does() {
+    const WAY: &str =
+        "The spring sale needs three small changes, and only one can go first. All three are \
+                       drafts: none of them is wired in, tested or deployed yet, and each of them \
+                       stands by itself, so any order works.";
+    let act = |ask: &str, first: &str| {
+        let (q, first) = (format!("{WAY} {ask}"), first.to_owned());
+        move |d: &mut Value| {
+            d["question"] = json!(q);
+            d["header"] = json!("First");
+            d["options"] = json!([{"label": first}, {"label": "The guide"}]);
+            d["pick"] = json!([0]);
+            d["lasting"] = json!(true);
+        }
+    };
+    for (ask, first, lasts) in [
+        ("Which change goes first?", "The banner", false),
+        ("Shall I go ahead?", "Yes", true),
+        ("Which one do I deploy first?", "The banner", true),
+        ("Which change goes first?", "Deploy the banner", true),
+    ] {
+        let mut a = page_of(with(4, act(ask, first)));
+        sized(&mut a, 120, 40);
+        ch(&mut a, '1');
+        let s = screen(&a, 120, 40);
+        let says = s.contains("something that lasts") || s.contains("can't be undone");
+        assert_eq!(says, lasts, "{ask} {first}: {s}");
+        assert!(lasts || s.contains("mentions a deploy"), "{s}");
+    }
+}
+
 fn moved_on(a: &mut App, id: i64) {
     let why = "the session has moved on".to_owned();
     a.assistant_conflict(id, "x".into(), why, Instant::now());

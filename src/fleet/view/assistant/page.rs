@@ -4475,24 +4475,19 @@ fn waited(i: &AItem, now_ms: u64) -> String {
     }
 }
 
-/// `needs` in `room` characters. Where that is only the beginning of the long question of `i`, it is the
-/// sentence that asks, or the end of one that asks nothing.
+/// `needs` in `room` characters. Where that is only the beginning of what `i` asks in a long sentence, or in
+/// none, it is the end of it.
 fn row_line(i: &AItem, needs: String, room: usize) -> String {
     let dialog = i.brief.as_deref().map_or(&[][..], |b| &b.dialog);
     let [q] = dialog else {
         return clip(&needs, room);
     };
     let begins = needs.trim_end_matches(['…', '.', ' ']);
-    let all = one_line(&q.question);
-    if begins.is_empty() || all.len() <= needs.len() || !all.starts_with(begins) {
+    let ask = one_line(&asking(&q.question).ask);
+    if begins.is_empty() || ask.len() <= needs.len() || !ask.starts_with(begins) {
         return clip(&needs, room);
     }
-    let a = asking(&q.question);
-    let ask = one_line(&a.ask);
-    if ask != all || ask.chars().count() <= room {
-        return clip(&ask, room);
-    }
-    let from = ask.chars().count() - room.saturating_sub(1);
+    let from = ask.chars().count().saturating_sub(room.saturating_sub(1));
     let end: String = ask.chars().skip(from).collect();
     let end = end.split_once(' ').map_or(end.as_str(), |(_, rest)| rest);
     format!("…{end}")

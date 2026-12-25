@@ -23,7 +23,9 @@ use super::sends::Words;
 use super::todo::as_written;
 use super::{brief, clock, item_peek, AItem, App, Field, Reads, State, SENT_KINDS};
 use crate::fleet::ask;
+use crate::fleet::decision::named_on_the_way;
 use crate::fleet::dialog::{as_text, DialogAnswer};
+use crate::fleet::guess;
 use crate::fleet::proto::{
     server_capability, DialogOption, DialogQuestion, OptionMeans, PickBasis,
 };
@@ -869,7 +871,12 @@ impl App {
         let lasts = said.iter().zip(&units).filter(|((s, _), u)| {
             let kept = [OptionMeans::Ask, OptionMeans::Later].map(Some);
             let mut on = s.picked().into_iter();
-            s.q.lasting && on.any(|n| !kept.contains(&s.q.options[n].means)) && !u.is_named()
+            // Told on the way to the question, it is only mentioned; but a yes may be to it.
+            let told = named_on_the_way(&s.q) && !guess::bare_yes(u.reply);
+            s.q.lasting
+                && !told
+                && on.any(|n| !kept.contains(&s.q.options[n].means))
+                && !u.is_named()
         });
         let marked = |s: &Slot| s.picked().iter().any(|n| s.marked().contains(n));
         let does = lasts.map(|((s, _), _)| marked(s)).max();
