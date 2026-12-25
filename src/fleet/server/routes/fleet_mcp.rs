@@ -677,8 +677,8 @@ fn find_session(
 }
 
 /// How long [`find_listed`] waits for a session just started with `claude --bg` to be listed.
-const TAG_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-const TAG_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const LIST_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 /// Characters kept of a `waiting_on`.
 const WAITING_ON_MAX: usize = 80;
 
@@ -746,18 +746,18 @@ async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value
     text(format!("\"{name}\" (session {id}) is {said}."), false)
 }
 
-/// [`find_session`], waiting up to [`TAG_WAIT`] for one its machine has not reported yet.
+/// [`find_session`], waiting up to [`LIST_WAIT`] for one its machine has not reported yet.
 async fn find_listed(
     state: &FleetState,
     profile: &str,
     name: &str,
 ) -> Result<crate::fleet::proto::FleetSession, String> {
-    let deadline = tokio::time::Instant::now() + TAG_WAIT;
+    let deadline = tokio::time::Instant::now() + LIST_WAIT;
     loop {
         match find_session(state, profile, name) {
             Ok(r) => return Ok(r),
             Err(Missing::Unknown(_)) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(TAG_RETRY).await
+                tokio::time::sleep(LIST_RETRY).await
             }
             Err(e) => return Err(e.into()),
         }
@@ -776,6 +776,14 @@ async fn fleet_needs_you(state: &FleetState, caller: &str, profile: &str, args: 
              (run `echo $CLAUDE_CODE_SESSION_ID`)",
         );
     };
+    for key in ["settled", "blocked"] {
+        if args.get(key).is_some_and(|v| !v.is_boolean()) {
+            return tool_error(format!(
+                "fleet_needs_you: `{key}` must be true or false (without quotes); nothing \
+                 changed"
+            ));
+        }
+    }
     let settled = args.get("settled").and_then(Value::as_bool) == Some(true);
     let what = arg(args, "what");
     if !settled && what.is_none() {
@@ -802,8 +810,8 @@ async fn fleet_needs_you(state: &FleetState, caller: &str, profile: &str, args: 
         Some(what) => {
             let blocked = args.get("blocked").and_then(Value::as_bool) == Some(true);
             state.raise_flag(id, what, blocked).map(|()| {
-                "The user was told: call fleet_needs_you with `settled: true` as soon as it is \
-                 done or no longer needed."
+                "Listed for the user as needing them. Call fleet_needs_you with `settled: true` \
+                 as soon as it is done or no longer needed."
             })
         }
     };
@@ -1632,7 +1640,11 @@ mod tests {
         let ask = |args: Value| call_tool(&state, &laptop, "fleet_needs_you", args);
         let r = ask(json!({"session": "11111111", "what": "Plug in your iPhone"})).await;
         assert_eq!(r["isError"], false, "{r}");
-        assert!(result_text(&r).contains("settled: true"), "{r}");
+        assert_eq!(
+            result_text(&r),
+            "Listed for the user as needing them. Call fleet_needs_you with `settled: true` as \
+             soon as it is done or no longer needed."
+        );
         let flag = flag_of(&state, "s-1111").unwrap();
         assert_eq!(flag.what, "Plug in your iPhone");
         assert_eq!((flag.blocked, flag.source), (false, FlagSource::Agent));
@@ -1687,6 +1699,33 @@ mod tests {
         )
         .await;
         assert!(result_text(&r).contains("$CLAUDE_CODE_SESSION_ID"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn fleet_needs_you_refuses_a_flag_that_is_not_true_or_false() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let ask = |args: Value| call_tool(&state, &laptop, "fleet_needs_you", args);
+        ask(json!({"session": "s-1111", "what": "Add the key"})).await;
+        let before = flag_of(&state, "s-1111");
+        for (key, value) in [
+            ("settled", json!("true")),
+            ("settled", json!(1)),
+            ("blocked", json!("true")),
+            ("blocked", json!(null)),
+        ] {
+            let mut args = json!({"session": "s-1111", "what": "Plug in your iPhone"});
+            args[key] = value;
+            let r = ask(args).await;
+            assert_eq!(r["isError"], true, "{r}");
+            let said = result_text(&r);
+            assert!(
+                said.contains(&format!("`{key}` must be true or false")),
+                "{r}"
+            );
+            assert_eq!(flag_of(&state, "s-1111"), before);
+        }
     }
 
     #[tokio::test(start_paused = true)]
