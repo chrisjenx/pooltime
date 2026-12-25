@@ -195,7 +195,7 @@ pub fn verdict_schema() -> Value {
         },
         "required": [
             "stall", "verdict", "ask_type", "reason", "rule_cited", "confidence",
-            "decision_key", "reversible", "private"
+            "decision_key", "reversible", "private", "job"
         ]
     })
 }
@@ -262,12 +262,16 @@ const BRIEF_PROMPT: &str = "\
     #88\"). Then give no guess on the sign-off itself; still give one on any other question asked
     beside it (a colour, a wording).
   - `job`: true when it wants the owner to do something themselves outside the session, or asks
-    whether they did (fill in or update a form, change a setting, sign in, approve something on
-    another page, plug something in, send something), else false; always say which. An answer, a
-    choice, an OK given here and looking at something are no job.
+    whether they did (fill in or update a form, change a setting, sign in, run a command, try
+    something on their phone, approve something on another page, plug something in, send
+    something), also when it asks something else beside that; else false. An answer, a choice, an OK
+    given here and looking at something are no job, nor is what is only one of the options to
+    choose from.
   - `job_what`: with `job`, that job in one clause of at most 50 characters (\"Fill in the store's data
-    form\"), with no value in it. `job_where`: where it is done: `label` copied from the texts (\"Store
-    console › App content\") and, where one stands there, the address as `target`.
+    form\"), with no value in it. `job_where`: where it is done: `label` is the name of the page, app
+    or machine, copied from the texts with no word of your own, the parts of a way with \" › \"
+    between them (\"Store console › App content\"), and `target` the address, where one stands
+    there. Leave `job_where` out when the texts name no place.
   - `todo`: with `job`, what exactly they have to do, in order, at most 24 steps: every one that is given.
     `quote` is one step copied from the text it stands in, word for word and in one piece: the action, the
     value and where (\"Set Retention to 30 days in the Data form\", or a whole row of a table). The owner

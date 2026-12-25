@@ -2551,6 +2551,29 @@ pub(crate) mod tests {
         std::fs::read_to_string(d.path().join("assistant/decisions.md")).unwrap()
     }
 
+    /// What the owner said of an item whose text is not kept has only its time in the store.
+    #[test]
+    fn later_and_answered_keep_no_words_of_a_profile_that_stores_none() {
+        for keep in [true, false] {
+            let (s, _d) = store();
+            let said = SaidAt {
+                at: 70,
+                text: "after the holidays".into(),
+            };
+            let mut i = held("s1", "fp");
+            i.text_stored = keep;
+            let id = s.insert_item(&i).unwrap();
+            s.resolve(id, Resolution::ResolvedWithoutYou, 60).unwrap();
+            assert!(s.set_later(id, Some(&said)).unwrap());
+            assert!(s.set_answered(id, &said).unwrap());
+            let i = s.item(id).unwrap().unwrap();
+            let want = if keep { said.text.as_str() } else { "" };
+            for got in [i.later.unwrap(), i.answered.unwrap()] {
+                assert_eq!((got.at, got.text.as_str()), (70, want));
+            }
+        }
+    }
+
     #[test]
     fn notes_round_trip_in_their_own_namespace() {
         let (s, _d) = store();

@@ -2585,7 +2585,8 @@ there before anything was read:
   up to 24 `{"do", "value", "open", "note", "from", "link"}`, `from` being `message` or what the message names
   (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own sentence, row or
   line; where that is a name and a value (a row of a table, `Retention: 30 days`), code cuts `value` out of it
-  (`do` ends in it). `open` says that it is not settled, and that part is then its `note`. `brief.job_what` is
+  (`do` ends in it). `open` says that it is not settled: that part is then its `note`, and `do` begins with
+  "Not settled yet: ", for a view that doesn't know `open`. `brief.job_what` is
   the job in one clause, and left out where it has a value that the texts don't; `brief.job_where` the place
   (`label`, and a web `target`), both only as the texts have them. `brief.todo_unread`
   names what couldn't be read. Without any step on a job, `ask` offers to ask for the `steps`. Only you ask for a
@@ -2639,7 +2640,7 @@ Code's own question dialog, a question each:
 | `whose` | The question | Its options |
 |---|---|---|
 | `its` | the session's open dialog, word for word | the same |
-| `its_list` | a sentence of the session's, word for word | what it lists, word for word |
+| `its_list` | a whole sentence of the session's, word for word | its list: every item, whole and in its order |
 | `my_options` | a sentence of the session's, word for word | the assistant's |
 | `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
 | `nothing_asked` | the assistant's: the session asked nothing | the assistant's |
@@ -2653,7 +2654,9 @@ are the ones it read.
   ("It recommends 1; I have nothing of yours on this.").
 - `lasting`: an answer does something that can't simply be taken back. It has a pick only from a rule, or from
   your own words on this very thing (a merge also from your answer to a like one), and a view shows that without
-  choosing it for you. The words decide (a merge, a release, a delete …) as well as the judge.
+  choosing it for you. The words of the question, the options and their descriptions decide (a merge, a release,
+  a delete …) as well as the judge; where the judge says it can't be undone and not of which question, all
+  of them last. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
 - On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and
@@ -2669,14 +2672,16 @@ are the ones it read.
 
 **A job you put off.** An answer to a job that says it is not done yet (an option that `means` `later`, or words
 such as "Later" and "Not yet") goes to the session and closes the item, which is then listed under `jobs` with
-`later` (`at`, `text`) and waits on nobody. The `answer` route takes another answer to it: "later" again only
-notes that, anything else goes to the session as `You asked: "…"` and your answer, and takes the job off.
-That is refused with `409` (`code: "dialog"`) while a dialog or permission prompt is open there. `dismiss` takes
-it off too, and so does the session when it asks you to do a job again.
+`later` (`at`, `text`) and waits on nobody. The `answer` route takes another answer to it: a bare "later" again,
+with nothing else said, is only noted (`sent_as: "kept"`). Anything else goes to the session, with
+`You asked: "…"` in front where those are its words, else with what the job is, and takes the job off unless it
+puts it off once more. That is refused with `409` while a dialog or permission prompt is open there
+(`code: "dialog"`), and where nothing says any more what the job was. `dismiss` takes it off too, and so does
+the session when it asks for the same job again: the same question or the same `job_what`.
 
 **Answered in the session.** When an item closed because you wrote to its session yourself, or answered its dialog
-there, it is listed under `answered` with `answered` (`at`, and the start of your `text`). It needs an agent that
-says `judge_dialog`.
+there, it is listed under `answered` with `answered` (`at`, and the start of your `text`); never with what
+pooltime or the assistant sent there. It needs an agent that says `judge_dialog`.
 
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
@@ -2711,7 +2716,7 @@ answer counts. In place of `text`, the route above takes `answers` (`assistant_a
 - An open item has `hook: true` while a hook waits beside its dialog, and the session has
   `dialog_hook`, the dialog's id. Without a hook, `answers` are sent as one text, as above: the
   first question gets all of it. The response's `sent_as` says which it was, `answers` or
-  `message`.
+  `message`; or `kept`: a bare "later" to a job you had put off before is noted, not sent.
 - The item is closed as answered, with `answers` on it: kept only for a profile that stores text.
   For any other they are on their way in memory only.
 

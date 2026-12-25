@@ -923,9 +923,7 @@ impl Assistant {
         let look = || -> anyhow::Result<Proof> {
             let rules = self.with_rules(policy, |r| Ok(r.list()))?;
             let typed = match v.grounds.as_ref().map(|g| (g.found_at, &g.lines)) {
-                Some((Some(at), lines)) if self.recovered() => {
-                    self.store.was_typed(&s.info.session_id, at, lines)?
-                }
+                Some((Some(at), lines)) => self.typed_there(&s.info.session_id, at, lines)?,
                 _ => false,
             };
             let project = repo_project(&s.info.project);
@@ -936,6 +934,12 @@ impl Assistant {
             Proof::None
         });
         (grounds::earned(v, proof), proof)
+    }
+
+    /// Whether the message of these `lines` in session `sid` at `at` was typed there, not delivered
+    /// by pooltime; not where that isn't known. Blocking.
+    pub(crate) fn typed_there(&self, sid: &str, at: u64, lines: &[String]) -> anyhow::Result<bool> {
+        Ok(self.recovered() && self.store.was_typed(sid, at, lines)?)
     }
 
     /// Whether every delivery is on record from the time the store says. After one that was not,

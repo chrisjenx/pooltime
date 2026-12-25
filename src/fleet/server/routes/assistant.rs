@@ -29,6 +29,7 @@ use super::{authorize, json_body, not_blank, ApiError, Shared};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::ask::{self, Askable, Refusal};
 use crate::fleet::claude::actions::REPLY_QUEUED;
+use crate::fleet::decision;
 use crate::fleet::dialog::{self, DialogAnswer};
 use crate::fleet::proto::{
     Command, FleetSession, OptionMeans, PastedImage, ProjectSummary, ReportAnswer, SaidAt,
@@ -784,12 +785,13 @@ struct Answered {
     #[serde(flatten)]
     item: Item,
     /// `answers`: each question of its dialog got its own. `message`: as one text, which a dialog
-    /// takes as the answer to its first question.
+    /// takes as the answer to its first question. `kept`: nothing was sent, only noted.
     sent_as: &'static str,
 }
 
 const AS_ANSWERS: &str = "answers";
 const AS_MESSAGE: &str = "message";
+const KEPT: &str = "kept";
 
 /// What goes to the session: the words, or an answer to each question, which are the words where no
 /// hook takes them.
@@ -942,9 +944,37 @@ fn asks_of(item: &Item) -> Vec<Question> {
     of.collect()
 }
 
-/// The owner comes back to a job they had put off: `later` again keeps it listed and is not sent;
-/// anything else goes to its session, with the question it asked then in front, and takes the job
-/// off. Refused while a dialog or permission prompt is open there, which would take it as its own
+/// What goes in front of an answer to a job put off before, so that its session knows of what it is:
+/// the question it asked, in its words where the item has those, else what the job is.
+fn about_job(item: &Item) -> Option<String> {
+    let some = |t: &str| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
+    let asked = item.asked.as_ref();
+    let own = asked.filter(|a| !a.dialog.is_empty()).map(|a| {
+        let all = a.dialog.iter().map(|q| q.question.trim());
+        all.collect::<Vec<_>>().join(" ")
+    });
+    let question = item.question.as_deref();
+    let own = own.or_else(|| asked?.quote.clone()).or_else(|| {
+        let text = asked.map_or("", |a| a.text.as_str());
+        question
+            .filter(|q| decision::has_sentence(text, q))
+            .map(str::to_owned)
+    });
+    if let Some(q) = own.as_deref().and_then(some) {
+        return Some(format!("You asked: \"{q}\""));
+    }
+    let brief = item.brief.as_ref();
+    let what = brief.and_then(|b| b.job_what.as_deref()?.into());
+    let what = what.or(question).or(brief.and_then(|b| b.topic.as_deref()));
+    Some(format!(
+        "About what you asked of me before ({}):",
+        some(what?)?
+    ))
+}
+
+/// The owner comes back to a job they had put off: a bare `later` again keeps it listed and is not
+/// sent; anything else goes to its session, with what it asked then in front, and takes the job
+/// off unless it puts it off once more. Refused where nothing says what the job was, and while a dialog or permission prompt is open there, which would take it as its own
 /// answer.
 async fn answer_job(
     state: Shared,
@@ -960,13 +990,21 @@ async fn answer_job(
     };
     not_blank(&text, "an answer")?;
     let brief = item.brief.clone().unwrap_or_default();
-    if dialogs::puts_off(&brief, &req.answers, &text) {
-        let later = SaidAt { at: now, text };
+    let later = dialogs::puts_off(&brief, &req.answers, &text).then(|| SaidAt {
+        at: now,
+        text: text.clone(),
+    });
+    let said = match req.answers.is_empty() {
+        true => text.as_str(),
+        false => "",
+    };
+    let bare = req.images.is_empty() && dialogs::only_later(&req.answers, said);
+    if let Some(later) = later.clone().filter(|_| bare) {
         db(&a, move |st| st.set_later(id, Some(&later))).await?;
         changed(&state, &a);
         return Ok(Answered {
             item: load(&a, id).await?,
-            sent_as: AS_MESSAGE,
+            sent_as: KEPT,
         });
     }
     sayable(&req.answers)?;
@@ -984,10 +1022,13 @@ async fn answer_job(
         )
         .coded(Refusal::Dialog.as_str()));
     }
-    let words = match item.question.as_deref().filter(|q| !q.trim().is_empty()) {
-        Some(q) => format!("You asked: \"{}\"\n\n{text}", q.trim()),
-        None => text.clone(),
+    let Some(about) = about_job(&item) else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "nothing says any more what this job was: tell the session itself",
+        ));
     };
+    let words = format!("{about}\n\n{text}");
     let (before, at) = (a.owner_replied_at(&item.session_id), now);
     a.owner_replied(&item.session_id, at);
     let to = stall::expects(&s, &peek);
@@ -1005,7 +1046,7 @@ async fn answer_job(
     let entry = owner_entry(&item, "answered", format!("You answered: {text}"), now);
     let (waits, answers) = (queued.is_some(), req.answers);
     db(&a, move |st| {
-        st.set_later(id, None)?;
+        st.set_later(id, later.as_ref())?;
         st.set_owner_text(id, &text)?;
         st.set_answers(id, &answers)?;
         if waits {
@@ -1014,7 +1055,10 @@ async fn answer_job(
         st.log(&entry)
     })
     .await?;
-    tracing::info!(item = id, "assistant: owner did a job they had put off");
+    tracing::info!(
+        item = id,
+        "assistant: owner answered for a job they had put off"
+    );
     changed(&state, &a);
     match queued {
         Some(e) => Err(e),
@@ -6859,6 +6903,14 @@ mod tests {
             label: "Done, it is set".into(),
             ..Default::default()
         }];
+        job.asked = Some(AskedOf {
+            text: "The form is yours.".into(),
+            dialog: vec![crate::fleet::server::assistant::store::AskedQuestion {
+                question: "Is the form set?".into(),
+                ..Default::default()
+            }],
+            ..AskedOf::default()
+        });
         (job, p)
     }
 
@@ -6892,9 +6944,12 @@ mod tests {
                 Some(json!({ "answers": answers }))
             };
             // The option that asks is no answer.
-            let ask = post("Ask it first: what exactly to do?");
-            let (got, _) = send(&state, "POST", &answer, &view, ask).await;
-            assert_eq!(got, StatusCode::BAD_REQUEST);
+            const ASK: &str = "Ask it first: what exactly to do?";
+            for ask in [post(ASK), Some(json!({ "text": ASK }))] {
+                let (got, _) = send(&state, "POST", &answer, &view, ask).await;
+                assert_eq!(got, StatusCode::BAD_REQUEST);
+            }
+            assert!(f.replies().is_empty());
             // It goes to the session, and the job is no longer waiting for the owner.
             let done = json!({"text": "Wait until I say"});
             let (got, v) = send(&state, "POST", &answer, &view, Some(done)).await;
@@ -6917,6 +6972,7 @@ mod tests {
             let later = Some(json!({"text": "Not yet"}));
             let (_, v) = send(&state, "POST", &answer, &view, later).await;
             assert_eq!(v["later"]["text"], "Not yet", "{v}");
+            assert_eq!(v["sent_as"], "kept");
             assert_eq!(f.replies().len(), 1);
             // Not while a dialog is open there, which would take it as its own answer.
             let (got, v) = send(&state, "POST", &answer, &view, post("Done, it is set")).await;
@@ -6924,6 +6980,22 @@ mod tests {
             assert_eq!(f.replies().len(), 1);
             *shows.lock().unwrap() = the_peek();
             report_default(&state, vec![working("s1", "default", "o/homelab")]);
+            // More than that goes there, and the job stays.
+            const MORE: &str = "Not now, cancel the store upload first and tell me when it is off";
+            let noted = json!({"answers": [{"question": "Is the form set?",
+                "picked": ["Wait until I say"], "note": "the name is wrong"}]});
+            for (n, more) in [json!({ "text": MORE }), noted].into_iter().enumerate() {
+                let (got, v) = send(&state, "POST", &answer, &view, Some(more)).await;
+                assert_eq!(
+                    (got, &v["sent_as"]),
+                    (StatusCode::OK, &json!("message")),
+                    "{v}"
+                );
+                assert_eq!(f.replies().len(), 2 + n);
+                assert_eq!(listed(&state, "jobs").await.unwrap()["id"], id);
+            }
+            assert!(f.replies()[1].1.ends_with(MORE));
+            assert!(f.replies()[2].1.contains("the name is wrong"));
             let (got, v) = send(&state, "POST", &answer, &view, post("Done, it is set")).await;
             assert_eq!(got, StatusCode::OK, "{v}");
             let went = f.replies().pop().unwrap().1;
@@ -6932,6 +7004,68 @@ mod tests {
             assert_eq!(listed(&state, "jobs").await, None);
             let (got, _) = send(&state, "POST", &answer, &view, post("Done, it is set")).await;
             assert_eq!(got, StatusCode::CONFLICT, "once");
+        }
+    }
+
+    /// An answer to a job put off says of what it is, and only the session's words are its own.
+    #[tokio::test]
+    async fn an_answer_to_an_old_job_never_goes_bare() {
+        for (question, text, what, front) in [
+            (
+                Some("Is the form set?"),
+                "The form is yours. Is the form set?",
+                Some("Set the form"),
+                Some("You asked: \"Is the form set?\""),
+            ),
+            // The judge's wording.
+            (
+                Some("Is the form set?"),
+                "The form is yours.",
+                Some("Set the form"),
+                Some("About what you asked of me before (Set the form):"),
+            ),
+            (
+                None,
+                "The form is yours.",
+                Some("Set the form"),
+                Some("About what you asked of me before (Set the form):"),
+            ),
+            (None, "The form is yours.", None, None),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            report_default(&state, vec![working("s1", "default", "o/homelab")]);
+            let (mut job, _) = a_job();
+            job.question = question.map(str::to_owned);
+            job.asked = Some(AskedOf {
+                text: text.into(),
+                ..AskedOf::default()
+            });
+            job.brief.as_mut().unwrap().job_what = what.map(str::to_owned);
+            let id = insert(&state, &job);
+            let st = a(&state).store();
+            st.resolve(id, Resolution::Answered, now_ms()).unwrap();
+            let later = SaidAt {
+                at: now_ms(),
+                text: "Later".into(),
+            };
+            st.set_later(id, Some(&later)).unwrap();
+            let f = fake(&state, "m1", agent(true));
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            let body = Some(json!({"text": "Done, it is set"}));
+            let (got, v) = send(&state, "POST", &path, &view, body).await;
+            match front {
+                Some(front) => {
+                    assert_eq!(got, StatusCode::OK, "{v}");
+                    assert_eq!(f.replies()[0].1, format!("{front}\n\nDone, it is set"));
+                }
+                None => {
+                    assert_eq!(got, StatusCode::CONFLICT, "{v}");
+                    assert!(f.replies().is_empty());
+                    assert!(listed(&state, "jobs").await.is_some(), "it stays");
+                }
+            }
         }
     }
 
