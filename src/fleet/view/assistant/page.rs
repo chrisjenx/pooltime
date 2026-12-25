@@ -281,7 +281,7 @@ impl App {
         if let Some(t) = b.topic {
             return t;
         }
-        if b.needs.starts_with("Nothing") {
+        if b.needs.starts_with("Nothing") || b.needs.starts_with("I found no question") {
             let left = row_parts(i, self.assistant_open_of(i).as_ref(), None).0;
             // What a session left open is no sentence: a list, each thing of it told apart.
             return if has_question(i) {

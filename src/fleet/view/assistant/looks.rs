@@ -131,7 +131,7 @@ impl App {
             if self.page_pr(i, &b).is_some() {
                 return self.open_pr(i, now);
             }
-            self.set_status("nothing here was linked to look at", true, now);
+            self.set_status("I found nothing here to open", true, now);
             return Action::None;
         }
         if self.assistant.looked.get(&i.id).is_some_and(|l| l.going) {
@@ -241,7 +241,7 @@ impl App {
         let text_w = f.edge.saturating_sub(f.text).max(8);
         if other || i.looks.is_empty() {
             let text = format!(
-                "{}: it gave no link",
+                "{}: I found no link",
                 cut_cols(what.unwrap_or("it"), text_w.saturating_sub(18))
             );
             let l = pad("Look first", f.text - f.indent);
@@ -481,7 +481,7 @@ impl App {
         let text = match (there, seen) {
             (true, false) => "No suggestion: not until you've seen it.",
             (true, true) => "No suggestion: it is yours to judge.",
-            (false, _) => "No suggestion: nothing to see yet.",
+            (false, _) => "No suggestion: I found nothing to look at.",
         };
         b.rec = Rec::NoLean(text.into());
     }
@@ -676,6 +676,15 @@ mod tests {
                 steps(json!(["issue #163", "issue o/tools#7"]), json!([])),
             ),
             (json!([]), steps(json!([]), json!([step, step]))),
+            (json!([]), {
+                let mut b = steps(json!(["docs/a.md"]), json!([step]));
+                b["todo_more"] = json!([
+                    {"from": "message", "left": 2, "maybe": true},
+                    {"from": wide, "link": "https://example.com", "left": 2, "maybe": true},
+                    {"from": wide, "link": "https://example.com/b", "maybe": true},
+                ]);
+                b
+            }),
         ] {
             let i: AItem = serde_json::from_value(json!({"id": 1, "session_id": "s",
                 "kind": "held", "level": "safe", "care": "normal", "question": "Is it good?", "looks": looks, "brief": brief,

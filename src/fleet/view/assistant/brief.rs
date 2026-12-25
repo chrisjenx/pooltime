@@ -1148,7 +1148,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
     if let Some(p) = ready.iter().find(|p| p.checks_failed > 0) {
         return rule(
             format!(
-                "Nothing was asked. #{} has {}.",
+                "I found no question. #{} has {}.",
                 p.number,
                 plural(p.checks_failed, "failed check", "failed checks")
             ),
@@ -1175,7 +1175,10 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
     }
     if let Some(p) = ready.iter().find(|p| p.checks_pending > 0) {
         return rule(
-            format!("Nothing was asked. #{} has checks still running.", p.number),
+            format!(
+                "I found no question. #{} has checks still running.",
+                p.number
+            ),
             false,
             Rec::Leave("Leave it until they end."),
             None,
@@ -1185,7 +1188,10 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
         [] => {}
         [p] => {
             return rule(
-                format!("Nothing was asked. #{} is ready and not merged.", p.number),
+                format!(
+                    "I found no question. #{} is ready and not merged.",
+                    p.number
+                ),
                 false,
                 // A merge is never a rule of thumb: only the owner's habit or the judge.
                 Rec::NoLean("No suggestion: merging is yours to decide.".into()),
@@ -1194,7 +1200,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
         }
         _ => {
             return rule(
-                "Nothing was asked. Its pull requests are ready and not merged.",
+                "I found no question. Its pull requests are ready and not merged.",
                 false,
                 Rec::NoLean("No suggestion: merging is yours to decide.".into()),
                 None,
@@ -1203,7 +1209,7 @@ fn loose_ends(i: &AItem, f: &BriefIn) -> Rule {
     }
     if let Some(r) = &o.running {
         return rule(
-            "Nothing. It asked no question.",
+            "Nothing. I found no question.",
             false,
             Rec::Say(STOP_LEFT_RUNNING.into()),
             Some(format!("it reads as finished, so {}.", left_over(r))),
