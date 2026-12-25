@@ -998,13 +998,24 @@ fn tracker_ids(text: &str) -> Vec<String> {
 /// [`Look::from`] of an issue whose address was built from another one's.
 pub const BUILT: &str = "built";
 /// [`Shown::from`] of where a tracker's issues are: the label is their key ("ABC"), the target what
-/// comes before an issue's id.
+/// comes before an issue's id. So a tool said, and so only the session or its owner did.
 pub const TRACKER: &str = "tracker";
+pub const TRACKER_SAID: &str = "tracker_said";
 
-/// Where the issues of a known tracker are that `text` has the page of: their key and what comes
-/// before the id, for each page. Only these two forms, whole and on these very hosts:
+/// An issue's page on a known tracker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrackerPage {
+    pub key: String,
+    pub id: String,
+    /// What comes before the id.
+    pub base: String,
+    /// All of the address, in lower case.
+    pub whole: String,
+}
+
+/// The pages of a known tracker's issues that `text` has the address of. Only these two forms, whole and on these very hosts:
 /// `https://linear.app/<workspace>/issue/ABC-12` and `https://<site>.atlassian.net/browse/ABC-12`.
-pub fn tracker_bases(text: &str) -> Vec<(String, String)> {
+pub fn tracker_pages(text: &str) -> Vec<TrackerPage> {
     let mut out = Vec::new();
     for (at, scheme) in text.match_indices("https://") {
         // In another address, or in a word, it is that one's.
@@ -1028,14 +1039,21 @@ pub fn tracker_bases(text: &str) -> Vec<(String, String)> {
         };
         let key = issue.split('-').next().unwrap_or_default();
         if whole && tracker_ids(&issue) == [issue.as_str()] {
-            out.push((key.to_owned(), text[at..id].to_owned()));
+            let ends = |c: char| c.is_whitespace() || "\"'`()[]<>{},;|*\\".contains(c);
+            let all = text[at..].split(ends).next().unwrap_or_default();
+            out.push(TrackerPage {
+                key: key.to_owned(),
+                base: text[at..id].to_owned(),
+                whole: all.trim_end_matches(['.', ':', '!', '?']).to_lowercase(),
+                id: issue,
+            });
         }
     }
     out
 }
 
 /// How long the part before an issue's id is in `rest`, an address without its scheme, where that
-/// is one of [`tracker_bases`].
+/// is one of [`tracker_pages`].
 fn tracker_base(rest: &str) -> Option<usize> {
     let name = |t: &str, more: &str| {
         let n = t.bytes();
@@ -1050,17 +1068,66 @@ fn tracker_base(rest: &str) -> Option<usize> {
     Some(rest.len() - site.strip_prefix(".atlassian.net/browse/")?.len())
 }
 
-/// What the issues of `key` have before their id, where `shown` says so of one place only.
-fn tracker_of<'a>(shown: &'a [Shown], key: &str) -> Option<&'a str> {
-    let whole = |s: &&Shown| {
+/// Where the issues of `key` are by what `shown` says `from`, each place once.
+fn places<'a>(shown: &'a [Shown], key: &str, from: &str) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for s in shown.iter().filter(|s| s.from == from && s.label == key) {
         let base = s.target.strip_prefix("https://");
-        s.from == TRACKER && base.is_some_and(|b| tracker_base(b) == Some(b.len()))
-    };
-    let mut bases = (shown.iter().filter(whole)).filter(|s| s.label == key);
-    let first = bases.next()?.target.as_str();
-    bases
-        .all(|s| s.target.eq_ignore_ascii_case(first))
-        .then_some(first)
+        let whole = base.is_some_and(|b| tracker_base(b) == Some(b.len()));
+        if whole && !out.iter().any(|o| o.eq_ignore_ascii_case(&s.target)) {
+            out.push(&s.target);
+        }
+    }
+    out
+}
+
+/// What the issues of `key` have before their id, where `shown` says so of one place only. What tools
+/// said counts alone, where they did.
+fn tracker_of<'a>(shown: &'a [Shown], key: &str) -> Option<&'a str> {
+    let mut of = places(shown, key, TRACKER);
+    if of.is_empty() {
+        of = places(shown, key, TRACKER_SAID);
+    }
+    match of.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// The issue whose page `target` is, where tools said that its tracker is another place.
+fn misplaced(target: &str, shown: &[Shown]) -> Option<TrackerPage> {
+    let page = tracker_pages(target).pop()?;
+    let tools = places(shown, &page.key, TRACKER);
+    let there = tools.iter().any(|b| b.eq_ignore_ascii_case(&page.base));
+    (!there && !tools.is_empty()).then_some(page)
+}
+
+fn built(base: &str, id: &str) -> Look {
+    Look {
+        from: BUILT.into(),
+        ..Look::new(id.to_owned(), format!("{base}{id}"))
+    }
+}
+
+/// Put right each of `looks` that is an issue's page in another workspace than tools gave back
+/// (`shown`): a session may guess that. It leads to theirs, or nowhere where they name two.
+pub fn right_workspace(looks: &mut Vec<Look>, shown: &[Shown]) {
+    for l in looks.iter_mut() {
+        let Some(page) = misplaced(&l.target, shown) else {
+            continue;
+        };
+        let right = match tracker_of(shown, &page.key) {
+            Some(base) => built(base, &page.id),
+            None => Look::unaddressed(page.id),
+        };
+        l.maybe &= right.wont.is_none();
+        // A name that is the wrong address goes with it.
+        if names_an_address(&l.label) {
+            l.label = right.label;
+        }
+        (l.target, l.from, l.wont) = (right.target, right.from, right.wont);
+    }
+    once(looks);
 }
 
 /// Whether the web address `target` is the page of the issue `id`. A branch of that name on a code
@@ -1075,7 +1142,7 @@ fn is_page_of(target: &str, id: &str) -> bool {
 
 /// Add the issues of a tracker that `text` names and `looks` doesn't have: with the address that the
 /// session gave of them, in `looks` or `shown`, else one built from where the others of their key are
-/// ([`tracker_bases`]); `all`: also those without one, by their names.
+/// ([`tracker_pages`]); `all`: also those without one, by their names.
 pub fn trackers(text: &str, shown: &[Shown], all: bool, looks: &mut Vec<Look>) {
     let ids = tracker_ids(text).into_iter();
     let has =
@@ -1089,16 +1156,13 @@ pub fn trackers(text: &str, shown: &[Shown], all: bool, looks: &mut Vec<Look>) {
         let page = shown
             .iter()
             .filter(said)
-            .rfind(|s| is_page_of(&s.target, &id));
+            .rfind(|s| is_page_of(&s.target, &id) && misplaced(&s.target, shown).is_none());
         match page {
             Some(s) => looks.push(Look::new(id, s.target.clone())),
             None => {
                 let key = id.split('-').next().unwrap_or_default();
                 match tracker_of(shown, key) {
-                    Some(base) => looks.push(Look {
-                        from: BUILT.into(),
-                        ..Look::new(id.clone(), format!("{base}{id}"))
-                    }),
+                    Some(base) => looks.push(built(base, &id)),
                     None if all => looks.push(Look::unaddressed(id)),
                     None => {}
                 }
@@ -2057,10 +2121,85 @@ mod tests {
         assert_eq!(of(&[shown("ABC", linear, 0, "message")], "ABC-1710?"), []);
     }
 
+    /// What tools gave back says which workspace it is, whatever the session wrote.
+    #[test]
+    fn tool_output_is_right_about_the_workspace() {
+        let base = |ws: &str| format!("https://linear.app/{ws}/issue/");
+        let seen = |ws: &str| shown("ABC", &base(ws), 0, "tracker");
+        let wrote = |ws: &str| shown("ABC", &base(ws), 0, "tracker_said");
+        let page = |ws: &str| format!("{}ABC-1710/the-form", base(ws));
+        let given = |ws: &str| shown("form", &page(ws), 5, "message");
+        let right = format!("{}ABC-1710", base("right"));
+        let none = Some(NO_ADDRESS);
+        for (known, want) in [
+            // Nothing is given of this issue.
+            (vec![seen("right"), wrote("wrong")], (&*right, BUILT, None)),
+            (vec![wrote("right")], (&right, BUILT, None)),
+            (vec![wrote("right"), wrote("wrong")], ("ABC-1710", "", none)),
+            (
+                vec![seen("right"), seen("other"), wrote("right")],
+                ("ABC-1710", "", none),
+            ),
+            // An address is, of another workspace, of the same, and of one of two.
+            (vec![seen("right"), given("wrong")], (&right, BUILT, None)),
+            (
+                vec![seen("right"), given("Right")],
+                (&page("Right"), "", None),
+            ),
+            (
+                vec![seen("right"), seen("other"), given("other")],
+                (&page("other"), "", None),
+            ),
+            (
+                vec![seen("right"), seen("other"), given("wrong")],
+                ("ABC-1710", "", none),
+            ),
+            (
+                vec![wrote("other"), given("wrong")],
+                (&page("wrong"), "", None),
+            ),
+        ] {
+            let mut got = Vec::new();
+            trackers("ABC-1710?", &known, true, &mut got);
+            let l = &got[0];
+            let is = (&*l.target, &*l.from, l.wont.as_deref());
+            assert_eq!((got.len(), is), (1, want), "{known:?}");
+            // The same where the question itself has the address.
+            if let Some(g) = known.iter().find(|s| s.from == "message") {
+                let mut own = looks(&format!("[the form]({0}) or {0}", g.target), "/w");
+                right_workspace(&mut own, &known);
+                let is = (&*own[0].target, &*own[0].from, own[0].wont.as_deref());
+                assert_eq!((own.len(), is), (1, want), "{known:?}");
+                assert_eq!(own[0].label, "the form");
+                // Its name is no address that it doesn't open.
+                let mut own = looks(&g.target, "/w");
+                right_workspace(&mut own, &known);
+                assert_eq!(
+                    own[0].label.contains("wrong"),
+                    own[0].target.contains("wrong")
+                );
+            }
+        }
+        // Other links are left alone, and one that is no `maybe` any more says so.
+        let mut own = looks("https://example.com/ABC-1710 /w/a.png", "/w");
+        let was = own.clone();
+        let two = [seen("right"), seen("other")];
+        right_workspace(&mut own, &two);
+        assert_eq!(own, was);
+        let mut own = looks(&page("wrong"), "/w");
+        own[0].maybe = true;
+        right_workspace(&mut own, &two);
+        assert!(!own[0].maybe && own[0].wont.is_some());
+    }
+
     #[test]
     fn only_an_issues_page_of_a_known_tracker_says_where_it_is() {
         let linear = |ws: &str| format!("https://linear.app/{ws}/issue/");
         let jira = "https://my-shop.atlassian.net/browse/".to_owned();
+        let tracker_bases = |text: &str| {
+            let of = |p: TrackerPage| (p.key, p.base);
+            tracker_pages(text).into_iter().map(of).collect::<Vec<_>>()
+        };
         for (text, key, base) in [
             (
                 "https://linear.app/shop/issue/ABC-12",

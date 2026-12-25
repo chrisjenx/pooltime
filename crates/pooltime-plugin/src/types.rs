@@ -360,7 +360,8 @@ pub struct Shown {
     /// `message` (in the session's text), `dialog` (in a question), `made` (written by a tool),
     /// `sent` (to the owner), `used` (an issue or pull request of the session's own repository
     /// that it worked with, `#12`) or `tracker` (where the issues of the key `label` are, up to
-    /// their id: `https://linear.app/shop/issue/`).
+    /// their id: `https://linear.app/shop/issue/`; `tracker_said` where no tool said so, only the
+    /// session or its owner).
     pub from: String,
     /// Why it does not open: `gone`, `folder`, `big` or `refused`. None where it does, or where
     /// nobody looked.

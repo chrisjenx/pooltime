@@ -3,6 +3,7 @@
 //! transcript, across the owner's messages: a question often says "the drawings" of links several
 //! messages earlier. Whether each opens is looked up on this machine ([`check`]).
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
@@ -18,9 +19,11 @@ const MAX_LINKED: usize = 48;
 const MAX_MADE: usize = 24;
 /// And of the issues and pull requests it worked with.
 const MAX_USED: usize = 48;
-/// The most trackers' keys kept, and the most places of one: two say that nobody knows which.
-const MAX_KEYS: usize = 32;
-const MAX_PLACES: usize = 2;
+/// The most places of trackers kept, and the most of one key: two say that nobody knows which.
+const MAX_TRACKERS: usize = 64;
+const MAX_PLACES: usize = 8;
+/// Tools whose result a model wrote.
+const REPORTERS: &[&str] = &["Agent", "Task"];
 /// The longest command looked into for files.
 const MAX_COMMAND: usize = 20_000;
 /// Stands for the files of a folder, until [`check`].
@@ -78,7 +81,7 @@ fn shown(
 ) -> Vec<Shown> {
     let (mut linked, mut made) = (Vec::new(), Vec::new());
     let mut used: Vec<u64> = Vec::new();
-    let mut trackers: Vec<(String, String)> = Vec::new();
+    let mut trackers = Trackers::default();
     let mut cwd = String::new();
     for line in rows {
         // Most rows are what tools gave back: of those only where a tracker is counts.
@@ -96,14 +99,8 @@ fn shown(
         {
             continue;
         }
-        if tracker {
-            let said = row.pointer("/message/content").unwrap_or(&Value::Null);
-            strings(said, &mut |s| {
-                for found in looks::tracker_bases(s) {
-                    add_tracker(&mut trackers, found);
-                }
-            });
-        }
+        let content = row.pointer("/message/content").unwrap_or(&Value::Null);
+        trackers.note(content, of_kind("assistant"), tracker);
         if !of_kind("assistant") {
             continue;
         }
@@ -158,32 +155,74 @@ fn shown(
     linked.append(&mut made);
     linked.sort_by_key(|s| s.at);
     used.reverse();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     used.retain(|n| seen.insert(*n));
     linked.extend(used.into_iter().take(MAX_USED).map(|n| Shown {
         target: format!("#{n}"),
         from: "used".into(),
         ..Shown::default()
     }));
-    linked.extend(trackers.into_iter().map(|(key, base)| Shown {
-        label: key,
-        target: base,
-        from: looks::TRACKER.into(),
-        ..Shown::default()
-    }));
+    linked.extend(trackers.places);
     linked
 }
 
-/// Keep where a tracker's issues are, each place of a key once.
-fn add_tracker(all: &mut Vec<(String, String)>, (key, base): (String, String)) {
-    let mut places = all.iter().filter(|(k, _)| *k == key);
-    if places.clone().any(|(_, b)| b.eq_ignore_ascii_case(&base))
-        || places.clone().count() >= MAX_PLACES
-    {
-        return;
+/// Where trackers' issues are, by what a session's rows have ([`looks::tracker_pages`]).
+#[derive(Default)]
+struct Trackers {
+    places: Vec<Shown>,
+    /// The addresses the session wrote so far: a result that has one may only repeat it.
+    wrote: HashSet<String>,
+    /// The calls whose result is a model's word.
+    reports: HashSet<String>,
+}
+
+impl Trackers {
+    /// Read the `content` of a row, the session's `own` or not; `any`: it may have an address.
+    fn note(&mut self, content: &Value, own: bool, any: bool) {
+        let parts = content
+            .as_array()
+            .map_or(std::slice::from_ref(content), Vec::as_slice);
+        for c in parts {
+            let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
+            if own && of("type") == "tool_use" && REPORTERS.contains(&of("name")) {
+                self.reports.insert(of("id").to_owned());
+            }
+            if !any {
+                continue;
+            }
+            let tool =
+                !own && of("type") == "tool_result" && !self.reports.contains(of("tool_use_id"));
+            strings(c, &mut |s| {
+                for page in looks::tracker_pages(s) {
+                    let seen = tool && !self.wrote.contains(&page.whole);
+                    if own {
+                        self.wrote.insert(page.whole);
+                    }
+                    let from = if seen {
+                        looks::TRACKER
+                    } else {
+                        looks::TRACKER_SAID
+                    };
+                    self.add(page.key, page.base, from);
+                }
+            });
+        }
     }
-    if places.next().is_some() || all.len() < MAX_KEYS {
-        all.push((key, base));
+
+    fn add(&mut self, key: String, base: String, from: &str) {
+        let same = |s: &&Shown| s.label == key && s.from == from;
+        let of_key = self.places.iter().filter(same);
+        let known = of_key.clone().any(|s| s.target.eq_ignore_ascii_case(&base));
+        // A second place of a key always counts: with only one kept it would look certain.
+        let room = self.places.len() < MAX_TRACKERS || of_key.clone().next().is_some();
+        if !known && room && of_key.count() < MAX_PLACES {
+            self.places.push(Shown {
+                label: key,
+                target: base,
+                from: from.to_owned(),
+                ..Shown::default()
+            });
+        }
     }
 }
 
@@ -677,10 +716,65 @@ mod tests {
             got,
             [
                 ("ABC", shop, "tracker"),
-                ("ABC", other, "tracker"),
-                ("OWN", shop, "tracker"),
+                ("ABC", other, "tracker_said"),
+                ("OWN", shop, "tracker_said"),
             ]
         );
+    }
+
+    /// A result that only repeats an address the session wrote before says nothing of its own; one
+    /// with another address does, and a subagent's report is a model's word.
+    #[test]
+    fn a_tool_that_repeats_the_session_is_no_witness() {
+        let page = |ws: &str, more: &str| format!("https://linear.app/{ws}/issue/ABC-1{more}");
+        let gave = |id: &str, text: String| {
+            let c = json!([{"type": "tool_result", "tool_use_id": id, "content": text}]);
+            json!({"type": "user", "message": {"content": c}}).to_string()
+        };
+        let calls = |id: &str, name: &str, input: Value| {
+            let c = json!([{"type": "tool_use", "id": id, "name": name, "input": input}]);
+            row("2026-01-01T10:00:00Z", c)
+        };
+        let of = |rows: Vec<String>| {
+            let got = shown(None, rows.into_iter(), |_| true).into_iter();
+            let got = got.filter(|s| s.from.starts_with("tracker"));
+            let ws = |s: &Shown| s.target.split('/').nth(3).unwrap_or_default().to_owned();
+            got.map(|s| (ws(&s), s.from)).collect::<Vec<_>>()
+        };
+        let is = |ws: &str, from: &str| (ws.to_owned(), from.to_owned());
+        let wrote = || {
+            calls(
+                "a",
+                "Write",
+                json!({"content": format!("See {}.", page("wrong", ""))}),
+            )
+        };
+        let echo = || gave("a", format!("1\t{}\n", page("Wrong", "")));
+        assert_eq!(of(vec![wrote(), echo()]), [is("wrong", "tracker_said")]);
+        assert_eq!(
+            of(vec![wrote(), echo(), gave("b", page("right", "/form"))]),
+            [is("wrong", "tracker_said"), is("right", "tracker")]
+        );
+        // The tracker's own answer about the issue it asked for has the title.
+        assert_eq!(
+            of(vec![wrote(), gave("a", page("wrong", "/the-form"))]),
+            [is("wrong", "tracker_said"), is("wrong", "tracker")]
+        );
+        // What a tool said first is the session's to repeat.
+        assert_eq!(
+            of(vec![
+                gave("a", page("right", "")),
+                says("2026-01-01T10:00:00Z", &page("right", ""))
+            ]),
+            [is("right", "tracker"), is("right", "tracker_said")]
+        );
+        for name in ["Agent", "Task"] {
+            let rows = vec![
+                calls("a", name, json!({"prompt": "Look"})),
+                gave("a", page("guess", "")),
+            ];
+            assert_eq!(of(rows), [is("guess", "tracker_said")], "{name}");
+        }
     }
 
     fn says(at: &str, text: &str) -> String {
