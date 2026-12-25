@@ -31,7 +31,7 @@ use super::{db_path, Assistant, ItemText, Lookup};
 use crate::config::{Care, Level, ProfilePolicy};
 use crate::fleet::ask::{self, Askable, Missing, Refusal};
 use crate::fleet::claude::actions::REPLY_QUEUED;
-use crate::fleet::claude::peek::MAX_SAID;
+use crate::fleet::claude::peek::{HIDDEN, MAX_SAID};
 use crate::fleet::guess;
 use crate::fleet::looks::{self, Look};
 use crate::fleet::proto::{
@@ -2202,11 +2202,17 @@ fn dialog_answers(peek: &Peek, stall: StallKind) -> Vec<String> {
             .options
             .iter()
             .map(|o| guess::plain(&o.label))
-            .filter(|l| !l.is_empty())
+            .filter(|l| !l.is_empty() && !hides(l))
             .take(9)
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Whether part of `label` is masked. Sent as a message it would name nothing the session knows,
+/// so it is none of the ready answers.
+fn hides(label: &str) -> bool {
+    label.contains(HIDDEN)
 }
 
 /// Whether every label of `q` can be offered as an answer, whole ([`MAX_LABEL`]).
@@ -2226,11 +2232,16 @@ fn dialog_parts(peek: &Peek, stall: StallKind) -> Vec<BriefPart> {
     asked
         .iter()
         .take(MAX_QUESTIONS)
-        .map(|q| BriefPart {
-            label: q.header.as_deref().map(short).unwrap_or_default(),
-            ask: short(&q.question),
-            options: q.options.iter().map(|o| o.label.clone()).collect(),
-            ..BriefPart::default()
+        .map(|q| {
+            let labels = q.options.iter().map(|o| o.label.clone());
+            let options: Vec<String> = labels.filter(|l| !hides(l)).collect();
+            BriefPart {
+                label: q.header.as_deref().map(short).unwrap_or_default(),
+                ask: short(&q.question),
+                left_out: q.options.len() - options.len(),
+                options,
+                ..BriefPart::default()
+            }
         })
         .collect()
 }
@@ -2253,11 +2264,11 @@ fn cleaned(v: &JudgeVerdict, detected: StallKind) -> JudgeVerdict {
     });
     v.reply = v.reply.filter(|t| !t.is_empty());
     let recommended = v.brief.recommend_reply.as_deref().map(clean);
-    v.brief.recommend_reply = recommended.filter(|t| !t.is_empty());
+    v.brief.recommend_reply = recommended.filter(|t| !t.is_empty() && !hides(t));
     for t in &mut v.suggested_answers {
         *t = clean(t);
     }
-    v.suggested_answers.retain(|t| !t.is_empty());
+    v.suggested_answers.retain(|t| !t.is_empty() && !hides(t));
     for p in &mut v.brief.parts {
         // One left empty is dropped when the brief is tidied; the pick's place stays right.
         for o in &mut p.options {
@@ -4859,6 +4870,39 @@ mod tests {
             assert_eq!(parts.len(), 2);
             assert_eq!((parts[1].label.as_str(), parts[1].pick), ("Cup", None));
             assert_eq!(parts[1].options, ["Tall", "Wide"]);
+        }
+    }
+
+    /// A ready answer goes as a message, where only the session's machine knows what is masked.
+    #[tokio::test]
+    async fn a_label_with_a_masked_part_is_no_ready_answer() {
+        let labels = ["Use xoxb-•••", "The other one", "Neither"];
+        let one = || vec![asks("Which key?", "Key", &labels)];
+        let bare = JudgeVerdict {
+            owner_question: None,
+            suggested_answers: vec![],
+            ..verdict(Verdict::Hold, Confidence::High, None)
+        };
+        let mut its = bare.clone();
+        its.suggested_answers = labels.map(String::from).to_vec();
+        its.brief.recommend_action = Some("reply".into());
+        its.brief.recommend_reply = Some(labels[0].into());
+        for v in [None, Some(bare.clone()), Some(its)] {
+            let i = dialog_item("answer: Which key?", one(), v).await;
+            assert_eq!(i.suggested_answers, ["The other one", "Neither"]);
+            let says = i.brief.and_then(|b| b.recommend_reply);
+            assert_eq!(says, None);
+        }
+        let two = || {
+            let mut all = one();
+            all.push(asks("Which cup?", "Cup", &["Tall", "Wide"]));
+            all
+        };
+        for v in [None, Some(bare)] {
+            let i = dialog_item("answer: Which key?", two(), v).await;
+            let part = &i.brief.unwrap().parts[0];
+            assert_eq!(part.options, ["The other one", "Neither"]);
+            assert_eq!(part.left_out, 1);
         }
     }
 

@@ -4,6 +4,7 @@
 
 use pooltime_plugin::Question;
 
+use super::claude::peek::HIDDEN;
 use super::guess;
 use super::proto::{
     cut, one_line, AskType, BriefPart, DialogOption, DialogQuestion, ItemBrief, JudgeVerdict,
@@ -66,7 +67,9 @@ pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion
             let new = !options
                 .iter()
                 .any(|h| flat(&h.label).eq_ignore_ascii_case(&flat(&label)));
-            let fits = label.chars().count() <= ItemBrief::OPTION_MAX && options.len() < OPTIONS;
+            // One with a masked part would name nothing the session knows.
+            let whole = !label.contains(HIDDEN) && label.chars().count() <= ItemBrief::OPTION_MAX;
+            let fits = whole && options.len() < OPTIONS;
             if label.is_empty() || !new || !fits {
                 continue;
             }

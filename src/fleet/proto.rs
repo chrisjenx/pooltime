@@ -2477,11 +2477,13 @@ impl ItemBrief {
             let basis = known(p.basis, &Self::BASES);
             let mut pick = p.pick;
             let mut options: Vec<String> = Vec::new();
-            let mut left_out = 0;
+            let mut left_out = p.left_out;
             for (n, o) in p.options.iter().enumerate() {
                 let text = one_line(o);
                 let new = !text.is_empty() && !options.iter().any(|have| key(have) == key(&text));
-                let fits = text.chars().count() <= Self::OPTION_MAX && options.len() < 4;
+                // A label with a masked part is no answer in words.
+                let whole = !text.contains(crate::fleet::claude::peek::HIDDEN);
+                let fits = whole && text.chars().count() <= Self::OPTION_MAX && options.len() < 4;
                 let keep = new && fits;
                 left_out += usize::from(new && !fits);
                 if n == p.pick.unwrap_or(usize::MAX) {
