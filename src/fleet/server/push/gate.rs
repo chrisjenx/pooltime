@@ -67,8 +67,8 @@ pub struct News {
 
 /// The pushes held back while the owner is active, at most one per session and kind (a newer one
 /// replaces it, as it would replace it on the phone): a session's held wait and its held move
-/// are kept apart, so a move never drops a needs-input that still waits. So is its news, until
-/// it is known which of them goes ([`Held::release`], [`Held::release_news`]).
+/// are kept apart, so a move never drops a needs-input that still waits. So is its news, which
+/// goes unless a wait does ([`Held::release_news`]).
 #[derive(Default)]
 pub struct Held {
     items: HashMap<String, Item>,
@@ -175,8 +175,8 @@ impl Held {
     /// may bring the push up to date) says it [`Still::Waits`], is
     /// kept unsent while that is [`Still::Unknown`] (for at most [`FORGET_AFTER`]); a finish while
     /// its session `still_finished` (it did not start a new turn) and no view saw input after it
-    /// (`seen_after`), and its session has no news to go, which says more. What it returns stays
-    /// held until [`Held::sent`] (a catch-up the cap cut short is retried).
+    /// (`seen_after`). What it returns stays held until [`Held::sent`] (a catch-up the cap cut
+    /// short is retried).
     pub fn release(
         &mut self,
         now: Instant,
@@ -184,11 +184,9 @@ impl Held {
         still_finished: impl Fn(&str) -> bool,
         seen_after: impl Fn(Instant) -> bool,
     ) -> Vec<Transition> {
-        let news = &self.news;
         self.items.retain(|id, item| {
             if !waits(item.transition.event) {
-                let has_news = news.get(id).is_some_and(|n| !seen_after(n.at));
-                return still_finished(id) && !seen_after(item.at) && !has_news;
+                return still_finished(id) && !seen_after(item.at);
             }
             match still(&mut item.transition) {
                 Still::Waits => {
