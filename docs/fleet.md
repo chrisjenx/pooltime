@@ -2887,10 +2887,10 @@ those that ask nothing. From 158 columns the right side lists the decisions inst
  Nothing needs you
   acme/analytics            4 working                            4, 4 working      safe
 
- Since 13:46 I handled 3 for you
+ Since 13:46 I answered 3 for you
 ```
 
-The last line is there when I handled any.
+The last line is there when I answered any.
 
 The order is most decisions first, then the longest wait. It is worked out when you come to the
 screen and holds while you are on it. When there are more projects than rows it scrolls (`↓ 3 more
@@ -2919,13 +2919,19 @@ opening a session:
 
  Decisions                                                   enter sends · u undoes it within 5s
 ❯ Empty-cart copy                                                              checkout-copy · 2h
-    Pick the short or the friendly empty-cart line.
-    Now        PR #88 has both drafts
-    Done       Both passed review
+    It asks    Both drafts passed review and are in PR #88.
 
-    I'd say    1  Keep the short one                                                    tab agree
-               2  Use the friendly one
-    Why        You said this the last 3 times a shop-app session asked you something.
+    Ask · Copy · its question, my options
+
+    Which line should the empty cart show?
+    ❯ ✦ 1. Keep the short one
+           "Your cart is empty." It fits every language.
+        2. Use the friendly one
+           Two lines on a phone.
+        3. Type something else
+    ✦ I'd say · You chose the short one on the wishlist page too.
+
+    enter to submit · 1-3 to pick · space to add a note
 
   Coupon stacking                                                                    coupons · 1h
     Decide whether two coupons stack.                              guess "One coupon per order"
@@ -2941,8 +2947,9 @@ A decision is called by its topic when the judge wrote one, else by the first cl
 of you (all of it up to 48 characters). It has the same name open or not; on a line that is not open the rest of
 that sentence follows in grey, where all of it fits.
 
-The decision under the cursor is open: the card's brief (below) and its answers, each in full. Once `enter` would send, a line under its answers says
-[what that does](#what-sending-does) (`enter  merges #12`). On an answered line the cursor shows
+The decision under the cursor is open: what the session said, and [the question dialog](#the-question-dialog); one that has
+no dialog (a permission prompt, a nudge, anything from an older fleet server) shows the card's brief (below) and its answers, each in full. Once `enter` would send, a line under its answers says
+[what that does](#what-sending-does) (`enter merges #12`). On an answered line the cursor shows
 the whole reply, an answer to a line. The others are two
 lines each, or one where the judge wrote no topic: the second would say the first again. When not all of them fit, room goes in this order: the blank lines between the closed
 decisions, those around the open one, the one inside it, the closed ones' second line, then of the
@@ -2952,7 +2959,7 @@ and the project's own two lines go first. After that the page scrolls (`Decision
 answer ready to agree with comes first, then those with a guess, then the rest, and last what is to be
 left alone, each by the longest wait; the order holds while the page is
 open, and what arrives meanwhile goes last (`· 1 new`). Below them are the project's other sections:
-Working, Other sessions, To check and Handled since you last looked. They are folded, and open on a page with nothing
+Your jobs (what you put off), Working, Other sessions, To check and Answered for you. They are folded, and open on a page with nothing
 to decide. The [sessions](#the-sessions-of-a-project) of a folded one are named on its line. From 158 columns the right side shows
 what the open decision's session said and its recent lines (and, on the first screen, the decisions of
 the project under the cursor).
@@ -2960,10 +2967,11 @@ the project under the cursor).
 | Key | Does |
 |---|---|
 | `↑` `↓`, the wheel, a click | move between the decisions and the sections; a click never agrees, picks or sends |
-| `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), gets a tick; any other suggested action is done at once. It never sends |
-| `1`-`9` | tick that answer; of several questions, answer the marked one |
+| `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), is picked; any other suggested action is done at once. It never sends |
+| `1`-`9` | pick that answer; of several questions, answer the marked one |
 | `backspace` | of several questions, back to the one before |
-| `space`, `r` | write your own words under what the cursor is on: a question, an answered decision (more for its session) or a session |
+| `space`, `r` | write your own words at what the cursor is on: a question (a note, where an option is picked), an answered decision (more for its session) or a session |
+| `ctrl+v` | put the image on the clipboard in what you write |
 | `/` | write on the line at the bottom: new work in this project (below) |
 | `enter` | send what is given (see below). With nothing given it does nothing; with nothing left to decide, and once nothing is held, it opens the next project of the profile |
 | `u` | take the newest held answer back; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
@@ -2977,6 +2985,53 @@ the project under the cursor).
 | `l` / `L` / `c` | the project's level / this session's own level / the project's care |
 | `ctrl+c` | clear the answer to one question: the words being typed, else the marked question's, else the last one given (`ctrl+y` while writing puts the words back); with nothing given, press twice to quit |
 | `←`, `esc` | back to the projects (`esc` first stops writing, then takes the ticks off: `esc clear ticks` where words stay) |
+
+#### The question dialog
+
+A decision looks and works like Claude Code's own question dialog, filled in by the assistant. `✦`, on a colour of
+its own with the option in bold, marks what the assistant would answer. It stays there when you pick something else,
+and is never on what only the session recommends (`(Recommended)`). The title says whose words you read: `its question,
+my options`, `my wording of its question`, `it asked nothing; my question and options`. The row under the options says
+why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
+
+- **`enter` sends what the pointer (`❯`) is on**, and the row above the footer says so. The pointer starts on the
+  assistant's pick when that rests on a rule or an answer of yours. A guess and an answer that does something lasting
+  are only marked: `tab` or the number picks it, then `enter` sends. With something to look at first, a job, or a
+  question that was not read, there is no pick.
+- `↑` `↓` move the pointer and at the ends leave the decision; `1`-`9` pick; none of them ever sends. `tab` goes back to the
+  assistant's pick, `esc` to how the decision opened. The words you wrote stay.
+- **Your own words** go on the last row, `Type something else`: its number, or `space` with nothing picked, writes there.
+  `space` on an option adds a note to it (`Note: …`), and `backspace` at its start makes it your own answer. Other
+  letters are commands, never an answer.
+- **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You unticked 1 and added 3.`).
+- **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
+  question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every answer with why,
+  and which are yours. `enter` sends them all from any tab once each question has one. Without
+  [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as one message, and `Submit` says so.
+- `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
+
+**A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,
+and `not settled` for what is still open. Where they don't fit they are a tab of their own (`Ask  Job   Data form`), shown first. "Done" is never
+picked for you. "Later" puts the job under `Your jobs`, where only `Is it done now?` is left to answer. Where nothing says what
+to change, the pick is to ask the session first; `enter` sends that and the job stays here.
+
+**A question nobody read** (at `watch`, or while a read waits) is a dialog too, with the session's own list, "Yes, go ahead" and "No,
+leave it" for an offer, or only your own words, and says why there is no pick.
+
+**Answered for you** lists what the assistant sent by itself: each question with its answer, and what that rests on.
+
+**Images.** `ctrl+v`, or an image file dropped on the terminal, puts `[Image #1]` in what you write: your own words, a
+note, words to a session, the line of a project. With nothing being written it starts that. A picked option alone
+carries none. The image goes with the words that name it: 25 MB at most, and for an answer the server needs
+`assistant_images`. One that can't be read stops the answer, and your words are back (`not sent: image 1 can't be
+read`). Quitting prints where the images of words that were not sent are.
+
+**Completions.** `@` lists the files of the session you write to and a leading `/` its skills and commands; on a project's
+line they are machines, and the skills and commands there. The list opens under the row you write on (over the line) and moves nothing. `tab` or
+`enter` takes the pick, `esc` closes the list. A second `enter` within 150 ms sends nothing. On the line a task that starts
+with just the name of a skill offers that skill: `ship` becomes `/ship`.
+
+#### Answers without a dialog
 
 **Answering in place.** What you give shows at its question, and only there. A tick (`✓`) takes the place of the
 number of the answer you picked. `space` opens a line under the question, and what you type on it is the answer:
@@ -3022,8 +3077,8 @@ only once the server has confirmed it.
 
 #### What sending does
 
-`enter` sends without asking. What the answer does is said before, on a line under the answers, from the moment `enter`
-would send it, and again on its held line for the 5 seconds in which `u` takes it back:
+`enter` sends without asking. What the answer does is said before, on a line under the answers (in a dialog in place of the keys: `enter merges
+#12 · 5 seconds to take it back with u`), from the moment `enter` would send it, and again on its held line for the 5 seconds in which `u` takes it back:
 
 ```
     I'd say    ✓  Merge it
@@ -3066,8 +3121,8 @@ goes back to the answers as they were (`nothing sent`).
 itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
 the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
 assistant sent) are ignored for 600 ms, and `tab` and `enter` for 150 ms: `tab` and
-`enter` in turn answer one decision after another without a wait, and `enter` alone does nothing there. A decision the
-cursor comes to by itself never has a live answer: what you gave there before is grey (`Not sent`) until `tab` takes it up
+`enter` in turn answer one decision after another without a wait, and `enter` alone does nothing there. What you gave earlier at a decision the
+cursor comes to by itself is grey (`Not sent`) until `tab` takes it up
 (`tab your answers again`). While an answer is held, `enter` never opens the next project, so it can't cut the 5
 seconds short. When the page changed under you instead (the row was answered
 elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
@@ -3304,7 +3359,7 @@ no step is left the row says `it didn't say what to change`, or `couldn't read #
 `tab` asks the session for the steps. With an older server or agent, an
 item that offers "Done" says that `the steps are not listed here`.
 
-**Several questions** at once are answered one by one, on the page and on the card:
+**Several questions** at once are tabs of [the dialog](#the-question-dialog). Without one (an older fleet server) they are answered one by one, on the page and on the card:
 
 ```
 ❯ Kettle page                                                                         kettles · 1h
@@ -3399,7 +3454,7 @@ its reply or how sure it is, and a level that sends gets none (raised to one whi
 flight, the stall is judged again without them): they never widen what the assistant
 sends by itself, which the hard limits, the keyword screen and the level's rules still decide.
 
-The numbered answers are the session's options, the assistant's
+Without [a dialog](#the-question-dialog) the numbered answers are the session's options, the assistant's
 suggested answers, or ready-made replies: "Merge it" once its checks passed (else "Merge it once the
 checks pass"), "Close it" for an open PR,
 none for a draft; "CI is done, carry on" only when it waits on CI or the checks; "Carry on" when it
@@ -3447,7 +3502,7 @@ session can't be read (its machine is offline, or an older agent), the card show
 the server has it.
 
 The card opens for **reading**: nothing you type goes to the session. Answers are given on it as on the page, in the same
-places: **`tab` agrees** (a tick; `enter` then sends it, `esc` takes it off), `1`-`9` tick an answer, `space` writes your
+places: **`tab` agrees** (`enter` then sends it, `esc` takes it off), `1`-`9` pick an answer, `space` writes your
 own words under the question, and what is given on one shows on the other. Where the recommendation is an action (but [asking the session first](#asking-the-session-first), which is ticked), `tab` does it at once: opens the session for a
 permission prompt, keeps a sent reply, or leaves the item on the page and goes back to it; with no
 suggestion it does nothing and says so. `tab` never replaces words you typed, is ignored for the

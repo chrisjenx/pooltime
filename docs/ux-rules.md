@@ -32,7 +32,7 @@ These three hold for every screen.
 
 2. **The terminal view answers to the same keys and gestures as the tool it wraps, including new line, quit, rename, reorder and line editing.**
    - Check: Recording: go through the wrapped tool's list of keys, one by one, in both.
-   - Evidence: 19 (2 after shipping)
+   - Evidence: 20 (3 after shipping); the assistant's decisions work as Claude Code's question dialog
    - Automatic test: Yes. A table of keys and expected results, run against every input and list.
 
 3. **Never show machine text: no raw tags, control codes or broken characters, and long system messages fold to one row.**
@@ -92,7 +92,7 @@ These three hold for every screen.
 
 14. **A question shows in full with real choices and readable formatting, takes the composer's place, and leaves the conversation in view.**
     - Check: Screenshot with a long question, four choices and the keyboard open.
-    - Evidence: 4 (4 after shipping)
+    - Evidence: 5 (5 after shipping); a decision in the assistant is the question dialog, with what it asks above it
     - Automatic test: Yes. Assert each choice can be picked, text typed elsewhere is never taken as the answer, and part of the transcript stays visible.
 
 15. **Notify once, on one channel, only when the user must act, and never about the session already on screen.**
