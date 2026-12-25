@@ -96,9 +96,9 @@ fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
 struct Known {
     flag: NeedsYou,
     /// The owner was told of it: a push with it reached a device ([`Detector::told`], also before
-    /// this server started), or it needs none (on an automated session, or its shell ended
-    /// behind a flag they were told of). Kept per flag, not per device: a device that missed a shell's flag before the agent's
-    /// covered it hears of it only by a reminder.
+    /// this server started), or it needs none (on an automated session). Kept per flag, not per
+    /// device: a device that missed a shell's flag before the agent's covered it hears of it only
+    /// by a reminder.
     told: bool,
     /// It was given out as news since it came up, or since its shell was started again.
     given: bool,
@@ -263,7 +263,10 @@ impl Detector {
                 continue;
             }
             let asks = waiting && !waited;
-            if news && waiting && waited {
+            // One that had to wait came up while its session worked: the question's push said
+            // nothing of it.
+            let had_to_wait = (s.info.needs_you.as_ref()).is_some_and(|f| f.not_before.is_some());
+            if news && waiting && waited && !had_to_wait {
                 self.late_flags
                     .push(flag_transition(s, PushEvent::NeedsInput));
             } else if news {

@@ -282,17 +282,10 @@ impl FleetState {
     pub(super) fn flag_told(&self, session_id: &str, what: &str) -> anyhow::Result<()> {
         let store = self.needs_you();
         let flags = self.registry().untold(session_id, what);
-        self.tell_locked(store.as_ref(), session_id, &flags)
-    }
-
-    fn tell_locked(
-        &self,
-        store: Option<&NeedsYouStore>,
-        session_id: &str,
-        flags: &[String],
-    ) -> anyhow::Result<()> {
-        self.registry().tell_flags(session_id, flags);
-        store.map_or(Ok(()), |s| s.tell(session_id, flags))
+        self.registry().tell_flags(session_id, &flags);
+        store
+            .as_ref()
+            .map_or(Ok(()), |s| s.tell(session_id, &flags))
     }
 
     /// `session_id` was removed: its flag goes, and what the owner dismissed of it.
@@ -333,16 +326,12 @@ impl FleetState {
             new.as_ref().is_some_and(same)
         };
         if old.as_ref().is_some_and(|o| !goes_on(o)) {
-            // A shell's flag behind it often says the same in other words. Has its shell ended,
-            // the owner was told of it with this one. One that runs on may wait for something
-            // else: it is told of unless it ends soon too.
-            if self.registry().told_of(session_id, AGENTS) {
-                let over = self.registry().waiting_shells(session_id, true);
-                self.tell_locked(store, session_id, &over)?;
-            }
-            let runs = self.registry().waiting_shells(session_id, false);
+            // A shell's flag behind it often says the same in other words, but may be of another
+            // wait: it is told of unless its shell ends soon too. One that has just ended may be
+            // started again by the very turn that settles this flag.
+            let behind = self.registry().waiting_shells(session_id, false);
             let until = std::time::Instant::now() + DELAY;
-            self.registry().delay_shells(session_id, &runs, until);
+            self.registry().delay_shells(session_id, &behind, until);
             if let Some(store) = store {
                 store.untell(session_id)?;
             }
@@ -591,15 +580,15 @@ mod tests {
                 let now = listed(&st);
                 assert_eq!(now.is_some(), !ended, "{way}: at once if it runs");
                 report(&st, &["b1"]);
-                match (listed(&st), ended) {
-                    (Some(f), false) => {
-                        let at = f.not_before.unwrap();
-                        assert!(!f.told && at >= before + DELAY, "{way}");
-                        assert!(at <= Instant::now() + DELAY);
-                    }
-                    // Started again: one wait, which the owner was told of or dismissed.
-                    (f, true) => assert!(f.is_none_or(|f| f.told), "{way}"),
-                    (None, false) => panic!("{way}: lost"),
+                // Started again, an ended one is still the wait the owner dismissed; else it may
+                // be another than the one that went.
+                let gone = ended && way == "dismiss";
+                let f = listed(&st);
+                assert_eq!(f.is_none(), gone, "{way} {ended}");
+                if let Some(f) = f {
+                    let at = f.not_before.unwrap();
+                    assert!(!f.told && at >= before + DELAY, "{way} {ended}");
+                    assert!(at <= Instant::now() + DELAY);
                 }
                 drop(st);
                 // After a restart it is not lost.
@@ -607,7 +596,7 @@ mod tests {
                 report(&st, &["b1"]);
                 st.registry().set_needs_you("s1", None);
                 let f = listed(&st);
-                assert_eq!(f.is_some_and(|f| !f.told), !ended, "{way}");
+                assert_eq!(f.is_some_and(|f| !f.told), !gone, "{way} {ended}");
                 st.forget_flag("s1").unwrap();
             }
         }

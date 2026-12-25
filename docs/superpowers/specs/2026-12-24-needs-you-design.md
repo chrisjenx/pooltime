@@ -52,9 +52,10 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
   this each restart would push again. Meanwhile it pushes nothing, keeps no "finished" back, and one
   that did not show does not come up.
 - A shell's flag behind the agent's often says the same in other words, but may be another wait. When the
-  agent's is settled, replaced or dismissed, one whose shell has ended goes with it. One that still runs
-  is listed as soon as no other covers it, and pushed 2 minutes later if the shell still runs then and
-  the owner was not told of it before.
+  agent's is settled, replaced or dismissed, one that runs is listed as soon as no other covers it, and
+  pushed 2 minutes later if the shell still runs then and the owner was not told of it before. So is one
+  that has just ended, if it is started again: a poll's end often wakes the turn that settles the flag.
+  Only the owner's dismissal takes an ended one along.
 - It moves with the session and outlasts a server restart, without a second push. Which flags the owner
   was told of is kept too, so one not pushed yet goes after the restart.
 

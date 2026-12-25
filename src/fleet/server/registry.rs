@@ -519,17 +519,19 @@ impl Registry {
             .flat_map(|s| &s.shell_waits)
     }
 
-    /// The shells of `session_id` that wait on the owner, or did and have `ended`, whether their
-    /// flags show or not.
+    /// The shells of `session_id` that wait on the owner, whether their flags show or not, and
+    /// those that did and have just ended; `ended`: only these.
     pub fn waiting_shells(&self, session_id: &str, ended: bool) -> Vec<String> {
-        let waits = self.waits_of(session_id).filter(|w| w.ended == ended);
+        let waits = self.waits_of(session_id).filter(|w| w.ended || !ended);
         waits.map(|w| w.shell_id.clone()).collect()
     }
 
     /// Push nothing of these shells' flags of `session_id` before `until`.
     pub fn delay_shells(&mut self, session_id: &str, shells: &[String], until: Instant) {
         let now = Instant::now();
-        self.delayed_shells.retain(|_, (_, at)| *at > now);
+        // One whose moment is just over is still to be seen as one that had to wait.
+        self.delayed_shells
+            .retain(|_, (_, at)| *at + Duration::from_secs(60) > now);
         if !shells.is_empty() {
             let shells = shells.iter().cloned().collect();
             self.delayed_shells

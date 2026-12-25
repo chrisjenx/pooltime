@@ -749,7 +749,7 @@ impl Dispatcher {
             live,
             |id| live(id) || needs.away.contains(id),
             |id| open_item(state, id),
-            |id| needs.flags.contains_key(id),
+            |id| needs.flags.contains_key(id) && !needs.early.contains(id),
         )
     }
 
@@ -1880,6 +1880,9 @@ struct Needs<'a> {
     flags: HashMap<&'a str, &'a str>,
     /// The sessions whose flag is of a shell that has ended.
     ended: HashSet<&'a str>,
+    /// The sessions whose flag is not pushed yet, as another just went
+    /// ([`crate::fleet::proto::NeedsYou::not_before`]): what a phone shows is of that one.
+    early: HashSet<&'a str>,
     /// The sessions of machines that are offline.
     away: HashSet<&'a str>,
 }
@@ -1899,6 +1902,9 @@ impl<'a> Needs<'a> {
                 needs.flags.insert(&s.info.session_id, &f.what);
                 if f.ended {
                     needs.ended.insert(&s.info.session_id);
+                }
+                if !f.told && f.not_before.is_some_and(|t| Instant::now() < t) {
+                    needs.early.insert(&s.info.session_id);
                 }
             }
         }
@@ -4719,12 +4725,12 @@ mod tests {
             let fake = fake::fake_fcm().await;
             let d = tempfile::tempdir().unwrap();
             let state = uncovered(d.path(), &fake, dismissed, over).await;
-            if over {
-                // Started again, it is still the same wait.
+            if dismissed && over {
+                // Started again, it is still the wait the owner dismissed.
                 s0_poll(&state, SessionState::Working, false);
                 may_go(&state);
                 a_tick().await;
-                assert_eq!(pushes(&fake), [FIRST], "{dismissed}");
+                assert_eq!(pushes(&fake), [FIRST]);
                 return;
             }
             // The poll sees the phone a moment later.
@@ -4747,20 +4753,47 @@ mod tests {
 
     #[tokio::test]
     async fn another_wait_behind_a_flag_that_goes_is_pushed_after_a_while() {
-        let case = async |dismissed: bool| {
+        let case = async |dismissed: bool, over: bool| {
             let fake = fake::fake_fcm().await;
             let d = tempfile::tempdir().unwrap();
-            let state = uncovered(d.path(), &fake, dismissed, false).await;
-            assert_eq!(pushes(&fake).len(), 1, "{dismissed}: not yet");
+            let state = uncovered(d.path(), &fake, dismissed, over).await;
+            if over {
+                // It ended just as the agent settled its flag, whose turn starts it again.
+                s0_poll(&state, SessionState::Working, false);
+                assert!(state.snapshot().sessions[0].info.needs_you.is_some());
+                a_tick().await;
+            }
+            // The notification of the flag that went goes meanwhile.
+            let first = ["Needs you: Plug in your iPhone", "clear"];
+            assert_eq!(bodies(&fake), first, "{dismissed} {over}: not yet");
             may_go(&state);
             a_tick().await;
             assert_eq!(
-                pushes(&fake)[1..],
+                bodies(&fake)[2..],
                 ["Needs you: Connect the phone by cable"],
-                "{dismissed}"
+                "{dismissed} {over}"
             );
         };
-        tokio::join!(case(false), case(true));
+        tokio::join!(case(false, false), case(true, false), case(false, true));
+    }
+
+    #[tokio::test]
+    async fn a_question_meanwhile_does_not_swallow_a_wait_that_is_told_of_later() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = uncovered(d.path(), &fake, false, false).await;
+        s0_poll(&state, SessionState::Blocked, false);
+        a_tick().await;
+        may_go(&state);
+        a_tick().await;
+        assert_eq!(
+            pushes(&fake),
+            [
+                "Needs you: Plug in your iPhone",
+                "Needs your input",
+                "Needs you: Connect the phone by cable"
+            ]
+        );
     }
 
     #[tokio::test]

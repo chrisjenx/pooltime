@@ -712,10 +712,11 @@ The phone gets one push for a new flag, and up to three reminders, only while th
 ([push.md](push.md#flags-and-news)).
 
 A session shows one flag at a time: its agent's first, then a waiting shell's. An agent can raise a
-dismissed flag again. A shell's stays away for that shell. When the agent's is settled or dismissed, that of a
-shell still running behind it shows. The two often say the same in other words, so it is pushed only if the shell
-still runs 2 minutes later. One whose shell has ended goes with the agent's. An agent's flag follows a session that
-moves. The fleet server
+dismissed flag again. A shell's stays away for that shell. When the agent's is settled, replaced or dismissed,
+that of a shell running behind it shows once no other covers it. The two often say the same in other words, so it is
+pushed only if the shell runs 2 minutes later. One whose shell has just ended shows if it is started again, unless
+you dismissed the agent's: then it goes with that. An agent's flag follows a
+session that moves. The fleet server
 keeps the agents' flags, which shells you dismissed and which flags you were told of in `fleet.db`, so a restart
 loses none of them and pushes each flag once.
 
