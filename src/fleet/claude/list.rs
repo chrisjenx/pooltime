@@ -301,6 +301,8 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
     let info = SessionInfo {
         claude: super::refresh::info(config_dir, pid, &job_id),
         automated: None,
+        needs_you: None,
+        shell_waits: Vec::new(),
         session_id,
         other_ids: Vec::new(),
         pinned: pin_order.is_some(),

@@ -21,7 +21,7 @@ const SETTLE: Duration = Duration::from_secs(30 * 60);
 /// How long after a removal that couldn't be tried it is tried again.
 const RETRY: Duration = Duration::from_secs(3600);
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
-/// Sweeps between two refreshes of the listed tags' [`KEEP`].
+/// Sweeps between two refreshes of the listed tags' [`KEEP`], and of the needs-you flags'.
 const SEEN_EVERY: u64 = 60;
 /// Characters kept of why a removal was refused.
 const KEPT_MAX: usize = 200;
@@ -332,15 +332,20 @@ pub fn spawn(state: &Arc<FleetState>) {
             tokio::time::sleep(SWEEP_EVERY).await;
             let Some(state) = weak.upgrade() else { return };
             let now_ms = crate::util::now_ms();
-            if let Some(store) = state.automated.as_ref().filter(|_| n % SEEN_EVERY == 0) {
+            if n % SEEN_EVERY == 0 {
                 let snap = state.snapshot();
                 let ids: Vec<&str> = snap
                     .sessions
                     .iter()
                     .map(|s| s.info.session_id.as_str())
                     .collect();
-                if let Err(e) = store.set_seen(&ids, now_ms) {
+                let tags = state.automated.as_ref();
+                if let Some(Err(e)) = tags.map(|s| s.set_seen(&ids, now_ms)) {
                     tracing::warn!("automated session tags: {e:#}");
+                }
+                let flags = state.needs_you();
+                if let Some(Err(e)) = flags.as_ref().map(|s| s.set_seen(&ids, now_ms)) {
+                    tracing::warn!("needs-you flags: {e:#}");
                 }
             }
             sweeper.sweep(&state, now_ms).await;

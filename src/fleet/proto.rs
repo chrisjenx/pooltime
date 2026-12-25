@@ -776,6 +776,14 @@ pub struct SessionInfo {
     /// owner). The server's to say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automated: Option<Automated>,
+    /// What the session needs from its owner, though it may still be working. The server's to
+    /// say: what an agent reports here is ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_you: Option<NeedsYou>,
+    /// The session's background shells that wait on its owner. The agent's to say, for the
+    /// server to make [`SessionInfo::needs_you`] of; not sent on to views.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shell_waits: Vec<ShellWait>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -852,6 +860,8 @@ impl Default for SessionInfo {
             model_info: None,
             claude: None,
             automated: None,
+            needs_you: None,
+            shell_waits: Vec::new(),
             pid: None,
             extra: serde_json::Map::new(),
         }
@@ -872,6 +882,50 @@ pub struct Automated {
     /// It has had a repeating schedule: never removed, even once the schedule is gone.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub repeats: bool,
+}
+
+/// Something only the owner can do that a session waits for ([`SessionInfo::needs_you`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NeedsYou {
+    /// One line that starts with a verb (`Plug in your iPhone`), at most 120 characters.
+    pub what: String,
+    /// The session has nothing else to do meanwhile.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+    pub source: FlagSource,
+    /// The shell that waits, when `source` is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell_id: Option<String>,
+    /// Unix milliseconds.
+    pub since: u64,
+}
+
+/// Who says a session needs its owner ([`NeedsYou::source`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagSource {
+    /// The session's agent said so.
+    Agent,
+    /// A background shell of the session waits on the owner.
+    Shell,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A background shell that waits on the session's owner ([`SessionInfo::shell_waits`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellWait {
+    pub shell_id: String,
+    /// As [`NeedsYou::what`].
+    pub what: String,
+    /// Unix milliseconds the shell started.
+    pub since: u64,
+    /// The session has no running turn and no other pending work than this shell.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub only_work: bool,
 }
 
 /// The Claude Code a running session is on ([`SessionInfo::claude`]).
@@ -2483,7 +2537,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// Cut at a word, where there is one to cut at.
-fn cut(one: String, max: usize) -> String {
+pub(crate) fn cut(one: String, max: usize) -> String {
     if one.chars().count() <= max {
         return one;
     }

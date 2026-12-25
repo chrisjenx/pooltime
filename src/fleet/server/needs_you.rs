@@ -1,0 +1,500 @@
+//! Flags of sessions that need their owner while they keep working
+//! ([`crate::fleet::proto::SessionInfo::needs_you`]). An agent raises its session's and settles
+//! it; both that and which shells' flags the owner dismissed are the server's, keyed by session id
+//! (which a move keeps). The shells that wait come with the machine's reports, and the registry
+//! merges the two when it lists a session.
+
+use std::collections::HashMap;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::Context;
+use rusqlite::{params, Connection};
+
+use super::FleetState;
+use crate::fleet::proto::{FlagSource, NeedsYou};
+
+/// Characters kept of what a session needs.
+const WHAT_MAX: usize = 120;
+
+/// How long what is known of a session no machine lists is kept.
+const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
+
+/// The agents' flags and the dismissed shells in `fleet.db`.
+pub struct NeedsYouStore {
+    conn: Mutex<Connection>,
+}
+
+impl NeedsYouStore {
+    /// Open the flags in `db`, forgetting those of sessions not listed for [`KEEP`].
+    pub fn open(db: &Path) -> anyhow::Result<NeedsYouStore> {
+        if let Some(parent) = db.parent() {
+            crate::fsutil::create_private_dir(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(db)
+            .with_context(|| format!("create {}", db.display()))?;
+        let conn = Connection::open(db).with_context(|| format!("open {}", db.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS needs_you (
+                 session_id TEXT PRIMARY KEY,
+                 what TEXT NOT NULL,
+                 blocked INTEGER NOT NULL,
+                 since INTEGER NOT NULL,
+                 at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS needs_you_dismissed (
+                 session_id TEXT NOT NULL,
+                 shell_id TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, shell_id)
+             );",
+        )?;
+        let cutoff = crate::util::now_ms().saturating_sub(KEEP.as_millis() as u64);
+        for table in ["needs_you", "needs_you_dismissed"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE at < ?1"),
+                [cutoff as i64],
+            )?;
+        }
+        Ok(NeedsYouStore {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every flag an agent raised, by session id.
+    pub fn all(&self) -> anyhow::Result<HashMap<String, NeedsYou>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT session_id, what, blocked, since FROM needs_you")?;
+        let rows = q.query_map([], |r| {
+            let flag = NeedsYou {
+                what: r.get(1)?,
+                blocked: r.get(2)?,
+                source: FlagSource::Agent,
+                shell_id: None,
+                since: r.get::<_, i64>(3)? as u64,
+            };
+            Ok((r.get(0)?, flag))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Keep the flag `id`'s agent raised.
+    pub fn put(&self, id: &str, f: &NeedsYou) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO needs_you (session_id, what, blocked, since, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id,
+                f.what,
+                f.blocked,
+                f.since as i64,
+                crate::util::now_ms() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> anyhow::Result<()> {
+        self.conn()
+            .execute("DELETE FROM needs_you WHERE session_id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The shells whose flags the owner dismissed: session id and shell id.
+    pub fn dismissed(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT session_id, shell_id FROM needs_you_dismissed")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn dismiss(&self, id: &str, shell_id: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO needs_you_dismissed (session_id, shell_id, at)
+             VALUES (?1, ?2, ?3)",
+            params![id, shell_id, crate::util::now_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// A machine listed `ids` at `now_ms`: what is known of them is kept [`KEEP`] from then.
+    pub fn set_seen(&self, ids: &[&str], now_ms: u64) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for id in ids {
+            for table in ["needs_you", "needs_you_dismissed"] {
+                tx.execute(
+                    &format!("UPDATE {table} SET at = ?2 WHERE session_id = ?1"),
+                    params![id, now_ms as i64],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// `what` on one line of at most [`WHAT_MAX`] characters; `None` when nothing is left.
+pub(super) fn one_line(what: &str) -> Option<String> {
+    let plain: String = what
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let one = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!one.is_empty()).then(|| crate::fleet::proto::cut(one, WHAT_MAX))
+}
+
+impl FleetState {
+    /// `session_id`'s agent needs its owner for `what`, and can't go on without if `blocked`. It
+    /// replaces the flag it raised before; the same `what` again keeps its start.
+    pub fn raise_flag(&self, session_id: &str, what: &str, blocked: bool) -> anyhow::Result<()> {
+        let what = one_line(what).context("say what the session needs")?;
+        self.update_flag(session_id, |old| {
+            let since = old
+                .filter(|f| f.what == what)
+                .map_or_else(crate::util::now_ms, |f| f.since);
+            Some(NeedsYou {
+                what,
+                blocked,
+                source: FlagSource::Agent,
+                shell_id: None,
+                since,
+            })
+        })
+    }
+
+    /// `session_id`'s agent has what it raised its flag for. Fine without a flag.
+    pub fn settle_flag(&self, session_id: &str) -> anyhow::Result<()> {
+        self.update_flag(session_id, |_| None)
+    }
+
+    /// The owner dismisses the flag `session_id` shows now: the agent's, or else the shell's,
+    /// which doesn't come back for that shell. One behind it shows next.
+    pub fn dismiss_flag(&self, session_id: &str) -> anyhow::Result<()> {
+        let store = self.needs_you();
+        let row = self
+            .registry()
+            .session(session_id, std::time::Instant::now());
+        let shell = row
+            .and_then(|s| s.info.needs_you)
+            .filter(|f| f.source == FlagSource::Shell)
+            .and_then(|f| f.shell_id);
+        let Some(shell) = shell else {
+            return self.update_flag_locked(store.as_ref(), session_id, |_| None);
+        };
+        if let Some(store) = store.as_ref() {
+            store.dismiss(session_id, &shell)?;
+        }
+        self.registry().dismiss_shell(session_id, &shell);
+        self.bump();
+        Ok(())
+    }
+
+    /// The store of flags. Its lock is held over every change of one.
+    pub(super) fn needs_you(&self) -> MutexGuard<'_, Option<NeedsYouStore>> {
+        self.needs_you.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Change the flag `session_id`'s agent raised to what `f` makes of it.
+    fn update_flag(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(Option<NeedsYou>) -> Option<NeedsYou>,
+    ) -> anyhow::Result<()> {
+        self.update_flag_locked(self.needs_you().as_ref(), session_id, f)
+    }
+
+    fn update_flag_locked(
+        &self,
+        store: Option<&NeedsYouStore>,
+        session_id: &str,
+        f: impl FnOnce(Option<NeedsYou>) -> Option<NeedsYou>,
+    ) -> anyhow::Result<()> {
+        let old = self.registry().needs_you(session_id).cloned();
+        let new = f(old.clone());
+        if new == old {
+            return Ok(());
+        }
+        if let Some(store) = store {
+            match &new {
+                Some(f) => store.put(session_id, f)?,
+                None => store.delete(session_id)?,
+            }
+        }
+        self.registry().set_needs_you(session_id, new);
+        self.bump();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::fleet::proto::{MachineReport, SessionInfo, ShellWait};
+    use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role};
+    use crate::fleet::server::Settings;
+
+    fn open(dir: &Path) -> Arc<FleetState> {
+        let db = dir.join("fleet.db");
+        let state = FleetState::new(
+            FleetAuth::open(&db).unwrap(),
+            Settings {
+                fleet_db: Some(db),
+                stale_after: Duration::from_secs(3600),
+                ..Settings::default()
+            },
+        );
+        report(&state, &[]);
+        state
+    }
+
+    /// `m1` reports `s1` (also known as `s1-now`) with `shells` waiting.
+    fn report(state: &FleetState, shells: &[&str]) {
+        let r = MachineReport {
+            sessions: vec![SessionInfo {
+                session_id: "s1".into(),
+                other_ids: vec!["s1-now".into()],
+                shell_waits: shells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| ShellWait {
+                        shell_id: (*id).into(),
+                        what: format!("Look at {id}"),
+                        since: 100 + i as u64,
+                        only_work: false,
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.registry().report("m1", r, Instant::now());
+    }
+
+    fn listed(state: &FleetState) -> Option<NeedsYou> {
+        state.snapshot().sessions[0].info.needs_you.clone()
+    }
+
+    fn what(state: &FleetState) -> Option<String> {
+        listed(state).map(|f| f.what)
+    }
+
+    /// Give `s1`'s flag another start, so that a kept one shows.
+    fn raised_at(state: &FleetState, since: u64) {
+        let flag = NeedsYou {
+            since,
+            ..listed(state).unwrap()
+        };
+        state.registry().set_needs_you("s1", Some(flag));
+    }
+
+    #[test]
+    fn an_agents_flag_is_listed_until_settled() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        assert_eq!(listed(&st), None);
+        let before = crate::util::now_ms();
+        let seen = *st.changed.borrow();
+        st.raise_flag("s1", "Plug in your iPhone", true).unwrap();
+        let flag = listed(&st).unwrap();
+        assert_eq!(flag.what, "Plug in your iPhone");
+        assert!(flag.blocked && flag.since >= before);
+        assert_eq!((flag.source, flag.shell_id), (FlagSource::Agent, None));
+        assert_eq!(*st.changed.borrow(), seen + 1, "views hear of it");
+        st.settle_flag("s1").unwrap();
+        assert_eq!(listed(&st), None);
+        assert_eq!(*st.changed.borrow(), seen + 2);
+    }
+
+    #[test]
+    fn a_newer_flag_replaces_the_older_and_the_same_one_keeps_its_since() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        st.raise_flag("s1", "Plug in your iPhone", false).unwrap();
+        raised_at(&st, 5);
+        let seen = *st.changed.borrow();
+        st.raise_flag("s1", " Plug in  your iPhone", false).unwrap();
+        assert_eq!(listed(&st).unwrap().since, 5);
+        assert_eq!(*st.changed.borrow(), seen, "nothing changed");
+        st.raise_flag("s1", "Plug in your iPhone", true).unwrap();
+        let flag = listed(&st).unwrap();
+        assert_eq!((flag.since, flag.blocked), (5, true));
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        let flag = listed(&st).unwrap();
+        assert_eq!((flag.what.as_str(), flag.blocked), ("Add the key", false));
+        assert!(flag.since > 5);
+    }
+
+    #[test]
+    fn settling_without_a_flag_is_fine() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        let seen = *st.changed.borrow();
+        st.settle_flag("s1").unwrap();
+        st.dismiss_flag("s1").unwrap();
+        st.dismiss_flag("gone").unwrap();
+        assert_eq!(*st.changed.borrow(), seen);
+        // Settling is the agent's word on its own flag, not on a shell's.
+        report(&st, &["b1"]);
+        st.settle_flag("s1").unwrap();
+        assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+    }
+
+    #[test]
+    fn a_dismissed_shell_stays_away_and_a_new_shell_flags_again() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        report(&st, &["b1"]);
+        let seen = *st.changed.borrow();
+        st.dismiss_flag("s1").unwrap();
+        assert_eq!(listed(&st), None);
+        assert_eq!(*st.changed.borrow(), seen + 1);
+        report(&st, &["b1"]);
+        assert_eq!(listed(&st), None);
+        report(&st, &["b1", "b2"]);
+        assert_eq!(what(&st).as_deref(), Some("Look at b2"));
+    }
+
+    #[test]
+    fn dismissing_acts_on_the_flag_that_shows() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        report(&st, &["b1"]);
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        st.dismiss_flag("s1").unwrap();
+        assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+        st.dismiss_flag("s1").unwrap();
+        assert_eq!(listed(&st), None);
+        // The agent's is deleted, not dismissed for good: it may ask again.
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        assert_eq!(what(&st).as_deref(), Some("Add the key"));
+    }
+
+    #[test]
+    fn flags_outlast_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        st.raise_flag("s1", "Add the key", true).unwrap();
+        let flag = listed(&st);
+        drop(st);
+        let st = open(d.path());
+        assert_eq!(listed(&st), flag);
+        st.settle_flag("s1").unwrap();
+        report(&st, &["b1"]);
+        st.dismiss_flag("s1").unwrap();
+        drop(st);
+        let st = open(d.path());
+        report(&st, &["b1"]);
+        assert_eq!(
+            listed(&st),
+            None,
+            "settled, and the shell's stays dismissed"
+        );
+    }
+
+    #[test]
+    fn needs_you_of_a_session_not_seen_for_90_days_is_forgotten() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("fleet.db");
+        let store = NeedsYouStore::open(&db).unwrap();
+        for id in ["old", "seen"] {
+            store.put(id, &NeedsYou::default()).unwrap();
+            store.dismiss(id, "b1").unwrap();
+        }
+        let long_ago = crate::util::now_ms() - KEEP.as_millis() as u64 - 1;
+        store.set_seen(&["old", "seen"], long_ago).unwrap();
+        store.set_seen(&["seen"], crate::util::now_ms()).unwrap();
+        drop(store);
+        let store = NeedsYouStore::open(&db).unwrap();
+        assert_eq!(store.all().unwrap().keys().collect::<Vec<_>>(), ["seen"]);
+        assert_eq!(
+            store.dismissed().unwrap(),
+            [("seen".to_owned(), "b1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn what_is_one_line_of_at_most_120_characters() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        st.raise_flag("s1", "  Plug in\n\tyour   iPhone\u{7} \n", false)
+            .unwrap();
+        assert_eq!(what(&st).as_deref(), Some("Plug in your iPhone"));
+        for empty in ["", " \n\t"] {
+            assert!(st.raise_flag("s1", empty, false).is_err());
+        }
+        assert_eq!(what(&st).as_deref(), Some("Plug in your iPhone"));
+        let fits = "é".repeat(120);
+        st.raise_flag("s1", &fits, false).unwrap();
+        assert_eq!(what(&st), Some(fits));
+        st.raise_flag("s1", &"é".repeat(121), false).unwrap();
+        let cut = what(&st).unwrap();
+        assert_eq!(cut.chars().count(), 120);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn views_dismiss_needs_you_and_machines_cant_by_that_route() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        let token = |role, name| {
+            let ttl = Duration::from_secs(60);
+            let url = "https://fleet.example";
+            let code = st
+                .auth
+                .create_join_code(role, name, ttl, url, CodeTrust::System)
+                .unwrap();
+            let code = JoinCode::decode(&code).unwrap().code;
+            st.auth.redeem(&code).unwrap().0
+        };
+        let (machine, view) = (token(Role::Machine, "m1"), token(Role::View, "phone"));
+        let post = async |token: &str, id: &str, body: &str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/fleet/v1/sessions/{id}/needs-you"))
+                .header("authorization", format!("Bearer {token}"))
+                .header(
+                    crate::fleet::proto::VERSION_HEADER,
+                    crate::fleet::proto::PROTOCOL_VERSION,
+                )
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            crate::fleet::server::router(st.clone())
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status()
+        };
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        let yes = r#"{"dismiss": true}"#;
+        assert_eq!(post(&machine, "s1", yes).await, StatusCode::FORBIDDEN);
+        for bad in ["{}", r#"{"dismiss": false}"#] {
+            assert_eq!(post(&view, "s1", bad).await, StatusCode::BAD_REQUEST);
+        }
+        assert_ne!(post(&view, "gone", yes).await, StatusCode::OK);
+        assert!(listed(&st).is_some());
+        // By another of its ids: the flag is kept under the one it is reported by.
+        assert_eq!(post(&view, "s1-now", yes).await, StatusCode::OK);
+        assert_eq!(listed(&st), None);
+        assert!(st.registry().take_commands("m1").is_empty());
+    }
+}

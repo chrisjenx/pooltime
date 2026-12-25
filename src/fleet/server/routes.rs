@@ -1129,6 +1129,11 @@ struct AutomatedRequest {
 }
 
 #[derive(Deserialize)]
+struct NeedsYouRequest {
+    dismiss: bool,
+}
+
+#[derive(Deserialize)]
 struct RenameRequest {
     name: String,
 }
@@ -1214,6 +1219,43 @@ fn tag_session(
     })
 }
 
+/// `POST /fleet/v1/sessions/{id}/needs-you`: the owner dismisses the flag a session shows. The
+/// server's own; nothing goes to the session's machine.
+fn dismiss_flag(
+    state: &FleetState,
+    session_id: &str,
+    body: &[u8],
+) -> Result<CommandOutcome, ApiError> {
+    let shape = r#"{"dismiss": true}"#;
+    let req: NeedsYouRequest = json_body(body, shape)?;
+    if !req.dismiss {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("this only takes {shape}"),
+        ));
+    }
+    let machine = {
+        let reg = state.registry();
+        let now = Instant::now();
+        reg.holder(session_id, now)
+            .ok_or_else(|| no_holder(&reg, session_id, now))?
+    };
+    state.dismiss_flag(session_id).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("that couldn't be saved: {e:#}"),
+        )
+    })?;
+    Ok(CommandOutcome {
+        machine,
+        result: crate::fleet::proto::CommandResult {
+            ok: true,
+            ..Default::default()
+        },
+        placement: None,
+    })
+}
+
 /// Move a pinned session in the fleet's order, and in its own machine's pin list to match (what
 /// `claude agents` there shows; the fleet's order holds even when that fails).
 async fn move_pin(
@@ -1281,6 +1323,9 @@ async fn session_action(
         .map_or(session_id, |s| s.info.session_id);
     if action == "automated" {
         return tag_session(&state, &session_id, &body).map(Json);
+    }
+    if action == "needs-you" {
+        return dismiss_flag(&state, &session_id, &body).map(Json);
     }
     if action == "pin_order" {
         return move_pin(&state, &session_id, &body).await.map(Json);

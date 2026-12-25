@@ -7,6 +7,7 @@ pub mod automated;
 pub mod local_pool;
 pub mod mcp;
 pub mod moves;
+pub mod needs_you;
 pub mod peers;
 pub mod pin_order;
 pub mod placement;
@@ -381,6 +382,9 @@ pub struct FleetState {
     pub weight_store: Option<weights::WeightStore>,
     /// The tags of automated sessions; `None` without a `fleet.db` (kept in memory only).
     automated: Option<automated::AutomatedStore>,
+    /// The flags of sessions that need the owner; `None` without a `fleet.db` (kept in memory
+    /// only). Its lock is held over every change of one.
+    needs_you: Mutex<Option<needs_you::NeedsYouStore>>,
     /// The order of pinned sessions; `None` without a `fleet.db` (kept in memory only). Its lock
     /// is held over every change of the order.
     pins: Mutex<Option<pin_order::PinOrderStore>>,
@@ -501,6 +505,22 @@ impl FleetState {
                 })
                 .ok()
         });
+        let needs_you = settings.fleet_db.as_deref().and_then(|db| {
+            needs_you::NeedsYouStore::open(db)
+                .and_then(|store| {
+                    for (id, flag) in store.all()? {
+                        registry.set_needs_you(&id, Some(flag));
+                    }
+                    for (id, shell) in store.dismissed()? {
+                        registry.dismiss_shell(&id, &shell);
+                    }
+                    Ok(store)
+                })
+                .map_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "needs-you flags won't outlast a restart: fleet.db");
+                })
+                .ok()
+        });
         let pins = settings.fleet_db.as_deref().and_then(|db| {
             pin_order::PinOrderStore::open(db)
                 .and_then(|store| {
@@ -574,6 +594,7 @@ impl FleetState {
             weights_file: Mutex::new(weights_file),
             weight_store,
             automated,
+            needs_you: Mutex::new(needs_you),
             pins: Mutex::new(pins),
             owned: Mutex::new(owned),
             sampled: Default::default(),
