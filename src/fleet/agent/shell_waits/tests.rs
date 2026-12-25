@@ -346,7 +346,7 @@ async fn a_shell_whose_call_is_not_found_goes_by_its_label() {
 async fn secrets_in_a_command_are_redacted() {
     let r = Rig::new();
     let secret = |n: u8| format!("ghp_{}", char::from(b'a' + n).to_string().repeat(20));
-    let command = format!("GITHUB_TOKEN={} ./wait.sh", secret(0));
+    let command = format!("GITHUB_TOKEN={} STRIPE_KEY=hunter2x ./wait.sh", secret(0));
     let rows = [
         call(T0, "u1", &command, &format!("Uses {}", secret(1))),
         started(T0 + 5, "u1", "b1"),
@@ -356,7 +356,7 @@ async fn secrets_in_a_command_are_redacted() {
     write(&r.transcript(), &rows);
     // A key whose end is past what is read, too.
     let script = format!(
-        "K={}\n-----BEGIN RSA PRIVATE KEY-----\nMIIEsecret{}",
+        "K={}\nDB_PASS=hunter2x\n-----BEGIN RSA PRIVATE KEY-----\nMIIEsecret{}",
         secret(3),
         "k".repeat(40_000)
     );
@@ -370,6 +370,7 @@ async fn secrets_in_a_command_are_redacted() {
     for n in 0..4 {
         assert!(!log.contains(&secret(n)), "{n}");
     }
+    assert!(!log.contains("hunter2x"), "{log}");
     assert!(!log.contains("MIIEsecret"));
 }
 
@@ -579,6 +580,32 @@ fn an_ended_shell_is_gone_on_from_once() {
     assert_eq!(look(&["c1", "c2", "c3"], T0 + 3), []);
 }
 
+/// A wait that went on in a shell an agent before this one saw ended when that was last seen.
+#[test]
+fn a_wait_that_goes_on_was_seen_when_its_newest_shell_was() {
+    let label = format!("{}…", "x".repeat(199));
+    let mut state = State::default();
+    let mut look = |id: &str, at: u64| {
+        let shells = vec![Shell {
+            id: id.into(),
+            label: label.clone(),
+            started_at: T0,
+        }];
+        let background = Background {
+            shells,
+            only_work: false,
+        };
+        state.follow(SID, &background, at);
+    };
+    look("b1", T0);
+    look("b2", T0 + MIN);
+    look("b2", T0 + 5 * MIN);
+    let seen = state.find(SID, "b2").unwrap().seen;
+    state.compared(SID, "b2", true);
+    let w = state.find(SID, "b1").unwrap();
+    assert_eq!((w.shell.as_str(), w.seen, w.seen_here), ("b2", seen, true));
+}
+
 /// A label is cut: two commands that begin alike are told apart by the transcript.
 #[tokio::test]
 async fn long_commands_that_only_begin_alike_are_two_waits() {
@@ -683,17 +710,35 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         "api-key.sh",
         "apikey.sh",
         "prod.env.sh",
+        "env.sh",
+        "envs.sh",
+        "build-env.sh",
+        "vars.sh",
+        "ci_vars.sh",
+        "key.py",
+        "keys.sh",
+        "deploy.key.sh",
+        "passwords.sh",
+        "passwd.sh",
+        "private-key.sh",
+        "private_key.sh",
+        // Or in a folder that is.
+        "secrets/prod.sh",
+        "credentials/a.sh",
+        "vars/a.sh",
+        "sub/my-keys/deep/a.sh",
     ];
     for name in private {
         put(repo.join(name), name);
     }
     put(repo.join("wait"), "#!/bin/sh\nwait");
     put(repo.join("my dir/it's.sh"), "my dir");
+    put(repo.join("keyboard.sh"), "keyboard");
     put(repo.join("nul.sh"), "\0\u{1}");
     put(repo.join("tool.bin"), "\0\u{1}");
     put(other.join("o.sh"), "other");
     std::os::unix::fs::symlink(other.join("o.sh"), repo.join("link.sh")).unwrap();
-    std::os::unix::fs::symlink(repo.join(".env"), repo.join("env.sh")).unwrap();
+    std::os::unix::fs::symlink(repo.join(".env"), repo.join("dot.sh")).unwrap();
     let guard = Guard::new(Some(home.clone()), home.join(".pooltime"), []);
     let folders = [repo.clone()];
     let read = |command: &str| script(command, &folders, &guard);
@@ -711,6 +756,15 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         // Data named before the script.
         ("rm -f w.txt; ./wait.sh | tee w.txt", "wait.sh"),
         ("K=$(cat api_key) ./wait.sh", "wait.sh"),
+        ("./env.sh; ./keyboard.sh", "keyboard"),
+        // What a shell only takes settings from.
+        ("source ./b.sh && ./wait.sh", "wait.sh"),
+        (". ./b.sh; ./wait.sh", "wait.sh"),
+        ("source \"./b.sh\"\n./wait.sh", "wait.sh"),
+        ("bash -c '. b.sh && ./wait.sh'", "wait.sh"),
+        ("ls .\n./wait.sh", "wait.sh"),
+        ("bash \\\n./wait.sh", "wait.sh"),
+        ("bash wa\\\nit.sh", "wait.sh"),
         // Quotes, and the folders a shell fills in.
         ("sh \"my dir/it's.sh\"", "my dir"),
         ("sh my\\ dir/it\\'s.sh", "my dir"),
@@ -735,7 +789,7 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         "sh link.sh",
         "sh $HOME/git/other/o.sh",
         "sh \"$PWD/../other/o.sh\"",
-        "sh env.sh",
+        "sh dot.sh",
         "sh ../other/o.sh",
         &format!("sh {}", other.join("o.sh").display()),
     ] {
@@ -914,23 +968,66 @@ const NEW: [Real; 4] = [
     ),
 ];
 
+/// Those with secrets in them, to see that masking changes no answer.
+const MASKED: [Real; 3] = [
+    (
+        "phone, with a key",
+        true,
+        "export API_KEY=hunter2x DB_PASS='hunter2x'; curl -s -H \"Authorization: Bearer hunter2x\" \
+         https://me:hunter2x@builds.example.com/app.ipa?token=hunter2x -o app.ipa; until ioreg -p \
+         IOUSB -l | grep -q '\"iPhone\"'; do sleep 15; done; ./install.sh --token hunter2x",
+        "Install the build once the iPhone is there",
+        None,
+        "The build is downloaded.",
+    ),
+    (
+        "approval, with a key",
+        true,
+        "MOCKS_TOKEN=hunter2x python3 .scratch/approve.py wait checkout",
+        "Wait for the approval of the checkout design",
+        Some(
+            "import time, urllib.request\n\nAPI_KEY = \"hunter2x\"\nheaders = {\"Authorization\": \
+             \"Bearer hunter2x\"}\n\n# Blocks until the owner presses Approve on the design page.\n\
+             def wait(name):\n    while True:\n        req = urllib.request.Request(\n            \
+             f\"http://localhost:4100/designs/{name}/approved?key=hunter2x\", headers=headers)\n\
+             \x20       if urllib.request.urlopen(req).read() == b\"yes\":\n            return\n\
+             \x20       time.sleep(5)\n",
+        ),
+        "The checkout design is up on the design page.",
+    ),
+    (
+        "ci, with a key",
+        false,
+        "export CI_TOKEN=hunter2x; until curl -s -u bot:hunter2x \
+         https://ci.example.com/api/runs/88 | grep -q '\"status\":\"done\"'; do sleep 30; done",
+        "Watch CI run 88",
+        None,
+        "Pushed. When CI is green I need your OK to merge.",
+    ),
+];
+
 /// Prints what a check of each runs `claude` with, a JSON line each, to try with a real model:
 /// `cargo test --lib -- --ignored --nocapture print_the_real_checks | grep '^{'`.
 #[test]
 #[ignore = "prints prompts to try by hand"]
 fn print_the_real_checks() {
-    let sets = [("tried", &TRIED[..]), ("new", &NEW[..])];
+    let sets = [
+        ("tried", &TRIED[..]),
+        ("new", &NEW[..]),
+        ("masked", &MASKED[..]),
+    ];
     for (set, (name, owner, command, description, script, said)) in sets
         .into_iter()
         .flat_map(|(set, all)| all.iter().map(move |r| (set, *r)))
     {
         let case = Case {
-            command: command.into(),
+            command: masked(&mask::values(command)),
             description: Some(description.into()),
-            script: script.map(Into::into),
+            script: script.map(|s| masked(&mask::values(s))),
             words: vec![said.into()],
         };
         let args = args(&case).unwrap();
+        assert!(!args.concat().contains("hunter2x"), "{name}");
         println!(
             "{}",
             json!({"set": set, "name": name, "owner": owner, "args": args})

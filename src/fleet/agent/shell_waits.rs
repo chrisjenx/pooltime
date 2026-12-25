@@ -27,6 +27,8 @@ use crate::fleet::claude::{shell_call, ClaudeCli};
 use crate::fleet::proto::{ReportAnswer, SessionInfo, ShellWait};
 use crate::fleet::server::needs_you::one_line;
 
+mod mask;
+
 /// How long a shell has run when it is checked.
 const AFTER_MS: u64 = 10 * 60_000;
 /// A command started again this soon after it ended is the same wait: polls are often given a
@@ -338,13 +340,17 @@ impl State {
         let Some(w) = self.find(session, new) else {
             return;
         };
-        let (from, started_at, ended) = (w.may_go_on.take(), w.started_at, w.ended);
+        let from = w.may_go_on.take();
+        let (started_at, seen, ended, seen_here) = (w.started_at, w.seen, w.ended, w.seen_here);
         let Some(from) = from.filter(|_| same) else {
             return;
         };
         if self.find(session, &from).is_some() {
             self.waits.retain(|w| w.session != session || w.id != new);
             self.go_on(session, &from, new, started_at, ended);
+        }
+        if let Some(w) = self.find(session, &from) {
+            (w.seen, w.seen_here) = (seen, seen_here);
         }
     }
 
@@ -398,7 +404,7 @@ impl State {
     }
 
     /// Keep the waits that were asked about, if they changed. A failed write is tried again with
-    /// the next look.
+    /// the next look, and one lost with the power only costs another check.
     fn save(&mut self, file: &Path) {
         let asked: Vec<&Wait> = self.waits.iter().filter(|w| w.tries > 0).collect();
         let Ok(bytes) = serde_json::to_vec(&asked) else {
@@ -407,7 +413,7 @@ impl State {
         if bytes == self.saved || (asked.is_empty() && self.saved.is_empty()) {
             return;
         }
-        match crate::fsutil::atomic_write(file, &bytes, 0o600) {
+        match crate::fsutil::atomic_write_relaxed(file, &bytes, 0o600) {
             Ok(()) => self.saved = bytes,
             Err(e) => tracing::debug!("shell checks not saved: {e}"),
         }
@@ -496,8 +502,9 @@ fn gather(place: &Place, shell: &Shell, guard: &Guard) -> Case {
     let transcript = job_transcript(&place.config_dir, Some(&place.job), &place.session);
     let said = transcript.map(|t| last_said(&t)).unwrap_or_default();
     Case {
-        script: script(&command, &place.folders, guard).map(|s| start(&masked(&s), MAX_SCRIPT)),
-        command: ends(&masked(&command), MAX_COMMAND),
+        script: script(&command, &place.folders, guard)
+            .map(|s| start(&masked(&mask::values(&s)), MAX_SCRIPT)),
+        command: ends(&masked(&mask::values(&command)), MAX_COMMAND),
         description: description.map(|d| masked(&d)),
         words: said.iter().map(|t| masked(t)).collect(),
     }
@@ -552,7 +559,9 @@ fn script(command: &str, folders: &[PathBuf], guard: &Guard) -> Option<String> {
         let files = files.filter(|p| privacy_folder(p, Some(&guard.home)).is_none());
         let files: Vec<PathBuf> = files.filter_map(|p| p.canonicalize().ok()).collect();
         if into {
-            from.splice(0..0, files);
+            let new = files.into_iter().filter(|f| !from.contains(f));
+            let new: Vec<PathBuf> = new.collect();
+            from.splice(0..0, new);
         } else if let Some(text) = files.iter().find_map(|p| readable(p, &roots)) {
             return Some(text);
         }
@@ -577,17 +586,19 @@ fn filled_in(word: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// Add the words of `command` that may name a file, but for those it writes to, to `found`. A
-/// quoted text is one word, and then its own words: it may be a command (`bash -c "…"`).
+/// Add the words of `command` that may name a file to `found`, but for those it writes to, or
+/// only takes settings from (`source env.sh`). A quoted text is one word, and then its own words:
+/// it may be a command (`bash -c "…"`).
 fn words(command: &str, found: &mut Vec<String>) {
     let mut word = String::new();
     let mut quoted: Vec<&str> = Vec::new();
-    // The next word is written to.
-    let mut output = false;
+    // The next word is left out.
+    let mut skip = false;
+    // A line that goes on in the next is one.
+    let escaped = |(_, c): (usize, char)| (c != '\n').then_some(c);
     let mut chars = command.char_indices();
     loop {
-        let next = chars.next();
-        match next {
+        match chars.next() {
             Some((at, q @ ('\'' | '"'))) => {
                 let from = at + 1;
                 let mut to = command.len();
@@ -597,13 +608,13 @@ fn words(command: &str, found: &mut Vec<String>) {
                         break;
                     }
                     match (q, c) {
-                        ('"', '\\') => word.extend(chars.next().map(|(_, c)| c)),
+                        ('"', '\\') => word.extend(chars.next().and_then(escaped)),
                         _ => word.push(c),
                     }
                 }
                 quoted.push(&command[from..to]);
             }
-            Some((_, '\\')) => word.extend(chars.next().map(|(_, c)| c)),
+            Some((_, '\\')) => word.extend(chars.next().and_then(escaped)),
             // `${HOME}` is no end of a word.
             Some((at, '$')) if command[at..].starts_with("${") => {
                 word.push('$');
@@ -616,9 +627,10 @@ fn words(command: &str, found: &mut Vec<String>) {
             }
             Some((_, c)) if !c.is_whitespace() && !"`;|&()<>=,{}".contains(c) => word.push(c),
             end => {
+                let sources = word == "source" || word == ".";
                 if !word.is_empty() {
                     let (word, quoted) = (std::mem::take(&mut word), std::mem::take(&mut quoted));
-                    if !std::mem::take(&mut output) {
+                    if !std::mem::take(&mut skip) {
                         let inner =
                             word.contains(|c: char| c.is_whitespace() || ";|&()".contains(c));
                         found.push(word);
@@ -628,8 +640,9 @@ fn words(command: &str, found: &mut Vec<String>) {
                     }
                 }
                 match end {
-                    Some((_, '>')) => output = true,
-                    Some((_, ';' | '|')) => output = false,
+                    Some((_, '>')) => skip = true,
+                    Some((_, ' ' | '\t')) if sources => skip = true,
+                    Some((_, ';' | '|' | '\n')) => skip = false,
                     Some(_) => {}
                     None => return,
                 }
@@ -643,23 +656,36 @@ const SCRIPTS: [&str; 20] = [
     "sh", "bash", "zsh", "fish", "ksh", "command", "py", "js", "mjs", "cjs", "ts", "mts", "cts",
     "rb", "pl", "php", "lua", "kts", "groovy", "swift",
 ];
-/// A file with one of these in its name may hold a key, script or not.
-const KEYS: [&str; 7] = [
+/// A file or folder with one of these in its name may hold a key, script or not.
+const KEYS: [&str; 10] = [
     "secret",
     "credential",
     "token",
+    "password",
+    "passwd",
     "api_key",
     "api-key",
     "apikey",
+    "private-key",
     ".env",
 ];
+/// Or with one of these as a part of it, between `-`, `_` and `.`.
+const KEY_PARTS: [&str; 5] = ["env", "envs", "vars", "key", "keys"];
+
+fn may_hold_keys(name: &str) -> bool {
+    let name = name.to_lowercase();
+    KEYS.iter().any(|k| name.contains(k))
+        || name.split(['-', '_', '.']).any(|p| KEY_PARTS.contains(&p))
+}
 
 /// The start of `file` (its links resolved): a script in one of `roots`, not hidden there (but
-/// for `.scratch`), and not named after keys. Any other file may be data, and hold them.
+/// for `.scratch`), and neither it nor a folder there named after keys. Any other file may be
+/// data, and hold them.
 fn readable(file: &Path, roots: &[PathBuf]) -> Option<String> {
     let shown = |rel: &Path| {
         let hidden = |n: &str| n.starts_with('.') && n != ".scratch";
-        !rel.iter().any(|n| hidden(&n.to_string_lossy()))
+        let mut names = rel.iter().map(|n| n.to_string_lossy());
+        !names.any(|n| hidden(&n) || may_hold_keys(&n))
     };
     let name = file.file_name()?.to_string_lossy().to_lowercase();
     let known = match name.rsplit_once('.') {
@@ -667,9 +693,8 @@ fn readable(file: &Path, roots: &[PathBuf]) -> Option<String> {
         Some(_) => return None,
         None => false,
     };
-    let keys = KEYS.iter().any(|k| name.contains(k));
     let mut inside = roots.iter().filter_map(|r| file.strip_prefix(r).ok());
-    if keys || sensitive(file) || !inside.any(shown) || !file.is_file() {
+    if sensitive(file) || !inside.any(shown) || !file.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
