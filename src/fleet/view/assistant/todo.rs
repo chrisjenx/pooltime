@@ -234,7 +234,12 @@ impl App {
                     let next = next.and_then(|at| p.lines.get(at + 1)).filter(|l| l.after);
                     if let Some(l) = next {
                         let next = vec![Span::raw(" ".repeat(f.text))];
-                        out.wrapped(next.clone(), next, &l.text, linker, text_w, None, grey);
+                        // Another item has no dash here: each with one is a step.
+                        let said = ["- ", "* ", "+ "]
+                            .iter()
+                            .find_map(|m| l.text.strip_prefix(m));
+                        let said = said.unwrap_or(&l.text);
+                        out.wrapped(next.clone(), next, said, linker, text_w, None, grey);
                         shown.push((k, l.n));
                     }
                 }

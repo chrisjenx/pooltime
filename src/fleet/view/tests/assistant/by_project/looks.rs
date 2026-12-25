@@ -529,6 +529,12 @@ fn the_line_after_the_last_step_is_on_the_row() {
         // All of it is on the row.
         assert!(!lines.join("\n").contains("as written"), "{lines:?}");
     }
+    // Another item is told apart from the steps, not only by its colour.
+    let mut v = with(2);
+    v["brief"]["passages"][0]["lines"][2]["text"] = json!("- I'll set box 3");
+    let lines = lines_of(&app(v), 80, 24);
+    let at = row_with(&lines, "I'll set box 3");
+    assert!(!lines[at].contains("- I'll"), "{lines:?}");
     // Behind a step that is only counted here it is told with the rest.
     let text = screen(&app(with(9)), 120, 40);
     assert!(!text.contains("Not before Monday"), "{text}");
