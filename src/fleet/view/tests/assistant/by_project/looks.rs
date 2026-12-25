@@ -442,6 +442,24 @@ fn what_nothing_matches_is_offered_as_a_maybe() {
     );
 }
 
+/// An address that was built from another issue's says so: the session gave no link.
+#[test]
+fn a_built_address_is_told_and_opens() {
+    let url = "https://linear.app/shop/issue/ABC-1710";
+    let mut id = look("ABC-1710", url);
+    id["from"] = json!("built");
+    let mut a = app(item(json!([id]), Some("the mocks in ABC-1710")));
+    for (w, h) in [(120, 40), (80, 24)] {
+        let row = row_of(&a, w, h, "Look first");
+        assert!(row.contains("Look first ABC-1710 (link built)"), "{row}");
+    }
+    assert!(hits(&a, 40).links.iter().any(|l| l.url == url));
+    let all = press_v(&mut a).all;
+    assert_eq!(all.len(), 1);
+    // The browser opens it: nothing is asked for before.
+    assert!(all[0].path.is_none() && all[0].url == url);
+}
+
 const ISSUE: &str = "https://github.com/o/shop/issues/163";
 
 /// That it said none is never claimed: only that none were found, and where they may be.

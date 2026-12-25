@@ -38,7 +38,8 @@ pub struct Look {
     /// When the session wrote or made it, where that isn't in the question's own message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
-    /// `made` for a file only a tool wrote or sent; empty for one the session linked to.
+    /// `made` for a file only a tool wrote or sent, `built` for an issue whose address the session
+    /// never gave ([`BUILT`]); empty for one it linked to.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
     /// Why it does not open ([`Shown::wont`]).
@@ -994,6 +995,74 @@ fn tracker_ids(text: &str) -> Vec<String> {
     out
 }
 
+/// [`Look::from`] of an issue whose address was built from another one's.
+pub const BUILT: &str = "built";
+/// [`Shown::from`] of where a tracker's issues are: the label is their key ("ABC"), the target what
+/// comes before an issue's id.
+pub const TRACKER: &str = "tracker";
+
+/// Where the issues of a known tracker are that `text` has the page of: their key and what comes
+/// before the id, for each page. Only these two forms, whole and on these very hosts:
+/// `https://linear.app/<workspace>/issue/ABC-12` and `https://<site>.atlassian.net/browse/ABC-12`.
+pub fn tracker_bases(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (at, scheme) in text.match_indices("https://") {
+        // In another address, or in a word, it is that one's.
+        let inside = |c: char| c.is_alphanumeric() || "/=&?%:@#+~_-.".contains(c);
+        if text[..at].ends_with(inside) {
+            continue;
+        }
+        let Some(len) = tracker_base(&text[at + scheme.len()..]) else {
+            continue;
+        };
+        let id = at + scheme.len() + len;
+        let rest = &text[id..];
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+        let (issue, after) = rest.split_at(end.unwrap_or(rest.len()));
+        let issue = issue.to_ascii_uppercase();
+        let mut next = after.chars();
+        let whole = match (next.next(), next.next()) {
+            (None, _) => true,
+            (Some('.' | ':' | '!'), then) => !then.is_some_and(char::is_alphanumeric),
+            (Some(c), _) => c.is_whitespace() || "/?#\"'`()[]<>{},;|*\\".contains(c),
+        };
+        let key = issue.split('-').next().unwrap_or_default();
+        if whole && tracker_ids(&issue) == [issue.as_str()] {
+            out.push((key.to_owned(), text[at..id].to_owned()));
+        }
+    }
+    out
+}
+
+/// How long the part before an issue's id is in `rest`, an address without its scheme, where that
+/// is one of [`tracker_bases`].
+fn tracker_base(rest: &str) -> Option<usize> {
+    let name = |t: &str, more: &str| {
+        let n = t.bytes();
+        let n = n.take_while(|b| b.is_ascii_alphanumeric() || more.as_bytes().contains(b));
+        Some(n.count()).filter(|n| *n > 0)
+    };
+    if let Some(ws) = rest.strip_prefix("linear.app/") {
+        let ws = &ws[name(ws, "-_")?..];
+        return Some(rest.len() - ws.strip_prefix("/issue/")?.len());
+    }
+    let site = &rest[name(rest, "-")?..];
+    Some(rest.len() - site.strip_prefix(".atlassian.net/browse/")?.len())
+}
+
+/// What the issues of `key` have before their id, where `shown` says so of one place only.
+fn tracker_of<'a>(shown: &'a [Shown], key: &str) -> Option<&'a str> {
+    let whole = |s: &&Shown| {
+        let base = s.target.strip_prefix("https://");
+        s.from == TRACKER && base.is_some_and(|b| tracker_base(b) == Some(b.len()))
+    };
+    let mut bases = (shown.iter().filter(whole)).filter(|s| s.label == key);
+    let first = bases.next()?.target.as_str();
+    bases
+        .all(|s| s.target.eq_ignore_ascii_case(first))
+        .then_some(first)
+}
+
 /// Whether the web address `target` is the page of the issue `id`. A branch of that name on a code
 /// host is none.
 fn is_page_of(target: &str, id: &str) -> bool {
@@ -1005,7 +1074,8 @@ fn is_page_of(target: &str, id: &str) -> bool {
 }
 
 /// Add the issues of a tracker that `text` names and `looks` doesn't have: with the address that the
-/// session gave of them, in `looks` or `shown`; `all`: also those without one, by their names.
+/// session gave of them, in `looks` or `shown`, else one built from where the others of their key are
+/// ([`tracker_bases`]); `all`: also those without one, by their names.
 pub fn trackers(text: &str, shown: &[Shown], all: bool, looks: &mut Vec<Look>) {
     let ids = tracker_ids(text).into_iter();
     let has =
@@ -1022,8 +1092,17 @@ pub fn trackers(text: &str, shown: &[Shown], all: bool, looks: &mut Vec<Look>) {
             .rfind(|s| is_page_of(&s.target, &id));
         match page {
             Some(s) => looks.push(Look::new(id, s.target.clone())),
-            None if all => looks.push(Look::unaddressed(id)),
-            None => {}
+            None => {
+                let key = id.split('-').next().unwrap_or_default();
+                match tracker_of(shown, key) {
+                    Some(base) => looks.push(Look {
+                        from: BUILT.into(),
+                        ..Look::new(id.clone(), format!("{base}{id}"))
+                    }),
+                    None if all => looks.push(Look::unaddressed(id)),
+                    None => {}
+                }
+            }
         }
     }
 }
@@ -1937,6 +2016,114 @@ mod tests {
         );
         trackers("ABC-1710 ABC-2", &said, true, &mut got);
         assert_eq!(got.len(), 2);
+    }
+
+    /// Any issue of its key says where a tracker's issues are: two places say nothing.
+    #[test]
+    fn a_trackers_address_is_built_from_another_issues() {
+        let known = |key: &str, base: &str| shown(key, base, 0, "tracker");
+        let linear = "https://linear.app/shop/issue/";
+        let jira = "https://shop.atlassian.net/browse/";
+        let of = |known: &[Shown], text: &str| {
+            let mut got = Vec::new();
+            trackers(text, known, false, &mut got);
+            let of = |l: Look| (l.label, l.target, l.from);
+            got.into_iter().map(of).collect::<Vec<_>>()
+        };
+        let built = |id: &str, base: &str| (id.to_owned(), format!("{base}{id}"), BUILT.to_owned());
+        let all = [known("ABC", linear), known("SHOP", jira)];
+        assert_eq!(
+            of(&all, "ABC-1710, SHOP-2 or AB-3?"),
+            [built("ABC-1710", linear), built("SHOP-2", jira)]
+        );
+        // Two workspaces: whose it is nobody knows, but where the session said so.
+        let two = [known("ABC", linear), known("ABC", jira)];
+        assert_eq!(of(&two, "ABC-1710?"), []);
+        let page = "https://linear.app/shop/issue/ABC-1710/the-form";
+        for known in [&two[..], &all] {
+            let given = [known, &[shown("form", page, 5, "message")]].concat();
+            let want = ("ABC-1710".to_owned(), page.to_owned(), String::new());
+            assert_eq!(of(&given, "ABC-1710?"), [want]);
+        }
+        // An agent's word is held to the same: nothing else is built on.
+        for base in [
+            "https://linear.app/shop/issue",
+            "https://evil.example/shop/issue/",
+            "http://linear.app/shop/issue/",
+            "https://linear.app/a/b/issue/",
+        ] {
+            assert_eq!(of(&[known("ABC", base)], "ABC-1710?"), [], "{base}");
+        }
+        assert_eq!(of(&[shown("ABC", linear, 0, "message")], "ABC-1710?"), []);
+    }
+
+    #[test]
+    fn only_an_issues_page_of_a_known_tracker_says_where_it_is() {
+        let linear = |ws: &str| format!("https://linear.app/{ws}/issue/");
+        let jira = "https://my-shop.atlassian.net/browse/".to_owned();
+        for (text, key, base) in [
+            (
+                "https://linear.app/shop/issue/ABC-12",
+                "ABC",
+                linear("shop"),
+            ),
+            (
+                "See (https://linear.app/my-shop/issue/ABC-12/the-form?a=b#c).",
+                "ABC",
+                linear("my-shop"),
+            ),
+            (
+                "{\"url\":\"https://linear.app/shop/issue/ab2-12\"}",
+                "AB2",
+                linear("shop"),
+            ),
+            (
+                "<https://linear.app/Shop/issue/ABC-12>",
+                "ABC",
+                linear("Shop"),
+            ),
+            (
+                "https://my-shop.atlassian.net/browse/ABC-12?focused=1",
+                "ABC",
+                jira.clone(),
+            ),
+            (
+                "https://my-shop.atlassian.net/browse/ABC-12.\nMore",
+                "ABC",
+                jira,
+            ),
+        ] {
+            assert_eq!(tracker_bases(text), [(key.to_owned(), base)], "{text}");
+        }
+        for text in [
+            "http://linear.app/shop/issue/ABC-12",
+            "https://linear.app.evil.example/shop/issue/ABC-12",
+            "https://evil.example/linear.app/shop/issue/ABC-12",
+            "https://evil.example/?to=https://linear.app/shop/issue/ABC-12",
+            "https://evil.example/https://linear.app/shop/issue/ABC-12",
+            "https://me@linear.app/shop/issue/ABC-12",
+            "https://linear.app:8443/shop/issue/ABC-12",
+            "https://linear.app/shop/issues/ABC-12",
+            "https://linear.app/shop/project/ABC-12",
+            "https://linear.app/shop/team/ABC-12/issue/ABC-12",
+            "https://linear.app/sh%2Fop/issue/ABC-12",
+            "https://linear.app//issue/ABC-12",
+            "https://linear.app/shop/issue/ABC-12x",
+            "https://linear.app/shop/issue/ABC-12-the-form",
+            "https://linear.app/shop/issue/ABC-1\u{2026}",
+            "https://linear.app/shop/issue/ABC-12@evil.example",
+            "https://linear.app/shop/issue/ABC-12.evil",
+            "https://linear.app/shop/issue/ABC-",
+            "https://linear.app/shop/issue/",
+            "https://atlassian.net/browse/ABC-12",
+            "https://a.b.atlassian.net/browse/ABC-12",
+            "https://shop.atlassian.net.evil.example/browse/ABC-12",
+            "https://me:pw@shop.atlassian.net/browse/ABC-12", // pooltime-allow-private: an invented sign-in in an address
+            "https://shop.atlassian.net/wiki/browse/ABC-12",
+            "https://shop.atlassian.net/issues/ABC-12",
+        ] {
+            assert_eq!(tracker_bases(text), [], "{text}");
+        }
     }
 
     #[test]

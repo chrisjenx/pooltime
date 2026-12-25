@@ -282,6 +282,8 @@ impl App {
                 .map(|w| format!(" ({w})"))
                 .or(failed.then(|| " (not opened)".to_owned()))
                 .or(l.unchecked.then(|| " (not checked)".to_owned()))
+                // The session never linked it.
+                .or((l.from == looks::BUILT).then(|| " (link built)".to_owned()))
         };
         let origin = |l: &Look| {
             let how = if l.from == "made" { "made" } else { "from" };

@@ -18,6 +18,9 @@ const MAX_LINKED: usize = 48;
 const MAX_MADE: usize = 24;
 /// And of the issues and pull requests it worked with.
 const MAX_USED: usize = 48;
+/// The most trackers' keys kept, and the most places of one: two say that nobody knows which.
+const MAX_KEYS: usize = 32;
+const MAX_PLACES: usize = 2;
 /// The longest command looked into for files.
 const MAX_COMMAND: usize = 20_000;
 /// Stands for the files of a folder, until [`check`].
@@ -75,19 +78,33 @@ fn shown(
 ) -> Vec<Shown> {
     let (mut linked, mut made) = (Vec::new(), Vec::new());
     let mut used: Vec<u64> = Vec::new();
+    let mut trackers: Vec<(String, String)> = Vec::new();
     let mut cwd = String::new();
     for line in rows {
-        // Most rows are what tools gave back.
-        if !line.contains("\"assistant\"") {
+        // Most rows are what tools gave back: of those only where a tracker is counts.
+        let tracker = line.contains("linear.app/") || line.contains(".atlassian.net/browse/");
+        if !tracker && !line.contains("\"assistant\"") {
             continue;
         }
         let Ok(row) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        let of_kind = |k: &str| row.get("type").and_then(Value::as_str) == Some(k);
         if row.get("isSidechain").and_then(Value::as_bool) == Some(true)
-            || row.get("type").and_then(Value::as_str) != Some("assistant")
+            || !(of_kind("assistant") || (tracker && of_kind("user")))
             || (row.get("uuid").and_then(Value::as_str)).is_some_and(|u| !keep(u))
         {
+            continue;
+        }
+        if tracker {
+            let said = row.pointer("/message/content").unwrap_or(&Value::Null);
+            strings(said, &mut |s| {
+                for found in looks::tracker_bases(s) {
+                    add_tracker(&mut trackers, found);
+                }
+            });
+        }
+        if !of_kind("assistant") {
             continue;
         }
         if let Some(dir) = row.get("cwd").and_then(Value::as_str) {
@@ -148,7 +165,26 @@ fn shown(
         from: "used".into(),
         ..Shown::default()
     }));
+    linked.extend(trackers.into_iter().map(|(key, base)| Shown {
+        label: key,
+        target: base,
+        from: looks::TRACKER.into(),
+        ..Shown::default()
+    }));
     linked
+}
+
+/// Keep where a tracker's issues are, each place of a key once.
+fn add_tracker(all: &mut Vec<(String, String)>, (key, base): (String, String)) {
+    let mut places = all.iter().filter(|(k, _)| *k == key);
+    if places.clone().any(|(_, b)| b.eq_ignore_ascii_case(&base))
+        || places.clone().count() >= MAX_PLACES
+    {
+        return;
+    }
+    if places.next().is_some() || all.len() < MAX_KEYS {
+        all.push((key, base));
+    }
 }
 
 /// The links of a message, and the files it names by a path from the session's folder, each with
@@ -601,6 +637,50 @@ mod tests {
         json!({"type": "assistant", "timestamp": at, "cwd": "/w/app",
                "message": {"content": content}})
         .to_string()
+    }
+
+    /// Tool input and output, the owner's words and its own: each may say where a tracker is. A
+    /// subagent's row and a rewound one don't.
+    #[test]
+    fn where_a_tracker_is_comes_from_the_whole_session() {
+        let page = |ws: &str, id: &str| format!("https://linear.app/{ws}/issue/{id}/title?x=1");
+        let user = |content: Value| {
+            json!({"type": "user", "uuid": "u1", "message": {"content": content}}).to_string()
+        };
+        let result = |text: String| json!([{"type": "tool_result", "content": [{"type": "text", "text": text}]}]);
+        let nested = json!({"url": page("shop", "ABC-1"), "again": page("shop", "ABC-2")});
+        let mut aside: Value = serde_json::from_str(&user(json!(page("aside", "SID-1")))).unwrap();
+        aside["isSidechain"] = json!(true);
+        let rows = [
+            user(result(nested.to_string())),
+            uses(
+                "2026-01-01T10:00:00Z",
+                "Fetch",
+                json!({"url": page("other", "ABC-3")}),
+            ),
+            user(json!(format!("Do {}", page("shop", "OWN-4")))),
+            aside.to_string(),
+            json!({"type": "user", "uuid": "gone",
+                   "message": {"content": page("shop", "OLD-1")}})
+            .to_string(),
+        ];
+        let got = shown(None, rows.into_iter(), |u| u != "gone");
+        let got: Vec<_> = got
+            .iter()
+            .map(|s| (&*s.label, &*s.target, &*s.from))
+            .collect();
+        let (shop, other) = (
+            "https://linear.app/shop/issue/",
+            "https://linear.app/other/issue/",
+        );
+        assert_eq!(
+            got,
+            [
+                ("ABC", shop, "tracker"),
+                ("ABC", other, "tracker"),
+                ("OWN", shop, "tracker"),
+            ]
+        );
     }
 
     fn says(at: &str, text: &str) -> String {

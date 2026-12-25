@@ -2634,7 +2634,10 @@ there before anything was read:
   and `#12` where the text calls it an issue or a pull request, or the session worked with that number
   itself, and names no other project beside it ("infra #36" is nobody's). An issue of another tracker
   that the dialog names (`ABC-1710`; without a dialog, the text around the question) opens where the session's messages or dialogs gave the `https://`
-  address of that very issue. Else it is only named, with `wont: "no address"`, and only where the judge says to
+  address of that very issue. Else its address is built (`from: "built"`; the row says `(link built)`) where the same session has the page of
+  another issue of its key (`ABC`), tool input and output counting too: only of `https://linear.app/<workspace>/issue/` and
+  `https://<site>.atlassian.net/browse/`, from which only that much is taken, with the id behind it. Nobody
+  fetches it: it opens in your browser, or not. With two workspaces for one key, or none, it is only named, with `wont: "no address"`, and only where the judge says to
   look at something first. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
   after the session's folder, and one in its home starts with `~/`. A label that is or names an address
