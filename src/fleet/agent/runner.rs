@@ -1439,7 +1439,17 @@ async fn checked(
     session_id: &str,
     shown: Vec<pooltime_plugin::Shown>,
 ) -> Vec<pooltime_plugin::Shown> {
-    let mut scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    let scope = file_scope(cfg, profiles, p, Some(session_id)).await;
+    opens(cfg, scope, shown, SHOWN_WAIT).await
+}
+
+/// [`checked`] within `wait`, for what `scope` may open.
+async fn opens(
+    cfg: &AgentConfig,
+    mut scope: FileScope,
+    shown: Vec<pooltime_plugin::Shown>,
+    wait: Duration,
+) -> Vec<pooltime_plugin::Shown> {
     // Nobody asked for this: no folder is gone into that may make this machine ask someone.
     let home = crate::config::home_dir();
     let free = |d: &String| !crate::fleet::claude::shown::guarded(Path::new(d), home.as_deref());
@@ -1452,7 +1462,7 @@ async fn checked(
     reader.repos.retain(free);
     reader.quiet = true;
     let mut found = shown.clone();
-    let done = read_bounded(SHOWN_WAIT, move || {
+    let done = read_bounded(wait, move || {
         let home = crate::config::home_dir();
         reader.with(|read| {
             crate::fleet::claude::shown::check(&mut found, home.as_deref(), |path| {
@@ -5259,6 +5269,81 @@ esac
         assert_eq!(posts.load(Ordering::SeqCst), 3, "sent until taken");
         let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
         assert_eq!(calls.matches("stop").count(), 1, "{calls}");
+    }
+
+    /// What a session showed is looked at with nobody asking: never where macOS may ask someone,
+    /// also not for a file it wrote elsewhere; and what there is no time for says so.
+    #[test]
+    fn what_was_shown_is_looked_at_quietly_and_not_for_long() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let wt = home.join("git/wt");
+        std::fs::create_dir_all(wt.join("shots")).unwrap();
+        std::fs::write(wt.join("shots/b.png"), "x").unwrap();
+        std::fs::create_dir_all(home.join("Desktop/out")).unwrap();
+        let page = home.join("Desktop/out/compare.html");
+        std::fs::write(&page, "x").unwrap();
+        let transcript = home.join("s.jsonl");
+        let wrote = serde_json::json!({"type": "user", "cwd": wt, "message": {"content": [
+            {"type": "tool_result", "content": format!("Wrote {}", page.display())}]}});
+        std::fs::write(&transcript, format!("{wrote}\n")).unwrap();
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .on_thread_start(move || crate::config::set_thread_home(Some(h.clone())))
+            .enable_all()
+            .build()
+            .unwrap();
+        let of = |path: &str| pooltime_plugin::Shown {
+            target: format!("{}/{path}", wt.display()),
+            from: "message".into(),
+            at: Some(1),
+            ..Default::default()
+        };
+        let shown = vec![of("compare.html"), of("shots/*.html"), of("shots/b.png")];
+        let folder = wt.to_string_lossy().into_owned();
+        let look = |wait: Duration| {
+            let scope = FileScope {
+                roots: vec![wt.clone()],
+                folders: vec![],
+                session_folders: vec![folder.clone()],
+                protected: vec![],
+                transcript: Some(transcript.clone()),
+            };
+            let (shown, fleet) = (shown.clone(), home.join("fleet"));
+            let task = rt.spawn(async move {
+                let made = AgentConfig::new(
+                    "http://127.0.0.1:9".into(),
+                    "t".into(),
+                    "m".into(),
+                    fleet.join("cert.pem"),
+                );
+                opens(&made, scope, shown, wait).await
+            });
+            let got = rt.block_on(task).unwrap();
+            let said = got.iter().map(|s| {
+                let name = s.target.rsplit('/').next().unwrap().to_owned();
+                (name, s.unchecked, s.wont.is_some())
+            });
+            said.collect::<Vec<_>>()
+        };
+        let one = |name: &str, unchecked: bool| (name.to_owned(), unchecked, false);
+        let all = look(Duration::from_secs(60));
+        assert_eq!(
+            all,
+            [
+                one("compare.html", true),
+                one("b.png", false),
+                one("b.png", false)
+            ]
+        );
+        // Without time to look, no name that stands for a folder is left.
+        let (done, busy) = std::sync::mpsc::channel::<()>();
+        rt.spawn_blocking(move || busy.recv());
+        let none = look(Duration::from_millis(20));
+        drop(done);
+        assert_eq!(none, [one("compare.html", true), one("b.png", true)]);
     }
 
     mod profiles {

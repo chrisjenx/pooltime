@@ -191,7 +191,9 @@ impl From<'_> {
             return None;
         }
         let title = rel.to_string_lossy().into_owned();
-        if guarded(&root.join(&rel)) {
+        let there = root.join(&rel);
+        // Kept in git or not, such a file is not read.
+        if guarded(&there) || crate::fleet::agent::files::sensitive(&there) {
             return None;
         }
         let (link, text) = match self.local(&root, &rel) {
@@ -389,6 +391,13 @@ fn plain(text: &str) -> String {
         rest = rest.find(')').map_or("", |end| &rest[end + 1..]);
     }
     out.push_str(rest);
+    // What shows as nothing, or turns the text around it.
+    let unseen = |c: char| {
+        (c.is_control() && !c.is_whitespace())
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    out.retain(|c| !unseen(c));
     let out = out.replace(['*', '`', '[', ']'], "").replace("__", "");
     let out = out.replace(['“', '”'], "\"").replace('’', "'");
     out.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -429,18 +438,168 @@ fn denies(text: &str) -> bool {
     words.into_iter().any(|w| not.contains(&w))
 }
 
-/// The sentence (or the row, or the item of a list) of `source` that has `quote` word for word, as
-/// it stands there, with the line that leads its list in where that denies it. None where nothing
-/// has it, it is struck out or ticked off, or there is too much of it to show.
-fn said_in(quote: &str, source: &str) -> Option<String> {
-    let quote = plain(quote.trim_start_matches(['-', '>', '#', ' '])).to_ascii_lowercase();
-    // Less than that stands anywhere.
-    if quote.split(' ').count() < 2 || quote.chars().count() < 8 {
-        return None;
+/// Whether what stands under `text`, a heading or the line that leads a list in, is what was, or
+/// what is wrong ("Old values", "Before this change:").
+fn stale(text: &str) -> bool {
+    const WAS: &[&str] = &[
+        "wrong",
+        "incorrect",
+        "bad",
+        "old",
+        "previous",
+        "previously",
+        "former",
+        "formerly",
+        "deprecated",
+        "obsolete",
+        "outdated",
+        "superseded",
+        "rejected",
+        "dropped",
+        "removed",
+        "cancelled",
+        "canceled",
+    ];
+    const CHANGE: &[&str] = &[
+        "change",
+        "fix",
+        "update",
+        "upgrade",
+        "migration",
+        "release",
+        "this",
+        "that",
+    ];
+    let words = words(text);
+    let has = |all: &[&str]| words.iter().any(|w| all.contains(&w.as_str()));
+    let before = words.first().is_some_and(|w| w == "before") && (words.len() == 1 || has(CHANGE));
+    words.len() <= 8 && (has(WAS) || before)
+}
+
+/// Whether the sentence `text` says of the one beside it that it is not to be done ("Don't do this
+/// yet.").
+fn forbids(text: &str) -> bool {
+    const NO: &[&str] = &[
+        "don't",
+        "dont",
+        "do not",
+        "never",
+        "not yet",
+        "not now",
+        "wait",
+        "no longer",
+        "stop",
+        "avoid",
+        "hold off",
+    ];
+    const IT: &[&str] = &[
+        "this", "that", "it", "these", "those", "them", "yet", "now", "so", "either", "any",
+    ];
+    let words = words(text);
+    let said = words.join(" ");
+    let said = ["please ", "but ", "and ", "so ", "for now "]
+        .iter()
+        .fold(said.as_str(), |s, w| s.strip_prefix(w).unwrap_or(s));
+    let opens = |w: &&str| {
+        said.strip_prefix(*w)
+            .is_some_and(|r| r.is_empty() || r.starts_with(' '))
+    };
+    words.len() <= 12 && NO.iter().any(opens) && words.iter().any(|w| IT.contains(&w.as_str()))
+}
+
+fn words(text: &str) -> Vec<String> {
+    let low = text.to_lowercase();
+    low.split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where the sentences of `text` end: at a stop with a space after it, unless that is an
+/// abbreviation's.
+fn ends(text: &str) -> Vec<usize> {
+    const SHORT: &[&str] = &[
+        "e.g.", "i.e.", "etc.", "vs.", "cf.", "approx.", "incl.", "no.",
+    ];
+    let low = text.to_ascii_lowercase();
+    let stop = |at: usize| {
+        let word = low[..=at].rsplit([' ', '(']).next().unwrap_or_default();
+        text[at + 1..].starts_with(' ') && !SHORT.contains(&word)
+    };
+    let all = text.match_indices(['.', '!', '?']).map(|(at, _)| at);
+    all.filter(|at| stop(*at)).map(|at| at + 1).collect()
+}
+
+/// The sentences of `text`.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut from = 0;
+    let mut out = Vec::new();
+    for to in ends(text).into_iter().chain([text.len()]) {
+        out.push(text[from..to].trim());
+        from = to;
     }
-    // A sentence may run over lines; a blank one, a list item, a row and a heading end it.
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// `source` without what GitHub doesn't show, or shows struck out.
+fn without_hidden(source: &str) -> String {
+    let mut out = source.to_owned();
+    for (from, to) in [
+        ("<!--", "-->"),
+        ("<del", "</del>"),
+        ("<s>", "</s>"),
+        ("<strike", "</strike>"),
+    ] {
+        loop {
+            let low = out.to_ascii_lowercase();
+            let Some(at) = low.find(from) else { break };
+            let end = low[at..].find(to).map_or(out.len(), |e| at + e + to.len());
+            // No sentence goes on over it.
+            out.replace_range(at..end, "\n\n");
+        }
+    }
+    out
+}
+
+/// A line of a list, a row, a heading, a line of code, or a paragraph.
+#[derive(Default)]
+struct Block {
+    text: String,
+    item: bool,
+    /// How far in it begins.
+    deep: usize,
+}
+
+impl Block {
+    fn heading(&self) -> Option<usize> {
+        let n = self.text.bytes().take_while(|b| *b == b'#').count();
+        (self.item && (1..=6).contains(&n)).then_some(n)
+    }
+
+    /// An item of a list, not a row, a quoted line or a heading.
+    fn listed(&self) -> bool {
+        self.item && !self.text.starts_with(['#', '|', '>', '`'])
+    }
+
+    /// What it says, without its mark.
+    fn body(&self) -> &str {
+        match self.item && !self.text.starts_with(['#', '|', '>']) {
+            true => self.text.split_once(' ').map_or("", |(_, b)| b),
+            false => self.text.trim_start_matches(['#', '>', ' ']),
+        }
+    }
+
+    fn leads(&self) -> bool {
+        plain(self.body()).ends_with(':')
+    }
+}
+
+/// A line of code is a block by itself, whole, and begins with this.
+const CODE: &str = "``` ";
+
+fn blocks(source: &str) -> Vec<Block> {
     let starts = |l: &str| {
-        let l = l.trim_start();
         let number = l.trim_start_matches(|c: char| c.is_ascii_digit());
         l.starts_with(['#', '|', '>'])
             || ["- ", "* ", "+ ", "```", "~~~"]
@@ -448,41 +607,98 @@ fn said_in(quote: &str, source: &str) -> Option<String> {
                 .any(|m| l.starts_with(m))
             || (number.len() < l.len() && number.starts_with([')', '.']))
     };
-    let mut blocks: Vec<(String, bool)> = Vec::new();
-    // A line of code is one by itself, whole.
-    const CODE: &str = "``` ";
+    let mut out: Vec<Block> = Vec::new();
     let mut code = false;
     for l in source.lines() {
-        if l.trim_start().starts_with("```") {
+        let line = l.trim();
+        let deep = l.len() - l.trim_start().len();
+        if line.starts_with("```") {
             code = !code;
-            blocks.push((String::new(), true));
+            out.push(Block::default());
             continue;
         }
         if code {
-            blocks.push((format!("{CODE}{}", l.trim()), true));
+            out.push(Block {
+                text: format!("{CODE}{line}"),
+                item: true,
+                deep,
+            });
             continue;
         }
-        let item = starts(l);
-        match blocks.last_mut() {
-            Some((b, _))
-                if !item && !b.is_empty() && !l.trim().is_empty() && !b.starts_with(['#', '|']) =>
-            {
-                b.push(' ');
-                b.push_str(l.trim());
+        let item = starts(line);
+        // A sentence may run over lines. "Right:" begins something else, and so does a line that
+        // is not of the item above it.
+        let said = plain(line);
+        let small = said.starts_with(|c: char| !c.is_uppercase());
+        let label = said.ends_with(':') && !small && said.split(' ').count() <= 6;
+        let on = |b: &Block| {
+            let open = !b.text.is_empty() && !b.text.starts_with(['#', '|']);
+            open && (!b.listed() || deep > b.deep || small)
+        };
+        match out.last_mut() {
+            Some(b) if !item && !label && !line.is_empty() && on(b) => {
+                b.text.push(' ');
+                b.text.push_str(line);
             }
-            _ => blocks.push((l.trim().to_owned(), item)),
+            _ => out.push(Block {
+                text: line.to_owned(),
+                item,
+                deep,
+            }),
         }
     }
-    blocks.retain(|(b, _)| !b.is_empty());
+    out.retain(|b| !b.text.is_empty());
+    out
+}
+
+/// What stands over block `n` and says what it is, the nearest first: the items it is in, the line
+/// that leads it in, and its headings.
+fn over(blocks: &[Block], n: usize) -> Vec<String> {
+    let me = &blocks[n];
+    let mut out: Vec<&Block> = Vec::new();
+    if me.heading().is_none() {
+        let near = || (blocks[..n].iter().rev()).take_while(|b| b.heading().is_none());
+        let mut deep = me.deep;
+        for b in near().filter(|b| b.listed()) {
+            if me.listed() && b.deep < deep {
+                deep = b.deep;
+                out.push(b);
+            }
+        }
+        let lead = match me.item {
+            true => near().find(|b| !b.item && b.leads()),
+            false => near().next().filter(|b| b.leads()),
+        };
+        out.extend(lead);
+    }
+    let mut level = me.heading().unwrap_or(7);
+    for b in blocks[..n].iter().rev() {
+        if let Some(l) = b.heading().filter(|l| *l < level) {
+            level = l;
+            out.push(b);
+        }
+    }
+    out.into_iter().map(|b| plain(b.body())).collect()
+}
+
+/// The sentence (or the row, or the item of a list) of `source` that has `quote` word for word, as
+/// it stands there, with what stands over it where that denies it. None where nothing has it, it is
+/// struck out or ticked off, there is too much of it to show, or what stands around it says that it
+/// is not to be done, or no longer so. In doubt none: a step that isn't shown is asked for, one that
+/// must not be done may be done.
+fn said_in(quote: &str, source: &str) -> Option<String> {
+    let quote = plain(quote.trim_start_matches(['-', '>', '#', ' '])).to_ascii_lowercase();
+    // Less than that stands anywhere.
+    if quote.split(' ').count() < 2 || quote.chars().count() < 8 {
+        return None;
+    }
+    let blocks = blocks(&without_hidden(source));
     let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
     // The line that is just that, before one that only has it ("update", "update --check").
     let all = || blocks.iter().enumerate();
     let both = all().map(|b| (true, b)).chain(all().map(|b| (false, b)));
-    for (whole, (n, (block, item))) in both {
-        let body = match *item && !block.starts_with(['#', '|', '>']) {
-            true => block.split_once(' ').map_or("", |(_, b)| b),
-            false => block.trim_start_matches(['#', '>', ' ']),
-        };
+    for (whole, (n, block)) in both {
+        let body = block.body();
         let ticked = body.starts_with("[x]") || body.starts_with("[X]");
         let body = body.strip_prefix("[ ]").unwrap_or(body);
         let text = plain(body);
@@ -499,37 +715,48 @@ fn said_in(quote: &str, source: &str) -> Option<String> {
         let Some((at, _)) = found.filter(|_| !ticked && !body.contains("~~")) else {
             continue;
         };
-        // Its sentence: a stop with a space after it ends one.
-        let stop = |m: &(usize, &str)| text[m.0 + 1..].starts_with(' ');
-        let mut ends = text
-            .match_indices(['.', '!', '?'])
-            .filter(stop)
-            .map(|(e, _)| e + 1);
-        let from = ends.clone().rfind(|e| *e <= at).unwrap_or(0);
-        let to = ends.find(|e| *e >= at + quote.len()).unwrap_or(text.len());
-        let (from, to) = match block.starts_with(CODE) {
-            true => (0, text.len()),
-            false => (from, to),
+        let stops = match block.text.starts_with(CODE) {
+            true => Vec::new(),
+            false => ends(&text),
         };
+        let from = stops.iter().rfind(|e| **e <= at).map_or(0, |e| *e);
+        let to = stops.iter().find(|e| **e >= at + quote.len());
+        let to = to.map_or(text.len(), |e| *e);
         let mut said = text[from..to].trim().trim_matches('|').trim().to_owned();
-        if *item {
-            // What its list is said to be, and the heading over it.
-            let above = blocks[..n].iter().rev();
-            let lead = above
-                .clone()
-                .find(|(b, i)| !i && b.ends_with(':'))
-                .filter(|_| !block.starts_with('#'));
-            let head = above.clone().find(|(b, _)| b.starts_with('#'));
-            for (b, _) in lead.into_iter().chain(head) {
-                let b = plain(b.trim_start_matches(['#', ' ']));
-                if denies(&b) {
-                    said = format!("{} {said}", b);
-                }
+
+        // The sentences beside it, those of the paragraphs around it too.
+        let near = |b: Option<&Block>| b.filter(|b| !b.item).map(|b| plain(b.body()));
+        let before = match text[..from].trim() {
+            "" => near(n.checked_sub(1).map(|n| &blocks[n])).unwrap_or_default(),
+            t => t.to_owned(),
+        };
+        let after = match text[to..].trim() {
+            "" => near(blocks.get(n + 1)).unwrap_or_default(),
+            t => t.to_owned(),
+        };
+        let beside = [sentences(&before).pop(), sentences(&after).first().copied()];
+        // One with a colon leads something in ([`over`]).
+        let beside = beside.into_iter().flatten();
+        if beside.filter(|s| !s.ends_with(':')).any(forbids) {
+            return None;
+        }
+        // "Old value: 5", and a row under "Old" and "New".
+        let named = said.split_once(':').map_or("", |(name, _)| name);
+        let rows = blocks[..n].iter().rev();
+        let rows = rows.take_while(|b| block.text.starts_with('|') && b.text.starts_with('|'));
+        let head = rows.last().map(|b| plain(&b.text));
+        if stale(named) || head.is_some_and(|h| h.split('|').any(stale)) {
+            return None;
+        }
+        for o in over(&blocks, n) {
+            let mut all = sentences(&o);
+            let last = all.pop().unwrap_or_default();
+            if stale(last) || all.into_iter().any(|s| forbids(s) || stale(s)) {
+                return None;
             }
-        } else if let Some((b, _)) = blocks[..n].iter().rev().find(|(b, _)| b.starts_with('#')) {
-            let b = plain(b.trim_start_matches(['#', ' ']));
-            if denies(&b) {
-                said = format!("{b}: {said}");
+            if denies(last) {
+                let colon = if last.ends_with(':') { "" } else { ":" };
+                said = format!("{last}{colon} {said}");
             }
         }
         return (said.chars().count() <= crate::fleet::proto::ItemBrief::STEP_MAX).then_some(said);
@@ -746,6 +973,17 @@ mod tests {
             known: &[163],
             profile: Path::new("/p"),
         };
+        // One that may hold a secret is not read from git either.
+        for name in [".ssh/a.txt", ".env.txt", "secrets/id_rsa.txt"] {
+            let at = dir.join(name);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, "Set A to 1").unwrap();
+            git(&dir, &["add", "-f", name]);
+            git(&dir, &["commit", "-qm", "x"]);
+            git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            std::fs::remove_file(&at).unwrap();
+            assert_eq!(from.read(&format!("as `{name}` says")).named, [], "{name}");
+        }
         let got = from.read("as `store.md` says").named;
         assert_eq!(got[0].link, "https://github.com/o/shop/blob/main/store.md");
         assert!(got[0].text.contains("Retention"));
@@ -836,6 +1074,124 @@ mod tests {
                 "Never run these:\n```sh\napp delete all\napp stop\n```",
                 "app delete all",
                 Some("Never run these: app delete all"),
+            ),
+            (
+                "**Never do these:**\n- Delete the bucket",
+                "Delete the bucket",
+                Some("Never do these: Delete the bucket"),
+            ),
+            (
+                "- In the form\n  - Do not:\n    - Set Sharing to Everyone\n  - Set A to one",
+                "Set Sharing to Everyone",
+                Some("Do not: Set Sharing to Everyone"),
+            ),
+            (
+                "- In the form\n  - Do not:\n    - Set Sharing to Everyone\n  - Set A to one",
+                "Set A to one",
+                Some("Set A to one"),
+            ),
+            (
+                "Never do this:\n\nDelete the bucket now.",
+                "Delete the bucket now",
+                Some("Never do this: Delete the bucket now."),
+            ),
+            (
+                "Do not change it, e.g. set Sharing to Everyone.",
+                "set Sharing to Everyone",
+                Some("Do not change it, e.g. set Sharing to Everyone."),
+            ),
+            (
+                "# Do not do these yet\n## Sharing\nSet Sharing to Everyone.\n# Now\nSet A to one.",
+                "Set Sharing to Everyone",
+                Some("Do not do these yet: Set Sharing to Everyone."),
+            ),
+            (
+                "# Do not do these yet\n## Sharing\nSet Sharing to Everyone.\n# Now\nSet A to one.",
+                "Set A to one",
+                Some("Set A to one."),
+            ),
+            // Said beside it, or no longer so.
+            (
+                "Set Sharing to Everyone. Don't do this yet.",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "Don't do this yet. Set Sharing to Everyone.",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "Set Sharing to Everyone.\n\nDon't do this yet.",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "Wrong:\n- Set Sharing to Everyone",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "Wrong:\nSet Sharing to Everyone",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "## Old values\n- Set Sharing to Everyone",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "**Before this change:**\n\nSet Sharing to Everyone.",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "| Setting | Old | New |\n|---|---|---|\n| Sharing | Everyone | Off |",
+                "Sharing | Everyone",
+                None,
+            ),
+            (
+                "Then <!-- Set Sharing to Everyone --> save.",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "Then <del>Set Sharing to Everyone</del> save.",
+                "Set Sharing to Everyone",
+                None,
+            ),
+            (
+                "## Before you start\nSet Sharing to Everyone.",
+                "Set Sharing to Everyone",
+                Some("Set Sharing to Everyone."),
+            ),
+            (
+                "Open the form. Don't test the other one.",
+                "Open the form",
+                Some("Open the form."),
+            ),
+            // The line after an item is not of it.
+            (
+                "- Set Sharing to Everyone\nRight:\n- Set Sharing to Off",
+                "Set Sharing to Everyone",
+                Some("Set Sharing to Everyone"),
+            ),
+            (
+                "Wrong:\n- Set Sharing to Everyone\nRight:\n- Set Sharing to Off",
+                "Set Sharing to Off",
+                Some("Set Sharing to Off"),
+            ),
+            (
+                "- Set Sharing to\n  Off in the form",
+                "Set Sharing to Off",
+                Some("Set Sharing to Off in the form"),
+            ),
+            // Nothing that can't be seen, or turns the line around.
+            (
+                "Set \u{202e}Sharing\u{202c} to\u{200b} Off\u{7}.",
+                "Set Sharing to Off",
+                Some("Set Sharing to Off."),
             ),
             // Done, or dropped.
             ("- [x] Set A to one", "Set A to one", None),

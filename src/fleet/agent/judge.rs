@@ -2139,6 +2139,18 @@ mod tests {
     }
 
     /// Every field and every value the judge may answer with is read, and none is dropped.
+    /// Links and steps are found by code: a judge that says they are missing says nothing.
+    #[tokio::test]
+    async fn what_a_judge_says_is_missing_is_only_what_it_may() {
+        let v = judged_by(
+            r#"{"structured_output":{"stall":"question","verdict":"hold","ask_type":"none",
+            "reason":"r","confidence":"high","decision_key":"k",
+            "missing":["link","tested","steps"]}}"#,
+        )
+        .await;
+        assert_eq!(v.missing, [crate::fleet::ask::Missing::Tested]);
+    }
+
     #[test]
     fn all_the_schema_allows_is_parsed() {
         fn values(s: &Value) -> Vec<Value> {

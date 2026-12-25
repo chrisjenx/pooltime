@@ -567,6 +567,135 @@ const PLAIN_BEFORE: &[&str] = &[
 /// Words that say what `#12` is.
 const NUMBERED: &[&str] = &["issue", "issues", "pr", "prs"];
 
+/// Words that may stand before "repo", or after "in" or "on", and name no project.
+const NO_PROJECT: &[&str] = &[
+    "a",
+    "all",
+    "an",
+    "both",
+    "case",
+    "ci",
+    "detail",
+    "draft",
+    "each",
+    "full",
+    "general",
+    "git",
+    "github",
+    "google",
+    "hold",
+    "it",
+    "its",
+    "last",
+    "line",
+    "main",
+    "master",
+    "my",
+    "order",
+    "our",
+    "own",
+    "parallel",
+    "particular",
+    "place",
+    "practice",
+    "private",
+    "prod",
+    "production",
+    "progress",
+    "public",
+    "review",
+    "same",
+    "short",
+    "staging",
+    "sync",
+    "that",
+    "the",
+    "their",
+    "them",
+    "these",
+    "this",
+    "those",
+    "time",
+    "today",
+    "top",
+    "track",
+    "turn",
+    "which",
+    "whole",
+    "yesterday",
+    "your",
+];
+const REPO: &[&str] = &[
+    "repo",
+    "repo's",
+    "repos",
+    "repository",
+    "repository's",
+    "project",
+    "project's",
+];
+const IN: &[&str] = &["in", "on", "from", "of", "at", "for", "to"];
+
+/// `word` in lower case without what stands around it.
+fn bare_word(word: &str) -> String {
+    let edge = |c: char| !(c.is_alphanumeric() || c == '_');
+    word.trim_matches(edge).to_lowercase()
+}
+
+/// Whether `word` may be the name of another project than `repo`.
+fn other_project(word: &str, repo: &str) -> bool {
+    let own = repo.rsplit('/').next().unwrap_or_default();
+    let name = word.starts_with(|c: char| c.is_alphabetic());
+    let mine = word.eq_ignore_ascii_case(own) || word.eq_ignore_ascii_case(repo);
+    name && !mine && !NO_PROJECT.contains(&word)
+}
+
+/// Whether `word` is another repository of the same owner's (`o/infra`).
+fn beside(word: &str, repo: &str) -> bool {
+    let owner = repo.split('/').next().unwrap_or_default();
+    let of = word.split_once('/').filter(|(o, r)| {
+        !owner.is_empty() && o.eq_ignore_ascii_case(owner) && !r.is_empty() && !r.contains('/')
+    });
+    of.is_some() && !word.eq_ignore_ascii_case(repo)
+}
+
+/// Whether the `words` of a sentence so far say that what comes is another project's: "In infra I
+/// opened", "The infra repo has", "On o/infra".
+fn led_elsewhere(words: &[String], repo: &str) -> bool {
+    let w = |back: usize| {
+        words
+            .len()
+            .checked_sub(back)
+            .map_or("", |n| words[n].as_str())
+    };
+    const WHO: &[&str] = &[
+        "i", "i've", "we", "we've", "you", "there", "they", "it", "she", "he",
+    ];
+    (REPO.contains(&w(1)) && other_project(w(2), repo))
+        || beside(w(1), repo)
+        || (words.len() == 3
+            && IN.contains(&w(3))
+            && other_project(w(2), repo)
+            && WHO.contains(&w(1)))
+}
+
+/// Whether what follows a number in its sentence says the same: "in infra", "on o/infra", "in the
+/// infra repo".
+fn told_elsewhere(after: &str, repo: &str) -> bool {
+    let mut words: Vec<String> = Vec::new();
+    for w in after.split_whitespace().take(12) {
+        words.push(bare_word(w));
+        if w.ends_with(['.', ',', ';', ':', '!', '?', ')']) {
+            break;
+        }
+    }
+    let at = |n: usize| words.get(n).map_or("", String::as_str);
+    let next = IN.contains(&at(0)) && other_project(at(1), repo);
+    let mut two = words.windows(2);
+    next || two.any(|w| REPO.contains(&w[1].as_str()) && other_project(&w[0], repo))
+        || words.iter().any(|w| beside(w, repo))
+}
+
 /// The issues and pull requests that `text` names, each once. A bare `#12` is `repo`'s only where
 /// the text says that it is an issue or a pull request and names no other project beside it, or
 /// where it is among the `known` numbers of that repository; with one doubtful mention of a number
@@ -584,6 +713,7 @@ pub fn numbered(text: &str, repo: &str, known: &[u64], linked: bool) -> Vec<Numb
         let mut last: Option<bool> = None;
         // Another repository was named in this sentence.
         let mut abroad = false;
+        let mut sentence: Vec<String> = Vec::new();
         let mut rest = line.trim_start();
         while !rest.is_empty() {
             if let Some((label, target, after)) = link(rest, &mut room) {
@@ -641,6 +771,8 @@ pub fn numbered(text: &str, repo: &str, known: &[u64], linked: bool) -> Vec<Numb
                             last = None;
                         }
                         before.push(part.to_lowercase());
+                        sentence.push(bare_word(part));
+                        abroad |= led_elsewhere(&sentence, repo);
                         continue;
                     };
                     if !part.starts_with('#') {
@@ -669,6 +801,9 @@ pub fn numbered(text: &str, repo: &str, known: &[u64], linked: bool) -> Vec<Numb
                         None => {
                             let named = w.is_some_and(|w| w == own_name || own(w));
                             let plain = w.is_none_or(|w| PLAIN_BEFORE.contains(&w));
+                            // A stop right after it ends what is said of it.
+                            let on = !word.ends_with(['.', ',', ';', ':', '!', '?', ')']);
+                            let abroad = abroad || (on && told_elsewhere(rest, repo));
                             let sure = named || (said && plain && !abroad);
                             sure || (plain && !abroad && known.contains(&n))
                         }
@@ -690,6 +825,7 @@ pub fn numbered(text: &str, repo: &str, known: &[u64], linked: bool) -> Vec<Numb
             if word.ends_with(['.', '!', '?']) {
                 before.clear();
                 (last, abroad) = (None, false);
+                sentence.clear();
             }
         }
     }
@@ -1603,6 +1739,22 @@ mod tests {
             ("Ünï #12 é#1, issue #7…", &[], &["#7"]),
             ("tools — issue #7", &[7], &[]),
             ("As https://example.com/a), #412.", &[412], &["#412"]),
+            // Another project, however it is said.
+            ("In infra I opened PR #36", &[36], &[]),
+            ("The infra repo has PR #36 open", &[36], &[]),
+            ("PR #36 in infra", &[36], &[]),
+            ("PR #36 on o/infra", &[36], &[]),
+            ("PR #36 in the infra repo", &[36], &[]),
+            ("PR #36 is open on o/infra.", &[36], &[]),
+            ("For `o/infra` there is PR #36.", &[36], &[]),
+            // And what is none.
+            ("In short, PR #36 is ready", &[], &["#36"]),
+            ("PR #36 in this repo", &[], &["#36"]),
+            ("The shop repo has PR #36 open", &[], &["#36"]),
+            ("PR #36 on main waits, and the infra repo is fine", &[], &["#36"]),
+            ("PR #36 is in review", &[], &["#36"]),
+            ("The crash in checkout is fixed by PR #36", &[], &["#36"]),
+            ("I opened PR #36. In infra nothing changed.", &[], &["#36"]),
         ] {
             assert_eq!(of(text, known), want, "{text} {known:?}");
         }
