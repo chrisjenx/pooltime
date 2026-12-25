@@ -942,7 +942,8 @@ impl App {
                 format!("It recommends {which}; I have nothing of yours on this.")
             }
             true if self.assistant_level_of(i) == Level::Watch => {
-                "I don't read questions at watch: l changes that.".into()
+                let key = if self.in_field() { "esc, then l" } else { "l" };
+                format!("I don't read questions at watch: {key} changes that.")
             }
             true => "I have nothing of yours on this.".into(),
         };
@@ -1348,6 +1349,8 @@ impl App {
                         format!("{} to pick · space to type · then enter", span_of(own + 1)),
                     ],
                 }
+            } else if s.at == Some(own) && own == 0 {
+                vec![format!("{enter} · space to go on writing"), enter.clone()]
             } else if !s.marked().is_empty() && !s.as_marked() {
                 vec![
                     format!("{enter} with your pick · tab for mine again"),

@@ -79,6 +79,25 @@ fn the_hint_and_the_footer_say_what_keys_do() {
     }
 }
 
+/// A key that the reason names is one only after `esc`.
+#[test]
+fn the_reason_names_no_letter_as_a_key() {
+    let mut v = bare();
+    v["level"] = json!("watch");
+    v["brief"]["dialog"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("why");
+    let mut a = by_hand(at(v, WIDE), WIDE);
+    assert!(
+        draw(&a, WIDE).contains("at watch: esc, then l changes that"),
+        "{}",
+        draw(&a, WIDE)
+    );
+    keys(&mut a, WIDE, &[KeyCode::Esc]);
+    assert!(draw(&a, WIDE).contains("at watch: l changes that"));
+}
+
 /// After `esc` the letters are commands again; the next `esc` goes back.
 #[test]
 fn esc_leaves_the_field() {
