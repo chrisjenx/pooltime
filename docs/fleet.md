@@ -3987,7 +3987,7 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. When an update fails, the
   machines after it stay on their version and the command exits 1. So it does, listing who is
-  still behind, when nothing has changed for 20 minutes. While a machine installs, its line says which step
+  still behind, when no machine has got further for 20 minutes. While a machine installs, its line says which step
   runs (`running \`brew upgrade\` (up to 5 min)`).
 - **The server's self-update failed:** the server keeps running, and naming, its old version, so
   machines that follow it (the default) stay there too. The command says so and waits for them
@@ -4003,7 +4003,10 @@ a bad release reaches one machine and not all of them. The server decides whose 
 - Remote machines go before local ones (`location`), and of those the one with the fewest running
   turns. One whose update waits for its turns lets a machine without any go first. Machines that
   are offline, have auto-update off or can't update themselves are passed over. One that doesn't
-  begin within 15 minutes, or that Homebrew doesn't offer the version to yet, is tried again later.
+  begin within 15 minutes, or that Homebrew doesn't offer the version to yet, is tried again later, at
+  most an hour apart.
+  Set `pooltime agent set --location local` on a laptop: a remote machine that goes offline when
+  its turn comes counts as failed.
 - The next one goes once the last has been online on the new version for a minute.
 - **The first failure stops it**: an update that fails, isn't done within an hour, or leaves the
   machine offline for 10 minutes (it stays stopped when the machine comes back). The others stay on the version they run. It goes on with the next

@@ -382,6 +382,7 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     }
     let mut watch = Watch::new(names, since, server_moves);
     let mut moved = Instant::now();
+    let mut progress = super::fleet_update::Progress::default();
     let mut last_ok = Instant::now();
     let mut shown: BTreeMap<String, String> = BTreeMap::new();
     let mut said_down = false;
@@ -389,9 +390,7 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         if shown.get(key).map(String::as_str) != Some(line) {
             println!("{line}");
             shown.insert(key.to_owned(), line.to_owned());
-            return true;
         }
-        false
     };
     loop {
         tokio::time::sleep(POLL_EVERY).await;
@@ -422,9 +421,7 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         let server = watch.server(&st);
         match &server {
             Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => {
-                if show("", l) {
-                    moved = Instant::now();
-                }
+                show("", l);
             }
         }
         let goal = watch.agents_target(&st);
@@ -435,11 +432,12 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             Instant::now(),
         );
         for (name, m) in &machines {
-            if show(name, m.line()) {
-                moved = Instant::now();
-            }
+            show(name, m.line());
         }
         let server_done = !matches!(server, Server::Waiting(_));
+        if progress.seen(server_done, &machines, st.rollout.as_ref()) {
+            moved = Instant::now();
+        }
         let all = machines.iter().all(|(_, m)| m.finished());
         if server_done && all {
             let machine_failed = machines
@@ -466,7 +464,7 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         }
         if moved.elapsed() >= GIVE_UP {
             println!(
-                "\nnothing has changed for {} minutes:",
+                "\nno machine has got further for {} minutes:",
                 GIVE_UP.as_secs() / 60
             );
             for (_, m) in machines.iter().filter(|(_, m)| !m.finished()) {

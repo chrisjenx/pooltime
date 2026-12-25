@@ -10,7 +10,7 @@
 //! [`Rollout::step`] is a function of what machines report and the time; `rollout.json` in the
 //! fleet dir keeps the state, so a restarted server (its own update restarts it) carries on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,8 +29,10 @@ pub const BACK_WITHIN: Duration = Duration::from_secs(10 * 60);
 pub const DONE_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// How long a machine that has the turn may take to begin, unless it says its turns hold it.
 pub const BEGIN_WITHIN: Duration = Duration::from_secs(15 * 60);
-/// How long one whose try came to nothing (Homebrew doesn't offer the version yet) is passed over.
+/// How long one whose try came to nothing (Homebrew doesn't offer the version yet) is passed over
+/// the first time; twice as long each time after, up to [`AGAIN_AT_MOST`].
 pub const AGAIN_AFTER: Duration = Duration::from_secs(15 * 60);
+pub const AGAIN_AT_MOST: Duration = Duration::from_secs(60 * 60);
 /// How long the turn stays with a machine that is told to give it up: by then it has heard, and
 /// a check it was in the middle of shows.
 pub const YIELD_FOR: Duration = Duration::from_secs(30);
@@ -81,6 +83,12 @@ struct State {
     stopped: Option<Stopped>,
     /// Machines passed over for this target.
     passed: BTreeMap<String, Passed>,
+    /// Machines that gave their turn up for another. Each does so once: two that are held by
+    /// something else than turns (an SSH connection) would hand it back and forth for ever, and
+    /// start their 6-hour limit again each time.
+    gave_up: BTreeSet<String>,
+    /// How often each machine's try came to nothing.
+    tries: BTreeMap<String, u32>,
     /// The last `pooltime fleet update` taken in.
     asked: Option<u64>,
     /// The one this rollout is hurried by, until every machine that can go has gone: also those
@@ -178,6 +186,8 @@ impl Rollout {
             s.hurry = nudge;
             s.stopped = None;
             s.passed.clear();
+            s.tries.clear();
+            s.gave_up.clear();
         }
         if s.stopped.is_some() {
             return;
@@ -187,7 +197,7 @@ impl Rollout {
         let find = |name: &str| machines.iter().find(|m| m.name == name);
         let busy = |m: &MachineInfo| turns.get(&m.name).copied().unwrap_or(0);
         // Who gave the turn up: only a machine that nothing holds takes it.
-        let mut yielded = None;
+        let mut yielded = false;
         if let Some(turn) = &mut s.turn {
             let m = find(&turn.machine).filter(|m| m.online);
             // After a restart everyone is away until its first report.
@@ -199,17 +209,24 @@ impl Rollout {
                     let held = turn.began_ms.is_none()
                         && m.and_then(|m| m.update.as_ref())
                             .is_some_and(|u| u.state == UpdateState::Deferred);
-                    let free = machines
-                        .iter()
-                        .any(|m| m.name != turn.machine && can(m, goal, &s.passed) && busy(m) == 0);
+                    let free = !s.gave_up.contains(&turn.machine)
+                        && machines.iter().any(|m| {
+                            m.name != turn.machine
+                                && can(m, goal, &s.passed)
+                                && busy(m) == 0
+                                && !s.gave_up.contains(&m.name)
+                        });
                     match turn.yields_ms {
                         // It began after all: the turn is its own.
                         Some(_) if turn.began_ms.is_some() || !free => {
                             turn.yields_ms = None;
+                            turn.given_ms = now_ms;
                             return;
                         }
-                        Some(t) if over(t, YIELD_FOR, now_ms) => {
-                            yielded = Some(turn.machine.clone());
+                        // Not while it is away: it may have begun just before.
+                        Some(t) if m.is_some() && over(t, YIELD_FOR, now_ms) => {
+                            s.gave_up.insert(turn.machine.clone());
+                            yielded = true;
                         }
                         Some(_) => return,
                         None => {
@@ -221,7 +238,17 @@ impl Rollout {
                     }
                 }
                 Judged::Over => {}
-                Judged::Passed { why, until_ms } => {
+                Judged::Later(why) => {
+                    let n = s.tries.entry(turn.machine.clone()).or_default();
+                    let wait = AGAIN_AFTER * 2u32.pow((*n).min(8));
+                    *n += 1;
+                    let until = now_ms + wait.min(AGAIN_AT_MOST).as_millis() as u64;
+                    let until_ms = Some(until);
+                    s.passed
+                        .insert(turn.machine.clone(), Passed { why, until_ms });
+                }
+                Judged::Never(why) => {
+                    let until_ms = None;
                     s.passed
                         .insert(turn.machine.clone(), Passed { why, until_ms });
                 }
@@ -242,7 +269,7 @@ impl Rollout {
         let next = machines
             .iter()
             .filter(|m| can(m, goal, &s.passed))
-            .filter(|m| yielded.is_none() || (busy(m) == 0 && yielded.as_ref() != Some(&m.name)))
+            .filter(|m| !yielded || (busy(m) == 0 && !s.gave_up.contains(&m.name)))
             .min_by_key(|m| (is_local(m), busy(m), m.name.clone()));
         s.turn = next.map(|m| Turn {
             machine: m.name.clone(),
@@ -355,11 +382,10 @@ enum Judged {
     Going,
     /// It is on the version, or it was closed before it began.
     Over,
-    /// It can't go (now), which is no failure of the release.
-    Passed {
-        why: String,
-        until_ms: Option<u64>,
-    },
+    /// It can't go, which is no failure of the release.
+    Never(String),
+    /// Nor is this: its try came to nothing, and it may have another.
+    Later(String),
     Failed(String),
 }
 
@@ -380,7 +406,11 @@ fn judge(
             return Judged::Over;
         }
         return if over(away, BACK_WITHIN, now_ms) {
-            Judged::Failed("it has been offline since its update".into())
+            Judged::Failed(if turn.began_ms.is_some() {
+                "it has been offline since its update".into()
+            } else {
+                "it went offline when its turn came, maybe in its update".into()
+            })
         } else {
             Judged::Going
         };
@@ -395,19 +425,11 @@ fn judge(
         };
     }
     turn.up_ms = None;
-    let never = |why: String| Judged::Passed {
-        why,
-        until_ms: None,
-    };
-    let later = |why: String| Judged::Passed {
-        why,
-        until_ms: Some(now_ms + AGAIN_AFTER.as_millis() as u64),
-    };
     let Some(u) = &m.update else {
-        return never("too old to update itself".into());
+        return Judged::Never("too old to update itself".into());
     };
     if !u.auto_update || u.state == UpdateState::Off {
-        return never("auto-update is off".into());
+        return Judged::Never("auto-update is off".into());
     }
     if u.attempt_ms.is_some() && u.attempt_ms != turn.before {
         turn.began_ms.get_or_insert(now_ms);
@@ -417,10 +439,12 @@ fn judge(
         return match u.state {
             // About this version, not one it was told before.
             UpdateState::Blocked if u.target.as_deref() == Some(&*goal.version.to_string()) => {
-                never(detail())
+                Judged::Never(detail())
             }
             UpdateState::Deferred => Judged::Going,
-            _ if over(turn.given_ms, BEGIN_WITHIN, now_ms) => later(match u.state {
+            // Told to wait, so it doesn't.
+            _ if turn.yields_ms.is_some() => Judged::Going,
+            _ if over(turn.given_ms, BEGIN_WITHIN, now_ms) => Judged::Later(match u.state {
                 UpdateState::Failed => detail(),
                 _ => "it didn't begin its update".into(),
             }),
@@ -438,7 +462,9 @@ fn judge(
             Judged::Going
         }
         // Its try is over and didn't get it there.
-        UpdateState::Behind if u.result.is_some() && u.result == u.detail => later(detail()),
+        UpdateState::Behind if u.result.is_some() && u.result == u.detail => {
+            Judged::Later(detail())
+        }
         _ if over(began, DONE_WITHIN, now_ms) => Judged::Failed(format!(
             "not done after {} minutes: {}",
             DONE_WITHIN.as_secs() / 60,
@@ -600,6 +626,82 @@ mod tests {
     }
 
     #[test]
+    fn two_held_by_something_else_dont_hand_the_turn_back_and_forth() {
+        let mut t = T::new();
+        t.list.remove(0);
+        // Both have an SSH connection in use: no turns, but they wait all the same.
+        let mut handed = Vec::new();
+        for _ in 0..200 {
+            for m in ["m1", "m2"] {
+                let it = t.at(m).clone();
+                let go = matches!(t.r.told(&t.goal, &it), Told::Go { .. });
+                let state = if go {
+                    UpdateState::Deferred
+                } else {
+                    UpdateState::Current
+                };
+                t.update(m, state, 1);
+            }
+            t.after(1);
+            let now = t.r.status().turn;
+            if handed.last() != Some(&now) {
+                handed.push(now);
+            }
+        }
+        assert_eq!(handed, [Some("m1".into()), Some("m2".into())]);
+    }
+
+    #[test]
+    fn giving_up_late_or_going_away_meanwhile() {
+        // Held for longer than a machine may take to begin; told to wait, it says "current".
+        let mut t = T::new();
+        t.turns.insert("m2".into(), 1);
+        t.turns.insert("a-laptop".into(), 1);
+        t.after(0);
+        t.update("m1", UpdateState::Deferred, 1);
+        t.after(20);
+        t.turns.insert("m2".into(), 0);
+        t.after(0);
+        t.update("m1", UpdateState::Current, 1);
+        t.now += 10_000;
+        assert!(t.after(0).is_empty());
+        assert_eq!(t.after(1), ["m2"]);
+        assert!(t.r.status().passed.is_empty());
+        // Away while it gives up: it may have begun, so nobody else goes.
+        let mut t = T::new();
+        t.after(0);
+        t.update("m1", UpdateState::Deferred, 1);
+        t.after(1);
+        t.at("m1").online = false;
+        t.after(5);
+        assert_eq!(t.r.status().turn.as_deref(), Some("m1"));
+        t.after(10);
+        assert!(t
+            .r
+            .status()
+            .why
+            .unwrap()
+            .starts_with("it went offline when"));
+    }
+
+    #[test]
+    fn tries_that_come_to_nothing_get_rarer() {
+        let mut t = T::new();
+        t.list.truncate(2);
+        t.list.remove(0);
+        let mut tries = 0;
+        for _ in 0..6 * 60 {
+            if t.after(1) == ["m1"] {
+                tries += 1;
+                t.update("m1", UpdateState::Behind, 1000 + tries);
+                t.at("m1").update.as_mut().unwrap().result = Some("why".into());
+            }
+        }
+        // After 15, 30, 60, 60 … minutes.
+        assert!((6..=8).contains(&tries), "{tries}");
+    }
+
+    #[test]
     fn an_update_asked_for_by_hand_hurries_only_its_own_machines() {
         let mut t = T::new();
         t.nudge = Some(77);
@@ -682,6 +784,17 @@ mod tests {
         assert_eq!(t.after(0), ["m1"]);
         assert_eq!(t.after(9), ["m1"]);
         assert!(t.after(1).is_empty());
+        assert_eq!(
+            t.r.status().why.as_deref(),
+            Some("it went offline when its turn came, maybe in its update")
+        );
+        let mut t = T::new();
+        t.after(0);
+        t.update("m1", UpdateState::Behind, 2);
+        t.after(1);
+        t.at("m1").online = false;
+        t.after(1);
+        t.after(10);
         assert_eq!(
             t.r.status().why.as_deref(),
             Some("it has been offline since its update")

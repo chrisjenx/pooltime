@@ -1211,12 +1211,16 @@ impl FleetState {
         u
     }
 
-    /// Move the rollout on, and what it says of `machine` (none: only move it on). The version
-    /// `None` is `latest` before GitHub has answered: everyone waits.
+    /// Move the rollout on, and what it says of `machine` (none: only move it on), with the version
+    /// it goes by. Under `latest`, before GitHub has answered, everyone waits.
     fn roll(
         &self,
         machine: Option<&str>,
-    ) -> Option<(crate::fleet::proto::MachineInfo, rollout::Told)> {
+    ) -> Option<(
+        crate::fleet::proto::MachineInfo,
+        rollout::Told,
+        Option<crate::version::Version>,
+    )> {
         let policy = self.update_policy();
         let own = || crate::version::Version::parse(env!("CARGO_PKG_VERSION"));
         let goal = match &policy {
@@ -1239,10 +1243,10 @@ impl FleetState {
         let Some(goal) = goal else {
             // A server that can't ask GitHub can't take turns: each finds the release itself.
             if !self.remote_update.finds_releases() {
-                return me.map(|m| (m, rollout::Told::Go { hurry: None }));
+                return me.map(|m| (m, rollout::Told::Go { hurry: None }, None));
             }
             let why = "the server doesn't know the newest release yet";
-            return me.map(|m| (m, rollout::Told::Wait(why.into())));
+            return me.map(|m| (m, rollout::Told::Wait(why.into()), None));
         };
         let now_ms = crate::util::now_ms();
         let mut r = self.rollout.lock().unwrap_or_else(|e| e.into_inner());
@@ -1256,7 +1260,7 @@ impl FleetState {
         );
         me.map(|m| {
             let told = r.told(&goal, &m);
-            (m, told)
+            (m, told, Some(goal.version.clone()))
         })
     }
 
@@ -1265,18 +1269,17 @@ impl FleetState {
     pub fn fleet_update_for(&self, machine: &str) -> crate::fleet::proto::FleetUpdate {
         let mut u = self.fleet_update();
         match self.roll(Some(machine)) {
-            Some((_, rollout::Told::Go { hurry })) => {
+            Some((_, rollout::Told::Go { hurry }, goal)) => {
                 u.nudge_ms = u.nudge_ms.or(hurry);
                 // `latest`: named, or each would find it by itself, in nobody's turn.
-                let known = self.remote_update.latest_known();
-                if let (crate::fleet::proto::TargetPolicy::Latest, Some(v)) = (u.policy, known) {
+                if let (crate::fleet::proto::TargetPolicy::Latest, Some(v)) = (u.policy, goal) {
                     u.policy = crate::fleet::proto::TargetPolicy::Server;
                     u.version = Some(v.to_string());
                 }
             }
             // One that doesn't say what it runs can't be told to stay there.
-            Some((m, _)) if m.pooltime_version.is_none() => {}
-            Some((m, rollout::Told::Wait(why))) => {
+            Some((m, _, _)) if m.pooltime_version.is_none() => {}
+            Some((m, rollout::Told::Wait(why), _)) => {
                 u.policy = crate::fleet::proto::TargetPolicy::Server;
                 u.version = m.pooltime_version;
                 u.nudge_ms = None;

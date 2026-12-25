@@ -14,8 +14,8 @@ use crate::version::Version;
 /// A machine missing from the server's list this long (it restarted and the machine hasn't
 /// reported since) counts as offline.
 pub const MISSING_FOR: Duration = Duration::from_secs(2 * 60);
-/// How long nothing may change before the stragglers are listed: machines go one at a time, so
-/// the whole takes as long as there are machines.
+/// How long nothing may get on ([`Progress`]) before the stragglers are listed: machines go one at
+/// a time, so the whole takes as long as there are machines.
 pub const GIVE_UP: Duration = Duration::from_secs(20 * 60);
 /// The server unreachable this long in a row (it should be back within seconds of a restart).
 pub const UNREACHABLE_FOR: Duration = Duration::from_secs(2 * 60);
@@ -43,6 +43,34 @@ impl Machine {
         match self {
             Machine::Waiting(s) | Machine::Done(s) | Machine::Skipped(s) | Machine::Failed(s) => s,
         }
+    }
+}
+
+/// What counts as getting on: a machine that is done or can't go on, or one that gets its first
+/// turn. A line that only changes its words doesn't: one that is tried again and again would keep
+/// the command waiting for ever.
+#[derive(Default)]
+pub struct Progress(std::collections::BTreeSet<String>);
+
+impl Progress {
+    /// Whether anything here is new.
+    pub fn seen(
+        &mut self,
+        server_done: bool,
+        machines: &[(String, Machine)],
+        rollout: Option<&RolloutStatus>,
+    ) -> bool {
+        let done = machines.iter().filter(|(_, m)| m.finished());
+        let turn = rollout.and_then(|r| r.turn.as_ref());
+        let now = done
+            .map(|(n, _)| format!("done {n}"))
+            .chain(turn.map(|t| format!("turn {t}")))
+            .chain(server_done.then(|| "server".to_owned()));
+        // All of them go in, not only up to the first new one.
+        let new: Vec<String> = now.filter(|x| !self.0.contains(x)).collect();
+        let any = !new.is_empty();
+        self.0.extend(new);
+        any
     }
 }
 
@@ -260,17 +288,18 @@ fn in_turn(
     if !matches!(said, Machine::Waiting(_)) {
         return said;
     }
+    if let Some(s) = &r.stopped {
+        return Machine::Skipped(format!(
+            "{name}: stays on {on}, because the update failed on {s}"
+        ));
+    }
     if let Some(why) = r.passed.get(name) {
         return Machine::Waiting(format!("{name}: {on}, tried again later: {why}"));
     }
-    match (&r.stopped, &r.turn) {
-        (Some(s), _) => Machine::Skipped(format!(
-            "{name}: stays on {on}, because the update failed on {s}"
-        )),
-        (None, Some(t)) if t != name => {
-            Machine::Waiting(format!("{name}: {on}, waits for its turn (now {t})"))
-        }
-        _ => said,
+    match &r.turn {
+        Some(t) if t == name => said,
+        Some(t) => Machine::Waiting(format!("{name}: {on}, waits for its turn (now {t})")),
+        None => Machine::Waiting(format!("{name}: {on}, waits for its turn")),
     }
 }
 
@@ -392,6 +421,10 @@ mod tests {
                 Machine::Skipped("b: stays on 1.23.0, because the update failed on a".into()),
             ]
         );
+        // Passed over before it stopped: nobody tries it again now.
+        r.passed.insert("b".into(), "no".into());
+        assert!(matches!(&lines(&r)[1], Machine::Skipped(l) if l.contains("failed on a")));
+        r.passed.clear();
         // About the version before: it says nothing about this one yet.
         r.target = "1.23.0".into();
         assert!(!lines(&r)[1].finished());
@@ -401,6 +434,22 @@ mod tests {
         away.online = false;
         let said = w.machines(Some(&t), &[away], Some(&r), Instant::now());
         assert_eq!(said[0].1, Machine::Failed("a: update failed: no".into()));
+    }
+
+    #[test]
+    fn a_machine_tried_again_and_again_is_no_progress() {
+        let mut p = Progress::default();
+        let mut r = RolloutStatus::default();
+        let waits = |s: &str| [("a".to_owned(), Machine::Waiting(s.into()))];
+        assert!(!p.seen(false, &waits("x"), Some(&r)));
+        assert!(p.seen(true, &waits("x"), Some(&r)));
+        r.turn = Some("a".into());
+        assert!(p.seen(true, &waits("updating"), Some(&r)));
+        r.turn = None;
+        assert!(!p.seen(true, &waits("later"), Some(&r)));
+        r.turn = Some("a".into());
+        assert!(!p.seen(true, &waits("updating"), Some(&r)));
+        assert!(p.seen(true, &[("a".into(), Machine::Done("a".into()))], None));
     }
 
     #[test]
