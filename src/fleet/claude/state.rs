@@ -196,7 +196,12 @@ pub fn parse(text: &str) -> Option<JobState> {
 impl JobState {
     /// Its shells, while a process of the session runs with `status`.
     pub fn background(&self, status: SessionStatus) -> Background {
-        let turn = status == SessionStatus::Busy || self.tempo.as_deref() == Some("active");
+        // Claude Code calls a session busy while only its shells run, too: `tempo` tells them
+        // apart.
+        let turn = match self.tempo.as_deref() {
+            Some(tempo) => tempo == "active",
+            None => status == SessionStatus::Busy,
+        };
         let pending = self.in_flight.as_ref().is_some_and(|f| {
             let is_shell = |k: &str| k.contains("bash") || k.contains("shell");
             let wakes = f.kinds.iter().any(|k| is_wake_kind(k));
@@ -384,7 +389,10 @@ mod tests {
         let todo = format!(r#"{SHELL},{{"id":"t","kind":"todo","label":"x","startedAt":1}}"#);
         assert!(only(Idle, "idle", &todo, one));
 
-        assert!(!only(Busy, "idle", SHELL, one));
+        // Claude Code 2.1.358 lists a session as busy while only its shell runs; `tempo` tells.
+        assert!(only(Busy, "idle", SHELL, one));
+        assert!(!only(Busy, "active", SHELL, one));
+        assert!(!only(Busy, "", SHELL, one));
         assert!(!only(Idle, "active", SHELL, one));
         assert!(!only(Idle, "idle", "", one));
         let two = format!("{SHELL},{}", SHELL.replace("b1", "b2"));

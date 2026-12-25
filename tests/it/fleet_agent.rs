@@ -653,7 +653,7 @@ fi
     for (job, sid) in &ids {
         rows.push(
             json!({"id": job, "sessionId": sid, "name": job, "cwd": repo.path(),
-            "kind": "background", "state": "working", "status": "idle", "pid": 4343}),
+            "kind": "background", "state": "working", "status": "busy", "pid": 4343}),
         );
         let dir = fake.dir.path().join("config/jobs").join(job);
         std::fs::create_dir_all(&dir).unwrap();
