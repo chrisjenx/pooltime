@@ -366,7 +366,14 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
     let Some(since) = answer.nudge_ms else {
         return Ok(1);
     };
-    println!("machines update now, one at a time");
+    println!(
+        "{}",
+        if answer.rollout.is_some() {
+            "machines update now, one at a time"
+        } else {
+            "every machine's agent was asked to update now"
+        }
+    );
     if let Some(cut) = cut {
         println!("{cut}");
     }

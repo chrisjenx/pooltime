@@ -2955,6 +2955,9 @@ pub struct RolloutStatus {
     pub stopped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Machines passed over, and why: they can't go there, or are tried again later.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub passed: BTreeMap<String, String>,
 }
 
 /// The fleet server's own update, for `pooltime fleet update` (`GET`/`POST /fleet/v1/update`).

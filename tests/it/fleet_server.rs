@@ -4085,3 +4085,44 @@ async fn one_machine_at_a_time_is_sent_to_the_servers_version() {
     assert_eq!(st["rollout"]["stopped"], "mini");
     assert_eq!(st["rollout"]["why"], "no");
 }
+
+#[tokio::test]
+async fn under_latest_machines_are_told_the_release_in_turn() {
+    use pooltime::fleet::proto::MachineUpdate;
+    use pooltime::fleet::server::update::{save, Policy};
+    let f = start_in(|dir| {
+        save(dir, &Policy::Latest).unwrap();
+        Settings {
+            update_dir: Some(dir.to_path_buf()),
+            first_turn_after: Duration::ZERO,
+            update_starter: Some(server::remote_update::StarterRef(std::sync::Arc::new(
+                BehindHost::default(),
+            ))),
+            ..Settings::default()
+        }
+    })
+    .await;
+    let mut told = Vec::new();
+    for name in ["m1", "m2"] {
+        let token = f.join(Role::Machine, name).await;
+        let mut r = machine(name, &["app"], 0);
+        r.pooltime_version = Some("1.20.0".into());
+        r.update = Some(MachineUpdate {
+            auto_update: true,
+            ..Default::default()
+        });
+        let mut a: Value = f.report(&token, &r).await.json().await.unwrap();
+        // The release is looked up in the background: until then it waits where it is.
+        for _ in 0..100 {
+            if a["update"]["waits"] != "the server doesn't know the newest release yet" {
+                break;
+            }
+            assert_eq!(a["update"]["version"], "1.20.0");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            a = f.report(&token, &r).await.json().await.unwrap();
+        }
+        assert_eq!(a["update"]["policy"], "server");
+        told.push(a["update"]["version"].clone());
+    }
+    assert_eq!(told, ["999.0.0", "1.20.0"]);
+}

@@ -242,19 +242,28 @@ fn in_turn(
     target: Option<&Version>,
     rollout: Option<&RolloutStatus>,
 ) -> Machine {
-    let (Machine::Waiting(_), Some(r), Some(target)) = (&said, rollout, target) else {
+    // (The server may not have moved on to this target yet.)
+    let about = |r: &&RolloutStatus| target.is_some_and(|t| r.target == t.to_string());
+    let Some(r) = rollout.filter(about) else {
         return said;
     };
-    // The server hasn't moved on to this target yet.
-    if r.target != target.to_string() {
+    let (name, on) = (&m.name, m.pooltime_version.as_deref().unwrap_or("?"));
+    let why = r.why.as_deref().unwrap_or("");
+    // Also one that is offline now: that is how it failed.
+    if r.stopped.as_ref() == Some(name) && !matches!(said, Machine::Done(_)) {
+        return Machine::Failed(if m.online {
+            format!("{name}: update failed, still on {on}: {why}")
+        } else {
+            format!("{name}: update failed: {why}")
+        });
+    }
+    if !matches!(said, Machine::Waiting(_)) {
         return said;
     }
-    let (name, on) = (&m.name, m.pooltime_version.as_deref().unwrap_or("?"));
+    if let Some(why) = r.passed.get(name) {
+        return Machine::Waiting(format!("{name}: {on}, tried again later: {why}"));
+    }
     match (&r.stopped, &r.turn) {
-        (Some(s), _) if s == name => Machine::Failed(format!(
-            "{name}: update failed, still on {on}: {}",
-            r.why.as_deref().unwrap_or("")
-        )),
         (Some(s), _) => Machine::Skipped(format!(
             "{name}: stays on {on}, because the update failed on {s}"
         )),
@@ -386,6 +395,12 @@ mod tests {
         // About the version before: it says nothing about this one yet.
         r.target = "1.23.0".into();
         assert!(!lines(&r)[1].finished());
+        r.target = "1.24.0".into();
+        // It failed by going offline: still a failure, not a machine nobody waits for.
+        let mut away = list[0].clone();
+        away.online = false;
+        let said = w.machines(Some(&t), &[away], Some(&r), Instant::now());
+        assert_eq!(said[0].1, Machine::Failed("a: update failed: no".into()));
     }
 
     #[test]

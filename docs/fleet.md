@@ -4002,10 +4002,11 @@ a bad release reaches one machine and not all of them. The server decides whose 
 
 - Remote machines go before local ones (`location`), and of those the one with the fewest running
   turns. One whose update waits for its turns lets a machine without any go first. Machines that
-  are offline, have auto-update off or can't update themselves are passed over.
+  are offline, have auto-update off or can't update themselves are passed over. One that doesn't
+  begin within 15 minutes, or that Homebrew doesn't offer the version to yet, is tried again later.
 - The next one goes once the last has been online on the new version for a minute.
-- **The first failure stops it**: an update that fails, isn't done within 45 minutes, or leaves the
-  machine offline for 10. The others stay on the version they run. It goes on with the next
+- **The first failure stops it**: an update that fails, isn't done within an hour, or leaves the
+  machine offline for 10 minutes (it stays stopped when the machine comes back). The others stay on the version they run. It goes on with the next
   release, or when you run `pooltime fleet update` again.
 
 A waiting machine's agent is told the version it already runs, so agents from before this wait too;

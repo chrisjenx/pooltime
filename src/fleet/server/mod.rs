@@ -1265,7 +1265,15 @@ impl FleetState {
     pub fn fleet_update_for(&self, machine: &str) -> crate::fleet::proto::FleetUpdate {
         let mut u = self.fleet_update();
         match self.roll(Some(machine)) {
-            Some((_, rollout::Told::Go { hurry })) => u.nudge_ms = u.nudge_ms.or(hurry),
+            Some((_, rollout::Told::Go { hurry })) => {
+                u.nudge_ms = u.nudge_ms.or(hurry);
+                // `latest`: named, or each would find it by itself, in nobody's turn.
+                let known = self.remote_update.latest_known();
+                if let (crate::fleet::proto::TargetPolicy::Latest, Some(v)) = (u.policy, known) {
+                    u.policy = crate::fleet::proto::TargetPolicy::Server;
+                    u.version = Some(v.to_string());
+                }
+            }
             // One that doesn't say what it runs can't be told to stay there.
             Some((m, _)) if m.pooltime_version.is_none() => {}
             Some((m, rollout::Told::Wait(why))) => {

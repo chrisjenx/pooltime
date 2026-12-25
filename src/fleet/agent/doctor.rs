@@ -281,6 +281,7 @@ pub fn check_pooltime_update(
     last: Option<MachineUpdate>,
 ) -> Check {
     use super::update::{plan, target_of, Plan, Target};
+    use crate::fleet::server::rollout::OWN_FAILURE;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("own version");
     let last_words = last
         .as_ref()
@@ -298,8 +299,11 @@ pub fn check_pooltime_update(
         .unwrap_or_default();
     let (target, pinned, policy) = match target_of(fleet) {
         Some(Target::Version { version, pinned }) => {
+            let servers = |f: &FleetUpdate| f.version.as_ref() == Some(&f.server_version);
             let policy = if pinned {
                 "pinned"
+            } else if !fleet.is_some_and(servers) {
+                "the newest release"
             } else {
                 "the server's version"
             };
@@ -331,6 +335,11 @@ pub fn check_pooltime_update(
         why: "could not locate the binary".into(),
     };
     match plan(method.unwrap_or(&unknown), &current, &target, pinned) {
+        // This machine's own update is what failed.
+        Plan::Current if waits.is_some_and(|w| w.starts_with(OWN_FAILURE)) => Check::warn(format!(
+            "pooltime {current}: {}; pooltime fleet update tries it again{last_words}",
+            waits.unwrap_or_default()
+        )),
         Plan::Current => Check::ok(format!(
             "pooltime {current} ({fleet_words}); auto-update on{last_words}"
         )),
@@ -1035,6 +1044,13 @@ mod tests {
             c.text.contains("(waits to update: mini updates first)"),
             "{c}"
         );
+        let failed = FleetUpdate {
+            waits: Some("its update to 9.9.9 failed: no".into()),
+            ..fleet(&own)
+        };
+        let c = check_pooltime_update(true, Some(&script), Some(&failed), None);
+        assert_eq!(c.mark, Mark::Warn);
+        assert!(c.text.contains("failed: no; pooltime fleet update"), "{c}");
         let c = check_pooltime_update(false, Some(&script), Some(&fleet(&own)), None);
         assert_eq!(c.mark, Mark::Warn);
         assert!(c.text.contains("auto-update off"), "{c}");
