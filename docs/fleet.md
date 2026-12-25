@@ -2690,7 +2690,7 @@ there before anything was read:
   more its text has. Each of `lines` is `{"n", "text", "deep", "step", "extra", "over", "after", "joined", "code"}`: `n` its place
   from 1 to `of` (one that isn't there was left out: 60 lines and 8 KB at most, the steps first), `text` with its
   markdown, `step` which of `todo` it is, `extra: true` a step for which `todo` has no room, `over: true` what says what the steps under it are (the line that leads
-  the list in, a table's head, the item they are in), `after: true` the line right after the last step, whatever it
+  the list in, a table's head, the item they are in), `after: true` the line right after the last step (the ones right before and after each step are there before any other), whatever it
   says (shown, dimmed, wherever that step is: it may turn the steps around), `joined: true` a further sentence of one paragraph, `code: true`
   no markdown. A line without `step` or `extra` is only there to read: a client never shows it as something to do, and
   one that shows fewer lines than `of` and `rest` together says so. `brief.also` names every other place that may have steps, whether it
@@ -3427,15 +3427,16 @@ that profile, a failure for one; of the text and the last 5 comments only what p
 that repository wrote), and up to 3 `md` or `txt` documents of the session's repository (the section that is
 named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
 finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
-dropped, and so is one that is ticked off or struck out, or has "Don't do this yet" beside it; a "not" in what leads
-it in or in a heading over it is put before it. Markdown's marks go only where they stand in pairs around words:
+dropped, and so is one that is ticked off or struck out. A "Don't do this yet." beside it drops nothing: you read it right there. A "not" in what leads
+it in, in a heading over it or in the remark over its code is put before it. Markdown's marks go only where they stand in pairs around words:
 `*.example.com` and `__init__` stay as they are. For a profile without `store_text` nothing it names is read: only
 the message counts.
 
 Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
 written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
-decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
+decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say; where such a line had no
+room in what was kept, `… 1 line left out here` stands in its place. It says
 `→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
 A line over the steps that says not to do them stands before each step too (`Never do these: Delete the bucket`); one
