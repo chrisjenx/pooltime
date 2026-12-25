@@ -24,6 +24,23 @@ pub fn attach(dir: &Path, text: &str, images: &[PastedImage]) -> anyhow::Result<
         return Ok(text.to_owned());
     }
     make_private(dir)?;
+    let mut written = Vec::new();
+    let saved = save_all(dir, text, images, &mut written);
+    if saved.is_err() {
+        // None goes without the others.
+        for path in written {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    saved
+}
+
+fn save_all(
+    dir: &Path,
+    text: &str,
+    images: &[PastedImage],
+    written: &mut Vec<PathBuf>,
+) -> anyhow::Result<String> {
     let mut out = text.trim_end().to_owned();
     for img in images {
         let ext = img.ext.to_ascii_lowercase();
@@ -44,6 +61,7 @@ pub fn attach(dir: &Path, text: &str, images: &[PastedImage]) -> anyhow::Result<
         crate::fsutil::atomic_write(&path, &bytes, 0o600)
             .with_context(|| format!("save image #{}", img.id))?;
         out.push_str(&format!(" [Image: source: {}]", path.display()));
+        written.push(path);
     }
     Ok(out)
 }
@@ -106,7 +124,13 @@ mod tests {
         assert!(attach(&dir, "x", &[img(1, "sh", b"echo")]).is_err());
         let mut bad = img(1, "png", b"x");
         bad.data = "not base64!".into();
-        assert!(attach(&dir, "x", &[bad]).is_err());
+        assert!(attach(&dir, "x", &[bad.clone()]).is_err());
+        assert!(attach(&dir, "x", &[img(1, "png", b"x"), bad]).is_err());
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "one refused takes those before it along"
+        );
         let link = t.path().join("link");
         std::os::unix::fs::symlink(t.path(), &link).unwrap();
         assert!(
