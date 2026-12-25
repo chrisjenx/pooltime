@@ -8,8 +8,9 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
-use super::asks::{Asks, NAME_MIN, NAME_MOST};
+use super::asks::{cut_cols, name_cut, Asks, NAME_MIN, NAME_MOST};
 use super::block::{act_spans, first_clause, needs_line, without_options, wrap_spans, Fit, Frame};
 use super::brief::{Brief, Rec};
 use super::first::{asking_words, Stage};
@@ -1067,7 +1068,7 @@ impl App {
         };
         match self.page_stand(id) {
             Stand::Open | Stand::Returned | Stand::Theirs => true,
-            Stand::Answered(a) => matches!(a.way, Way::Sent { .. }),
+            Stand::Answered(a) => a.way.there(),
             Stand::Off | Stand::Gone => false,
         }
     }
@@ -1134,8 +1135,8 @@ impl App {
                     self.set_status("nothing left to read here: o opens the session", false, now);
                     return Action::None;
                 }
+                // What is held keeps its 5 seconds: `u` takes it back on the card too.
                 let st = &mut self.assistant;
-                st.hurry();
                 // The card reads its session again: the page's reading may be old.
                 let mut card = Card::new(id);
                 card.full = true;
@@ -1245,8 +1246,51 @@ impl App {
         }
     }
 
+    /// Whether `u` is a key now, and not a letter or left out.
+    fn undo_works(&self) -> bool {
+        let st = &self.assistant;
+        !st.writing() && !st.confirming() && st.picker.is_none()
+    }
+
+    /// The keys that fit, with what `u` takes back as far as nothing that stays gives way to it.
+    fn fit_undo(&self, keys: Vec<(String, u8)>, room: usize) -> String {
+        let with = |take: String| {
+            let mut keys = keys.clone();
+            for (k, _) in keys.iter_mut().filter(|(k, _)| k == TAKE) {
+                k.clone_from(&take);
+            }
+            let all: usize = (keys.iter().filter(|(_, d)| *d == 0))
+                .map(|(k, _)| k.width() + 3)
+                .sum();
+            (all <= room + 3).then(|| fit_keys(keys, room))
+        };
+        let plain = fit_keys(keys.clone(), room);
+        let count = |t: &str| t.split(" · ").count();
+        // More of a name only where no key goes for it.
+        let long = with(self.undo_says(24)).filter(|t| count(t) == count(&plain));
+        long.or_else(|| with(self.undo_says(NAME_MIN)))
+            .unwrap_or(plain)
+    }
+
+    /// `u` in a footer while an answer is held: with what that does, as its row may be out of sight.
+    /// `max`: how much of a name there is room for.
+    fn undo_says(&self, max: usize) -> String {
+        let held = |a: &&Answered| matches!(a.way, Way::Held { now: false, .. });
+        let a = self.assistant.answered.iter().rev().find(held);
+        let act = a.and_then(|a| {
+            let acts = &a.words.reply.asks.as_ref()?.acts;
+            acts.iter()
+                .find(|a| a.lasts)
+                .or(acts.iter().find(|a| a.sure))
+        });
+        match act {
+            Some(act) => format!("{TAKE}: {}", name_cut(&act.text, max)),
+            None => TAKE.to_owned(),
+        }
+    }
+
     /// `u`: the newest held answer back at its questions, else the last `x`, else undo a sent reply.
-    fn page_undo(&mut self, now: Instant) -> Action {
+    pub(super) fn page_undo(&mut self, now: Instant) -> Action {
         if self.assistant_holding() {
             if let Some(a) = self.assistant_take_back() {
                 let id = a.item.id;
@@ -1366,7 +1410,7 @@ impl App {
         };
         let takes = match self.page_stand(id) {
             _ if id < 0 => self.session_can_say(),
-            Stand::Answered(a) => matches!(a.way, Way::Sent { .. }),
+            Stand::Answered(a) => a.way.there(),
             Stand::Returned if st.returned.get(&id).is_some_and(|r| r.more) => true,
             Stand::Off => false,
             _ => st.card_item().is_some_and(|i| i.resolution.is_none()),
@@ -1655,7 +1699,7 @@ impl App {
                     }
                 }
                 if holding {
-                    add("u take back", 0);
+                    add(TAKE, 0);
                 }
                 if live && wide && !given && !matches!(stand, Stand::Theirs) {
                     add("x off the list", 5);
@@ -1693,11 +1737,11 @@ impl App {
             _ => add("↑↓ move", 0),
         }
         if holding && !matches!(p.cursor, Some(Sel::Item(_))) {
-            add("u take back", 0);
+            add(TAKE, 0);
         }
         add("← back", 0);
         add(if wide { "? keys" } else { "?" }, 0);
-        fit_keys(keys, width.saturating_sub(3))
+        self.fit_undo(keys, width.saturating_sub(3))
     }
 
     /// Who the owner's words for `id` go to, in a footer.
@@ -1840,7 +1884,9 @@ impl App {
                 if !given {
                     add("tab keep", 0);
                 }
-                add("u undo", 0);
+                if !self.assistant_holding() {
+                    add("u undo", 0);
+                }
                 add("w wrong", 0);
             } else if i.stall == "permission" && !given {
                 // Allowed or denied in the session: opening it leads.
@@ -1879,9 +1925,12 @@ impl App {
                 }
             }
         }
+        if self.assistant_holding() {
+            keys.push((TAKE.into(), 0));
+        }
         keys.push(("← back".into(), 0));
         keys.push((if wide { "? keys" } else { "?" }.into(), 0));
-        fit_keys(keys, width.saturating_sub(3))
+        self.fit_undo(keys, width.saturating_sub(3))
     }
 
     // -- the screen --
@@ -2291,10 +2340,11 @@ impl App {
             .collect();
         let title_w = titles
             .values()
-            .map(|t| t.chars().count())
+            .map(|t| t.width())
             .max()
             .unwrap_or(0)
             .min(if width >= WIDE { 26 } else { 24 });
+        let undo = self.undo_works();
         let mut single = true;
         for id in &p.order {
             let sel = Sel::Item(*id);
@@ -2303,7 +2353,7 @@ impl App {
             let line_at = |title_w: usize, rest: Vec<Span<'static>>| {
                 let mut spans = vec![
                     Span::styled(if selected { "❯ " } else { "  " }, lavender),
-                    Span::styled(pad(&clip(&title, title_w), title_w + 2), grey),
+                    Span::styled(pad_cols(&clip_cols(&title, title_w), title_w + 2), grey),
                 ];
                 spans.extend(rest);
                 let mut l = CardLines::default();
@@ -2322,7 +2372,7 @@ impl App {
                         format!("{} · {tail}", asking_words(what)),
                         grey,
                     )];
-                    if back {
+                    if back && undo {
                         let key = if width < WIDE {
                             " undo"
                         } else {
@@ -2355,17 +2405,24 @@ impl App {
                                 asks,
                                 tail: &tail,
                                 kept: &kept,
+                                undo,
                             };
                             let (w, rest, all) = row.fit(width, title_w);
                             (line_at(w, rest), !all)
                         }
                         None => {
+                            let back = back && undo;
+                            let tail = match &a.way {
+                                // The rest is on the row of its session.
+                                Way::Queued { on } if width < WIDE => format!("queued on {on}"),
+                                _ => tail,
+                            };
                             let after = 3
-                                + tail.chars().count()
-                                + kept.chars().count()
-                                + if back { key.chars().count() } else { 0 };
+                                + tail.width()
+                                + kept.width()
+                                + if back { key.width() } else { 0 };
                             let max = room.saturating_sub(after + "you said \"\"".len()).max(4);
-                            let words = clip(&whole, max);
+                            let words = clip_cols(&whole, max);
                             let cut = words != whole;
                             let mut rest = vec![
                                 Span::styled("you said \"", grey),
@@ -2664,8 +2721,10 @@ impl App {
                 true => " · u take it back",
                 false => "",
             };
+            let key = if self.undo_works() { key } else { "" };
+            let back = back && self.undo_works();
             let words = one_line(&a.words.text);
-            let n = |s: &str| s.chars().count();
+            let n = |s: &str| s.width();
             let after = n("you said \"\" · ") + n(&tail) + n(key);
             // The owner's words need the room where it is narrow.
             aged = width >= WIDE;
@@ -2678,10 +2737,14 @@ impl App {
                 spans.push(Span::styled(tail, grey));
             } else {
                 room = wide;
-                let words = clip(&words, room.saturating_sub(after).max(4));
-                spans.push(Span::styled("you said \"", grey));
-                spans.push(Span::raw(words));
-                spans.push(Span::styled(format!("\" · {tail}"), grey));
+                let left = room.saturating_sub(after);
+                // One that is queued says where first: it is no longer the owner's to change.
+                if left >= NAME_MIN.min(n(&words)) || !matches!(a.way, Way::Queued { .. }) {
+                    spans.push(Span::styled("you said \"", grey));
+                    spans.push(Span::raw(clip_cols(&words, left.max(4))));
+                    spans.push(Span::styled("\" · ", grey));
+                }
+                spans.push(Span::styled(tail, grey));
             }
             if back {
                 spans.extend(undo_key(key));
@@ -3106,17 +3169,21 @@ struct HeldRow<'a> {
     tail: &'a str,
     /// The words that are kept beside it.
     kept: &'a str,
+    /// Whether `u` takes it back now: not while it is a letter, or something else has the keys.
+    undo: bool,
 }
 
 impl HeldRow<'_> {
     /// The first form that fits a page `width` wide after a title of `title_w`: how wide that may
     /// be, what follows it, and whether the owner's words are all there.
     fn fit(&self, width: usize, title_w: usize) -> (usize, Vec<Span<'static>>, bool) {
-        const TAKE: &str = " · u take it back";
-        const UNDO: &str = " · u undo";
+        let (take, undo) = match self.undo {
+            true => (" · u take it back", " · u undo"),
+            false => ("", ""),
+        };
         /// The least of a title beside it, where nothing else is left to give.
         const TITLE_MIN: usize = 8;
-        let n = |s: &str| s.chars().count();
+        let n = |s: &str| s.width();
         let room = width.saturating_sub(title_w + 5);
         let short = self.tail.replacen("sends in ", "in ", 1);
         let all = self.asks.pieces(NAME_MOST);
@@ -3125,7 +3192,7 @@ impl HeldRow<'_> {
             acts.iter().map(|(t, _)| n(t)).sum::<usize>() + dots + 3 + n(after)
         };
         let spans =
-            |words: Option<&str>, acts: Vec<(String, bool)>, tail: &str, key, kept: &str| {
+            |words: Option<&str>, acts: Vec<(String, bool)>, tail: &str, key: &str, kept: &str| {
                 let grey = Style::new().fg(GREY);
                 let mut out = Vec::new();
                 if let Some(words) = words {
@@ -3135,14 +3202,16 @@ impl HeldRow<'_> {
                 }
                 out.extend(act_spans(acts));
                 out.push(Span::styled(format!(" · {tail}"), grey));
-                out.extend(undo_key(key));
+                if !key.is_empty() {
+                    out.extend(undo_key(key));
+                }
                 out.push(Span::styled(kept.to_owned(), Style::new().fg(AMBER)));
                 out
             };
         for kept in [self.kept, ""] {
             let said = n("you said \"\" · ");
-            for (tail, key) in [(self.tail, TAKE), (self.tail, UNDO), (&short, UNDO)] {
-                if key == TAKE && width < WIDE {
+            for (tail, key) in [(self.tail, take), (self.tail, undo), (&short, undo)] {
+                if key.len() > undo.len() && width < WIDE {
                     continue;
                 }
                 let after = format!("{tail}{key}{kept}");
@@ -3151,28 +3220,28 @@ impl HeldRow<'_> {
                     return (title_w, out, true);
                 }
             }
-            let after = format!("{short}{UNDO}{kept}");
+            let after = format!("{short}{undo}{kept}");
             let left = room.saturating_sub(said + wide(&all, &after));
             if left >= NAME_MIN {
-                let words = truncate(self.words, left);
-                return (title_w, spans(Some(&words), all, &short, UNDO, kept), false);
+                let words = cut_cols(self.words, left);
+                return (title_w, spans(Some(&words), all, &short, undo, kept), false);
             }
             for tail in [self.tail, &short] {
-                if wide(&all, &format!("{tail}{UNDO}{kept}")) <= room {
-                    return (title_w, spans(None, all, tail, UNDO, kept), false);
+                if wide(&all, &format!("{tail}{undo}{kept}")) <= room {
+                    return (title_w, spans(None, all, tail, undo, kept), false);
                 }
             }
             // To the last column, before more of a name goes.
             for max in (NAME_MIN..NAME_MOST).rev() {
                 let acts = self.asks.pieces(max);
                 if wide(&acts, &after) <= room + 1 {
-                    return (title_w, spans(None, acts, &short, UNDO, kept), false);
+                    return (title_w, spans(None, acts, &short, undo, kept), false);
                 }
             }
         }
         // The title gives way, then the lesser of what it does.
         let short = short.replace("waits for the move", "moving");
-        let after = format!("{short}{UNDO}");
+        let after = format!("{short}{undo}");
         let most = width.saturating_sub(4);
         let acts = [self.asks.pieces(NAME_MIN), self.asks.weightiest(NAME_MIN)];
         let [every, one] = acts;
@@ -3181,7 +3250,7 @@ impl HeldRow<'_> {
         let title = most
             .saturating_sub(wide(&acts, &after))
             .clamp(TITLE_MIN, title_w);
-        (title, spans(None, acts, &short, UNDO, ""), false)
+        (title, spans(None, acts, &short, undo, ""), false)
     }
 }
 
@@ -3280,6 +3349,9 @@ pub(super) fn fit_keys(mut keys: Vec<(String, u8)>, room: usize) -> String {
     }
 }
 
+/// The key in a footer that takes back what is held.
+const TAKE: &str = "u take back";
+
 /// The column what a session says starts at, after its name.
 const SAID_AT: usize = 4 + 34;
 
@@ -3305,7 +3377,20 @@ fn said_lines(text: &str, edge: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// `spans` in at most `room` characters.
+/// `text` in at most `max` columns, cut after a whole word.
+fn clip_cols(text: &str, max: usize) -> String {
+    let fits = |t: &String| t.width() <= max;
+    let all = Some(text.to_owned()).filter(fits);
+    let cut = || (0..=max).rev().map(|n| clip(text, n)).find(fits);
+    all.or_else(cut).unwrap_or_default()
+}
+
+/// `text` filled up to `to` columns.
+fn pad_cols(text: &str, to: usize) -> String {
+    format!("{text}{}", " ".repeat(to.saturating_sub(text.width())))
+}
+
+/// `spans` in at most `room` columns.
 fn cut_spans(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
     if spans.iter().map(Span::width).sum::<usize>() <= room {
         return spans;
@@ -3313,7 +3398,7 @@ fn cut_spans(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
     let mut left = room;
     let mut out = Vec::new();
     for s in spans {
-        let n = s.content.chars().count();
+        let n = s.width();
         // Whole only where the mark that it is cut fits after it.
         if n < left {
             left -= n;
@@ -3321,7 +3406,7 @@ fn cut_spans(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
             continue;
         }
         out.push(Span::styled(
-            clip(&format!("{}  ", s.content), left),
+            clip_cols(&format!("{}  ", s.content), left),
             s.style,
         ));
         break;
@@ -3335,7 +3420,7 @@ fn session_line(name: &str, selected: bool, rest: Vec<Span<'static>>) -> Line<'s
     let mut spans = vec![
         Span::styled(if selected { "❯   " } else { "    " }, lavender),
         Span::styled(
-            pad(&clip(&one_line(name), 32), 34),
+            pad_cols(&clip_cols(&one_line(name), 32), 34),
             if selected { lavender } else { Style::new() },
         ),
     ];
@@ -3391,6 +3476,7 @@ mod tests {
                             asks: &asks,
                             tail,
                             kept: " · 1 kept, not sent",
+                            undo: true,
                         };
                         let (title, spans, _) = row.fit(width, 24);
                         let line: String = spans.iter().map(|s| s.content.as_ref()).collect();

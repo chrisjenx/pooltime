@@ -4164,7 +4164,7 @@ mod tests {
     }
 
     /// The owner's habit, or a like case the judge can't point at, picks nothing that can't be
-    /// undone and signs nothing off. A merge is let through: it asks once more before it goes.
+    /// undone and signs nothing off. A merge is let through: a rule or a past answer may suggest one.
     #[test]
     fn a_like_answer_picks_nothing_that_cant_be_undone() {
         let pick = |basis: &str, cited: bool, ask: &str, option: &str| {

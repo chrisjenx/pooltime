@@ -225,6 +225,7 @@ pub(super) fn asks_built(
     b: &Brief,
     picks: &[Option<usize>],
     own: bool,
+    prs: &[(u64, bool)],
 ) -> Option<Asks> {
     let units: Vec<Unit> = (b.parts.iter().zip(picks))
         .filter_map(|(p, n)| {
@@ -232,6 +233,7 @@ pub(super) fn asks_built(
                 label: &p.label,
                 asked: vec![p.label.as_str(), p.ask.as_str()],
                 reply: p.options.get((*n)?)?,
+                prs,
             })
         })
         .collect();
@@ -239,13 +241,19 @@ pub(super) fn asks_built(
 }
 
 /// What sending `reply` to item `i` does: the same for one agreed with and one picked by its number.
-pub(super) fn asks_one(i: &AItem, peek: Option<&Peek>, reply: &str) -> Option<Asks> {
+pub(super) fn asks_one(
+    i: &AItem,
+    peek: Option<&Peek>,
+    reply: &str,
+    prs: &[(u64, bool)],
+) -> Option<Asks> {
     let asked = question_text(i, peek);
     let topic = i.brief.as_deref().and_then(|b| b.topic.as_deref());
     let unit = Unit {
         label: topic.unwrap_or_default(),
         asked: all_asked(i, asked.as_deref()),
         reply,
+        prs,
     };
     asks_of(i, peek, &[unit], true)
 }
@@ -260,7 +268,10 @@ fn asks_of(i: &AItem, peek: Option<&Peek>, units: &[Unit], whole: bool) -> Optio
         true => (all_asked(i, question.as_deref()), held_for),
         false => (Vec::new(), None),
     };
-    asks(units, around, held_for, for_good)
+    // A matter of taste or direction is no risk, and nor is what only is always the owner's.
+    let mark = super::risk_tag(i).filter(|(tag, red)| *red && tag != "your call");
+    let mark = mark.as_ref().map(|(tag, _)| tag.as_str());
+    asks(units, around, held_for, for_good, mark)
 }
 
 /// What a brief is made from, besides the item.

@@ -94,7 +94,7 @@ fn a_tick_and_enter_hold_an_answer_of_every_kind() {
         (post.clone(), KeyCode::Char('1'), "Yes", "sends a message"),
         (post, KeyCode::Char('2'), "No", "mentions a message"),
         (guess, KeyCode::Tab, "The red kettle", ""),
-        (yours, KeyCode::Tab, "West", ""),
+        (yours, KeyCode::Tab, "West", "marked \"spends money\""),
     ];
     for (v, key, text, says) in all {
         for card in [false, true] {
@@ -384,7 +384,7 @@ fn a_second_enter_sends_nothing() {
             // It says so, with nothing in amber that `enter` would do.
             let lines = lines_of(&a, 120, 40);
             row_with(&lines, "tab your answers again");
-            row_with(&lines, &format!("    You said   {says}"));
+            row_with(&lines, &format!("    Not sent   {says}"));
             assert_eq!(act_line(&a, 120, 40), "");
             assert!(a
                 .assistant_footer(120)
@@ -535,4 +535,251 @@ fn a_tick_pushes_nothing_off_a_full_screen() {
     assert_eq!(act_line(&a, 80, h), "merges #12");
     assert!(full(&a, h), "{}", screen(&a, 80, h));
     assert!(!screen(&a, 80, h).contains("Why "));
+}
+
+/// A decision the judge marked: the mark is said where no act is named, on the line and while it is
+/// held, for as long as the answer does not plainly leave things as they are.
+#[test]
+fn what_a_decision_is_marked_as_is_said_where_no_act_is() {
+    let marked = |kind: &str| {
+        let mut v = told(
+            1,
+            "Old rows",
+            "Do they go?",
+            ["Yes, all of them", "Keep them"],
+        );
+        v["always_ask"] = json!(true);
+        v["reason"] = json!(format!("hard limit: {kind}: the owner's."));
+        v
+    };
+    for (kind, tag) in [
+        ("destructive", "deletes data"),
+        ("money", "spends money"),
+        ("going public", "goes public"),
+        ("contacting people", "contacts someone"),
+        ("risky deploy", "risky deploy"),
+        ("secrets", "secrets"),
+    ] {
+        let says = format!("marked \"{tag}\"");
+        for (w, h) in [(120, 40), (80, 24)] {
+            let mut a = paged(home(vec![marked(kind), plain(2)]));
+            to(&mut a, 1);
+            later(&mut a, KeyCode::Char('1'));
+            assert_eq!(act_line(&a, w, h), says);
+            later(&mut a, KeyCode::Enter);
+            let held = row(&a, w, h, "  Old rows ");
+            assert!(held.contains(&says) && held.contains(" · u "), "{held}");
+            // Keeping them does nothing of the kind, and says so.
+            let mut a = paged(home(vec![marked(kind), plain(2)]));
+            to(&mut a, 1);
+            later(&mut a, KeyCode::Char('2'));
+            assert_eq!(act_line(&a, w, h), "leaves it as it is");
+        }
+    }
+    // A matter of taste is no risk.
+    let mut a = paged(home(vec![marked("direction"), plain(2)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Char('1'));
+    assert_eq!(act_line(&a, 120, 40), "");
+}
+
+/// A number is named only where it is the pull request's.
+#[test]
+fn a_merge_names_no_issue() {
+    for (question, says) in [
+        ("The fix for issue #398 is ready. Merge it?", "merges"),
+        ("PR #41 fixes #398. Merge it?", "merges #41"),
+        ("The fix for #398 is ready. Merge #41?", "merges #41"),
+    ] {
+        let v = told(1, "The fix", question, ["Merge it", "Not yet"]);
+        let mut a = paged(home(vec![v, plain(2)]));
+        to(&mut a, 1);
+        later(&mut a, KeyCode::Char('1'));
+        assert_eq!(act_line(&a, 120, 40), says, "{question}");
+    }
+}
+
+/// A name in wide letters takes its room from itself: the act, the countdown and `u` stay.
+#[test]
+fn wide_letters_push_nothing_off_a_held_row() {
+    let topic = "古いバックアップを全部まとめて削除する件";
+    let mut a = paged(home(vec![delete(1, topic), plain(2)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Enter);
+    for w in [80, 90, 100, 120] {
+        let held = row(&a, w, 40, "can't be undone");
+        assert!(held.contains("deletes \""), "{w}: {held}");
+        assert!(
+            held.contains("in ") && held.contains("s · u "),
+            "{w}: {held}"
+        );
+        assert!(
+            held.ends_with("undo") || held.ends_with("back"),
+            "{w}: {held}"
+        );
+    }
+    // An answer with nothing to say of it, too.
+    let mut a = paged(home(vec![
+        told(
+            1,
+            topic,
+            "どちら?",
+            ["赤いやかんを大きく載せて説明を短く添える", "青"],
+        ),
+        plain(2),
+    ]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Enter);
+    for w in [80, 120] {
+        let held = row(&a, w, 40, "you said");
+        assert!(
+            held.ends_with("undo") || held.ends_with("back"),
+            "{w}: {held}"
+        );
+    }
+}
+
+/// Where the words of a question that went are kept, typing anew is typing.
+#[test]
+fn typing_beside_kept_words_is_live() {
+    let mut a = paged(home(vec![several(1, "one"), plain(2)]));
+    to(&mut a, 1);
+    ch(&mut a, ' ');
+    type_text(&mut a, "the green one");
+    let mut less = several(1, "one");
+    less["brief"]["parts"].as_array_mut().unwrap().remove(0);
+    load(
+        &mut a,
+        overview(vec![less, plain(2)], vec![], vec![]),
+        vec![],
+    );
+    press(&mut a, KeyCode::Esc);
+    // The cursor comes back by itself, once the other is answered.
+    to(&mut a, 2);
+    later(&mut a, KeyCode::Char('1'));
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(a.assistant.card_id(), Some(1));
+    later(&mut a, KeyCode::Char(' '));
+    type_text(&mut a, "all of it");
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("You say    all of it"), "{text}");
+    assert!(
+        footer(&a).starts_with("enter next question"),
+        "{}",
+        footer(&a)
+    );
+    later(&mut a, KeyCode::Enter);
+    assert!(a.assistant.reply_text().contains("all of it"));
+}
+
+/// `u` is offered only where it is that key.
+#[test]
+fn u_is_not_offered_where_it_is_a_letter() {
+    let mut a = paged(home(vec![merge(1), plain(2), plain(3)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Enter);
+    let offered = |a: &App| row(a, 120, 40, "merges #12 · sends in").contains("u take it back");
+    assert!(offered(&a));
+    for (open, close) in [
+        (' ', KeyCode::Esc),
+        ('/', KeyCode::Esc),
+        ('l', KeyCode::Esc),
+    ] {
+        later(&mut a, KeyCode::Char(open));
+        assert!(!offered(&a), "{open}: {}", screen(&a, 120, 40));
+        later(&mut a, close);
+        assert!(offered(&a), "{open}");
+    }
+}
+
+/// With a long list the cursor goes round to the top: the footer says what is held.
+#[test]
+fn the_footer_has_what_is_held() {
+    let mut all: Vec<Value> = (2..=30).map(plain).collect();
+    all.push(merge(1));
+    let mut a = paged(home(all));
+    a.width = 80;
+    a.page = 15;
+    press(&mut a, KeyCode::End);
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Enter);
+    for w in [80, 120] {
+        let foot = a.assistant_footer(w);
+        assert!(foot.contains("u take back: merges #12"), "{foot}");
+    }
+}
+
+/// Reading a card leaves what is held its 5 seconds, and `u` takes it back there.
+#[test]
+fn a_card_opens_beside_what_is_held() {
+    let mut a = paged(home(vec![merge(1), plain(2)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Enter);
+    let mut t = Instant::now() + Duration::from_secs(700);
+    // Held anew at a known time.
+    key_at(&mut a, KeyCode::Char('u'), t);
+    t = at(t, 1000);
+    key_at(&mut a, KeyCode::Enter, t);
+    key_at(&mut a, KeyCode::Right, at(t, 700));
+    assert!(a.assistant.card_open());
+    assert_eq!(a.assistant_tick(at(t, 4900)), [], "still held");
+    assert!(
+        footer(&a).contains("u take back: merges #12"),
+        "{}",
+        footer(&a)
+    );
+    key_at(&mut a, KeyCode::Char('u'), at(t, 4950));
+    assert_eq!(
+        (a.assistant.card_id(), a.assistant.card_open()),
+        (Some(1), false)
+    );
+    assert_eq!(a.assistant.reply_text(), "Merge it");
+    // Not taken back it goes by itself, with the card open.
+    key_at(&mut a, KeyCode::Enter, at(t, 6000));
+    key_at(&mut a, KeyCode::Right, at(t, 7000));
+    assert_eq!(a.assistant_tick(at(t, 10_900)), []);
+    assert_eq!(a.assistant_tick(at(t, 11_100)).len(), 1);
+    assert!(a.assistant.card_open());
+}
+
+/// A tick is for the words it was given under.
+#[test]
+fn a_tick_comes_off_when_its_question_reads_otherwise() {
+    let mut a = paged(home(vec![merge(1), plain(2)]));
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    load(
+        &mut a,
+        overview(vec![merge(1), plain(2)], vec![], vec![]),
+        vec![],
+    );
+    assert_eq!(a.assistant.reply_text(), "Merge it", "nothing changed");
+    let mut other = merge(1);
+    other["question"] = json!("Merge #12 and close the branch?");
+    load(
+        &mut a,
+        overview(vec![other, plain(2)], vec![], vec![]),
+        vec![],
+    );
+    assert_eq!(a.assistant.reply_text(), "");
+    assert!(screen(&a, 120, 40).contains("what it asks changed"));
+}
+
+/// What was ticked and never sent does not read as if it had been.
+#[test]
+fn a_resting_tick_says_it_is_not_sent() {
+    let mut a = paged(home(vec![plain(1), merge(2)]));
+    to(&mut a, 2);
+    later(&mut a, KeyCode::Tab);
+    to(&mut a, 1);
+    later(&mut a, KeyCode::Tab);
+    later(&mut a, KeyCode::Enter);
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("Not sent   Merge it"), "{text}");
+    assert!(!text.contains("You said"), "{text}");
 }

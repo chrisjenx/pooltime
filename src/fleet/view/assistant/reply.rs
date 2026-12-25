@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use super::asks::Asks;
 use super::brief::{self, Brief, Rec};
-use super::sends::{Way, Words};
+#[cfg(test)]
+use super::sends::Way;
+use super::sends::Words;
 use super::{item_peek, AItem, App, Field, Sel, State, AGREE_AFTER, OWN_MOVE_FOR, REPEAT_GAP};
 use crate::fleet::ask::{self, Missing};
-use crate::fleet::proto::BriefPart;
+use crate::fleet::proto::{BriefPart, PrInfo};
 use crate::fleet::view::input::Input;
 
 /// What is said on the title's row, and by an `enter` that is ignored for it.
@@ -550,10 +552,20 @@ impl App {
         let Some(r) = st.replies.get_mut(&id) else {
             return;
         };
-        let any = writing || !r.is_empty();
         let moved = r.item.fingerprint != i.fingerprint;
+        let any = writing || !r.is_empty();
+        // The one question it asks, in other words: a tick was not for that.
+        let asks = |i: &AItem| {
+            let b = i.brief.as_deref();
+            let said = b.map(|b| (b.topic.clone(), b.needs.clone()));
+            (i.question.clone(), said)
+        };
+        let other = !r.several() && r.has_picks() && r.ask.is_none() && asks(&r.item) != asks(&i);
+        if other {
+            r.drop_picks();
+        }
         *r.item = i;
-        if !(r.fit(&parts, writing) || moved) || !any {
+        if !(r.fit(&parts, writing) || moved || other) || !any {
             return;
         }
         r.changed = true;
@@ -572,9 +584,14 @@ impl App {
     /// The answers for `id` that came back or rest are taken up, at its questions as they are asked
     /// now. Whether there were any.
     pub(super) fn take_up(&mut self, id: i64, now: Instant) -> bool {
-        let rests = self.assistant.replies.get_mut(&id).filter(|r| r.rests());
-        if let Some(r) = rests {
+        // Also with nothing given yet: what the owner writes from here on is live.
+        let kept = self.assistant.replies.get_mut(&id);
+        let rests = kept.is_some_and(|r| {
+            let rests = r.rests();
             r.asleep = false;
+            rests
+        });
+        if rests {
             self.asks_fit();
             self.reply_fit(now);
             return true;
@@ -619,13 +636,18 @@ impl App {
         let card = self.assistant.card.as_ref()?;
         let i = self.assistant.card_item()?;
         let peek = item_peek(&i, card.peek.as_ref());
+        let s = self.assistant_session_of(&i);
+        let prs = s.map_or(&[][..], |s| &s.info.prs[..]);
+        let open =
+            |p: &PrInfo| !matches!(p.state.to_ascii_lowercase().as_str(), "merged" | "closed");
+        let prs: Vec<(u64, bool)> = prs.iter().map(|p| (p.number, open(p))).collect();
         if r.several() {
             let ticked = |g: &Given| g.ticked().filter(|_| g.typed().is_none());
             let picks: Vec<Option<usize>> = r.asked().iter().map(ticked).collect();
-            return brief::asks_built(&i, peek, b, &picks, r.has_typed());
+            return brief::asks_built(&i, peek, b, &picks, r.has_typed(), &prs);
         }
         let g = r.asked().first().filter(|g| g.typed().is_none())?;
-        brief::asks_one(&i, peek, g.pick.as_deref()?)
+        brief::asks_one(&i, peek, g.pick.as_deref()?, &prs)
     }
 
     /// What `enter` does besides sending: as it was when the answers were given, or as it is.
@@ -864,7 +886,7 @@ impl App {
             return false;
         }
         let out = st.here().and_then(|id| st.answer_of(id));
-        out.is_none_or(|a| matches!(a.way, Way::Sent { .. }))
+        out.is_none_or(|a| a.way.there())
     }
 }
 

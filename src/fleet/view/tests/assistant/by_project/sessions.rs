@@ -552,59 +552,131 @@ fn a_page_with_nothing_to_decide_shows_its_sessions() {
     assert_eq!(under(&a, "Other sessions  1 ▾"), ["the-one"]);
 }
 
-/// A machine that has the words and could not wake the session: never "not sent".
-#[test]
-fn words_that_are_queued_are_not_called_unsent() {
-    let queued = "the reply is queued but the session did not restart (no such job); it is sent \
-                  when the session next starts";
-    for (error, says, not) in [
-        (
-            queued,
-            "queued on laptop, which could not wake the session",
-            "not sent",
-        ),
-        ("no such session", "not sent: no such session", "queued"),
-    ] {
-        let mut a = page(vec![over("the-one", SessionState::Stopped, 5, "")]);
-        go(&mut a, "the-one");
-        say_here(&mut a, "and the blog");
-        later(&mut a, KeyCode::Enter);
-        let [Action::AssistantSay { id, text, .. }] = &held_out(&mut a)[..] else {
-            panic!("not sent");
-        };
-        let error = Some(error.to_owned());
-        let crate::fleet::view::Msg::AssistantRestore {
+const QUEUED: &str = "the reply is queued but the session did not restart (no such job); it is \
+                      sent when the session next starts";
+
+/// What the machine said of the words that were sent, as it comes in.
+fn answered(a: &mut App, sent: &[Action], error: &str) {
+    use crate::fleet::view::{say_refused, Msg};
+    let [Action::AssistantSay { id, text, .. }] = sent else {
+        panic!("{sent:?}");
+    };
+    match say_refused(*id, text.clone(), "laptop", Some(error.to_owned())) {
+        Msg::AssistantQueued { id } => a.assistant_queued(id, Instant::now()),
+        Msg::AssistantRestore {
             id,
             text,
             reason,
             unconfirmed,
-        } = crate::fleet::view::say_refused(*id, text.clone(), "laptop", error)
-        else {
-            panic!("no way back");
-        };
-        a.assistant_restore(id, text, reason, unconfirmed, Instant::now());
-        let l = line(&a, 120, 40, "the-one");
-        assert!(l.contains(says) && !l.contains(not), "{l}");
-        assert_eq!(a.assistant.reply_text(), "", "waits for `tab`");
-        assert!(screen(&a, 120, 40).contains("and the blog"));
+        } => a.assistant_restore(id, text, reason, unconfirmed, Instant::now()),
+        _ => panic!("no word of it"),
     }
+}
+
+/// A machine that has the words and could not wake the session: it sends them when that starts, so
+/// no key here sends them a second time.
+#[test]
+fn queued_words_are_never_sent_twice() {
+    let mut a = page(vec![
+        over("the-one", SessionState::Stopped, 5, ""),
+        done("two", 9),
+    ]);
+    go(&mut a, "the-one");
+    say_here(&mut a, "and the blog");
+    later(&mut a, KeyCode::Enter);
+    let sent = held_out(&mut a);
+    answered(&mut a, &sent, QUEUED);
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        assert!(text.contains("queued on laptop · goes when it"), "{text}");
+        assert!(text.contains("and the blog"), "{text}");
+        assert!(
+            !text.contains("not sent") && !text.contains("You say"),
+            "{text}"
+        );
+    }
+    let quit = a.assistant_unsent().join(" ");
+    assert!(quit.contains("queued on laptop"), "{quit}");
+    let nothing_goes = |a: &mut App| {
+        reread(a, vec![ask(1, "one", "A?")]);
+        for key in [
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Enter,
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+            KeyCode::Char('u'),
+        ] {
+            let act = later(a, key);
+            assert_eq!(act, Action::None, "{key:?}");
+        }
+        // Nor does the view ask the server what became of an item that is its own.
+        assert_eq!(a.assistant_flush(Instant::now()), []);
+        assert_eq!(a.assistant.reply_text(), "");
+    };
+    nothing_goes(&mut a);
+    // More words are more words.
+    say_here(&mut a, "one more");
+    later(&mut a, KeyCode::Char('!'));
+    later(&mut a, KeyCode::Enter);
+    let more = held_out(&mut a);
+    assert!(matches!(&more[..], [Action::AssistantSay { text, .. }] if text == "one more!"));
+    answered(&mut a, &more, QUEUED);
+    // It runs: the machine has sent them, and the row is the session's again.
+    let mut snap = a.snap.clone();
+    let s = snap.sessions.iter_mut().find(|s| s.info.name == "the-one");
+    s.unwrap().info = busy("the-one").info;
+    a.set_snapshot(snap);
+    a.assistant_tick(Instant::now());
+    nothing_goes(&mut a);
+    let text = screen(&a, 120, 60);
+    assert!(
+        !text.contains("queued") && !text.contains("and the blog"),
+        "{text}"
+    );
+    assert_eq!(a.assistant_unsent(), Vec::<String>::new());
+}
+
+/// What was refused in any other way is still the owner's to send.
+#[test]
+fn refused_words_stay_a_draft() {
+    let mut a = page(vec![over("the-one", SessionState::Stopped, 5, "")]);
+    go(&mut a, "the-one");
+    say_here(&mut a, "and the blog");
+    later(&mut a, KeyCode::Enter);
+    let sent = held_out(&mut a);
+    answered(&mut a, &sent, "no such session");
+    assert!(line(&a, 120, 40, "the-one").contains("not sent: no such session"));
+    later(&mut a, KeyCode::Down);
+    later(&mut a, KeyCode::Up);
+    go(&mut a, "the-one");
+    assert_eq!(a.assistant.reply_text(), "and the blog");
 }
 
 /// The line that says what sending does stays in sight on a card longer than the screen.
 #[test]
 fn a_long_card_keeps_what_sending_does_in_sight() {
     let mut v = ready(1, "one", "Merge #12 now?", "Merge it");
-    v["brief"]["recommend_why"] = json!("You merge copy changes. ".repeat(40));
-    v["brief"]["context"] = json!("word and word again. ".repeat(200));
+    // Each is shown whole, so the card is longer than the screen.
+    let long = |n: usize| format!("Answer {n}: {}", "word and word again ".repeat(30));
+    let mut all = vec!["Merge it".to_owned()];
+    all.extend((2..=7).map(long));
+    v["suggested_answers"] = json!(all);
     v["brief"]["facts"] = json!([]);
     let mut a = paged(open_app(vec![], vec![v], vec![]));
     press(&mut a, KeyCode::Right);
-    later(&mut a, KeyCode::Tab);
-    for _ in 0..4 {
-        for (w, h) in [(120, 40), (80, 24)] {
+    later(&mut a, KeyCode::Char('1'));
+    for (w, h) in [(120, 40), (80, 24)] {
+        a.width = w;
+        a.page = h as usize - 9;
+        press(&mut a, KeyCode::Home);
+        for _ in 0..4 {
             assert_eq!(act_line(&a, w, h), "merges #12", "{}", screen(&a, w, h));
+            press(&mut a, KeyCode::PageDown);
         }
-        press(&mut a, KeyCode::PageDown);
     }
 }
 
@@ -705,14 +777,21 @@ fn words_reach_only_the_session_they_were_typed_at() {
                 let name = session_id.trim_start_matches("s-");
                 // `u` where words are typed is a letter.
                 for w in text.split_whitespace().filter(|w| w.contains('_')) {
+                    assert!(!gone.contains(w), "{seed}: {w} twice {log:?}");
                     assert!(w.ends_with(&format!("_{name}w")), "{seed}: {text} {log:?}");
                 }
                 sent += 1;
-                if next(&mut s).is_multiple_of(3) {
-                    a.assistant_restore(id, text, "no server".into(), false, t);
-                } else {
-                    gone.push_str(&text);
-                    a.assistant_sent(id, t);
+                match next(&mut s) % 4 {
+                    0 => a.assistant_restore(id, text, "no server".into(), false, t),
+                    1 => {
+                        // Its machine has them: they never come back to be sent again.
+                        gone.push_str(&text);
+                        a.assistant_queued(id, t);
+                    }
+                    _ => {
+                        gone.push_str(&text);
+                        a.assistant_sent(id, t);
+                    }
                 }
             }
             key_at(&mut a, key, t);

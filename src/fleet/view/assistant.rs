@@ -2463,6 +2463,10 @@ impl App {
             KeyCode::Char(' ') if !ctrl && !alt => self.card_start_writing(),
             KeyCode::Char('/') if !ctrl && !alt => self.line_open(now),
             KeyCode::Char('?') if !ctrl && !alt => self.help = !self.help,
+            // What is held goes before a reply of the assistant's, as on the page.
+            KeyCode::Char('u') if !ctrl && !alt && self.assistant_holding() => {
+                return self.page_undo(now);
+            }
             KeyCode::Char(c) if !ctrl && !alt => {
                 if let Some(a) = self.card_command(c, now) {
                     return a;

@@ -256,7 +256,8 @@ impl App {
             if shown.waiting && asking {
                 // Its own line has the key.
             } else if shown.waiting {
-                let lead = label("You said");
+                // One that rests never went; one that came back did.
+                let lead = label(if r.rests() { "Not sent" } else { "You said" });
                 let mut said = Some(lead);
                 for l in answer_wrap(&r.text(), text_w) {
                     let lead = said.take().unwrap_or_else(|| label(""));

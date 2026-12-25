@@ -391,7 +391,7 @@ pub(crate) struct Asked<'a> {
 
 /// Why no guess may stand on this, to follow "No suggestion: ". `None`: it names no act that
 /// can't be taken back, no sign-off and no step that is the owner's alone. The softer words of
-/// the keyword screen ("message", "key") bar nothing: agreeing to a guess with one asks first.
+/// the keyword screen ("message", "key") bar nothing: what sending does is said before it goes.
 pub(crate) fn barred(a: &Asked) -> Option<String> {
     let texts = || a.asked.iter().copied().chain([a.reply]);
     let act_named = a
@@ -424,7 +424,7 @@ pub(crate) fn barred(a: &Asked) -> Option<String> {
 /// Whether an answer the owner gave to a like question is no ground to suggest this one: it names
 /// an act that can't be taken back, a sign-off (`signs`: the judge read it as one) or a step that
 /// is the owner's alone, or the judge says it can't be undone. A merge is let through, whatever the
-/// question names besides: it asks once more before it goes.
+/// question names besides: a rule or a past answer may suggest one, never a guess.
 pub(crate) fn needs_a_rule(a: &Asked, signs: bool) -> bool {
     if only_merges(a.reply) {
         return false;

@@ -3468,6 +3468,13 @@ mod assistant {
         assert_eq!(back(false, &already), ("already answered".into(), false));
         let gone = refused(404, "no such item");
         assert_eq!(back(false, &gone), ("no such item".into(), false));
+        // Its machine has it and could not wake the session: it is not sent again.
+        let queued = refused(
+            502,
+            "laptop: the reply is queued but the session did not restart",
+        );
+        let msg = answer_failed(4, "go".into(), true, &queued);
+        assert!(matches!(msg, Msg::AssistantQueued { id: 4 }));
         // The server gave up on the session's machine: it may still arrive.
         let late = refused(504, "the machine did not answer");
         let unsure = "not confirmed: no answer from the fleet server";
@@ -6586,15 +6593,12 @@ mod assistant {
         #[test]
         fn leaving_the_page_sends_what_is_held() {
             type Leave = fn(&mut App);
-            let ways: [(&str, Leave); 6] = [
+            let ways: [(&str, Leave); 5] = [
                 ("left", |a| {
                     press(a, KeyCode::Left);
                 }),
                 ("esc", |a| {
                     press(a, KeyCode::Esc);
-                }),
-                ("right", |a| {
-                    press(a, KeyCode::Right);
                 }),
                 ("o", |a| {
                     assert!(matches!(ch(a, 'o'), Action::Attach(_)));
@@ -6830,13 +6834,13 @@ mod assistant {
             v
         }
 
-        /// Whose decision it is asks nothing: only what sending does is said.
+        /// Whose decision it is asks nothing: what it is marked as is said.
         #[test]
         fn an_agreed_reply_on_an_always_ask_item_is_held_at_once() {
             let mut a = paged(home(vec![always(1, "one"), ask(2, "two", "B?")]));
             assert_eq!(later(&mut a, KeyCode::Tab), Action::None);
             assert_eq!(a.assistant.reply_text(), "The newer one");
-            assert_eq!(act_line(&a, 120, 40), "");
+            assert_eq!(act_line(&a, 120, 40), "marked \"spends money\"");
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert!(!a.assistant.confirming());
             assert!(screen(&a, 120, 40).contains("sends in"));
@@ -8818,16 +8822,16 @@ mod assistant {
             }
         }
 
-        /// What an item is marked as is not said as what an answer does.
+        /// What an item is marked as is said as that, and not as what an answer does.
         #[test]
-        fn a_mark_is_not_said_as_what_an_answer_does() {
+        fn a_mark_is_said_as_a_mark() {
             let mut v = ask(1, "one", "How often should it run?");
             v["always_ask"] = json!(true);
             v["reason"] = json!("hard limit: destructive: old copies go");
             v["suggested_answers"] = json!(["Nightly", "Weekly"]);
             let mut a = paged(home(vec![v]));
             later(&mut a, KeyCode::Char('1'));
-            assert_eq!(act_line(&a, 120, 40), "");
+            assert_eq!(act_line(&a, 120, 40), "marked \"deletes data\"");
             assert!(screen(&a, 120, 40).contains(" · deletes data · "));
         }
 

@@ -3,6 +3,8 @@
 //! question that asks to do it or an answer that says only that; anything else that names one says
 //! "mentions a merge".
 
+use unicode_width::UnicodeWidthStr;
+
 use super::one_line;
 use crate::fleet::guess::{self, act, words_at, CANT_UNDO};
 use crate::fleet::server::assistant::act::first_word;
@@ -27,6 +29,9 @@ pub(super) struct Asks {
     /// What it does, in the order it is said: what can't be undone last.
     pub acts: Vec<Act>,
 }
+
+/// What stands before the risk a decision is marked with.
+const MARKED: &str = "marked ";
 
 /// The least of a name that still tells it, and the most of one that is said.
 pub(super) const NAME_MIN: usize = 8;
@@ -68,11 +73,23 @@ impl Asks {
     }
 }
 
-/// `act` with the name it quotes in at most `max` characters.
-fn name_cut(act: &str, max: usize) -> String {
+/// `text` in at most `max` columns of the screen.
+pub(super) fn cut_cols(text: &str, max: usize) -> String {
+    if text.width() <= max {
+        return text.to_owned();
+    }
+    let cut = (0..=max).rev().map(|n| truncate(text, n));
+    cut.into_iter()
+        .find(|t| t.width() <= max)
+        .unwrap_or_default()
+}
+
+/// `act` with the name it quotes in at most `max` columns.
+pub(super) fn name_cut(act: &str, max: usize) -> String {
     match (act.find('"'), act.rfind('"')) {
-        (Some(from), Some(to)) if from < to => {
-            let name = truncate(&act[from + 1..to], max);
+        // A mark is no name: it is said whole.
+        (Some(from), Some(to)) if from < to && !act.starts_with(MARKED) => {
+            let name = cut_cols(&act[from + 1..to], max);
             format!("{}{name}{}", &act[..=from], &act[to..])
         }
         _ => act.to_owned(),
@@ -84,41 +101,62 @@ pub(super) struct Unit<'a> {
     pub label: &'a str,
     pub asked: Vec<&'a str>,
     pub reply: &'a str,
+    /// The session's pull requests, and whether each is open.
+    pub prs: &'a [(u64, bool)],
 }
 
-/// Whether `reply` plainly leaves things as they are: "Keep them", "Hold", "Leave it". Not a bare
-/// "No", which may let something happen ("Any objection?").
+/// Whether `reply` plainly leaves things as they are: "Keep them", "Hold", "Leave it". Not one that
+/// says no, which may let something happen ("Any objection?").
 fn leaves(reply: &str) -> bool {
     guess::declines(reply) && first_word(reply, &["no"]).is_none()
 }
 
-/// What sending `units` does or names, in code's words: none for an answer that leaves things as
-/// they are. A word of the keyword screen that can be taken back is said only where nothing else is.
-pub(super) fn named(units: &[Unit]) -> Vec<Act> {
+/// Whether the answer says no to a question that asks to do `word`.
+fn refuses(u: &Unit, word: &'static str) -> bool {
+    let yes = Unit {
+        reply: "Yes",
+        asked: u.asked.clone(),
+        ..*u
+    };
+    guess::declines(u.reply) && does(&yes, word)
+}
+
+/// Whether the answer lets nothing happen, as far as code can tell.
+fn stays(u: &Unit) -> bool {
+    let mut asked = u.asked.iter().flat_map(|t| acts(t));
+    let keeps = || first_word(u.reply, &["keep", "hold", "leave", "wait"]).is_some();
+    guess::declines(u.reply) && (keeps() || asked.any(|w| refuses(u, w)))
+}
+
+/// Whether the question the decision is marked `mark` for, where one names that, has a no.
+fn settled(units: &[Unit], mark: &str) -> bool {
+    let about = |u: &Unit| {
+        let mut asked = u.asked.iter().flat_map(|t| acts(t));
+        asked.any(|w| does_it(w) == mark)
+    };
+    units.iter().any(|u| stays(u) && about(u))
+}
+
+/// What sending `units` does or names, in code's words, each with its word: none for an answer that
+/// leaves things as they are. A word that can be taken back is said only where nothing else is.
+fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
     let mut found: Vec<(&'static str, Act)> = Vec::new();
     for u in units.iter().filter(|u| !leaves(u.reply)) {
-        for word in [u.reply]
-            .iter()
-            .chain(&u.asked)
-            .flat_map(|t| acts(t))
-            .collect::<Vec<_>>()
-        {
-            // A plain no to a question that asks for it: there is nothing to say.
-            if guess::declines(u.reply)
-                && does(
-                    &Unit {
-                        reply: "Yes",
-                        asked: u.asked.clone(),
-                        ..*u
-                    },
-                    word,
-                )
-            {
+        let own = acts(u.reply);
+        // Of "this, or that?" the answer says which.
+        let picks = |t: &&&str| !own.is_empty() && words_at(t).iter().any(|(_, w)| w == "or");
+        let asked = u.asked.iter().filter(|t| !picks(t)).flat_map(|t| acts(t));
+        for word in own.iter().copied().chain(asked).collect::<Vec<_>>() {
+            // There is nothing to say.
+            if refuses(u, word) {
                 continue;
             }
             let sure = does(u, word);
             let text = if sure {
                 said(u, word)
+            } else if word == PUSHES {
+                // As often a thing that is talked of: "push notifications".
+                continue;
             } else {
                 format!("mentions {}", mention(word))
             };
@@ -132,20 +170,33 @@ pub(super) fn named(units: &[Unit]) -> Vec<Act> {
         found.retain(|(w, _)| lasting(w));
     }
     found.sort_by_key(|(_, a)| (a.lasts, !a.sure));
-    found.into_iter().map(|(_, a)| a).collect()
+    found
 }
 
 /// What sending the answers `units` does, when that is worth a word: it can't be undone (`for_good`,
 /// the judge's), or it or what is asked names an act, a sign-off or a word of the keyword screen.
 /// `around`: every other wording of what is asked. `held_for`: the word a judge held it for.
+/// `mark`: the risk the judge marked the decision with ("deletes data"), said where the words of the
+/// answer name none.
 pub(super) fn asks(
     units: &[Unit],
     around: Vec<&str>,
     held_for: Option<&str>,
     for_good: bool,
+    mark: Option<&str>,
 ) -> Option<Asks> {
-    if units.iter().all(|u| leaves(u.reply)) {
-        return None;
+    if units
+        .iter()
+        .all(|u| leaves(u.reply) || (mark.is_some() && stays(u)))
+    {
+        return mark.map(|_| Asks {
+            for_good: false,
+            acts: vec![Act {
+                text: "leaves it as it is".into(),
+                sure: false,
+                lasts: false,
+            }],
+        });
     }
     let does = units.iter().filter(|u| !leaves(u.reply));
     let texts = does.flat_map(|u| u.asked.iter().chain([&u.reply]));
@@ -158,8 +209,25 @@ pub(super) fn asks(
             label: "",
             asked: around,
             reply: "",
+            prs: &[],
         }]);
     }
+    if let Some(mark) = mark.filter(|m| !settled(units, m)) {
+        if !acts.iter().any(|(w, a)| a.sure && covers(w, mark)) {
+            // Beside it only what is not said by it.
+            acts.retain(|(w, a)| a.sure || (lasting(w) && act(w).does != mark));
+            let text = format!("{MARKED}\"{mark}\"");
+            let marked = Act {
+                text,
+                sure: true,
+                lasts: for_good,
+            };
+            // What can't be undone is said last: the warning covers all that follows it.
+            let at = if for_good { acts.len() } else { 0 };
+            acts.insert(at, ("", marked));
+        }
+    }
+    let mut acts: Vec<Act> = acts.into_iter().map(|(_, a)| a).collect();
     if let Some(w) = word.filter(|_| acts.is_empty()) {
         acts.push(Act {
             text: format!("mentions {}", mention(w)),
@@ -171,9 +239,17 @@ pub(super) fn asks(
     (for_good || !acts.is_empty()).then_some(Asks { for_good, acts })
 }
 
+/// Whether doing `word` says as much as that the decision is marked `mark`.
+fn covers(word: &str, mark: &str) -> bool {
+    lasting(word) || matches!(mark, "contacts someone" | "goes public" | "spends money")
+}
+
 /// How `word` is named where it only comes up.
 fn mention(word: &str) -> &'static str {
     match word {
+        TRUNCATES => "a truncate",
+        CLEARS => "clearing it out",
+        WRITES => "a message",
         "email" | "message" | "slack" | "tweet" | "post" => "a message",
         "invoice" | "price" => "money",
         "delete" => "a delete",
@@ -184,7 +260,68 @@ fn mention(word: &str) -> &'static str {
 /// The pseudo-word of a sign-off, as [`guess::hit`] gives it.
 const SIGNS: &str = "sign off";
 
+const TRUNCATES: &str = "truncate";
+const CLEARS: &str = "clear out";
+const WRITES: &str = "write to";
+const PUSHES: &str = "push";
+
+/// Acts that are only named here (they bar no suggestion): the verbs, and what one of them is done to
+/// where the verb alone may mean anything.
+const MORE: &[(&str, &[&str], &[&str])] = &[
+    (TRUNCATES, &["truncate"], &[]),
+    (CLEARS, &["clear"], &["out"]),
+    (
+        WRITES,
+        &["send", "reply", "respond", "write"],
+        &[
+            "newsletter",
+            "announcement",
+            "invite",
+            "invites",
+            "customer",
+            "customers",
+            "client",
+            "clients",
+        ],
+    ),
+    (PUSHES, &["push"], &[]),
+];
+
+/// The words `word` is told with where it is a verb.
+fn verbs(word: &'static str) -> Vec<&'static str> {
+    match MORE.iter().find(|(w, ..)| *w == word) {
+        Some((_, verbs, _)) => verbs.to_vec(),
+        None => guess::verbs(word),
+    }
+}
+
+/// What `word` is done to, as an answer that says no more than to do it may have it.
+fn things(word: &str) -> Vec<&'static str> {
+    match word {
+        TRUNCATES => vec!["table", "tables", "rows", "log", "logs", "data"],
+        PUSHES => vec!["branch", "commit", "commits", "changes"],
+        _ => match MORE.iter().find(|(w, ..)| *w == word) {
+            Some((.., things)) => things.to_vec(),
+            None => guess::things(word),
+        },
+    }
+}
+
+/// What doing `word` is.
+fn does_it(word: &str) -> &'static str {
+    match word {
+        TRUNCATES => "truncates it",
+        CLEARS => "clears it out",
+        WRITES => "sends a message",
+        PUSHES => "pushes",
+        _ => act(word).does,
+    }
+}
+
 fn lasting(word: &str) -> bool {
+    if MORE.iter().any(|(w, ..)| *w == word) {
+        return matches!(word, TRUNCATES | CLEARS);
+    }
     word == SIGNS || !KEYWORD_SCREEN.contains(&word) || CANT_UNDO.contains(&word)
 }
 
@@ -197,13 +334,28 @@ fn acts(text: &str) -> Vec<&'static str> {
     }
     let soft = KEYWORD_SCREEN.iter().filter(|w| !CANT_UNDO.contains(w));
     out.extend(soft.filter(|w| first_word(text, &[**w]).is_some()));
+    let more = MORE.iter().filter(|(_, verbs, things)| {
+        let to = things.is_empty() || first_word(text, things).is_some();
+        to && first_word(text, verbs).is_some()
+    });
+    for (w, ..) in more {
+        // Said better already: a push to main, a message to a client.
+        let said = match *w {
+            PUSHES => out.iter().any(|w| w.contains("push")),
+            WRITES => (out.iter()).any(|w| act(w).noun == "a message out"),
+            _ => false,
+        };
+        if !said {
+            out.push(w);
+        }
+    }
     out
 }
 
 /// `text` from its word `n` on, when that is `word` as one tells someone to do it: what follows it.
 fn after_verb<'a>(text: &'a str, n: usize, word: &'static str) -> Option<&'a str> {
     let text = &text[words_at(text).get(n)?.0.start..];
-    guess::verbs(word).into_iter().find_map(|v| {
+    verbs(word).into_iter().find_map(|v| {
         let rest = text.get(v.len()..)?;
         let ends = !rest.starts_with(char::is_alphanumeric);
         (ends && text[..v.len()].eq_ignore_ascii_case(v)).then_some(rest)
@@ -220,8 +372,10 @@ fn told<'a>(reply: &'a str, word: &'static str) -> Option<&'a str> {
         n += 2;
     }
     let rest = after_verb(reply, n, word)?;
-    let things = guess::things(word);
-    let filler = |w: &str| w == "them" || w == "pr" || things.contains(&w);
+    let things = things(word);
+    let more = MORE.iter().any(|(w, ..)| *w == word);
+    let small = |w: &str| more && matches!(w, "the" | "to" | "a" | "all");
+    let filler = |w: &str| w == "them" || w == "pr" || things.contains(&w) || small(w);
     let more: Vec<&str> = rest
         .split_whitespace()
         .filter(|w| {
@@ -265,14 +419,12 @@ fn by_number(word: &str) -> bool {
 /// What the answer does, and to what: a pull request by its number, else what the question is
 /// called.
 fn said(u: &Unit, word: &'static str) -> String {
-    let does = act(word).does;
+    let does = does_it(word);
     if by_number(word) {
         // The question's, where the answer has none.
-        let own = numbers([u.reply]);
-        let all = if own.is_empty() {
-            numbers(u.asked.iter().copied())
-        } else {
-            own
+        let all = match u.reply.contains('#') {
+            true => numbers([u.reply], word, u.prs),
+            false => numbers(u.asked.iter().copied(), word, u.prs),
         };
         return match all[..] {
             [n] => format!("{does} #{n}"),
@@ -297,15 +449,38 @@ fn said(u: &Unit, word: &'static str) -> String {
     }
 }
 
-/// The pull requests in `texts`, each once.
-fn numbers<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut out: Vec<&str> = Vec::new();
+/// The pull requests in `texts`, each once: a number after `word` or "PR", or that of an open pull
+/// request of the session's (`prs`). Any other may be an issue's; one that is merged or closed
+/// is not what this is about.
+fn numbers<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    word: &'static str,
+    prs: &[(u64, bool)],
+) -> Vec<u64> {
+    let told = verbs(word);
+    let mut out: Vec<u64> = Vec::new();
     for t in texts {
-        for part in t.split('#').skip(1) {
-            let end = part.find(|c: char| !c.is_ascii_digit());
-            let n = &part[..end.unwrap_or(part.len())];
-            if !n.is_empty() && !out.contains(&n) {
-                out.push(n);
+        let mut on = false;
+        for token in t.split(|c: char| c.is_whitespace() || matches!(c, '/' | ',' | '(' | ')')) {
+            let (lead, number) = token.split_once('#').unwrap_or((token, ""));
+            let lead = lead.trim_matches(|c: char| !c.is_alphanumeric());
+            let lead = lead.to_lowercase();
+            match lead.as_str() {
+                // "PRs #12 and #13", "merge the pull request #12".
+                "" | "and" | "the" | "pull" | "request" | "requests" => {}
+                "pr" | "prs" => on = true,
+                w => on = told.contains(&w),
+            }
+            let end = number.find(|c: char| !c.is_ascii_digit());
+            let n = number[..end.unwrap_or(number.len())].parse::<u64>().ok();
+            if let Some(n) = n {
+                let open = prs.iter().find(|(pr, _)| *pr == n).map(|(_, open)| *open);
+                if open.unwrap_or(on) && !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            if token.ends_with(['.', '!', '?', ';', ':']) {
+                on = false;
             }
         }
     }
@@ -321,10 +496,11 @@ mod tests {
             label,
             asked: asked.to_vec(),
             reply,
+            prs: &[(20, true), (21, true), (30, false)],
         };
         let a = Asks {
             for_good: false,
-            acts: named(&[unit]),
+            acts: named(&[unit]).into_iter().map(|(_, a)| a).collect(),
         };
         let all: Vec<String> = a.pieces(NAME_MOST).into_iter().map(|(t, _)| t).collect();
         all.join(" · ")
@@ -342,7 +518,49 @@ mod tests {
             (&["Merge #12?"], "Yes", "merges #12"),
             (&["Merge #12?"], "Go ahead", "merges #12"),
             (&["Shall I merge #12?"], "Yes please", "merges #12"),
-            (&["Is #12 OK to merge?"], "OK", "merges #12"),
+            // A number that is not told to be a pull request's may be an issue's.
+            (&["Is #12 OK to merge?"], "OK", "merges"),
+            (&["Is #20 OK to merge?"], "OK", "merges #20"),
+            (
+                &["The fix for issue #398 is ready. Merge it?"],
+                "Merge it",
+                "merges",
+            ),
+            (
+                &["#398 is fixed in PR #41. Merge it?"],
+                "Merge it",
+                "merges #41",
+            ),
+            (&["PR #30 is in. Merge #20?"], "Merge it", "merges #20"),
+            (&["Merge #20 on top of #21?"], "Yes", "merges"),
+            (&["Merge the PRs #12, #13?"], "Yes", "merges"),
+            (&["Merge #12?"], "Merge it (fixes #398)", "mentions a merge"),
+            // Of two things the answer says which.
+            (
+                &["Merge #12, or drop the branch?"],
+                "Drop the branch",
+                "mentions a drop",
+            ),
+            (
+                &["The table"],
+                "Truncate it",
+                "can't be undone: truncates it",
+            ),
+            (
+                &["The old rows"],
+                "Clear them out",
+                "can't be undone: clears it out",
+            ),
+            (
+                &["Long names"],
+                "Truncate long names",
+                "mentions a truncate",
+            ),
+            (&["Ready?"], "Send the newsletter", "sends a message"),
+            (&["What now?"], "Reply to the customer", "sends a message"),
+            (&["The branch"], "Push it", "pushes"),
+            (&["Push the branch?"], "Yes", "pushes"),
+            (&["Which push sound?"], "The short one", ""),
             (&["Merge #12?"], "Squash and merge", "merges #12"),
             (&["What now?"], "Merge it", "merges"),
             (&["Merge #12?"], "Merge the other one", "mentions a merge"),

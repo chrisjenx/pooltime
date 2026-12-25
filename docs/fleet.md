@@ -2710,7 +2710,7 @@ sends nothing. When what is asked changes while you answer, the decision's title
 
 What you gave and did not send stays with its decision when you move on, leave the page or the mode, or when the
 lists change (`2 answers, not sent`, `your words, not sent`; one that was sent and did not arrive says `2 answers came
-back`, or why). Ticks go when the decision closes, your words never do;
+back`, or why). Ticks go when the decision closes or its question reads otherwise, your words never do;
 quitting prints them. `esc` on words that are not sent says so, and a second one leaves the page with the words kept.
 
 **New work.** The line at the bottom of a project's page (and of its cards) belongs to that project. `/` writes on it, and
@@ -2746,12 +2746,18 @@ The line is there for the suggested reply (`tab`), an answer picked by its numbe
 questions, when what is asked or the answer names an act that can't be taken back, a sign-off or a word of the keyword
 screen, or the judge said that it can't be undone. It is amber for what the answer does for sure (`merges #12`,
 `signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named (`mentions a
-merge`). An answer that plainly declines and opens with keep, leave, hold or wait ("Keep them") has no line; a bare "No" has,
-since it lets it happen where the question was "Any objection?". Words you type yourself have none. With nothing ticked, nothing marks
+merge`). A number is
+named only after the verb or "PR", or when it is one of the session's open pull requests: any other may be an issue's.
+Where the judge marked the decision with a risk (deletes data, spends money, goes public, contacts someone, a risky
+deploy, secrets, a physical step) and the answer names no act, the line says the mark: `marked "deletes data"`. An answer
+that plainly declines and opens with keep, leave, hold or wait ("Keep them") has no line, or `leaves it as it is` on a
+marked decision; a bare "No" has one, since it lets it happen where the question was "Any objection?". Words you type yourself have none. With nothing ticked, nothing marks
 a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
 answers are longer than the screen, on the page and on the card.
 
 A held line always has the act, how long is left and `u`. In less room your words go first, then the act's name is cut.
+The footer says it too, since the line may be out of sight in a long list: `u take back: merges #12`. While you write, or a
+picker or "Send anyway?" is open, `u` is not offered, as it does something else there.
 
 `Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
 checked. It is the last line of the decision, right under the answers as they go out, and no other key acts while it
@@ -2766,7 +2772,7 @@ itself, a key meant for the decision before never acts on the next. After your o
 the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
 assistant sent) are ignored for 600 ms, and `tab` and `enter` for 150 ms: `tab` and
 `enter` in turn answer one decision after another without a wait, and `enter` alone does nothing there. A decision the
-cursor comes to by itself never has a live answer: what you gave there before is grey (`You said`) until `tab` takes it up
+cursor comes to by itself never has a live answer: what you gave there before is grey (`Not sent`) until `tab` takes it up
 (`tab your answers again`). While an answer is held, `enter` never opens the next project, so it can't cut the 5
 seconds short. When the page changed under you instead (the row was answered
 elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
@@ -2776,7 +2782,8 @@ an error stays for those. An ignored key says so in the footer and is ignored fo
 
 An answer is never dropped quietly:
 
-- Leaving the page (`←`, `esc`, `→`, `o`, `ctrl+n`, `ctrl+s`) sends what is held at once. So does
+- Leaving the page (`←`, `esc`, `o`, `ctrl+n`, `ctrl+s`) sends what is held at once; opening a card (`→`) does not, and
+  `u` takes it back there too. So does
   quitting, closing the terminal window or stopping the view (`SIGTERM`), which wait up to 3 seconds
   for the server. Then a line is printed for each answer that didn't go (`pooltime: not sent to
   checkout-copy: "Keep the short one" (checkout-copy has moved on). It is still in Needs you.`) or
@@ -2831,7 +2838,8 @@ the cursor leaves.
 Where they don't fit there they are whole under it (`you said`). They go the way `pooltime view reply` sends them: a session that
 runs gets them, and one that is done, idle, failed or stopped is started again with them. Where that can't be done the words are back
 on the row with why: the machine is offline, the session is being moved, or it is gone. When the machine has the words and
-could not wake the session, the row says `queued on mini-1, which could not wake the session: sent when it next starts`.
+could not wake the session, they are with it: the row says `queued on mini-1 · goes when it next starts` until the session
+runs, and no key sends them again.
 
 #### The item card
 

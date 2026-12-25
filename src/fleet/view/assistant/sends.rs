@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::reply::Reply;
 use super::{clock, item_label, AItem, App, State, ViewMode, AGREE_AFTER};
 use crate::fleet::view::app::Action;
-use crate::fleet::view::model::move_under_way;
+use crate::fleet::view::model::{move_under_way, state_group, Group};
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back.
 pub(super) const HOLD: Duration = Duration::from_secs(5);
@@ -37,6 +37,18 @@ pub(super) enum Way {
         at: u64,
         asked: u64,
     },
+    /// The machine `on` has it and could not wake the session: it goes when that next starts, so it
+    /// is never sent again from here.
+    Queued {
+        on: String,
+    },
+}
+
+impl Way {
+    /// Whether it is with the session's machine: what follows is more words.
+    pub fn there(&self) -> bool {
+        matches!(self, Way::Sent { .. } | Way::Queued { .. })
+    }
 }
 
 /// An answer the owner gave: held, on its way or sent.
@@ -178,7 +190,7 @@ impl App {
         // What is asked for is no answer: there is nothing to send it past.
         let asks = words.reply.asking().is_some();
         let force = force && !asks;
-        let sent = |a: &Answered| matches!(a.way, Way::Sent { .. });
+        let sent = |a: &Answered| a.way.there();
         let more = id < 0
             || returned.as_ref().is_some_and(|r| r.more)
             || st.answer_of(id).is_some_and(sent);
@@ -235,6 +247,7 @@ impl App {
     /// whose item is no longer open goes back with its words instead. Called on every turn of
     /// the view's loop.
     pub fn assistant_tick(&mut self, now: Instant) -> Vec<Action> {
+        self.queued_seen();
         let mut out: Vec<Action> = std::mem::take(&mut self.assistant.settle)
             .into_iter()
             .map(|(id, text)| Action::AssistantSettle { id, text })
@@ -367,13 +380,28 @@ impl App {
             .chain(
                 st.answered
                     .iter()
-                    .filter(|a| !matches!(a.way, Way::Sent { .. }))
+                    .filter(|a| !a.way.there())
                     .filter(|a| a.words.reply.asking().is_none())
                     .map(|a| {
                         let held = matches!(a.way, Way::Held { .. });
                         line(&a.item, &a.words.text, held.then_some("it was still held"))
                     }),
             )
+            .chain(st.answered.iter().filter_map(|a| {
+                let Way::Queued { on } = &a.way else {
+                    return None;
+                };
+                let words = super::one_line(&a.words.text);
+                let name = match a.item.name.as_str() {
+                    "" => "a session",
+                    name => name,
+                };
+                let l = format!(
+                    "pooltime: queued on {on} for {name}: \"{words}\". It goes when that session \
+                     next starts."
+                );
+                Some(l.chars().filter(|c| !c.is_control()).collect())
+            }))
             .chain(st.asks_unsent())
             .collect()
     }
@@ -423,6 +451,42 @@ impl App {
     ) {
         self.assistant_returned(id, &text, reason, false, unconfirmed);
         self.assistant_came_back(id, &text, now);
+    }
+
+    /// The machine has the answer to item `id` and could not wake its session.
+    pub fn assistant_queued(&mut self, id: i64, now: Instant) {
+        let a = self.assistant.answer_of(id);
+        let Some(item) = a.map(|a| a.item.clone()) else {
+            return;
+        };
+        let machine = self.assistant_session_of(&item).map(|s| s.machine.clone());
+        let on = machine.unwrap_or_else(|| "its machine".to_owned());
+        let said = format!("{}: queued on {on}", item_label(&item));
+        let st = &mut self.assistant;
+        if let Some(a) = st.answered.iter_mut().find(|a| a.item.id == id) {
+            a.way = Way::Queued { on };
+            a.before = None;
+            a.returned = None;
+        }
+        if self.mode != ViewMode::Assistant || !self.assistant.writing() {
+            let text = format!("{said}, which could not wake it: goes when it next starts");
+            self.set_status(text, false, now);
+        }
+    }
+
+    /// Forget the queued answers whose session runs: its machine has sent them.
+    fn queued_seen(&mut self) {
+        let sessions = &self.snap.sessions;
+        let runs = |a: &Answered| {
+            let s = (sessions.iter()).find(|s| s.info.session_id == a.item.session_id);
+            s.is_some_and(|s| {
+                let i = &s.info;
+                s.offline_since.is_none()
+                    && (i.status.is_some() || state_group(i) == Group::Working)
+            })
+        };
+        let queued = |a: &Answered| matches!(a.way, Way::Queued { .. });
+        self.assistant.answered.retain(|a| !(queued(a) && runs(a)));
     }
 
     fn assistant_returned(
@@ -602,6 +666,7 @@ impl App {
                 (format!("sends in {left}s"), true)
             }
             Way::Sending => ("sending…".into(), false),
+            Way::Queued { on } => (format!("queued on {on} · goes when it next starts"), false),
             Way::Sent { at, .. } => {
                 let mut t = format!("sent {}", clock(*at));
                 if !short {
