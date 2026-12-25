@@ -2096,7 +2096,7 @@ pub(crate) fn looks_of(
         judged: look_first.is_some(),
     });
     let mut found = looks::find(own, shown, put, meant);
-    looks::right_workspace(&mut found, shown);
+    looks::both_workspaces(&mut found, shown);
     (found, at)
 }
 
@@ -3712,7 +3712,7 @@ impl Recorder<'_> {
         }
         // The brief may name the page that the session gave.
         if let Some(p) = self.peek {
-            looks::right_workspace(&mut looks, &p.shown);
+            looks::both_workspaces(&mut looks, &p.shown);
         }
         let said = [d.question.as_deref()].into_iter().flatten();
         let said = said.chain(d.suggested_answers.iter().map(String::as_str));
@@ -9733,16 +9733,16 @@ mod tests {
             let built: Vec<&str> = built.map(|l| l.target.as_str()).collect();
             assert_eq!(built, ["https://linear.app/shop/issue/ABC-1711"]);
         }
-        // The session's message has the issue in another workspace than its tools say.
-        known.shown[0].target = "https://linear.app/right/issue/".into();
-        let wrong = "https://linear.app/wrong/issue/ABC-1710";
-        known.said = vec![format!("Drawn in [the form]({wrong}).")];
+        // The session's message has the issue in another workspace than its tools say: both, its own first.
+        known.shown[0].target = "https://linear.app/other/issue/".into();
+        let given = "https://linear.app/given/issue/ABC-1710";
+        known.said = vec![format!("Drawn in [the form]({given}).")];
         let (looks, _) = looks_of(&s, &known, StallKind::Question, Some("ABC-1710"));
-        let right = "https://linear.app/right/issue/ABC-1710";
-        assert!(looks
-            .iter()
-            .any(|l| l.target == right && l.from == looks::BUILT));
-        assert!(!looks.iter().any(|l| l.target == wrong), "{looks:?}");
+        let got: Vec<_> = (looks.iter().filter(|l| l.target.ends_with("ABC-1710")))
+            .map(|l| (l.target.as_str(), l.from.as_str(), l.maybe))
+            .collect();
+        let other = "https://linear.app/other/issue/ABC-1710";
+        assert_eq!(got, [(given, "", true), (other, looks::BUILT, true)]);
         // With nothing to look at first, no name without an address.
         assert!(!found(None).iter().any(|l| l.target == "ABC-1711"));
     }
@@ -9793,10 +9793,9 @@ mod tests {
         }
     }
 
-    /// What the brief links to is put right too, and what the owner typed stays (a page fetched
-    /// from the web or a stranger's comment never gets here as `tracker`).
+    /// What the brief links to stays too, whatever a tracker or the owner says beside it.
     #[tokio::test]
-    async fn a_briefs_links_are_in_the_right_workspace() {
+    async fn a_briefs_links_stay_beside_another_workspaces() {
         use crate::fleet::proto::{AskType, TodoAlso};
         let page = |ws: &str| format!("https://linear.app/{ws}/issue/ABC-1710");
         let known = |from: &str, target: String| pooltime_plugin::Shown {
@@ -9806,11 +9805,13 @@ mod tests {
             ..Default::default()
         };
         let base = |ws: &str| known("tracker", format!("https://linear.app/{ws}/issue/"));
-        let typed = known("tracker_owner", page("wrong"));
-        for (shown, want) in [
-            (vec![], page("wrong")),
-            (vec![base("right")], page("right")),
-            (vec![base("right"), base("wrong"), typed], page("wrong")),
+        let typed = known("tracker_owner", page("mine"));
+        for (shown, want, maybe) in [
+            (vec![], vec!["given"], false),
+            (vec![base("given")], vec!["given"], false),
+            (vec![base("other")], vec!["given", "other"], true),
+            (vec![base("a"), base("b")], vec!["given"], true),
+            (vec![base("mine"), typed], vec!["given", "mine"], true),
         ] {
             let d = tempfile::tempdir().unwrap();
             let mut cfg = on();
@@ -9826,7 +9827,7 @@ mod tests {
             (v.ask_type, v.brief.job) = (AskType::Physical, Some(true));
             v.brief.also = vec![TodoAlso {
                 label: "the form".into(),
-                link: Some(page("wrong")),
+                link: Some(page("given")),
                 ..TodoAlso::default()
             }];
             let mut p = the_peek(&["Is the data form set?"]);
@@ -9836,7 +9837,9 @@ mod tests {
             run(&mut sup, &state).await;
             let item = open(&state).remove(0);
             let got: Vec<_> = item.looks.iter().map(|l| l.target.clone()).collect();
-            assert_eq!(got, [want], "{shown:?}");
+            let want: Vec<_> = want.into_iter().map(page).collect();
+            assert_eq!(got, want, "{shown:?}");
+            assert!(item.looks.iter().all(|l| l.maybe == maybe), "{shown:?}");
         }
     }
 

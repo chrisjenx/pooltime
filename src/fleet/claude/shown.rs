@@ -20,10 +20,10 @@ const MAX_MADE: usize = 24;
 /// And of the issues and pull requests it worked with.
 const MAX_USED: usize = 48;
 /// The most places of trackers kept, the most of one key (two say that nobody knows which), and the most
-/// issues whose address the owner typed.
+/// issues whose address the owner typed, or a tracker gave.
 const MAX_TRACKERS: usize = 64;
 const MAX_PLACES: usize = 8;
-const MAX_TYPED: usize = 48;
+const MAX_ISSUES: usize = 48;
 /// The MCP servers that are a tracker's own, by the names they are commonly set up with. Whole names
 /// only: whatever else a tool gives back may be anyone's words.
 const TRACKER_SERVERS: &[&str] = &[
@@ -38,6 +38,11 @@ const TRACKER_SERVERS: &[&str] = &[
     "jira",
     "claude_ai_Jira",
 ];
+/// What the names of their tools have that give issues and comments: a file or a document is anyone's.
+const ISSUE_TOOLS: &[&str] = &["issue", "comment", "entit"];
+/// Where an answer of theirs has its issues, and an issue its comments.
+const HOLDERS: &[&str] = &["entities", "issues", "issue", "nodes", COMMENTS];
+const COMMENTS: &str = "comments";
 /// The longest command looked into for files.
 const MAX_COMMAND: usize = 20_000;
 /// Stands for the files of a folder, until [`check`].
@@ -116,7 +121,7 @@ fn shown(
         let own = of_kind("assistant");
         let content = row.pointer("/message/content").and_then(Value::as_array);
         if own {
-            trackers.calls(content.map_or(&[], Vec::as_slice), tracker);
+            trackers.calls(content.map_or(&[], Vec::as_slice));
         } else {
             trackers.results(content.map_or(&[], Vec::as_slice));
             trackers.typed(&line);
@@ -182,6 +187,7 @@ fn shown(
     }));
     linked.extend(trackers.places);
     linked.extend(trackers.owners);
+    linked.extend(trackers.issues);
     linked
 }
 
@@ -189,34 +195,27 @@ fn shown(
 #[derive(Default)]
 struct Trackers {
     places: Vec<Shown>,
-    /// The issues whose address the owner typed.
+    /// The issues whose address the owner typed, and those a tracker gave the address of.
     owners: Vec<Shown>,
+    issues: Vec<Shown>,
     /// The calls of a tracker's own tools.
     asked: HashSet<String>,
-    /// The addresses the session wrote so far: its own comment comes back from the tracker.
-    wrote: HashSet<String>,
-    /// The session has said something: its first message may be another session's.
-    begun: bool,
 }
 
 impl Trackers {
-    /// Read a row of the session; `any`: it may have an address.
-    fn calls(&mut self, content: &[Value], any: bool) {
-        self.begun = true;
+    fn calls(&mut self, content: &[Value]) {
         for c in content {
             let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
-            let server = of("name")
-                .strip_prefix("mcp__")
-                .and_then(|n| n.split_once("__"));
-            if of("type") == "tool_use" && server.is_some_and(|(s, _)| TRACKER_SERVERS.contains(&s))
-            {
-                self.asked.insert(of("id").to_owned());
-            }
-            if any {
-                strings(c, &mut |s| {
-                    let pages = looks::tracker_pages(s).into_iter();
-                    self.wrote.extend(pages.map(|p| p.whole));
+            let name = of("name").strip_prefix("mcp__");
+            // All before the last part is the server: `linear__evil` is not `linear`.
+            let own = name
+                .and_then(|n| n.rsplit_once("__"))
+                .is_some_and(|(s, tool)| {
+                    let tool = tool.to_lowercase();
+                    TRACKER_SERVERS.contains(&s) && ISSUE_TOOLS.iter().any(|t| tool.contains(t))
                 });
+            if of("type") == "tool_use" && own {
+                self.asked.insert(of("id").to_owned());
             }
         }
     }
@@ -228,85 +227,83 @@ impl Trackers {
             if of("type") != "tool_result" || failed || !self.asked.contains(of("tool_use_id")) {
                 continue;
             }
-            let (mut own, mut all) = (Vec::new(), Vec::new());
-            strings(
-                c.get("content").unwrap_or(&Value::Null),
-                &mut |s| match serde_json::from_str::<Value>(s) {
-                    Ok(v) => {
-                        own_pages(&v, &mut own);
-                        strings(&v, &mut |s| all.extend(looks::tracker_pages(s)));
-                    }
-                    Err(_) => all.extend(looks::tracker_pages(s)),
-                },
-            );
-            // What its texts link to only where it has no address of its own.
-            let (pages, from) = match own.is_empty() {
-                true => (all, looks::TRACKER_TEXT),
-                false => (own, looks::TRACKER),
-            };
-            for p in pages {
-                if from == looks::TRACKER || !self.wrote.contains(&p.whole) {
-                    self.place(p.key, p.base, from);
+            let mut own = Vec::new();
+            strings(c.get("content").unwrap_or(&Value::Null), &mut |s| {
+                if let Ok(v) = serde_json::from_str::<Value>(s) {
+                    own_pages(&v, false, &mut own);
                 }
+            });
+            for (p, comment) in own {
+                if !comment {
+                    self.issues.push(issue(&p, looks::TRACKER_ISSUE));
+                }
+                self.place(p);
             }
+            newest(&mut self.issues, MAX_ISSUES);
         }
     }
 
     fn typed(&mut self, row: &str) {
-        let typed = crate::fleet::agent::grounds::typed(row).filter(|_| self.begun);
+        let typed = crate::fleet::agent::grounds::typed(row);
         for line in typed.iter().flat_map(|t| t.lines()) {
             // Quoted: the session's words.
             let quoted = line.trim_start().starts_with('>') || line.starts_with("You asked: \"");
             for p in looks::tracker_pages(line).into_iter().filter(|_| !quoted) {
-                self.place(p.key.clone(), p.base.clone(), looks::TRACKER);
-                self.owners.push(Shown {
-                    label: p.key,
-                    target: format!("{}{}", p.base, p.id),
-                    from: looks::TRACKER_OWNER.into(),
-                    ..Shown::default()
-                });
+                self.owners.push(issue(&p, looks::TRACKER_OWNER));
+                self.place(p);
             }
         }
-        newest(&mut self.owners, MAX_TYPED);
+        newest(&mut self.owners, MAX_ISSUES);
     }
 
-    fn place(&mut self, key: String, base: String, from: &str) {
-        let of_key = (self.places.iter()).filter(|s| s.label == key && s.from == from);
-        let known = of_key.clone().any(|s| s.target.eq_ignore_ascii_case(&base));
+    fn place(&mut self, p: looks::TrackerPage) {
+        let of_key = self.places.iter().filter(|s| s.label == p.key);
+        let known = (of_key.clone()).any(|s| s.target.eq_ignore_ascii_case(&p.base));
         // A second place of a key always counts: with only one kept it would look certain.
         let room = self.places.len() < MAX_TRACKERS || of_key.clone().next().is_some();
         if !known && room && of_key.count() < MAX_PLACES {
             self.places.push(Shown {
-                label: key,
-                target: base,
-                from: from.into(),
+                label: p.key,
+                target: p.base,
+                from: looks::TRACKER.into(),
                 ..Shown::default()
             });
         }
     }
 }
 
-/// The pages that a tracker's answer `v` has as an issue's or a comment's own address: a field that is
-/// only that, beside the issue's id, or that leads to a comment. What its texts and attachments link to
-/// is anyone's.
-fn own_pages(v: &Value, out: &mut Vec<looks::TrackerPage>) {
+fn issue(p: &looks::TrackerPage, from: &str) -> Shown {
+    Shown {
+        label: p.key.clone(),
+        target: format!("{}{}", p.base, p.id),
+        from: from.into(),
+        ..Shown::default()
+    }
+}
+
+/// The pages that a tracker's answer `v` has as an issue's own address, or a comment's (`true`): in
+/// the field for it, which has nothing else, and only where issues and `comments` stand. All else in it
+/// may be anyone's.
+fn own_pages(v: &Value, comments: bool, out: &mut Vec<(looks::TrackerPage, bool)>) {
     match v {
-        Value::Array(a) => a.iter().for_each(|v| own_pages(v, out)),
+        Value::Array(a) => a.iter().for_each(|v| own_pages(v, comments, out)),
         Value::Object(o) => {
+            let text = |k: &&str| o.get(*k).and_then(Value::as_str);
             let ids = ["identifier", "id", "key"];
-            let ids: Vec<&str> = ids.iter().filter_map(|k| o.get(*k)?.as_str()).collect();
-            for s in o.values().filter_map(Value::as_str) {
+            for s in ["url", "webUrl"].iter().filter_map(text) {
                 let page = looks::tracker_pages(s).pop();
                 let page = page.filter(|p| p.whole == s.trim().to_lowercase());
-                let own = |p: &looks::TrackerPage| {
-                    ids.iter().any(|id| id.eq_ignore_ascii_case(&p.id))
-                        || ["#comment-", "?focusedcommentid="]
-                            .iter()
-                            .any(|c| p.whole.contains(c))
+                let own = |p: &looks::TrackerPage| match comments {
+                    true => p.whole.contains("#comment-"),
+                    false => (ids.iter().filter_map(text)).any(|id| id.eq_ignore_ascii_case(&p.id)),
                 };
-                out.extend(page.filter(own));
+                out.extend(page.filter(own).map(|p| (p, comments)));
             }
-            o.values().for_each(|v| own_pages(v, out));
+            for k in HOLDERS {
+                if let Some(v) = o.get(*k) {
+                    own_pages(v, comments || *k == COMMENTS, out);
+                }
+            }
         }
         _ => {}
     }
@@ -797,7 +794,7 @@ mod tests {
     fn only_a_trackers_own_tool_says_where_it_is() {
         let issue = json!({"entities": [{"id": "ABC-1", "url": page("shop", "ABC-1")}]});
         let issue = issue.to_string();
-        let is = |ws: &str| vec![(ws.to_owned(), "tracker".to_owned())];
+        let is = |ws: &str| ["tracker", "tracker_issue"].map(|f| (ws.to_owned(), f.to_owned()));
         for tool in [
             "mcp__linear__get_issue",
             "mcp__linear-server__get_issue",
@@ -822,9 +819,14 @@ mod tests {
             "Task",
             "linear",
             "mcp__linear",
-            "mcp__notlinear__get",
-            "mcp__linear_docs__get",
-            "mcp__web__linear__get",
+            "mcp__notlinear__get_issue",
+            "mcp__linear__evil__get_issue",
+            "mcp__linear__evil_get__issue",
+            "mcp__linear___get_issue",
+            "mcp__Linear__get_issue",
+            "mcp__linear__",
+            "mcp__linear_docs__get_issue",
+            "mcp__web__linear__get_issue",
             "mcp__github__linear",
             "mcp__plugin_github_github__issue_read",
         ] {
@@ -836,66 +838,92 @@ mod tests {
         }
         // Nobody knows whose result it is, or it is an error.
         assert_eq!(
-            trusted(vec![calls("a", "mcp__linear__get"), gave("b", &issue)]),
+            trusted(vec![
+                calls("a", "mcp__linear__get_issue"),
+                gave("b", &issue)
+            ]),
             []
         );
         let mut failed: Value = serde_json::from_str(&gave("a", &issue)).unwrap();
         failed["message"]["content"][0]["is_error"] = json!(true);
         assert_eq!(
-            trusted(vec![calls("a", "mcp__linear__get"), failed.to_string()]),
+            trusted(vec![
+                calls("a", "mcp__linear__get_issue"),
+                failed.to_string()
+            ]),
             []
         );
     }
 
-    /// A stranger's words in an issue don't say where it is; the issue's and a comment's own address do.
+    /// Only an issue's own `url` and a comment's say where it is. What else a result has may be
+    /// anyone's words, also where it is nothing but an address.
     #[test]
-    fn an_issues_own_address_counts_and_what_its_text_links_to_does_not() {
-        let of = |v: Value| {
-            trusted(vec![
-                calls("a", "mcp__linear__get"),
-                gave("a", &v.to_string()),
-            ])
+    fn only_an_issues_or_a_comments_own_address_counts() {
+        let of = |v: &str| trusted(vec![calls("a", "mcp__linear__get_issue"), gave("a", v)]);
+        let is = |from: &[&str]| {
+            let of = |f: &&str| ("shop".to_owned(), (*f).to_owned());
+            from.iter().map(of).collect::<Vec<_>>()
         };
-        let is = |ws: &str| vec![(ws.to_owned(), "tracker".to_owned())];
-        let says = format!("As in {}", page("acme", "ABC-9"));
-        assert_eq!(
-            of(
-                json!({"id": "u-1", "identifier": "abc-1", "url": page("shop", "ABC-1"),
-                      "description": says, "comments": [{"body": says}],
-                      "attachments": [{"id": "x", "url": page("acme", "ABC-9")}]})
-            ),
-            is("shop")
-        );
-        let comment = format!("{}#comment-1a2b", page("shop", "ABC-1"));
-        assert_eq!(
-            of(json!([{"id": "u-2", "body": says, "url": comment}])),
-            is("shop")
-        );
-        let jira = json!({"key": "ABC-1", "webUrl": "https://shop.atlassian.net/browse/ABC-1"});
-        assert_eq!(of(jira).len(), 1);
-        // Without one its texts are all there is, and told as that.
-        let text = vec![("acme".to_owned(), "tracker_text".to_owned())];
+        let own = page("shop", "ABC-1");
+        let other = page("acme", "ABC-9");
+        let comment = format!("{own}#comment-1a2b");
+        let issue = |id: &str| json!({"id": "u-1", "identifier": id, "url": own});
+        let jira = "https://shop.atlassian.net/browse/ABC-1";
+        // The very issue's, too.
         for v in [
-            json!({"identifier": "ABC-1", "description": says}),
-            json!({"identifier": "ABC-1", "url": page("acme", "ABC-9")}),
-            json!([{"body": page("acme", "ABC-9")}]),
-            json!(says),
+            issue("abc-1"),
+            json!({"issues": [issue("ABC-1")]}),
+            json!({"entities": [{"id": "ABC-1", "url": own}]}),
+            json!([{"key": "ABC-1", "webUrl": own}]),
+            json!({"identifier": "ABC-1", "url": own, "title": other, "description": other,
+                   "body": other, "branch": other, "comments": [{"body": other, "url": other}],
+                   "attachments": [{"id": "ABC-9", "identifier": "ABC-9", "title": other, "url": other}],
+                   "parent": {"identifier": "ABC-9", "url": other}}),
         ] {
-            assert_eq!(of(v.clone()), text, "{v}");
+            assert_eq!(of(&v.to_string()), is(&["tracker", "tracker_issue"]), "{v}");
         }
-        // But not what the session wrote there itself.
-        let body = json!({"body": says});
-        let wrote = json!([{"type": "tool_use", "id": "a", "name": "mcp__linear__save_comment",
-                            "input": body}]);
-        let rows = vec![
-            row("2026-01-01T10:00:00Z", wrote),
-            gave("a", &body.to_string()),
-        ];
-        assert_eq!(trusted(rows), []);
+        let v = json!({"key": "ABC-1", "webUrl": jira}).to_string();
+        assert_eq!(of(&v).len(), 2);
+        // A comment's says where the others are.
+        for v in [
+            json!({"comments": [{"id": "u-2", "body": other, "url": comment}]}),
+            json!({"identifier": "ABC-1", "comments": {"nodes": [{"url": comment}]}}),
+        ] {
+            assert_eq!(of(&v.to_string()), is(&["tracker"]), "{v}");
+        }
+        for v in [
+            json!({"identifier": "ABC-9", "description": other}),
+            json!({"identifier": "ABC-9", "title": other}),
+            json!({"identifier": "ABC-9", "body": other}),
+            json!({"identifier": "ABC-9", "externalUrl": other}),
+            json!({"comments": [{"body": other}]}),
+            json!({"comments": [{"id": "ABC-9", "url": other}]}),
+            json!([{"id": "u-2", "url": comment}]),
+            json!({"attachments": [{"id": "ABC-9", "url": other}]}),
+            json!({"attachments": [{"comments": [{"url": comment}]}]}),
+            // Another issue's, or not only an address.
+            json!({"identifier": "ABC-1", "url": other}),
+            json!({"identifier": "ABC-9", "url": format!("See {other}")}),
+            json!({"identifier": "ABC-9", "url": format!("{other} now")}),
+            json!({"identifier": "ABC-9", "url": format!("{other},{own}")}),
+            // An issue in a text.
+            json!({"identifier": "ABC-9", "description": issue("ABC-1").to_string()}),
+            json!(issue("ABC-1").to_string()),
+            json!(other),
+        ] {
+            assert_eq!(of(&v.to_string()), [], "{v}");
+        }
+        assert_eq!(of(&format!("ABC-9: {other}")), []);
+        // A file or a document in the tracker is anyone's, whatever it looks like.
+        for tool in ["ReadFile", "get_attachment", "get_document", "fetch"] {
+            let tool = format!("mcp__linear__{tool}");
+            let rows = vec![calls("a", &tool), gave("a", &issue("ABC-1").to_string())];
+            assert_eq!(trusted(rows), [], "{tool}");
+        }
     }
 
-    /// What the owner typed counts, with the very address; what others wrote as if they did, or what
-    /// they only quote, doesn't.
+    /// What the owner typed counts, with the very address, in the first message too; what others wrote
+    /// as if they did, or what they only quote, doesn't.
     #[test]
     fn what_the_owner_typed_says_where_a_tracker_is() {
         let hi = || says("2026-01-01T10:00:00Z", "Hi");
@@ -903,6 +931,7 @@ mod tests {
         let mine = [("mine", "tracker"), ("mine", "tracker_owner")];
         let mine = mine.map(|(a, b)| (a.to_owned(), b.to_owned()));
         assert_eq!(trusted(vec![hi(), typed(&text).to_string()]), mine);
+        assert_eq!(trusted(vec![typed(&text).to_string(), hi()]), mine);
         let got = shown(None, [hi(), typed(&text).to_string()].into_iter(), |_| true);
         let whole = got.iter().find(|s| s.from == "tracker_owner").unwrap();
         assert_eq!(whole.target, "https://linear.app/mine/issue/ABC-1");
@@ -910,8 +939,6 @@ mod tests {
             "type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"},
             "prompt": text}});
         assert_eq!(trusted(vec![hi(), queued.to_string()]), mine);
-        // The first message may be another session's.
-        assert_eq!(trusted(vec![typed(&text).to_string(), hi()]), []);
         let with = |k: &str, v: Value| {
             let mut row = typed(&text);
             row[k] = v;
@@ -929,6 +956,57 @@ mod tests {
             says("2026-01-01T10:00:00Z", &text),
         ] {
             assert_eq!(trusted(vec![hi(), row.clone()]), [], "{row}");
+        }
+    }
+
+    /// The session's right address stays, whatever a stranger wrote in the tracker or the owner
+    /// typed or pasted of an old one.
+    #[test]
+    fn a_sessions_own_address_outlives_what_others_say() {
+        let (right, old) = (page("shop", "ABC-1"), page("old", "ABC-1"));
+        let gives = || {
+            says(
+                "2026-01-01T10:00:00Z",
+                &format!("Is [the form]({right}) fine?"),
+            )
+        };
+        let of = |more: Vec<String>| {
+            let rows = std::iter::once(gives()).chain(more);
+            let all = shown(None, rows, |_| true);
+            let mut got = Vec::new();
+            looks::trackers("ABC-1", &all, None, &mut got);
+            looks::both_workspaces(&mut got, &all);
+            got.into_iter()
+                .map(|l| (l.target, l.maybe))
+                .collect::<Vec<_>>()
+        };
+        let alone = vec![(right.clone(), false)];
+        let says_old = format!("Moved to {old}");
+        for v in [
+            json!({"attachments": [{"id": "ABC-1", "url": old}]}),
+            json!({"attachments": [{"url": format!("{old}#comment-1")}]}),
+            json!({"comments": [{"body": old}, {"body": says_old}]}),
+            json!({"identifier": "ABC-1", "description": old}),
+            json!({"identifier": "ABC-1", "description": says_old}),
+            json!({"identifier": "ABC-1", "title": old}),
+        ] {
+            let rows = vec![
+                calls("a", "mcp__linear__get_issue"),
+                gave("a", &v.to_string()),
+            ];
+            assert_eq!(of(rows), alone, "{v}");
+        }
+        let short = "https://linear.app/old/issue/ABC-1".to_owned();
+        for text in [
+            format!("Not {old}, that is the old one"),
+            format!("It says:\n12:01 GET {old} 200\n12:02 done"),
+        ] {
+            let got = of(vec![typed(&text).to_string()]);
+            assert_eq!(
+                got,
+                [(right.clone(), true), (short.clone(), true)],
+                "{text}"
+            );
         }
     }
 
