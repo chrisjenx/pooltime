@@ -1894,6 +1894,12 @@ async fn judge<'a>(
         shown: !examples.is_empty(),
         own_words: examples.iter().any(|e| e.owner != AGREED_GUESS),
     };
+    // A new look at the same question keeps what was marked: the agent sees whether it is the same.
+    let sid = job.sid().to_owned();
+    let open = db(a, move |st| st.open_items_for_session(&sid)).await;
+    let open = open.unwrap_or_default().into_iter();
+    let marks = open.filter_map(|i| a.with_text(i).brief?.todo_read);
+    let marks = marks.collect();
     let timeout = a.cfg.judge_timeout;
     let command = Command::Judge {
         session_id: job.sid().to_string(),
@@ -1906,6 +1912,7 @@ async fn judge<'a>(
         earlier,
         // Fetched text is kept nowhere: not even fetched where a profile keeps none.
         named: job.policy.store_text,
+        marks,
     };
     // Checked and counted in one step, so jobs running side by side cannot both take the last
     // run.
@@ -5385,6 +5392,39 @@ mod tests {
         assert_eq!(is.len(), 1);
         let figures = a(&state).store().figures("default", "o/shop", 0).unwrap();
         (was, is.remove(0), figures)
+    }
+
+    /// A new look is told what the last one marked.
+    #[tokio::test]
+    async fn a_second_look_is_told_what_was_marked() {
+        use crate::fleet::proto::{TodoRead, TodoStep};
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Shadow, Care::Normal);
+        let s = blocked("s1", "default", "o/shop", "Which region?");
+        let can = [ALL, &[capability::JUDGE_FACTS]].concat();
+        report(&state, "m1", &can, vec![profile("default", true)], vec![s]);
+        let read = TodoRead {
+            asks: "a1".into(),
+            ..TodoRead::default()
+        };
+        let mut v = verdict(Verdict::Hold, Confidence::Medium, None);
+        v.brief.job = Some(true);
+        v.brief.todo = vec![TodoStep {
+            text: "Press Save".into(),
+            ..TodoStep::default()
+        }];
+        v.brief.todo_read = Some(read.clone());
+        let f = fake(&state, "m1", answers(REGION, judged(v)));
+        for _ in 0..2 {
+            run(&mut Supervisor::new(a(&state).clone()), &state).await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let told = f.judges().into_iter().map(|c| match c {
+            Command::Judge { marks, .. } => marks,
+            _ => unreachable!(),
+        });
+        assert_eq!(told.collect::<Vec<_>>(), [vec![], vec![read]]);
     }
 
     /// Held before facts were written, for want of a picture; `suggests` "Region B" on `basis`.

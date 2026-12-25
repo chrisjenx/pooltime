@@ -1879,6 +1879,10 @@ pub struct ItemBrief {
     /// Every other place that may have steps, whether it does or not. Set by the agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<TodoAlso>,
+    /// What those were read from, for the next look at the same question. Set by the agent, and only
+    /// for an agent: views leave it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_read: Option<TodoRead>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -1958,6 +1962,9 @@ pub struct TodoLine {
     /// item they are in.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub over: bool,
+    /// It is right after the last step of the passage, whatever it says: shown wherever that step is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after: bool,
     /// It goes on in the paragraph of the line before.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub joined: bool,
@@ -1980,6 +1987,36 @@ pub struct TodoAlso {
     /// What of it the judge didn't have ([`TodoAlso::UNREAD`] and those after it).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub why: Vec<String>,
+    /// Nothing the question says points there: another message of the session, or what only those name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub other: bool,
+    /// How many places it stands for, where it only counts them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+/// What steps were read from, and which lines were marked: hashes and places, no text. While the
+/// message that asks and its sources are the same, the next look keeps those marks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoRead {
+    /// Of what asks.
+    pub asks: String,
+    /// Of each source that what asks names, or that has a mark, by its title.
+    pub sources: BTreeMap<String, String>,
+    pub marks: Vec<TodoMark>,
+}
+
+/// Lines that were marked as one step.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoMark {
+    /// Of the text they are in.
+    pub text: String,
+    pub line: u32,
+    pub lines: u32,
+    /// Of what they say: another version may tell the lines apart otherwise.
+    pub says: String,
 }
 
 impl TodoAlso {
@@ -2168,9 +2205,10 @@ impl ItemBrief {
         *self == ItemBrief::default()
     }
 
-    /// Whether the steps it has not may stand somewhere: then to ask for them is no suggestion.
+    /// Whether the question points to where the steps it has not may stand: then to ask for them is no
+    /// suggestion.
     pub fn steps_elsewhere(&self) -> bool {
-        !self.also.is_empty() || !self.passages.is_empty()
+        self.also.iter().any(|a| !a.other) || !self.passages.is_empty()
     }
 
     /// Whether the judge wrote none of it (it may still have the session's own questions as
@@ -2347,6 +2385,7 @@ impl ItemBrief {
             ..a
         });
         let also = also.collect();
+        let todo_read = self.todo_read.filter(|_| job == Some(true));
         let kind = guess::barred_kind(of.ask_type, of.stall)
             .or_else(|| (!of.reversible).then_some("this can't be undone."))
             .map(str::to_owned);
@@ -2490,6 +2529,7 @@ impl ItemBrief {
             job: job.filter(|j| *j),
             passages,
             also,
+            todo_read,
             todo,
             irreversible: false,
         };
@@ -3693,6 +3733,10 @@ pub enum Command {
         /// text is kept nowhere.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         named: bool,
+        /// What earlier looks at what the session still has open marked, for the same question to
+        /// keep it (a newer server; an older agent marks anew).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        marks: Vec<TodoRead>,
     },
     /// Whether what the assistant would have said matches what the owner said.
     Compare {
@@ -4155,6 +4199,7 @@ mod tests {
                 ..TodoPassage::default()
             }],
             also: vec![TodoAlso::default(); 30],
+            todo_read: Some(TodoRead::default()),
             ..ItemBrief::default()
         };
         let t = b.clone().tidy(&held(&[], &[])).unwrap();
@@ -4165,6 +4210,7 @@ mod tests {
         assert_eq!(steps, [Some(0), None, Some(1), Some(2), None]);
         assert_eq!((lines.len(), lines[0].text.as_str()), (60, "line 1"));
         assert_eq!(t.also.len(), ItemBrief::ALSO);
+        assert_eq!(t.todo_read, b.todo_read);
         // No job: nothing of it.
         let b = ItemBrief {
             job: Some(false),
@@ -4172,7 +4218,7 @@ mod tests {
             ..b
         };
         let t = b.tidy(&held(&[], &[])).unwrap();
-        assert!(t.todo.is_empty() && !t.steps_elsewhere());
+        assert!(t.todo.is_empty() && !t.steps_elsewhere() && t.todo_read.is_none());
     }
 
     #[test]
@@ -5005,6 +5051,7 @@ mod tests {
             examples: Vec::new(),
             earlier: None,
             named: false,
+            marks: Vec::new(),
         };
         let v = serde_json::to_value(&j).unwrap();
         assert!(!v.to_string().contains("examples"), "{v}");
@@ -5144,6 +5191,7 @@ mod tests {
             }],
             earlier: None,
             named: false,
+            marks: Vec::new(),
         };
         let c = Command::Compare {
             session_id: "s1".into(),

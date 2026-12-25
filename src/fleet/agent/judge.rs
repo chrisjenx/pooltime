@@ -20,7 +20,9 @@ use crate::fleet::claude::named::{self, Named};
 use crate::fleet::claude::passage::{self, Said, When};
 use crate::fleet::claude::peek::{MAX_SAID, MAX_TEXT};
 use crate::fleet::claude::{ClaudeCli, CLI_TIMEOUT};
-use crate::fleet::proto::{CompareVerdict, JudgeExample, JudgeVerdict, StallKind, TodoAlso};
+use crate::fleet::proto::{
+    CompareVerdict, JudgeExample, JudgeVerdict, StallKind, TodoAlso, TodoRead,
+};
 use crate::fleet::server::assistant::stall::{asking_message, buried_questions};
 
 /// Name of the work folder (last path component), which the pool reports as the project.
@@ -332,6 +334,8 @@ pub struct JudgeInput {
     /// The issues and documents it names, as read, and what else is named.
     pub named: Vec<Named>,
     pub also: Vec<TodoAlso>,
+    /// What earlier looks at what it still has open marked.
+    pub marks: Vec<TodoRead>,
 }
 
 impl Default for JudgeInput {
@@ -356,6 +360,7 @@ impl Default for JudgeInput {
             gh: None,
             named: Vec::new(),
             also: Vec::new(),
+            marks: Vec::new(),
         }
     }
 }
@@ -390,6 +395,7 @@ impl JudgeInput {
                 when,
                 cut: cut || short,
                 dialog: false,
+                again: false,
             });
         };
         if let Some(q) = &self.question {
@@ -417,9 +423,14 @@ impl JudgeInput {
         // It says the question again.
         if let Some(n) = self.needs.as_ref().filter(|_| self.question.is_none()) {
             put(n, None, When::Asks, false);
+            if let Some(last) = out.last_mut() {
+                last.again = true;
+            }
         }
         if let (Some(first), true) = (out.first_mut(), self.question.is_some()) {
             first.dialog = true;
+            // Taken from the message that asks.
+            first.again = self.asks.is_some();
         }
         out
     }
@@ -1262,9 +1273,12 @@ pub async fn judge(
     // Only steps that stand in what it was given.
     let todo = std::mem::take(&mut verdict.brief.todo);
     let also = std::mem::take(&mut input.also);
-    let steps = passage::grounded(todo, &input.own_said(), &input.named, also);
+    let steps = passage::grounded(todo, &input.own_said(), &input.named, also, &input.marks);
+    if steps.kept {
+        verdict.brief.job = Some(true);
+    }
     (verdict.brief.todo, verdict.brief.passages) = (steps.todo, steps.passages);
-    verdict.brief.also = steps.also;
+    (verdict.brief.also, verdict.brief.todo_read) = (steps.also, steps.read);
     verdict.missing.retain(|m| m.judged());
     // A guess leaves this machine as one, so a server or view that doesn't know guesses never
     // shows it as what the assistant would say.
@@ -1384,6 +1398,7 @@ pub async fn gather(
         gh: None,
         named: Vec::new(),
         also: Vec::new(),
+        marks: Vec::new(),
     })
 }
 
@@ -2540,8 +2555,13 @@ mod tests {
             ("Again".to_owned(), None, When::Asks),
         ];
         assert_eq!(of(&input), want);
+        let before = input.clone();
         input.said[1] = ASK_STOOD_HERE.into();
         (input.asks, input.question) = (Some("Two?".into()), Some("Two?".into()));
+        // A newer message makes no other question of the one that asks.
+        let again = |i: &JudgeInput| i.own_said().iter().map(|s| s.again).collect::<Vec<_>>();
+        assert_eq!(again(&before), [false, false, false, true]);
+        assert_eq!(again(&input), [true, false, false, false]);
         let got: Vec<When> = of(&input).into_iter().map(|s| s.2).collect();
         let want = [When::Asks, When::Asks, When::Later, When::Earlier];
         assert_eq!(got, want);

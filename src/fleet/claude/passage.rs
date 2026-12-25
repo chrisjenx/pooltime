@@ -6,8 +6,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use super::named::Named;
-use crate::fleet::proto::{ItemBrief, TodoAlso, TodoLine, TodoPassage, TodoStep};
+use super::named::{is_named, names_it, Named};
+use crate::fleet::proto::{
+    ItemBrief, TodoAlso, TodoLine, TodoMark, TodoPassage, TodoRead, TodoStep,
+};
+use crate::fleet::sync::sha256_hex;
 
 /// A message of the session since the owner last wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -21,6 +24,8 @@ pub struct Said {
     pub cut: bool,
     /// It is an open dialog: its items are the answers to pick from, not steps.
     pub dialog: bool,
+    /// It only says again what another one asks: other words, or not there, at the next look.
+    pub again: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,15 +46,23 @@ pub struct Steps {
     pub todo: Vec<TodoStep>,
     pub passages: Vec<TodoPassage>,
     pub also: Vec<TodoAlso>,
+    /// For the next look at the same question; none without a mark.
+    pub read: Option<TodoRead>,
+    /// Some were marked by an earlier look.
+    pub kept: bool,
 }
 
 /// A text the judge was given.
 struct Text {
     /// Of the messages 0, else of `named` one before.
     source: usize,
+    hash: String,
     blocks: Vec<Block>,
     lines: Vec<Line>,
 }
+
+/// A step, with its text's place and its lines in that.
+type Found = (usize, Range<usize>, TodoStep);
 
 /// A line to show: a whole block, or a sentence of one.
 struct Line {
@@ -91,8 +104,22 @@ impl Text {
         }
         Text {
             source,
+            hash: hash(text),
             blocks,
             lines,
+        }
+    }
+
+    fn hash(&self) -> String {
+        self.hash.clone()
+    }
+
+    fn step(&self, says: String, named: &[Named]) -> TodoStep {
+        let of = self.source.checked_sub(1).map(|n| &named[n]);
+        TodoStep {
+            text: says,
+            from: of.map_or("message", |n| &n.title).to_owned(),
+            link: of.map(|n| n.link.clone()),
         }
     }
 
@@ -223,11 +250,14 @@ impl Text {
 /// The steps a judge quoted from `said`, what the session said, or from `named`, each found in its
 /// source, with the passages they stand in, and every other place that may have some; `also`: those
 /// that are known already. The same texts and quotes give the same lines, in the order of the texts.
+/// What an earlier look marked (`was`) stays while what asks and its sources are the same, whatever is
+/// quoted this time: only new steps are added.
 pub fn grounded(
     steps: Vec<TodoStep>,
     said: &[Said],
     named: &[Named],
-    mut also: Vec<TodoAlso>,
+    also: Vec<TodoAlso>,
+    was: &[TodoRead],
 ) -> Steps {
     let mut texts: Vec<Text> = said.iter().map(|s| Text::new(0, &s.text)).collect();
     for (n, named) in named.iter().enumerate() {
@@ -242,7 +272,7 @@ pub fn grounded(
     let mut missed: HashSet<usize> = HashSet::new();
     // Each line is meant once, by its place: the same words may stand there twice.
     let mut taken: HashSet<(usize, usize)> = HashSet::new();
-    let mut found: Vec<(usize, Range<usize>, TodoStep)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let mut last = (0, 0);
     for s in steps {
         let from = source(&s.from);
@@ -286,50 +316,80 @@ pub fn grounded(
             let lines = from..to.map_or(hit.lines.end, |l| l + 1);
             taken.extend(lines.clone().map(|l| (hit.text, l)));
             if let Some(says) = text.says(&lines).filter(|_| !hit.dropped) {
-                let of = text.source.checked_sub(1).map(|n| &named[n]);
-                let step = TodoStep {
-                    text: says,
-                    from: of.map_or("message", |n| &n.title).to_owned(),
-                    link: of.map(|n| n.link.clone()),
-                };
-                found.push((hit.text, lines, step));
+                found.push((hit.text, lines, text.step(says, named)));
             }
         }
     }
+    let sources = Sources::of(said, named);
+    let mut kept = sources.kept(&texts, named, was);
+    let keeps = !kept.is_empty();
+    for (t, l, _) in &kept {
+        for (l, over) in texts[*t].around(texts[*t].lines[l.start].block) {
+            *shown[*t].entry(l).or_default() |= over;
+        }
+    }
     found.sort_by_key(|(t, l, _)| (*t, l.start));
+    // The same words elsewhere are new only where they are quoted more often than they are marked.
+    let same = |a: &Found, b: &Found| a.0 == b.0 && a.2.text == b.2.text;
+    let new: Vec<Found> = (found.iter())
+        .filter(|f| {
+            let on = |k: &Found| k.0 == f.0 && k.1.start < f.1.end && f.1.start < k.1.end;
+            let count = |all: &[Found]| all.iter().filter(|o| same(o, f)).count();
+            !kept.iter().any(on) && count(&found) > count(&kept)
+        })
+        .cloned()
+        .collect();
+    kept.extend(new);
+    let mut found = kept;
     found.truncate(ItemBrief::STEPS);
+    found.sort_by_key(|(t, l, _)| (*t, l.start));
+    // Right after the last step of each text, whatever it says.
+    let mut after: BTreeMap<usize, usize> = BTreeMap::new();
+    for (t, l, _) in &found {
+        after.insert(*t, l.end);
+    }
+    after.retain(|t, l| *l < texts[*t].lines.len());
+    for (t, l) in &after {
+        shown[*t].entry(*l).or_insert(false);
+    }
 
-    let passages = passages(&texts, &shown, &found, said, named);
+    let passages = passages(&texts, &shown, &found, &after, said, named);
+    let read = sources.read(&texts, named, &found);
     let mut places = places(&texts, &shown, &missed, said, named);
-    places.append(&mut also);
+    places.extend(also.into_iter().map(|a| (None, a)));
     let mut out: Vec<TodoAlso> = Vec::new();
-    for a in places {
+    let mut near: Vec<Option<Near>> = Vec::new();
+    for (n, a) in places {
         let same = |o: &&mut TodoAlso| match a.link.is_some() {
             true => o.link == a.link,
             false => o.link.is_none() && o.label == a.label && o.at == a.at,
         };
-        match out.iter_mut().find(same) {
-            Some(o) => {
+        match out.iter_mut().zip(&mut near).find(|(o, _)| same(o)) {
+            Some((o, was)) => {
+                *was = was.or(n);
                 let new: Vec<String> = a.why.into_iter().filter(|w| !o.why.contains(w)).collect();
                 // It was read, whoever else names it.
                 o.why
                     .extend(new.into_iter().filter(|w| w != TodoAlso::SKIPPED));
             }
-            None => out.push(a),
+            None => {
+                out.push(a);
+                near.push(n);
+            }
         }
     }
-    if out.len() > ItemBrief::ALSO {
-        let more = out.len() + 1 - ItemBrief::ALSO;
-        out.truncate(ItemBrief::ALSO - 1);
-        out.push(TodoAlso {
-            label: format!("{more} more"),
-            ..TodoAlso::default()
-        });
-    }
+    let near = near.into_iter().zip(out);
+    let near = near.map(|(n, a)| {
+        let by_text = || sources.near(&a, &passages, said, named);
+        (n.unwrap_or_else(by_text), a)
+    });
+    let also = in_order(near.collect());
     Steps {
         todo: found.into_iter().map(|(_, _, s)| s).collect(),
         passages,
-        also: out,
+        also,
+        read,
+        kept: keeps,
     }
 }
 
@@ -338,7 +398,8 @@ pub fn grounded(
 fn passages(
     texts: &[Text],
     shown: &[BTreeMap<usize, bool>],
-    found: &[(usize, Range<usize>, TodoStep)],
+    found: &[Found],
+    after: &BTreeMap<usize, usize>,
     said: &[Said],
     named: &[Named],
 ) -> Vec<TodoPassage> {
@@ -355,7 +416,7 @@ fn passages(
             let far = near.iter().map(|n| n.abs_diff(*l)).min();
             let rank = match step(t, *l) {
                 Some(_) => 0,
-                None if *over => 1,
+                None if *over || after.get(&t) == Some(l) => 1,
                 None => 2 + far.unwrap_or(*l),
             };
             all.push((rank, t, *l));
@@ -385,6 +446,7 @@ fn passages(
                 deep: block.deep as u32,
                 step: step(t, *l),
                 over: *over,
+                after: after.get(&t) == Some(l),
                 joined: *l > 0 && text.lines[l - 1].block == text.lines[*l].block,
                 code: block.code(),
             }
@@ -413,7 +475,7 @@ fn places(
     missed: &HashSet<usize>,
     said: &[Said],
     named: &[Named],
-) -> Vec<TodoAlso> {
+) -> Vec<(Option<Near>, TodoAlso)> {
     let mut out = Vec::new();
     let its = |s: &Said, why| TodoAlso {
         label: match s.when {
@@ -423,11 +485,12 @@ fn places(
         }
         .to_owned(),
         at: s.at.filter(|_| s.when != When::Asks),
-        link: None,
         why,
+        ..TodoAlso::default()
     };
     if missed.contains(&0) {
-        out.extend(said.first().map(|_| its(&Said::default(), Vec::new())));
+        let asks = said.first().map(|_| its(&Said::default(), Vec::new()));
+        out.extend(asks.map(|a| (Some(Near::Asks), a)));
     }
     let mut others = Vec::new();
     let any = shown.iter().any(|s| !s.is_empty());
@@ -438,35 +501,199 @@ fn places(
             // Its steps may be others than those found elsewhere.
             let other = !used && any && lists(&texts[n]);
             if other || cut.is_some() {
-                out.push(its(s, cut.into_iter().collect()));
+                out.push((Some(Near::Asks), its(s, cut.into_iter().collect())));
             }
         } else if if used { s.cut } else { lists(&texts[n]) } {
-            others.push(its(s, cut.into_iter().collect()));
+            let near = if used { Near::Unread } else { Near::Earlier };
+            others.push((Some(near), its(s, cut.into_iter().collect())));
         }
     }
     // The newest are first.
     let more = others.len().saturating_sub(OTHERS);
     if more > 1 {
         others.truncate(OTHERS);
-        others.push(TodoAlso {
+        let more = TodoAlso {
             label: format!("{more} more messages"),
+            more: more as u32,
             ..TodoAlso::default()
-        });
+        };
+        others.push((Some(Near::Earlier), more));
     }
     out.append(&mut others);
     for (n, named) in named.iter().enumerate() {
         let mut mine = (texts.iter().zip(shown)).filter(|(t, _)| t.source == n + 1);
         let all = |(t, s): (&Text, &BTreeMap<usize, bool>)| s.len() == t.lines.len();
         if missed.contains(&(n + 1)) || !named.why.is_empty() || !mine.all(all) {
-            out.push(TodoAlso {
-                label: label(&named.title).to_owned(),
-                link: Some(named.link.clone()),
-                at: None,
+            let a = TodoAlso {
                 why: named.why.clone(),
-            });
+                ..place(named)
+            };
+            // The judge read steps there.
+            let near = missed.contains(&(n + 1)).then_some(Near::Unread);
+            out.push((near, a));
         }
     }
     out
+}
+
+/// How near another place is to the question, the nearest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Near {
+    /// The message that asks, or what it names.
+    Asks,
+    /// Shown in part, or named in what is shown.
+    Passage,
+    /// Not read, or not all, and nothing nearer is known.
+    Unread,
+    /// Another message with a list.
+    Earlier,
+    /// Only other messages name it: one of many.
+    Counted,
+}
+
+/// The places in the order of how near they are. Those that only other messages name are counted.
+fn in_order(mut all: Vec<(Near, TodoAlso)>) -> Vec<TodoAlso> {
+    all.sort_by_key(|(n, _)| *n);
+    let listed = all.partition_point(|(n, _)| *n < Near::Counted);
+    let counted = all.len() - listed;
+    all.truncate(listed);
+    let count = |more: usize, what: &str| TodoAlso {
+        label: format!("{more} {what}"),
+        other: true,
+        more: more as u32,
+        ..TodoAlso::default()
+    };
+    let room = ItemBrief::ALSO - usize::from(counted > 0);
+    let more = (listed > room).then(|| listed + 1 - room);
+    if more.is_some() {
+        all.truncate(room - 1);
+    }
+    let all = all.into_iter().map(|(n, a)| TodoAlso {
+        other: n >= Near::Earlier,
+        ..a
+    });
+    all.chain(more.map(|m| count(m, "more")))
+        .chain((counted > 0).then(|| count(counted, "named in its other messages")))
+        .collect()
+}
+
+fn place(named: &Named) -> TodoAlso {
+    TodoAlso {
+        label: label(&named.title).to_owned(),
+        link: Some(named.link.clone()),
+        ..TodoAlso::default()
+    }
+}
+
+/// What asks, and which of the sources it names.
+struct Sources<'a> {
+    asks: Vec<&'a Said>,
+    /// By their place in `named`.
+    named: Vec<usize>,
+}
+
+impl<'a> Sources<'a> {
+    fn of(said: &'a [Said], named: &[Named]) -> Sources<'a> {
+        let asks: Vec<&Said> = said.iter().filter(|s| s.when == When::Asks).collect();
+        let is = |n: &usize| asks.iter().any(|s| names_it(&s.text, &place(&named[*n])));
+        let named = (0..named.len()).filter(is).collect();
+        Sources { asks, named }
+    }
+
+    /// How near `a` is, by which text names it.
+    fn near(&self, a: &TodoAlso, passages: &[TodoPassage], said: &[Said], named: &[Named]) -> Near {
+        if !is_named(&a.label) {
+            return Near::Earlier;
+        }
+        let shown = |title: &str| passages.iter().any(|p| p.link.is_some() && p.from == title);
+        let own = |n: &Named| n.link == *a.link.as_deref().unwrap_or_default();
+        let on = |p: &TodoPassage| p.lines.iter().any(|l| names_it(&l.text, a));
+        // Of those that name it, whether one is near itself.
+        let by = named.iter().enumerate();
+        let by = by.filter(|(_, n)| names_it(&n.text(), a));
+        let mut by = by.map(|(at, n)| self.named.contains(&at) || shown(&n.title));
+        if self.asks.iter().any(|s| names_it(&s.text, a)) {
+            Near::Asks
+        } else if named.iter().any(|n| own(n) && shown(&n.title)) || passages.iter().any(on) {
+            Near::Passage
+        } else if said.iter().any(|s| names_it(&s.text, a)) {
+            Near::Counted
+        } else {
+            // Nothing is known of one that no text here names.
+            match by.next().is_none_or(|near| near || by.any(|near| near)) {
+                true => Near::Unread,
+                false => Near::Counted,
+            }
+        }
+    }
+
+    fn hash(&self) -> String {
+        let asks = self.asks.iter().filter(|s| !s.again);
+        let asks: Vec<_> = asks.map(|s| (&s.text, s.dialog)).collect();
+        hash(&format!("{asks:?}"))
+    }
+
+    /// The steps that an earlier look marked, where nothing it read is another by now.
+    fn kept(&self, texts: &[Text], named: &[Named], was: &[TodoRead]) -> Vec<Found> {
+        let asks = self.hash();
+        let now = |title: &str| Some(hash_of(named.iter().find(|n| n.title == title)?));
+        let same = |r: &&TodoRead| {
+            let known = |n: &usize| r.sources.contains_key(&named[*n].title);
+            r.asks == asks
+                && self.named.iter().all(known)
+                && r.sources.iter().all(|(t, h)| now(t).as_ref() == Some(h))
+        };
+        let Some(was) = was.iter().find(same) else {
+            return Vec::new();
+        };
+        let hashes: Vec<String> = texts.iter().map(Text::hash).collect();
+        let mut out: Vec<Found> = Vec::new();
+        for m in &was.marks {
+            let lines = m.line as usize..m.line.saturating_add(m.lines) as usize;
+            // The same message may be there twice.
+            let new = |t: &usize| !out.iter().any(|f| f.0 == *t && f.1.start == lines.start);
+            let mut all = (0..texts.len()).filter(|t| hashes[*t] == m.text);
+            let Some(t) = all.find(new) else { continue };
+            if lines.is_empty() || lines.end > texts[t].lines.len() {
+                continue;
+            }
+            let says = texts[t].says(&lines).filter(|s| hash(s) == m.says);
+            out.extend(says.map(|s| (t, lines, texts[t].step(s, named))));
+        }
+        out
+    }
+
+    /// What the next look is to know of this one.
+    fn read(&self, texts: &[Text], named: &[Named], found: &[Found]) -> Option<TodoRead> {
+        let used = found
+            .iter()
+            .filter_map(|f| texts[f.0].source.checked_sub(1));
+        let sources = self.named.iter().copied().chain(used);
+        let mark = |(t, l, s): &Found| TodoMark {
+            text: texts[*t].hash(),
+            line: l.start as u32,
+            lines: l.len() as u32,
+            says: hash(&s.text),
+        };
+        (!found.is_empty()).then(|| TodoRead {
+            asks: self.hash(),
+            sources: sources
+                .map(|n| (named[n].title.clone(), hash_of(&named[n])))
+                .collect(),
+            marks: found.iter().map(mark).collect(),
+        })
+    }
+}
+
+/// Enough of a hash to tell texts apart.
+fn hash(text: &str) -> String {
+    let mut all = sha256_hex(text.as_bytes());
+    all.truncate(16);
+    all
+}
+
+fn hash_of(named: &Named) -> String {
+    hash(&format!("{:?}", named.texts))
 }
 
 /// `#163` of `issue #163`.
