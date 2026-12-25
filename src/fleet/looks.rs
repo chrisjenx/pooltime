@@ -135,45 +135,52 @@ pub fn in_checkout(path: &str) -> Option<String> {
     (!rel.is_empty()).then(|| format!("{root}/{rel}"))
 }
 
-/// Put each file of `looks` where the session's agent `found` it. A path in the session's words is
-/// from the folder it works in, which may be a worktree of `cwd`: only its agent knows that, and
-/// looked whether the file is there.
-pub fn as_found(looks: &mut [Look], found: &[Look], cwd: &str) {
+/// Whether `found` may be the file `rel` of the session's repository `repo`, whose folder is `cwd`
+/// (with its `/`): in a folder of that, such as a worktree, or on GitHub. The same path in another
+/// repository is another file.
+fn is_ours(found: &str, rel: &str, cwd: &str, repo: &str) -> bool {
+    let within = match found.strip_prefix("https://github.com/") {
+        Some(rest) => {
+            let of = rest.split('/').take(2).collect::<Vec<_>>().join("/");
+            !repo.is_empty() && of.eq_ignore_ascii_case(repo)
+        }
+        None => found.starts_with(cwd),
+    };
+    within && found.ends_with(&format!("/{rel}"))
+}
+
+/// Make one of the files of `looks`, in the session's words, and those its agent `found` in the same
+/// words. A path there is from the folder it works in, which may be a worktree of `cwd`: only its
+/// agent knows that, and looked whether the file is there. One that the words give whole is itself.
+pub fn as_found(looks: &mut [Look], found: &mut Vec<Look>, cwd: &str, repo: &str) {
     let cwd = format!("{}/", from_home(cwd, cwd).trim_end_matches('/'));
+    let given: Vec<String> = looks.iter().map(|l| l.target.clone()).collect();
     for l in looks {
         let Some(rel) = l.target.strip_prefix(&cwd) else {
             continue;
         };
+        let same = |f: &Look| !given.contains(&f.target) && is_ours(&f.target, rel, &cwd, repo);
         if found.iter().any(|f| f.target == l.target) {
+            found.retain(|f| f.wont.as_deref() != Some("gone") || !same(f));
             continue;
         }
-        let rel = format!("/{rel}");
         // Gone in another folder that it went into says nothing of this one.
-        let is = |f: &&Look| {
-            let fine = f.wont.as_deref() != Some("gone")
-                || in_checkout(&f.target).as_ref() == Some(&l.target);
-            fine && f.target.ends_with(&rel)
+        let fine = |f: &&Look| {
+            same(f)
+                && (f.wont.as_deref() != Some("gone")
+                    || in_checkout(&f.target).as_ref() == Some(&l.target))
         };
-        let named = found.iter().filter(is).find(|f| f.label == l.label);
-        if let Some(f) = named.or_else(|| found.iter().find(is)) {
-            *l = Look {
-                label: std::mem::take(&mut l.label),
-                ..f.clone()
-            };
+        let named = found.iter().filter(fine).find(|f| f.label == l.label);
+        match named.or_else(|| found.iter().find(fine)).cloned() {
+            Some(f) => {
+                *l = Look {
+                    label: std::mem::take(&mut l.label),
+                    ..f
+                };
+            }
+            None => found.retain(|f| f.wont.as_deref() != Some("gone") || !same(f)),
         }
     }
-}
-
-/// Take from `found` the files that are gone where `looks` have them in the session's folder `cwd`.
-pub fn not_gone(found: &mut Vec<Look>, looks: &[Look], cwd: &str) {
-    let cwd = format!("{}/", from_home(cwd, cwd).trim_end_matches('/'));
-    found.retain(|f| {
-        let of = |l: &Look| {
-            let rel = l.target.strip_prefix(&cwd);
-            l.target != f.target && rel.is_some_and(|r| f.target.ends_with(&format!("/{r}")))
-        };
-        f.wont.as_deref() != Some("gone") || !looks.iter().any(of)
-    });
 }
 
 /// Each target of `looks` once.
