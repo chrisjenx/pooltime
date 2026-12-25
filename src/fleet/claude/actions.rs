@@ -1313,6 +1313,34 @@ esac
         assert!(respawned.exists(), "the restart was cut short");
     }
 
+    /// However a session ended, a reply is its next prompt and starts it again.
+    #[tokio::test]
+    async fn a_reply_wakes_a_session_however_it_ended() {
+        let fake = Fake::new();
+        let cli = fake.cli();
+        // Its own id: restarts are marked for the whole process.
+        let sid = "e32fa35d-5151-2222-3333-444444444444";
+        let job = fake.dir.path().join("cfg/jobs/e32fa35d");
+        std::fs::create_dir_all(&job).unwrap();
+        for state in ["done", "failed", "stopped", "blocked", "working"] {
+            let was = fake.calls().len();
+            let json = format!(r#"{{"sessionId":"{sid}","state":"{state}"}}"#);
+            std::fs::write(job.join("state.json"), json).unwrap();
+            cli.reply_session(sid, "carry on").await.unwrap();
+            let now = std::fs::read_to_string(job.join("state.json")).unwrap();
+            let now: serde_json::Value = serde_json::from_str(&now).unwrap();
+            assert_eq!(now["queuedPrompt"], "carry on", "{state}");
+            // On a loaded machine the reply can answer before the restart is recorded.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let woken =
+                || (fake.calls().iter().skip(was)).any(|c| c.ends_with("|respawn e32fa35d"));
+            while !woken() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(woken(), "{state}");
+        }
+    }
+
     /// A session file with a dialog open per id, the last without a result.
     fn dialogs(ids: &[&str], done: usize) -> String {
         let row = |v: serde_json::Value| format!("{v}\n");

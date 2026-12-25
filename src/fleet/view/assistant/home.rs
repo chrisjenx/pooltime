@@ -17,7 +17,7 @@ use super::{
 use crate::config::{Care, Level};
 use crate::fleet::proto::FleetSession;
 use crate::fleet::server::assistant::repo_project;
-use crate::fleet::view::model::{age, list_order, needs_input, pad, plain, state_group, Group};
+use crate::fleet::view::model::{age, list_order, needs_input, pad, plain, work_group, Group};
 use crate::fleet::view::ui::{AMBER, GREY, LAVENDER, RED};
 
 /// A project in a profile: never one without the other.
@@ -90,6 +90,8 @@ pub(super) struct Has<'a> {
     pub row: Option<&'a ProjectRow>,
     /// Answers that came back and wait on their decision.
     pub not_sent: usize,
+    /// Words of the owner's that were queued and don't go, but for those of an open decision.
+    pub lost: usize,
     /// The sessions the owner just answered.
     pub answered: HashSet<&'a str>,
 }
@@ -109,19 +111,24 @@ pub(super) struct Tally {
 }
 
 impl Has<'_> {
-    /// How many decisions there are to make.
+    /// How much needs the owner: the decisions there are to make, and words that don't go.
     pub fn needs(&self) -> usize {
+        self.decides() + self.lost
+    }
+
+    /// How many decisions there are to make.
+    pub fn decides(&self) -> usize {
         self.decisions.len() - self.leaves - self.asked.len()
     }
 
-    /// How many things need the owner: decisions and to-dos.
+    /// How many things need the owner: [`Has::needs`] and the to-dos.
     pub fn wants(&self) -> usize {
         self.needs() + self.todos.len()
     }
 
     /// `2 decisions · 3 to do`, without what there is none of.
     fn wanted(&self, sep: &str) -> String {
-        wanted(self.needs(), self.todos.len(), sep)
+        wanted(self.decides(), self.todos.len(), sep)
     }
 
     /// How many wait for their session, not for the owner.
@@ -137,14 +144,16 @@ impl Has<'_> {
                 .decisions
                 .iter()
                 .any(|i| i.session_id == s.info.session_id && !self.asked.contains(&i.id));
-            // A flag stands whatever was answered.
-            let picks_up = !asks && s.info.needs_you.is_none() && needs_input(&s.info);
+            let id = &s.info.session_id;
+            // A flag stands whatever was answered, until it is dismissed.
+            let todo = self.todos.iter().any(|t| t.info.session_id == *id);
+            let picks_up = !asks && !todo && needs_input(&s.info);
             if picks_up && self.answered.contains(s.info.session_id.as_str()) {
                 t.unpicked += 1;
                 continue;
             }
-            match state_group(&s.info) {
-                _ if asks => t.waits += 1,
+            match work_group(&s.info) {
+                _ if asks || todo => t.waits += 1,
                 Group::NeedsInput => t.waits += 1,
                 Group::Working => t.working += 1,
                 Group::Idle => t.idle += 1,
@@ -305,14 +314,15 @@ impl App {
             .overview
             .iter()
             .flat_map(|ov| self.assistant_items(&ov.needs_you))
-            .filter(|i| self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id))
+            .filter(|i| !self.assistant.taken(i.id) && !self.assistant.is_off(i.id))
     }
 
     /// Whether nothing is needed for item `i`: the assistant would leave it. Not one with an
     /// answer of the owner's that did not go.
     pub(super) fn assistant_leaves(&self, i: &AItem) -> bool {
         let leaves = || self.assistant_brief_of(i, None, self.wall_ms()).rec;
-        !self.assistant.returned.contains_key(&i.id) && matches!(leaves(), Rec::Leave(_))
+        let back = self.assistant.returned.contains_key(&i.id) || self.assistant.note_lost(i.id);
+        !back && matches!(leaves(), Rec::Leave(_))
     }
 
     /// Everything the home screen has a line for, by profile and project.
@@ -335,7 +345,7 @@ impl App {
         }
         if let Some(ov) = &self.assistant.overview {
             for i in self.assistant_items(&ov.to_check) {
-                if self.assistant.answer_of(i.id).is_none() && !self.assistant.is_off(i.id) {
+                if !self.assistant.taken(i.id) && !self.assistant.is_off(i.id) {
                     out.entry(key(i)).or_default().to_check.push(i);
                 }
             }
@@ -362,6 +372,19 @@ impl App {
             if let Some(h) = out.get_mut(&key(&a.item)) {
                 h.answered.insert(a.item.session_id.as_str());
                 h.asking += usize::from(a.words.reply.asking().is_some());
+            }
+        }
+        for n in self.assistant.notes.iter().filter(|n| n.lost) {
+            let i = &n.item;
+            if self.assistant_visible(&i.session_id, &i.profile) {
+                let h = out.entry(key(i)).or_default();
+                h.not_sent += 1;
+                h.lost += usize::from(!h.decisions.iter().any(|d| d.id == i.id));
+            }
+        }
+        for n in self.assistant.notes.iter().filter(|n| !n.lost) {
+            if let Some(h) = out.get_mut(&key(&n.item)) {
+                h.answered.insert(n.item.session_id.as_str());
             }
         }
         for r in self.assistant.returned.values() {
@@ -757,12 +780,14 @@ impl App {
                     .filter(|k| profile.is_none_or(|p| k.0 == **p))
                     .map(|k| &has[k])
             };
-            let n: usize = mine().map(Has::needs).sum();
+            let n: usize = mine().map(Has::decides).sum();
             let todos: usize = mine().map(|h| h.todos.len()).sum();
-            let own = |k: &&Key| profile.is_none_or(|p| k.0 == *p) && has[*k].wants() > 0;
+            let lost: usize = mine().map(|h| h.lost).sum();
+            let gives = |k: &Key| has[k].decides() + has[k].todos.len();
+            let own = |k: &&Key| profile.is_none_or(|p| k.0 == *p) && gives(k) > 0;
             let projects = keys.iter().filter(own).filter(|k| !k.1.is_empty()).count();
             let none: usize = (keys.iter().filter(own).filter(|k| k.1.is_empty()))
-                .map(|k| has[k].wants())
+                .map(gives)
                 .sum();
             let mut left = vec![Span::styled(format!(" {name}"), bold)];
             if self.assistant.overview.is_some() {
@@ -779,6 +804,8 @@ impl App {
                         ),
                     };
                     left.push(Span::styled(text, amber));
+                } else if lost > 0 {
+                    left.push(Span::styled(format!("{lost} not sent"), amber));
                 } else {
                     left.push(Span::styled("nothing needs you", grey));
                 }
@@ -967,9 +994,10 @@ impl App {
                 };
                 let after = 1 + not_sent.as_ref().map_or(0, |t| t.len() + 3);
                 let room = end.saturating_sub(name_w + 2 + after);
-                if needs {
+                let counts = h.decides() + h.todos.len() > 0;
+                if counts {
                     left.extend(self.home_counts(h, wide, room, now_ms));
-                } else {
+                } else if !needs {
                     let quiet = self.home_quiet(k, h);
                     let failing = h.failing();
                     let alone = failing
@@ -984,7 +1012,9 @@ impl App {
                     }
                 }
                 if let Some(t) = not_sent {
-                    left.push(Span::styled(" · ", grey));
+                    if counts || !needs {
+                        left.push(Span::styled(" · ", grey));
+                    }
                     left.push(Span::styled(t, amber));
                 }
                 let t = h.tally();

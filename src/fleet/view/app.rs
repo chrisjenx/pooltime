@@ -821,6 +821,7 @@ impl App {
         // `offline_since`, which every action checks.
         let offline = std::mem::take(&mut self.snap.offline_sessions);
         self.snap.sessions.extend(offline);
+        self.notes_seen();
         if let Some(links) = &self.links {
             links.keep(
                 self.snap

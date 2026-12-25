@@ -1314,14 +1314,6 @@ mod assistant {
         out.remove(0)
     }
 
-    /// `y`: nothing goes at once, and the one answer it sends after the hold.
-    fn send_yes(a: &mut App) -> Action {
-        assert_eq!(ch(a, 'y'), Action::None, "held first");
-        let mut out = held_out(a);
-        assert_eq!(out.len(), 1, "{out:?}");
-        out.remove(0)
-    }
-
     /// The answer `text` to item `id`, as it is sent.
     fn answer(id: i64, text: &str) -> Action {
         Action::AssistantAnswer {
@@ -1508,11 +1500,37 @@ mod assistant {
         screen(a, w, h).lines().map(str::to_owned).collect()
     }
 
-    /// What the footer says, or the y/n that stands under its answers while one is asked.
+    /// What sending does, as it is said under the ticked answers, its lines as one; empty where
+    /// nothing is said.
+    fn act_line(a: &App, w: u16, h: u16) -> String {
+        // Without what stands beside the page.
+        let own = |l: String| {
+            l.split('│')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_owned()
+        };
+        let lines: Vec<String> = lines_of(a, w, h).into_iter().map(own).collect();
+        let key = |l: &&String| l.trim_start().starts_with("enter   ");
+        let Some(at) = lines.iter().position(|l| key(&l)) else {
+            return String::new();
+        };
+        let of = |l: &str| l.len() - l.trim_start().len();
+        let text = lines[at].trim_start()[5..].trim_start().len();
+        let col = lines[at].len() - text;
+        let mut out = vec![lines[at].trim_start()[5..].trim().to_owned()];
+        let more = lines[at + 1..].iter();
+        out.extend(
+            more.take_while(|l| !l.is_empty() && of(l) == col)
+                .map(|l| l.trim().to_owned()),
+        );
+        out.join(" ")
+    }
+
+    /// What the footer says, or "Send anyway?" while that is asked under the answers.
     fn foot_of(lines: &[String]) -> String {
-        let asked = lines
-            .iter()
-            .rfind(|l| l.contains("n cancel") || l.contains("? y · n"));
+        let asked = lines.iter().rfind(|l| l.contains("n cancel"));
         asked.or(lines.last()).cloned().unwrap_or_default()
     }
 
@@ -2858,7 +2876,8 @@ mod assistant {
         );
         let at = row_with(&lines, "You say    go ahead");
         assert!(
-            lines[at + 1].contains("Send anyway?"),
+            lines[at + 1].contains("y          answers \"Do you approve the design?")
+                && foot_of(&lines).contains("Send anyway?"),
             "under the words: {lines:#?}"
         );
         assert!(screen(&a, 140, 30).ends_with("─\n"), "no other key acts");
@@ -3452,6 +3471,13 @@ mod assistant {
         assert_eq!(back(false, &already), ("already answered".into(), false));
         let gone = refused(404, "no such item");
         assert_eq!(back(false, &gone), ("no such item".into(), false));
+        // Its machine has it and could not wake the session: it is not sent again.
+        let queued = refused(
+            502,
+            "laptop: the reply is queued but the session did not restart",
+        );
+        let msg = answer_failed(4, "go".into(), true, &queued);
+        assert!(matches!(msg, Msg::AssistantQueued { id: 4 }));
         // The server gave up on the session's machine: it may still arrive.
         let late = refused(504, "the machine did not answer");
         let unsure = "not confirmed: no answer from the fleet server";
@@ -3749,10 +3775,12 @@ mod assistant {
         assert!(screen(&a, 120, 34).contains("✓  Hold until Monday"));
         // Only enter sends.
         assert!(!a.assistant.writing());
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.confirming(), "a deploy is asked first");
         assert_eq!(
-            send_yes(&mut a),
+            act_line(&a, 120, 34),
+            "mentions a deploy · mentions a delete · mentions a migration"
+        );
+        assert_eq!(
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Hold until Monday".into(),
@@ -4298,10 +4326,8 @@ mod assistant {
         let mut a = card_app();
         let now = Instant::now();
         ch(&mut a, '1');
-        // "Run it now" says yes to a deploy: asked first.
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        let Action::AssistantAnswer { id, text, force } = send_yes(&mut a) else {
-            panic!("y sends");
+        let Action::AssistantAnswer { id, text, force } = send_held(&mut a) else {
+            panic!("enter sends");
         };
         assert!(!force);
         // The words are back on the decision, and asked about when they go again.
@@ -4323,8 +4349,9 @@ mod assistant {
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(ch(&mut a, '2'), Action::None);
         assert!(a.assistant.confirming());
+        assert_eq!(ch(&mut a, 'y'), Action::None, "held first");
         assert_eq!(
-            send_yes(&mut a),
+            held_out(&mut a).remove(0),
             Action::AssistantAnswer {
                 id: 1,
                 text,
@@ -4571,8 +4598,7 @@ mod assistant {
         let mut a = card_app();
         // (It closed when it was sent; opened again by the time the refusal lands.)
         ch(&mut a, '1');
-        later(&mut a, KeyCode::Enter);
-        assert!(matches!(send_yes(&mut a), Action::AssistantAnswer { .. }));
+        assert!(matches!(send_held(&mut a), Action::AssistantAnswer { .. }));
         assert!(a.assistant.reply_text().is_empty() && a.assistant.on_page());
         let mut a = card_app();
         a.assistant_restore(1, "Run it now".into(), "why".into(), false, Instant::now());
@@ -4666,7 +4692,8 @@ mod assistant {
         later(&mut a, KeyCode::Enter);
         let lines = lines_of(&a, 160, 34);
         let text = lines.join("").replace("exp", "");
-        assert_eq!(text.matches('x').count(), 300, "{text}");
+        // And its start on the line of `y`, cut.
+        assert_eq!(text.matches('x').count(), 300 + 29, "{text}");
         assert!(foot_of(&lines).contains("y send · n cancel"));
     }
 
@@ -6324,11 +6351,14 @@ mod assistant {
         use super::*;
 
         mod first;
+        mod flags_and_sessions;
         mod footer;
         mod line;
         mod random;
         mod replies;
+        mod sessions;
         mod todos;
+        mod two_keys;
 
         const SHOP: &str = "acme/shop-app";
 
@@ -6571,15 +6601,12 @@ mod assistant {
         #[test]
         fn leaving_the_page_sends_what_is_held() {
             type Leave = fn(&mut App);
-            let ways: [(&str, Leave); 6] = [
+            let ways: [(&str, Leave); 5] = [
                 ("left", |a| {
                     press(a, KeyCode::Left);
                 }),
                 ("esc", |a| {
                     press(a, KeyCode::Esc);
-                }),
-                ("right", |a| {
-                    press(a, KeyCode::Right);
                 }),
                 ("o", |a| {
                     assert!(matches!(ch(a, 'o'), Action::Attach(_)));
@@ -6815,35 +6842,34 @@ mod assistant {
             v
         }
 
+        /// Whose decision it is asks nothing: what it is marked as is said.
         #[test]
-        fn an_agreed_reply_on_an_always_ask_item_asks_before_the_hold() {
+        fn an_agreed_reply_on_an_always_ask_item_is_held_at_once() {
             let mut a = paged(home(vec![always(1, "one"), ask(2, "two", "B?")]));
             assert_eq!(later(&mut a, KeyCode::Tab), Action::None);
             assert_eq!(a.assistant.reply_text(), "The newer one");
-            assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-            assert!(a.assistant.confirming());
             assert_eq!(
-                footer(&a),
-                "marked \"spends money\": send \"The newer one\"? y send · n cancel"
+                act_line(&a, 120, 40),
+                "this decision is marked \"spends money\""
             );
-            assert!(held_out(&mut a).is_empty(), "nothing is held yet");
-            assert_eq!(ch(&mut a, 'n'), Action::None);
-            assert_eq!(a.assistant.reply_text(), "The newer one");
-            assert!(held_out(&mut a).is_empty());
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-            assert_eq!(ch(&mut a, 'y'), Action::None);
+            assert!(!a.assistant.confirming());
             assert!(screen(&a, 120, 40).contains("sends in"));
             assert_eq!(held_out(&mut a), [answer(1, "The newer one")]);
         }
 
+        /// Taken back or returned, the tick is there with what it does, and goes with `enter`.
         #[test]
-        fn a_reply_taken_back_or_returned_asks_again() {
-            let mut a = paged(home(vec![always(1, "one"), ask(2, "two", "B?")]));
+        fn a_reply_taken_back_or_returned_says_again_what_it_does() {
+            let mut one = ready(1, "one", "Merge PR #12?", "Yes, merge it");
+            one["suggested_answers"] = json!(["Yes, merge it", "Not yet"]);
+            let mut a = paged(home(vec![one, ask(2, "two", "B?")]));
             let give = |a: &mut App| {
+                assert_eq!(a.assistant.reply_text(), "Yes, merge it");
+                assert_eq!(act_line(a, 120, 40), "merges #12");
                 assert_eq!(later(a, KeyCode::Enter), Action::None);
-                assert!(a.assistant.confirming(), "asks every time");
-                assert!(footer(a).contains("spends money"));
-                assert_eq!(ch(a, 'y'), Action::None);
+                assert!(!a.assistant.confirming());
+                assert!(screen(a, 120, 40).contains("\" · merges #12 · sends in "));
             };
             later(&mut a, KeyCode::Tab);
             give(&mut a);
@@ -6851,17 +6877,18 @@ mod assistant {
             give(&mut a);
             assert_eq!(held_out(&mut a).len(), 1);
             let why = "can't reach the fleet server";
-            let text = "The newer one".to_owned();
+            let text = "Yes, merge it".to_owned();
             a.assistant_restore(1, text, why.into(), false, Instant::now());
             press(&mut a, KeyCode::Up);
-            assert_eq!(a.assistant.reply_text(), "The newer one");
             give(&mut a);
-            assert_eq!(held_out(&mut a), [answer(1, "The newer one")]);
+            assert_eq!(held_out(&mut a), [answer(1, "Yes, merge it")]);
         }
 
         #[test]
         fn yes_never_answers_a_later_stop_than_the_one_asked_about() {
             let mut a = paged(home(vec![always(1, "one")]));
+            let why = "the session has moved on";
+            a.assistant_conflict(1, "The newer one".into(), why.into(), Instant::now());
             later(&mut a, KeyCode::Tab);
             later(&mut a, KeyCode::Enter);
             assert!(a.assistant.confirming());
@@ -6874,19 +6901,14 @@ mod assistant {
         }
 
         #[test]
-        fn a_picked_reply_the_keyword_screen_names_asks() {
+        fn a_picked_reply_the_keyword_screen_names_says_so() {
             let mut v = ask(1, "one", "What next?");
             v["suggested_answers"] = json!(["Wait", "Deploy it now"]);
             let mut a = paged(home(vec![v]));
+            assert_eq!(act_line(&a, 120, 40), "", "nothing is ticked");
             ch(&mut a, '2');
-            assert_eq!(a.assistant.reply_text(), "Deploy it now");
-            assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-            assert!(a.assistant.confirming());
-            let foot = footer(&a);
-            assert!(foot.starts_with("can't be undone, deploys: send"), "{foot}");
-            assert!(held_out(&mut a).is_empty());
-            assert_eq!(ch(&mut a, 'y'), Action::None);
-            assert_eq!(held_out(&mut a), [answer(1, "Deploy it now")]);
+            assert_eq!(act_line(&a, 120, 40), "can't be undone: deploys");
+            assert_eq!(send_held(&mut a), answer(1, "Deploy it now"));
         }
 
         #[test]
@@ -6960,9 +6982,11 @@ mod assistant {
             assert!(a.assistant.reply_text().is_empty());
             type_text(&mut a, " ");
             type_text(&mut a, "x");
-            key(&mut a, KeyCode::Enter, t + Duration::from_millis(200));
+            key(&mut a, KeyCode::Enter, t + Duration::from_millis(100));
             assert_eq!(a.assistant.reply_text(), "x", "not sent");
-            assert_eq!(held_out(&mut a), [answer(1, "West")]);
+            // No longer than that: an answer to each at a quick pace.
+            key(&mut a, KeyCode::Enter, t + Duration::from_millis(260));
+            assert_eq!(held_out(&mut a), [answer(1, "West"), answer(2, "x")]);
         }
 
         #[test]
@@ -7016,10 +7040,14 @@ mod assistant {
             to_project(&mut a, SHOP);
             press(&mut a, KeyCode::Enter);
             give(&mut a, "yes");
-            assert!(footer(&a).starts_with("enter next project: acme/trip-planner"));
-            // What was held goes as the page is left.
+            // Not while it is held: leaving would send it at once.
+            assert!(!footer(&a).contains("next project"), "{}", footer(&a));
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-            assert_eq!(a.assistant_tick(Instant::now()), [answer(1, "yes")]);
+            assert_eq!(a.assistant.card_id(), Some(1));
+            assert!(a.assistant_tick(Instant::now()).is_empty());
+            assert_eq!(held_out(&mut a), [answer(1, "yes")]);
+            assert!(footer(&a).starts_with("enter next project: acme/trip-planner"));
+            assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
             assert_eq!(a.assistant.card_id(), Some(2));
             give(&mut a, "yes");
             assert!(!footer(&a).contains("next project"), "{}", footer(&a));
@@ -7346,13 +7374,12 @@ mod assistant {
         /// again.
         #[test]
         fn what_came_back_is_sent_again_only_from_its_own_row_and_asks_again() {
-            let mut one = ask(1, "one", "Merge #12?");
+            let mut one = ask(1, "one", "Merge PR #12?");
             one["suggested_answers"] = json!(["Yes, merge it", "No"]);
             let mut a = paged(home(vec![one, ask(2, "two", "Which side?")]));
             later(&mut a, KeyCode::Char('1'));
             later(&mut a, KeyCode::Enter);
-            assert!(a.assistant.confirming());
-            later(&mut a, KeyCode::Char('y'));
+            assert!(!a.assistant.confirming(), "never on a first send");
             held_out(&mut a);
             let why = "no answer from the machine";
             a.assistant_conflict(1, "Yes, merge it".into(), why.into(), Instant::now());
@@ -7371,7 +7398,14 @@ mod assistant {
             let act = later(&mut a, KeyCode::Enter);
             assert!(matches!(act, Action::None), "{act:?}");
             assert!(a.assistant.confirming());
-            assert!(screen(&a, 120, 40).contains("y merge"));
+            let lines = lines_of(&a, 120, 40);
+            let at = row_with(
+                &lines,
+                "    y          sends \"Yes, merge it\" to whatever it asks now",
+            );
+            let asked = "no answer from the machine. Send anyway? y send · n cancel";
+            assert!(lines[at + 1].contains(asked), "{lines:#?}");
+            assert_eq!(act_line(&a, 120, 40), "", "`enter` does nothing now");
         }
 
         #[test]
@@ -7970,10 +8004,11 @@ mod assistant {
             key_at(&mut a, KeyCode::Enter, t);
             key_at(&mut a, KeyCode::Tab, t + Duration::from_millis(300));
             assert_eq!(a.assistant.reply_text(), "Yes", "a pause is enough for tab");
+            // The one it filled goes with a press of its own, and no other does.
             for ms in (500..4000).step_by(33) {
                 key_at(&mut a, KeyCode::Enter, t + Duration::from_millis(ms));
             }
-            assert_eq!(held_out(&mut a), [answer(1, "Yes")]);
+            assert_eq!(held_out(&mut a), [answer(1, "Yes"), answer(2, "Yes")]);
             // `x`.
             let mut a = five();
             let acts = hold(&mut a, KeyCode::Char('x'), t);
@@ -8102,7 +8137,7 @@ mod assistant {
                 "❯ Kettle photo",
                 "    My guess   1  The red kettle ",
                 "    Why        It is the brighter one.",
-                "one · y/n first · 12m",
+                "one · 12m",
                 "1 decision · 1 guess",
             ] {
                 assert!(text.contains(t), "{t}: {text}");
@@ -8281,29 +8316,18 @@ mod assistant {
             assert!(matches!(ch(&mut a, 'b'), Action::OpenUrl(u) if u.ends_with("/88")));
         }
 
+        /// A guess at what is always the owner's is marked at its answer, and asks nothing.
         #[test]
-        fn agreeing_to_a_guess_on_an_always_ask_item_asks_and_names_it() {
+        fn agreeing_to_a_guess_on_an_always_ask_item_holds_it() {
             // Agreed with `tab`, and picked by its number.
             for code in [KeyCode::Tab, KeyCode::Char('1')] {
                 let mut a = paged(home(vec![taste(1, "one", "The red kettle")]));
                 later(&mut a, code);
-                later(&mut a, KeyCode::Enter);
-                assert_eq!(
-                    footer(&a),
-                    "your product call, my guess: send \"The red kettle\"? y send · n cancel"
-                );
-                ch(&mut a, 'n');
-                assert!(held_out(&mut a).is_empty());
-                later(&mut a, KeyCode::Enter);
-                ch(&mut a, 'y');
-                assert_eq!(held_out(&mut a), [answer(1, "The red kettle")]);
+                let text = screen(&a, 120, 40);
+                assert!(text.contains("My guess   ✓  The red kettle"), "{text}");
+                assert_eq!(act_line(&a, 120, 40), "");
+                assert_eq!(send_held(&mut a), answer(1, "The red kettle"));
             }
-            let mut v = taste(1, "one", "The red kettle");
-            v["reason"] = json!("hard limit: direction: visual taste.");
-            let mut a = paged(home(vec![v]));
-            later(&mut a, KeyCode::Tab);
-            later(&mut a, KeyCode::Enter);
-            assert!(footer(&a).starts_with("your design call, my guess: "));
         }
 
         #[test]
@@ -8368,22 +8392,7 @@ mod assistant {
                 "{}",
                 footer(&a)
             );
-            later(&mut a, KeyCode::Enter);
-            assert!(
-                footer(&a).starts_with(
-                    "your product call, 2 guesses of mine: send these 3 answers? y send · n cancel"
-                ),
-                "{}",
-                footer(&a)
-            );
-            // Whole on a narrow screen too.
-            let narrow = foot_of(&lines_of(&a, 80, 24));
-            assert!(
-                narrow.contains("send these 3 answers? y send · n cancel"),
-                "{narrow}"
-            );
-            ch(&mut a, 'y');
-            assert_eq!(held_out(&mut a), [answer(1, all)]);
+            assert_eq!(send_held(&mut a), answer(1, all));
         }
 
         #[test]
@@ -8475,9 +8484,9 @@ mod assistant {
         }
 
         /// What can't be undone, and a sign-off: agreed with, picked by number, or one answer of
-        /// several, each asks y/n first. The owner's own words never do.
+        /// several, each says what it does before it goes. The owner's own words never do.
         #[test]
-        fn what_cant_be_undone_always_asks_first() {
+        fn what_cant_be_undone_is_always_said_first() {
             for (question, yes, vague) in [
                 ("Which file do I use?", "Overwrite the old one", false),
                 ("What do they get?", "Refund them in full", false),
@@ -8508,12 +8517,14 @@ mod assistant {
                         type_text(&mut a, &format!("{yes}, today"));
                     }
                     later(&mut a, key);
+                    let says = !act_line(&a, 120, 40).is_empty();
                     later(&mut a, KeyCode::Enter);
-                    a.assistant.confirming()
+                    assert!(!a.assistant.confirming());
+                    says
                 };
                 assert!(single(KeyCode::Tab, false), "{question} {yes}: tab");
                 assert!(single(KeyCode::Char('1'), false), "{question} {yes}: 1");
-                // "No" asks where the question names it.
+                // "No" names what the question does.
                 assert_eq!(single(KeyCode::Char('2'), false), vague, "{question}: 2");
                 assert!(!single(KeyCode::Enter, true), "{question} {yes}: typed");
                 let several = |key: KeyCode| {
@@ -8527,20 +8538,20 @@ mod assistant {
                          "options": [yes, "Not yet"], "pick": 0, "basis": "rule"}
                     ]);
                     let mut a = paged(home(vec![v]));
-                    let first = screen(&a, 120, 40).contains("y/n first");
                     later(&mut a, key);
+                    // Not before `enter` would send.
+                    let first = !act_line(&a, 120, 40).is_empty();
                     later(&mut a, key);
-                    later(&mut a, KeyCode::Enter);
-                    (first, a.assistant.confirming())
+                    (first, !act_line(&a, 120, 40).is_empty())
                 };
-                assert_eq!(several(KeyCode::Tab), (true, true), "{question} {yes}");
+                assert_eq!(several(KeyCode::Tab), (false, true), "{question} {yes}");
                 assert!(several(KeyCode::Char('1')).1, "{question} {yes}");
             }
         }
 
-        /// Whether `reply` to `question` asks first, and the last line: by `tab`, by number, in a reply
+        /// What is said of `reply` to `question` once it is ticked, and that it is held: by `tab`, by number, in a reply
         /// built of several, and by number with nothing of the judge's (an older server).
-        fn asks(question: &str, reply: &str, f: &dyn Fn(&mut Value)) -> [(bool, String); 4] {
+        fn asks(question: &str, reply: &str, f: &dyn Fn(&mut Value)) -> [String; 4] {
             let mut one = ask(1, "one", question);
             one["suggested_answers"] = json!([reply, "Blue"]);
             one["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
@@ -8571,20 +8582,26 @@ mod assistant {
                 if v["brief"]["parts"].is_array() {
                     later(&mut a, key);
                 }
+                let says = act_line(&a, 160, 40);
                 later(&mut a, KeyCode::Enter);
-                let lines = lines_of(&a, 160, 40);
-                (a.assistant.confirming(), foot_of(&lines).trim().to_owned())
+                assert_eq!(
+                    a.assistant_flush(Instant::now()).len(),
+                    1,
+                    "{question} {reply}: {}",
+                    screen(&a, 120, 40)
+                );
+                says
             })
         }
 
         fn asks_first(question: &str, reply: &str, f: &dyn Fn(&mut Value)) -> [bool; 4] {
-            asks(question, reply, f).map(|(asks, _)| asks)
+            asks(question, reply, f).map(|says| !says.is_empty())
         }
 
-        /// An answer that opens as a decline may let it happen all the same: it asks like any
-        /// other, and is not said to do what it only comes near.
+        /// An answer that opens as a decline may let it happen all the same: that is said
+        /// like any other, and not as what it does.
         #[test]
-        fn an_answer_that_seems_to_decline_asks_first_too() {
+        fn an_answer_that_seems_to_decline_is_named_too() {
             let review = "Do you want to review before I merge #12?";
             for (question, reply, says) in [
                 (
@@ -8609,22 +8626,21 @@ mod assistant {
                     "mentions a delete",
                 ),
             ] {
-                for (asks, foot) in asks(question, reply, &|_| {}) {
-                    assert!(asks, "{question} {reply}");
-                    assert!(foot.contains(says), "{question} {reply}: {foot}");
-                    assert!(
-                        foot.contains("? y send · n cancel"),
-                        "{question} {reply}: {foot}"
-                    );
-                }
+                assert_eq!(
+                    asks(question, reply, &|_| {}),
+                    [says; 4],
+                    "{question} {reply}"
+                );
             }
         }
 
-        /// One rule for every way of answering: each act, sign-off and word of the screen asks,
+        /// One rule for every way of answering: each act, sign-off and word of the screen is said,
         /// whether the answer has it or only the question, by `tab`, by number and in a reply built
-        /// of several. So does an item that is always the owner's, or that can't be undone.
+        /// of several. So is that it can't be undone. An item that is always the owner's says nothing by
+        /// itself. An answer that says no or to keep something has the line too: it may be what lets
+        /// it happen.
         #[test]
-        fn every_act_asks_first_whichever_way_it_is_answered() {
+        fn every_act_is_said_whichever_way_it_is_answered() {
             use crate::fleet::guess::CANT_UNDO;
             use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
             let more = [
@@ -8654,7 +8670,8 @@ mod assistant {
                     [true; 4],
                     "{word}"
                 );
-                for no in ["No", "Keep it", "Hold it", "Leave it", "Wait"] {
+                assert_eq!(asks_first(&ask, "No", plain), [true; 4], "{word}: No");
+                for no in ["Keep it", "Hold it", "Leave them", "Wait", "Keep"] {
                     assert_eq!(asks_first(&ask, no, plain), [true; 4], "{word}: {no}");
                 }
             }
@@ -8666,7 +8683,7 @@ mod assistant {
             let always = |v: &mut Value| v["always_ask"] = json!(true);
             assert_eq!(
                 asks_first("Which one?", "The small one", &always),
-                [true; 4]
+                [false; 4]
             );
             let for_good = |v: &mut Value| v["brief"]["irreversible"] = json!(true);
             // (The last has no brief to say so.)
@@ -8674,14 +8691,26 @@ mod assistant {
                 asks_first("Which one?", "The small one", &for_good),
                 [true, true, true, false]
             );
+            assert_eq!(
+                asks("Which one?", "The small one", &for_good)[0],
+                "this decision is marked \"can't be undone\""
+            );
+            let mut kept = ask(1, "one", "Do they go?");
+            kept["suggested_answers"] = json!(["Go", "Keep them"]);
+            kept["brief"] = json!({"needs": "Settle it.", "irreversible": true});
+            for key in ['1', '2'] {
+                let mut a = paged(home(vec![kept.clone()]));
+                later(&mut a, KeyCode::Char(key));
+                let says = "this decision is marked \"can't be undone\"";
+                assert_eq!(act_line(&a, 120, 40), says, "{key}");
+            }
             assert_eq!(asks_first("Do I hold the merge?", "No", &plain), [true; 4]);
             assert_eq!(asks_first("Merge it?", "No, delete it", &plain), [true; 4]);
         }
 
-        /// An answer that declines names nothing: the act of the other one stays on the key, and
-        /// what the item is about is not said as what sending does.
+        /// What a declined question names only comes up: the act of the other one is said as done.
         #[test]
-        fn a_declined_question_is_not_named_before_sending() {
+        fn a_declined_question_is_only_mentioned() {
             let line = |reason: &str, first: (&str, [&str; 2]), keys: [char; 2]| {
                 let mut v = several(1, "one");
                 v["question"] = json!(format!("{} and delete the old labels?", first.0));
@@ -8696,23 +8725,14 @@ mod assistant {
                 for k in keys {
                     later(&mut a, KeyCode::Char(k));
                 }
-                later(&mut a, KeyCode::Enter);
-                assert!(a.assistant.confirming());
-                screen(&a, 120, 40)
+                act_line(&a, 120, 40)
             };
-            let merge = ("Merge #12", ["Yes, merge it", "No, hold it"]);
+            let merge = ("Merge PR #12", ["Yes, merge it", "No, hold it"]);
             let s = line("hard limit: direction", merge, ['1', '2']);
-            assert!(
-                s.contains("your call, merges #12: send these 2 answers? y merge and send"),
-                "{s}"
-            );
+            assert_eq!(s, "merges #12 · mentions a delete");
             let size = ("Page size", ["Small", "Large"]);
             let s = line("hard limit: destructive", size, ['1', '2']);
-            assert!(
-                s.contains("  mentions a delete: send these 2 answers? y send"),
-                "{s}"
-            );
-            assert!(!s.contains("deletes data, mentions"), "{s}");
+            assert_eq!(s, "this decision is marked \"deletes data\"");
         }
 
         /// What the owner said to a like question is no ground for what can't be undone, whatever
@@ -8746,7 +8766,7 @@ mod assistant {
         }
 
         /// A brief from before several questions: the reply that merges keeps its suggestion and its
-        /// why, whatever the question it leaves open names. It asks first.
+        /// why, whatever the question it leaves open names.
         #[test]
         fn an_old_brief_keeps_its_suggestion_to_merge() {
             for (reply, kept) in [
@@ -8782,8 +8802,8 @@ mod assistant {
                 if kept {
                     assert!(!text.contains("can't be undone"), "{text}");
                     later(&mut a, KeyCode::Tab);
-                    later(&mut a, KeyCode::Enter);
-                    assert!(a.assistant.confirming());
+                    let says = act_line(&a, 120, 40);
+                    assert!(says.starts_with("mentions a merge"), "{says}");
                 }
             }
         }
@@ -8792,7 +8812,7 @@ mod assistant {
         #[test]
         fn a_question_without_a_pick_says_why_only_where_it_cant_be_undone() {
             for (ask, note) in [
-                ("Merge #12 now?", false),
+                ("Merge PR #12 now?", false),
                 ("Which side?", false),
                 ("Delete the old table?", true),
                 ("Merge #12 and delete the old table?", true),
@@ -8817,19 +8837,20 @@ mod assistant {
             }
         }
 
-        /// What an item is marked as is not said as what an answer does.
+        /// What an item is marked as is said as that, and not as what an answer does.
         #[test]
-        fn a_mark_is_said_as_one_where_no_act_is_named() {
+        fn a_mark_is_said_as_a_mark() {
             let mut v = ask(1, "one", "How often should it run?");
             v["always_ask"] = json!(true);
             v["reason"] = json!("hard limit: destructive: old copies go");
             v["suggested_answers"] = json!(["Nightly", "Weekly"]);
             let mut a = paged(home(vec![v]));
             later(&mut a, KeyCode::Char('1'));
-            later(&mut a, KeyCode::Enter);
-            let text = screen(&a, 120, 40);
-            let want = "  marked \"deletes data\": send \"Nightly\"? y send · n cancel";
-            assert!(text.contains(want), "{text}");
+            assert_eq!(
+                act_line(&a, 120, 40),
+                "this decision is marked \"deletes data\""
+            );
+            assert!(screen(&a, 120, 40).contains(" · deletes data · "));
         }
 
         /// An answer ready comes first and what is to be left alone last, though it waited longest; the
@@ -8898,16 +8919,16 @@ mod assistant {
         /// the question where the answer and its label say nothing. One that declines is never said
         /// to do it.
         #[test]
-        fn the_question_before_it_goes_names_the_act() {
+        fn the_line_under_a_tick_names_the_act() {
             let foot = |always: bool, parts: bool, label: &str, reply: &str, width: u16| {
-                let mut v = ask(1, "one", "Merge #12 now?");
+                let mut v = ask(1, "one", "Merge PR #12 now?");
                 v["suggested_answers"] = json!([reply, "Show me"]);
                 v["brief"] = json!({"needs": "Settle it.", "recommend_action": "reply",
                     "recommend_reply": reply, "recommend_basis": "rule"});
                 if parts {
                     v = several(1, "one");
                     v["brief"]["parts"] = json!([
-                        {"label": label, "ask": "Merge #12 now?",
+                        {"label": label, "ask": "Merge PR #12 now?",
                          "options": [reply, "Show me"], "pick": 0, "basis": "rule"},
                         {"label": "Colour", "ask": "Which colour?",
                          "options": ["Red", "Blue"], "pick": 0, "basis": "rule"}
@@ -8924,39 +8945,22 @@ mod assistant {
                 if parts {
                     later(&mut a, KeyCode::Tab);
                 }
-                later(&mut a, KeyCode::Enter);
-                assert!(a.assistant.confirming(), "{always} {parts} {reply}");
-                foot_of(&lines_of(&a, width, 40)).trim().to_owned()
+                act_line(&a, width, 40)
             };
-            for (always, call) in [(true, "your call, "), (false, "")] {
+            for always in [true, false] {
                 for label in ["Merge #12", "Step"] {
                     for yes in ["Yes", "Yes, merge it"] {
-                        assert_eq!(
-                            foot(always, true, label, yes, 120),
-                            format!(
-                                "{call}merges #12: send these 2 answers? y merge and send · n cancel"
-                            )
-                        );
-                        assert_eq!(
-                            foot(always, false, label, yes, 120),
-                            format!(
-                                "{call}merges #12: send \"{yes}\"? y merge and send · n cancel"
-                            )
-                        );
-                        for width in [80, 60, 44] {
+                        for width in [120, 80, 60, 44] {
                             for parts in [true, false] {
                                 let line = foot(always, parts, label, yes, width);
-                                assert!(line.contains("merges #12"), "{width}: {line}");
-                                assert!(line.contains("? y"), "{width}: {line}");
+                                assert_eq!(line, "merges #12", "{width}");
                             }
                         }
                     }
                     for no in ["Not yet", "Another day", "Wait, I'll merge it"] {
                         for parts in [true, false] {
                             let line = foot(always, parts, label, no, 120);
-                            assert!(line.contains("mentions a merge: send"), "{line}");
-                            assert!(!line.contains("merges"), "{line}");
-                            assert!(line.ends_with("? y send · n cancel"), "{line}");
+                            assert_eq!(line, "mentions a merge");
                         }
                     }
                 }
@@ -8965,7 +8969,7 @@ mod assistant {
 
         /// A bare yes to what only the judge's own words name.
         #[test]
-        fn a_bare_yes_asks_first_for_what_the_judge_says_it_does() {
+        fn a_bare_yes_says_what_the_judge_says_it_does() {
             for (field, asks) in [("Overwrite the old one", true), ("Pick the red one", false)] {
                 let mut v = ask(1, "one", "Shall I?");
                 v["suggested_answers"] = json!(["Yes", "Not yet"]);
@@ -8974,8 +8978,7 @@ mod assistant {
                 for key in [KeyCode::Tab, KeyCode::Char('1')] {
                     let mut a = paged(home(vec![v.clone()]));
                     later(&mut a, key);
-                    later(&mut a, KeyCode::Enter);
-                    assert_eq!(a.assistant.confirming(), asks, "{field}");
+                    assert_eq!(!act_line(&a, 120, 40).is_empty(), asks, "{field}");
                 }
             }
         }
@@ -8984,7 +8987,7 @@ mod assistant {
         #[test]
         fn a_habit_picks_no_answer_that_cant_be_undone() {
             for (basis, ask, option, kept) in [
-                ("habit", "Merge #12 now?", "Yes, merge it", true),
+                ("habit", "Merge PR #12 now?", "Yes, merge it", true),
                 ("habit", "Delete the old table?", "Yes", false),
                 ("habit", "What about the old table?", "Delete it", false),
                 ("habit", "Is the mock signed off?", "Yes", false),
@@ -9012,7 +9015,7 @@ mod assistant {
         }
 
         #[test]
-        fn picking_any_answer_to_a_risky_question_asks() {
+        fn picking_an_answer_to_a_risky_question_says_what_it_does() {
             let send = |question: &str, answers: &[&str], key: char, card: bool| {
                 let mut v = ask(1, "one", question);
                 v["suggested_answers"] = json!(answers);
@@ -9021,8 +9024,10 @@ mod assistant {
                     press(&mut a, KeyCode::Right);
                 }
                 later(&mut a, KeyCode::Char(key));
-                later(&mut a, KeyCode::Enter);
-                (a.assistant.confirming(), a)
+                let says = act_line(&a, 120, 40);
+                assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
+                assert_eq!(held_out(&mut a).len(), 1, "held, and nothing asked");
+                says
             };
             for card in [false, true] {
                 for yes in [
@@ -9036,24 +9041,18 @@ mod assistant {
                     "Sounds good",
                 ] {
                     let all = [yes, "Wait for now", "Keep it back", "No, leave it"];
-                    let (asks, a) = send("Shall I deploy it now?", &all, '1', card);
-                    assert!(asks, "{yes}, card: {card}");
-                    let text = foot_of(&lines_of(&a, 120, 40));
-                    let want =
-                        format!("can't be undone, deploys: send \"{yes}\"? y deploy and send");
-                    assert!(text.contains(&want), "{text}");
+                    let says = send("Shall I deploy it now?", &all, '1', card);
+                    assert_eq!(says, "can't be undone: deploys", "{yes}, card: {card}");
                     for no in ['2', '3', '4'] {
-                        let (asks, a) = send("Shall I deploy it now?", &all, no, card);
-                        assert!(asks, "{no}, card: {card}");
-                        let text = foot_of(&lines_of(&a, 120, 40));
-                        assert!(text.contains(" mentions a deploy: send"), "{text}");
+                        let says = send("Shall I deploy it now?", &all, no, card);
+                        assert_eq!(says, "mentions a deploy", "{no}, card: {card}");
                     }
                 }
-                assert!(!send("Is the blue one fine?", &["Yes", "No"], '1', card).0);
-                // A word of the keyword screen in the question is enough to ask.
-                let (asks, a) = send("Which side is the price on?", &["Right", "Left"], '1', card);
-                let text = foot_of(&lines_of(&a, 120, 40));
-                assert!(asks && text.contains("mentions money: send"), "{text}");
+                let fine = send("Is the blue one fine?", &["Yes", "No"], '1', card);
+                assert_eq!(fine, "");
+                // A word of the keyword screen in the question is enough.
+                let says = send("Which side is the price on?", &["Right", "Left"], '1', card);
+                assert_eq!(says, "mentions money");
             }
         }
 
@@ -9177,7 +9176,6 @@ mod assistant {
             assert!(narrow.ends_with("b look at #88"), "{narrow}");
             let text = screen(&a, 80, 24);
             assert_eq!(text.matches("look at #88").count(), 1, "{text}");
-            assert!(text.contains("y/n first · 12m"), "{text}");
             // Still offered once all are answered.
             later(&mut a, KeyCode::Char('1'));
             assert!(footer(&a).contains("b PR #88"), "{}", footer(&a));
@@ -9241,30 +9239,6 @@ mod assistant {
         }
 
         #[test]
-        fn a_design_call_is_one_about_something_seen() {
-            for (reason, call) in [
-                (
-                    "hard limit: direction: a matter of taste.",
-                    "your product call",
-                ),
-                (
-                    "hard limit: direction: the layout of it.",
-                    "your design call",
-                ),
-                ("hard limit: direction: so.", "your call"),
-            ] {
-                let mut v = taste(1, "one", "The red kettle");
-                v["question"] = json!("Which kettle leads?");
-                v["reason"] = json!(reason);
-                let mut a = paged(home(vec![v]));
-                later(&mut a, KeyCode::Tab);
-                later(&mut a, KeyCode::Enter);
-                let want = format!("{call}, my guess: ");
-                assert!(footer(&a).starts_with(&want), "{}", footer(&a));
-            }
-        }
-
-        #[test]
         fn the_why_does_not_say_twice_that_it_is_a_guess() {
             let mut v = taste(1, "one", "The red kettle");
             v["brief"]["recommend_why"] = json!("A guess: it is the brighter one.");
@@ -9304,24 +9278,22 @@ mod assistant {
             press(&mut a, KeyCode::Esc);
             assert!(a.assistant.reply_text().is_empty());
             assert!(screen(&a, 120, 40).contains("▸ 1 of 3"));
-            // Taken back, the picks are there again and it asks again.
+            // Taken back, the picks are there again.
             for c in ['1', '2', '3'] {
                 ch(&mut a, c);
             }
             later(&mut a, KeyCode::Enter);
-            ch(&mut a, 'y');
             ch(&mut a, 'u');
             assert_eq!(a.assistant.reply_text(), all);
             assert!(screen(&a, 120, 40).contains("✓ 3 of 3"));
             press(&mut a, KeyCode::Backspace);
             assert!(screen(&a, 120, 40).contains("▸ 3 of 3"));
-            later(&mut a, KeyCode::Enter);
-            assert!(a.assistant.confirming());
+            assert_eq!(send_held(&mut a), answer(1, all));
         }
 
         #[test]
         fn the_built_reply_is_screened_as_a_whole() {
-            // An ordinary question each: nothing asks.
+            // An ordinary question each: nothing is said.
             let mut v = several(1, "one");
             v["always_ask"] = json!(false);
             v["reason"] = json!("judge held it for the owner: taste.");
@@ -9330,21 +9302,16 @@ mod assistant {
                 for c in ['1', '1', '2'] {
                     later(&mut a, KeyCode::Char(c));
                 }
-                later(&mut a, KeyCode::Enter);
-                (a.assistant.confirming(), footer(&a))
+                act_line(&a, 120, 40)
             };
-            assert!(!sent(&v).0);
-            // One option picked, or one question, names a deploy: all of it asks.
+            assert_eq!(sent(&v), "");
+            // One option picked, or one question, names a deploy.
             let mut one = v.clone();
             one["brief"]["parts"][2]["options"][1] = json!("Deploy it");
-            let (asks, text) = sent(&one);
-            assert!(
-                asks && text.starts_with("can't be undone, deploys, 1 guess of mine"),
-                "{text}"
-            );
+            assert_eq!(sent(&one), "can't be undone: deploys");
             let mut one = v.clone();
             one["brief"]["parts"][1]["ask"] = json!("Which size do I deploy?");
-            assert!(sent(&one).0);
+            assert_eq!(sent(&one), "mentions a deploy");
         }
 
         #[test]
@@ -9382,12 +9349,10 @@ mod assistant {
             let text = screen(&a, 80, 24);
             assert!(text.contains("3  Only on phones"), "{text}");
             assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-            assert!(!a.assistant.confirming(), "one is left");
+            assert!(a.assistant.held_text().is_none(), "one is left");
             later(&mut a, KeyCode::Char('1'));
-            later(&mut a, KeyCode::Enter);
-            assert!(a.assistant.confirming());
             assert!(matches!(
-                send_yes(&mut a),
+                send_held(&mut a),
                 Action::AssistantAnswer { id: 1, .. }
             ));
         }
@@ -9716,46 +9681,6 @@ mod assistant {
             }
 
             #[test]
-            fn agreeing_that_asks_says_so_on_the_title_row() {
-                let soft = {
-                    let mut v = ready(1, "one", "Which kettle?", "Post it on the wall");
-                    v["suggested_answers"] = json!(["Post it on the wall", "Neither"]);
-                    v
-                };
-                let sent = ready(1, "one", "Which kettle?", "The red kettle");
-                let own = |mut v: Value| {
-                    v["always_ask"] = json!(false);
-                    v["reason"] = json!("a choice for the shop");
-                    v
-                };
-                let open = own(told(1, "one"));
-                let parts = own(several(1, "one"));
-                let mut seen = Vec::new();
-                for v in [told(1, "one"), several(1, "one"), soft, sent, open, parts] {
-                    let questions = v["brief"]["parts"].as_array().map_or(1, Vec::len);
-                    let mut a = paged(home(vec![v]));
-                    let says = |a: &App| {
-                        let lines = lines_of(a, 120, 40);
-                        let at = lines.iter().position(|l| l.starts_with("❯ ")).unwrap();
-                        lines[at].contains(" · y/n first · ")
-                    };
-                    let before = says(&a);
-                    // Agree with all of it, and pick where there is nothing to agree with.
-                    for _ in 0..questions {
-                        let was = a.assistant.reply_text();
-                        later(&mut a, KeyCode::Tab);
-                        if a.assistant.reply_text() == was {
-                            later(&mut a, KeyCode::Char('2'));
-                        }
-                    }
-                    later(&mut a, KeyCode::Enter);
-                    assert_eq!(before, a.assistant.confirming(), "{}", screen(&a, 120, 40));
-                    seen.push(before);
-                }
-                assert!(seen.contains(&true) && seen.contains(&false), "{seen:?}");
-            }
-
-            #[test]
             fn several_questions_list_no_question_twice() {
                 let mut a = paged(home(vec![several(1, "one")]));
                 let mut v = several(1, "one");
@@ -9928,9 +9853,6 @@ mod assistant {
                     }
                 };
                 shows(&a);
-                later(&mut a, KeyCode::Enter);
-                assert!(a.assistant.confirming(), "always yours: y/n first");
-                shows(&a);
             }
 
             /// The decisions under the open one make the room for its answers, before its facts do.
@@ -9957,9 +9879,15 @@ mod assistant {
                     assert!(text.contains("2 below"), "{text}");
                     assert!(text.contains("  Caption: no."), "{text}");
                 }
-                // While y/n is asked, all of what goes out shows with it, whatever else has to go.
+                // While "Send anyway?" is asked, all of what goes out shows with it, whatever else
+                // has to go.
                 later(&mut a, KeyCode::Enter);
-                let text = screen(&a, 80, 15);
+                held_out(&mut a);
+                let text = "Photo: the red kettle.\nSize: all of it.\nCaption: no.";
+                a.assistant_conflict(1, text.into(), "it moved on".into(), Instant::now());
+                press(&mut a, KeyCode::Up);
+                later(&mut a, KeyCode::Enter);
+                let text = screen(&a, 80, 16);
                 assert!(
                     text.contains("Photo: the red kettle.") && text.contains("Caption: no."),
                     "{text}"
@@ -9990,7 +9918,7 @@ mod assistant {
             }
 
             #[test]
-            fn all_of_a_long_reply_can_be_read_where_it_is_asked_about() {
+            fn all_of_a_long_reply_can_be_read_before_it_goes() {
                 let words = |n: usize| -> String {
                     let all: Vec<String> = (0..n).map(|n| format!("kettle{n}")).collect();
                     format!("{}.", all.join(" "))
@@ -10005,6 +9933,7 @@ mod assistant {
                     let long = words(n);
                     assert!(long.chars().count() <= crate::fleet::proto::ItemBrief::REPLY_MAX);
                     let mut v = told(1, "one");
+                    v["brief"]["irreversible"] = json!(true);
                     v["brief"]["recommend_reply"] = json!(long);
                     v["suggested_answers"] = json!([long, "Neither"]);
                     let mut a = paged(home(vec![v]));
@@ -10014,13 +9943,11 @@ mod assistant {
                     let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
                     a.page = hit.list_rows() - 1;
                     later(&mut a, KeyCode::Tab);
-                    later(&mut a, KeyCode::Enter);
-                    assert!(a.assistant.confirming());
-                    // Its start and the question are in sight; the rest is below.
+                    // Its start and what it does are in sight; the rest is below.
                     let read = |a: &App| lines_of(a, w, h).join("\n");
                     let first = read(&a);
                     assert!(first.contains("kettle0 "), "{first}");
-                    assert!(first.contains("y send · n cancel"), "{first}");
+                    assert!(first.contains("\"can't be undone\""), "{first}");
                     let end = format!("kettle{}.", n - 1);
                     assert_eq!(!first.contains(&end), scrolls, "{n} {w}x{h}: {first}");
                     assert_eq!(first.contains(" more line"), scrolls, "{first}");
@@ -10029,6 +9956,7 @@ mod assistant {
                         let was = read(&a);
                         press(&mut a, KeyCode::PageDown);
                         let now = read(&a);
+                        assert!(now.contains("\"can't be undone\""), "{now}");
                         if now == was {
                             break;
                         }
@@ -10037,8 +9965,7 @@ mod assistant {
                     for k in 0..n {
                         assert!(all.contains(&format!("kettle{k}")), "{k} {w}x{h}");
                     }
-                    assert!(a.assistant.confirming(), "reading answers nothing");
-                    later(&mut a, KeyCode::Char('y'));
+                    later(&mut a, KeyCode::Enter);
                     let sent = held_out(&mut a);
                     assert!(
                         matches!(&sent[..], [Action::AssistantAnswer { text, .. }] if *text == long),
@@ -10794,22 +10721,6 @@ mod assistant {
             }
 
             #[test]
-            fn an_answer_that_came_back_still_says_it_asks_first() {
-                let mut a = paged(home(vec![told(1, "one")]));
-                later(&mut a, KeyCode::Tab);
-                later(&mut a, KeyCode::Enter);
-                later(&mut a, KeyCode::Char('y'));
-                held_out(&mut a);
-                let words = "The red kettle".to_owned();
-                let why = "no answer from laptop".to_owned();
-                a.assistant_restore(1, words, why, true, Instant::now());
-                let lines = lines_of(&a, 120, 40);
-                let row = &lines[open_row(&lines)];
-                assert!(row.contains("y/n first"), "{row}");
-                assert!(row.contains("no answer from laptop"), "{row}");
-            }
-
-            #[test]
             fn the_first_screen_shows_more_of_a_title_where_there_is_room() {
                 let mut v = five();
                 v[0]["brief"]["topic"] = Value::Null;
@@ -11265,8 +11176,6 @@ mod assistant {
             &lines,
             " Why         You held data deletions to a Monday the last 3 times.",
         );
-        // It only declines: it asks all the same.
-        assert!(lines[row_with(&lines, "Run the purge or hold it.")].contains("y/n"));
         assert!(!text.contains("rule of thumb"), "{text}");
         // Notes: the judge's reason, and what it rests on.
         row_with(&lines, " Yours       The owner decides deploys.");
@@ -11321,7 +11230,7 @@ mod assistant {
     }
 
     #[test]
-    fn an_agreed_reply_to_an_always_ask_item_asks_once_more() {
+    fn an_agreed_reply_says_every_act_it_names() {
         let mut a = judged_card(
             json!({"recommend_action": "reply", "recommend_reply": "Run it now",
                    "recommend_basis": "rule"}),
@@ -11332,20 +11241,12 @@ mod assistant {
         );
         tab(&mut a);
         assert_eq!(a.assistant.reply_text(), "Run it now");
-        // Enter doesn't send it: it asks, naming the risk.
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.confirming());
-        let lines = lines_of(&a, 140, 45);
-        assert!(
-            foot_of(&lines).contains(
-                "can't be undone, deploys, mentions a delete, mentions a migration: \
-                 send \"Run it now\"? y send · n cancel"
-            ),
-            "{}",
-            foot_of(&lines)
+        assert_eq!(
+            act_line(&a, 140, 45),
+            "mentions a migration · marked \"deletes data\" · can't be undone: deploys"
         );
         assert_eq!(
-            send_yes(&mut a),
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Run it now".into(),
@@ -11617,7 +11518,7 @@ mod assistant {
     }
 
     #[test]
-    fn an_always_ask_lean_says_it_asks_and_n_or_esc_sends_nothing() {
+    fn a_risky_lean_has_its_mark_on_the_title_and_says_what_it_does_once_ticked() {
         let mut a = judged_card(
             json!({"recommend_action": "reply", "recommend_reply": "Run it now",
                    "recommend_why": "You ran the last ones.", "recommend_basis": "rule"}),
@@ -11629,21 +11530,19 @@ mod assistant {
         let lines = lines_of(&a, 140, 45);
         row_with(&lines, "I'd say     1  Run it now");
         row_with(&lines, " Why         You ran the last ones.");
-        row_with(&lines, "deletes data · y/n first");
+        let title = lines
+            .iter()
+            .find(|l| l.trim_end().ends_with("deletes data"));
+        assert!(title.is_some(), "{lines:#?}");
+        assert_eq!(act_line(&a, 140, 45), "");
         tab(&mut a);
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.confirming());
-        // n: nothing sent, the reply back on the line.
-        assert_eq!(ch(&mut a, 'n'), Action::None);
-        assert!(!a.assistant.confirming());
-        assert!(a.assistant.on_page());
-        assert_eq!(a.assistant.reply_text(), "Run it now");
-        // esc: the same.
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.confirming());
-        assert_eq!(press(&mut a, KeyCode::Esc), Action::None);
-        assert!(!a.assistant.confirming());
-        assert!(a.assistant.on_page());
+        assert!(!act_line(&a, 140, 45).is_empty());
+        // Above why, and gone with the tick.
+        let lines = lines_of(&a, 140, 45);
+        assert!(row_with(&lines, " enter   ") < row_with(&lines, " Why   "));
+        press(&mut a, KeyCode::Esc);
+        assert_eq!(act_line(&a, 140, 45), "");
+        assert!(held_out(&mut a).is_empty());
     }
 
     // ---- round 3: two tiers of risk ----
@@ -11676,24 +11575,17 @@ mod assistant {
     }
 
     #[test]
-    fn a_soft_word_keeps_the_lean_and_the_send_asks_first() {
+    fn a_soft_word_keeps_the_lean_and_is_said() {
         let mut v = stall_item(1, "s-o", "offer");
         v["question"] = json!("Want me to message the reviewers that #431 is ready?");
         let mut a = open_app(vec![done_session("s-o", vec![], None)], vec![v], vec![]);
         to_any_card(&mut a);
         let (_, lean, _) = brief_rows(&a);
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
-        row_with(&lines_of(&a, 140, 45), "y/n first");
         tab(&mut a);
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        let lines = lines_of(&a, 140, 45);
-        assert!(
-            foot_of(&lines).contains("sends a message: send \"Yes, go ahead\"? y send · n cancel"),
-            "{}",
-            foot_of(&lines)
-        );
+        assert_eq!(act_line(&a, 140, 45), "mentions a message");
         assert_eq!(
-            send_yes(&mut a),
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Yes, go ahead".into(),
@@ -11703,7 +11595,7 @@ mod assistant {
     }
 
     #[test]
-    fn a_judges_held_reply_that_deploys_asks_before_it_is_sent() {
+    fn a_judges_held_reply_names_what_it_comes_near() {
         let mut a = card_app_with(
             vec![card_item(1, "would_hold", |v| {
                 v["question"] = json!("Which way for the cleanup?");
@@ -11718,20 +11610,12 @@ mod assistant {
         to_card(&mut a);
         tab(&mut a);
         assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.confirming());
-        assert!(foot_of(&lines_of(&a, 140, 45)).contains(
-            " mentions a deploy, mentions a purge: \
-                 send \"Deploy without the purge\"? y send · n cancel"
-        ));
-        // n: nothing sent, the reply back on the line.
-        assert_eq!(ch(&mut a, 'n'), Action::None);
-        assert!(!a.assistant.confirming());
-        assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
-        // y sends it.
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
         assert_eq!(
-            send_yes(&mut a),
+            act_line(&a, 140, 45),
+            "mentions a deploy · mentions a purge"
+        );
+        assert_eq!(
+            send_held(&mut a),
             Action::AssistantAnswer {
                 id: 1,
                 text: "Deploy without the purge".into(),
@@ -11741,7 +11625,7 @@ mod assistant {
     }
 
     #[test]
-    fn the_confirm_holds_when_the_brief_changes_between_tab_and_enter() {
+    fn what_it_does_stays_when_the_brief_changes_between_tab_and_enter() {
         let offer = |habit: Value| {
             let mut v = stall_item(1, "s-o", "offer");
             v["question"] = json!("Want me to message the reviewers that #431 is ready?");
@@ -11770,15 +11654,13 @@ mod assistant {
         );
         assert!(a.assistant.card_open());
         assert!(brief_rows(&a).1.starts_with("do Take it off the list."));
-        // Enter still asks first.
+        assert_eq!(act_line(&a, 140, 45), "mentions a message");
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.confirming());
-        assert!(foot_of(&lines_of(&a, 140, 45))
-            .contains("sends a message: send \"Yes, go ahead\"? y send · n cancel"));
+        assert!(screen(&a, 140, 45).contains("\" · mentions a message · sends in "));
     }
 
     #[test]
-    fn a_screened_answer_picked_by_number_asks_and_one_typed_by_hand_does_not() {
+    fn a_screened_answer_picked_by_number_says_so_and_one_typed_by_hand_does_not() {
         let card = || {
             let mut a = card_app_with(
                 vec![card_item(1, "held", |v| {
@@ -11794,12 +11676,15 @@ mod assistant {
         let mut a = card();
         ch(&mut a, '3');
         assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
-        assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(a.assistant.confirming());
+        assert_eq!(
+            act_line(&a, 120, 34),
+            "mentions a deploy · mentions a purge"
+        );
         // The owner's own words go as they are.
         let mut a = card();
         ch(&mut a, ' ');
         type_text(&mut a, "deploy it tomorrow");
+        assert_eq!(act_line(&a, 120, 34), "");
         assert!(matches!(send_held(&mut a), Action::AssistantAnswer { .. }));
     }
 

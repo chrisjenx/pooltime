@@ -142,7 +142,7 @@ impl App {
         self.part_in_sight();
     }
 
-    /// Scroll the full card so the marked question, what is being typed or the y/n shows (a page
+    /// Scroll the full card so the marked question, what is being typed or what `enter` does shows (a page
     /// does it by itself).
     pub(super) fn part_in_sight(&mut self) {
         if !self.assistant.card_open() {
@@ -247,8 +247,8 @@ pub(super) fn part_lines(
                 }
             }
             out.whole.push((from, out.len()));
-            // Only typed lines are ever out of sight when the y/n comes.
-            if shown.asked && long && !typed {
+            // Only typed lines are ever out of sight while what sending does is said, or asked.
+            if (shown.asked || shown.tells) && long && !typed {
                 out.pinned.push((from, out.len()));
             }
             long |= typed;

@@ -5,7 +5,7 @@
 
 use pooltime_plugin::{Peek, ToolStatus};
 
-use super::asks::{mention, named, Asks, Unit};
+use super::asks::{asks, Asks, Unit};
 use super::first::{Owed, Stage};
 use super::{
     asked, has_question, is_draft, one_line, plain_reason, plural, sent_and_open, sentence,
@@ -109,12 +109,8 @@ pub(super) struct Brief {
     /// The reply the rule of thumb would give, when it gives one: a ready-made reply of the
     /// same kind leaves the numbered answers when something else is recommended.
     pub rule_say: Option<String>,
-    /// The owner always decides this one: a reply is sent only after a second question.
+    /// The owner always decides this one.
     pub always_ask: bool,
-    /// What sending the recommended reply would do, when `enter` after `tab` must ask first
-    /// (`deletes data`, `sends a message`): an item the owner always decides, or a reply or
-    /// question the keyword screen hits.
-    pub confirm: Option<Asks>,
     /// The reply is only a guess: it rests on no rule or past answer. Shown as `My guess`
     /// wherever it shows.
     pub guess: bool,
@@ -221,21 +217,15 @@ pub(super) fn said(
         .collect()
 }
 
-/// How many of `picks` are what the assistant guessed.
-pub(super) fn guessed_in(parts: &[BriefPart], picks: &[Option<usize>]) -> usize {
-    parts
-        .iter()
-        .zip(picks)
-        .filter(|(p, n)| n.is_some() && **n == p.pick && p.guessed())
-        .count()
-}
-
-/// What sending the reply built from `picks` would do, when it must be asked first.
-pub(super) fn confirm_built(
+/// What sending the reply built from `picks` does ([`asks`]). `own`: another question has the owner's
+/// own words, so what the decision as a whole names may be about those: they are not looked at.
+pub(super) fn asks_built(
     i: &AItem,
     peek: Option<&Peek>,
     b: &Brief,
     picks: &[Option<usize>],
+    own: bool,
+    prs: &[(u64, bool)],
 ) -> Option<Asks> {
     let units: Vec<Unit> = (b.parts.iter().zip(picks))
         .filter_map(|(p, n)| {
@@ -243,19 +233,19 @@ pub(super) fn confirm_built(
                 label: &p.label,
                 asked: vec![p.label.as_str(), p.ask.as_str()],
                 reply: p.options.get((*n)?)?,
+                prs,
             })
         })
         .collect();
-    asks(i, peek, units, guessed_in(&b.parts, picks))
+    asks_of(i, peek, &units, (!own, b.parts.len() == 1))
 }
 
-/// What sending `reply` to item `i` would do, when it must be asked first: the same for one agreed
-/// with, picked by its number or built from several.
-pub(super) fn confirm_one(
+/// What sending `reply` to item `i` does: the same for one agreed with and one picked by its number.
+pub(super) fn asks_one(
     i: &AItem,
     peek: Option<&Peek>,
     reply: &str,
-    guesses: usize,
+    prs: &[(u64, bool)],
 ) -> Option<Asks> {
     let asked = question_text(i, peek);
     let topic = i.brief.as_deref().and_then(|b| b.topic.as_deref());
@@ -263,8 +253,55 @@ pub(super) fn confirm_one(
         label: topic.unwrap_or_default(),
         asked: all_asked(i, asked.as_deref()),
         reply,
+        prs,
     };
-    asks(i, peek, vec![unit], guesses)
+    asks_of(i, peek, &[unit], (true, true))
+}
+
+/// Whether `open`, the question that is open in the session of item `i` in the words of its machine,
+/// is in the words of the item's own.
+pub(super) fn is_its_question(i: &AItem, peek: Option<&Peek>, open: &str) -> bool {
+    let labels: Vec<&str> = match asked(peek) {
+        [q] => q.options.iter().map(|o| o.label.as_str()).collect(),
+        _ => i.suggested_answers.iter().map(String::as_str).collect(),
+    };
+    let open = guess::plain(&strip_question(open, &labels));
+    let parts = i
+        .brief
+        .iter()
+        .flat_map(|b| b.parts.iter().map(|p| p.ask.as_str()));
+    let peeked = asked(peek).iter().map(|q| q.question.as_str());
+    question_text(i, peek).is_some_and(|q| q == open)
+        || parts
+            .chain(peeked)
+            .any(|q| guess::plain(&one_line(q)) == open)
+}
+
+/// `whole`: what the decision as a whole names is about `units`. `alone`: it asks one thing.
+fn asks_of(
+    i: &AItem,
+    peek: Option<&Peek>,
+    units: &[Unit],
+    (whole, alone): (bool, bool),
+) -> Option<Asks> {
+    let question = question_text(i, peek);
+    // What a judge held it for.
+    let held_for = i.reason.trim().strip_prefix("keyword screen: ");
+    let held_for = held_for.map(|r| r.split(':').next().unwrap_or(r));
+    let for_good = i.brief.as_deref().is_some_and(|b| b.irreversible);
+    let (around, held_for) = match whole {
+        true => (all_asked(i, question.as_deref()), held_for),
+        false => (Vec::new(), None),
+    };
+    let mark = red_mark(i);
+    asks(units, around, held_for, for_good, (mark.as_deref(), alone))
+}
+
+/// The risk item `i` is marked with. A matter of taste or direction is none, and nor is what only is
+/// always the owner's.
+pub(super) fn red_mark(i: &AItem) -> Option<String> {
+    let tag = super::risk_tag(i).filter(|(tag, red)| *red && tag != "your call");
+    tag.map(|(tag, _)| tag)
 }
 
 /// What a brief is made from, besides the item.
@@ -302,7 +339,6 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
         basis: None,
         rule_say: None,
         always_ask: i.always_ask,
-        confirm: None,
         guess: false,
         topic: None,
         parts: Vec::new(),
@@ -346,7 +382,6 @@ pub(super) fn brief(i: &AItem, f: &BriefIn) -> Brief {
     if let Rec::Say(r) = &mut b.rec {
         // Claude Code's mark is no part of what is sent.
         *r = guess::plain(r);
-        b.confirm = confirm_one(i, f.peek, r, usize::from(b.guess));
     }
     b
 }
@@ -363,104 +398,6 @@ fn all_asked<'a>(i: &'a AItem, asked: Option<&'a str>) -> Vec<&'a str> {
         .into_iter()
         .chain(judges.into_iter().flatten())
         .collect()
-}
-
-/// What is asked before the answers `units` to item `i` go out. The one rule for whether it is:
-/// the owner always decides it, it can't be undone, or what is asked or an answer names an act, a
-/// sign-off or a word of the keyword screen. What an answer says to it changes nothing: "No" may let
-/// it happen ("Any objection?").
-fn asks(i: &AItem, peek: Option<&Peek>, units: Vec<Unit>, guesses: usize) -> Option<Asks> {
-    if units.is_empty() {
-        return None;
-    }
-    let question = question_text(i, peek);
-    let around = all_asked(i, question.as_deref());
-    // What a judge held it for.
-    let held_for = i.reason.trim().strip_prefix("keyword screen: ");
-    let held_for = held_for.map(|r| r.split(':').next().unwrap_or(r));
-    let texts = units.iter().flat_map(|u| u.asked.iter().chain([&u.reply]));
-    let word = texts
-        .chain(&around)
-        .copied()
-        .chain(held_for)
-        .find_map(guess::hit);
-    let for_good = i.brief.as_deref().is_some_and(|b| b.irreversible);
-    if !i.always_ask && !for_good && word.is_none() {
-        return None;
-    }
-    let mut n = named(&units, !i.always_ask);
-    if n.acts.is_empty() {
-        let around = Unit {
-            label: "",
-            asked: around,
-            reply: "",
-        };
-        n = named(&[around], !i.always_ask);
-    }
-    if let Some(w) = word.filter(|_| n.acts.is_empty() && !i.always_ask) {
-        n.acts.push(format!("mentions {}", mention(w)));
-    }
-    let mut marked = false;
-    let call = match super::risk_tag(i).filter(|_| i.always_ask) {
-        // An act weighs more than whether it is a matter of design.
-        Some((t, _)) if t == "your call" && (n.acts.is_empty() || n.signs) => {
-            Some(your_call(i).to_owned())
-        }
-        Some((t, _)) if t == "your call" => Some(t),
-        // What the item is about, not what this answer does: said as that, where no act is.
-        Some((t, true)) => n.acts.is_empty().then(|| {
-            marked = true;
-            format!("marked \"{t}\"")
-        }),
-        Some((t, _)) => n.acts.is_empty().then_some(t),
-        None => i.always_ask.then(|| "always yours".to_owned()),
-    };
-    let for_good = n.for_good || (for_good && n.acts.is_empty() && !marked);
-    Some(Asks {
-        refused: None,
-        // Said once: "deletes data" is what can't be undone.
-        call: call.filter(|_| !for_good),
-        for_good,
-        acts: n.acts,
-        verb: n.verb,
-        guesses,
-    })
-}
-
-/// What kind of call a decision about the direction of the work is, from the judge's reason
-/// and the question: what is at stake, where "your call" would only say whose it is. A design call
-/// only where something seen is named; taste alone is the product's.
-fn your_call(i: &AItem) -> &'static str {
-    let reason = i.reason.to_lowercase();
-    let reason = reason
-        .strip_prefix("hard limit: direction")
-        .unwrap_or(&reason);
-    let asked = i.question.as_deref().unwrap_or_default().to_lowercase();
-    let said = format!("{reason} {asked}");
-    let has = |words: &[&str]| {
-        said.split(|c: char| !c.is_alphanumeric())
-            .any(|w| words.contains(&w))
-    };
-    if has(&[
-        "visual", "design", "designs", "look", "looks", "colour", "colours", "color", "layout",
-        "mock", "mocks", "screen", "copy",
-    ]) {
-        "your design call"
-    } else if has(&[
-        "product",
-        "taste",
-        "scope",
-        "quality",
-        "rule",
-        "policy",
-        "feature",
-        "customers",
-        "users",
-    ]) {
-        "your product call"
-    } else {
-        "your call"
-    }
 }
 
 /// Why no guess may stand on item `i`, whatever a server said ("belt and braces"): what the
@@ -884,7 +821,7 @@ pub(super) fn rests_on(b: &Brief, confidence: Option<&str>) -> Option<String> {
 }
 
 /// Why, for the line under the answers, and (for a rule of thumb) that it is one. None for no
-/// suggestion. That it is a guess, and that it asks first, have their own places.
+/// suggestion. That it is a guess has its own place.
 pub(super) fn why_line(b: &Brief, level_now: Level) -> Option<String> {
     if matches!(b.rec, Rec::NoLean(_)) {
         return None;

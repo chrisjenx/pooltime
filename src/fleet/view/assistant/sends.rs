@@ -4,10 +4,12 @@
 
 use std::time::{Duration, Instant};
 
+use super::asks::{self, cut_cols, Act, Asks, NAME_MOST};
 use super::reply::Reply;
-use super::{clock, item_label, AItem, App, State, ViewMode, AGREE_AFTER};
+use super::{clock, item_label, AItem, App, Confirm, State, ViewMode, AGREE_AFTER};
+use crate::fleet::proto::FleetSession;
 use crate::fleet::view::app::Action;
-use crate::fleet::view::model::move_under_way;
+use crate::fleet::view::model::{move_under_way, needs_input, work_group, Group};
 
 /// How long an answer given on a project's page waits before it goes: `u` takes it back. A flag
 /// that is dismissed waits as long.
@@ -20,6 +22,15 @@ pub(in crate::fleet::view) const HOLD: Duration = Duration::from_secs(5);
 pub(super) struct Words {
     pub text: String,
     pub reply: Reply,
+    /// What they do where they went past a refusal to another question than their own.
+    pub anyway: Option<Asks>,
+}
+
+impl Words {
+    /// What sending them does.
+    pub(super) fn asks(&self) -> Option<&Asks> {
+        self.anyway.as_ref().or(self.reply.asks.as_ref())
+    }
 }
 
 /// How far an answer has got.
@@ -40,6 +51,13 @@ pub(super) enum Way {
     },
 }
 
+impl Way {
+    /// Whether it is with the session's machine: what follows is more words.
+    pub fn there(&self) -> bool {
+        matches!(self, Way::Sent { .. })
+    }
+}
+
 /// An answer the owner gave: held, on its way or sent.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Answered {
@@ -50,11 +68,67 @@ pub(super) struct Answered {
     /// answer (the item is resolved).
     pub more: bool,
     pub way: Way,
+    /// The machine its session was on when it went.
+    pub machine: Option<String>,
     /// The answer that was sent before these further words: its line is back when they are
     /// taken back.
     pub before: Option<Box<Answered>>,
     /// These words had come back before: taken back again, they are where they were.
     pub returned: Option<Box<Returned>>,
+}
+
+/// Words that a machine has and could not wake their session for: they go when that next starts, so
+/// they are never sent again from here. Nothing that is written, sent or taken back beside a note
+/// changes it. It is dropped when its session was seen to start on that machine; once that moved the
+/// note is lost, and the owner's to take up or clear.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Note {
+    pub id: u64,
+    /// The decision or the session they were for ([`Answered::item`]).
+    pub item: Box<AItem>,
+    pub text: String,
+    /// The machine that has them; none until the view has seen their session.
+    pub machine: Option<String>,
+    /// When they were queued (Unix ms).
+    pub at: u64,
+    /// The session did not run when they were queued, or was seen not to since: once it does, it has
+    /// started.
+    pub idle: bool,
+    /// The session was seen on another machine. A move leaves no queue behind, so they don't go, even
+    /// if it comes back.
+    pub lost: bool,
+    /// The owner took it off its row, where it can't be stopped from going.
+    pub hidden: bool,
+}
+
+impl Note {
+    /// Where it is queued.
+    pub fn on(&self) -> String {
+        let on = self.machine.as_deref().unwrap_or("its machine");
+        format!("queued on {on}")
+    }
+
+    pub fn shows(&self) -> bool {
+        self.lost || !self.hidden
+    }
+
+    /// What `s`, its session as it is now, says of it. Whether it went.
+    fn seen(&mut self, s: &FleetSession) -> bool {
+        let on = self.machine.get_or_insert_with(|| s.machine.clone());
+        self.lost |= s.machine != *on;
+        if self.lost || s.offline_since.is_some() {
+            return false;
+        }
+        let runs = runs(s);
+        let went = self.idle && runs;
+        self.idle |= !runs;
+        went
+    }
+}
+
+/// Whether a session has a process: that has sent what was queued for it as it started.
+fn runs(s: &FleetSession) -> bool {
+    s.info.status.is_some() || work_group(&s.info) == Group::Working
 }
 
 /// An answer that did not go through: its words, and why.
@@ -71,6 +145,8 @@ pub(super) struct Returned {
     /// The server has an answer and can't say whether it is this one (a profile that keeps no
     /// text): it is not asked again.
     pub cant_say: bool,
+    /// Its words were taken up at its questions: while any are kept there they are not here too.
+    pub taken_up: bool,
 }
 
 impl Returned {
@@ -103,7 +179,40 @@ fn name_it(reason: &str, item: &AItem) -> String {
     }
 }
 
+/// What a lost note says after its machine.
+const MOVED: &str = "but the session moved";
+
 impl State {
+    /// The notes of item `id`, oldest first.
+    pub(super) fn notes_of(&self, id: i64) -> impl Iterator<Item = &Note> {
+        self.notes.iter().filter(move |n| n.item.id == id)
+    }
+
+    /// Whether an answer to `id` is queued, and may still go.
+    pub(super) fn noted(&self, id: i64) -> bool {
+        self.notes_of(id).any(|n| !n.lost)
+    }
+
+    /// Whether `id` has a note to show.
+    pub(super) fn note_shows(&self, id: i64) -> bool {
+        self.notes_of(id).any(Note::shows)
+    }
+
+    /// Whether words for `id` were queued and don't go: they are the owner's again.
+    pub(super) fn note_lost(&self, id: i64) -> bool {
+        self.notes_of(id).any(|n| n.lost)
+    }
+
+    /// Whether `id` has words of the owner's beside its notes.
+    fn taken_line(&self, id: i64) -> bool {
+        self.answer_of(id).is_some() || self.has_words(id) || self.returned.contains_key(&id)
+    }
+
+    /// Whether item `id` was answered here.
+    pub(super) fn taken(&self, id: i64) -> bool {
+        self.answer_of(id).is_some() || self.noted(id)
+    }
+
     /// The answer to item `id`, when the owner gave one that is held, on its way or sent.
     pub(super) fn answer_of(&self, id: i64) -> Option<&Answered> {
         self.answered.iter().find(|a| a.item.id == id)
@@ -159,6 +268,7 @@ impl State {
                 unconfirmed,
                 more: a.more,
                 cant_say: false,
+                taken_up: false,
             },
         );
     }
@@ -195,9 +305,10 @@ impl App {
         // What is asked for is no answer: there is nothing to send it past.
         let asks = words.reply.asking().is_some();
         let force = force && !asks;
-        let sent = |a: &Answered| matches!(a.way, Way::Sent { .. });
+        let sent = |a: &Answered| a.way.there();
         let more = id < 0
             || returned.as_ref().is_some_and(|r| r.more)
+            || st.noted(id)
             || st.answer_of(id).is_some_and(sent);
         let before = st
             .answered
@@ -214,6 +325,7 @@ impl App {
                 now: false,
                 waits: false,
             },
+            machine: None,
             before,
             returned,
         });
@@ -299,6 +411,9 @@ impl App {
             let go = hurry || (now >= due && !wait);
             let (text, force, more) = (a.words.text.clone(), a.force, a.more);
             let session_id = a.item.session_id.clone();
+            let machine = s
+                .map(|s| s.machine.clone())
+                .or_else(|| self.assistant.last_on.get(&session_id).cloned());
             let Some(a) = self.assistant.answered.iter_mut().find(|a| a.item.id == id) else {
                 continue;
             };
@@ -309,6 +424,7 @@ impl App {
                 continue;
             }
             a.way = Way::Sending;
+            a.machine = machine;
             out.push(if asks {
                 Action::AssistantAsk(id)
             } else if more {
@@ -360,6 +476,8 @@ impl App {
         // As they are now, where they were taken up again.
         let up = |id: &i64| (st.replies.get(id)).filter(|r| r.answers() > 0);
         (st.returned.iter())
+            // The words of its that are kept have a line below.
+            .filter(|(id, r)| r.unconfirmed || up(id).is_some() || !st.is_up(**id))
             .map(|(id, r)| {
                 let why = (!r.unconfirmed).then_some(r.reason.as_str());
                 let text = up(id).map_or_else(|| r.words.text.clone(), Reply::text);
@@ -384,13 +502,31 @@ impl App {
             .chain(
                 st.answered
                     .iter()
-                    .filter(|a| !matches!(a.way, Way::Sent { .. }))
+                    .filter(|a| !a.way.there())
                     .filter(|a| a.words.reply.asking().is_none())
                     .map(|a| {
                         let held = matches!(a.way, Way::Held { .. });
                         line(&a.item, &a.words.text, held.then_some("it was still held"))
                     }),
             )
+            .chain(st.notes.iter().map(|n| {
+                let words = super::one_line(&n.text);
+                let name = match n.item.name.as_str() {
+                    "" => "a session",
+                    name => name,
+                };
+                let on = n.on();
+                let l = match n.lost {
+                    true => {
+                        format!("pooltime: not sent to {name}: \"{words}\" ({on}, {MOVED}).")
+                    }
+                    false => format!(
+                        "pooltime: {on} for {name}: \"{words}\". It goes when that session next \
+                         starts."
+                    ),
+                };
+                l.chars().filter(|c| !c.is_control()).collect()
+            }))
             .chain(st.asks_unsent())
             .collect()
     }
@@ -442,6 +578,159 @@ impl App {
         self.assistant_came_back(id, &text, now);
     }
 
+    /// The machine has the answer to item `id` and could not wake its session: a note of it stays.
+    pub fn assistant_queued(&mut self, id: i64, now: Instant) {
+        let at = self.wall_ms();
+        let st = &mut self.assistant;
+        let sent = |a: &Answered| a.item.id == id && a.way == Way::Sending;
+        let Some(n) = st.answered.iter().position(sent) else {
+            return;
+        };
+        let a = st.answered.remove(n);
+        // What was sent before it has its line again.
+        st.answered.extend(a.before.map(|b| *b));
+        st.note_ids += 1;
+        let note = Note {
+            id: st.note_ids,
+            item: a.item,
+            text: a.words.text,
+            machine: a.machine,
+            at,
+            idle: true,
+            lost: false,
+            hidden: false,
+        };
+        let said = format!("{}: {}", item_label(&note.item), note.on());
+        // Where it is now: it may have moved meanwhile. If it seems to run, that is from before: a
+        // start counts from here on. One that is not listed did not run, or it would not be queued.
+        let mut note = note;
+        let s = (self.snap.sessions.iter()).find(|s| s.info.session_id == note.item.session_id);
+        if let Some(s) = s.filter(|s| s.offline_since.is_none()) {
+            note.idle = !runs(s);
+            note.seen(s);
+        }
+        self.assistant.notes.push(note);
+        if self.mode != ViewMode::Assistant || !self.assistant.writing() {
+            let text = format!("{said}, which could not wake it: goes when it next starts");
+            self.set_status(text, false, now);
+        }
+    }
+
+    /// What a new snapshot says of the notes: those whose session started since went.
+    pub(in crate::fleet::view) fn notes_seen(&mut self) {
+        let sessions = &self.snap.sessions;
+        let st = &mut self.assistant;
+        for s in sessions {
+            let on = st.last_on.entry(s.info.session_id.clone()).or_default();
+            on.clone_from(&s.machine);
+        }
+        let lost = |st: &State| st.notes.iter().filter(|n| n.lost).count();
+        let before = lost(st);
+        st.notes.retain_mut(|n| {
+            let s = (sessions.iter()).find(|s| s.info.session_id == n.item.session_id);
+            !s.is_some_and(|s| n.seen(s))
+        });
+        if lost(st) > before {
+            // One that was hidden needs its row.
+            self.page_sync(Instant::now());
+        }
+    }
+
+    /// What `n` says after its words. `short`: on a narrow line.
+    pub(super) fn note_tail(&self, n: &Note, short: bool) -> String {
+        let on = n.on();
+        if n.lost {
+            return format!("{on}, {MOVED}: not sent");
+        }
+        if n.machine.is_some() && self.assistant_session_of(&n.item).is_none() {
+            return format!("{on}, which doesn't list the session now");
+        }
+        match short {
+            true => on,
+            false => format!("{on} · goes when it next starts"),
+        }
+    }
+
+    /// The item under the cursor, where it has a lost note.
+    pub(super) fn lost_here(&self) -> Option<i64> {
+        self.assistant
+            .here()
+            .filter(|id| self.assistant.note_lost(*id))
+    }
+
+    /// `space` on lost notes: their words are the owner's draft again, before what is there.
+    pub(super) fn take_lost(&mut self, id: i64) {
+        let writable = self.page_can_write();
+        let st = &mut self.assistant;
+        let lost = st.notes.iter().filter(|n| n.item.id == id && n.lost);
+        let (words, items): (Vec<_>, Vec<_>) =
+            lost.map(|n| (n.text.clone(), n.item.clone())).unzip();
+        st.notes.retain(|n| !(n.item.id == id && n.lost));
+        if writable {
+            self.say_open();
+            self.assistant.write_before(words);
+        } else if let Some(item) = items.into_iter().next() {
+            // Its decision is closed: they go to the session as words that came back do.
+            // What is written there, at however many questions, goes on after them.
+            let mut words = words;
+            if let Some(mut draft) = st.replies.remove(&id) {
+                draft.drop_picks();
+                let (now, kept) = draft.split();
+                words.extend(now.has_typed().then(|| now.text()));
+                st.replies.extend(kept.map(|r| (id, r)));
+            }
+            let text = words.join("\n");
+            let back = Returned {
+                words: Words {
+                    reply: Reply::own((*item).clone(), &text),
+                    text,
+                    anyway: None,
+                },
+                item,
+                reason: "the session moved".into(),
+                force: false,
+                unconfirmed: false,
+                more: true,
+                cant_say: false,
+                taken_up: false,
+            };
+            st.returned.insert(id, back);
+            self.say_open();
+        }
+        self.say_edited();
+    }
+
+    /// `x` on a note: the oldest lost one is cleared, with its words said once more; one that may
+    /// still go is only taken off its row. Whether there was one.
+    pub(super) fn clear_note(&mut self, now: Instant) -> bool {
+        let Some(id) = self.assistant.here() else {
+            return false;
+        };
+        let notes = &mut self.assistant.notes;
+        let said = if let Some(n) = notes.iter().position(|n| n.item.id == id && n.lost) {
+            let n = notes.remove(n);
+            format!("cleared: \"{}\"", super::one_line(&n.text))
+        } else {
+            let mut on = None;
+            for n in notes.iter_mut().filter(|n| n.item.id == id && n.shows()) {
+                n.hidden = true;
+                on = on.or(Some(n.machine.clone().unwrap_or("its machine".into())));
+            }
+            let Some(on) = on else {
+                return false;
+            };
+            // A decision has no other line; words that wait there keep it.
+            let words = self.assistant.taken_line(id);
+            if let Some(p) = self.assistant.page.as_mut().filter(|_| !words) {
+                p.order.retain(|x| *x != id);
+            }
+            format!("hidden here; {on} may still send it")
+        };
+        self.page_sync(now);
+        self.set_status(said, false, now);
+        true
+    }
+
     fn assistant_returned(
         &mut self,
         id: i64,
@@ -461,12 +750,14 @@ impl App {
                     words: Words {
                         text: text.to_owned(),
                         reply: Reply::own(item.clone(), text),
+                        anyway: None,
                     },
                     item: Box::new(item),
                     force,
                     unconfirmed,
                     more: false,
                     cant_say: false,
+                    taken_up: false,
                 },
             );
         }
@@ -474,6 +765,94 @@ impl App {
         if settle && reason_is_checked(self.assistant.returned.get(&id)) {
             self.assistant.settle.push((id, text.to_owned()));
         }
+    }
+
+    /// The question that is open in the session the y/n `c` is about, where the view knows it. Sent
+    /// past the refusal, the words answer that one, whatever they were given to.
+    fn open_question(&self, c: &Confirm) -> Option<String> {
+        let s = self.assistant_session_of(&self.assistant.returned.get(&c.id)?.item)?;
+        let needs = s.info.needs.as_deref().filter(|_| needs_input(&s.info))?;
+        let q = super::one_line(needs.strip_prefix("answer: ").unwrap_or(needs));
+        (!q.is_empty()).then_some(q)
+    }
+
+    /// Where the words of `c` go past the refusal, and what they do there: the open question, if it is
+    /// known, and the acts it names. None: it is the one they were for, and they do what they do for
+    /// it (`asks`).
+    fn elsewhere(&self, c: &Confirm, asks: Option<&Asks>) -> Option<(Option<String>, Asks)> {
+        let Some(open) = self.open_question(c) else {
+            return Some((None, Asks::default()));
+        };
+        let item = self.assistant.card_item();
+        let prs = item.as_ref().map(|i| self.prs_of(i)).unwrap_or_default();
+        // Allowing a command is no sign-off.
+        let about = open.strip_prefix("approve ").unwrap_or(&open);
+        let acts = asks::of_question(about, &c.text, &prs);
+        let own = item.filter(|i| {
+            let peek = self.assistant.card.as_ref().and_then(|c| c.peek.as_ref());
+            super::brief::is_its_question(i, super::item_peek(i, peek), &open)
+        });
+        // The same words ("Continue?") may be asked about something else: what is done for sure has
+        // to be in them.
+        let sure = |all: &[Act]| all.iter().any(|a| a.sure);
+        let plain = asks.map_or(&[][..], |a| &a.acts);
+        if own.is_some() && (sure(&acts) || !sure(plain)) {
+            return None;
+        }
+        // Then it may be the decision's own as well, with its risk.
+        let marks = own.and_then(|i| super::brief::red_mark(&i));
+        let marks = marks.into_iter().collect();
+        Some((Some(open), Asks { marks, acts }))
+    }
+
+    /// What `y` does, and whether that is what the answer does for its own question (`asks`).
+    pub(super) fn anyway(&self, asks: Option<&Asks>) -> (Vec<(String, bool)>, bool) {
+        let Some(c) = &self.assistant.confirm else {
+            return (Vec::new(), false);
+        };
+        let Some((open, does)) = self.elsewhere(c, asks) else {
+            let all = asks.map(|a| a.pieces(NAME_MOST, false));
+            return (all.unwrap_or_default(), true);
+        };
+        // They are whole above.
+        let words = cut_cols(&super::one_line(&c.text), 30);
+        let text = match open {
+            Some(q) => format!("answers \"{}\" with \"{words}\"", cut_cols(&q, 100)),
+            None => format!("sends \"{words}\" to whatever it asks now"),
+        };
+        let does = does.pieces(NAME_MOST, false);
+        ([(text, true)].into_iter().chain(does).collect(), false)
+    }
+
+    /// The same for the held row and the footer, once `y` was pressed: None where the answer does what
+    /// it does for its own question.
+    pub(super) fn anyway_held(&self, c: &Confirm, asks: Option<&Asks>) -> Option<Asks> {
+        let (open, mut does) = self.elsewhere(c, asks)?;
+        let text = match open {
+            Some(q) => format!("answers \"{q}\""),
+            None => "goes to whatever it asks now".to_owned(),
+        };
+        let (sure, lasts) = (true, false);
+        does.acts.insert(0, Act { text, sure, lasts });
+        Some(does)
+    }
+
+    /// The y/n that is asked: why the server wants a second thought. `own`: the question that is open
+    /// is the one it was for, which the line above does not say.
+    pub(super) fn asked_lines(&self, own: bool) -> Vec<String> {
+        let Some(c) = &self.assistant.confirm else {
+            return Vec::new();
+        };
+        // A reason that names the session needs no label before it.
+        let lead = if c.reason.starts_with(&c.label) {
+            String::new()
+        } else {
+            format!("{}: ", c.label)
+        };
+        let open = self.open_question(c).filter(|_| own);
+        let open = open.map(|q| format!("It asks now: \"{}\"", cut_cols(&q, 100)));
+        let send = format!("{lead}{}. Send anyway? y send · n cancel", c.reason);
+        open.into_iter().chain([send]).collect()
     }
 
     /// Say that the answer to `id` came back: on its own line of its page, which takes neither
@@ -535,6 +914,7 @@ impl App {
                     force: false,
                     more: r.more,
                     way: Way::Sending,
+                    machine: None,
                     before: None,
                     returned: None,
                 });
@@ -616,10 +996,9 @@ impl App {
             Way::Sent { at, .. } => {
                 let mut t = format!("sent {}", clock(*at));
                 if !short {
-                    let again = self.assistant_session_of(&a.item).is_some_and(|s| {
-                        super::super::model::work_group(&s.info)
-                            == super::super::model::Group::Working
-                    });
+                    let again = self
+                        .assistant_session_of(&a.item)
+                        .is_some_and(|s| work_group(&s.info) == Group::Working);
                     t.push_str(if again {
                         " · working again"
                     } else {

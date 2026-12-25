@@ -374,17 +374,12 @@ fn u_takes_back_the_newest_of_answers_and_to_dos() {
 
 #[test]
 fn leaving_the_page_sends_a_dismissal_once() {
-    let ways: [fn(&mut App); 4] = [
+    let ways: [fn(&mut App); 3] = [
         |a| {
             press(a, KeyCode::Left);
         },
         ctrl_n,
         ctrl_s,
-        // Off to a decision's card.
-        |a| {
-            at(a, "Empty-cart line");
-            press(a, KeyCode::Right);
-        },
     ];
     for (n, leave) in ways.into_iter().enumerate() {
         let mut a = paged(shop());

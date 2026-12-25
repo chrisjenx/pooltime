@@ -119,6 +119,11 @@ enum Msg {
         reason: String,
         unconfirmed: bool,
     },
+    /// The machine has the owner's words for this item's session and could not wake it: they go when
+    /// it next starts.
+    AssistantQueued {
+        id: i64,
+    },
     /// The server has an answer to the item and keeps no text to tell whose.
     AssistantCantSay {
         id: i64,
@@ -969,12 +974,7 @@ fn send_answer(
         } => rt.spawn(async move {
             let msg = match c.reply(&session_id, &text, &[]).await {
                 Ok((_, r)) if r.ok => Msg::AssistantSent { id },
-                Ok((m, r)) => Msg::AssistantRestore {
-                    id,
-                    text,
-                    reason: r.error.unwrap_or_else(|| format!("{m} refused it")),
-                    unconfirmed: false,
-                },
+                Ok((m, r)) => say_refused(id, text, &m, r.error),
                 Err(e) => answer_failed(id, text, true, &e),
             };
             let _ = tx.send(msg);
@@ -1008,6 +1008,26 @@ fn send_answer(
         }
         _ => return None,
     })
+}
+
+/// The words `text` to a session that `machine` answered with `error`: it did not take them, or
+/// has them and could not wake the session.
+fn say_refused(id: i64, text: String, machine: &str, error: Option<String>) -> Msg {
+    let error = error.unwrap_or_else(|| format!("{machine} refused it"));
+    if is_queued(&error) {
+        return Msg::AssistantQueued { id };
+    }
+    Msg::AssistantRestore {
+        id,
+        text,
+        reason: error,
+        unconfirmed: false,
+    }
+}
+
+/// Whether a session's machine says that it has the words and could not wake it.
+fn is_queued(error: &str) -> bool {
+    error.contains(crate::fleet::claude::actions::REPLY_QUEUED)
 }
 
 /// What the server's `item` (`None`: it could not be asked) says of the answer `text` to it.
@@ -1251,6 +1271,9 @@ fn answer_failed(id: i64, text: String, force: bool, e: &anyhow::Error) -> Msg {
     {
         return Msg::AssistantConflict { id, text, reason };
     }
+    if refused.is_some_and(|r| is_queued(&r.message)) {
+        return Msg::AssistantQueued { id };
+    }
     // Once the server had it, it may still be delivering it (a reply waits on the session's
     // machine): only a refusal, or never having reached the server, is a plain "not sent".
     let connected = !e.chain().any(|c| {
@@ -1427,6 +1450,7 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
                 reason,
                 unconfirmed,
             } => app.assistant_restore(id, text, reason, unconfirmed, now),
+            Msg::AssistantQueued { id } => app.assistant_queued(id, now),
             Msg::AssistantCantSay { id } => app.assistant_cant_say(id),
             Msg::AssistantSettled { id, arrived } => app.assistant_settled(id, arrived, now),
             Msg::AssistantConflict { id, text, reason } => {

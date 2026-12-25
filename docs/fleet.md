@@ -2416,7 +2416,7 @@ answer, or when the session stops without asking anything more, or on the same w
 ```
 
 It goes as an answer does: `tab` ticks it and sends nothing, `enter` holds it for 5 seconds (`asking for a picture ·
-sends in 4s · u take it back`), and `u` puts the tick back. It never asks y/n, since it decides nothing. A number ticks
+sends in 4s · u take it back`), and `u` puts the tick back. A number ticks
 that answer in its place, `esc` or `ctrl+c` unticks it, and words you write go before it. Where you have an answer
 already `tab` changes nothing and says how to clear it. A decision with several questions has one ask for all of them. A held
 ask does not go once the question changed, was answered or was asked about elsewhere.
@@ -2776,8 +2776,8 @@ A decision is called by its topic when the judge wrote one, else by the first cl
 of you (all of it up to 48 characters). It has the same name open or not; on a line that is not open the rest of
 that sentence follows in grey, where all of it fits.
 
-The decision under the cursor is open: the card's brief (below) and its answers, each in full. When
-agreeing asks y/n first, its title line says `y/n first`. On an answered line the cursor shows
+The decision under the cursor is open: the card's brief (below) and its answers, each in full. Once `enter` would send, a line under its answers says
+[what that does](#what-sending-does) (`enter  merges #12`). On an answered line the cursor shows
 the whole reply, an answer to a line. The others are two
 lines each, or one where the judge wrote no topic: the second would say the first again. When not all of them fit, room goes in this order: the blank lines between the closed
 decisions, those around the open one, the one inside it, the closed ones' second line, then of the
@@ -2786,25 +2786,28 @@ what it needs and its answers never go. Under 100 columns closed decisions are o
 and the project's own two lines go first. After that the page scrolls (`Decisions · 3 of 12`). An
 answer ready to agree with comes first, then those with a guess, then the rest, and last what is to be
 left alone, each by the longest wait; the order holds while the page is
-open, and what arrives meanwhile goes last (`· 1 new`). Below them are the project's other sections,
-folded: Working, To check and Handled since you last looked. From 158 columns the right side shows
+open, and what arrives meanwhile goes last (`· 1 new`). Above them, under `To do`, is a line for each
+session of the project that has a flag up, with what it needs you to do. They take half of the screen at most, and one
+line in all on a very short one while the cursor is on something else. Below them are the project's other sections:
+Working, Other sessions, To check and Handled since you last looked. They are folded, and open on a page with nothing
+to decide. The [sessions](#the-sessions-of-a-project) of a folded one are named on its line. From 158 columns the right side shows
 what the open decision's session said and its recent lines (and, on the first screen, the decisions of
 the project under the cursor).
 
 | Key | Does |
 |---|---|
-| `↑` `↓`, the wheel, a click | move between the decisions and the sections; a click never agrees, picks or sends |
+| `↑` `↓`, the wheel, a click | move between the to-dos, the decisions and the sections; a click never agrees, picks or sends |
 | `tab` | agree: the suggested answer, or [asking the session first](#asking-the-session-first), gets a tick; any other suggested action is done at once. It never sends |
 | `1`-`9` | tick that answer; of several questions, answer the marked one |
 | `backspace` | of several questions, back to the one before |
-| `space`, `r` | write your own words under what the cursor is on: a question, an answered decision (more for its session) or a session |
+| `space`, `r` | write your own words under what the cursor is on: a question, an answered decision (more for its session), a to-do (to its session) or a session |
 | `/` | write on the line at the bottom: new work in this project (below) |
-| `enter` | send what is given (see below). With nothing given it does nothing; with nothing left to decide it opens the next project of the profile |
-| `u` | take the newest held answer back; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
-| `→` | the item's card; on a section, open or close it |
+| `enter` | send what is given (see below). With nothing given it does nothing; with nothing left to decide, and once no answer is held, it opens the next project of the profile (a dismissed to-do goes then) |
+| `u` | take back the newest of what is held, an answer or a dismissed to-do; else bring back what `x` took off the list, the latest first; else undo a reply the assistant sent |
+| `→` | the item's card; on a session's row or a to-do, the session; on a section, open or close it; on `14 older ▸`, show them |
 | `o` | open the session |
 | `b` | open the pull request the footer names in the browser: the one the brief mentions, else the newest open one, else the newest draft; only a plain web link (`https://` or `http://`, the session list's rule) is opened |
-| `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then) |
+| `x` | take the decision off the list (`u` brings it back, unless the session has an open stall item, held or a shadow reply waiting, or a newer item by then). On a to-do: dismiss it, held for 5 seconds like an answer (`dismissed · sends in 3s · u take it back`) |
 | `t` | take the session over, or hand it back |
 | `k` / `w` | a reply it sent, or would have sent, was right / was wrong (with an optional note). Only kept replies count toward `autopilot` |
 | `l` / `L` / `c` | the project's level / this session's own level / the project's care |
@@ -2822,7 +2825,8 @@ number of the answer you picked. `space` opens a line under the question, and wh
 
 While you write, every key is text: the arrows, `shift+enter` for a new line, a paste with its lines, and the
 completions of the session list's reply (`@file`, a leading `/command`). `esc` stops writing and keeps the words as the
-answer, `ctrl+c` clears them. `enter` on an empty line only closes it, and the footer says so. Your words go out as you
+answer, `ctrl+c` clears them. `enter` on an empty line only closes it, and the footer says so: an answer you
+had ticked shows again, and the next `enter` sends it. Your words go out as you
 typed them, and while a question has them none of its answers is
 ticked. More than 8 rows of them scroll (`↑ 3 lines`).
 
@@ -2833,11 +2837,8 @@ sends nothing. When what is asked changes while you answer, the decision's title
 
 What you gave and did not send stays with its decision when you move on, leave the page or the mode, or when the
 lists change (`2 answers, not sent`, `your words, not sent`; one that was sent and did not arrive says `2 answers came
-back`, or why). Ticks go when the decision closes, your words never do;
+back`, or why). Ticks go when the decision closes or its question reads otherwise, your words never do;
 quitting prints them. `esc` on words that are not sent says so, and a second one leaves the page with the words kept.
-
-**Words to a session.** `space` on a session's row (under Working, say) writes to that session: the footer names it, and
-the words are held like an answer.
 
 **New work.** The line at the bottom of a project's page (and of its cards) belongs to that project. `/` writes on it, and
 `enter` starts a new session there with the words as its task, in the page's profile, on the machine an
@@ -2855,29 +2856,57 @@ answer is held for 5 seconds: `you said "Keep the short one" · sends in 4s · u
 and `sent 13:53`
 only once the server has confirmed it.
 
-Some replies ask first, as on the card (`can't be undone, "Old photos": send "…"? y delete and send · n cancel`),
-and the hold starts after `y`. One rule holds for the suggested reply (`tab`), an answer picked by its number and a reply
-built from several questions. It asks when:
+#### What sending does
 
-- the item is one you always decide, or the judge said that the answer can't be undone;
-- what is asked or the answer names an act that can't be taken back, a sign-off, or a word of the keyword screen
-  (or the judge held the item for the screen).
+`enter` sends without asking. What the answer does is said before, on a line under the answers, from the moment `enter`
+would send it, and again on its held line for the 5 seconds in which `u` takes it back:
 
-An answer that declines asks as well: "No" lets it happen where the question was "Any objection?". Words you type
-yourself never ask; a tick does also when it goes as further words, since the answer before it did arrive after all.
+```
+    I'd say    ✓  Merge it
+               2  Not yet
+    enter      merges #12
 
-The y/n is the last line of the decision, right under the answers as they go out, and no other key acts while it
+  Merge #12               you said "Merge it" · merges #12 · sends in 5s · u take it back
+```
+
+The line is there for the suggested reply (`tab`), an answer picked by its number and a reply built from several
+questions, when what is asked or the answer names an act that can't be taken back, a sign-off or a word of the keyword
+screen, or the judge said that it can't be undone. It is amber for what the answer does for sure (`merges #12`,
+`signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named (`mentions a
+merge`). A number is
+named only when it is one of the session's open pull requests or is written `PR #12`: any other may be an issue's, and the
+line just says `merges`.
+Where the judge marked the decision with a risk (deletes data, spends money, goes public, contacts someone, a risky
+deploy, secrets, a physical step), the line always says so, whatever you ticked: `this decision is marked "deletes
+data"`, or beside other acts `merges #12 · marked "deletes data"`. It goes without only where the decision asks one
+thing, and the answer is named as doing that same act and no more (`deletes "Old backups"`). "Keep them" has it too: the line never says that something will not happen, as a
+"No" may be what lets it. A decision that can't be undone, with no act named, is `marked "can't be undone"` the same way.
+Where there is little room a mark is `deletes data?`. Words you type yourself have none. With nothing ticked, nothing marks
+a decision that would have one. The line never gives way to make room (why does, first) and stays in sight when the
+answers are longer than the screen, on the page and on the card.
+
+A held line always has the act, how long is left and `u`. In less room your words go first, then the act's name is cut.
+The footer says it too, in amber and with the time left, since the line may be out of sight in a long list: `u take back:
+merges #12 · 5s`, your answer where it does nothing of note (`u take back: "West" · 5s`), or the to-do you dismissed
+(`u take back: dismisses "Plug in your iPhone" · 5s`). While you write, or a picker
+is open, `u` is a letter or does something else: the held line says `esc, then u takes it back` where it has the room.
+
+`Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
+checked. It is the last line of the decision, right under the answers as they go out, and no other key acts while it
 asks. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
-y/n stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed are
-ever cut when it comes: what is ticked further on, and a question that goes without an answer, stay above the y/n.
+question stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed
+are ever cut when it comes: what is ticked further on, and a question that goes without an answer, stay above it.
 It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`
 goes back to the answers as they were (`nothing sent`).
 
 **No key sends more than one answer**, and none agrees to more than one. After the cursor moved on by
 itself, a key meant for the decision before never acts on the next. After your own answer or `x`,
-`enter` and the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
-assistant sent) are ignored for 600 ms, and `tab`, which only ticks, for 150 ms: `tab` and
-`enter` in turn answer one decision after another without a wait. When the page changed under you instead (the row was answered
+the keys that act at once (`t` `l` `L` `c` `x` `k` `b`, and `u` on a reply the
+assistant sent) are ignored for 600 ms, and `tab` and `enter` for 150 ms: `tab` and
+`enter` in turn answer one decision after another without a wait, and `enter` alone does nothing there. A decision the
+cursor comes to by itself never has a live answer: what you gave there before is grey (`Not sent`) until `tab` takes it up
+(`tab your answers again`). While an answer is held, `enter` never opens the next project, so it can't cut the 5
+seconds short. When the page changed under you instead (the row was answered
 elsewhere), `tab` and `enter` are ignored for 400 ms and the others for 1.5 seconds. Moving the cursor
 ends the wait of the keys that act at once. What the footer says of a key goes at the next one or a click, or after 6 seconds;
 an error stays for those. An ignored key says so in the footer and is ignored for
@@ -2885,7 +2914,8 @@ an error stays for those. An ignored key says so in the footer and is ignored fo
 
 An answer is never dropped quietly:
 
-- Leaving the page (`←`, `esc`, `→`, `o`, `ctrl+n`, `ctrl+s`) sends what is held at once. So does
+- Leaving the page (`←`, `esc`, `o`, `ctrl+n`, `ctrl+s`) sends what is held at once; opening a card (`→`) does not, and
+  `u` takes it back there too. So does
   quitting, closing the terminal window or stopping the view (`SIGTERM`), which wait up to 3 seconds
   for the server. Then a line is printed for each answer that didn't go (`pooltime: not sent to
   checkout-copy: "Keep the short one" (checkout-copy has moved on). It is still in Needs you.`) or
@@ -2895,10 +2925,13 @@ An answer is never dropped quietly:
   sent: checkout-copy has moved on`, `not sent: can't reach the fleet server`, `not sent: already
   answered`. Its answers are at their questions again when you move to it; when the cursor lands there by itself they
   show in grey (`You said`) and wait for `tab` (`tab your answers again`). On a row the cursor is not on they read `2 answers kept`:
-  `enter` acts on the open decision only, and what asked y/n before asks again. The project's line on the first screen
+  `enter` acts on the open decision only. The project's line on the first screen
   counts them (`1 not sent`). When the session has
   moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
-  sends it.
+  sends it. Sent that way the words answer whatever is open there, so the line above says what that is: `y`
+  `answers "Drop the old table?" with "Merge it"`, with the act that question names (`mentions a drop`), or
+  `sends "Merge it" to whatever it asks now` where the view doesn't know it. Only where the same question is
+  still open does it say what the answer does (`merges #12`), and `It asks now: "Merge #12 now?"` under it.
 - One the server took but never answered for reads `not confirmed: no answer from the fleet server`,
   and the view asks the server what became of it. A profile that keeps no text has no words to compare,
   so there it stays "not confirmed", and the view stops asking.
@@ -2912,6 +2945,55 @@ what is open: `Left open: #412 open · checks passed` (or `2 checks failed`, `ch
 1 with failed checks`, `Still running: 1 monitor`, `Left something open` when nothing open can be
 named).
 
+#### The sessions of a project
+
+Every session the page's header counts is on the page once: as a to-do, as a decision, under To check, under **Working**, or under
+**Other sessions**, which has the rest: done, failed, stopped, idle, scheduled, and one that asks with no decision held.
+Automated sessions and those on a machine that is offline are not counted and have no row. None of the rows under
+Working and Other sessions adds to what needs you. A session has two lines only where each is about something else: a to-do
+beside its decision, or beside its row under Other sessions while it asks something no decision has yet. A dismissed to-do
+keeps its line until the page closes, and you can write to its session there. When a flag goes up while the cursor is on
+the session's row, that row stays until the cursor leaves it.
+
+```
+ Working  2 ▸  payment-step · address-form
+
+ Other sessions  22 ▾
+❯   search-index                      Reindexed 1,204 products. The report is in docs/search.md.   18m
+    flaky-test-hunt                   failed · Gave up after 3 reruns                               1d
+    old-spike                         stopped                                                       5d
+    14 older ▸
+```
+
+One that asks is first (`asks · Which port does staging use?`, in amber), then the one that stopped last. The first 8
+show, and `→` on `14 older ▸` shows the others until the page closes; one that asks, one with your words and the row under
+the cursor are never among those. Under the cursor a long last line goes on under the row, up to three lines. A folded
+section names its sessions in the same order, and counts those that have no room (`· +3`). A row stays where it is while
+the cursor or words of yours that are not sent are on it: a session that starts work after your reply moves to Working once
+the cursor leaves.
+
+`space` on a session's row writes to that session: the footer names it, and the words are held like an answer, on its row.
+Where they don't fit there they are whole under it (`you said`). They go the way `pooltime view reply` sends them: a session that
+runs gets them, and one that is done, idle, failed or stopped is started again with them. Where that can't be done the words are back
+on the row with why: the machine is offline, the session is being moved, or it is gone.
+
+When the machine has the words and could not wake the session, they stay on the row as a **note** with that machine:
+`queued on mini-1 · goes when it next starts`. No key sends them again, and nothing you write, send or take back after
+them changes them. The note goes once the session is seen to start there. While the session is missing from the list it
+says `queued on mini-1, which doesn't list the session now`. `x` only takes the note off the row, as the words can't be
+stopped: `hidden here; mini-1 may still send it`.
+
+A move leaves the queue behind. Once the session is seen on another machine the words don't go any more, also if it comes
+back: the note reads `queued on mini-1, but the session moved: not sent`, and it counts as something that needs you, on
+the first screen and on the page. `space` moves its words into what you write, before what there is, and from then on they
+are a draft like any other. `x` clears the note, the oldest first, and says its words once more.
+
+A decision's queued answer is on its row the same way, and once that is lost the decision has its place on the page and
+the note again. The server has it down as answered and takes no second answer, so the words you send then go to the
+session as a message. What you have not cleared, and is not known to have arrived, is listed when you quit.
+
+#### The item card
+
 The **item card** leads with a short **brief** and what the assistant would answer, so the common
 case takes one look and one key. Its header line names the project and session on the left and, in
 grey, the kind of stall ("still running", "left open", "question", "offer", "waiting", "wants your
@@ -2919,8 +3001,7 @@ OK", "stopped partway", "asked earlier"), the level, the care and how long it ha
 when it needs you, "open 25m" when it is to check, "answered 3m ago" once answered). Then, in a label
 column:
 
-- **What it is called**, in bold, with an always-ask risk and `y/n first` (when agreeing asks before
-  it sends) at the right edge.
+- **What it is called**, in bold, with an always-ask risk at the right edge.
 - **What it needs of you**, on the line under it without a label: amber when something is needed (the
   question itself, "Yes or no: …" for an offer, "Allow or deny: npm publish" for a permission prompt,
   "A nudge: the checks passed and it doesn't know."), grey when nothing is ("Nothing was asked. #412
@@ -2959,26 +3040,22 @@ first hour ("It stopped 20m ago and its shells are still working.") and then to 
 left running, unless something still needs it.", and with a PR ready to no suggestion: a merge is
 never a rule of thumb.
 
-Risky replies come in two tiers, so a reply that matters never goes out by reflex. **Acts that can't
+What may be suggested for a risky reply comes in two tiers. **Acts that can't
 be taken back** (a merge, a release, a deploy, publishing, deleting, a purge, a migration, a
 force-push, paying, `rm -rf`, dropping a table or a database): where what was asked or the reply names one, a rule of thumb or your habit gives
 no suggestion (`No pick  A deploy is yours to decide.`), with nothing for `tab`
 to do. **Anything else the keyword screen names** (a message out, a post, a tag, a key or token, a
-price, going public): the suggestion stays, but `enter` after `tab` asks first, naming what the reply
-would do (`sends a message: send "Yes, go ahead"? y send · n cancel`), and the title line says
-`y/n first`. So does a suggested or numbered answer for an act that can't be taken back, or a sign-off, whatever it rests on.
-The words before `y` are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
-to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later"). A merge has its
-number (`your call, merges #12: send these 2 answers? y merge and send · n cancel`), a sign-off its question's label
-(`signs off "Mock v2"`), and what can't be undone says so with the label, the verb on the key (`can't be undone, "Old photos": … y delete and send`).
-Where no act is named, what the item is marked as is said as that (`marked "deletes data"`). Everything else that
-names one only `mentions a merge`, and the key then says no more than `y send`. On a narrow screen whose call it is goes
-first, then the key gets shorter, then the label is cut; the act goes last. What asks is settled when `tab` ticks
+price, going public): the suggestion stays. For both, [the line under the answers](#what-sending-does) says what sending
+does. Its words are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
+to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later").
+Everything else that names one only `mentions a merge`. An answer `sends a message` when it
+is to email, notify, tell or reply to people, or to send or post a message (a mail, a newsletter, an invite, an
+announcement) to them, and it `goes to a client` when those are customers or clients; "Publish the post" only
+`mentions a message`. What the line says is settled when `tab` ticks
 the answer, so a brief that changes before `enter` doesn't drop it. Only what
 was asked and the reply count,
 never the rest of what the session said. A reply the judge read itself may be suggested even for an act that
-can't be taken back, but when it or the question hits the keyword screen, or the judge held it for
-the screen, sending it always asks first, whatever the item's kind. A permission prompt always leads
+can't be taken back. A permission prompt always leads
 to opening the session, and an item you always decide gets no suggestion from a rule of thumb. At `shadow` and above the judge writes the brief in the
 same run that judges the item (no extra cost): what is going on (two to four separate facts, each done,
 open or blocked; an open one is shown as `Now`), what the owner has to decide, what
@@ -2986,7 +3063,7 @@ it would do in their place (a reply, take it off the list, open the session, wai
 why, and what that rests on (a standing rule, your past answers, a precedent in memory, the repo or
 the transcript, the session's own recommendation, or a guess; Notes says so, with how sure it was).
 For an act that can't be taken back or a sign-off, only a rule of yours or your own words on that very thing give a
-suggestion, never an answer to a like question; a merge may rest on one, whatever else the question names, and asks y/n. Where the judge says that the
+suggestion, never an answer to a like question; a merge may rest on one, whatever else the question names. Where the judge says that the
 answer can't be undone, the same goes for every answer that names no merge.
 It also names the decision in a few words (its topic), takes several questions apart, and says what
 you should look at first.
@@ -2995,9 +3072,7 @@ is never cut, one that is too long is left out; on a held item a reply to
 agree to must be one of its suggested answers, and on a shadow reply it is that reply, word for
 word) and keeps it like the item's other text: not at all
 for a profile that keeps no text, where it lives in memory only. A permission prompt is still
-opened, whatever the judge says, and an agreed reply to an item you always decide asks once more
-before it goes (the title line says `y/n first`, and `enter`
-asks as above; `n` or `esc` sends nothing). An older server or agent writes no
+opened, whatever the judge says. An older server or agent writes no
 brief, and the card shows the rule of thumb; a shadow reply from one is still the recommendation.
 Sending a shadow reply as it was (`tab` then `enter`) counts as "I'd have been right", as `k` does,
 and runs no compare.
@@ -3006,10 +3081,8 @@ and runs no compare.
 best guess, or the session's recommendation. It is for taste and product calls and ordinary questions,
 and it is marked wherever it shows, by its words and not by a colour: `My guess` in normal weight
 instead of a bold `I'd say`, `← my guess` beside the answer to one of several questions,
-`guess "…"` on a closed decision and the
-first screen, and in the question before it goes (`your product call, my guess: send "The red
-kettle"? y send · n cancel`). `tab` agrees to it like to any suggestion, and an agreed guess on an item you always decide
-still asks y/n. A design call is one about something seen (a layout, a colour, a screen); taste alone
+and `guess "…"` on a closed decision and the
+first screen. `tab` agrees to it like to any suggestion. A design call is one about something seen (a layout, a colour, a screen); taste alone
 is a product call.
 
 There is never a guess for an act that can't be taken back, a permission prompt, secrets, money, going
@@ -3018,8 +3091,7 @@ haven't opened. The judge is told so, and the server checks what it can itself: 
 the judge named and whether it can be undone, and by the words of the question, of what it needs and of
 the answer (for a bare "yes", of everything said around it too: every fact, the summary, why, the
 judge's reason and the other answers, before any of it is cut): an act that can't be taken back, an
-approval, a step only you can take. A softer word of the keyword screen ("message", "key") bars nothing,
-but agreeing to that guess asks y/n. A question about direction may name a payment ("Who pays the late
+approval, a step only you can take. A softer word of the keyword screen ("message", "key") bars nothing. A question about direction may name a payment ("Who pays the late
 fee?"), but not ask to make one ("Pay the invoice now?"). A
 guess that hits one becomes `No pick`, with why; the view checks the same again, for a server from
 before this. A guess changes nothing the assistant does by itself: the judge settles its verdict, reply
@@ -3052,7 +3124,7 @@ once all are answered, the block is the reply. A question without a suggestion h
 for a merge, which can be reverted): what was said for a
 suggestion that was dropped goes with it. A question may
 have a suggestion for something that is always yours, a merge say, when a rule or a past answer of
-yours backs it; it is asked y/n like the rest. Why names the question it is about ("Merge #88: you
+yours backs it. Why names the question it is about ("Merge #88: you
 OK'd one like it today."). The key is on the question's row, or by its
 answers where the question needs all of it.
 
@@ -3064,15 +3136,14 @@ When the questions change while you answer (a new look at the item), an answer s
 answers are the same. Words to one that is no longer asked are kept beside it (`Kept "…" for "Size", no longer
 asked · space then ctrl+y puts it in`), also after the rest was sent (`1 kept, not sent`): they go only when you put them
 in what you write, clear them (`ctrl+c`, which leaves an answer that came back alone), or it is asked again.
-A y/n that was open is called off.
+A `Send anyway?` that was open is called off.
 The same key counts again after 250 ms. After a press that came too fast, every key that answers is
 ignored until you pause for as long, and the footer says so: what you typed on was meant for a later
 question. A key held down answers two at most and never sends. `backspace` goes back one and keeps the
 other answers. An answer too long
 to list is counted under its question (`1 longer answer not listed: o opens the session`). The reply is one message, an answer to a line ("Photo: the red kettle.", "Size: all of it."), since a
 session whose dialog asks several things gets all of it as the answer to the first and the dialog closes.
-A label that is empty, only punctuation or used twice gives way to the question's own words. `enter` sends it once every question has an answer (asking `send these 3 answers? y send · n cancel`
-when it asks). With words of your own among them it also sends what there is, on a question without an answer: `enter
+A label that is empty, only punctuation or used twice gives way to the question's own words. `enter` sends it once every question has an answer. With words of your own among them it also sends what there is, on a question without an answer: `enter
 send without question 3`. `esc` takes the ticks off and leaves your words. The
 questions come from the judge, or from the session's own dialog when that asks several (then without
 suggestions, also at `watch`).
@@ -3180,8 +3251,7 @@ own words under the question, and what is given on one shows on the other. Where
 permission prompt, keeps a sent reply, or leaves the item on the page and goes back to it; with no
 suggestion it does nothing and says so. `tab` never replaces words you typed, is ignored for the
 first 400 ms after the card opens (so a key meant for the list doesn't agree), and never sends by
-itself; a reply agreed to on an item you always decide, or one the keyword screen names, asks once
-more, naming the risk, before `enter` sends it. Letters are commands (`→` or `o` opens
+itself; where the answer does something that matters, the line under the answers [says what](#what-sending-does). Letters are commands (`→` or `o` opens
 the session, `t` takes it over or hands it back, `l` sets the project's level from the same picker as
 the first screen (the footer offers it at `watch`), `k` / `u` / `w` for a reply the assistant sent at `safe`
 or `autopilot`, `k` / `w` for a shadow reply, `b` opens the PR, `x` takes the item off the list and

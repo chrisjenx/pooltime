@@ -370,7 +370,7 @@ impl App {
                 p.pick = None;
             }
             (b.guess, b.rule, b.why_is_reason) = (false, false, false);
-            (b.why, b.basis, b.confirm) = (None, None, None);
+            (b.why, b.basis) = (None, None);
         }
         if o.stage == Stage::Waiting {
             b.needs_amber = false;
@@ -591,7 +591,8 @@ impl App {
             ]
         };
         let given = shown.reply.answers() > 0 || shown.writing || shown.noting || shown.waiting;
-        let ticked = shown.reply.asking().is_some() && !shown.writing;
+        let asking = shown.reply.asking().is_some();
+        let ticked = asking && !shown.writing && !shown.waiting;
         let (mut mark, mut right) = ("", Vec::new());
         let (head, text, style) = match o.stage {
             Stage::Offered => {
@@ -599,7 +600,7 @@ impl App {
                 let style = if ticked {
                     mark = "✓  ";
                     Style::new().add_modifier(Modifier::BOLD)
-                } else if given {
+                } else if given && !(asking && shown.waiting) {
                     grey
                 } else {
                     right = key("tab", "agree");

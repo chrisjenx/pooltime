@@ -948,10 +948,13 @@ pub fn glyph(info: &SessionInfo, tick: u64) -> char {
 /// done, failed or stopped, since it last did anything while idle or waiting on a wake-up. With a
 /// flag up, since that was raised.
 pub fn row_age(info: &SessionInfo) -> Option<u64> {
-    if let Some(f) = &info.needs_you {
-        return Some(f.since);
-    }
-    if matches!(state_group(info), Group::Idle | Group::Scheduled) {
+    let flag = info.needs_you.as_ref().map(|f| f.since);
+    flag.or_else(|| work_age(info))
+}
+
+/// The same with its flag aside.
+pub fn work_age(info: &SessionInfo) -> Option<u64> {
+    if matches!(work_group(info), Group::Idle | Group::Scheduled) {
         if let Some(since) = info.activity.as_ref().and_then(|a| a.since) {
             return Some(since);
         }

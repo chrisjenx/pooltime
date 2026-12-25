@@ -565,7 +565,8 @@ pub struct CardLines {
     pub keep: Option<(usize, usize)>,
     /// The lines of each answer: none is broken off at the end of a screen.
     pub whole: Vec<(usize, usize)>,
-    /// The lines that stay on screen under the rest, however long that is; the y/n is the last.
+    /// The lines that stay on screen under the rest, however long that is; what sending does, and
+    /// "Send anyway?", are the last.
     pub pinned: Vec<(usize, usize)>,
     /// Where the cursor is (line, column), in what is being typed.
     pub cursor: Option<(usize, usize)>,
@@ -596,7 +597,7 @@ impl CardLines {
     }
 
     /// Take the title (the first line) and the pinned lines out, for a screen of `rows`. One too
-    /// small for them has the y/n alone.
+    /// small for them has the last of those alone.
     pub fn unpin(&mut self, rows: usize) -> (Option<CardLines>, Vec<Line<'static>>) {
         // The rows that say how much is cut, and some of the text.
         const REST: usize = 4;
@@ -629,6 +630,51 @@ impl CardLines {
         let len = self.lines.len();
         self.keep = (self.keep).map(|(from, end)| (from.saturating_sub(up), end.min(len)));
         (title, out)
+    }
+
+    /// Put the last pinned lines at the end of the screen that shows the lines `from..to`, where
+    /// they are not in it: over what is there, but never over what is being typed.
+    pub fn pin_at(&mut self, from: usize, to: usize) {
+        let Some((a, b)) = self.pinned.last().copied() else {
+            return;
+        };
+        let at = to.saturating_sub(b - a).max(from);
+        let typing = self.cursor.is_some_and(|(l, _)| (at..to).contains(&l));
+        if (a >= from && b <= to) || typing || to > self.lines.len() {
+            return;
+        }
+        let pinned = self.lines[a..b].to_vec();
+        for (n, line) in pinned.into_iter().enumerate() {
+            if at + n < to {
+                self.lines[at + n] = line;
+            }
+        }
+        self.links.retain(|l| !(at..to).contains(&l.line));
+    }
+
+    /// Keep the title (the first line) and as many of the others as fit in `rows` with it: those to have
+    /// in sight, else the first ones. For a block without links.
+    pub fn shorten(&mut self, rows: usize) {
+        let rest = rows.saturating_sub(1);
+        if self.len() <= rows || rows == 0 {
+            return;
+        }
+        let (from, end) = self.in_sight(rest).unwrap_or((1, 1));
+        let last = (self.len() - rest).max(1);
+        let from = from
+            .min(end.saturating_sub(1))
+            .max(end.saturating_sub(rest));
+        let from = from.clamp(1, last);
+        self.lines = std::mem::take(&mut self.lines)
+            .into_iter()
+            .enumerate()
+            .filter(|(n, _)| *n == 0 || (from..from + rest).contains(n))
+            .map(|(_, l)| l)
+            .collect();
+        self.cursor = (self.cursor)
+            .filter(|(line, _)| (from..from + rest).contains(line))
+            .map(|(line, col)| (line - from + 1, col));
+        self.keep = None;
     }
 
     /// The lines to have in sight on a screen of `rows`: those of [`CardLines::keep`], but where
