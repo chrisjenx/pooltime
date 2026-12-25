@@ -2113,18 +2113,24 @@ pub(crate) fn looks_of(
     let message = stall::asking_message(Some(s), peek, stall);
     let (text, at) = message.unwrap_or_default();
     let asks = dialog(peek, stall);
-    let mut asked = String::new();
-    for q in asks {
-        let options = q.options.iter();
-        let of = options.flat_map(|o| [Some(&o.label), o.description.as_ref(), o.preview.as_ref()]);
-        for t in [Some(&q.question)].into_iter().chain(of).flatten() {
-            asked.push_str(t);
-            asked.push('\n');
-        }
-    }
+    let options = |q: &'_ pooltime_plugin::Question| {
+        let of = |o: &pooltime_plugin::QuestionOption| {
+            [
+                Some(o.label.clone()),
+                o.description.clone(),
+                o.preview.clone(),
+            ]
+        };
+        q.options.iter().flat_map(of).flatten().collect::<Vec<_>>()
+    };
+    let asked = asks
+        .iter()
+        .flat_map(|q| std::iter::once(q.question.clone()).chain(options(q)));
+    let asked: Vec<String> = asked.collect();
     let opened = (!asks.is_empty()).then(|| peek.question.as_ref()?.at);
     let put = opened.flatten().or(at);
-    let mut own = looks::looks(&asked, cwd);
+    // Each by itself: code that one leaves open hides nothing in the next.
+    let mut own: Vec<Look> = (asked.iter()).flat_map(|t| looks::looks(t, cwd)).collect();
     // What its agent found in the same words, files named by a path from its folder too.
     let there = |from: &'static str, when: Option<u64>| {
         let when = when.filter(|_| !peek.shown.is_empty());
@@ -2133,8 +2139,6 @@ pub(crate) fn looks_of(
         peek.shown.iter().filter(of).map(looks::plain)
     };
     own.extend(there("dialog", opened.flatten()));
-    own.extend(looks::looks(text, cwd));
-    own.extend(there("message", at));
     looks::once(&mut own);
     let before = said_before(peek, cwd, at);
     let shown = if peek.shown.is_empty() {
@@ -2142,6 +2146,24 @@ pub(crate) fn looks_of(
     } else {
         &peek.shown
     };
+    let mut linked = looks::looks(text, cwd);
+    linked.extend(there("message", at));
+    // Issues of a tracker: named without an address only where there is something to look at.
+    let ids = match asks {
+        [] => near_question(text).to_owned(),
+        _ => asked.join("\n"),
+    };
+    let ids = format!("{ids}\n{}", look_first.unwrap_or_default());
+    let mut known = shown.clone();
+    known.extend(linked.iter().map(|l| pooltime_plugin::Shown {
+        target: l.target.clone(),
+        from: "message".into(),
+        ..Default::default()
+    }));
+    looks::trackers(&ids, &known, look_first.is_some(), &mut own);
+    let inside = if asks.is_empty() { 0 } else { own.len() };
+    own.extend(linked);
+    looks::once(&mut own);
     // Not what its options would do: that is about something else more often than not.
     let put_as: Vec<&str> = asks.iter().map(|q| q.question.as_str()).collect();
     let put_as = put_as.join("\n");
@@ -2155,13 +2177,14 @@ pub(crate) fn looks_of(
     let meant = what.as_deref().map(|what| looks::Meant {
         what,
         question,
+        inside,
         judged: look_first.is_some(),
     });
     (looks::find(own, shown, put, meant), at)
 }
 
 /// Add every issue and pull request an item names to its `looks`: first those the owner reads of on
-/// its card (`said`, the brief), then those of what it `asked`.
+/// its card (`said`, the brief) and of the message that `asked`, then those of its dialog.
 pub(crate) fn name_numbers<'a>(
     looks: &mut Vec<Look>,
     project: &str,
@@ -2194,7 +2217,19 @@ pub(crate) fn name_numbers<'a>(
         }
     }
     all.extend(asked.map(|a| a.text.as_str()));
-    looks::numbers(&all.join("\n"), looks::repo_of(project), known, looks);
+    let repo = looks::repo_of(project);
+    looks::numbers(&all.join("\n"), repo, known, looks);
+    // The options apart: "Merge #12" there says of no other #12 that it is another project's.
+    let mut dialog: Vec<&str> = Vec::new();
+    for q in asked.iter().flat_map(|a| &a.dialog) {
+        dialog.push(&q.question);
+        for o in &q.options {
+            dialog.push(&o.label);
+            dialog.extend(o.description.as_deref());
+            dialog.extend(o.preview.as_deref());
+        }
+    }
+    looks::numbers(&dialog.join("\n"), repo, known, looks);
 }
 
 /// The issues and pull requests of its own repository that a session has or worked with.
@@ -10416,6 +10451,106 @@ mod tests {
         };
         let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
         assert_eq!(looks, [look("the log", "/w/log.md")]);
+    }
+
+    /// All that a dialog says is read for what there is to look at: each question, its options and
+    /// what they say of themselves.
+    #[test]
+    fn a_dialogs_own_links_are_found_wherever_they_stand() {
+        let option = |label: &str, description: &str, preview: Option<&str>| {
+            pooltime_plugin::QuestionOption {
+                label: label.into(),
+                description: Some(description.into()),
+                preview: preview.map(str::to_owned),
+            }
+        };
+        let question = |question: &str, options| pooltime_plugin::Question {
+            question: question.into(),
+            options,
+            ..Default::default()
+        };
+        let mut p = the_peek(&["Drawn, as in https://t.example/w/issue/ABC-1710/form."]);
+        (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+        p.question = Some(pooltime_plugin::OpenQuestion {
+            at: Some(80),
+            questions: vec![
+                question(
+                    "Sign off the eight mocks in ABC-1710 (~/x/all.html)?",
+                    vec![
+                        option("Yes", "As https://example.com/a", Some("```\ncode")),
+                        option("See ABC-1711", "PR #12 has it", None),
+                    ],
+                ),
+                question("And /w/list.png?", vec![option("No", "Issue #13", None)]),
+            ],
+            ..Default::default()
+        });
+        let mut s = done("s1", "o/shop");
+        s.cwd = "/w".into();
+        let s = crate::fleet::proto::FleetSession {
+            machine: "m1".into(),
+            info: s,
+            offline_since: None,
+            placement: None,
+        };
+        let found = |first: Option<&str>| {
+            let (mut looks, _) = looks_of(&s, &p, StallKind::Question, first);
+            let asked = asked_of(&s, &p, StallKind::Question);
+            name_numbers(
+                &mut looks,
+                "o/shop",
+                &[],
+                std::iter::empty(),
+                None,
+                asked.as_ref(),
+            );
+            looks
+        };
+        let page = "https://t.example/w/issue/ABC-1710/form";
+        let all = found(Some("the eight mocks"));
+        let mut targets: Vec<&str> = all.iter().map(|l| l.target.as_str()).collect();
+        let first = targets[0];
+        assert_eq!(first, "~/x/all.html", "a page may have the mocks");
+        targets.sort_unstable();
+        let mut want = vec![
+            "~/x/all.html",
+            "https://example.com/a",
+            "/w/list.png",
+            page,
+            "ABC-1711",
+            "https://github.com/o/shop/issues/12",
+            "https://github.com/o/shop/issues/13",
+        ];
+        want.sort_unstable();
+        assert_eq!(targets, want);
+        assert_eq!(
+            all.iter().find(|l| l.target == page).unwrap().label,
+            "ABC-1710"
+        );
+        // A bare number in an option takes nothing from the message that calls it a pull request.
+        let merge = AskedOf {
+            text: "Should I merge PR #14?".into(),
+            dialog: vec![AskedQuestion {
+                options: vec![AskedOption {
+                    label: "Merge #14".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut looks = Vec::new();
+        name_numbers(
+            &mut looks,
+            "o/shop",
+            &[],
+            std::iter::empty(),
+            None,
+            Some(&merge),
+        );
+        assert_eq!(looks.len(), 1);
+        // With nothing to look at first, no name without an address.
+        assert!(!found(None).iter().any(|l| l.target == "ABC-1711"));
     }
 
     /// The judge says to look at the drawings, which an earlier message links to; or nothing does.

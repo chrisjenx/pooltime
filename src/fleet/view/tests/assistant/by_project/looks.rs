@@ -408,6 +408,40 @@ fn something_else_does_not_hide_that_it_gave_no_link() {
     assert!(!screen(&a, 120, 40).contains("I found no link"));
 }
 
+/// What the question links to may be it, whatever it is called: no "I found no link" above it.
+#[test]
+fn what_nothing_matches_is_offered_as_a_maybe() {
+    let mut log = look("the log", "https://example.com/log");
+    log["maybe"] = json!(true);
+    let mut id = look("ABC-1710", "ABC-1710");
+    id["wont"] = json!("no address");
+    let looks = json!([log, id]);
+    let mut a = app(missing(item(looks, Some("the eight mocks"))));
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&a, w, h);
+        assert!(!text.contains("I found no link"), "{text}");
+        assert!(!text.contains("Look first"), "{text}");
+        let row = row_of(&a, w, h, "Maybe");
+        assert!(row.contains("the log · ABC-1710 (no address)"), "{row}");
+        assert!(
+            text.contains("Or         Ask the session for the link"),
+            "{text}"
+        );
+        assert!(!text.contains("I'd"), "{text}");
+    }
+    assert_eq!(press_v(&mut a).all.len(), 1);
+    // With only a name there is nothing to open: it is owed.
+    let mut id = look("ABC-1710", "ABC-1710");
+    id["wont"] = json!("no address");
+    let a = app(missing(item(json!([id]), Some("the mocks in ABC-1710"))));
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("Look first ABC-1710 (no address)"), "{text}");
+    assert!(
+        text.contains("I'd do     Ask the session for the link"),
+        "{text}"
+    );
+}
+
 const ISSUE: &str = "https://github.com/o/shop/issues/163";
 
 /// That it said none is never claimed: only that none were found, and where they may be.

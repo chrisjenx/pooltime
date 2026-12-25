@@ -101,12 +101,16 @@ fn shown(
                 "text" => add(&mut linked, links(of("text"), &cwd), at, "message"),
                 "tool_use" if of("name") == "AskUserQuestion" => {
                     let input = c.get("input").unwrap_or(&Value::Null);
-                    let mut said = String::new();
+                    // Each by itself: code that one leaves open hides nothing in the next.
+                    let mut found: Vec<(Look, String)> = Vec::new();
                     strings(input, &mut |s| {
-                        said.push_str(s);
-                        said.push('\n');
+                        for (l, said) in links(s, &cwd) {
+                            if !found.iter().any(|(o, _)| o.target == l.target) {
+                                found.push((l, said));
+                            }
+                        }
                     });
-                    add(&mut linked, links(&said, &cwd), at, "dialog");
+                    add(&mut linked, found, at, "dialog");
                 }
                 "tool_use" => {
                     let input = c.get("input").unwrap_or(&Value::Null);
