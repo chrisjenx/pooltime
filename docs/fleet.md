@@ -2636,7 +2636,7 @@ there before anything was read:
 - `asked_at`: when the session wrote the message that asks (Unix ms). Left out when its machine does
   not say (an older agent); `created_at` is when it was listed.
 - `looks`: what there is to look at, up to 24 `{"label", "target"}`: what the dialog (each question, its
-  options, their descriptions and previews) and the message link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`),
+  options, their descriptions and previews) and the message link to, in their order: `https://` addresses, a server of the session's own (`http://localhost:…`, or any other name of its machine for itself: `0.0.0.0`, `[::1]`, `127.…`, `….localhost`),
   any file a link names, and the pictures, pages, `md` and `pdf` files written out as a path; then the
   issues and pull requests that the question, the brief, the answers and the message name: `owner/repo#12`,
   and `#12` where the text calls it an issue or a pull request, or the session worked with that number
