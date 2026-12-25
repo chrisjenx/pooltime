@@ -6353,6 +6353,7 @@ mod assistant {
         mod dialog;
         mod first;
         mod footer;
+        mod gate;
         mod jobs;
         mod line;
         mod looks;

@@ -90,6 +90,7 @@ pub fn page_with(needs: Vec<Value>, jobs: Vec<Value>, answered: Vec<Value>) -> A
 pub fn sized(a: &mut App, w: u16, h: u16) {
     let area = ratatui::layout::Rect::new(0, 0, w, h);
     a.width = w;
+    a.draws = a.draws.and(Some((w, h)));
     a.page = 0;
     let hit = crate::fleet::view::ui::hit(a, area, Instant::now(), NOW);
     a.page = hit.list_rows().saturating_sub(1).max(1);
@@ -582,6 +583,9 @@ fn undo_brings_the_whole_dialog_back() {
     ch(&mut a, ' ');
     type_text(&mut a, "from May");
     press(&mut a, KeyCode::Esc);
+    let t = Instant::now() + Duration::from_secs(2);
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t);
+    assert!(held(&a) == 0, "it only opens Submit");
     let was = shape(&a, 120, 40);
     let t = Instant::now() + Duration::from_secs(3);
     a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t);

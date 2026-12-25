@@ -695,6 +695,7 @@ impl App {
         out.wrapped(lead(), lead(), question, linker, room, None, Style::new());
         out.head = Some((from, out.len()));
         let marked = s.marked();
+        let goes = s.picked();
         let at = fr.indent + label_at(&s.q);
         let room = fr.edge.saturating_sub(at).max(8);
         let start = |n: usize, ticked: bool| {
@@ -736,6 +737,9 @@ impl App {
             let ticked = s.boxes.get(n).copied().unwrap_or_default();
             let (row, style) = start(n, ticked);
             out.wrapped(row, next(), &one_line(&o.label), linker, room, None, style);
+            if goes.contains(&n) {
+                out.must.push((from, out.len()));
+            }
             let on = s.at == Some(n);
             let about = o.description.as_deref().filter(|_| on || fr.fit.about);
             if let Some(d) = about.filter(|d| !d.trim().is_empty()) {
@@ -764,6 +768,9 @@ impl App {
             let live = writing || s.own_words().is_some() || s.note().is_some();
             let style = if live && !asleep { Style::new() } else { grey };
             typed(out, row, col, s, writing, style, fr.edge);
+            if s.own_words().is_some() || s.note().is_some() {
+                out.must.push((from, out.len()));
+            }
         }
         if on || writing {
             out.keep = Some((from, out.len()));
@@ -880,7 +887,9 @@ impl App {
         let head = head.min(fr.edge.saturating_sub(fr.indent) / 3);
         let at = fr.indent + head + 2;
         let room = fr.edge.saturating_sub(at).max(8);
+        let first = out.len();
         for s in &f.of {
+            let from = out.len();
             let label = format!("{}:", cut_cols(&s.header(), head.saturating_sub(1)));
             let gap = " ".repeat((head + 2).saturating_sub(label.width()));
             let mut spans = vec![Span::raw(" ".repeat(fr.indent)), Span::raw(label + &gap)];
@@ -923,6 +932,7 @@ impl App {
                     Span::raw(note),
                 ]));
             }
+            out.must.push((from, out.len()));
             if !fr.fit.why && s.as_marked() {
                 continue;
             }
@@ -959,7 +969,8 @@ impl App {
             Span::raw(" ".repeat(fr.indent)),
             Span::styled(format!("❯ {text}"), blue),
         ]));
-        out.keep = Some((from, out.len()));
+        out.must.push((from, out.len()));
+        out.keep = Some((first, out.len()));
     }
 
     /// Under an answer on `Submit`: why the assistant would give it, or what is the owner's in it.
@@ -1004,6 +1015,8 @@ impl App {
         };
         let room = fr.edge.saturating_sub(fr.indent).max(8);
         let key = match f.slot() {
+            // Its `y` is another.
+            _ if self.assistant.confirming() => String::new(),
             Some(_) if self.assistant.writing() => " · ctrl+y puts it in".to_owned(),
             Some(s) if s.q.multi_select => format!(" · {} then ctrl+y puts it in", s.own() + 1),
             Some(_) => " · space then ctrl+y puts it in".to_owned(),
@@ -1046,7 +1059,9 @@ impl App {
         let full = f.unanswered().is_none();
         let several = f.several();
         let note = f.slot().is_some_and(Slot::is_note);
-        let sends = full && !f.asleep && !waits && !f.changed && f.tab != Tab::Job;
+        // Several go from where they are together.
+        let here = f.tab != Tab::Job && (!several || f.tab == Tab::Submit);
+        let sends = full && here && !f.asleep && !waits && !f.changed;
         let asks = asks.filter(|_| sends);
         let pieces = asks.map_or(Vec::new(), |a| a.pieces(NAME_MOST, false));
         let one = sends && several && !i.hook && self.dialog_by_question();
@@ -1073,7 +1088,7 @@ impl App {
             f.of.iter()
                 .any(|s| !s.marked().is_empty() && !s.as_marked());
         let enter = match (full, several) {
-            (true, true) if f.tab != Tab::Submit => format!("enter to submit all {}", f.of.len()),
+            (true, true) if f.tab != Tab::Submit => format!("enter for all {} answers", f.of.len()),
             (true, _) => "enter to submit".to_owned(),
             (false, _) => "enter for the next question".to_owned(),
         };
@@ -1085,6 +1100,7 @@ impl App {
             vec!["your answer came back: enter keeps your words, unsent".into()]
         } else if writing {
             let what = match (full, note) {
+                (true, _) if several => "enter for all of your answers",
                 (true, true) => "enter to submit with the note",
                 (true, false) => "enter to submit",
                 _ => "enter for the next question",

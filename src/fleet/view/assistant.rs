@@ -13,6 +13,7 @@ mod block;
 mod brief;
 mod dialog;
 mod first;
+mod gate;
 mod home;
 mod images;
 mod lenient;
@@ -915,8 +916,8 @@ pub struct State {
     /// `enter` just went on to the next question, or started new work: another is dropped until
     /// then, and says this.
     enter_after: Option<(Instant, &'static str)>,
-    /// What the owner last saw of each decision's dialog ([`dialog::Shown`]).
-    shown: HashMap<i64, dialog::Shown>,
+    /// What the owner last saw of each decision's dialog ([`dialog::Saw`]).
+    shown: HashMap<i64, dialog::Saw>,
     /// Until when an `enter` is the second press of one that took a completion.
     took: Option<Instant>,
     confirm: Option<Confirm>,
@@ -943,6 +944,8 @@ pub struct State {
     waits_on: HashMap<i64, &'static str>,
     /// What came of opening what there is to look at, by item, while the view runs.
     looked: HashMap<i64, looks::Looked>,
+    /// The answers the last frame showed ([`gate::Frame`]).
+    frame: std::cell::RefCell<Option<gate::Frame>>,
     /// The clock keys and footers read the time by in tests (a frame is drawn at a fixed time).
     #[cfg(test)]
     pub clock: Option<u64>,
@@ -2109,7 +2112,7 @@ impl App {
     }
 
     /// The time now, in Unix milliseconds.
-    fn wall_ms(&self) -> u64 {
+    pub(super) fn wall_ms(&self) -> u64 {
         #[cfg(test)]
         if let Some(t) = self.assistant.clock {
             return t;
@@ -2565,9 +2568,9 @@ impl App {
         }
         if let Some(c) = self.assistant.confirm.clone() {
             // Only `y` sends: an Enter meant for something else never does.
+            let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
             return match key.code {
-                KeyCode::Char('y' | 'Y') => {
-                    self.assistant.confirm = None;
+                KeyCode::Char('y' | 'Y') if plain => {
                     self.assistant_confirmed(c, now);
                     Action::None
                 }
@@ -2576,6 +2579,7 @@ impl App {
                     self.switch_view();
                     Action::None
                 }
+                KeyCode::Char('n' | 'N') if !plain => Action::None,
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     // Not sent: the answers are as they were.
                     self.assistant.confirm = None;
@@ -2618,11 +2622,17 @@ impl App {
             .filter(|i| i.resolution.is_none())
             .cloned();
         let Some(item) = item else {
+            self.assistant.confirm = None;
             self.set_status("no longer open: nothing sent", true, now);
             return;
         };
         let dialog = self.dialog_fill(&item);
-        if dialog.as_ref().is_some_and(|f| f.changed) {
+        let changed = dialog.as_ref().is_some_and(|f| f.changed);
+        if !changed && !self.gate(now) {
+            return;
+        }
+        self.assistant.confirm = None;
+        if changed {
             self.dialog_look_again(&item, now);
             return;
         }
@@ -2921,6 +2931,12 @@ impl App {
             'v' => Some(self.look(&i, now)),
             // Off the list: back to the page, on the next decision; `u` there brings it back.
             'x' if !SENT_KINDS.contains(&i.kind.as_str()) => {
+                let fill = self.assistant.fills.get(&i.id);
+                if fill.is_some_and(dialog::Fill::has_words) {
+                    let text = "you have words here: ctrl+c clears them";
+                    self.set_status(text, true, now);
+                    return Some(Action::None);
+                }
                 if let Some(r) = self.assistant.reply() {
                     let key = if r.has_words() { "ctrl+c" } else { "esc" };
                     let text = format!("you have an answer here: {key} clears it");
@@ -3730,6 +3746,8 @@ impl App {
         out.head = block.head.map(|(from, end)| (from + at, end + at));
         let pinned = std::mem::take(&mut block.pinned).into_iter();
         out.pinned = pinned.map(|(from, end)| (from + at, end + at)).collect();
+        let must = std::mem::take(&mut block.must).into_iter();
+        out.must = must.map(|(from, end)| (from + at, end + at)).collect();
         out.append(block);
 
         // What it has open: its PRs, and the work still running.

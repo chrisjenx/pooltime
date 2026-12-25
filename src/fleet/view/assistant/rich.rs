@@ -613,6 +613,8 @@ pub struct CardLines {
     pub pinned: Vec<(usize, usize)>,
     /// The lines of the question that is answered: with the title, over the rest.
     pub head: Option<(usize, usize)>,
+    /// What has to be in sight for an answer to go: what is picked and written.
+    pub must: Vec<(usize, usize)>,
     /// Where the cursor is (line, column), in what is being typed.
     pub cursor: Option<(usize, usize)>,
 }

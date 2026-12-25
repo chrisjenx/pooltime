@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::asks::{Asks, Unit};
-use super::block::Fit;
 use super::first::Stage;
-use super::page::{page_frame, page_width};
 use super::reply::Reply;
 use super::sends::Words;
 use super::{brief, clock, item_peek, AItem, App, Field, State, SENT_KINDS};
@@ -459,12 +457,15 @@ impl Fill {
     }
 }
 
-/// What the owner saw of a dialog: its questions, options and picks, and whether a pick may stand.
+/// What the owner saw of a dialog: the message, its questions, options and picks, and whether a pick
+/// may stand.
 /// What `enter` sends is never anything else.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Shown {
+pub(super) struct Saw {
     of: Vec<DialogQuestion>,
     free: bool,
+    /// The session's message above them.
+    said: Option<String>,
 }
 
 /// `q` with only what decides an answer.
@@ -508,16 +509,19 @@ impl App {
         let st = &self.assistant;
         i.id > 0
             && i.resolution.is_none()
+            // One that closed has only what was given to it.
+            && (st.overview.is_none() || st.listed(i.id).is_some_and(|i| i.resolution.is_none()))
             && !SENT_KINDS.contains(&i.kind.as_str())
             && !st.taken(i.id)
             && !st.returned.get(&i.id).is_some_and(|r| r.more)
     }
 
     /// What there is to see of the dialog of `i` now.
-    fn dialog_shows(&self, i: &AItem) -> Option<Shown> {
-        self.dialog_open(i).then(|| Shown {
+    pub(super) fn dialog_shows(&self, i: &AItem) -> Option<Saw> {
+        self.dialog_open(i).then(|| Saw {
             of: self.dialog_of(i).into_iter().map(deciding).collect(),
             free: self.dialog_free(i),
+            said: i.asked.as_deref().map(|a| a.text.trim().to_owned()),
         })
     }
 
@@ -540,7 +544,7 @@ impl App {
             return false;
         };
         let own = st.looked.get(&i.id).is_some_and(|l| l.at.is_some());
-        was.of != is.of || (is.free && !was.free && !own)
+        was.of != is.of || was.said != is.said || (is.free && !was.free && !own)
     }
 
     /// `enter` on a dialog that changed: this one is only a look.
@@ -799,7 +803,7 @@ impl App {
         if let Some(Field::Dialog(id)) = self.assistant.field {
             return Some(self.dialog_type(id, key, now));
         }
-        if self.assistant.writing() || self.help {
+        if self.assistant.writing() || (self.help && key.code == KeyCode::Esc) {
             return None;
         }
         let (i, mut f) = self.dialog_here()?;
@@ -808,7 +812,18 @@ impl App {
             _ => key,
         };
         if !(key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) {
-            return None;
+            // Those that answer do so plainly, or not at all.
+            let answers = match key.code {
+                KeyCode::Char(c) => c == ' ' || c.is_ascii_digit(),
+                code => [
+                    KeyCode::Enter,
+                    KeyCode::Tab,
+                    KeyCode::BackTab,
+                    KeyCode::Backspace,
+                ]
+                .contains(&code),
+            };
+            return answers.then_some(Action::None);
         }
         if key.code != KeyCode::Enter {
             // Seen: what it does now is the owner's own doing.
@@ -968,7 +983,7 @@ impl App {
             }
             KeyCode::Enter => return Some(self.dialog_enter(i, f, now)),
             // It has nothing to go back to here.
-            KeyCode::Backspace => return Some(Action::None),
+            KeyCode::Backspace | KeyCode::BackTab => return Some(Action::None),
             KeyCode::Char(c) if !c.is_ascii_alphabetic() && !matches!(c, '/' | '?') => {
                 return Some(Action::None);
             }
@@ -983,7 +998,7 @@ impl App {
     }
 
     /// The page follows the pointer again.
-    fn part_seen(&mut self) {
+    pub(super) fn part_seen(&mut self) {
         self.drop_notice();
         self.page_follow();
         self.card_follow();
@@ -1011,7 +1026,8 @@ impl App {
         let to = match (sees(scroll), sees(0)) {
             (true, _) => return,
             (_, true) => 0,
-            _ => at.saturating_sub(asked + 2),
+            // With what stands before it, where there is room.
+            _ => at.saturating_sub(asked + left.saturating_sub(asked + 2).min(2)),
         };
         self.card_scroll(to as isize - scroll as isize);
     }
@@ -1181,9 +1197,14 @@ impl App {
             self.set_status(text, false, now);
             return Action::None;
         }
-        if !self.dialog_in_sight(&i, &f, now) {
-            let text = "the window is too small to show the question: not sent";
-            self.set_status(text, true, now);
+        if f.several() && f.tab != Tab::Submit {
+            // All of them go: they are looked at together.
+            f.tab = Tab::Submit;
+            self.dialog_put(f);
+            self.part_seen();
+            return Action::None;
+        }
+        if !self.gate(now) {
             return Action::None;
         }
         if f.asks_first() {
@@ -1270,35 +1291,6 @@ impl App {
         }
         self.dialog_put(f);
         true
-    }
-
-    /// Whether the question of `f` and the line that says what `enter` does are on screen, however
-    /// small that is. The view tells how large it is ([`App::page`]).
-    fn dialog_in_sight(&self, i: &AItem, f: &Fill, now: Instant) -> bool {
-        let (width, rows) = (self.width as usize, self.page + 1);
-        if width == 0 || self.page == 0 {
-            return true;
-        }
-        let now_ms = self.wall_ms();
-        let (block, shown) = if self.assistant.card_open() {
-            let area = ratatui::layout::Rect::new(0, 0, self.width, rows as u16);
-            crate::fleet::view::ui::card_shown(self, area, now_ms)
-        } else {
-            let b = self.assistant_brief_of(i, None, now_ms);
-            let frame = page_frame(page_width(width), Fit::LEAST);
-            let block = self.dialog_block(i, "", &b, f, Vec::new(), &frame, false);
-            let mut lines = self.assistant_page(width, rows, now_ms, now).out.lines;
-            lines.truncate(rows);
-            (block, lines)
-        };
-        // Wrapped as it may be.
-        let text = |lines: &[ratatui::text::Line]| -> String {
-            let all = lines.iter().map(ToString::to_string).collect::<String>();
-            all.chars().filter(|c| !c.is_whitespace()).collect()
-        };
-        let shown = text(&shown);
-        let mut must = block.head.into_iter().chain(block.pinned.last().copied());
-        must.all(|(from, end)| shown.contains(&text(&block.lines[from..end])))
     }
 
     /// The answers `f`, taken back or not sent, are in their dialog again. `asleep`: they came by

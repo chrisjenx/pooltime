@@ -138,6 +138,16 @@ impl Reply {
         self.ask = None;
     }
 
+    /// Keep `words` beside what is given here: they go with nothing.
+    pub fn keep(&mut self, words: &str) {
+        let mut g = Given {
+            gone: true,
+            ..Given::default()
+        };
+        g.words.set(words);
+        self.of.push(g);
+    }
+
     /// The questions that are asked.
     pub fn asked(&self) -> &[Given] {
         let n = self.of.iter().take_while(|g| !g.gone).count();
@@ -464,9 +474,10 @@ impl State {
     /// Whether what came back for `id` is taken up again: answers are given there, or its words are
     /// among those kept, also of a question that is gone.
     pub(super) fn is_up(&self, id: i64) -> bool {
-        let taken = self.returned.get(&id).is_some_and(|r| r.taken_up);
         let r = self.replies.get(&id);
-        r.is_some_and(|r| r.answers() > 0 || (taken && r.has_words()))
+        // Words that were there beside it are others.
+        let taken = self.returned.get(&id).is_none_or(|r| r.taken_up);
+        taken && r.is_some_and(|r| r.answers() > 0 || r.has_words())
     }
 
     /// The decision `id` is off the list with nothing given: words that came back or rest stay,
@@ -601,6 +612,7 @@ impl App {
     /// others, or its session stopped anew, its title says so and `enter` waits.
     pub(in crate::fleet::view) fn reply_fit(&mut self, now: Instant) {
         self.dialog_first_seen();
+        self.dialogs_close();
         let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
             return;
         };
@@ -672,6 +684,10 @@ impl App {
             self.asks_fit();
             self.reply_fit(now);
             return true;
+        }
+        // A dialog has them already.
+        if self.assistant.fills.contains_key(&id) {
+            return false;
         }
         let Some(mut r) = self.assistant.waiting(id).cloned() else {
             return false;

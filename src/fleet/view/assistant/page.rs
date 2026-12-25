@@ -123,6 +123,11 @@ pub(super) struct Page {
 }
 
 impl Page {
+    /// The first line of its open decision that shows, where the owner scrolled it.
+    pub(super) fn scrolled(&self) -> Option<usize> {
+        self.scroll
+    }
+
     pub(super) fn item_mut(&mut self, id: i64) -> Option<&mut AItem> {
         self.items.get_mut(&id)
     }
@@ -1359,7 +1364,23 @@ impl App {
         let left = self.undo_left(now);
         let named = |max| with(format!("{}{left}", self.undo_says(max)));
         let Some(least) = named(NAME_MIN) else {
-            return with(self.undo_says(NAME_MIN)).unwrap_or(plain);
+            let says = self.undo_says(NAME_MIN);
+            if let Some(all) = with(says.clone()) {
+                return all;
+            }
+            // What it does goes before every other key.
+            let short = says.replacen(TAKE, "u undo", 1);
+            let fits = [says, short].into_iter().find(|t| t.width() <= room);
+            let Some(mut out) = fits else {
+                return plain;
+            };
+            let stay = keys.iter().filter(|(k, d)| *d == 0 && k != TAKE);
+            for (k, _) in stay.rev() {
+                if out.width() + 3 + k.width() <= room {
+                    out = format!("{out} · {k}");
+                }
+            }
+            return out;
         };
         // More of a name only where no key goes for it.
         let long = (NAME_MIN + 1..=24).rev().filter_map(named);
@@ -1637,6 +1658,10 @@ impl App {
         let Some(id) = st.here() else {
             return;
         };
+        if !self.gate(now) {
+            return;
+        }
+        let st = &self.assistant;
         let returned = st.returned.get(&id);
         // To a session, or more words for one already answered.
         let more = id < 0 || st.taken(id) || returned.is_some_and(|r| r.more);

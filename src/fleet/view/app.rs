@@ -472,6 +472,9 @@ pub struct App {
     pub machines_overflow: usize,
     /// The terminal's width, which the prompt and reply wrap at; the event loop sets it.
     pub width: u16,
+    /// In tests a frame of this size is drawn before a key that may send, as the event loop does.
+    #[cfg(test)]
+    pub draws: Option<(u16, u16)>,
     /// The header's pool line, once the pool answered.
     pub pool: Option<super::pool::Pool>,
     /// Claude Code's version on this machine, until the snapshot reports one.
@@ -571,6 +574,8 @@ impl App {
             machines_scroll: 0,
             machines_overflow: 0,
             width: 80,
+            #[cfg(test)]
+            draws: Some((120, 60)),
             pool: None,
             local_cc: None,
             cleared: false,
@@ -1726,9 +1731,24 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        #[cfg(test)]
+        self.draw_before(key, now);
         let action = self.key(key, now);
         self.opened_other(&action);
         action
+    }
+
+    #[cfg(test)]
+    fn draw_before(&self, key: KeyEvent, now: Instant) {
+        let sends = matches!(key.code, KeyCode::Enter | KeyCode::Char('y' | 'Y'));
+        let on = sends && self.mode == ViewMode::Assistant;
+        if let Some((w, h)) = self.draws.filter(|_| on) {
+            let screen = ratatui::backend::TestBackend::new(w, h);
+            let mut term = ratatui::Terminal::new(screen).unwrap();
+            let at = self.wall_ms();
+            term.draw(|f| drop(super::ui::render(f, self, now, at)))
+                .unwrap();
+        }
     }
 
     fn key(&mut self, key: KeyEvent, now: Instant) -> Action {

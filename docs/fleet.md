@@ -3009,22 +3009,26 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   question that was not read, there is no pick.
 - `↑` `↓` move the pointer and at the ends leave the decision; `1`-`9` pick; none of them ever sends. `tab` goes back to the
   assistant's pick, `esc` to how the decision opened. The words you wrote stay.
-- **`enter` sends only what you saw.** When the question, an option or what it says, their order, the pick, or whether an
-  answer lasts changed since the decision was in front of you, the first `enter` says `what it asks changed: look again`
-  and sends nothing; so does `y` at `Send anyway?`. In a window too small for the question and the row that says what
-  `enter` does, it sends nothing either, and says so.
+- **An answer goes only as the last screen showed it.** Every key that sends one (`enter`, `y` at `Send anyway?`) passes
+  the same check: the question, what is picked, your words, note and images, and the row that says what lasts were all on
+  the last screen drawn. Else nothing goes, what was missing comes in sight, and it says `look again`. A window too small
+  for all of it says so.
+- When the session's message, the question, an option or what it says, their order, the pick, or whether an answer lasts
+  changed since the decision was in front of you, the first `enter` says `what it asks changed: look again` and sends
+  nothing. Another reason for a pick is no change.
 - **Your own words** go on the last row, `Type something else`: its number, or `space` with nothing picked, writes there.
   `space` on an option adds a note to it (`Note: …`), and `backspace` at its start makes it your own answer. Picking an
   option after you wrote your own words makes them its note, as in Claude Code. `r` is `space`. Other letters are
   commands, never an answer.
 - **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
   `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
-  words: yours stay here.
+  words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its
+  dialog again when it is asked again.
 - **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You unticked 1 and added 3.`).
 - **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
   question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every answer with why,
-  and which are yours. `enter` sends them all from any tab once each question has one. Without
-  [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as one message, and every tab `enter` sends from says so.
+  and which are yours, and is the only tab `enter` sends from: elsewhere it goes there once each question has one. Without
+  [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as one message, and `Submit` says so.
 - `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
 
 **A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,

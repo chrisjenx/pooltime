@@ -424,17 +424,15 @@ fn enter_sends_only_what_is_in_sight() {
                 ch(&mut a, '9');
                 let s: String = screen(&a, w, h).split_whitespace().collect();
                 let seen = s.contains("Closethebooks") && s.contains("shopsthereare?");
-                let seen = seen && s.contains("dosomethingthatlasts");
+                let seen = seen && s.contains("dosomethingthatlasts") && s.contains("9.Item9");
                 enter(&mut a);
                 assert!(seen || h < 20, "{w}x{h}, card {card}: {s}");
                 let went = goes(&mut a);
                 assert_eq!(went, usize::from(seen), "{w}x{h}, card {card}: {s}");
                 if !seen {
                     let said = &a.status.as_ref().unwrap().text;
-                    assert_eq!(
-                        said,
-                        "the window is too small to show the question: not sent"
-                    );
+                    let all = "the window is too small to show it all: not sent";
+                    assert_eq!(said, all);
                 }
             }
         }
@@ -474,7 +472,9 @@ fn one_message_is_said_wherever_enter_sends() {
     press(&mut a, KeyCode::Tab);
     row(&a, "goes as one message");
     ch(&mut a, '1');
-    row(&a, "enter to submit all 3");
+    row(&a, "enter for all 3 answers");
+    enter(&mut a);
+    assert_eq!(held(&a), 0, "it only opens Submit");
     row(&a, "goes as one message");
 }
 

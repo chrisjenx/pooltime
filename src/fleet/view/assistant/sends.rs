@@ -182,6 +182,22 @@ fn name_it(reason: &str, item: &AItem) -> String {
     }
 }
 
+/// Whether `answer`, as it was sent, has the owner's words `w`: as they are, or as its note.
+fn says(answer: &str, w: &str) -> bool {
+    let lines = |t: &str| {
+        t.lines()
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (all, w) = (lines(answer), lines(w));
+    let is = |a: &[String]| {
+        let first = a[0] == w[0] || a[0].ends_with(&format!(" {}", w[0]));
+        first && a[1..] == w[1..]
+    };
+    !w.is_empty() && all.windows(w.len()).any(is)
+}
+
 /// `line` for the terminal the view closed in: nothing in a session's text or the owner's may
 /// control it, hide or turn around.
 fn printed(line: &str) -> String {
@@ -483,7 +499,7 @@ impl App {
             printed(&format!("{l}{files}"))
         };
         // As they are now, where they were taken up again.
-        let up = |id: &i64| (st.replies.get(id)).filter(|r| r.answers() > 0);
+        let up = |id: &i64| (st.replies.get(id)).filter(|r| st.is_up(*id) && r.answers() > 0);
         (st.returned.iter())
             // The words of its that are kept have a line below.
             .filter(|(id, r)| r.unconfirmed || up(id).is_some() || !st.is_up(**id))
@@ -495,12 +511,12 @@ impl App {
             .chain((st.fills.iter()).filter_map(|(id, f)| {
                 // What came back has a line of its own.
                 let back = st.returned.get(id).map_or("", |r| &r.words.text);
-                let words: Vec<&str> = f.words().filter(|w| !back.contains(w)).collect();
+                let words: Vec<&str> = f.words().filter(|w| !says(back, w)).collect();
                 let own = !words.is_empty();
                 own.then(|| line(&f.item, &words.join(" "), Some("you had not sent it")))
             }))
             .chain((st.replies.iter()).filter_map(|(id, r)| {
-                let own = r.has_typed() && !st.returned.contains_key(id);
+                let own = r.has_typed() && !(st.returned.contains_key(id) && st.is_up(*id));
                 let kept = r.kept().iter().filter_map(|g| g.typed()).map(str::to_owned);
                 let text: Vec<String> = own.then(|| r.text()).into_iter().chain(kept).collect();
                 let why = Some("you had not sent it");
@@ -947,7 +963,12 @@ impl App {
                 let more: Vec<String> = (st.fills.remove(&id).iter())
                     .flat_map(|f| f.words().filter(|w| !sent(w)).map(str::to_owned))
                     .collect();
-                if writes || !more.is_empty() {
+                if !writes && st.replies.get(&id).is_some_and(Reply::has_words) {
+                    // Beside what is there already.
+                    let r = st.replies.get_mut(&id);
+                    r.into_iter()
+                        .for_each(|r| more.iter().for_each(|w| r.keep(w)));
+                } else if writes || !more.is_empty() {
                     let mut own = Reply::own((*r.item).clone(), &more.join("\n"));
                     own.at = Some(0);
                     st.replies.insert(id, own);
@@ -992,6 +1013,54 @@ impl App {
         }
     }
 
+    /// Words in the dialog of a decision that closed are words to its session.
+    pub(super) fn dialogs_close(&mut self) {
+        let st = &mut self.assistant;
+        let Some(ov) = &st.overview else {
+            return;
+        };
+        let listed: Vec<i64> = (ov.needs_you.iter())
+            .chain(&ov.to_check)
+            .chain(&ov.jobs)
+            .map(|i| i.id)
+            .collect();
+        let profile = st.fetched.as_ref().and_then(|(_, p, _)| p.clone());
+        let here = |i: &AItem| profile.as_ref().is_none_or(|p| *p == i.profile);
+        let writes = st.dialog_writes().map(|(id, _)| id);
+        let gone = |id: &i64| !listed.contains(id);
+        let out = |id: &i64| st.answered.iter().any(|a| a.item.id == *id);
+        (st.shown).retain(|id, _| !gone(id) || out(id) || st.returned.contains_key(id));
+        let closed: Vec<i64> = (st.fills.iter())
+            .filter(|(id, f)| here(&f.item) && gone(id) && writes != Some(**id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            let Some(f) = st.fills.remove(&id) else {
+                continue;
+            };
+            let words: Vec<String> = f.words().map(str::to_owned).collect();
+            let back = st.returned.get_mut(&id);
+            if back.is_none() && !words.is_empty() && !st.replies.contains_key(&id) {
+                let r = Reply::own((*f.item).clone(), &words.join("\n"));
+                st.replies.insert(id, r);
+                continue;
+            }
+            // Beside an answer that came back, which has its own line, and what is written there.
+            let sent = back.as_ref().map(|r| r.words.text.clone());
+            let item = (*f.item).clone();
+            if let Some(r) = back {
+                r.taken_up = false;
+                // For when it is asked again.
+                r.words.fill = Some(Box::new(f));
+            }
+            let more = |w: &&String| !sent.as_ref().is_some_and(|t| says(t, w));
+            for w in words.iter().filter(more) {
+                let r = st.replies.entry(id);
+                r.or_insert_with(|| Reply::new(item.clone(), &[])).keep(w);
+            }
+        }
+    }
+
     /// After a fetch: forget the sent answers it no longer lists an item for (but those the open
     /// page shows), let an item the server lists again be open again, and ask about the answers
     /// nobody confirmed whose item is gone.
@@ -1017,29 +1086,8 @@ impl App {
             }
             _ => true,
         });
-        // Words in the dialog of a decision that closed are words to its session.
-        let here = |i: &AItem| profile.as_ref().is_none_or(|p| *p == i.profile);
-        let writes = st.dialog_writes().map(|(id, _)| id);
-        let jobs: Vec<i64> = (st.overview.iter())
-            .flat_map(|ov| ov.jobs.iter().map(|i| i.id))
-            .collect();
-        let gone = |id: &i64| !listed.contains(id) && !jobs.contains(id);
-        let out = |id: &i64| st.answered.iter().any(|a| a.item.id == *id);
-        (st.shown).retain(|id, _| !gone(id) || out(id) || st.returned.contains_key(id));
-        let closed: Vec<i64> = (st.fills.iter())
-            .filter(|(id, f)| here(&f.item) && gone(id) && writes != Some(**id))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in closed {
-            let Some(f) = st.fills.remove(&id) else {
-                continue;
-            };
-            let words: Vec<&str> = f.words().collect();
-            if !words.is_empty() && !st.returned.contains_key(&id) {
-                let r = Reply::own((*f.item).clone(), &words.join("\n"));
-                st.replies.entry(id).or_insert(r);
-            }
-        }
+        self.dialogs_close();
+        let st = &mut self.assistant;
         // What is ticked for a decision that closed is done with; the owner's own words never are.
         st.replies.retain(|id, r| {
             let here = profile.as_ref().is_none_or(|p| *p == r.item.profile);
@@ -1058,6 +1106,23 @@ impl App {
         for a in ask {
             if !st.settle.contains(&a) {
                 st.settle.push(a);
+            }
+        }
+        // What came back for a decision that is listed again, and words to it, are in its dialog.
+        let back = st.returned.iter().filter(|(_, r)| r.words.fill.is_some());
+        for id in back.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.dialog_returned(id, false);
+        }
+        let st = &self.assistant;
+        let kept = (st.replies.iter()).filter(|(_, r)| r.has_words() && r.ask.is_none());
+        let again = kept.filter_map(|(id, _)| st.listed(*id).cloned());
+        for i in again.collect::<Vec<_>>() {
+            if let Some(f) = self.dialog_fill(&i) {
+                let (given, asleep) = (f.given, f.asleep);
+                self.dialog_back(f, asleep);
+                if let Some(f) = self.assistant.fills.get_mut(&i.id) {
+                    f.given = given;
+                }
             }
         }
     }

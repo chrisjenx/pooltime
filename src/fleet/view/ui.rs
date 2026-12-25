@@ -1445,19 +1445,6 @@ fn card_drawn(
     (card, body, offset, up, down)
 }
 
-/// The open card whole, and what of it shows on a screen of `area`.
-pub(super) fn card_shown(
-    app: &App,
-    area: Rect,
-    now_ms: u64,
-) -> (super::assistant::rich::CardLines, Vec<Line<'static>>) {
-    let rows = (area.height as usize).saturating_sub(1);
-    let whole = app.assistant_card_lines(area.width as usize, rows, now_ms);
-    let (card, body, offset, ..) = card_drawn(app, area, now_ms);
-    let shows = card.lines.into_iter().skip(offset);
-    (whole, shows.take(body.height as usize).collect())
-}
-
 /// A card's links where they are on screen: its lines from `offset` on, in `body`.
 fn card_links(
     links: Vec<super::assistant::rich::CardLink>,
@@ -1926,6 +1913,11 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
         lines.extend(picker_detail(app));
         frame.render_widget(Paragraph::new(lines), a.foot);
     }
+    let at = a.list;
+    let buf = frame.buffer_mut();
+    let row = |y| (at.x..at.right()).map(|x| buf[(x, y)].symbol()).collect();
+    let rows: Vec<String> = (at.y..at.bottom()).map(row).collect();
+    app.assistant_drew(width, &rows, now);
     hit
 }
 
