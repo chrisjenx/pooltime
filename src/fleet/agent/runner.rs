@@ -171,7 +171,7 @@ pub struct Link {
 }
 
 impl Link {
-    fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
+    pub(super) fn new(cfg: &AgentConfig) -> anyhow::Result<Link> {
         Ok(Link {
             http: tls::client_for(cfg.trust, &cfg.cert)?,
             server: cfg.server.trim_end_matches('/').to_owned(),
@@ -470,7 +470,17 @@ pub async fn run(
     cli: ClaudeCli,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    let updates = Arc::new(super::update::Shared::default());
+    run_launched(cfg, cli, None, shutdown).await
+}
+
+/// [`run`], started by the launcher when `launched`.
+pub async fn run_launched(
+    cfg: AgentConfig,
+    cli: ClaudeCli,
+    launched: Option<Arc<super::launched::Launched>>,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let updates = Arc::new(super::update::Shared::launched_by(launched));
     // An update waits for the SSH connections in use.
     let link = Arc::new(Link::new(&cfg)?.with_shells(updates.shells().clone()));
     let home = crate::config::home_dir().unwrap_or_default();
@@ -598,6 +608,7 @@ pub async fn run(
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
         _ = super::update::keep_command(state_dir(&cfg)) => {}
+        _ = crate::fleet::launcher::adopt::watch(updates.clone(), cfg.auto_update, pooltime_home.clone()) => {}
         _ = super::update::update_loop(
             cfg.auto_update,
             updates.clone(),
@@ -1256,7 +1267,9 @@ async fn report_loop(
                         tokio::spawn(look_over(overseer.clone(), sending.clone(), look));
                     }
                     report.load.usage = Some(used);
-                    match post_report(link, &report).await {
+                    let answer = post_report(link, &report).await;
+                    updates.reported(answer.as_ref().map(|_| ()));
+                    match answer {
                         Ok((assistant, update, relays, automated)) => {
                             if let Some(ids) = automated {
                                 shell_checks.automated(ids);

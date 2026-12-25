@@ -74,7 +74,7 @@ impl Server {
         }
     }
 
-    fn new() -> Server {
+    pub(crate) fn new() -> Server {
         Server::start(Arc::new(tempfile::tempdir().unwrap()), 0)
     }
 

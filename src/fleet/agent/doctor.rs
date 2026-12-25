@@ -1,6 +1,10 @@
 //! `pooltime agent doctor`: is this machine ready to run the fleet's sessions? One line per check
 //! (`✓` fine, `!` worth a look, `✗` broken, `i` for information), like `pooltime doctor`.
 
+use crate::fleet::launcher::{
+    adopt,
+    slots::{self, Slots},
+};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -599,6 +603,20 @@ pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
         Ok(s) => check_service(&s, &log),
         Err(e) => Check::warn(format!("agent service: couldn't tell ({e:#})")),
     }];
+    let fleet = paths.fleet_dir();
+    if let Ok(service::Status::Installed { at, .. }) = service::status(&job, paths) {
+        let on = std::fs::read_to_string(&at).is_ok_and(|d| {
+            d.contains(&*service::xml(
+                &slots::launcher_bin(&fleet).to_string_lossy(),
+            ))
+        });
+        lines.extend(check_launcher(
+            on,
+            at.starts_with("/Library/LaunchDaemons"),
+            &Slots::load(&fleet).unwrap_or_default(),
+            adopt::Failed::load(&fleet).as_ref(),
+        ));
+    }
     let ps = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "args="])
         .output();
@@ -614,6 +632,45 @@ pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
         let stuck = crate::brew::stuck(&crate::brew::ps(), crate::brew::STUCK_AFTER);
         lines.extend(check_homebrew(&bin, bin.exists(), &stuck));
     }
+    lines
+}
+
+/// Whether the launcher runs the service (`on`), so that a failed update goes back by itself, and
+/// what went back.
+fn check_launcher(
+    on: bool,
+    headless: bool,
+    slots: &Slots,
+    failed: Option<&adopt::Failed>,
+) -> Vec<Check> {
+    if !on {
+        let install = match headless {
+            true => "pooltime agent service install --headless",
+            false => "pooltime agent service install",
+        };
+        let why = match (failed, headless) {
+            (Some(f), _) => format!("moving to it failed ({})", f.why),
+            (None, true) => "a headless daemon needs root for it".into(),
+            (None, false) => "the agent moves to it by itself soon".into(),
+        };
+        return vec![Check::warn(format!(
+            "an update that fails can't go back by itself: the service doesn't use the launcher \
+             yet; {why}: {install}"
+        ))];
+    }
+    let mut lines = vec![Check::ok(match (&slots.trial, &slots.previous) {
+        (Some(t), _) => format!("launcher: {t} is on trial, {} waits", slots.current),
+        (None, Some(p)) => format!(
+            "launcher: {} runs, {p} is kept to go back to",
+            slots.current
+        ),
+        (None, None) => format!("launcher: {} runs", slots.current),
+    })];
+    lines.extend(slots.refused.iter().map(|(v, why)| {
+        Check::warn(format!(
+            "{v} did not work here: {why}; `pooltime fleet update` tries it again"
+        ))
+    }));
     lines
 }
 
@@ -686,7 +743,8 @@ pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Chec
     }
 }
 
-/// The pids of `pooltime agent run` processes in `ps -A -o pid= -o args=` output.
+/// The pids of the agents in `ps -A -o pid= -o args=` output: `pooltime agent run` processes, and
+/// launchers in place of those they run (two during an update).
 pub fn agent_processes(ps: &str) -> Vec<u32> {
     ps.lines()
         .filter_map(|l| {
@@ -694,8 +752,14 @@ pub fn agent_processes(ps: &str) -> Vec<u32> {
             let pid = words.next()?.parse().ok()?;
             let prog = words.next()?;
             let is_pooltime = prog.rsplit('/').next() == Some("pooltime");
-            (is_pooltime && words.next() == Some("agent") && words.next() == Some("run"))
-                .then_some(pid)
+            let agent = is_pooltime
+                && words.next() == Some("agent")
+                && match words.next() {
+                    Some("launch") => true,
+                    Some("run") => !words.any(|w| w == "--control-fd"),
+                    _ => false,
+                };
+            agent.then_some(pid)
         })
         .collect()
 }
@@ -751,10 +815,35 @@ mod tests {
 
         let ps = "  101 /opt/homebrew/bin/pooltime agent run\n  102 pooltime agent doctor\n  103 /Users/me/.local/bin/pooltime agent run\n  104 vim pooltime agent run\n  105 /bin/sh -c pooltime agent run\n";
         assert_eq!(agent_processes(ps), vec![101, 103]);
+        let ps = "  1 /f/launcher/pooltime agent launch --command /x/pooltime\n  2 /f/slots/1.70.0/pooltime agent run --control-fd 7\n  3 /f/slots/1.71.0/pooltime agent run --control-fd 9\n";
+        assert_eq!(agent_processes(ps), vec![1]);
         assert_eq!(check_processes(&[101]), None);
         let two = check_processes(&[101, 103]).unwrap();
         assert_eq!(two.mark, Mark::Warn);
         assert!(two.text.contains("101, 103"), "{}", two.text);
+    }
+
+    #[test]
+    fn the_launcher_and_what_it_refused_are_told() {
+        let mut slots = Slots {
+            current: "1.70.0".into(),
+            previous: Some("1.69.0".into()),
+            ..Default::default()
+        };
+        let one = check_launcher(true, false, &slots, None);
+        assert_eq!((one.len(), one[0].mark), (1, Mark::Ok));
+        slots.refused.insert("1.71.0".into(), "it exited".into());
+        let two = check_launcher(true, false, &slots, None);
+        assert_eq!(two[1].mark, Mark::Warn);
+        assert!(two[1].text.contains("1.71.0 did not work"), "{}", two[1]);
+        let root = check_launcher(false, true, &Slots::default(), None);
+        assert!(root[0].text.ends_with("install --headless"), "{}", root[0]);
+        let failed = adopt::Failed {
+            version: "1.70.0".into(),
+            why: "no report".into(),
+        };
+        let f = check_launcher(false, false, &Slots::default(), Some(&failed));
+        assert!(f[0].text.contains("no report"), "{}", f[0]);
     }
 
     #[test]

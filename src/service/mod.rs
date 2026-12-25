@@ -197,7 +197,7 @@ impl Env {
                 .map(PathBuf::from)
         };
         let home = var("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
-        let bin = crate::fsutil::current_bin().context("locating the pooltime binary")?;
+        let bin = crate::fsutil::command_bin().context("locating the pooltime binary")?;
         Ok(Env {
             paths: paths.clone(),
             bin,

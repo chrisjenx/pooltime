@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 
 use crate::config::Paths;
+use crate::fleet::launcher::{adopt, slots};
 use crate::fsutil::atomic_write;
 use crate::service::{stable_bin, Env};
 
@@ -126,6 +127,13 @@ pub(crate) fn xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+pub(crate) fn unxml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
 /// The launchd plist: a user agent, or with `run_as` a daemon running as that user.
 ///
 /// `ProcessType` is `Interactive`: launchd runs a job without one (`Standard`) at a lower
@@ -195,8 +203,12 @@ pub fn render_plist(
     )
 }
 
+/// A word of a unit file, in quotes.
+pub(crate) fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 pub fn render_unit(job: &Job, bin: &Path, args: &[String], paths: &Paths) -> String {
-    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let exec: Vec<String> = std::iter::once(bin.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
         .map(|a| quote(&a))
@@ -408,7 +420,8 @@ fn current_user() -> anyhow::Result<String> {
     Ok(name)
 }
 
-/// Install (or replace) and start the service running `args`.
+/// Install (or replace) and start the service running `args`; the agent's runs the launcher,
+/// which runs the agent.
 pub fn install(
     job: &Job,
     args: &[String],
@@ -419,6 +432,16 @@ pub fn install(
     let bin = stable_bin(&env.bin);
     startable(Some(&bin), &crate::brew::relink_now).context("not installed")?;
     private_logs(paths).context("create the log directory")?;
+    let launched = job.role == Role::Agent;
+    let (bin, args) = match launched {
+        true => (slots::launcher_bin(&paths.fleet_dir()), adopt::args(&bin)),
+        false => (bin, args.to_vec()),
+    };
+    let args = &args[..];
+    let set_up = || match launched {
+        true => adopt::set_up(paths).context("setting the launcher up"),
+        false => Ok(()),
+    };
     let path = definition_path(job, &env);
     if cfg!(target_os = "macos") {
         let gui_target = format!("gui/{}/{}", env.uid, job.label());
@@ -450,6 +473,7 @@ pub fn install(
                 std::fs::remove_file(&path)
                     .with_context(|| format!("remove {}", path.display()))?;
             }
+            set_up()?;
             let steps = daemon_install_steps(job, &staged);
             if opts.print_only {
                 return Ok(Installed::NeedsRoot {
@@ -472,6 +496,7 @@ pub fn install(
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         let _ = run("launchctl", &["bootout", &gui_target]);
+        set_up()?;
         atomic_write(
             &path,
             render_plist(job, &bin, args, paths, None).as_bytes(),
@@ -493,6 +518,7 @@ pub fn install(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
+        set_up()?;
         atomic_write(&path, render_unit(job, &bin, args, paths).as_bytes(), 0o644)?;
         if opts.headless && !opts.print_only {
             enable_linger(opts.yes)?;
@@ -568,6 +594,10 @@ pub fn uninstall(
         Ok(()) => had = true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+    // A daemon whose removal is only printed still runs from there.
+    if job.role == Role::Agent && pending.is_empty() {
+        slots::remove(&paths.fleet_dir());
     }
     Ok((had, pending))
 }
@@ -656,12 +686,7 @@ fn program(definition: &str) -> Option<PathBuf> {
         .and_then(|(_, r)| r.split_once("<string>"))
         .or_else(|| definition.split_once("ExecStart=\""))?;
     let end = after.find(['<', '"'])?;
-    let plain = after[..end]
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&");
-    Some(PathBuf::from(plain))
+    Some(PathBuf::from(unxml(&after[..end])))
 }
 
 /// Make sure the service can start again before it is stopped. Homebrew takes the command away
@@ -735,6 +760,7 @@ pub fn restart(job: &Job, paths: &Paths) -> anyhow::Result<bool> {
         .with_context(|| format!("restarting the {kind}"))?;
         return Ok(true);
     }
+    run("systemctl", &["--user", "daemon-reload"])?;
     let out = run("systemctl", &["--user", "restart", &job.unit()])?;
     if !out.status.success() {
         bail!(

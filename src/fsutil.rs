@@ -343,6 +343,13 @@ pub fn current_bin() -> io::Result<PathBuf> {
     }
 }
 
+/// Where this process's binary is installed: for an agent the launcher runs from a slot, the path
+/// the slot was copied from ([`crate::fleet::launcher::slots`]), which may be gone since.
+pub fn command_bin() -> io::Result<PathBuf> {
+    let bin = current_bin()?;
+    Ok(crate::fleet::launcher::slots::installed_from(&bin).unwrap_or(bin))
+}
+
 /// `exe` without the ` (deleted)` Linux appends to a replaced binary's path.
 fn strip_deleted(exe: &Path) -> Option<PathBuf> {
     exe.to_str()?.strip_suffix(" (deleted)").map(PathBuf::from)

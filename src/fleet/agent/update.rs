@@ -26,6 +26,7 @@
 //! did before. What happened last is kept in `update.json` beside `agent.toml` and reported to
 //! the server ([`MachineUpdate`]).
 
+use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,6 +39,7 @@ use tokio::sync::Notify;
 
 use crate::brew::Relinked;
 use crate::cli::update::{installed_bin, latest_release_tag, this_install, Method, FORMULA};
+use crate::fleet::launcher::slots::{self, Slots};
 use crate::fleet::proto::{
     ActivityKind, FleetUpdate, MachineUpdate, SessionInfo, SessionState, SessionStatus,
     TargetPolicy, UpdateState,
@@ -46,6 +48,8 @@ use crate::fleet::server::update::FIRST_FOLLOWING_RELEASE;
 use crate::fleet::server::InFlight;
 use crate::fleet::ssh::host::Shells;
 use crate::version::Version;
+
+use super::launched::{Launched, Tried};
 
 /// The first release with fleet mode: an older release (a hotfix of an earlier line) would replace
 /// the agent with a binary that has no `agent` command.
@@ -123,11 +127,37 @@ pub struct Shared {
     relayed: InFlight,
     /// The SSH connections the agent serves (`pooltime ssh`).
     shells: Shells,
+    /// The launcher that started this agent, when one did.
+    launched: Option<Arc<Launched>>,
 }
 
 type DowngradeHook = Box<dyn Fn() + Send + Sync>;
 
 impl Shared {
+    pub fn launched_by(launched: Option<Arc<Launched>>) -> Shared {
+        Shared {
+            launched,
+            ..Shared::default()
+        }
+    }
+
+    pub fn is_launched(&self) -> bool {
+        self.launched.is_some()
+    }
+
+    /// A report was sent, or not: the launcher goes by it.
+    pub fn reported(&self, r: Result<(), &anyhow::Error>) {
+        if let Some(l) = &self.launched {
+            l.reported(r);
+        }
+    }
+
+    /// The last `pooltime fleet update` heard of.
+    fn nudged(&self) -> Option<u64> {
+        let n = self.nudge.lock().unwrap_or_else(|e| e.into_inner());
+        n.map(|(n, _)| n)
+    }
+
     /// A report's answer came: `update` is what it said (`None`: an older server).
     pub fn heard(&self, update: Option<FleetUpdate>) {
         let mut h = self.heard.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,6 +228,16 @@ impl Shared {
         }
         tokio::time::sleep(RELAY_FLUSH).await;
         held
+    }
+
+    /// When a restart would cut nothing off: hold new relayed requests until the answer is dropped.
+    pub(crate) async fn quiet(&self) -> Option<impl Drop + '_> {
+        self.fleet()?;
+        if self.busy(false).is_some() {
+            return None;
+        }
+        let held = self.drain_relay(|| self.busy(false).is_some()).await;
+        self.busy(false).is_none().then_some(held)
     }
 
     /// Run `f` before restarting onto an older pooltime.
@@ -452,8 +492,27 @@ pub trait UpdateSys: Send + Sync {
     fn lock(&self, dir: &Path) -> anyhow::Result<Option<crate::fsutil::FileLock>>;
     /// Keep `status` for the restarted agent (and `agent doctor`).
     fn save(&self, status: &MachineUpdate);
-    /// Re-execute the agent from `bin`; returns only when that failed.
+    /// Hand over to the version [`UpdateSys::stand_by`] made ready, or without a launcher
+    /// re-execute the agent from `bin`; returns only when that failed.
     fn restart(&self, bin: &Path) -> anyhow::Error;
+    /// Whether the launcher runs this agent.
+    fn launched(&self) -> bool {
+        false
+    }
+    /// The version that didn't work here and that `target` would bring again, and why it didn't
+    /// ([`super::launched::refused`]).
+    fn refused(&self, _target: &Version, _nudge: Option<u64>) -> Option<(String, String)> {
+        None
+    }
+    /// With the launcher: have `bin`, of `version`, started beside this agent, and wait until it
+    /// can take over.
+    async fn stand_by(&self, _bin: &Path, _version: &Version, _tried: Tried) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Put the `pooltime` command back on `current`, which runs, in place of `bad`.
+    async fn put_back(&self, _ctx: &Ctx, _bad: &Version) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// This agent as an update sees it.
@@ -529,6 +588,20 @@ pub async fn check(
         }
         Plan::Install(t) => t,
     };
+    if sys.launched() {
+        let first = Version::parse(crate::fleet::launcher::FIRST_RELEASE).expect("valid");
+        if target < first {
+            let why = format!(
+                "pooltime {target} can't be run by the launcher this agent's service uses (from \
+                 {first} on)"
+            );
+            return Some(say(status, UpdateState::Blocked, Some(&target), Some(why)));
+        }
+        if let Some((bad, why)) = sys.refused(&target, shared.nudged()) {
+            let why = did_not_work(&bad, &why, &ctx.current);
+            return Some(say(status, UpdateState::Failed, Some(&target), Some(why)));
+        }
+    }
     if let Some(why) = hold(shared.busy(hurried), since) {
         return Some(say(
             status,
@@ -677,13 +750,16 @@ pub async fn check(
         return Some(s);
     }
     let mut detail = format!("{} → {now}", ctx.current);
-    step(format!(
-        "{now} is installed; moving the pool service onto it (up to {} min)",
-        POOL_MOVE_TIMEOUT.as_secs() / 60
-    ));
-    if let Err(e) = sys.move_pool(&bin).await {
-        tracing::warn!("the pool service stays on its version: {e:#}");
-        detail.push_str(&format!("; the pool service was not moved: {e:#}"));
+    // With the launcher, the pool follows once the new agent has passed its trial.
+    if !sys.launched() {
+        step(format!(
+            "{now} is installed; moving the pool service onto it (up to {} min)",
+            POOL_MOVE_TIMEOUT.as_secs() / 60
+        ));
+        if let Err(e) = sys.move_pool(&bin).await {
+            tracing::warn!("the pool service stays on its version: {e:#}");
+            detail.push_str(&format!("; the pool service was not moved: {e:#}"));
+        }
     }
     // A turn may have started during the install: the restart waits for it (the next check finds
     // the binary installed already and only restarts).
@@ -701,6 +777,24 @@ pub async fn check(
     };
     if let Some(why) = hold(shared.busy(hurried), since) {
         return deferred(status, why);
+    }
+    if sys.launched() {
+        step(format!(
+            "{now} is installed; starting it beside {}",
+            ctx.current
+        ));
+        let tried = Tried {
+            target: target.to_string(),
+            version: now.to_string(),
+            nudge: shared.nudged(),
+        };
+        if let Err(e) = sys.stand_by(&bin, &now, tried).await {
+            let mut why = format!("{e:#}; still on {}", ctx.current);
+            if let Err(e) = sys.put_back(ctx, &now).await {
+                why.push_str(&format!("; the `pooltime` command stays on {now}: {e:#}"));
+            }
+            return failed(status, why);
+        }
     }
     if shared.relayed.count() > 0 {
         step(format!(
@@ -765,6 +859,61 @@ fn after_restart(prev: Option<MachineUpdate>, current: &Version) -> Option<Machi
         s.target = None;
     }
     Some(s)
+}
+
+/// What is said of a version that didn't work here.
+fn did_not_work(bad: &str, why: &str, current: &Version) -> String {
+    format!("{bad} did not work here: {why}; still on {current}")
+}
+
+/// The status of an agent that was started again after the version it updated to didn't work.
+fn after_trial(
+    prev: Option<MachineUpdate>,
+    refused: &BTreeMap<String, String>,
+    current: &Version,
+) -> Option<MachineUpdate> {
+    let mut s = prev?;
+    let bad = s.target.clone()?;
+    let why = did_not_work(&bad, refused.get(&bad)?, current);
+    if s.state != UpdateState::Updated || bad == current.to_string() {
+        return None;
+    }
+    s.state = UpdateState::Failed;
+    s.result = Some(format!("failed: {why}"));
+    s.detail = Some(why);
+    Some(s)
+}
+
+/// After a version that didn't work here: the command is put back on the one that runs, so that
+/// hooks and agent match.
+async fn put_command_back(sys: &RealSys, ctx: &Ctx) {
+    let bin = installed_bin(&ctx.method, &ctx.exe);
+    let refused = Slots::load(&sys.state_dir).unwrap_or_default().refused;
+    if refused.is_empty() {
+        return;
+    }
+    let Some(now) = sys.version_of(&bin).await else {
+        return;
+    };
+    if now == ctx.current || !refused.contains_key(&now.to_string()) {
+        return;
+    }
+    let dir = bin.parent().unwrap_or(Path::new("/"));
+    let r = match sys.lock(dir) {
+        Ok(Some(_lock)) => sys.put_back(ctx, &now).await,
+        Ok(None) => Err(anyhow::anyhow!(
+            "another update of this pooltime is running"
+        )),
+        Err(e) => Err(e),
+    };
+    match r {
+        Ok(()) => tracing::warn!(
+            "{} is {} again: {now} did not work here",
+            bin.display(),
+            ctx.current
+        ),
+        Err(e) => tracing::warn!("{} stays on {now}: {e:#}", bin.display()),
+    }
 }
 
 /// Keep a Homebrew install's `pooltime` command there, whether or not this agent updates itself:
@@ -832,8 +981,20 @@ pub async fn update_loop(
     };
     let sys = RealSys {
         state_dir: state_dir.clone(),
+        launched: shared.launched.clone(),
     };
-    let mut status = after_restart(load(&state_dir), &current);
+    let saved = load(&state_dir);
+    let arrived = saved.as_ref().is_some_and(|s| {
+        s.state == UpdateState::Updated && s.target.as_deref() == Some(&current.to_string())
+    });
+    let mut status = after_restart(saved.clone(), &current);
+    if sys.launched() {
+        let refused = Slots::load(&state_dir).unwrap_or_default().refused;
+        if let Some(s) = after_trial(saved, &refused, &current) {
+            sys.save(&s);
+            status = Some(s);
+        }
+    }
     if let Some(s) = &status {
         shared.set_status(MachineUpdate {
             auto_update,
@@ -844,11 +1005,28 @@ pub async fn update_loop(
         shared.set_status(MachineUpdate {
             auto_update,
             state: UpdateState::Off,
-            ..status.unwrap_or_default()
+            ..status.clone().unwrap_or_default()
         });
+    }
+    if sys.launched() {
+        put_command_back(&sys, &ctx).await;
+    }
+    if !auto_update {
         return std::future::pending().await;
     }
     tokio::time::sleep(FIRST_CHECK).await;
+    // The server has answered, so the trial is passed: the pool follows.
+    if sys.launched() && arrived && shared.fleet().is_some() {
+        let bin = installed_bin(&ctx.method, &ctx.exe);
+        match sys.move_pool(&bin).await {
+            Ok(()) => {
+                if let Some(s) = &status {
+                    sys.save(s);
+                }
+            }
+            Err(e) => tracing::warn!("the pool service stays on its version: {e:#}"),
+        }
+    }
     let mut since = None;
     let mut claude_tried: Option<Instant> = None;
     let mut claude_said = false;
@@ -1043,6 +1221,7 @@ pub fn load(state_dir: &Path) -> Option<MachineUpdate> {
 
 struct RealSys {
     state_dir: PathBuf,
+    launched: Option<Arc<Launched>>,
 }
 
 #[async_trait]
@@ -1164,11 +1343,65 @@ impl UpdateSys for RealSys {
         if hung_up > 0 {
             tracing::info!(hung_up, "attach streams closed for the restart");
         }
+        if let Some(l) = &self.launched {
+            l.switch();
+            tracing::info!("handing over to the new version");
+            std::process::exit(0);
+        }
         let err = std::process::Command::new(bin)
             .args(std::env::args_os().skip(1))
             .exec();
         anyhow::Error::from(err).context(format!("restart onto {}", bin.display()))
     }
+
+    fn launched(&self) -> bool {
+        self.launched.is_some()
+    }
+
+    fn refused(&self, target: &Version, nudge: Option<u64>) -> Option<(String, String)> {
+        let slots = Slots::load(&self.state_dir)?;
+        super::launched::refused(&slots, &Tried::load(&self.state_dir), target, nudge)
+    }
+
+    async fn stand_by(&self, bin: &Path, version: &Version, tried: Tried) -> anyhow::Result<()> {
+        let l = self.launched.as_ref().context("no launcher")?;
+        tried.save(&self.state_dir)?;
+        let (dir, bin, v) = (
+            self.state_dir.clone(),
+            bin.canonicalize()?,
+            version.to_string(),
+        );
+        let slot = v.clone();
+        tokio::task::spawn_blocking(move || slots::fill(&dir, &slot, &bin, &bin)).await??;
+        l.try_version(&v).await
+    }
+
+    async fn put_back(&self, ctx: &Ctx, bad: &Version) -> anyhow::Result<()> {
+        let bin = installed_bin(&ctx.method, &ctx.exe);
+        let (method, current, bad) = (ctx.method.clone(), ctx.current.clone(), bad.clone());
+        tokio::task::spawn_blocking(move || match method {
+            Method::Homebrew { .. } => {
+                let prefix = crate::brew::prefix_of(&bin).context("no Homebrew prefix")?;
+                crate::brew::go_back(&prefix, &current, &bad)
+            }
+            // The slot this agent runs from.
+            Method::Script { .. } => replace_program(&crate::fsutil::current_bin()?, &bin),
+            _ => anyhow::bail!("pooltime doesn't update this install"),
+        })
+        .await?
+    }
+}
+
+/// Copy the program `from` over `to`, in the owner's own folder, in one step.
+fn replace_program(from: &Path, to: &Path) -> anyhow::Result<()> {
+    let dir = to.parent().context("no folder")?;
+    let staged = dir.join(format!(".pooltime.tmp.{}", std::process::id()));
+    std::fs::copy(from, &staged)
+        .and_then(|_| std::fs::rename(&staged, to))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
+        .with_context(|| format!("copy {} to {}", from.display(), to.display()))
 }
 
 /// The newest release when this binary can and should move to it (views say so in their status
@@ -1394,6 +1627,11 @@ mod tests {
         reported: Mutex<Vec<String>>,
         calls: Mutex<Vec<String>>,
         saved: Mutex<Vec<MachineUpdate>>,
+        /// The launcher runs it.
+        launched: bool,
+        refused: Option<(String, String)>,
+        /// The new version can't stand by.
+        fail_stand_by: bool,
     }
 
     impl Fake {
@@ -1470,6 +1708,21 @@ mod tests {
             self.call(format!("restart {}", bin.display()));
             anyhow::anyhow!("fake restart")
         }
+        fn launched(&self) -> bool {
+            self.launched
+        }
+        fn refused(&self, _: &Version, _: Option<u64>) -> Option<(String, String)> {
+            self.refused.clone()
+        }
+        async fn stand_by(&self, _: &Path, v: &Version, tried: Tried) -> anyhow::Result<()> {
+            self.call(format!("stand by {v} for {}", tried.target));
+            anyhow::ensure!(!self.fail_stand_by, "{v} did not start: it exited");
+            Ok(())
+        }
+        async fn put_back(&self, ctx: &Ctx, bad: &Version) -> anyhow::Result<()> {
+            self.call(format!("put back {} for {bad}", ctx.current));
+            Ok(())
+        }
     }
 
     fn ctx(method: Method, current: &str) -> Ctx {
@@ -1531,6 +1784,88 @@ mod tests {
         let after = after_restart(Some(saved), &v("1.20.0")).unwrap();
         assert_eq!(after.state, UpdateState::Current);
         assert_eq!(after.result.as_deref(), Some("updated 1.19.0 → 1.20.0"));
+    }
+
+    #[tokio::test]
+    async fn with_the_launcher_the_new_version_stands_by_before_the_old_one_leaves() {
+        let sys = Fake {
+            installed: Some(v("1.71.0")),
+            launched: true,
+            ..Default::default()
+        };
+        run(&sys, &ctx(script(), "1.70.0"), &told("1.71.0")).await;
+        // The pool isn't moved yet: the new agent does that once it has passed its trial.
+        assert_eq!(
+            sys.calls()[3..],
+            ["stand by 1.71.0 for 1.71.0", "restart /x/pooltime"]
+        );
+        let sys = Fake {
+            installed: Some(v("1.71.0")),
+            launched: true,
+            fail_stand_by: true,
+            ..Default::default()
+        };
+        let s = run(&sys, &ctx(script(), "1.70.0"), &told("1.71.0")).await;
+        assert_eq!(
+            sys.calls()[3..],
+            ["stand by 1.71.0 for 1.71.0", "put back 1.70.0 for 1.71.0"]
+        );
+        assert_eq!(s.state, UpdateState::Failed);
+        assert_eq!(
+            s.detail.as_deref(),
+            Some("1.71.0 did not start: it exited; still on 1.70.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_that_did_not_work_is_not_installed_again() {
+        let sys = Fake {
+            launched: true,
+            refused: Some(("1.71.0".into(), "it exited".into())),
+            ..Default::default()
+        };
+        let s = run(&sys, &ctx(script(), "1.70.0"), &told("1.71.0")).await;
+        assert!(sys.calls().is_empty(), "{:?}", sys.calls());
+        assert_eq!(s.state, UpdateState::Failed);
+        assert_eq!(s.attempt_ms, None);
+        let said = "1.71.0 did not work here: it exited; still on 1.70.0";
+        assert_eq!(s.detail.as_deref(), Some(said));
+        // The one before the launcher can't be run by it.
+        let pin = Shared::default();
+        pin.heard(Some(FleetUpdate {
+            policy: TargetPolicy::Pinned,
+            version: Some("1.60.0".into()),
+            ..Default::default()
+        }));
+        let s = run(&sys, &ctx(script(), "1.70.0"), &pin).await;
+        assert_eq!(s.state, UpdateState::Blocked);
+    }
+
+    #[test]
+    fn an_agent_that_is_back_after_a_trial_says_what_failed() {
+        let saved = MachineUpdate {
+            state: UpdateState::Updated,
+            target: Some("1.71.0".into()),
+            attempt_ms: Some(5),
+            result: Some("updated 1.70.0 → 1.71.0".into()),
+            ..Default::default()
+        };
+        let refused: BTreeMap<_, _> = [("1.71.0".to_owned(), "it exited".to_owned())].into();
+        let s = after_trial(Some(saved.clone()), &refused, &v("1.70.0")).unwrap();
+        assert_eq!(s.state, UpdateState::Failed);
+        assert_eq!(s.attempt_ms, Some(5));
+        let said = "1.71.0 did not work here: it exited; still on 1.70.0";
+        assert_eq!(s.detail.as_deref(), Some(said));
+        assert_eq!(s.result, Some(format!("failed: {said}")));
+        // The new one itself, or one that wasn't refused.
+        assert_eq!(
+            after_trial(Some(saved.clone()), &refused, &v("1.71.0")),
+            None
+        );
+        assert_eq!(
+            after_trial(Some(saved), &BTreeMap::new(), &v("1.70.0")),
+            None
+        );
     }
 
     #[tokio::test]
