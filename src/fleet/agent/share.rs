@@ -80,6 +80,11 @@ add it), on stdin only, to their laptop (`local` in `fleet_machines`; none or se
 `<cmd> | pooltime ssh <laptop> -- pooltime secrets add <collection> NAME` (on the laptop, without
 `pooltime ssh <laptop> --`); they approve Touch ID there.
 
+**When you need the user.** Need something only they can do (a phone plugged in, a key, an
+approval, a look at a mock)? Call `fleet_needs_you` before you wait, even if you have other work
+and even if they said to go ahead once it is done; settle it after. A script that waits for them
+counts. A line in a status message reaches nobody. One-off news worth a buzz: `PushNotification`.
+
 **Sign-ins.** The user's laptop sign-ins (`gh` and others) reach every machine; never start a
 login here. Git over HTTPS: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' <cmd>`.
 
@@ -147,6 +152,8 @@ const FLEET_RULE_PAST: &[&str] = &[
     "f77651a4ded75a6bd38e0750025bc25c3e31f6e6ef5077ec35d4a1cad77ee15a",
     // Before it said that a message wakes a sleeping session.
     "c4af4d25ae133a2d94f414664abb29590a34b52cc7f581e3a8dde101df119a3f",
+    // Before it said to call `fleet_needs_you` before waiting for the user.
+    "877d0ac2a81de8bad055050ec5199d3d0a213d46ccb5482a3c940864dd1bc2b6",
 ];
 
 /// Keep `rules/`[`FLEET_RULE`] current. `last` is the sha256 of the text written last time
@@ -1129,9 +1136,10 @@ mod tests {
         // added through the tunnel, 3800 until every file had to stay in the worktree,
         // 4000 until it said how to show the user a file, 4900 until it told a new session
         // from an agent inside this one, 5200 until automated sessions were tagged,
-        // 5400 until sessions shared emulators, 5900 until a message woke a sleeping one).
+        // 5400 until sessions shared emulators, 5900 until a message woke a sleeping one,
+        // 6200 until sessions said when they needed the user).
         assert!(
-            FLEET_RULE_TEXT.len() < 6200,
+            FLEET_RULE_TEXT.len() < 6400,
             "{} bytes",
             FLEET_RULE_TEXT.len()
         );
@@ -1139,8 +1147,16 @@ mod tests {
         // installed copies stop updating; then update the hash here.
         assert_eq!(
             crate::fleet::sync::sha256_hex(FLEET_RULE_TEXT.as_bytes()),
-            "877d0ac2a81de8bad055050ec5199d3d0a213d46ccb5482a3c940864dd1bc2b6"
+            "60b0a36d7a52ef8837ee1848234b3bb43ca145cd910269d960e501b661331815"
         );
+    }
+
+    #[test]
+    fn the_rules_name_fleet_needs_you() {
+        let at = |s: &str| FLEET_RULE_TEXT.find(s).unwrap_or_else(|| panic!("no {s}"));
+        let need = at("**When you need the user.**");
+        assert!(need < at("`fleet_needs_you`"));
+        assert!(at("`fleet_needs_you`") < at("**Sign-ins.**"));
     }
 
     struct Fx {

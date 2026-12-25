@@ -2,8 +2,9 @@
 //! with `fleet_start` (start a session on a machine, or one the server picks),
 //! `fleet_machines` (which machines serve the profile), `fleet_stop` / `fleet_remove` (end a
 //! session in the profile, such as one it started, or itself, once its work is done),
-//! `fleet_move` (move a session to another machine), and `fleet_tag` (mark a session automated:
-//! listed apart from the owner's and removed once finished). Claude Code has no native tool that
+//! `fleet_move` (move a session to another machine), `fleet_tag` (mark a session automated:
+//! listed apart from the owner's and removed once finished), and `fleet_needs_you` (tell the
+//! owner a session needs them while it keeps working). Claude Code has no native tool that
 //! starts a session; the agent writes this server's entry (`pooltime-fleet`) into the default
 //! profile, authenticated by the machine token through the same `headersHelper` as the broker.
 //!
@@ -88,6 +89,7 @@ async fn handle(
                 }
                 Some("fleet_move") => fleet_move(&state, &caller, &profile, &args).await,
                 Some("fleet_tag") => fleet_tag(&state, &caller, &profile, &args).await,
+                Some("fleet_needs_you") => fleet_needs_you(&state, &caller, &profile, &args).await,
                 Some(name @ ("fleet_fetch" | "fleet_show_app" | "fleet_action_status")) => {
                     tool_error(removed_tool(name))
                 }
@@ -140,7 +142,8 @@ fn initialize(params: &Value) -> Value {
             moves a session (by default this one) to another machine with its conversation, \
             uncommitted work and schedules; the move happens when the turn ends. If you run on a \
             schedule or a loop and start sessions nobody asked for by hand, tag yourself and \
-            each of them automated with fleet_tag.",
+            each of them automated with fleet_tag. When you need something only the user can do, \
+            call fleet_needs_you before you wait for it.",
     })
 }
 
@@ -203,6 +206,21 @@ fn tools() -> Value {
                     "session": { "type": "string", "description": "The session: its id, its 8-character job id, or its exact name. This session's id is in $CLAUDE_CODE_SESSION_ID" },
                     "automated": { "type": "boolean", "description": "false untags it (default: true)" },
                     "waiting_on": { "type": "string", "description": "Where the answer it waits for comes from, in a word or two (`Slack`); \"\" once answered. Left out: unchanged" },
+                },
+                "required": ["session"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "fleet_needs_you",
+            "description": "Tell the user that you need something only they can do (plug in a phone, add a key, approve a sign-in, look at a mock), while you carry on with other work. It lists this session under Needs input and notifies their phone once. Call it before you start waiting, also when they said to go ahead once it is done: a line in a status message reaches nobody. `blocked: true` when you have nothing else to do. Call it with `settled: true` as soon as it is done or no longer needed. Not for progress, nor for waits on CI, a deploy, a timer or another session. For a question with answers to pick, use AskUserQuestion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "The session that needs the user: its id, its 8-character job id, or its exact name. This session's id is in $CLAUDE_CODE_SESSION_ID" },
+                    "what": { "type": "string", "description": "What the user has to do, in one line that starts with a verb (`Plug in your iPhone`). Needed unless `settled` is true" },
+                    "blocked": { "type": "boolean", "description": "true when you can do nothing else until then (default: false)" },
+                    "settled": { "type": "boolean", "description": "true once it is done or no longer needed: takes back what you asked for" },
                 },
                 "required": ["session"],
                 "additionalProperties": false,
@@ -658,7 +676,7 @@ fn find_session(
     }
 }
 
-/// How long `fleet_tag` waits for a session just started with `claude --bg` to be listed.
+/// How long [`find_listed`] waits for a session just started with `claude --bg` to be listed.
 const TAG_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const TAG_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 /// Characters kept of a `waiting_on`.
@@ -675,16 +693,9 @@ async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value
              (run `echo $CLAUDE_CODE_SESSION_ID`)",
         );
     };
-    let deadline = tokio::time::Instant::now() + TAG_WAIT;
-    let row = loop {
-        match find_session(state, profile, name) {
-            Ok(r) => break r,
-            Err(Missing::Ambiguous(e)) => return tool_error(e),
-            Err(Missing::Unknown(e)) if tokio::time::Instant::now() >= deadline => {
-                return tool_error(e)
-            }
-            Err(Missing::Unknown(_)) => tokio::time::sleep(TAG_RETRY).await,
-        }
+    let row = match find_listed(state, profile, name).await {
+        Ok(r) => r,
+        Err(e) => return tool_error(e),
     };
     let id = &row.info.session_id;
     let on = args.get("automated").and_then(Value::as_bool);
@@ -733,6 +744,73 @@ async fn fleet_tag(state: &FleetState, caller: &str, profile: &str, args: &Value
         Some(_) => "tagged automated".to_owned(),
     };
     text(format!("\"{name}\" (session {id}) is {said}."), false)
+}
+
+/// [`find_session`], waiting up to [`TAG_WAIT`] for one its machine has not reported yet.
+async fn find_listed(
+    state: &FleetState,
+    profile: &str,
+    name: &str,
+) -> Result<crate::fleet::proto::FleetSession, String> {
+    let deadline = tokio::time::Instant::now() + TAG_WAIT;
+    loop {
+        match find_session(state, profile, name) {
+            Ok(r) => return Ok(r),
+            Err(Missing::Unknown(_)) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(TAG_RETRY).await
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// `fleet_needs_you`: raise the flag saying what a session in `profile` needs from the user, or
+/// settle it. `what` is never logged.
+async fn fleet_needs_you(state: &FleetState, caller: &str, profile: &str, args: &Value) -> Value {
+    if !caller_serves(state, caller, profile) {
+        return not_served(profile);
+    }
+    let Some(name) = arg(args, "session") else {
+        return tool_error(
+            "fleet_needs_you needs `session`: this session's id is in $CLAUDE_CODE_SESSION_ID \
+             (run `echo $CLAUDE_CODE_SESSION_ID`)",
+        );
+    };
+    let settled = args.get("settled").and_then(Value::as_bool) == Some(true);
+    let what = arg(args, "what");
+    if !settled && what.is_none() {
+        return tool_error(
+            "fleet_needs_you needs `what` (one line saying what the user has to do, such as \
+             \"Plug in your iPhone\"), or `settled: true` once that is done",
+        );
+    }
+    let row = match find_listed(state, profile, name).await {
+        Ok(r) => r,
+        Err(e) => return tool_error(e),
+    };
+    let id = &row.info.session_id;
+    let done = match what.filter(|_| !settled) {
+        None => state
+            .settle_flag(id)
+            .map(|()| "Settled: what you asked the user for is no longer listed."),
+        Some(_) if row.info.automated.is_some() => {
+            return tool_error(
+                "this session is tagged automated, and an automated session never notifies the \
+                 user: nothing was raised",
+            );
+        }
+        Some(what) => {
+            let blocked = args.get("blocked").and_then(Value::as_bool) == Some(true);
+            state.raise_flag(id, what, blocked).map(|()| {
+                "The user was told: call fleet_needs_you with `settled: true` as soon as it is \
+                 done or no longer needed."
+            })
+        }
+    };
+    match done {
+        Ok(said) => text(said, false),
+        Err(e) => tool_error(format!("that didn't work: {e:#}")),
+    }
 }
 
 /// `fleet_stop` / `fleet_remove`: end a session in `profile`, on whichever machine holds it.
@@ -901,7 +979,8 @@ mod tests {
 
     use super::*;
     use crate::fleet::proto::{
-        Automated, Command, CommandResult, MachineReport, ProfileInfo, Repo, SessionInfo,
+        Automated, Command, CommandResult, FlagSource, MachineReport, NeedsYou, ProfileInfo, Repo,
+        SessionInfo,
     };
     use crate::fleet::server::auth::{CodeTrust, FleetAuth, JoinCode, Role, JOIN_TTL};
     use crate::fleet::server::Settings;
@@ -1539,6 +1618,117 @@ mod tests {
             .any(|c| c == "automated"));
     }
 
+    fn flag_of(state: &FleetState, id: &str) -> Option<NeedsYou> {
+        let rows = state.snapshot().sessions;
+        let row = rows.into_iter().find(|s| s.info.session_id == id);
+        row.unwrap().info.needs_you
+    }
+
+    #[tokio::test]
+    async fn fleet_needs_you_raises_and_settles() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let ask = |args: Value| call_tool(&state, &laptop, "fleet_needs_you", args);
+        let r = ask(json!({"session": "11111111", "what": "Plug in your iPhone"})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(result_text(&r).contains("settled: true"), "{r}");
+        let flag = flag_of(&state, "s-1111").unwrap();
+        assert_eq!(flag.what, "Plug in your iPhone");
+        assert_eq!((flag.blocked, flag.source), (false, FlagSource::Agent));
+        ask(json!({"session": "watch slack", "what": "Add the key", "blocked": true})).await;
+        let flag = flag_of(&state, "s-1111").unwrap();
+        assert_eq!((flag.what.as_str(), flag.blocked), ("Add the key", true));
+        // `what` and `blocked` don't matter when settling.
+        let r =
+            ask(json!({"session": "s-1111", "settled": true, "what": "x", "blocked": true})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(result_text(&r).starts_with("Settled"), "{r}");
+        assert_eq!(flag_of(&state, "s-1111"), None);
+        // Nothing left of it once cleaned up: the refusal is passed on as a tool error.
+        let r = ask(json!({"session": "s-1111", "what": "\u{7}"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(flag_of(&state, "s-1111"), None);
+        // An automated session never notifies, but may settle what it raised before.
+        ask(json!({"session": "s-1111", "what": "Add the key"})).await;
+        state.tag("s-1111", Some(Automated::default())).unwrap();
+        let r = ask(json!({"session": "s-1111", "what": "Plug in your iPhone"})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(result_text(&r).contains("never notifies"), "{r}");
+        assert_eq!(flag_of(&state, "s-1111").unwrap().what, "Add the key");
+        let r = ask(json!({"session": "s-1111", "settled": true})).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(flag_of(&state, "s-1111"), None);
+    }
+
+    #[tokio::test]
+    async fn fleet_needs_you_without_what_or_settled_says_how() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        for args in [
+            json!({"session": "s-1111"}),
+            json!({"session": "s-1111", "what": "  ", "settled": false}),
+        ] {
+            let r = call_tool(&state, &laptop, "fleet_needs_you", args).await;
+            assert_eq!(r["isError"], true, "{r}");
+            let said = result_text(&r);
+            assert!(
+                said.contains("`what`") && said.contains("settled: true"),
+                "{r}"
+            );
+            assert_eq!(flag_of(&state, "s-1111"), None);
+        }
+        let r = call_tool(
+            &state,
+            &laptop,
+            "fleet_needs_you",
+            json!({"what": "Add the key"}),
+        )
+        .await;
+        assert!(result_text(&r).contains("$CLAUDE_CODE_SESSION_ID"), "{r}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_needs_you_waits_for_a_session_not_listed_yet() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let late = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut m = machine(STARTS, true);
+            m.sessions = vec![row("s-5555", "55555555", "late", Some("personal"))];
+            late.registry().report("mini-1", m, Instant::now());
+        });
+        let args = json!({"session": "55555555", "what": "Add the key"});
+        let r = call_tool(&state, &laptop, "fleet_needs_you", args).await;
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(flag_of(&state, "s-5555").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_needs_you_only_reaches_the_callers_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path());
+        let laptop = with_sessions(&state);
+        let args = json!({"session": "s-4444", "what": "Add the key"});
+        let r = call_tool(&state, &laptop, "fleet_needs_you", args.clone()).await;
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(flag_of(&state, "s-4444"), None);
+        // The laptop doesn't serve `work`.
+        let v = rpc(
+            &state,
+            "work",
+            &laptop,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "fleet_needs_you", "arguments": args}}),
+        )
+        .await;
+        assert!(result_text(&v["result"]).contains("doesn't serve"), "{v}");
+        assert_eq!(flag_of(&state, "s-4444"), None);
+    }
+
     #[tokio::test]
     async fn tools_list_has_the_fleet_tools() {
         let d = tempfile::tempdir().unwrap();
@@ -1562,8 +1752,16 @@ mod tests {
                 "fleet_remove",
                 "fleet_move",
                 "fleet_tag",
+                "fleet_needs_you",
             ]
         );
+        assert_eq!(tools[6]["inputSchema"]["required"], json!(["session"]));
+        for k in ["session", "what", "blocked", "settled"] {
+            assert!(
+                tools[6]["inputSchema"]["properties"].get(k).is_some(),
+                "{k}"
+            );
+        }
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["session"]));
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["prompt"]));
         for k in [
