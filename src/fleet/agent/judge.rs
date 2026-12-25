@@ -243,7 +243,9 @@ const BRIEF_PROMPT: &str = "\
   - `job`: true when it wants the owner to do something themselves outside the session, or asks
     whether they did (fill in or update a form, change a setting, sign in, approve something on
     another page, plug something in, send something), else false; always say which. An answer, a
-    choice, an OK given here and looking at something are no job.
+    choice, an OK given here and looking at something are no job. A question that they answer by telling
+    something (\"What is getting in the way of the sign-in?\", \"Why did you stop there?\") is no job
+    either, also when it is about something that is theirs to do.
   - `todo`: with `job`, what exactly they have to do, in order, at most 24 steps. `quote` is one step
     copied from the text it stands in, word for word and in one piece: the action, the value and
     where (\"Set Retention to 30 days in the Data form\", or a whole row of a table). Of a list or a
