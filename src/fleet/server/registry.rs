@@ -888,6 +888,17 @@ impl Registry {
             .collect()
     }
 
+    /// How many sessions of each machine are in the middle of a turn.
+    pub fn running_turns(&self, now: Instant) -> std::collections::BTreeMap<String, usize> {
+        let mut n = std::collections::BTreeMap::new();
+        for s in self.sessions(now) {
+            if crate::fleet::agent::update::turn_running(&s.info) {
+                *n.entry(s.machine).or_default() += 1;
+            }
+        }
+        n
+    }
+
     /// [`Registry::snapshot`] serialized, shared by every caller until the registry changes or a
     /// machine goes on- or offline.
     pub fn snapshot_json(&mut self, now: Instant) -> Arc<str> {

@@ -425,6 +425,7 @@ async fn reports_are_answered_with_the_fleets_version_and_versions_are_kept() {
     use pooltime::fleet::server::update::{self, Policy};
     let f = start_in(|dir| Settings {
         update_dir: Some(dir.to_path_buf()),
+        first_turn_after: Duration::ZERO,
         ..Settings::default()
     })
     .await;
@@ -4265,4 +4266,99 @@ async fn a_dialogs_questions_are_answered_one_by_one_end_to_end() {
     let out = tokio::time::timeout(E2E_WAIT, out).await.unwrap().unwrap();
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
     agent.stop().await;
+}
+
+#[tokio::test]
+async fn one_machine_at_a_time_is_sent_to_the_servers_version() {
+    use pooltime::fleet::proto::{MachineLocation, MachineUpdate, UpdateState};
+    let f = start_in(|dir| Settings {
+        update_dir: Some(dir.to_path_buf()),
+        first_turn_after: Duration::ZERO,
+        ..Settings::default()
+    })
+    .await;
+    let own = env!("CARGO_PKG_VERSION");
+    let at = |name: &str| {
+        let mut r = machine(name, &["app"], 0);
+        r.pooltime_version = Some("1.20.0".into());
+        r.update = Some(MachineUpdate {
+            auto_update: true,
+            ..Default::default()
+        });
+        r
+    };
+    let (m, l) = (
+        f.join(Role::Machine, "mini").await,
+        f.join(Role::Machine, "laptop").await,
+    );
+    let v = f.join(Role::Admin, "desk").await;
+    let (mut mini, mut laptop) = (at("mini"), at("laptop"));
+    laptop.location = Some(MachineLocation::Local);
+    let told = |a: Value| {
+        (
+            a["update"]["version"].as_str().unwrap().to_owned(),
+            a["update"]["waits"].as_str().map(str::to_owned),
+        )
+    };
+    let a = told(f.report(&m, &mini).await.json().await.unwrap());
+    assert_eq!(a, (own.to_owned(), None));
+    let a = told(f.report(&l, &laptop).await.json().await.unwrap());
+    let waits = Some("mini updates first".to_owned());
+    assert_eq!(a, ("1.20.0".to_owned(), waits));
+    // It fails there: the laptop stays, and `fleet update` can say so.
+    let u = mini.update.as_mut().unwrap();
+    (u.state, u.attempt_ms, u.detail) = (UpdateState::Failed, Some(5), Some("no".into()));
+    f.report(&m, &mini).await;
+    let a = told(f.report(&l, &laptop).await.json().await.unwrap());
+    assert_eq!(a.0, "1.20.0");
+    assert!(a.1.unwrap().ends_with("failed on mini"));
+    let st: Value = f
+        .req("GET", "/fleet/v1/update", Some(&v), None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["rollout"]["stopped"], "mini");
+    assert_eq!(st["rollout"]["why"], "no");
+}
+
+#[tokio::test]
+async fn under_latest_machines_are_told_the_release_in_turn() {
+    use pooltime::fleet::proto::MachineUpdate;
+    use pooltime::fleet::server::update::{save, Policy};
+    let f = start_in(|dir| {
+        save(dir, &Policy::Latest).unwrap();
+        Settings {
+            update_dir: Some(dir.to_path_buf()),
+            first_turn_after: Duration::ZERO,
+            update_starter: Some(server::remote_update::StarterRef(std::sync::Arc::new(
+                BehindHost::default(),
+            ))),
+            ..Settings::default()
+        }
+    })
+    .await;
+    let mut told = Vec::new();
+    for name in ["m1", "m2"] {
+        let token = f.join(Role::Machine, name).await;
+        let mut r = machine(name, &["app"], 0);
+        r.pooltime_version = Some("1.20.0".into());
+        r.update = Some(MachineUpdate {
+            auto_update: true,
+            ..Default::default()
+        });
+        let mut a: Value = f.report(&token, &r).await.json().await.unwrap();
+        // The release is looked up in the background: until then it waits where it is.
+        for _ in 0..100 {
+            if a["update"]["waits"] != "the server doesn't know the newest release yet" {
+                break;
+            }
+            assert_eq!(a["update"]["version"], "1.20.0");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            a = f.report(&token, &r).await.json().await.unwrap();
+        }
+        assert_eq!(a["update"]["policy"], "server");
+        told.push(a["update"]["version"].clone());
+    }
+    assert_eq!(told, ["999.0.0", "1.20.0"]);
 }

@@ -192,6 +192,7 @@ pub fn fleet_update(
         server_version: server_version.to_owned(),
         claude_code_newest: newest.map(|v| v.to_string()),
         nudge_ms: None,
+        waits: None,
     }
 }
 

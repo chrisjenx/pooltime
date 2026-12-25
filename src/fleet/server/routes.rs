@@ -553,6 +553,7 @@ async fn update_status(
         .status(&policy, agents, crate::util::now_ms())
         .await;
     st.keeps_ssh = state.settings.pairings.outlasts_restarts();
+    st.rollout = Some(state.rollout_status());
     Ok(Json(st))
 }
 
@@ -571,6 +572,7 @@ async fn update_now(
         .request(&policy, agents, req.check, crate::util::now_ms())
         .await;
     st.keeps_ssh = state.settings.pairings.outlasts_restarts();
+    st.rollout = Some(state.rollout_status());
     if !req.check {
         tracing::info!(
             admin = %p.name,
@@ -603,7 +605,11 @@ async fn whoami(
         "name": p.name,
         "role": p.role,
         "fleet_profiles": ids,
-        "update": state.fleet_update(),
+        "update": if p.role == Role::Machine {
+            state.fleet_update_for(&p.name)
+        } else {
+            state.fleet_update()
+        },
     })))
 }
 
@@ -626,6 +632,7 @@ async fn report(
         ));
     }
     state.record_versions(&p.name, &report);
+    let machine = p.name.clone();
     let moves = report.moves.clone();
     state.registry().report(&p.name, report, Instant::now());
     if let Err(e) = state.settle_pins() {
@@ -648,7 +655,7 @@ async fn report(
         None => ReportAnswer::default(),
     };
     answer.automated = automated;
-    answer.update = Some(state.fleet_update());
+    answer.update = Some(state.fleet_update_for(&machine));
     (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())
 }

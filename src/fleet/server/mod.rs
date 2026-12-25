@@ -14,6 +14,7 @@ pub mod placement;
 pub mod push;
 pub mod registry;
 pub mod remote_update;
+pub mod rollout;
 pub mod routes;
 pub mod ssh;
 pub mod sync;
@@ -92,6 +93,8 @@ pub struct Settings {
     /// The fleet dir holding the update policy and the machines' versions ([`update`]).
     /// `None`: the default policy, versions kept in memory only.
     pub update_dir: Option<PathBuf>,
+    /// How long after its start the server gives the first machine its turn to update.
+    pub first_turn_after: Duration,
     /// How this server updates its own host for `pooltime fleet update`. `None`: it can't
     /// (`POST /fleet/v1/update` answers `blocked`).
     pub update_starter: Option<remote_update::StarterRef>,
@@ -255,6 +258,7 @@ impl Default for Settings {
             mcp_dir: None,
             adopt_refused_profiles: Vec::new(),
             update_dir: None,
+            first_turn_after: rollout::FIRST_AFTER,
             update_starter: None,
             moves_dir: None,
             move_timing: moves::MoveTiming::default(),
@@ -407,7 +411,11 @@ pub struct FleetState {
     /// `fleet_start`'s rate limits and running sessions ([`peers::Starts`]).
     fleet_starts: Mutex<peers::Starts>,
     /// `pooltime fleet update`: the host's update and the nudge.
-    pub remote_update: remote_update::RemoteUpdate,
+    pub remote_update: Arc<remote_update::RemoteUpdate>,
+    /// Which machine may go to the fleet's version now.
+    rollout: Mutex<rollout::Rollout>,
+    /// When this server process started.
+    started: Instant,
     /// Sessions being moved between machines ([`moves`]).
     moves: Mutex<moves::MoveStore>,
 }
@@ -565,11 +573,12 @@ impl FleetState {
         }
         let update_policy = update::PolicyFile::new(settings.update_dir.clone());
         let versions = update::VersionBook::open(settings.update_dir.as_deref());
-        let remote_update = remote_update::RemoteUpdate::new(
+        let rollout = rollout::Rollout::open(settings.update_dir.as_deref());
+        let remote_update = Arc::new(remote_update::RemoteUpdate::new(
             settings.update_dir.clone(),
             settings.update_starter.as_ref().map(|s| s.0.clone()),
             crate::version::Version::parse(env!("CARGO_PKG_VERSION")).expect("own version"),
-        );
+        ));
         if let Some(known) = settings.known_dir.as_deref().and_then(load_known) {
             registry.restore(known, Instant::now());
         }
@@ -578,6 +587,8 @@ impl FleetState {
         registry.advertise(crate::fleet::proto::server_capability::MOVE);
         registry.advertise(crate::fleet::proto::server_capability::MOVE_CHECK);
         Arc::new(FleetState {
+            rollout: Mutex::new(rollout),
+            started: Instant::now(),
             remote_update,
             moves: Mutex::new(moves),
             update_policy: Mutex::new(update_policy),
@@ -1218,6 +1229,94 @@ impl FleetState {
         let mut u = update::fleet_update(&policy, env!("CARGO_PKG_VERSION"), &machines);
         u.nudge_ms = self.remote_update.nudge_ms(crate::util::now_ms());
         u
+    }
+
+    /// Move the rollout on, and what it says of `machine` (none: only move it on), with the version
+    /// it goes by. Under `latest`, before GitHub has answered, everyone waits.
+    fn roll(
+        &self,
+        machine: Option<&str>,
+    ) -> Option<(
+        crate::fleet::proto::MachineInfo,
+        rollout::Told,
+        Option<crate::version::Version>,
+    )> {
+        let policy = self.update_policy();
+        let own = || crate::version::Version::parse(env!("CARGO_PKG_VERSION"));
+        let goal = match &policy {
+            update::Policy::Server => own(),
+            update::Policy::Pinned(v) => Some(v.clone()),
+            update::Policy::Latest => self.remote_update.latest_known(),
+        }
+        .map(|version| rollout::Goal {
+            version,
+            pinned: matches!(policy, update::Policy::Pinned(_)),
+        });
+        let now = Instant::now();
+        let (machines, turns) = {
+            let r = self.registry();
+            (r.machine_infos(now), r.running_turns(now))
+        };
+        let me = machine
+            .and_then(|n| machines.iter().find(|m| m.name == n))
+            .cloned();
+        let Some(goal) = goal else {
+            // A server that can't ask GitHub can't take turns: each finds the release itself.
+            if !self.remote_update.finds_releases() {
+                return me.map(|m| (m, rollout::Told::Go { hurry: None }, None));
+            }
+            let why = "the server doesn't know the newest release yet";
+            return me.map(|m| (m, rollout::Told::Wait(why.into()), None));
+        };
+        let now_ms = crate::util::now_ms();
+        let mut r = self.rollout.lock().unwrap_or_else(|e| e.into_inner());
+        r.step(
+            &goal,
+            &machines,
+            &turns,
+            self.remote_update.nudge_ms(now_ms),
+            self.started.elapsed() >= self.settings.first_turn_after,
+            now_ms,
+        );
+        me.map(|m| {
+            let told = r.told(&goal, &m);
+            (m, told, Some(goal.version.clone()))
+        })
+    }
+
+    /// [`FleetState::fleet_update`] for one machine: while others have the turn, it is told the
+    /// version it runs, and why it waits.
+    pub fn fleet_update_for(&self, machine: &str) -> crate::fleet::proto::FleetUpdate {
+        let mut u = self.fleet_update();
+        match self.roll(Some(machine)) {
+            Some((_, rollout::Told::Go { hurry }, goal)) => {
+                u.nudge_ms = u.nudge_ms.or(hurry);
+                // `latest`: named, or each would find it by itself, in nobody's turn.
+                if let (crate::fleet::proto::TargetPolicy::Latest, Some(v)) = (u.policy, goal) {
+                    u.policy = crate::fleet::proto::TargetPolicy::Server;
+                    u.version = Some(v.to_string());
+                }
+            }
+            // One that doesn't say what it runs can't be told to stay there.
+            Some((m, _, _)) if m.pooltime_version.is_none() => {}
+            Some((m, rollout::Told::Wait(why), _)) => {
+                u.policy = crate::fleet::proto::TargetPolicy::Server;
+                u.version = m.pooltime_version;
+                u.nudge_ms = None;
+                u.waits = Some(why);
+            }
+            None => {}
+        }
+        u
+    }
+
+    /// Whose turn it is to update.
+    pub fn rollout_status(&self) -> crate::fleet::proto::RolloutStatus {
+        self.roll(None);
+        self.rollout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status()
     }
 
     /// Whether machines' inference is relayed, and the URLs machines may know the pool by:
