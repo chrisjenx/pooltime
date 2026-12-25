@@ -101,8 +101,14 @@ pub fn row_group(s: &FleetSession) -> Group {
 }
 
 /// What an offline row ([`FleetSession::offline_since`]) says instead of its summary: its
-/// machine is offline (for how long), or back and not listing it yet.
-pub fn offline_note(s: &FleetSession, snap: &Snapshot, now_ms: u64) -> Option<String> {
+/// machine is offline (for how long), or back and not listing it yet. `local`: the machine the
+/// view runs on, which is plainly on, so its row names what is not connected and what to run.
+pub fn offline_note(
+    s: &FleetSession,
+    snap: &Snapshot,
+    local: Option<&str>,
+    now_ms: u64,
+) -> Option<String> {
     let since = s.offline_since?;
     let back = snap
         .machines
@@ -110,6 +116,11 @@ pub fn offline_note(s: &FleetSession, snap: &Snapshot, now_ms: u64) -> Option<St
         .any(|m| m.name == s.machine && m.online);
     Some(if back {
         format!("{} is back: reconnecting…", s.machine)
+    } else if local == Some(s.machine.as_str()) {
+        format!(
+            "{AGENT_AWAY} for {} · run {AGENT_CHECK}",
+            age(now_ms, Some(since))
+        )
     } else {
         format!(
             "{} offline for {} · reconnects when it is back",
@@ -119,12 +130,28 @@ pub fn offline_note(s: &FleetSession, snap: &Snapshot, now_ms: u64) -> Option<St
     })
 }
 
+/// Said of the machine the view runs on when the fleet server doesn't hear from its agent.
+const AGENT_AWAY: &str = "this machine's agent not connected";
+/// What says why, and what to do about it.
+const AGENT_CHECK: &str = "pooltime agent doctor";
+
+/// That `machine` is offline; of the view's own (`local`), that its agent is not connected and
+/// what to run.
+pub fn offline_words(machine: &str, local: Option<&str>) -> String {
+    if local == Some(machine) {
+        format!("{AGENT_AWAY} (run {AGENT_CHECK})")
+    } else {
+        format!("{machine} is offline")
+    }
+}
+
 /// Why nothing can be sent to `s` now, when its machine is offline.
-pub fn offline_refusal(s: &FleetSession) -> Option<String> {
+pub fn offline_refusal(s: &FleetSession, local: Option<&str>) -> Option<String> {
     s.offline_since.map(|_| {
         format!(
-            "{} is offline: {} can be reached again once it is back",
-            s.machine, s.info.name
+            "{}: {} can be reached again once it is back",
+            offline_words(&s.machine, local),
+            s.info.name
         )
     })
 }

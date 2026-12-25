@@ -835,7 +835,9 @@ list, under **Offline** at the bottom, as it last reported them: `mini-1 offline
 reconnects when it is back`. They don't count toward the header's totals. Opening one waits:
 the status line says so until the session opens by itself once its machine lists it again.
 `Esc`, opening or starting another session, or 10 minutes without the machine stop the wait. Replies, stop, remove, pin, rename and moves are refused with the machine's name
-rather than sent. The phone app lists them the same way and marks the session's own screen.
+rather than sent. In the view running on the offline machine itself, the row says `this machine's agent
+not connected for 12m · run pooltime agent doctor` instead: the machine is on, but its agent isn't
+reaching the fleet server. The phone app lists them the same way and marks the session's own screen.
 
 When the machine is back, the sessions it lists again are live under their own ids. Those it
 does not list yet show `mini-1 is back: reconnecting…` for up to 2 minutes while its agent

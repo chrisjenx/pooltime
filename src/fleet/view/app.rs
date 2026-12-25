@@ -1237,8 +1237,9 @@ impl App {
     pub fn wait_to_open(&mut self, s: &FleetSession, now: Instant) {
         let status = Status {
             text: format!(
-                "{} is offline: {} opens once it is back · esc stops waiting",
-                s.machine, s.info.name
+                "{}: {} opens once it is back · esc stops waiting",
+                super::model::offline_words(&s.machine, self.local_machine()),
+                s.info.name
             ),
             error: false,
             at: now,
@@ -3766,7 +3767,7 @@ mod tests {
             .expect("listed");
         assert_eq!(super::super::model::row_group(row), Group::Offline);
         assert_eq!(super::super::model::counts(&a.snap).working, 2);
-        let note = super::super::model::offline_note(row, &a.snap, 61_000).unwrap();
+        let note = super::super::model::offline_note(row, &a.snap, None, 61_000).unwrap();
         assert!(note.starts_with("b offline for"), "{note}");
         let (a, _) = with_offline(true);
         let row = a
@@ -3775,7 +3776,35 @@ mod tests {
             .iter()
             .find(|s| s.info.session_id == "9")
             .unwrap();
-        let note = super::super::model::offline_note(row, &a.snap, 61_000).unwrap();
+        let note = super::super::model::offline_note(row, &a.snap, None, 61_000).unwrap();
+        assert!(note.contains("reconnecting"), "{note}");
+    }
+
+    /// The view runs on `b`, so `b` is on: only its agent can be away.
+    #[test]
+    fn the_views_own_machine_is_never_called_offline() {
+        use super::super::model::{offline_note, offline_refusal};
+        let (mut a, _) = with_offline(false);
+        let row = a.snap.sessions.iter().find(|s| s.info.session_id == "9");
+        let row = row.unwrap().clone();
+        let note = offline_note(&row, &a.snap, Some("b"), 61_000).unwrap();
+        assert_eq!(
+            note,
+            "this machine's agent not connected for 1m · run pooltime agent doctor"
+        );
+        let why = offline_refusal(&row, Some("b")).unwrap();
+        assert!(why.starts_with("this machine's agent"), "{why}");
+        assert!(!why.contains("offline"), "{why}");
+        // Another machine's view still says which one is offline.
+        let other = offline_note(&row, &a.snap, Some("a"), 61_000).unwrap();
+        assert!(other.starts_with("b offline for"), "{other}");
+        a.agent_machine = Some("b".into());
+        a.wait_to_open(&row, Instant::now());
+        let said = a.status.as_ref().unwrap().text.clone();
+        assert!(said.contains("pooltime agent doctor"), "{said}");
+        // Back, but not listing it yet: the same as anywhere.
+        let (a, _) = with_offline(true);
+        let note = offline_note(&row, &a.snap, Some("b"), 61_000).unwrap();
         assert!(note.contains("reconnecting"), "{note}");
     }
 

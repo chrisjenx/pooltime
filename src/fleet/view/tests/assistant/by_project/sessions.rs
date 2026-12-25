@@ -526,7 +526,8 @@ fn words_to_a_session_whose_machine_went_offline_stay_on_its_row() {
     a.set_snapshot(snap);
     reread(&mut a, vec![ask(1, "one", "A?")]);
     let l = line(&a, 120, 40, "the-one");
-    assert!(l.contains("laptop is offline"), "{l}");
+    // The view runs on that machine, so only its agent can be away.
+    assert!(l.contains("this machine's agent not connected"), "{l}");
     assert_eq!(a.assistant.reply_text(), "and the blog");
 }
 

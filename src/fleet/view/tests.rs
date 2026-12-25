@@ -12283,13 +12283,15 @@ fn a_session_of_an_offline_machine_shows_under_offline_with_its_machine_and_sinc
 fn nothing_is_sent_to_a_session_whose_machine_is_offline() {
     let mut s = sess("mini-04", "slack watcher", SessionState::Working, 60, "");
     assert!(matches!(
-        super::refuse_offline(super::app::Action::Stop(s.clone())),
+        super::refuse_offline(super::app::Action::Stop(s.clone()), None),
         Ok(super::app::Action::Stop(_))
     ));
     s.offline_since = Some(NOW);
-    let why = super::refuse_offline(super::app::Action::Stop(s.clone())).unwrap_err();
+    let why = super::refuse_offline(super::app::Action::Stop(s.clone()), None).unwrap_err();
     assert!(why.starts_with("mini-04 is offline"), "{why}");
-    assert!(super::refuse_offline(super::app::Action::Reply(s, "hi".into(), vec![])).is_err());
+    assert!(
+        super::refuse_offline(super::app::Action::Reply(s, "hi".into(), vec![]), None).is_err()
+    );
 }
 
 #[test]

@@ -260,7 +260,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
     };
     let (text, text_style) = if st.armed {
         (ARMED.to_owned(), Style::new().fg(ROSE))
-    } else if let Some(note) = super::model::offline_note(s, &app.snap, now_ms) {
+    } else if let Some(note) = super::model::offline_note(s, &app.snap, app.local_machine(), now_ms)
+    {
         (note, Style::new().fg(AMBER))
     } else if let Some(m) = &s.info.moving {
         let (text, tone) = super::model::move_note(m);
