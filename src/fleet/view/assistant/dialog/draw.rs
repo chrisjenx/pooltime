@@ -13,7 +13,6 @@ use super::super::home::{clip, ends};
 use super::super::page::page_frame;
 use super::super::reply::CHANGED;
 use super::super::rich::{CardLines, CardLink, Linker};
-use super::super::todo::{besides, put, Piece, Says, STEPS};
 use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open};
 use super::{rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
@@ -214,17 +213,9 @@ impl App {
         };
         gap(&mut out);
         self.dialog_title(&mut out, f, fr);
-        // On a tab of its own the steps scroll: what is missing stays with the keys.
-        let mut missing = out.len();
-        if !f.job {
-            self.dialog_job(&mut out, i, title, linker, fr);
-            missing = out.len();
-            self.dialog_missing(&mut out, i, fr.full, fr);
-        } else if f.tab == Tab::Job {
+        if !f.job || f.tab == Tab::Job {
             self.dialog_job(&mut out, i, title, linker, fr);
         }
-        let steps = i.brief.as_deref().is_some_and(|b| !b.todo.is_empty());
-        let told = steps && out.len() > missing;
         gap(&mut out);
         let from = out.len();
         match f.slot() {
@@ -240,10 +231,6 @@ impl App {
                     linker,
                     fr,
                 );
-                // The card scrolls, too: it stays with the question there.
-                if let Some((from, _)) = out.head.as_mut().filter(|_| told && fr.full) {
-                    *from = missing;
-                }
                 self.dialog_advice(&mut out, i, s, linker, fr);
             }
             None if f.tab == Tab::Job => out.keep = Some((0, 1)),
@@ -256,9 +243,6 @@ impl App {
             out.push(Line::raw(""));
         }
         let hint = out.len();
-        if f.tab == Tab::Job {
-            self.dialog_missing(&mut out, i, true, fr);
-        }
         self.dialog_hint(&mut out, i, f, fr, waits);
         out.pinned.push((hint, out.len()));
         out.keep = Some((first, out.len()));
@@ -334,8 +318,7 @@ impl App {
         // What a job names is on its own rows.
         let named = |l: &crate::fleet::looks::Look| {
             job.is_some_and(|b| {
-                let steps = b.todo.iter().filter_map(|s| s.link.as_ref());
-                let mut links = steps.chain(b.todo_more.iter().filter_map(|m| m.link.as_ref()));
+                let mut links = b.todo.iter().filter_map(|s| s.link.as_ref());
                 let there = b.job_where.as_ref().is_some_and(|w| w.target == l.target);
                 there || links.any(|t| *t == l.target)
             })
@@ -563,10 +546,15 @@ impl App {
             out.push(Line::from(row));
         }
         if b.todo.is_empty() {
-            if b.todo_none {
-                let text = "It didn't say what to change, and I found no list of it.";
-                out.wrapped(blank(), blank(), text, linker, text_w, None, Style::new());
-            }
+            let text = match b.todo_unread.is_empty() {
+                true => "It didn't say what to change, and I found no list of it.".to_owned(),
+                false => {
+                    let names = b.todo_unread.join(", ").replace("issue ", "");
+                    format!("I couldn't read {names}: the steps may stand there.")
+                }
+            };
+            let style = Style::new();
+            out.wrapped(blank(), blank(), &text, linker, text_w, None, style);
             return;
         }
         // Names and values in two columns, where the names are short.
@@ -620,32 +608,6 @@ impl App {
                 out.wrapped(first, next(), note, linker, room, most, Style::new());
             }
         }
-    }
-
-    /// Under the steps: what is not among them and where it is, or that none were found. `counted`:
-    /// the list may be cut by the screen, so how long it is goes first.
-    fn dialog_missing(&self, out: &mut CardLines, i: &AItem, counted: bool, fr: &Frame) {
-        let Some(b) = i.brief.as_deref().filter(|b| b.job == Some(true)) else {
-            return;
-        };
-        let says = match b.todo.is_empty() {
-            true if b.todo_none => return,
-            true => Says::NotFound,
-            false => Says::Steps,
-        };
-        // Its message is above the question, or a key away.
-        let mut pieces = besides(&says, Some(b), true);
-        if counted && b.todo.len() > STEPS {
-            let count = format!("{} steps", b.todo.len());
-            pieces.insert(0, Piece::say(count, Style::new().fg(GREY)));
-        }
-        let urls = self.look_urls(i);
-        let opens = |link: &str| {
-            let at = i.looks.iter().position(|l| l.target == link)?;
-            urls.get(at)?.clone()
-        };
-        let lead = |_| vec![Span::raw(" ".repeat(fr.text))];
-        put(out, pieces, lead, opens, fr);
     }
 
     /// Whether the job of `i` and its question need a tab each: they don't fit the page together.

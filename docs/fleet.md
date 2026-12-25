@@ -3033,11 +3033,8 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
 
 **A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,
 and `not settled` for what is still open. Where they don't fit they are a tab of their own (`Ask  Job   Data form`), shown first. "Done" is never
-picked for you. "Later" puts the job under `Your jobs`, where only `Is it done now?` is left to answer. What is not among the
-steps is said under them, with a link: `at least 2 more not shown: issue #52`, `maybe more: its message`, `couldn't read #57`.
-Where the screen cuts the list, that and the number of steps (`24 steps`) stay in sight while it scrolls, and a
-closed job says `5+ steps`. Without steps it says `I found no steps` and where they may be. Only where it is known that nothing says what
-to change does it say so; the pick is then to ask the session first: `enter` sends that and the job stays here.
+picked for you. "Later" puts the job under `Your jobs`, where only `Is it done now?` is left to answer. Where nothing says what
+to change, the pick is to ask the session first; `enter` sends that and the job stays here.
 
 **A question nobody read** (at `watch`, or while a read waits) is a dialog too, with the session's own list, "Yes, go ahead" and "No,
 leave it" for an offer, or only your own words, and says why there is no pick.

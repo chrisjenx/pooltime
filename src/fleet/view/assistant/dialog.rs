@@ -748,27 +748,16 @@ impl App {
         }
         if let Some(b) = i.brief.as_deref().filter(|b| b.job == Some(true)) {
             let open = b.todo.iter().filter(|s| s.open).count();
-            // Never as if those here were all there are.
-            let left: usize = b.todo_more.iter().map(|m| m.left as usize).sum();
             let what = match b.todo.iter().all(|s| s.value.is_some() || s.open) {
-                true if left == 0 => "value",
-                _ => "step",
+                true => "value",
+                false => "step",
             };
-            let s = if b.todo.len() + left == 1 { "" } else { "s" };
-            let maybe = b.todo_more.iter().any(|m| m.maybe) || !b.todo_unread.is_empty();
-            let plus = if maybe { "+" } else { "" };
+            let s = if b.todo.len() == 1 { "" } else { "s" };
             let how = match (b.todo.len(), self.job_seen_at(i)) {
-                (0, _) if b.todo_none => "steps missing".to_owned(),
-                (0, _) => "no steps found".to_owned(),
+                (0, _) => "steps missing".to_owned(),
                 (_, Some(at)) => format!("seen {}", clock(at)),
-                (n, _) => {
-                    let n = n + left;
-                    let open = match open {
-                        0 => String::new(),
-                        open => format!(", {open} not settled"),
-                    };
-                    format!("{n}{plus} {what}{s}{open}")
-                }
+                (n, _) if open > 0 => format!("{n} {what}{s}, {open} not settled"),
+                (n, _) => format!("{n} {what}{s}"),
             };
             return Some(format!("a job for you · {how}"));
         }

@@ -925,12 +925,10 @@ fn a_job_without_steps_says_so() {
     row(&a, "It didn't say what to change");
     let mut v = samples("needs_you", &[7]);
     v[0]["brief"]["todo_unread"] = json!(["issue #52"]);
-    let brief = v[0]["brief"].as_object_mut().unwrap();
-    brief.remove("job_what");
-    brief.remove("todo_none");
+    v[0]["brief"].as_object_mut().unwrap().remove("job_what");
     let a = page_of(v);
     row(&a, "Your job   Store data form");
-    row(&a, "I found no steps · couldn't read #52");
+    row(&a, "I couldn't read #52: the steps may stand there.");
 }
 
 /// A step is the source's own sentence where it has no value of its own.
