@@ -368,25 +368,37 @@ stops following it and a button jumps back to the latest.
 |---|---|---|
 | ![](img/mobile/android-chat-list.png) | ![](img/mobile/android-chat-search.png) | ![](img/mobile/android-chat.png) |
 
+## Sessions that need you
+
+A session can need something only you can do while it works on
+([Sessions that need you while they work](fleet.md#sessions-that-need-you-while-they-work)). It lists under
+Needs input with what you have to do, and ` · still working` while it has other work.
+
+Its screen has a bar under the title: `Needs you: Plug in your iPhone`, for how long, `read from a waiting script`
+when nobody but a script says so, and **Dismiss**. The bar hides while you type. Do what it says and the bar goes by
+itself. Dismiss takes it down when it stays or was wrong, also from the list (long-press the session). It asks
+nothing: **Undo** shows for 5 seconds, and leaving the screen or the app sends it at once.
+
 ## Pool and notifications
 
 The Pool tab is fetched when you open it and on pull to refresh (the pool does not push its
 status). With **Notifications** on (Settings), a session that starts asking a
-question is announced without getting in the way: while the app is in the foreground (any screen,
+question or puts a [flag](#sessions-that-need-you) up is announced without getting in the way: while the app is in the foreground (any screen,
 split screen too) there is no system notification, only a haptic tick and a short "… needs you"
-banner with Open (nothing for the session on screen). The live list only runs while the app is
+banner (with what for, when it is a flag) with Open (nothing for the session on screen). The live list only runs while the app is
 open, so notifications on a closed app or a locked phone come from remote push
 ([push.md](push.md)): the fleet server notifies the phone, a push that arrives while the app is
-open is not shown, and coming back to the app clears the notifications of sessions that no longer
+open is not shown (an agent's [news](push.md#flags-and-news) neither: read it in the session), and coming back to the app clears the notifications of sessions that no longer
 wait. Settings shows whether push is registered.
 
 **Settings > Notifications** (under the main Notifications switch) chooses what reaches the phone,
 and the fleet server keeps the choice with the phone's push registration, so it only sends that:
 
-- **Needs you** (a question or an approval) and **Finished** on or off. Finished is quiet: no
+- **Needs you** (a question, an approval, something only you can do, or an agent's news) and **Finished** on or off. Finished is quiet: no
   sound, no banner, in the notification shade only.
 - **Reminders**: while a session still waits, a reminder every Off / 5 / 10 / 15 (default) / 30 /
-  60 minutes, at most three per wait; answering stops them. The server sends them, so they come
+  60 minutes, at most three per wait; answering stops them. A session that needs you but still has other work
+  gets none until it has nothing else to do. The server sends them, so they come
   with the app closed. They remind of what Needs you announces, so the row is off while Needs you
   is.
 - **Sound & priority…** opens the system's notification settings for the app, where each category
@@ -394,8 +406,8 @@ and the fleet server keeps the choice with the phone's push registration, so it 
   vibration and importance.
 
 Each session has one notification, whatever its kind: a reminder or its finish replaces the
-question before it, and it is removed from the phone once the session no longer waits (answered
-anywhere; on iOS best effort, as iOS throttles background pushes). Notifications stack per profile
+question before it, and it is removed from the phone once the session no longer waits (answered, settled
+or dismissed anywhere; on iOS best effort, as iOS throttles background pushes). Notifications stack per profile
 when the fleet spans two or more (the profile label shown under the title), otherwise in one
 `pooltime` stack, under a summary ("3 sessions need you") on Android and in one thread on iOS. The
 Android app draws the server's pushes itself (it registers as one that does), so the app's own

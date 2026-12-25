@@ -47,6 +47,9 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
 - One per source and session: a newer one from the same source replaces it. The agent's shows first.
 - It ends when the agent settles it, its shell ends, the owner dismisses it, or the session is
   removed. A dismissed shell flag does not come back for that shell.
+- A shell's flag stays up to 2 minutes after its shell ended: polls are often given a time limit and
+  started again, and the same command started within that time is the same wait. Without this each
+  restart would push again.
 - It moves with the session and outlasts a server restart, without a second push.
 
 ### Raising it
@@ -57,7 +60,9 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
   start; one without `doneAt` runs. The machine's agent takes shells older than 10 minutes and
   asks a small model once per shell: does this wait for something only the owner can do, and what?
   It reads the full command and description from the transcript, the script the command runs, and
-  the session's latest words. In doubt the answer is no. Commands are redacted as peeks are.
+  the session's latest words. In doubt the answer is no. Commands and scripts are redacted as peeks
+  are, and values given to key-like names are masked too. Only scripts in the session's folders are
+  read, never key, settings or hidden files.
 - **Rules.** The fleet rules tell agents to flag anything only the owner can do at once, before
   they start waiting, to settle it after, and never to leave it in a status line. Being told to
   "just do it when it's plugged in" is no reason not to flag it.
@@ -67,16 +72,25 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
 - A new flag pushes once, under the quiet rules in `docs/push.md`.
 - While the session has other work there are no reminders. Once it is blocked (it said so, or
   nothing else runs) the usual reminders start.
-- `PushNotification` calls go out as one push with the call's message, and raise no flag. How they
-  are caught (a plugin `PostToolUse` hook, or the transcript) is settled by a trial first.
+- A flag is delayed by `min_interval`, a device's limit or a failed send, never lost to one. A session
+  with a flag up pushes no "finished".
+- `PushNotification` calls go out as one push with the call's message, and raise no flag. A plugin
+  `PostToolUse` hook catches them, only in sessions the fleet lists (not `claude -p` or a terminal's).
+- News takes the place of the session's notification, and a finish within 10 minutes is left out
+  where the phone still shows it. News held while the owner is at a view is dropped once they use a
+  view after it came.
 - Lock screen text: `what` and the message show only with `include_names`; otherwise the generic
-  "A session needs you".
+  "A session needs you" and "A session has news for you".
 
 ### Showing it
 
-    RV:ios-app   needs you: plug in your iPhone · 2h   (still working)
+    Needs input
+    ✶ device tests   Plug in your iPhone · still working          laptop   2h
 
-Listed under Needs input, with a dismiss action. Older views and apps ignore the field.
+Listed under Needs input. The header says "needs you", so the row doesn't (a pinned row, outside that
+group, does); the age is the flag's, in the age column. `opt+d` dismisses, with 5 seconds to take it
+back; the phone has Dismiss and Undo. The Assistant's pages list flags as to-dos. Older views and apps
+ignore the field.
 
 ## Builder's calls
 
