@@ -712,6 +712,10 @@ impl App {
         if q.pick.is_empty() && !o.option {
             q.pick = vec![q.options.len() - 1];
             q.basis = None;
+            let what = match what.rsplit_once(" and ") {
+                Some((all, last)) if o.missing.len() > 1 => format!("{all} or {last}"),
+                _ => what,
+            };
             q.why = Some(format!("I couldn't find {what}."));
         }
     }

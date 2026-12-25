@@ -1185,18 +1185,28 @@ impl App {
             Way::Sent { at, .. } => {
                 let mut t = format!("sent {}", clock(*at));
                 if !short {
-                    let again = self
-                        .assistant_session_of(&a.item)
-                        .is_some_and(|s| work_group(&s.info) == Group::Working);
-                    t.push_str(if again {
-                        " · working again"
-                    } else {
-                        " · not picked up yet"
+                    let s = self.assistant_session_of(&a.item);
+                    let again = s.is_some_and(|s| work_group(&s.info) == Group::Working);
+                    let done = s.and_then(|s| s.info.finished_at);
+                    t.push_str(match again {
+                        true => " · working again",
+                        false if done.is_some_and(|d| d > *at) || self.asked_since(a, *at) => {
+                            " · went on"
+                        }
+                        false => " · not picked up yet",
                     });
                 }
                 (t, false)
             }
         }
+    }
+
+    /// Whether the session of `a` asked something else after `at`.
+    fn asked_since(&self, a: &Answered, at: u64) -> bool {
+        let st = &self.assistant;
+        let listed = st.overview.iter().flat_map(|ov| ov.items());
+        let mut all = listed.chain(st.answered.iter().map(|a| &*a.item));
+        all.any(|i| i.session_id == a.item.session_id && i.id != a.item.id && i.created_at > at)
     }
 }
 

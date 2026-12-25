@@ -1069,9 +1069,11 @@ fn a_question_without_its_link_offers_to_ask_for_it() {
     let mut v = samples("needs_you", &[3]);
     v[0]["looks"] = json!([]);
     v[0]["ask"] = json!({"missing": ["link"], "state": "offered"});
-    let mut a = page_of(v);
+    let mut a = page_of(v.clone());
     row(&a, "❯ ✦ 3. Ask it for the link first");
     row(&a, "✦ I'd say · I couldn't find the link.");
+    v[0]["ask"]["missing"] = json!(["picture", "link"]);
+    row(&page_of(v), "I couldn't find a picture or the link.");
     later(&mut a, KeyCode::Enter);
     let all = held_out(&mut a);
     assert!(matches!(&all[..], [Action::AssistantAsk(3)]), "{all:?}");

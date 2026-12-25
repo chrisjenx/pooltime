@@ -10,6 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use super::asking::asking;
 use super::asks::{cut_cols, Asks, NAME_MIN, NAME_MOST};
 use super::block::{act_spans, first_clause, needs_line, without_options, wrap_spans, Fit, Frame};
 use super::brief::{Brief, Rec};
@@ -4043,7 +4044,7 @@ impl App {
                 Span::raw(" ".repeat(INDENT)),
                 // The line it has when it is open.
                 Span::styled(
-                    clip(&needs_line(&b, &drawn).unwrap_or_default(), room),
+                    row_line(i, needs_line(&b, &drawn).unwrap_or_default(), room),
                     grey,
                 ),
             ],
@@ -4455,6 +4456,29 @@ fn waited(i: &AItem, now_ms: u64) -> String {
     } else {
         when
     }
+}
+
+/// `needs` in `room` characters. Where that is only the beginning of the long question of `i`, it is the
+/// sentence that asks, or the end of one that asks nothing.
+fn row_line(i: &AItem, needs: String, room: usize) -> String {
+    let dialog = i.brief.as_deref().map_or(&[][..], |b| &b.dialog);
+    let [q] = dialog else {
+        return clip(&needs, room);
+    };
+    let begins = needs.trim_end_matches(['…', '.', ' ']);
+    let all = one_line(&q.question);
+    if begins.is_empty() || all.len() <= needs.len() || !all.starts_with(begins) {
+        return clip(&needs, room);
+    }
+    let a = asking(&q.question);
+    let ask = one_line(&a.ask);
+    if ask != all || ask.chars().count() <= room {
+        return clip(&ask, room);
+    }
+    let from = ask.chars().count() - room.saturating_sub(1);
+    let end: String = ask.chars().skip(from).collect();
+    let end = end.split_once(' ').map_or(end.as_str(), |(_, rest)| rest);
+    format!("…{end}")
 }
 
 /// How the project's sessions stand and its open pull requests, a line each.

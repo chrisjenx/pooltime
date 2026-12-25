@@ -2,7 +2,7 @@
 //! Nothing goes before all of it was on screen.
 
 use super::asked::{asks, at, SMALL, THREE};
-use super::dialog::{page_of, samples, sent};
+use super::dialog::{go, page_of, samples, sent};
 use super::gate::{by_hand, draw, keys, refresh, status, went, WIDE};
 use super::*;
 
@@ -330,4 +330,45 @@ fn of_several_each_is_read() {
     );
     keys(&mut a, WIDE, &[KeyCode::Enter]);
     assert_eq!(sent(&mut a).len(), 3, "{}: {}", status(&a), draw(&a, WIDE));
+}
+
+/// The row of a decision that is not open has what is asked, and not how the text begins.
+#[test]
+fn a_row_has_what_is_asked() {
+    let end = "Tell me whether I may delete the production database now.";
+    for (last, shown) in [
+        ("Do we wait?", "    Do we wait?"),
+        (end, "delete the production database now."),
+    ] {
+        let q = format!("{MORE} {last}");
+        let mut v = only(&q);
+        v["brief"]["topic"] = json!("Old database");
+        let cut: String = q.chars().take(159).collect();
+        v["brief"]["needs"] = json!(format!("{cut}…"));
+        let mut a = page_of(vec![samples("needs_you", &[4]).remove(0), v]);
+        go(&mut a, 4);
+        let lines = lines_of(&a, 120, 40);
+        let row = &lines[row_with(&lines, "  Old database") + 1];
+        assert!(row.contains(shown), "{row}");
+    }
+}
+
+/// Once its session asked something else, or is done, what was answered is no longer waited with.
+#[test]
+fn what_was_picked_up_says_so() {
+    let mut a = by_hand(page_of(samples("needs_you", &[4])), WIDE);
+    keys(&mut a, WIDE, &[KeyCode::Enter]);
+    assert_eq!(went(&mut a), 1);
+    a.assistant_sent(4, Instant::now());
+    let s = draw(&a, WIDE);
+    assert!(s.contains("not picked up yet"), "{s}");
+    let mut next = samples("needs_you", &[5]).remove(0);
+    next["session_id"] = samples("needs_you", &[4])[0]["session_id"].clone();
+    next["created_at"] = json!(u64::MAX / 4);
+    refresh(&mut a, vec![next]);
+    let s = draw(&a, WIDE);
+    assert!(
+        s.contains(" · went on") && !s.contains("not picked up"),
+        "{s}"
+    );
 }
