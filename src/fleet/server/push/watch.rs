@@ -254,8 +254,7 @@ impl Detector {
     }
 
     /// The flags raised since the snapshot before on sessions that were waiting for input
-    /// already. The owner was told of that wait, so they get no push of their own, unless its
-    /// push is still held ([`super::gate::Held::join`]).
+    /// already. One gets no push of its own if the owner was told of that wait.
     pub fn late_flags(&self) -> &[Transition] {
         &self.late_flags
     }
@@ -305,10 +304,12 @@ pub const GLOBAL_CAP: usize = 20;
 pub const GLOBAL_WINDOW: Duration = Duration::from_secs(600);
 
 /// Per device: one push per session and event each `min_interval`, and at most [`GLOBAL_CAP`] in
-/// any [`GLOBAL_WINDOW`].
+/// any [`GLOBAL_WINDOW`]. Flags keep an interval of their own, which delays them.
 pub struct Limiter {
     min_interval: Duration,
     last: HashMap<(String, String, PushEvent), Instant>,
+    /// The last push that told a device of a session's flag.
+    flags: HashMap<(String, String), Instant>,
     recent: HashMap<String, VecDeque<Instant>>,
 }
 
@@ -317,6 +318,7 @@ impl Limiter {
         Limiter {
             min_interval,
             last: HashMap::new(),
+            flags: HashMap::new(),
             recent: HashMap::new(),
         }
     }
@@ -345,6 +347,23 @@ impl Limiter {
         self.last.insert(key, now);
         self.prune(now);
         true
+    }
+
+    /// Whether `device` was told of a flag of `session` less than `min_interval` ago: the next
+    /// one waits until that has passed.
+    pub fn flag_waits(&self, device: &str, session: &str, now: Instant) -> bool {
+        self.flags
+            .get(&(device.to_owned(), session.to_owned()))
+            .is_some_and(|t| now.saturating_duration_since(*t) < self.min_interval)
+    }
+
+    /// `device` was told of a flag of `session`.
+    pub fn flag_sent(&mut self, device: &str, session: &str, now: Instant) {
+        let keep = self.min_interval;
+        self.flags
+            .retain(|_, t| now.saturating_duration_since(*t) < keep);
+        self.flags
+            .insert((device.to_owned(), session.to_owned()), now);
     }
 
     fn prune(&mut self, now: Instant) {
@@ -392,6 +411,7 @@ impl Limiter {
     pub fn forget(&mut self, device: &str) {
         self.recent.remove(device);
         self.last.retain(|k, _| k.0 != device);
+        self.flags.retain(|k, _| k.0 != device);
     }
 }
 

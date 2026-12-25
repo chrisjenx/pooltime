@@ -71,6 +71,7 @@ fn waits(event: PushEvent) -> bool {
 
 impl Held {
     /// Hold `t`, or give it back when the store is full (it is then sent at once).
+    /// A flag raised on top of a held question or assistant item goes with it.
     pub fn hold(&mut self, mut t: Transition, now: Instant) -> Option<Transition> {
         if self.len() >= HELD_MAX && !self.items.contains_key(&t.session_id) {
             return Some(t);
@@ -82,6 +83,15 @@ impl Held {
             .is_some_and(|m| m.notice.event == "moved")
         {
             self.moves.remove(&t.session_id);
+        }
+        if let Some(i) = self.items.get_mut(&t.session_id) {
+            let on_top = i.transition.asks || i.transition.event == PushEvent::Held;
+            if on_top && t.what.is_some() && !t.asks {
+                i.behind = std::mem::replace(&mut i.transition.what, t.what);
+                // A device the question reached has not heard of the flag.
+                i.reached.clear();
+                return None;
+            }
         }
         let mut behind = None;
         if let Some(old) = self.items.remove(&t.session_id) {
@@ -103,18 +113,6 @@ impl Held {
             },
         );
         None
-    }
-
-    /// The flag `t` was raised on a session that already waited: when the push of that wait is
-    /// still held, it tells of the flag too.
-    pub fn join(&mut self, t: &Transition) {
-        if let Some(i) = self
-            .items
-            .get_mut(&t.session_id)
-            .filter(|i| waits(i.transition.event))
-        {
-            i.behind = std::mem::replace(&mut i.transition.what, t.what.clone());
-        }
     }
 
     /// Hold the move push `n` (it has a session), or give it back when the store is full.
@@ -361,15 +359,20 @@ mod tests {
             h.hold(t("s1", event), t0);
             assert_eq!(what(&mut h).as_deref(), Some("Plug in your iPhone"));
             // A later flag takes its place.
-            h.join(&flag("s1", "Add the API key"));
+            h.hold(flag("s1", "Add the API key"), t0);
             assert_eq!(what(&mut h).as_deref(), Some("Add the API key"));
         }
-        // A finish tells of no flag, and with nothing held there is nothing to join.
+        // Nor does the flag drop what was held before it: the item may outlast it.
         let mut h = Held::default();
+        h.hold(t("s1", PushEvent::Held), t0);
+        h.mark_reached("s1", "phone");
         h.hold(flag("s1", "Plug in your iPhone"), t0);
+        assert!(!h.reached("s1", "phone"), "it has not heard of the flag");
+        let due = h.release(t0, yes, |_| true, |_| false);
+        assert_eq!(ids(&due), [("s1", PushEvent::Held)]);
+        assert_eq!(due[0].what.as_deref(), Some("Plug in your iPhone"));
+        // A finish tells of no flag.
         h.hold(t("s1", PushEvent::Finished), t0);
-        h.join(&flag("s1", "Add the API key"));
-        h.join(&flag("s2", "Add the API key"));
         assert_eq!(what(&mut h), None);
     }
 
