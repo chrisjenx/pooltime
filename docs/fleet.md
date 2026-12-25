@@ -2676,7 +2676,7 @@ there before anything was read:
   open of what the judge says to look at, the item's `ask` offers to ask the session for the `link` (a pull
   request counts only where it may be meant: it is not "the drawings"). A document that is
   not in the session's folder but on the repository's default branch is linked to on GitHub.
-- `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
+- `brief.job` and `brief.todo`: the question wants you to do something yourself (not only to tell something: "What is in the way?" is no job), and what exactly:
   up to 24 `{"do", "value", "open", "note", "from", "link"}`, `from` being `message` (the one that
   asks), `an earlier message`, `a later message` or what the message names (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own line; where that is a name and a value (a row of a table, `Retention: 30 days`), code cuts `value` out of it
   (`do` ends in it). `open` says that it is not settled: that part is then its `note`, and `do` begins with
