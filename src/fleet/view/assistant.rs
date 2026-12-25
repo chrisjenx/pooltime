@@ -2493,7 +2493,7 @@ impl App {
             self.set_status("the answers changed: enter to send them", false, now);
             return;
         }
-        self.page_hold(item, true, now);
+        self.page_hold(item, Some(&c), now);
     }
 
     /// Keys on the first screen.

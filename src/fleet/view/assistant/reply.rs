@@ -923,7 +923,11 @@ impl App {
             self.assistant.replies.insert(id, rest);
         }
         let text = reply.text();
-        Some(Words { text, reply })
+        Some(Words {
+            text,
+            reply,
+            anyway: None,
+        })
     }
 
     /// Whether the session under the cursor can be written to.

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::asks::{self, cut_cols, Act, Asks, NAME_MOST};
 use super::reply::Reply;
-use super::{clock, item_label, AItem, App, State, ViewMode, AGREE_AFTER};
+use super::{clock, item_label, AItem, App, Confirm, State, ViewMode, AGREE_AFTER};
 use crate::fleet::proto::FleetSession;
 use crate::fleet::view::app::Action;
 use crate::fleet::view::model::{move_under_way, needs_input, state_group, Group};
@@ -21,6 +21,15 @@ pub(super) const HOLD: Duration = Duration::from_secs(5);
 pub(super) struct Words {
     pub text: String,
     pub reply: Reply,
+    /// What they do where they went past a refusal to another question than their own.
+    pub anyway: Option<Asks>,
+}
+
+impl Words {
+    /// What sending them does.
+    pub(super) fn asks(&self) -> Option<&Asks> {
+        self.anyway.as_ref().or(self.reply.asks.as_ref())
+    }
 }
 
 /// How far an answer has got.
@@ -658,6 +667,7 @@ impl App {
                 words: Words {
                     reply: Reply::own((*item).clone(), &text),
                     text,
+                    anyway: None,
                 },
                 item,
                 reason: "the session moved".into(),
@@ -723,6 +733,7 @@ impl App {
                     words: Words {
                         text: text.to_owned(),
                         reply: Reply::own(item.clone(), text),
+                        anyway: None,
                     },
                     item: Box::new(item),
                     force,
@@ -739,14 +750,42 @@ impl App {
         }
     }
 
-    /// The question that is open in the session the y/n is about, where the view knows it. Sent past
-    /// the refusal, the words answer that one, whatever they were given to.
-    fn open_question(&self) -> Option<String> {
-        let c = self.assistant.confirm.as_ref()?;
+    /// The question that is open in the session the y/n `c` is about, where the view knows it. Sent
+    /// past the refusal, the words answer that one, whatever they were given to.
+    fn open_question(&self, c: &Confirm) -> Option<String> {
         let s = self.assistant_session_of(&self.assistant.returned.get(&c.id)?.item)?;
         let needs = s.info.needs.as_deref().filter(|_| needs_input(&s.info))?;
         let q = super::one_line(needs.strip_prefix("answer: ").unwrap_or(needs));
         (!q.is_empty()).then_some(q)
+    }
+
+    /// Where the words of `c` go past the refusal, and what they do there: the open question, if it is
+    /// known, and the acts it names. None: it is the one they were for, and they do what they do for
+    /// it (`asks`).
+    fn elsewhere(&self, c: &Confirm, asks: Option<&Asks>) -> Option<(Option<String>, Asks)> {
+        let Some(open) = self.open_question(c) else {
+            return Some((None, Asks::default()));
+        };
+        let item = self.assistant.card_item();
+        let prs = item.as_ref().map(|i| self.prs_of(i)).unwrap_or_default();
+        // Allowing a command is no sign-off.
+        let about = open.strip_prefix("approve ").unwrap_or(&open);
+        let acts = asks::of_question(about, &c.text, &prs);
+        let own = item.filter(|i| {
+            let peek = self.assistant.card.as_ref().and_then(|c| c.peek.as_ref());
+            super::brief::is_its_question(i, super::item_peek(i, peek), &open)
+        });
+        // The same words ("Continue?") may be asked about something else: what is done for sure has
+        // to be in them.
+        let sure = |all: &[Act]| all.iter().any(|a| a.sure);
+        let plain = asks.map_or(&[][..], |a| &a.acts);
+        if own.is_some() && (sure(&acts) || !sure(plain)) {
+            return None;
+        }
+        // Then it may be the decision's own as well, with its risk.
+        let marks = own.and_then(|i| super::brief::red_mark(&i));
+        let marks = marks.into_iter().collect();
+        Some((Some(open), Asks { marks, acts }))
     }
 
     /// What `y` does, and whether that is what the answer does for its own question (`asks`).
@@ -754,33 +793,31 @@ impl App {
         let Some(c) = &self.assistant.confirm else {
             return (Vec::new(), false);
         };
-        // They are whole above.
-        let words = cut_cols(&super::one_line(&c.text), 30);
-        let Some(open) = self.open_question() else {
-            let text = format!("sends \"{words}\" to whatever it asks now");
-            return (vec![(text, true)], false);
-        };
-        let item = self.assistant.card_item();
-        let prs = item.as_ref().map(|i| self.prs_of(i)).unwrap_or_default();
-        // Allowing a command is no sign-off.
-        let about = open.strip_prefix("approve ").unwrap_or(&open);
-        let does = asks::of_question(about, &c.text, &prs);
-        let own = item.is_some_and(|i| {
-            let peek = self.assistant.card.as_ref().and_then(|c| c.peek.as_ref());
-            super::brief::is_its_question(&i, super::item_peek(&i, peek), &open)
-        });
-        // The same words ("Continue?") may be asked about something else: what is done for sure has
-        // to be in them.
-        let sure = |all: &[Act]| all.iter().any(|a| a.sure);
-        let plain = asks.map_or(&[][..], |a| &a.acts);
-        if own && (sure(&does) || !sure(plain)) {
+        let Some((open, does)) = self.elsewhere(c, asks) else {
             let all = asks.map(|a| a.pieces(NAME_MOST, false));
             return (all.unwrap_or_default(), true);
-        }
-        let text = format!("answers \"{}\" with \"{words}\"", cut_cols(&open, 100));
-        let marks = Vec::new();
-        let risk = Asks { marks, acts: does }.pieces(NAME_MOST, false);
-        ([(text, true)].into_iter().chain(risk).collect(), false)
+        };
+        // They are whole above.
+        let words = cut_cols(&super::one_line(&c.text), 30);
+        let text = match open {
+            Some(q) => format!("answers \"{}\" with \"{words}\"", cut_cols(&q, 100)),
+            None => format!("sends \"{words}\" to whatever it asks now"),
+        };
+        let does = does.pieces(NAME_MOST, false);
+        ([(text, true)].into_iter().chain(does).collect(), false)
+    }
+
+    /// The same for the held row and the footer, once `y` was pressed: None where the answer does what
+    /// it does for its own question.
+    pub(super) fn anyway_held(&self, c: &Confirm, asks: Option<&Asks>) -> Option<Asks> {
+        let (open, mut does) = self.elsewhere(c, asks)?;
+        let text = match open {
+            Some(q) => format!("answers \"{q}\""),
+            None => "goes to whatever it asks now".to_owned(),
+        };
+        let (sure, lasts) = (true, false);
+        does.acts.insert(0, Act { text, sure, lasts });
+        Some(does)
     }
 
     /// The y/n that is asked: why the server wants a second thought. `own`: the question that is open
@@ -795,7 +832,7 @@ impl App {
         } else {
             format!("{}: ", c.label)
         };
-        let open = self.open_question().filter(|_| own);
+        let open = self.open_question(c).filter(|_| own);
         let open = open.map(|q| format!("It asks now: \"{}\"", cut_cols(&q, 100)));
         let send = format!("{lead}{}. Send anyway? y send · n cancel", c.reason);
         open.into_iter().chain([send]).collect()
