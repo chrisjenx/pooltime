@@ -235,9 +235,10 @@ const BRIEF_PROMPT: &str = "\
       and lists what to choose from; copy the question, and each item's name, word for word with its
       mark (\"A) the last five searches\"), and put the rest of an item in `description`.
       `my_options`: copy its question word for word; the options are yours. `my_wording`: its
-      question can't be read alone (\"Shall I do that for those?\") or is over 200 characters; you
-      word it, naming the thing. `nothing_asked`: it asks nothing; both are yours. Never fold two
-      questions into one.
+      question can't be read alone (\"Shall I do that for those?\") or is over 200 characters, or it
+      asks them to do something with no question mark (\"Please run these two commands\"); you
+      word it, naming the thing. `nothing_asked`: it puts no question to the owner and asks for
+      nothing to be done, so both are yours. Never fold two questions into one.
     - `header`: one or two words, at most 12 characters, a noun (\"Merge\", \"Badge\").
     - `options`: 2 to 4. `label` is a whole answer that is sent to the session as it stands: decided,
       at most 60 characters, no reason in it, and its first two words differ from every other's.
@@ -270,7 +271,9 @@ const BRIEF_PROMPT: &str = "\
     something on their phone, approve something on another page, plug something in, send
     something), also when it asks something else beside that; else false. An answer, a choice, an OK
     given here and looking at something are no job, nor is what is only one of the options to
-    choose from.
+    choose from. A question that they answer by telling something (\"What is getting in the way of
+    the sign-in?\", \"Why did you stop there?\") is no job either, also when it is about something
+    that is theirs to do.
   - `job_what`: with `job`, that job in one clause of at most 50 characters (\"Fill in the store's data
     form\"), with no value in it. `job_where`: where it is done: `label` is the name of the page, app
     or machine, copied from the texts with no word of your own, the parts of a way with \" › \"

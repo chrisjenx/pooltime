@@ -2753,7 +2753,7 @@ Code's own question dialog, a question each:
 | `its_list` | a whole sentence of the session's, word for word | its list: every item, whole and in its order; what an item goes on with is in `description` |
 | `my_options` | a sentence of the session's, word for word | the assistant's |
 | `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
-| `nothing_asked` | the assistant's: the session asked nothing | the assistant's |
+| `nothing_asked` | the assistant's: the session asked nothing, not even for something to be done | the assistant's |
 
 The server compares the words with what the session wrote and goes by that, not by what the judge claims. An open dialog is never the judge's to word: only the picks are, and those only while the options
 are the ones it read.

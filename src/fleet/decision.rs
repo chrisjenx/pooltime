@@ -307,6 +307,21 @@ pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion
     all
 }
 
+/// The judge says of a question in `dialog` that the session asks nothing: not where the sentence
+/// stands in its `message`, nor of a `job`, which it wants done. Only what a view is told: whether
+/// something is sent goes by the judge's own word.
+pub fn asked_after_all(dialog: &mut [DialogQuestion], message: &str, job: bool) {
+    let there = [message.to_owned(), guess::no_home_paths(message)];
+    let none = |q: &&mut DialogQuestion| q.whose == Whose::NothingAsked;
+    for q in dialog.iter_mut().filter(none) {
+        if there.iter().any(|m| has_sentence(m, &q.question)) {
+            q.whose = Whose::MyOptions;
+        } else if job {
+            q.whose = Whose::MyWording;
+        }
+    }
+}
+
 /// `text` without its markdown, on one line, to find it in another.
 fn flat(text: &str) -> String {
     let text = text.replace(['\u{2019}', '\u{2018}'], "'");
@@ -1436,6 +1451,26 @@ mod tests {
         );
         let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!((labels, q.pick), (vec!["Best sellers"], vec![0]));
+    }
+
+    #[test]
+    fn what_a_session_asks_is_never_said_to_be_nothing() {
+        let message = "Please run `node --version` and paste it.\n\nWhat is in the way?";
+        use Whose::*;
+        for (question, said, job, whose) in [
+            ("What is in the way?", NothingAsked, false, MyOptions),
+            ("Did you run it?", NothingAsked, true, MyWording),
+            ("Did you run it?", NothingAsked, false, NothingAsked),
+            ("Did you run it?", MyWording, false, MyWording),
+            ("What is in the way?", ItsList, true, ItsList),
+        ] {
+            let mut all = [DialogQuestion {
+                whose: said,
+                ..q(question, &["Yes"], &[], "guess")
+            }];
+            asked_after_all(&mut all, message, job);
+            assert_eq!(all[0].whose, whose, "{question} {said:?} {job}");
+        }
     }
 
     #[test]

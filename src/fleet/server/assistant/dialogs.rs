@@ -90,13 +90,15 @@ pub fn made(of: &Of) -> Vec<DialogQuestion> {
         around.extend(b.facts.iter().map(|f| f.text.as_str()));
     }
     let tidied = |is: fn(&ItemBrief) -> bool| of.tidied.is_some_and(is);
+    let job = tidied(|b| b.job == Some(true));
+    decision::asked_after_all(&mut dialog, of.message, job);
     let about = About {
         ask_type: v.map_or(AskType::None, |v| v.ask_type),
         stall: of.stall,
         reversible: v.is_none_or(|v| v.reversible),
         cited: v.is_some_and(super::grounds::theirs),
         look: tidied(|b| b.look_first.is_some()),
-        job: tidied(|b| b.job == Some(true)),
+        job,
         around: &around,
     };
     decision::screen(&mut dialog, &about);
