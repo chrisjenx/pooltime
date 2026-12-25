@@ -381,6 +381,8 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
         return Ok(0);
     }
     let mut watch = Watch::new(names, since, server_moves);
+    let online = before.machines.iter().filter(|m| m.online);
+    watch.online = online.map(|m| m.name.clone()).collect();
     let mut moved = Instant::now();
     let mut progress = super::fleet_update::Progress::default();
     let mut last_ok = Instant::now();
@@ -435,7 +437,10 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             show(name, m.line());
         }
         let server_done = !matches!(server, Server::Waiting(_));
-        if progress.seen(server_done, &machines, st.rollout.as_ref()) {
+        let line = match &server {
+            Server::Waiting(l) | Server::Done(l) | Server::Failed(l) => l.as_str(),
+        };
+        if progress.seen(machines.iter().map(|(_, m)| m.line()).chain([line])) {
             moved = Instant::now();
         }
         let all = machines.iter().all(|(_, m)| m.finished());
@@ -472,6 +477,9 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
             }
             if let Server::Waiting(l) = &server {
                 println!("  {l}");
+            }
+            if st.rollout.as_ref().is_some_and(|r| r.stopped.is_none()) {
+                println!("the server goes on with them by itself");
             }
             return Ok(1);
         }

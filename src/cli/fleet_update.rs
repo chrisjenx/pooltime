@@ -46,31 +46,17 @@ impl Machine {
     }
 }
 
-/// What counts as getting on: a machine that is done or can't go on, or one that gets its first
-/// turn. A line that only changes its words doesn't: one that is tried again and again would keep
-/// the command waiting for ever.
+/// What counts as getting on: a line that was not there before. One that comes back doesn't: a
+/// machine that is tried again and again would keep the command waiting for ever.
 #[derive(Default)]
 pub struct Progress(std::collections::BTreeSet<String>);
 
 impl Progress {
-    /// Whether anything here is new.
-    pub fn seen(
-        &mut self,
-        server_done: bool,
-        machines: &[(String, Machine)],
-        rollout: Option<&RolloutStatus>,
-    ) -> bool {
-        let done = machines.iter().filter(|(_, m)| m.finished());
-        let turn = rollout.and_then(|r| r.turn.as_ref());
-        let now = done
-            .map(|(n, _)| format!("done {n}"))
-            .chain(turn.map(|t| format!("turn {t}")))
-            .chain(server_done.then(|| "server".to_owned()));
-        // All of them go in, not only up to the first new one.
-        let new: Vec<String> = now.filter(|x| !self.0.contains(x)).collect();
-        let any = !new.is_empty();
-        self.0.extend(new);
-        any
+    /// Whether any of these is new.
+    pub fn seen<'a>(&mut self, lines: impl Iterator<Item = &'a str>) -> bool {
+        let before = self.0.len();
+        self.0.extend(lines.map(str::to_owned));
+        self.0.len() > before
     }
 }
 
@@ -89,6 +75,8 @@ pub struct Watch {
     pub since_ms: u64,
     /// The server was asked to update itself (`updating`/`restarting`).
     pub server_moves: bool,
+    /// The machines that were online when it began.
+    pub online: std::collections::BTreeSet<String>,
     missing: BTreeMap<String, Instant>,
 }
 
@@ -98,6 +86,7 @@ impl Watch {
             machines,
             since_ms,
             server_moves,
+            online: Default::default(),
             missing: BTreeMap::new(),
         }
     }
@@ -174,8 +163,20 @@ impl Watch {
                         Machine::Waiting(format!("{name}: not reported since the server restarted"))
                     }
                 }
+                // A restarted server lists a machine as offline until it reports.
+                Some(m)
+                    if !m.online
+                        && self.online.contains(&name)
+                        && now.duration_since(*self.missing.entry(name.clone()).or_insert(now))
+                            < MISSING_FOR =>
+                {
+                    let waits = Machine::Waiting(format!("{name}: not connected just now"));
+                    in_turn(waits, m, target, rollout)
+                }
                 Some(m) => {
-                    self.missing.remove(&name);
+                    if m.online {
+                        self.missing.remove(&name);
+                    }
                     in_turn(self.machine(m, target), m, target, rollout)
                 }
             };
@@ -284,6 +285,10 @@ fn in_turn(
         } else {
             format!("{name}: update failed: {why}")
         });
+    }
+    // Away in its turn: it restarts, or the server will say that it failed.
+    if !m.online && r.turn.as_ref() == Some(name) {
+        return Machine::Waiting(format!("{name}: offline in its turn, waiting for it"));
     }
     if !matches!(said, Machine::Waiting(_)) {
         return said;
@@ -439,17 +444,36 @@ mod tests {
     #[test]
     fn a_machine_tried_again_and_again_is_no_progress() {
         let mut p = Progress::default();
-        let mut r = RolloutStatus::default();
-        let waits = |s: &str| [("a".to_owned(), Machine::Waiting(s.into()))];
-        assert!(!p.seen(false, &waits("x"), Some(&r)));
-        assert!(p.seen(true, &waits("x"), Some(&r)));
-        r.turn = Some("a".into());
-        assert!(p.seen(true, &waits("updating"), Some(&r)));
+        assert!(p.seen(["server", "a: updating"].into_iter()));
+        assert!(p.seen(["server", "a: later"].into_iter()));
+        for l in ["a: updating", "a: later", "a: updating"] {
+            assert!(!p.seen(["server", l].into_iter()));
+        }
+        assert!(p.seen(["server", "a: done"].into_iter()));
+    }
+
+    #[test]
+    fn machines_that_were_online_are_waited_for_when_the_restarted_server_lists_them_offline() {
+        let mut w = Watch::new(vec!["a".into(), "b".into()], 100, true);
+        w.online = ["a".to_owned()].into();
+        let mut list = [
+            m("a", "1.23.0", UpdateState::Current),
+            m("b", "1.23.0", UpdateState::Current),
+        ];
+        list.iter_mut().for_each(|m| m.online = false);
+        let (t, t0) = (v("1.24.0"), Instant::now());
+        let got = w.machines(Some(&t), &list, None, t0);
+        assert!(!got[0].1.finished() && got[1].1.finished(), "{got:?}");
+        let mut r = RolloutStatus {
+            target: "1.24.0".into(),
+            turn: Some("a".into()),
+            ..Default::default()
+        };
+        // Away in its own turn: the server says when that is a failure.
+        let later = t0 + MISSING_FOR;
+        assert!(!w.machines(Some(&t), &list, Some(&r), later)[0].1.finished());
         r.turn = None;
-        assert!(!p.seen(true, &waits("later"), Some(&r)));
-        r.turn = Some("a".into());
-        assert!(!p.seen(true, &waits("updating"), Some(&r)));
-        assert!(p.seen(true, &[("a".into(), Machine::Done("a".into()))], None));
+        assert!(w.machines(Some(&t), &list, Some(&r), later)[0].1.finished());
     }
 
     #[test]

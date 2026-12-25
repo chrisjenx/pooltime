@@ -30,7 +30,7 @@ pub const DONE_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// How long a machine that has the turn may take to begin, unless it says its turns hold it.
 pub const BEGIN_WITHIN: Duration = Duration::from_secs(15 * 60);
 /// How long one whose try came to nothing (Homebrew doesn't offer the version yet) is passed over
-/// the first time; twice as long each time after, up to [`AGAIN_AT_MOST`].
+/// the first two times; then twice as long each time, up to [`AGAIN_AT_MOST`].
 pub const AGAIN_AFTER: Duration = Duration::from_secs(15 * 60);
 pub const AGAIN_AT_MOST: Duration = Duration::from_secs(60 * 60);
 /// How long the turn stays with a machine that is told to give it up: by then it has heard, and
@@ -209,7 +209,7 @@ impl Rollout {
                     let held = turn.began_ms.is_none()
                         && m.and_then(|m| m.update.as_ref())
                             .is_some_and(|u| u.state == UpdateState::Deferred);
-                    let free = !s.gave_up.contains(&turn.machine)
+                    let free = (turn.yields_ms.is_some() || !s.gave_up.contains(&turn.machine))
                         && machines.iter().any(|m| {
                             m.name != turn.machine
                                 && can(m, goal, &s.passed)
@@ -223,15 +223,22 @@ impl Rollout {
                             turn.given_ms = now_ms;
                             return;
                         }
-                        // Not while it is away: it may have begun just before.
-                        Some(t) if m.is_some() && over(t, YIELD_FOR, now_ms) => {
-                            s.gave_up.insert(turn.machine.clone());
+                        // Not while it is away (it may have begun just before), nor once it is
+                        // on the version: it has to stay up like any other.
+                        Some(t)
+                            if m.is_some()
+                                && turn.up_ms.is_none()
+                                && over(t, YIELD_FOR, now_ms) =>
+                        {
                             yielded = true;
                         }
                         Some(_) => return,
                         None => {
                             if held && free {
                                 turn.yields_ms = Some(now_ms);
+                                // Also when it gets the turn back: being told to wait has
+                                // started its 6-hour limit again.
+                                s.gave_up.insert(turn.machine.clone());
                             }
                             return;
                         }
@@ -240,7 +247,7 @@ impl Rollout {
                 Judged::Over => {}
                 Judged::Later(why) => {
                     let n = s.tries.entry(turn.machine.clone()).or_default();
-                    let wait = AGAIN_AFTER * 2u32.pow((*n).min(8));
+                    let wait = AGAIN_AFTER * 2u32.pow(n.saturating_sub(1).min(8));
                     *n += 1;
                     let until = now_ms + wait.min(AGAIN_AT_MOST).as_millis() as u64;
                     let until_ms = Some(until);
@@ -652,6 +659,45 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_of_another_machine_takes_the_turn_away_only_once() {
+        let mut t = T::new();
+        t.list.remove(0);
+        t.turns.insert("m1".into(), 1);
+        t.turns.insert("m2".into(), 1);
+        t.after(0);
+        t.update("m1", UpdateState::Deferred, 1);
+        let mut told_to_wait = 0;
+        for _ in 0..50 {
+            t.after(5);
+            // m2 is between two turns for some seconds.
+            t.turns.insert("m2".into(), 0);
+            if t.after(0).is_empty() {
+                told_to_wait += 1;
+            }
+            t.turns.insert("m2".into(), 1);
+            t.now += 20_000;
+            assert_eq!(t.after(0), ["m1"]);
+        }
+        assert_eq!(told_to_wait, 1);
+    }
+
+    #[test]
+    fn one_that_updated_while_giving_up_still_has_to_stay_up() {
+        let mut t = T::new();
+        t.after(0);
+        t.update("m1", UpdateState::Deferred, 1);
+        t.after(1);
+        t.at("m1").online = false;
+        t.after(2);
+        t.at("m1").online = true;
+        t.arrives("m1");
+        t.after(0);
+        assert_eq!(t.r.status().turn.as_deref(), Some("m1"));
+        t.after(1);
+        assert_eq!(t.r.status().turn.as_deref(), Some("m2"));
+    }
+
+    #[test]
     fn giving_up_late_or_going_away_meanwhile() {
         // Held for longer than a machine may take to begin; told to wait, it says "current".
         let mut t = T::new();
@@ -697,8 +743,8 @@ mod tests {
                 t.at("m1").update.as_mut().unwrap().result = Some("why".into());
             }
         }
-        // After 15, 30, 60, 60 … minutes.
-        assert!((6..=8).contains(&tries), "{tries}");
+        // After 15, 15, 30, 60, 60 … minutes.
+        assert!((7..=9).contains(&tries), "{tries}");
     }
 
     #[test]
