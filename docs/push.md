@@ -160,16 +160,17 @@ needs you"). The session's agent raises it, or a script of its that waits for yo
   runs, when one background shell is all that runs (whatever that does), or when it stopped mid-turn and has
   been silent for 90 seconds. With a script's flag it is when nothing runs but scripts that wait for you.
 - There are at most three per flag, counted from when it first came to that. If the session works now and then
-  (to start its script over, say), the count goes on and one that falls due meanwhile comes after. Several due at
-  once are one. After a question you answered, they count afresh.
+  (to start its script over, say), the count goes on and one that falls due meanwhile comes after. Several due
+  meanwhile are one, and the next comes an interval later. After a question you answered, they count afresh.
 - `min_interval`, a device's limit and an FCM backoff delay it and never drop it. A send that fails is
   tried again after a minute, then at longer and longer intervals, up to 15 minutes, while the flag stands.
 - A flag that is settled or dismissed takes its notification with it, and one gone before its push went is
   not pushed. If the session also asks a question, that notification stays.
 - A session that already waits for you when it raises a flag pushes no second time, once you were told of
   the question.
-- An agent and its script often ask for the same thing in other words. Once you were told of the agent's flag,
-  the script's behind it is not pushed when the agent settles its own, and goes with it when you dismiss that.
+- An agent and its script often ask for the same thing in other words. When the agent's flag is settled or
+  dismissed, that of a script that still runs behind it is listed at once and pushed after 2 minutes, unless the
+  script has ended by then or you were told of its flag before.
 - No "finished" comes from a session while its flag stands. A script's that has ended keeps none back.
 
 **News** is what an agent tells you with Claude Code's `PushNotification` tool: "The build is on the test

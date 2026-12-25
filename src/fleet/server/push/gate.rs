@@ -223,7 +223,8 @@ impl Held {
     }
 
     /// The held news to send now (and forgotten here), in the order it was told: not that of a
-    /// session whose wait is held (after [`Held::release`]: that goes instead), nor what a view
+    /// session whose wait is held (after [`Held::release`]: that goes instead, unless nobody knows
+    /// whether it still waits), nor what a view
     /// saw input after, nor that of a session which may tell none (any more, `may_tell`).
     pub fn release_news(
         &mut self,
@@ -231,7 +232,8 @@ impl Held {
         seen_after: impl Fn(Instant) -> bool,
     ) -> Vec<News> {
         let items = &self.items;
-        let wait_held = |id: &str| items.get(id).is_some_and(|i| waits(i.transition.event));
+        let goes = |i: &Item| waits(i.transition.event) && i.unknown_since.is_none();
+        let wait_held = |id: &str| items.get(id).is_some_and(goes);
         let mut out: Vec<News> = self
             .news
             .drain()
@@ -509,6 +511,27 @@ mod tests {
         let gone = later + FORGET_AFTER;
         assert!(h.release(gone, unknown, |_| false, |_| false).is_empty());
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn news_goes_when_nobody_knows_of_the_held_wait() {
+        let t0 = Instant::now();
+        for (still, goes) in [(Still::Unknown, 1), (Still::Waits, 0)] {
+            let mut h = Held::default();
+            h.hold(t("s1", PushEvent::NeedsInput), t0);
+            h.hold_news(News {
+                session_id: "s1".into(),
+                name: "fix-login".into(),
+                profile_label: None,
+                message: "The build is on the test phone".into(),
+                at: t0,
+                done: HashSet::new(),
+            });
+            h.release(t0, |_| still, |_| false, |_| false);
+            let news = h.release_news(|_| true, |_| false);
+            assert_eq!(news.len(), goes, "{still:?}");
+            assert_eq!(h.len(), 1, "the wait is kept");
+        }
     }
 
     #[test]

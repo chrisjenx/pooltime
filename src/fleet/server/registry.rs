@@ -293,6 +293,9 @@ pub struct Registry {
     dismissed_shells: HashMap<String, HashSet<String>>,
     /// The flags the owner was told of, by session id: shell ids, and [`AGENTS`].
     told_flags: HashMap<String, HashSet<String>>,
+    /// The shells whose flags are not pushed before a moment, by session id
+    /// ([`NeedsYou::not_before`]). Not kept over a restart: they go a little early then.
+    delayed_shells: HashMap<String, (HashSet<String>, Instant)>,
     /// The shell whose flag a session showed at its machine's last report, by session id: only
     /// that one's goes on showing once the shell has ended.
     shown_shells: HashMap<String, String>,
@@ -385,6 +388,7 @@ impl Registry {
             needs_you: HashMap::new(),
             dismissed_shells: HashMap::new(),
             told_flags: HashMap::new(),
+            delayed_shells: HashMap::new(),
             shown_shells: HashMap::new(),
             pin_order: Vec::new(),
             moves: HashMap::new(),
@@ -515,10 +519,22 @@ impl Registry {
             .flat_map(|s| &s.shell_waits)
     }
 
-    /// The shells of `session_id` that wait on the owner, whether their flags show or not.
-    pub fn waiting_shells(&self, session_id: &str) -> Vec<String> {
-        let waits = self.waits_of(session_id);
+    /// The shells of `session_id` that wait on the owner, or did and have `ended`, whether their
+    /// flags show or not.
+    pub fn waiting_shells(&self, session_id: &str, ended: bool) -> Vec<String> {
+        let waits = self.waits_of(session_id).filter(|w| w.ended == ended);
         waits.map(|w| w.shell_id.clone()).collect()
+    }
+
+    /// Push nothing of these shells' flags of `session_id` before `until`.
+    pub fn delay_shells(&mut self, session_id: &str, shells: &[String], until: Instant) {
+        let now = Instant::now();
+        self.delayed_shells.retain(|_, (_, at)| *at > now);
+        if !shells.is_empty() {
+            let shells = shells.iter().cloned().collect();
+            self.delayed_shells
+                .insert(session_id.to_owned(), (shells, until));
+        }
     }
 
     /// The flags of `session_id` that say `what`, of which the owner was not told yet.
@@ -541,6 +557,7 @@ impl Registry {
         self.dismissed_shells.remove(session_id);
         self.told_flags.remove(session_id);
         self.shown_shells.remove(session_id);
+        self.delayed_shells.remove(session_id);
         for e in self.machines.values_mut() {
             for s in e.report.sessions.iter_mut().chain(&mut e.carry) {
                 if s.session_id == session_id {
@@ -580,6 +597,7 @@ impl Registry {
         }
         let dismissed = self.dismissed_shells.get(session_id);
         let shown = self.shown_shells.get(session_id);
+        let delayed = self.delayed_shells.get(session_id);
         waits
             .iter()
             .filter(|w| !dismissed.is_some_and(|d| d.contains(&w.shell_id)))
@@ -593,6 +611,9 @@ impl Registry {
                     since: w.since,
                     ended: w.ended,
                     told: self.told_of(session_id, &w.shell_id),
+                    not_before: delayed
+                        .filter(|(shells, _)| shells.contains(&w.shell_id))
+                        .map(|(_, until)| *until),
                 })
             })
             .min_by(|a, b| (a.since, &a.shell_id).cmp(&(b.since, &b.shell_id)))

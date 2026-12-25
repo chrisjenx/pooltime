@@ -96,8 +96,8 @@ fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
 struct Known {
     flag: NeedsYou,
     /// The owner was told of it: a push with it reached a device ([`Detector::told`], also before
-    /// this server started), or it needs none (on an automated session, or a told flag covered
-    /// it). Kept per flag, not per device: a device that missed a shell's flag before the agent's
+    /// this server started), or it needs none (on an automated session, or its shell ended
+    /// behind a flag they were told of). Kept per flag, not per device: a device that missed a shell's flag before the agent's
     /// covered it hears of it only by a reminder.
     told: bool,
     /// It was given out as news since it came up, or since its shell was started again.
@@ -205,8 +205,10 @@ impl Detector {
                     flags.iter_mut().for_each(|k| k.told = true);
                 }
                 k.told |= f.told || s.info.automated.is_some();
-                // Nothing to do for the owner any more, unless the shell is started again.
-                news = !k.told && !k.given && !f.ended;
+                // With an ended shell there is nothing to do for the owner any more, unless it is
+                // started again.
+                let early = f.not_before.is_some_and(|t| now < t);
+                news = !k.told && !k.given && !f.ended && !early;
                 k.given = (k.given || news) && !f.ended;
                 flags.push(k);
             }
@@ -1047,6 +1049,31 @@ mod tests {
         d.told("a", PHONE);
         assert!(d.next(&snap(vec![ended(up())]), now).is_empty());
         assert!(d.next(&snap(vec![up()]), now).is_empty());
+    }
+
+    #[test]
+    fn a_flag_that_must_wait_is_news_once_it_may_go() {
+        let t0 = Instant::now();
+        let until = t0 + Duration::from_secs(120);
+        let up = |state| {
+            let mut s = blocked(shell_flagged(sess("a", state), PHONE, "b1"));
+            s.info.needs_you.as_mut().unwrap().not_before = Some(until);
+            s
+        };
+        let polls = snap(vec![up(SessionState::Working)]);
+        let mut d = watching(t0);
+        assert!(d.next(&polls, t0).is_empty());
+        assert!(!d.waits().is_empty(), "its reminders count");
+        let last = until - Duration::from_secs(1);
+        assert!(d.next(&polls, last).is_empty());
+        assert_eq!(tells(&d.next(&polls, until)), [(Some(PHONE), false)]);
+        assert!(d.next(&polls, until).is_empty(), "once");
+        // It ended before: nothing but the finish.
+        let mut d = watching(t0);
+        d.next(&polls, t0);
+        let done = snap(vec![ended(up(SessionState::Done))]);
+        assert_eq!(events(&d.next(&done, last)), [("a", PushEvent::Finished)]);
+        assert!(d.next(&done, until).is_empty());
     }
 
     #[test]

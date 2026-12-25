@@ -51,9 +51,10 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
   limit and started again, and the same command started within that time is the same wait. Without
   this each restart would push again. Meanwhile it pushes nothing, keeps no "finished" back, and one
   that did not show does not come up.
-- An agent's flag covers the shells' behind it, which often say the same in other words. Settled after
-  the owner was told of it, a shell's that still runs is listed but not pushed. Dismissed, it takes them
-  along.
+- A shell's flag behind the agent's often says the same in other words, but may be another wait. When the
+  agent's is settled, replaced or dismissed, one whose shell has ended goes with it. One that still runs
+  is listed as soon as no other covers it, and pushed 2 minutes later if the shell still runs then and
+  the owner was not told of it before.
 - It moves with the session and outlasts a server restart, without a second push. Which flags the owner
   was told of is kept too, so one not pushed yet goes after the restart.
 
@@ -78,7 +79,8 @@ Kept by the server per session id in `fleet.db`, like the automated tag, and lis
 - While the session has other work there are no reminders. Once it is blocked (it said so, nothing
   runs, or only a shell does: for a shell's flag, only shells that wait on the owner) the usual
   reminders start. Their clock and their count (three) are the flag's: they go on when the session
-  works in between, but none is sent then.
+  works in between, but none is sent then. Those missed meanwhile are one, and the next follows an
+  interval after it.
 - A flag is delayed by `min_interval`, a device's limit or a failed send, never lost to one. A session
   with a flag up pushes no "finished", unless it is of a shell that has ended.
 - `PushNotification` calls go out as one push with the call's message, and raise no flag. A plugin

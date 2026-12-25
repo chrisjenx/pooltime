@@ -914,6 +914,10 @@ pub struct NeedsYou {
     /// The owner was told of it, also before this server started, or needs no telling. Not sent.
     #[serde(skip)]
     pub told: bool,
+    /// It came up when the agent's flag before it went, and may say the same in other words: not
+    /// pushed before then, by when that wait is over. Not sent.
+    #[serde(skip)]
+    pub not_before: Option<std::time::Instant>,
 }
 
 /// `POST /fleet/v1/notify`: a session's agent has news for its owner (Claude Code's

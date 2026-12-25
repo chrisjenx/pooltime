@@ -4630,11 +4630,12 @@ mod tests {
                 a_look().await;
             }
             state.settle_flag("s0").unwrap();
+            may_go(&state);
             told(&fake, 1).await;
             a_tick().await;
             assert_eq!(bodies(&fake), [MOCK], "{agent:?}");
         }
-        // The agent's goes first, with the shell's behind it: that is told of with it.
+        // The agent's goes first, with the shell's behind it.
         let fake = fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let state = flag_fleet(d.path(), &fake, false).await;
@@ -4644,9 +4645,30 @@ mod tests {
         state.raise_flag("s0", PLUG, false).unwrap();
         told(&fake, 1).await;
         state.settle_flag("s0").unwrap();
+        may_go(&state);
+        told(&fake, 2).await;
+        // Told of both now: the shell's showing again is no news.
+        state.raise_flag("s0", KEY, false).unwrap();
+        told(&fake, 3).await;
+        state.settle_flag("s0").unwrap();
+        may_go(&state);
         a_tick().await;
-        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone"]);
-        assert!(state.snapshot().sessions[0].info.needs_you.is_some());
+        assert_eq!(
+            bodies(&fake),
+            [
+                "Needs you: Plug in your iPhone",
+                MOCK,
+                "Needs you: Add the API key"
+            ]
+        );
+    }
+
+    /// The time the flag of "s0"'s shell must wait for is over.
+    fn may_go(state: &FleetState) {
+        let mut reg = state.registry();
+        reg.delay_shells("s0", &["b1".into()], Instant::now());
+        drop(reg);
+        state.bump();
     }
 
     /// "s0" in `state`, its shell `b1` waiting for the phone in words of its own.
@@ -4661,37 +4683,59 @@ mod tests {
         report(state, vec![s]);
     }
 
+    /// The agent's flag [`PLUG`] of "s0" was pushed and goes, `b1` running behind it unless it was
+    /// `over`. What was pushed since, but for clears.
+    async fn uncovered(
+        dir: &std::path::Path,
+        fake: &fake::FakeFcm,
+        dismissed: bool,
+        over: bool,
+    ) -> Arc<FleetState> {
+        let state = flag_fleet(dir, fake, false).await;
+        state.raise_flag("s0", PLUG, false).unwrap();
+        told(fake, 1).await;
+        s0_poll(&state, SessionState::Working, over);
+        a_look().await;
+        match dismissed {
+            true => state.dismiss_flag("s0", None).unwrap(),
+            false => state.settle_flag("s0").unwrap(),
+        }
+        let listed = state.snapshot().sessions[0].info.needs_you.is_some();
+        assert_eq!(listed, !over);
+        a_tick().await;
+        state
+    }
+
+    fn pushes(fake: &fake::FakeFcm) -> Vec<String> {
+        let mut sent = bodies(fake);
+        sent.retain(|b| b != "clear");
+        sent
+    }
+
     #[tokio::test]
     async fn one_wait_in_two_wordings_pushes_once() {
+        const FIRST: &str = "Needs you: Plug in your iPhone";
         let case = async |dismissed: bool, over: bool| {
             let fake = fake::fake_fcm().await;
             let d = tempfile::tempdir().unwrap();
-            let state = flag_fleet(d.path(), &fake, false).await;
-            state.raise_flag("s0", PLUG, false).unwrap();
-            told(&fake, 1).await;
-            s0_poll(&state, SessionState::Working, false);
-            a_look().await;
+            let state = uncovered(d.path(), &fake, dismissed, over).await;
             if over {
-                s0_poll(&state, SessionState::Working, true);
-                a_look().await;
+                // Started again, it is still the same wait.
+                s0_poll(&state, SessionState::Working, false);
+                may_go(&state);
+                a_tick().await;
+                assert_eq!(pushes(&fake), [FIRST], "{dismissed}");
+                return;
             }
-            match dismissed {
-                true => state.dismiss_flag("s0", None).unwrap(),
-                false => state.settle_flag("s0").unwrap(),
-            }
+            // The poll sees the phone a moment later.
+            assert_eq!(pushes(&fake), [FIRST], "{dismissed}");
+            s0_poll(&state, SessionState::Working, true);
+            may_go(&state);
             a_tick().await;
-            let listed = state.snapshot().sessions[0].info.needs_you.is_some();
-            assert_eq!(listed, !dismissed && !over);
-            // Started again, it is still the same wait.
-            s0_poll(&state, SessionState::Working, false);
+            assert_eq!(pushes(&fake), [FIRST], "{dismissed}");
+            s0_poll(&state, SessionState::Done, true);
             a_tick().await;
-            let mut sent = bodies(&fake);
-            sent.retain(|b| b != "clear");
-            assert_eq!(
-                sent,
-                ["Needs you: Plug in your iPhone"],
-                "{dismissed} {over}"
-            );
+            assert_eq!(pushes(&fake), [FIRST, "Finished"], "{dismissed}");
         };
         tokio::join!(
             case(false, true),
@@ -4699,6 +4743,24 @@ mod tests {
             case(true, true),
             case(true, false)
         );
+    }
+
+    #[tokio::test]
+    async fn another_wait_behind_a_flag_that_goes_is_pushed_after_a_while() {
+        let case = async |dismissed: bool| {
+            let fake = fake::fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let state = uncovered(d.path(), &fake, dismissed, false).await;
+            assert_eq!(pushes(&fake).len(), 1, "{dismissed}: not yet");
+            may_go(&state);
+            a_tick().await;
+            assert_eq!(
+                pushes(&fake)[1..],
+                ["Needs you: Connect the phone by cable"],
+                "{dismissed}"
+            );
+        };
+        tokio::join!(case(false), case(true));
     }
 
     #[tokio::test]
@@ -5401,7 +5463,15 @@ mod tests {
             10..20 | 25..100 => Doing::Work,
             _ => Doing::Polling,
         };
-        assert_eq!(reminded(7, late), [20, 100]);
+        assert_eq!(reminded(7, late), [20, 100, 115]);
+        // A glimpse of a block, 45 minutes of work, then seven hours of it: what fell due
+        // meanwhile is one, and the rest are spread over the block.
+        let glimpse = |s| match s {
+            0..60 => Doing::Polling,
+            60..2760 => Doing::Work,
+            _ => Doing::Polling,
+        };
+        assert_eq!(reminded(8, glimpse), [46, 61, 76]);
     }
 
     #[test]

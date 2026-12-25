@@ -19,6 +19,10 @@ use crate::fleet::proto::{FlagSource, NeedsYou};
 /// Characters kept of what a session needs.
 const WHAT_MAX: usize = 120;
 
+/// How long the push of a shell's flag waits that came up when the agent's before it went: by then
+/// the shell has ended, if it waited for the same.
+const DELAY: Duration = Duration::from_secs(120);
+
 /// How long what is known of a session no machine lists is kept.
 const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
 
@@ -240,8 +244,8 @@ impl FleetState {
     }
 
     /// The owner dismisses the flag `session_id` shows now: the agent's, or else the shell's,
-    /// which doesn't come back for that shell. With the agent's go the shells' behind it: they
-    /// often say the same in other words, and the owner can't see that there are any. The
+    /// which doesn't come back for that shell. With the agent's goes that of a shell behind it
+    /// that has ended: they often say the same in other words. One that still runs shows next. The
     /// session's machine may be offline. `since`: when the flag it is for began; nothing changes
     /// unless that one shows.
     pub fn dismiss_flag(&self, session_id: &str, since: Option<u64>) -> anyhow::Result<()> {
@@ -258,7 +262,7 @@ impl FleetState {
         };
         let shells = match flag.source {
             FlagSource::Shell => flag.shell_id.into_iter().collect(),
-            _ => self.registry().waiting_shells(session_id),
+            _ => self.registry().waiting_shells(session_id, true),
         };
         for shell in &shells {
             if let Some(store) = store.as_ref() {
@@ -328,13 +332,17 @@ impl FleetState {
             let same = |n: &NeedsYou| (&n.what, n.since) == (&o.what, o.since);
             new.as_ref().is_some_and(same)
         };
-        if !old.as_ref().is_some_and(goes_on) {
-            // Told of the old one, the owner was told of the shells' behind it: they often say
-            // the same in other words.
+        if old.as_ref().is_some_and(|o| !goes_on(o)) {
+            // A shell's flag behind it often says the same in other words. Has its shell ended,
+            // the owner was told of it with this one. One that runs on may wait for something
+            // else: it is told of unless it ends soon too.
             if self.registry().told_of(session_id, AGENTS) {
-                let behind = self.registry().waiting_shells(session_id);
-                self.tell_locked(store, session_id, &behind)?;
+                let over = self.registry().waiting_shells(session_id, true);
+                self.tell_locked(store, session_id, &over)?;
             }
+            let runs = self.registry().waiting_shells(session_id, false);
+            let until = std::time::Instant::now() + DELAY;
+            self.registry().delay_shells(session_id, &runs, until);
             if let Some(store) = store {
                 store.untell(session_id)?;
             }
@@ -382,6 +390,11 @@ mod tests {
 
     /// `m1` reports `s1` (also known as `s1-now`) with `shells` waiting.
     fn report(state: &FleetState, shells: &[&str]) {
+        report_ended(state, shells, &[]);
+    }
+
+    /// [`report`], those of `ended` having ended.
+    fn report_ended(state: &FleetState, shells: &[&str], ended: &[&str]) {
         let r = MachineReport {
             sessions: vec![SessionInfo {
                 session_id: "s1".into(),
@@ -393,6 +406,7 @@ mod tests {
                         shell_id: (*id).into(),
                         what: format!("Look at {id}"),
                         since: 100 + i as u64,
+                        ended: ended.contains(id),
                         ..Default::default()
                     })
                     .collect(),
@@ -489,15 +503,15 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_the_agents_flag_takes_the_shells_behind_it_too() {
+    fn dismissing_acts_on_the_flag_that_shows_and_what_ended_behind_it() {
         let d = tempfile::tempdir().unwrap();
         let st = open(d.path());
-        report(&st, &["b1"]);
+        report_ended(&st, &["b1", "b2"], &["b1"]);
         st.raise_flag("s1", "Add the key", false).unwrap();
         st.dismiss_flag("s1", None).unwrap();
-        assert_eq!(listed(&st), None);
+        assert_eq!(what(&st).as_deref(), Some("Look at b2"), "it still runs");
         report(&st, &["b1", "b2"]);
-        assert_eq!(what(&st).as_deref(), Some("Look at b2"), "a new one");
+        assert_eq!(what(&st).as_deref(), Some("Look at b2"), "b1 is dismissed");
         st.dismiss_flag("s1", None).unwrap();
         assert_eq!(listed(&st), None);
         // The agent's is deleted, not dismissed for good: it may ask again.
@@ -557,26 +571,53 @@ mod tests {
     }
 
     #[test]
-    fn a_told_flag_covers_the_shells_behind_it() {
+    fn what_runs_on_behind_a_flag_that_goes_is_told_of_later() {
         let d = tempfile::tempdir().unwrap();
-        for (tell, next) in [(true, None), (false, None), (true, Some("Add the key"))] {
-            let st = open(d.path());
-            st.raise_flag("s1", "Plug in your iPhone", false).unwrap();
-            if tell {
+        for way in ["settle", "dismiss", "replace"] {
+            for ended in [false, true] {
+                let st = open(d.path());
+                st.raise_flag("s1", "Plug in your iPhone", false).unwrap();
                 st.flag_told("s1", "Plug in your iPhone").unwrap();
+                report_ended(&st, &["b1"], if ended { &["b1"] } else { &[] });
+                let before = Instant::now();
+                match way {
+                    "settle" => st.settle_flag("s1").unwrap(),
+                    "dismiss" => st.dismiss_flag("s1", None).unwrap(),
+                    _ => {
+                        st.raise_flag("s1", "Add the key", false).unwrap();
+                        st.registry().set_needs_you("s1", None);
+                    }
+                }
+                let now = listed(&st);
+                assert_eq!(now.is_some(), !ended, "{way}: at once if it runs");
+                report(&st, &["b1"]);
+                match (listed(&st), ended) {
+                    (Some(f), false) => {
+                        let at = f.not_before.unwrap();
+                        assert!(!f.told && at >= before + DELAY, "{way}");
+                        assert!(at <= Instant::now() + DELAY);
+                    }
+                    // Started again: one wait, which the owner was told of or dismissed.
+                    (f, true) => assert!(f.is_none_or(|f| f.told), "{way}"),
+                    (None, false) => panic!("{way}: lost"),
+                }
+                drop(st);
+                // After a restart it is not lost.
+                let st = open(d.path());
+                report(&st, &["b1"]);
+                st.registry().set_needs_you("s1", None);
+                let f = listed(&st);
+                assert_eq!(f.is_some_and(|f| !f.told), !ended, "{way}");
+                st.forget_flag("s1").unwrap();
             }
-            report(&st, &["b1"]);
-            if let Some(next) = next {
-                st.raise_flag("s1", next, false).unwrap();
-            }
-            st.settle_flag("s1").unwrap();
-            let left = listed(&st).unwrap();
-            assert_eq!((left.what.as_str(), left.told), ("Look at b1", tell));
-            // One that comes later is its own.
-            report(&st, &["b2"]);
-            assert!(!listed(&st).unwrap().told);
-            st.forget_flag("s1").unwrap();
         }
+        // Told of itself before, it stays told.
+        let st = open(d.path());
+        report(&st, &["b1"]);
+        st.flag_told("s1", "Look at b1").unwrap();
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        st.settle_flag("s1").unwrap();
+        assert!(listed(&st).unwrap().told);
     }
 
     #[test]
@@ -682,9 +723,6 @@ mod tests {
         );
         let status = post(&st, &view, "sessions/s1/needs-you", yes).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(listed_offline(&st), None, "the shell's behind it too");
-        report(&st, &["b2"]);
-        offline(&st);
         assert_eq!(
             listed_offline(&st).map(|f| f.source),
             Some(FlagSource::Shell)
@@ -696,7 +734,7 @@ mod tests {
         let status = post(&st, &view, "sessions/gone/needs-you", yes).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // The machine is back, the shell still waiting: it stays dismissed.
-        report(&st, &["b1", "b2"]);
+        report(&st, &["b1"]);
         assert_eq!(listed(&st), None);
     }
 
@@ -709,18 +747,18 @@ mod tests {
             let body = format!(r#"{{"dismiss": true, "since": {since}}}"#);
             post(&st, &view, "sessions/s1/needs-you", &body).await
         };
+        report(&st, &["b1"]);
         st.raise_flag("s1", "Add the key", false).unwrap();
         let agents = listed(&st).unwrap().since;
         let seen = *st.changed.borrow();
         assert_eq!(dismiss(agents - 1).await, StatusCode::OK);
         assert_eq!(what(&st).as_deref(), Some("Add the key"));
         assert_eq!(*st.changed.borrow(), seen, "nothing changed");
-        assert_eq!(dismiss(agents).await, StatusCode::OK);
-        assert_eq!(listed(&st), None);
-        // Two views at once: the second doesn't take a script's that came up since.
-        report(&st, &["b1"]);
-        assert_eq!(dismiss(agents).await, StatusCode::OK);
-        assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+        // Two views at once: the second doesn't take the script's behind it.
+        for _ in 0..2 {
+            assert_eq!(dismiss(agents).await, StatusCode::OK);
+            assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+        }
         assert_eq!(dismiss(100).await, StatusCode::OK);
         assert_eq!(listed(&st), None);
         assert_eq!(dismiss(100).await, StatusCode::OK, "none shows");

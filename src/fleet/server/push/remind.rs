@@ -26,6 +26,10 @@ struct Sent {
     since: Instant,
     /// Reminder thresholds (`since + k × interval`) accounted for.
     count: u32,
+    /// The thresholds after `from.1` count from `from.0`: that one came late, after a pause.
+    from: (Instant, u32),
+    /// The wait was paused, and what fell due meanwhile, if anything, was not sent yet.
+    paused: bool,
     /// Whether one of them reached the device ([`Reminders::reached`]).
     reached: bool,
 }
@@ -54,6 +58,8 @@ pub struct Due {
     since: Instant,
     /// The count once sent.
     count: u32,
+    /// It fell due while the wait was paused: the next is an interval after this moment.
+    late: Option<Instant>,
 }
 
 impl Reminders {
@@ -64,10 +70,11 @@ impl Reminders {
     /// delayed, not lost. When several thresholds have passed since the last one sent (the
     /// interval was shortened, reminders were switched back on, the session came back after its
     /// machine was gone, the reminder was held back) only one reminder is sent and the ones
-    /// missed count as sent: never a burst. A wait with an unknown start ([`Wait::baseline`])
-    /// gets at most one, a paused one none until it goes on. A session that waits anew starts from
-    /// zero; one whose wait was only out of sight (its machine was gone) goes on. A device
-    /// without reminders, or with Needs you off, gets none.
+    /// missed count as sent: never a burst. Those that passed while a flag's wait was paused count
+    /// as one, and the next is an interval after that one was sent. A wait with an unknown start
+    /// ([`Wait::baseline`]) gets at most one, a paused one none until it goes on. A session that
+    /// waits anew starts from zero; one whose wait was only out of sight (its machine was gone)
+    /// goes on. A device without reminders, or with Needs you off, gets none.
     pub fn due(&mut self, now: Instant, waiting: &[Wait], devices: &[PushToken]) -> Vec<Due> {
         let mut out = Vec::new();
         let mut live = HashSet::new();
@@ -92,6 +99,8 @@ impl Reminders {
                 let anew = Sent {
                     since: w.since,
                     count: 0,
+                    from: (w.since, 0),
+                    paused: false,
                     reached: false,
                 };
                 let s = self.sent.entry(key.clone()).or_insert(anew);
@@ -99,18 +108,23 @@ impl Reminders {
                     *s = anew;
                 }
                 let cap = if w.baseline { 1 } else { MAX_REMINDERS };
+                s.paused |= w.paused;
                 if w.paused || s.count >= cap {
                     continue;
                 }
-                let passed = (now.saturating_duration_since(w.since).as_secs()
-                    / every.as_secs().max(1))
-                .min(u64::from(MAX_REMINDERS)) as u32;
-                if passed > s.count {
+                let (from, before) = s.from;
+                let passed = now.saturating_duration_since(from).as_secs() / every.as_secs().max(1);
+                let passed = (u64::from(before) + passed).min(u64::from(MAX_REMINDERS)) as u32;
+                if passed <= s.count {
+                    s.paused = false;
+                } else {
+                    let count = if s.paused { s.count + 1 } else { passed };
                     out.push(Due {
                         token: key.0,
                         session_id: key.1,
                         since: w.since,
-                        count: if w.baseline { cap } else { passed },
+                        count: if w.baseline { cap } else { count },
+                        late: s.paused.then_some(now),
                     });
                 }
             }
@@ -156,6 +170,10 @@ impl Reminders {
             .filter(|s| s.since == due.since)
         {
             s.count = s.count.max(due.count);
+            if let Some(at) = due.late {
+                s.from = (at, s.count);
+                s.paused = false;
+            }
         }
     }
 }
