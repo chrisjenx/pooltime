@@ -1,12 +1,13 @@
 //! Masks the secrets a command or a script holds itself, before the shell check shows it to a
 //! model. [`crate::redact`] knows tokens by their shape; here a value is masked for the name it is
-//! given to, and too much rather than too little: `keyboard=…` goes too.
+//! given to, and too much rather than too little: `keyboard=…` goes too. What follows a value
+//! stays, as it says what the command waits for.
 
 const MARK: &str = "•••";
 
 /// A name with one of these in it, in any case, may be given a secret.
 const NAMES: [&str; 7] = ["key", "pass", "pwd", "token", "secret", "auth", "cred"];
-/// How a name is given a value, the longer first.
+/// How a name is given a value, or compared with one, the longer first.
 const GIVES: [&str; 10] = ["===", "!==", "==", "!=", ":=", "+=", "?=", "=>", "=", ":"];
 
 /// How far a value reaches.
@@ -18,10 +19,58 @@ enum To {
     Item,
     /// The next parameter of a URL.
     Parameter,
-    /// The end of the statement.
+    /// The end of the statement, or of the test it stands in.
     Statement,
     /// The end of the line, or of the quotes it stands in: a header.
     Line,
+}
+
+/// A quote, with the backslashes before it: `\"` is another than `"`, and opens a string in one.
+type Quote = (usize, char);
+
+/// The quote `text` starts with, and its length.
+fn quote_at(text: &str) -> Option<(usize, Quote)> {
+    let n = run(text, |c| c == '\\');
+    let q = text[n..].chars().next().filter(|q| "'\"`".contains(*q))?;
+    // Two backslashes are one, which the quote is not part of.
+    Some((n + 1, (if n % 2 == 0 { 0 } else { n }, q)))
+}
+
+/// The length of what `text` starts with: a character, with the backslashes before it.
+fn step(text: &str) -> usize {
+    let mut chars = text.chars();
+    match (quote_at(text), chars.next()) {
+        (Some((n, _)), _) => n,
+        (None, Some('\\')) => 1 + chars.next().map_or(0, char::len_utf8),
+        (None, c) => c.map_or(0, char::len_utf8),
+    }
+}
+
+/// The quotes that are open on a line, the innermost last.
+#[derive(Clone, Default)]
+struct Quotes(Vec<Quote>);
+
+impl Quotes {
+    fn read(&mut self, text: &str) {
+        let mut at = 0;
+        while at < text.len() {
+            let rest = &text[at..];
+            match quote_at(rest) {
+                Some((_, q)) => self.turn(q),
+                None if rest.starts_with('\n') => self.0.clear(),
+                None => {}
+            }
+            at += step(rest);
+        }
+    }
+
+    /// `q` closes the one it opened, and those left open inside, or opens one.
+    fn turn(&mut self, q: Quote) {
+        match self.0.iter().position(|o| *o == q) {
+            Some(i) => self.0.truncate(i),
+            None => self.0.push(q),
+        }
+    }
 }
 
 /// `text` with every value masked that is given to a name that may hold a secret (`DB_PASS=…`,
@@ -29,12 +78,14 @@ enum To {
 /// `curl -u`, and who signs in in a URL. A plain `$NAME` stays.
 pub(super) fn values(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    // The quotes `at` stands in, on its line.
-    let mut open = None;
+    let mut quotes = Quotes::default();
     let mut at = 0;
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
-        let mut n = c.len_utf8();
+        // In `${KEY-…}` the name ends sooner.
+        let expands = text[..at].ends_with("${");
+        let named = |c: char| name_char(c) && !(expands && "-.".contains(c));
+        let mut n = step(rest);
         if let Some(host) = rest.strip_prefix("://") {
             let host = &host[..run(host, |c| !c.is_whitespace() && !"/'\"`\\".contains(c))];
             out.push_str("://");
@@ -43,22 +94,18 @@ pub(super) fn values(text: &str) -> String {
                 out.push_str(MARK);
                 n += user;
             }
-        } else if name_char(c) {
-            n = run(rest, name_char);
+        } else if named(c) {
+            n = run(rest, named);
             out.push_str(&rest[..n]);
-            if let Some((from, to, quotes)) = value(text, at, at + n, open) {
+            if let Some((from, to)) = value(text, at, at + n, quotes.clone()) {
                 out.push_str(&text[at + n..from]);
                 out.push_str(MARK);
+                quotes.read(&text[at + n..to]);
                 n = to - at;
-                open = quotes;
             }
         } else {
-            match c {
-                '\\' => n += rest[1..].chars().next().map_or(0, char::len_utf8),
-                '\n' => open = None,
-                _ => open = after(open, c),
-            }
             out.push_str(&rest[..n]);
+            quotes.read(&rest[..n]);
         }
         at += n;
     }
@@ -74,177 +121,201 @@ fn run(text: &str, of: impl Fn(char) -> bool) -> usize {
     text.find(|c| !of(c)).unwrap_or(text.len())
 }
 
-/// The quotes that are open after `c`.
-fn after(open: Option<char>, c: char) -> Option<char> {
-    match open {
-        None if "'\"`".contains(c) => Some(c),
-        Some(q) if q == c => None,
-        _ => open,
+/// The length of the blanks `text` starts with, over a line that goes on in the next.
+fn blanks(text: &str) -> usize {
+    let n = run(text, |c| c == ' ' || c == '\t');
+    match text[n..].strip_prefix("\\\n") {
+        Some(more) => n + 2 + blanks(more),
+        None => n,
     }
 }
 
-/// The secret given to the name from `start` to `end`, if there is one: where it starts and ends,
-/// and the quotes open there.
-fn value(
-    text: &str,
-    start: usize,
-    end: usize,
-    mut open: Option<char>,
-) -> Option<(usize, usize, Option<char>)> {
+/// Where the secret given to the name from `start` to `end` starts and ends, if there is one.
+/// `quotes` are those the name stands in.
+fn value(text: &str, start: usize, end: usize, mut quotes: Quotes) -> Option<(usize, usize)> {
     let name = text[start..end].to_lowercase();
     let user = ["--user", "--proxy-user"].contains(&name.as_str())
         || (name.starts_with('-') && !name.starts_with("--") && name.ends_with('u'));
     // `-ume:…`, and `-u"me:…"`.
     let joined = name.starts_with("-u") && text[end..].starts_with(':');
-    if name == "-u" && text[end..].starts_with(['"', '\'']) {
-        return reach(text, end, open, To::Word);
+    if name == "-u" && quote_at(&text[end..]).is_some() {
+        return reach(text, end, quotes, To::Word);
     }
     if !user && !joined && !NAMES.iter().any(|n| name.contains(n)) {
         return None;
     }
+    // `KEYS[0]`
+    let mut at = end;
+    if text[at..].starts_with('[') {
+        at += closed(&text[at..], '[', ']');
+    }
     // `${KEY:-…}`
     if text[..start].ends_with("${") {
-        let from = start - 1;
-        let to = from + closed(&text[from..], '{', '}');
-        let to = to - usize::from(text[from..to].ends_with('}'));
-        return (to > end).then_some((end, to, open));
+        let brace = start - 1 + closed(&text[start - 1..], '{', '}') - 1;
+        return (brace > at).then_some((at, brace));
     }
     // What closes around the name: `['API_KEY']`.
-    let mut at = end;
     let mut quoted = false;
-    while let Some(c) = text[at..]
-        .chars()
-        .next()
-        .filter(|c| "'\"`)]}\\".contains(*c))
-    {
-        let escaped = text[..at].ends_with('\\');
-        quoted |= "'\"`".contains(c);
-        if !escaped {
-            open = after(open, c);
+    loop {
+        if let Some((n, q)) = quote_at(&text[at..]) {
+            quoted = true;
+            quotes.turn(q);
+            at += n;
+        } else if text[at..].starts_with([')', ']', '}']) {
+            at += 1;
+        } else {
+            break;
         }
-        at += 1;
     }
-    let blank = |c: char| c == ' ' || c == '\t';
-    let gap = run(&text[at..], blank);
-    let rest = &text[at + gap..];
-    let next = |at: usize| at + run(&text[at..], char::is_whitespace);
-    let Some(gives) = GIVES.iter().find(|g| rest.starts_with(**g)) else {
-        let comma = quoted && rest.starts_with(',');
-        let from = match comma {
-            true => next(at + gap + 1),
-            false => at + gap,
-        };
-        let option = name.starts_with('-') && (comma || gap > 0);
-        if !option && !comma {
+    let gap = blanks(&text[at..]);
+    at += gap;
+    let Some(gives) = GIVES.iter().find(|g| text[at..].starts_with(**g)) else {
+        let (from, to) = if quoted && text[at..].starts_with(',') {
+            let from = at + 1;
+            (from + run(&text[from..], char::is_whitespace), To::Item)
+        } else if name.starts_with('-') && gap > 0 {
+            (at, To::Word)
+        } else {
             return None;
-        }
-        let (from, to, quotes) = reach(text, from, open, To::Item)?;
+        };
+        let (from, to) = reach(text, from, quotes, to)?;
         let given = text[from..to].trim_start_matches(['"', '\'']);
         let signs_in = !user || given.contains(':');
-        return (signs_in && !given.starts_with('-')).then_some((from, to, quotes));
+        return (signs_in && !given.starts_with('-')).then_some((from, to));
     };
-    let mut from = at + gap + gives.len();
-    let spaced = run(&text[from..], blank);
-    from += spaced;
-    let is_quote = |at: usize| {
-        let word = text[at..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
-        let prefix = text.len() - at - word.len();
-        let escaped = word.starts_with('\\');
-        let q = word.trim_start_matches('\\').chars().next();
-        prefix <= 2 && q.is_some_and(|q| "'\"`".contains(q) && (escaped || open != Some(q)))
+    at += gives.len();
+    let mut from = at + blanks(&text[at..]);
+    let string = |at: usize| {
+        // `f"…"`
+        let prefix = run(&text[at..], |c| c.is_ascii_alphabetic());
+        let quote = quote_at(&text[at + prefix..]);
+        prefix <= 2 && quote.is_some_and(|(_, q)| quotes.0.last() != Some(&q))
     };
     if text[from..].starts_with(['\n', '\r']) {
-        from = Some(next(from)).filter(|n| is_quote(*n))?;
+        from += run(&text[from..], char::is_whitespace);
+        if !string(from) {
+            return None;
+        }
     }
-    let parameter = text[..start].ends_with(['?', '&']);
+    let ends_word = |c: char| c.is_whitespace() || "'\"`".contains(c);
+    let before = text[..start].rsplit(ends_word).next().unwrap_or_default();
     let to = match *gives {
-        _ if joined => To::Word,
-        "=" if parameter => To::Parameter,
-        ":" if is_quote(from) => To::Item,
+        ":" if joined => To::Word,
+        ":" if string(from) => To::Item,
         ":" => To::Line,
+        "=" if before.contains('?') => To::Parameter,
+        "==" | "===" | "!=" | "!==" => To::Word,
         _ if gap > 0 => To::Statement,
         _ => To::Word,
     };
-    reach(text, from, open, to)
+    reach(text, from, quotes, to)
 }
 
-/// Where the value that starts at `from` ends, and the quotes open there. `None` for an empty one
-/// and for a plain `$NAME`.
-fn reach(
-    text: &str,
-    from: usize,
-    mut open: Option<char>,
-    mut to: To,
-) -> Option<(usize, usize, Option<char>)> {
+/// Where the value that starts at `from` starts and ends. `None` for an empty one and for a plain
+/// `$NAME`.
+fn reach(text: &str, from: usize, mut quotes: Quotes, mut to: To) -> Option<(usize, usize)> {
     let mut at = from;
     while let Some(c) = text[at..].chars().next() {
         let rest = &text[at..];
-        let more = rest[c.len_utf8()..].chars().next();
-        if open == Some(c) {
-            // `'X-Key: '$KEY` goes on after the quotes.
-            if more.is_none_or(|m| m.is_whitespace() || ";|&),]}\\".contains(m)) {
-                break;
+        if let Some((n, q)) = quote_at(rest).filter(|_| to != To::Parameter) {
+            if quotes.0.last() == Some(&q) {
+                // `'X-Key: '$KEY` and `"Bearer " + key` go on after the quotes.
+                let more = &rest[n..];
+                let ends = |c: char| c.is_whitespace() || ";|&),]}\\".contains(c);
+                if added(more) == 0 && (more.is_empty() || more.starts_with(ends)) {
+                    break;
+                }
+                quotes.turn(q);
+                if to == To::Line {
+                    to = if added(more) > 0 { To::Item } else { To::Word };
+                }
+                at += n;
+            } else if to == To::Line || (q.0 > 0 && quotes.0.is_empty()) {
+                at += n;
+            } else {
+                at += string(rest);
             }
-            open = None;
-            if to == To::Line {
-                to = To::Word;
-            }
-            at += 1;
             continue;
         }
+        let free = quotes.0.is_empty();
         let ends = match to {
             To::Line => c == '\n',
-            To::Statement => c == '\n' || (open.is_none() && c == ';'),
-            To::Parameter => c.is_whitespace() || "&#'\"`".contains(c),
-            To::Item if at > from && ",)]}".contains(c) => true,
-            To::Item | To::Word => c.is_whitespace() || (open.is_none() && ";|&)".contains(c)),
-        };
-        if ends {
-            break;
-        }
-        at += match c {
-            _ if to == To::Line => c.len_utf8(),
-            // A string in a string: `\"…\"`.
-            '\\' if more.is_some_and(|m| "'\"".contains(m)) && at == from => {
-                let q = &rest[..2];
-                rest[2..].find(q).map_or(rest.len(), |i| i + 4)
+            To::Statement => {
+                // `a || "b"` is a value and another for when it is missing.
+                let or = rest.strip_prefix("||").or(rest.strip_prefix("&&"));
+                let next = or.map(|next| quote_at(next.trim_start()));
+                "\n;".contains(c) || rest.starts_with(" ]") || next.is_some_and(|q| q.is_none())
             }
-            '\\' => 1 + more.map_or(0, char::len_utf8),
-            '\'' | '"' | '`' => closed(rest, c, c),
-            '(' => closed(rest, '(', ')'),
-            '{' => closed(rest, '{', '}'),
-            _ => c.len_utf8(),
+            To::Parameter => c.is_whitespace() || "&#'\"`\\".contains(c),
+            To::Item if at > from && ",)]}".contains(c) => true,
+            To::Item | To::Word => c.is_whitespace() || (free && ";|&)".contains(c)),
+        };
+        at += match c {
+            _ if ends => match added(rest) {
+                n if n > 0 && to != To::Line && to != To::Parameter => n,
+                _ => break,
+            },
+            '(' if to != To::Line => closed(rest, '(', ')'),
+            '{' if to != To::Line => closed(rest, '{', '}'),
+            _ => step(rest),
         };
     }
     let value = text[from..at].trim_end();
+    let value = match to {
+        To::Word => value.trim_end_matches(';'),
+        _ => value,
+    };
     let plain = value.trim_matches('"').strip_prefix('$').is_some_and(|v| {
-        let v = v
-            .strip_prefix('{')
-            .and_then(|v| v.strip_suffix('}'))
-            .unwrap_or(v);
-        !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || c == '_')
+        let inside = v.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
+        let name = inside.unwrap_or(v);
+        !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
     });
-    (!value.is_empty() && !plain).then_some((from, from + value.len(), open))
+    (!value.is_empty() && !plain).then_some((from, from + value.len()))
 }
 
-/// The length of the start of `text`, which begins with `opens`, up to where `closes` closes it;
-/// its first line when nothing does.
-fn closed(text: &str, opens: char, closes: char) -> usize {
-    let mut depth = 0;
-    let mut chars = text.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            chars.next();
-        } else if c == closes && depth > 0 {
-            depth -= 1;
-            if depth == 0 {
-                return i + 1;
-            }
-        } else if c == opens {
-            depth += 1;
+/// The length up to what is added to a value, where `text` after it goes on with a `+`; else 0.
+fn added(text: &str) -> usize {
+    let more = text.trim_start().strip_prefix('+').map(str::trim_start);
+    more.map_or(0, |more| text.len() - more.len())
+}
+
+/// The length of the string `text` starts with; without an end, of its line.
+fn string(text: &str) -> usize {
+    let Some((mut at, open)) = quote_at(text) else {
+        return 0;
+    };
+    while at < text.len() {
+        let rest = &text[at..];
+        at += step(rest);
+        if quote_at(rest).is_some_and(|(_, q)| q == open) {
+            return at;
         }
     }
     run(text, |c| c != '\n')
+}
+
+/// The length of the start of `text`, which begins with `opens`, up to where `closes` closes it;
+/// that of `opens` when nothing does.
+fn closed(text: &str, opens: char, closes: char) -> usize {
+    let mut depth = 0;
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        if quote_at(rest).is_some_and(|(_, q)| q.0 == 0) {
+            at += string(rest);
+            continue;
+        }
+        at += step(rest);
+        if c == opens {
+            depth += 1;
+        } else if c == closes {
+            depth -= 1;
+            if depth == 0 {
+                return at;
+            }
+        }
+    }
+    opens.len_utf8()
 }
 
 #[cfg(test)]
@@ -253,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_secrets_value_is_masked_in_every_form() {
-        for (text, want) in [
+        let cases = [
             // Assigned to a name that says so.
             ("STRIPE_KEY=hunter2x ./w.sh", "STRIPE_KEY=••• ./w.sh"),
             (
@@ -303,7 +374,7 @@ mod tests {
                 r#"-d "{\"token\": \"hunter2x\", \"n\": 1}" url"#,
                 r#"-d "{\"token\": •••, \"n\": 1}" url"#,
             ),
-            ("[ \"$KEY\" = hunter2x ]; ls", "[ \"$KEY\" = •••; ls"),
+            ("[ \"$KEY\" = hunter2x ]; ls", "[ \"$KEY\" = ••• ]; ls"),
             // Options.
             ("x --token hunter2x --port 1", "x --token ••• --port 1"),
             ("x --password=hunter2x -v", "x --password=••• -v"),
@@ -319,7 +390,71 @@ mod tests {
             ("curl -u\"me:hunter2x\" url", "curl -u••• url"),
             ("curl --user me:hunter2x url", "curl --user ••• url"),
             ("curl --user=me:hunter2x url", "curl --user=••• url"),
+            ("x --password hun,ter2x -v", "x --password ••• -v"),
+            ("curl -u me:hun,ter2x url", "curl -u ••• url"),
+            ("x --token hun]ter2x -v", "x --token ••• -v"),
+            ("x --token $PRE,hunter2x -v", "x --token ••• -v"),
+            ("x --password \"$A\",b -v", "x --password ••• -v"),
+            ("x --token \\\n hunter2x -v", "x --token \\\n ••• -v"),
+            ("curl -u \\\n me:hunter2x url", "curl -u \\\n ••• url"),
+            // What follows stays.
+            (
+                "until [ \"$KEY_OK\" = yes ] || ioreg -p IOUSB | grep -q iPhone; do",
+                "until [ \"$KEY_OK\" = ••• ] || ioreg -p IOUSB | grep -q iPhone; do",
+            ),
+            (
+                "bash -c 'until [ \"$KEY\" = yes ] && ./w.sh; do'",
+                "bash -c 'until [ \"$KEY\" = ••• ] && ./w.sh; do'",
+            ),
+            ("test $KEY = yes && ./w.sh", "test $KEY = ••• && ./w.sh"),
+            ("[[ $KEY == yes || -f x ]]", "[[ $KEY == ••• || -f x ]]"),
+            ("if (key === 'hunter2x') wait()", "if (key === •••) wait()"),
+            (
+                "bash -c 'KEY=hunter2x; ./w.sh'",
+                "bash -c 'KEY=•••; ./w.sh'",
+            ),
+            (
+                "const key = env.KEY || 'hunter2x'; wait()",
+                "const key = •••; wait()",
+            ),
+            ("cd x &&KEY='hunter2x' ls", "cd x &&KEY=••• ls"),
+            ("KEYS[0]=hunter2x ls", "KEYS[0]=••• ls"),
+            (
+                "tokens[\"prod\"] = \"hunter2x\"\nls",
+                "tokens[\"prod\"] = •••\nls",
+            ),
+            ("echo ${API_KEY-hunter2x} ls", "echo ${API_KEY•••} ls"),
             // Headers.
+            (
+                "timeout 3000 bash -c 'until curl -s -H \"Authorization: Bearer $TOKEN\" \
+                 https://x/approvals/7 | grep -q approved; do sleep 5; done'",
+                "timeout 3000 bash -c 'until curl -s -H \"Authorization: •••\" \
+                 https://x/approvals/7 | grep -q approved; do sleep 5; done'",
+            ),
+            (
+                "ssh host \"curl -H 'X-Api-Key: hunter2x' url | grep ok\"",
+                "ssh host \"curl -H 'X-Api-Key: •••' url | grep ok\"",
+            ),
+            (
+                r#"ssh host "curl -H \"Authorization: Bearer hunter2x\" url | grep ok""#,
+                r#"ssh host "curl -H \"Authorization: •••\" url | grep ok""#,
+            ),
+            (
+                r#"curl -H "Authorization: Digest username=\"me\", response=\"hunter2x\"" url"#,
+                r#"curl -H "Authorization: •••" url"#,
+            ),
+            (
+                "{'Authorization': 'Bearer ' + 'hunter2x'}",
+                "{'Authorization': •••}",
+            ),
+            (
+                "{'Authorization': 'Basic ' + btoa('me:hunter2x'), 'n': 1}",
+                "{'Authorization': •••, 'n': 1}",
+            ),
+            (
+                "f(\"Authorization: Bearer \" + 'hunter2x', url)",
+                "f(\"Authorization: •••, url)",
+            ),
             (
                 "curl -H \"Authorization: Digest a='hun', b=ter2x\" url",
                 "curl -H \"Authorization: •••\" url",
@@ -352,9 +487,10 @@ mod tests {
                 "curl https://h/x?a=1&key=••• -v",
             ),
             ("PASS=\"hunter2x", "PASS=•••"),
-        ] {
-            assert_eq!(values(text), want, "{text}");
-        }
+        ];
+        let wrong = cases.iter().filter(|(text, want)| values(text) != *want);
+        let wrong: Vec<_> = wrong.map(|(text, want)| (values(text), want)).collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Any text comes through, and none of a secret's.
@@ -365,7 +501,7 @@ mod tests {
             "-u", "--token", "://", "@", "?", "&", ",", "[",
         ];
         let mut seed: u32 = 7;
-        for _ in 0..50_000 {
+        for _ in 0..100_000 {
             let mut text = String::new();
             for _ in 0..12 {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -392,6 +528,7 @@ mod tests {
             "curl https://h.example/a?phase=1&n=2 # don't",
             "echo é•ü \\",
             "KEY=\n./wait.sh",
+            "for k in \"${KEYS[@]}\"; do ./wait.sh $k; done",
         ] {
             assert_eq!(values(text), text);
         }

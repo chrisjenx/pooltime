@@ -726,6 +726,11 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         "secrets/prod.sh",
         "credentials/a.sh",
         "vars/a.sh",
+        // Whatever they begin with.
+        "check-env.sh",
+        "wait_vars.sh",
+        "checker-keys.sh",
+        "wait-for-keys/a.sh",
         "sub/my-keys/deep/a.sh",
     ];
     for name in private {
@@ -734,6 +739,17 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
     put(repo.join("wait"), "#!/bin/sh\nwait");
     put(repo.join("my dir/it's.sh"), "my dir");
     put(repo.join("keyboard.sh"), "keyboard");
+    // Named after what they wait for.
+    let waits = [
+        "wait-for-key.sh",
+        "check_secrets.py",
+        "until-token.sh",
+        "waitForPassword.js",
+        "poll-credentials",
+    ];
+    for name in waits {
+        put(repo.join(name), &format!("#!{name}"));
+    }
     put(repo.join("nul.sh"), "\0\u{1}");
     put(repo.join("tool.bin"), "\0\u{1}");
     put(other.join("o.sh"), "other");
@@ -765,6 +781,12 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         ("ls .\n./wait.sh", "wait.sh"),
         ("bash \\\n./wait.sh", "wait.sh"),
         ("bash wa\\\nit.sh", "wait.sh"),
+        ("if true; then . ./b.sh; fi; ./wait.sh", "wait.sh"),
+        ("(source ./b.sh) && ./wait.sh", "wait.sh"),
+        // Elsewhere a dot is a folder.
+        ("docker build . && ./wait.sh", "wait.sh"),
+        ("pip install . && ./wait.sh", "wait.sh"),
+        ("grep -r x . ./wait.sh", "wait.sh"),
         // Quotes, and the folders a shell fills in.
         ("sh \"my dir/it's.sh\"", "my dir"),
         ("sh my\\ dir/it\\'s.sh", "my dir"),
@@ -794,6 +816,9 @@ fn only_a_plain_file_in_the_sessions_folders_is_a_script() {
         &format!("sh {}", other.join("o.sh").display()),
     ] {
         assert_eq!(read(command), None, "{command}");
+    }
+    for name in waits {
+        assert_eq!(read(&format!("./{name}")), Some(format!("#!{name}")));
     }
     for name in private {
         assert_eq!(read(&format!("cat {name}")), None, "{name}");
@@ -969,7 +994,7 @@ const NEW: [Real; 4] = [
 ];
 
 /// Those with secrets in them, to see that masking changes no answer.
-const MASKED: [Real; 3] = [
+const MASKED: [Real; 4] = [
     (
         "phone, with a key",
         true,
@@ -994,6 +1019,15 @@ const MASKED: [Real; 3] = [
              \x20       time.sleep(5)\n",
         ),
         "The checkout design is up on the design page.",
+    ),
+    (
+        "approval, with a header",
+        true,
+        "timeout 3000 bash -c 'until curl -s -H \"Authorization: Bearer hunter2x\" \
+         https://shop.example.com/approvals/7 | grep -q approved; do sleep 5; done'",
+        "Wait for approval 7",
+        None,
+        "The price change is ready. Approve it on the approvals page and I publish it.",
     ),
     (
         "ci, with a key",

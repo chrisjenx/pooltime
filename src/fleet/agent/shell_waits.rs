@@ -594,6 +594,8 @@ fn words(command: &str, found: &mut Vec<String>) {
     let mut quoted: Vec<&str> = Vec::new();
     // The next word is left out.
     let mut skip = false;
+    // The next word is a command's first.
+    let mut first = true;
     // A line that goes on in the next is one.
     let escaped = |(_, c): (usize, char)| (c != '\n').then_some(c);
     let mut chars = command.char_indices();
@@ -627,7 +629,13 @@ fn words(command: &str, found: &mut Vec<String>) {
             }
             Some((_, c)) if !c.is_whitespace() && !"`;|&()<>=,{}".contains(c) => word.push(c),
             end => {
-                let sources = word == "source" || word == ".";
+                let sources = first && (word == "source" || word == ".");
+                let blank = end.is_some_and(|(_, c)| c == ' ' || c == '\t');
+                first = match word.as_str() {
+                    "" => first,
+                    "if" | "while" | "until" | "then" | "else" | "do" | "!" => true,
+                    _ => false,
+                };
                 if !word.is_empty() {
                     let (word, quoted) = (std::mem::take(&mut word), std::mem::take(&mut quoted));
                     if !std::mem::take(&mut skip) {
@@ -641,11 +649,12 @@ fn words(command: &str, found: &mut Vec<String>) {
                 }
                 match end {
                     Some((_, '>')) => skip = true,
-                    Some((_, ' ' | '\t')) if sources => skip = true,
-                    Some((_, ';' | '|' | '\n')) => skip = false,
+                    Some(_) if blank => skip |= sources,
+                    Some((_, ';' | '|' | '&' | '(' | '{' | '`' | '\n')) => first = true,
                     Some(_) => {}
                     None => return,
                 }
+                skip &= !matches!(end, Some((_, ';' | '|' | '\n')));
             }
         }
     }
@@ -657,7 +666,7 @@ const SCRIPTS: [&str; 20] = [
     "rb", "pl", "php", "lua", "kts", "groovy", "swift",
 ];
 /// A file or folder with one of these in its name may hold a key, script or not.
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 9] = [
     "secret",
     "credential",
     "token",
@@ -667,25 +676,40 @@ const KEYS: [&str; 10] = [
     "api-key",
     "apikey",
     "private-key",
-    ".env",
 ];
-/// Or with one of these as a part of it, between `-`, `_` and `.`.
-const KEY_PARTS: [&str; 5] = ["env", "envs", "vars", "key", "keys"];
+/// Or a script named after waiting for one (`wait-for-key.sh`).
+const WAITS: [&str; 6] = ["wait", "await", "check", "poll", "watch", "until"];
 
 fn may_hold_keys(name: &str) -> bool {
-    let name = name.to_lowercase();
-    KEYS.iter().any(|k| name.contains(k))
-        || name.split(['-', '_', '.']).any(|p| KEY_PARTS.contains(&p))
+    let lower = name.to_lowercase();
+    let has = |part: &str| lower.split(['-', '_', '.']).any(|p| p == part);
+    KEYS.iter().any(|k| lower.contains(k)) || has("key") || has("keys")
+}
+
+fn may_hold_settings(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let mut parts = lower.split(['-', '_', '.']);
+    lower.contains(".env") || parts.any(|p| ["env", "envs", "vars"].contains(&p))
+}
+
+/// Whether the first part of `name` is one of [`WAITS`] (`wait-…`, `waitFor…`).
+fn named_after_a_wait(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    WAITS.iter().any(|w| {
+        let rest = lower.starts_with(w).then(|| name.get(w.len()..)).flatten();
+        rest.is_some_and(|r| !r.starts_with(|c: char| c.is_lowercase()))
+    })
 }
 
 /// The start of `file` (its links resolved): a script in one of `roots`, not hidden there (but
-/// for `.scratch`), and neither it nor a folder there named after keys. Any other file may be
-/// data, and hold them.
+/// for `.scratch`), and neither it nor a folder there named after keys or settings. Any other
+/// file may be data, and hold them.
 fn readable(file: &Path, roots: &[PathBuf]) -> Option<String> {
     let shown = |rel: &Path| {
         let hidden = |n: &str| n.starts_with('.') && n != ".scratch";
+        let waits = |n: &str| rel.file_name() == Some(n.as_ref()) && named_after_a_wait(n);
         let mut names = rel.iter().map(|n| n.to_string_lossy());
-        !names.any(|n| hidden(&n) || may_hold_keys(&n))
+        !names.any(|n| hidden(&n) || may_hold_settings(&n) || (may_hold_keys(&n) && !waits(&n)))
     };
     let name = file.file_name()?.to_string_lossy().to_lowercase();
     let known = match name.rsplit_once('.') {
