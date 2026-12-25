@@ -45,7 +45,8 @@ pub fn needs_owner(s: &FleetSession) -> bool {
 }
 
 /// Whether the session has nothing else to do until its owner does what its flag says. A shell's
-/// flag says so itself; with the agent's, the session may also just have come to rest.
+/// flag says so itself, and so does the agent's while all that runs is one shell; with that, the
+/// session may also just have come to rest.
 pub fn flag_blocks(s: &SessionInfo) -> bool {
     let Some(flag) = &s.needs_you else {
         return false;

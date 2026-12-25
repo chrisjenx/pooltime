@@ -92,7 +92,7 @@ impl Rig {
                         started_at: *started_at,
                     })
                     .collect(),
-                only_work: shells.len() == 1,
+                only_shells: !shells.is_empty(),
             },
             ..SessionInfo::default()
         }
@@ -150,7 +150,7 @@ async fn a_shell_is_checked_once_after_ten_minutes() {
     assert_eq!(r.look(&shell, T0 + 600 * MIN), [wait("b1", T0)]);
     assert!(!r.checker.busy());
     assert_eq!(r.checks(), 1);
-    // With other work beside it, the session isn't blocked.
+    // With another shell beside it, the session isn't blocked: that may be a build.
     let two = [shell[0], ("b2", "make", T0 + 600 * MIN)];
     assert!(!r.look(&two, T0 + 601 * MIN)[0].only_work);
 }
@@ -271,6 +271,45 @@ async fn an_ended_shell_is_forgotten() {
     assert!(r.kept().contains("b1"));
     assert_eq!(r.look(&[], T0 + 14 * MIN + 1), []);
     assert!(!r.kept().contains("b1"), "{}", r.kept());
+}
+
+/// Two that both wait on the owner are no work for each other.
+#[tokio::test]
+async fn shells_that_all_wait_on_the_owner_leave_no_other_work() {
+    let r = Rig::new();
+    let two = [("b1", "./one.sh", T0), ("b2", "./two.sh", T0 + 1)];
+    r.look(&two, T0 + 20 * MIN);
+    r.done().await;
+    // Nobody knows yet what the other does.
+    let known = r.look(&two, T0 + 20 * MIN);
+    assert!(known.len() == 1 && !known[0].only_work);
+    r.done().await;
+    let known = r.look(&two, T0 + 20 * MIN);
+    assert!(known.len() == 2 && known.iter().all(|w| w.only_work));
+    // One that doesn't is.
+    r.answer(false, true, "");
+    let three = [two[0], two[1], ("b3", "make", T0 + 2)];
+    r.look(&three, T0 + 20 * MIN);
+    r.done().await;
+    assert!(r.look(&three, T0 + 20 * MIN).iter().all(|w| !w.only_work));
+    // Nor is one that has ended any.
+    assert!(r.look(&two[..1], T0 + 21 * MIN)[0].only_work);
+}
+
+/// Whatever it does: the server goes by it for the agent's own flag.
+#[tokio::test]
+async fn a_session_with_one_shell_and_nothing_else_says_so() {
+    let r = Rig::new();
+    let shells = [("b1", "make", T0), ("b2", "./wait.sh", T0)];
+    for n in 0..3 {
+        let mut all = [r.session(SID, &shells[..n])];
+        r.checker.look(&r.set, &mut all, true, T0);
+        assert_eq!(all[0].only_shell, n == 1, "{n}");
+    }
+    let mut all = [r.session(SID, &shells[..1])];
+    all[0].background.only_shells = false;
+    r.checker.look(&r.set, &mut all, true, T0);
+    assert!(!all[0].only_shell);
 }
 
 /// The yes that comes too late is of a wait that is over, unless its command runs again.
@@ -588,7 +627,7 @@ fn an_ended_shell_is_gone_on_from_once() {
         });
         let background = Background {
             shells: shells.collect(),
-            only_work: false,
+            only_shells: false,
         };
         let again = state.follow(SID, &background, at);
         let pairs = again.into_iter().map(|(new, old)| (new.id, old.id));
@@ -614,7 +653,7 @@ fn a_wait_that_goes_on_was_seen_when_its_newest_shell_was() {
         }];
         let background = Background {
             shells,
-            only_work: false,
+            only_shells: false,
         };
         state.follow(SID, &background, at);
     };

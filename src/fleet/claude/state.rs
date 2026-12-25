@@ -79,8 +79,8 @@ pub struct Shell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Background {
     pub shells: Vec<Shell>,
-    /// No turn runs, and nothing is pending but one shell and wake-ups.
-    pub only_work: bool,
+    /// No turn runs, and nothing is pending but these shells (one at least) and wake-ups.
+    pub only_shells: bool,
 }
 
 /// The running shells of `fan`, and whether anything else in it runs. Its to-dos are plans, not
@@ -208,11 +208,11 @@ impl JobState {
             f.queued > 0
                 || f.monitors > 0
                 // `tasks` counts the wake-ups too.
-                || (f.tasks > 1 && !wakes)
+                || (f.tasks as usize > self.shells.len().max(1) && !wakes)
                 || f.kinds.iter().any(|k| !is_wake_kind(k) && !is_shell(k))
         });
         Background {
-            only_work: self.shells.len() == 1 && !turn && !pending && !self.others_run,
+            only_shells: !self.shells.is_empty() && !turn && !pending && !self.others_run,
             shells: self.shells.clone(),
         }
     }
@@ -373,11 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_is_the_only_work_when_no_turn_runs_and_nothing_else_is_pending() {
+    fn only_shells_run_when_no_turn_does_and_nothing_else_is_pending() {
         const SHELL: &str = r#"{"id":"b1","kind":"shell","label":"x","startedAt":1}"#;
         let only = |status, tempo: &str, fan: &str, in_flight: &str| {
             let text = format!(r#"{{"tempo":"{tempo}","fan":[{fan}],"inFlight":{in_flight}}}"#);
-            parse(&text).unwrap().background(status).only_work
+            parse(&text).unwrap().background(status).only_shells
         };
         use SessionStatus::{Busy, Idle};
         let one = r#"{"tasks":1,"queued":0,"kinds":["local_bash"],"drainableMonitors":0}"#;
@@ -396,7 +396,9 @@ mod tests {
         assert!(!only(Idle, "active", SHELL, one));
         assert!(!only(Idle, "idle", "", one));
         let two = format!("{SHELL},{}", SHELL.replace("b1", "b2"));
-        assert!(!only(Idle, "idle", &two, one));
+        let both = r#"{"tasks":2,"kinds":["local_bash"]}"#;
+        assert!(only(Idle, "idle", &two, both));
+        assert!(!only(Idle, "idle", &two, &both.replace('2', "3")));
         let agent = format!(r#"{SHELL},{{"id":"a","kind":"agent","label":"x","startedAt":1}}"#);
         assert!(!only(Idle, "idle", &agent, one));
         for other in [

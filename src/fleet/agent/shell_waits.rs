@@ -153,8 +153,8 @@ impl Checker {
         self.0.state().automated = Some(ids.into_iter().collect());
     }
 
-    /// Fill in the `shell_waits` of the listed `sessions` with what is known, and start the next
-    /// check that is due. It waits for nothing. `complete`: the listing holds every session.
+    /// Fill in the `shell_waits` and `only_shell` of the listed `sessions` with what is known, and
+    /// start the next check that is due. It waits for nothing. `complete`: the listing holds every session.
     pub fn look(
         &self,
         profiles: &ProfileSet,
@@ -167,8 +167,9 @@ impl Checker {
         for s in sessions.iter_mut() {
             let background = std::mem::take(&mut s.background);
             let again = state.follow(&s.session_id, &background, now_ms);
+            s.only_shell = background.only_shells && background.shells.len() == 1;
             s.shell_waits = match s.status {
-                Some(_) => state.known(&s.session_id, background.only_work),
+                Some(_) => state.known(&s.session_id, background.only_shells),
                 None => Vec::new(),
             };
             if let Some((_, place)) = place(profiles, s).filter(|_| !again.is_empty()) {
@@ -356,11 +357,15 @@ impl State {
 
     /// The waits of `session` on its owner. One whose shell has just ended, perhaps while it was
     /// asked about, is still among them and says so: started again, it is the same wait.
-    fn known(&self, session: &str, only_work: bool) -> Vec<ShellWait> {
+    /// `only_shells`: nothing but its shells runs. Those that wait on the owner too are no other
+    /// work.
+    fn known(&self, session: &str, only_shells: bool) -> Vec<ShellWait> {
         if self.automated.as_ref().is_some_and(|a| a.contains(session)) {
             return Vec::new();
         }
         let own = self.waits.iter().filter(|w| w.session == session);
+        let works = |w: &Wait| w.ended.is_none() && !matches!(w.verdict, Some(Verdict::Owner(_)));
+        let only_work = only_shells && !own.clone().any(works);
         own.filter_map(|w| match &w.verdict {
             Some(Verdict::Owner(what)) => Some(ShellWait {
                 shell_id: w.id.clone(),

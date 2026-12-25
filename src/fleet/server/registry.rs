@@ -552,12 +552,20 @@ impl Registry {
     }
 
     /// Make a reported session the one views see: with the server's tag and flag, and without
-    /// the shell waits the flag is made of.
+    /// what the flag is made of.
     fn mark(&self, info: &mut SessionInfo) {
         let id = &info.session_id;
         let waits = std::mem::take(&mut info.shell_waits);
         info.automated = self.automated(id).cloned();
         info.needs_you = self.flag(id, &waits);
+        // The agent's flag blocks the session too once all that runs is a shell that waits on the
+        // owner, or any one shell: nobody may have looked yet what that does.
+        let only = |w: &ShellWait| w.only_work && !w.ended;
+        let alone = std::mem::take(&mut info.only_shell) || waits.iter().any(only);
+        let agents = info.needs_you.as_mut().filter(|f| f.shell_id.is_none());
+        if let Some(f) = agents {
+            f.blocked |= alone;
+        }
     }
 
     /// The flag `session_id` shows with these shell waits: its agent's, or else the oldest wait
@@ -2276,6 +2284,44 @@ mod tests {
         assert_eq!(flag(&r, t0), Some(own));
         r.set_needs_you("s1", None);
         assert_eq!(flag(&r, t0).unwrap().source, FlagSource::Shell);
+    }
+
+    #[test]
+    fn the_agents_flag_blocks_once_only_a_shell_runs() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let own = NeedsYou {
+            what: "Add the key".into(),
+            source: FlagSource::Agent,
+            ..Default::default()
+        };
+        r.set_needs_you("s1", Some(own.clone()));
+        let alone = ShellWait {
+            only_work: true,
+            ..wait("b1", 10)
+        };
+        for (only_shell, waits, blocks) in [
+            (false, vec![], false),
+            (false, vec![wait("b1", 10)], false),
+            (false, vec![wait("b0", 5), alone.clone()], true),
+            // It is no wait on the owner, or nobody knows yet.
+            (true, vec![], true),
+        ] {
+            let mut rep = waiting(waits);
+            rep.sessions[0].only_shell = only_shell;
+            r.report("a", rep, t0);
+            let f = flag(&r, t0).unwrap();
+            assert_eq!((f.source, f.blocked), (FlagSource::Agent, blocks));
+            assert!(!r.snapshot_json(t0).contains("only_shell"));
+        }
+        // The owner dismissed the shell's: it is still all that runs.
+        r.dismiss_shell("s1", "b1");
+        r.report("a", waiting(vec![alone]), t0);
+        assert!(flag(&r, t0).unwrap().blocked);
+        // Without a flag it says nothing.
+        r.set_needs_you("s1", None);
+        assert_eq!(flag(&r, t0), None);
+        assert!(!r.needs_you("s1").is_some_and(|f| f.blocked), "not kept");
     }
 
     fn over(w: ShellWait) -> ShellWait {

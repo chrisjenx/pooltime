@@ -310,6 +310,7 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         automated: None,
         needs_you: None,
         shell_waits: Vec::new(),
+        only_shell: false,
         session_id,
         other_ids: Vec::new(),
         pinned: pin_order.is_some(),

@@ -784,6 +784,10 @@ pub struct SessionInfo {
     /// server to make [`SessionInfo::needs_you`] of; not sent on to views.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shell_waits: Vec<ShellWait>,
+    /// No turn runs, and nothing is pending but one background shell, whatever that does: a flag
+    /// of the session's agent blocks it then. As with `shell_waits`, not sent on to views.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub only_shell: bool,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -865,6 +869,7 @@ impl Default for SessionInfo {
             automated: None,
             needs_you: None,
             shell_waits: Vec::new(),
+            only_shell: false,
             pid: None,
             background: Default::default(),
             extra: serde_json::Map::new(),
@@ -962,7 +967,8 @@ pub struct ShellWait {
     pub what: String,
     /// Unix milliseconds that shell started.
     pub since: u64,
-    /// The session has no running turn and no other pending work than this shell.
+    /// The session has no running turn and no other pending work than this shell, and others that
+    /// wait on its owner too.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_work: bool,
     /// The shell has ended. It is still told of for a while: started again, it is the same wait.
