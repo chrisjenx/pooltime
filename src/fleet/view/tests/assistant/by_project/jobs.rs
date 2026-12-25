@@ -975,6 +975,51 @@ fn a_cut_list_keeps_what_is_beside_its_last_step() {
     assert!(least < 4, "it was cut");
 }
 
+/// Among other decisions a cut list goes on with a page, too.
+#[test]
+fn a_cut_list_goes_on_among_other_decisions() {
+    let mut v = from_issue(
+        &format!(
+            "Don't do any of this before May. Each step is a setting to change in the console:\n\n{}\n\n\
+             Tell nobody.",
+            (1..=6)
+                .map(|n| format!("{n}. Set box {n} to on."))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        &(1..=6)
+            .map(|n| format!("Set box {n} to on."))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        &[],
+    );
+    for s in v["brief"]["todo"].as_array_mut().unwrap() {
+        s["open"] = json!(true);
+    }
+    let mut all = samples("needs_you", &[4, 3, 14]);
+    all.insert(1, v);
+    let mut a = page_of(all);
+    sized(&mut a, 80, 24);
+    for _ in 0..20 {
+        if a.assistant.card_id() != Some(15) {
+            later(&mut a, KeyCode::Down);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let id = a.assistant.card_id();
+    for _ in 0..6 {
+        let text = screen(&a, 80, 24);
+        seen.extend((1..=6).filter(|n| text.contains(&format!("▸ Set box {n} "))));
+        if seen.len() < 6 {
+            later(&mut a, KeyCode::PageDown);
+            assert_eq!(a.assistant.card_id(), id, "{text}\n{}", screen(&a, 80, 24));
+        }
+    }
+    assert_eq!(seen.len(), 6, "{}", screen(&a, 80, 24));
+}
+
 /// The head of a table gives way only where it names its columns and no more.
 #[test]
 fn a_head_that_says_not_to_stays() {
