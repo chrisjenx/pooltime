@@ -1089,6 +1089,26 @@ impl FleetState {
         {
             self.delivering(session_id, text).await;
         }
+        if let Command::Answer {
+            session_id,
+            answers,
+            ..
+        } = &command
+        {
+            // As the session reads them, and each by itself.
+            let one = |a: &crate::fleet::dialog::DialogAnswer| {
+                let own = [a.words(), a.note()].into_iter().flatten();
+                let picked = a.picked.iter().map(String::as_str);
+                own.chain(picked).collect::<Vec<_>>().join("\n")
+            };
+            let each: Vec<String> = answers.iter().map(one).collect();
+            let all = format!(
+                "{}\n{}",
+                crate::fleet::dialog::as_text(&[], answers),
+                each.join("\n")
+            );
+            self.delivering(session_id, &all).await;
+        }
         let (id, rx) = self
             .registry()
             .enqueue(machine, command, Instant::now())

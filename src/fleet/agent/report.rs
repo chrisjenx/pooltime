@@ -163,6 +163,14 @@ pub fn add_moves(
     }
 }
 
+/// The dialogs part of a report: whether each question of one can be answered (`listening`: Claude
+/// Code's hooks reach this agent).
+pub fn add_dialogs(report: &mut MachineReport, listening: bool) {
+    if listening {
+        report.capabilities.push(capability::DIALOG_ANSWERS.into());
+    }
+}
+
 /// The profiles part of a report: each profile (the default first), and the machine-level
 /// attach command older views use, which is the default profile's.
 pub fn add_profiles(

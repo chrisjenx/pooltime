@@ -25,6 +25,10 @@ pub enum AgentCmd {
         #[arg(long)]
         force: bool,
     },
+    /// What Claude Code runs beside a question dialog (the pooltime plugin's hook), so that a view
+    /// can answer it question by question. Not for you to run.
+    #[command(hide = true)]
+    DialogHook,
     /// Run the agent in the foreground: report this machine and run the server's commands.
     Run,
     /// Share Claude Code's own files (settings, CLAUDE.md, skills, rules, hooks, project memory,
@@ -1943,6 +1947,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
     }
     let dir = paths.fleet_dir();
     match cmd {
+        AgentCmd::DialogHook => Ok(crate::cli::dialog_hook::run(&paths.home)),
         AgentCmd::Join {
             code,
             code_file,

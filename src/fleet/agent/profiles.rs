@@ -67,6 +67,8 @@ pub struct ProfileSet {
     aliases: Mutex<HashMap<String, (String, Instant)>>,
     /// Pids never listed (the peer stand-ins), see [`ProfileSet::hide_pids`].
     hidden: HiddenPids,
+    /// The hooks that wait beside their sessions' question dialogs.
+    dialogs: Arc<super::dialogs::Dialogs>,
 }
 
 /// Where [`ProfileSet::list`] gets the pids it leaves out.
@@ -155,7 +157,12 @@ impl ProfileSet {
             last_good: Mutex::default(),
             aliases: Mutex::default(),
             hidden: HiddenPids::default(),
+            dialogs: Arc::default(),
         })
+    }
+
+    pub fn dialogs(&self) -> &Arc<super::dialogs::Dialogs> {
+        &self.dialogs
     }
 
     /// Leave rows whose process is one of `source()`'s pids out of every listing from now on

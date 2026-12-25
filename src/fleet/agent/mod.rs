@@ -7,6 +7,7 @@ pub mod clone;
 pub mod colors;
 pub mod config;
 pub mod credentials;
+pub mod dialogs;
 pub mod doctor;
 pub mod files;
 pub mod grounds;

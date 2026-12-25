@@ -3551,6 +3551,8 @@ impl Recorder<'_> {
             place: Some(self.place.clone()),
             asked: self.asked.clone(),
             queued: false,
+            answers: Vec::new(),
+            hook: false,
         };
         let text = (!store_text).then(|| ItemText {
             name: item.name.clone(),
@@ -9753,6 +9755,8 @@ mod tests {
             place: None,
             asked: None,
             queued: false,
+            answers: Vec::new(),
+            hook: false,
         }
     }
 

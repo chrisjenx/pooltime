@@ -135,6 +135,10 @@ pub mod capability {
     pub const RESPAWN: &str = "respawn";
     /// Removes a session only while it is finished ([`super::Command::RemoveFinished`]).
     pub const REMOVE_FINISHED: &str = "remove_finished";
+    /// Takes an answer to each question of a dialog ([`super::Command::Answer`]) where Claude
+    /// Code's hook waits beside it ([`super::SessionInfo::dialog_hook`]); listed while the agent
+    /// listens for the hooks.
+    pub const DIALOG_ANSWERS: &str = "dialog_answers";
     /// Runs an SSH server for shells another fleet machine or the admin view opens through the
     /// fleet server ([`super::Command::OpenShell`], `pooltime ssh`); listed unless the owner set
     /// `[shell] enabled = false`. A machine asking for a shell must list it too.
@@ -776,6 +780,10 @@ pub struct SessionInfo {
     /// owner). The server's to say: what an agent reports here is ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automated: Option<Automated>,
+    /// The dialog (the id of its call) that a hook waits beside, to answer it question by
+    /// question ([`Command::Answer`]). `None`: no hook waits, or an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog_hook: Option<String>,
     /// The session's Claude Code process, when running: the agent matches listeners against
     /// it. Not sent.
     #[serde(skip)]
@@ -852,6 +860,7 @@ impl Default for SessionInfo {
             model_info: None,
             claude: None,
             automated: None,
+            dialog_hook: None,
             pid: None,
             extra: serde_json::Map::new(),
         }
@@ -1224,6 +1233,9 @@ pub mod server_capability {
     pub const ASSISTANT_LOOKS: &str = "assistant_looks";
     /// Takes `images` with an answer (`POST /fleet/v1/assistant/items/{id}/answer`).
     pub const ASSISTANT_IMAGES: &str = "assistant_images";
+    /// Takes `answers` (one per question of a dialog) for an answer's `text`, says how they went
+    /// (`sent_as`), and on an item whether a hook waits for them (`hook`).
+    pub const ASSISTANT_ANSWERS: &str = "assistant_answers";
     /// Pages a transcript from a given time (`GET …/transcript_page?at=`), on machines with
     /// [`super::capability::TRANSCRIPT_AT`].
     pub const TRANSCRIPT_AT: &str = "transcript_at";
@@ -3320,6 +3332,16 @@ pub fn valid_move_id(s: &str) -> bool {
 /// sent.
 pub const MOVED_ON: &str = "the session has moved on: that dialog is not the one open there";
 
+/// An agent's refusals of a [`Command::Answer`]; nothing went to the session but for
+/// [`ANSWER_UNSURE`]. No hook waits for the dialog, which is open: it takes one text.
+pub const NO_HOOK: &str = "no hook waits for that dialog";
+/// The dialog was answered (or cancelled) in the session, or by an earlier answer.
+pub const ANSWERED_FIRST: &str = "that dialog was answered already";
+/// How the error begins for answers that don't fit the dialog; what is wrong follows.
+pub const BAD_ANSWER: &str = "the answer does not fit the dialog";
+/// The hook took it, and the session did not go on in time: it may have the answer.
+pub const ANSWER_UNSURE: &str = "the session did not confirm the answer";
+
 /// A command for one agent. Unknown kinds decode to `Unsupported` so an older agent can answer
 /// with an error instead of failing to parse.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3397,6 +3419,18 @@ pub enum Command {
         /// open right before it sends. `None`, or an older agent: sent whatever is open.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dialog: Option<String>,
+    },
+    /// Answer the open question dialog `dialog` (the id of its call) question by question,
+    /// through the hook that waits beside it. Refused with [`MOVED_ON`], [`ANSWERED_FIRST`],
+    /// [`NO_HOOK`] or [`BAD_ANSWER`]. Only sent to agents listing
+    /// [`capability::DIALOG_ANSWERS`].
+    Answer {
+        session_id: String,
+        dialog: String,
+        answers: Vec<super::dialog::DialogAnswer>,
+        /// Named by `[Image #id]` in an answer's words or note.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<PastedImage>,
     },
     /// Change the model and/or effort the session runs on (`None` keeps; `default` goes back
     /// to the profile's): its restart flags, applied by restarting it (now, or when its turn
@@ -3746,6 +3780,7 @@ impl Command {
             Command::Rename { .. } => Some(capability::RENAME),
             Command::SetOrder { .. } => Some(capability::ORDER),
             Command::Reply { .. } => Some(capability::REPLY),
+            Command::Answer { .. } => Some(capability::DIALOG_ANSWERS),
             Command::SetModel { .. } => Some(capability::SESSION_MODEL),
             Command::Respawn { .. } => Some(capability::RESPAWN),
             Command::MovePin { .. } => Some(capability::PIN),

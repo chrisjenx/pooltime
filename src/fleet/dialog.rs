@@ -1,0 +1,399 @@
+//! An answer to a session's question dialog (Claude Code's `AskUserQuestion`), question by
+//! question: what a view sends ([`DialogAnswer`]), checked against the dialog, as the text it is
+//! sent as where nothing takes it by question, and as what Claude Code's `PermissionRequest` hook
+//! prints to answer the dialog ([`output`]).
+//!
+//! Claude Code loses the question when an answer has the wrong type, so everything is checked
+//! before it is printed.
+
+use pooltime_plugin::Question;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+/// The tool whose dialog this is, and the hook that answers it beside the open dialog.
+pub const TOOL: &str = "AskUserQuestion";
+pub const EVENT: &str = "PermissionRequest";
+
+/// The answer to one question of a dialog. A question that is skipped has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogAnswer {
+    /// The question, as the item or the peek shows it.
+    pub question: String,
+    /// The labels picked, as shown: one, unless the question takes several.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picked: Vec<String>,
+    /// The owner's own words, in place of a pick or (where it takes several) beside them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+    /// A note that goes with the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn said(text: &Option<String>) -> Option<&str> {
+    text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+}
+
+impl DialogAnswer {
+    pub fn words(&self) -> Option<&str> {
+        said(&self.words)
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        said(&self.note)
+    }
+
+    /// The labels and the words, as the dialog itself puts them together. With several to pick,
+    /// words that hold a comma are quoted, as they would read as two.
+    fn value(&self, labels: &[&str], several: bool) -> String {
+        let mut all: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
+        if let Some(w) = self.words() {
+            all.push(match several && w.contains(',') {
+                true => format!("\"{w}\""),
+                false => w.to_owned(),
+            });
+        }
+        all.join(", ")
+    }
+}
+
+/// Whether each question can be told from the others, which its answer goes by.
+pub fn distinct(questions: &[Question]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !questions.is_empty()
+        && (questions.iter()).all(|q| !q.question.trim().is_empty() && seen.insert(&q.question))
+}
+
+/// Which question each of `answers` is for and which options it picks, by their places. Says what
+/// is wrong with the first that doesn't fit the dialog.
+pub fn places(
+    questions: &[Question],
+    answers: &[DialogAnswer],
+) -> Result<Vec<(usize, Vec<usize>)>, String> {
+    if answers.is_empty() {
+        return Err("no question is answered".into());
+    }
+    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+    for a in answers {
+        let mut at = (questions.iter().enumerate()).filter(|(_, q)| q.question == a.question);
+        let (Some((i, q)), None) = (at.next(), at.next()) else {
+            return Err("an answer names no question of that dialog".into());
+        };
+        if out.iter().any(|(seen, _)| *seen == i) {
+            return Err("a question has two answers".into());
+        }
+        let mut picks = Vec::new();
+        for label in &a.picked {
+            let Some(o) = q.options.iter().position(|o| o.label == *label) else {
+                return Err("a picked label is not one of its question's".into());
+            };
+            if picks.contains(&o) {
+                return Err("an option is picked twice".into());
+            }
+            picks.push(o);
+        }
+        match picks.len() + usize::from(a.words().is_some()) {
+            0 => {
+                return Err("an answer needs a pick or words; leave out a skipped question".into())
+            }
+            1 => {}
+            _ if q.multi_select => {}
+            _ => return Err("that question takes one answer".into()),
+        }
+        out.push((i, picks));
+    }
+    Ok(out)
+}
+
+/// Checked answers, by the question's own text: what the hook is handed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Given {
+    pub answers: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub notes: Map<String, Value>,
+}
+
+/// `answers`, checked against the dialog with these `raw` questions (the tool's input), which a
+/// view was shown as `shown`: that is redacted, and only `raw`'s own words name a question.
+pub fn given(raw: &Value, shown: &[Question], answers: &[DialogAnswer]) -> Result<Given, String> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let unread = || "that dialog can't be read".to_owned();
+    let mut out = Given::default();
+    for ((i, picks), a) in places(shown, answers)?.into_iter().zip(answers) {
+        let q = raw.get(i).ok_or_else(unread)?;
+        let name = text(q, "question").ok_or_else(unread)?;
+        let label = |o: &usize| text(q.get("options")?.get(*o)?, "label");
+        let labels: Option<Vec<String>> = picks.iter().map(label).collect();
+        let labels = labels.ok_or_else(unread)?;
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let value = a.value(&labels, shown[i].multi_select);
+        if let Some(note) = a.note() {
+            out.notes.insert(name.clone(), note.into());
+        }
+        if out.answers.insert(name, value.into()).is_some() {
+            return Err("two of its questions are the same".into());
+        }
+    }
+    Ok(out)
+}
+
+/// What the hook prints to answer the dialog it was started for with `input` (the tool's input).
+/// `None` when anything about it is not as Claude Code takes it: then nothing is printed, and the
+/// dialog stays open.
+pub fn output(input: &Value, given: &Given) -> Option<Value> {
+    let questions = input.get("questions")?;
+    let names: Vec<&str> = (questions.as_array()?.iter())
+        .map(|q| q.get("question")?.as_str())
+        .collect::<Option<_>>()?;
+    let fits = |m: &Map<String, Value>| {
+        (m.iter()).all(|(k, v)| {
+            names.iter().filter(|n| *n == k).count() == 1
+                && v.as_str().is_some_and(|v| !v.trim().is_empty())
+        })
+    };
+    let noted = |k: &String| given.answers.contains_key(k);
+    if given.answers.is_empty()
+        || !fits(&given.answers)
+        || !fits(&given.notes)
+        || !given.notes.keys().all(noted)
+    {
+        return None;
+    }
+    let mut updated = json!({"questions": questions, "answers": given.answers});
+    if !given.notes.is_empty() {
+        let notes = given.notes.iter();
+        updated["annotations"] = notes
+            .map(|(q, n)| (q.clone(), json!({"notes": n})))
+            .collect::<Map<_, _>>()
+            .into();
+    }
+    Some(json!({"hookSpecificOutput": {
+        "hookEventName": EVENT,
+        "decision": {"behavior": "allow", "updatedInput": updated},
+    }}))
+}
+
+/// `answers` as one message, for where nothing takes them by question: the answer alone to a
+/// dialog's only question, else a line each, with the question's header.
+pub fn as_text(questions: &[Question], answers: &[DialogAnswer]) -> String {
+    let line = |a: &DialogAnswer| {
+        let q = questions.iter().find(|q| q.question == a.question);
+        let picked: Vec<&str> = a.picked.iter().map(String::as_str).collect();
+        let mut said = a.value(&picked, q.is_some_and(|q| q.multi_select));
+        if let Some(n) = a.note() {
+            said.push_str(&format!(" — {n}"));
+        }
+        if questions.len() == 1 || (questions.is_empty() && answers.len() == 1) {
+            return said;
+        }
+        let header = q.and_then(|q| said_header(q));
+        format!("{}: {said}", header.unwrap_or(&a.question))
+    };
+    answers.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+fn said_header(q: &Question) -> Option<&str> {
+    said(&q.header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pooltime_plugin::QuestionOption;
+
+    fn q(question: &str, header: &str, several: bool, labels: &[&str]) -> Question {
+        Question {
+            question: question.into(),
+            header: Some(header.into()),
+            multi_select: several,
+            options: (labels.iter())
+                .map(|l| QuestionOption {
+                    label: (*l).into(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    fn dialog() -> Vec<Question> {
+        vec![
+            q("Which color?", "Color", false, &["Red", "Blue"]),
+            q("Which fruits?", "Fruits", true, &["Apple", "Plum"]),
+            q("Which size?", "Size", false, &["S", "M"]),
+        ]
+    }
+
+    fn raw(questions: &[Question]) -> Value {
+        let one = |q: &Question| {
+            let options: Vec<Value> = q
+                .options
+                .iter()
+                .map(|o| json!({"label": o.label, "description": "d"}))
+                .collect();
+            json!({"question": q.question, "header": q.header, "options": options,
+                   "multiSelect": q.multi_select})
+        };
+        questions.iter().map(one).collect()
+    }
+
+    fn a(question: &str, picked: &[&str], words: Option<&str>, note: Option<&str>) -> DialogAnswer {
+        DialogAnswer {
+            question: question.into(),
+            picked: picked.iter().map(|p| (*p).into()).collect(),
+            words: words.map(Into::into),
+            note: note.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn each_question_gets_its_own_answer_and_a_skipped_one_none() {
+        let shown = dialog();
+        let raw = raw(&shown);
+        let g = given(
+            &raw,
+            &shown,
+            &[
+                a(
+                    "Which fruits?",
+                    &["Plum", "Apple"],
+                    Some("mango, ripe"),
+                    None,
+                ),
+                a(
+                    "Which color?",
+                    &[],
+                    Some(" dark green, please "),
+                    Some("not too bright"),
+                ),
+            ],
+        )
+        .unwrap();
+        let out = output(&json!({"questions": raw, "extra": 1}), &g).unwrap();
+        assert_eq!(
+            out,
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
+            "behavior": "allow", "updatedInput": {
+                "questions": raw,
+                "answers": {"Which fruits?": "Plum, Apple, \"mango, ripe\"",
+                            "Which color?": "dark green, please"},
+                "annotations": {"Which color?": {"notes": "not too bright"}},
+            }}}})
+        );
+        let g = given(&raw, &shown, &[a("Which size?", &["M"], None, Some("  "))]).unwrap();
+        let out = output(&json!({"questions": raw}), &g).unwrap();
+        let updated = &out["hookSpecificOutput"]["decision"]["updatedInput"];
+        assert_eq!(updated["answers"], json!({"Which size?": "M"}));
+        assert!(updated.get("annotations").is_none());
+    }
+
+    #[test]
+    fn an_answer_that_does_not_fit_the_dialog_is_refused() {
+        let shown = dialog();
+        for (answers, why) in [
+            (vec![], "no question"),
+            (
+                vec![a("Which colour?", &["Red"], None, None)],
+                "names no question",
+            ),
+            (
+                vec![a("Which color?", &["Green"], None, None)],
+                "not one of",
+            ),
+            (
+                vec![a("Which color?", &["Red", "Blue"], None, None)],
+                "takes one",
+            ),
+            (
+                vec![a("Which color?", &["Red"], Some("dark"), None)],
+                "takes one",
+            ),
+            (
+                vec![a("Which fruits?", &["Plum", "Plum"], None, None)],
+                "twice",
+            ),
+            (
+                vec![a("Which color?", &[], Some("  "), Some("a note"))],
+                "a pick or words",
+            ),
+            (
+                vec![
+                    a("Which color?", &["Red"], None, None),
+                    a("Which color?", &["Blue"], None, None),
+                ],
+                "two answers",
+            ),
+        ] {
+            let e = given(&raw(&shown), &shown, &answers).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        // Two that can't be told apart.
+        let twice = vec![shown[0].clone(), shown[0].clone()];
+        assert!(!distinct(&twice) && distinct(&shown) && !distinct(&[]));
+        assert!(given(
+            &raw(&twice),
+            &twice,
+            &[a("Which color?", &["Red"], None, None)]
+        )
+        .is_err());
+    }
+
+    /// What a view was shown is redacted: the answer still names the question and its option.
+    #[test]
+    fn a_redacted_question_is_answered_in_its_own_words() {
+        let real = vec![q("Use key-abc?", "Key", false, &["Yes, key-abc", "No"])];
+        let shown = vec![q("Use •••?", "Key", false, &["Yes, •••", "No"])];
+        let g = given(
+            &raw(&real),
+            &shown,
+            &[a("Use •••?", &["Yes, •••"], None, None)],
+        )
+        .unwrap();
+        assert_eq!(g.answers["Use key-abc?"], "Yes, key-abc");
+    }
+
+    #[test]
+    fn nothing_is_printed_that_claude_code_would_not_take() {
+        let input = json!({"questions": raw(&dialog())});
+        let of = |answers: Value, notes: Value| {
+            let g: Given = serde_json::from_value(json!({"answers": answers, "notes": notes}))
+                .expect("a reply of that shape");
+            output(&input, &g)
+        };
+        assert!(of(json!({"Which color?": "Red"}), json!({})).is_some());
+        for (answers, notes) in [
+            (json!({}), json!({})),
+            (json!({"Which color?": 1}), json!({})),
+            (json!({"Which color?": ["Red"]}), json!({})),
+            (json!({"Which color?": " "}), json!({})),
+            (json!({"Which colour?": "Red"}), json!({})),
+            (json!({"Which color?": "Red"}), json!({"Which color?": 3})),
+            (json!({"Which color?": "Red"}), json!({"Which size?": "x"})),
+        ] {
+            assert_eq!(of(answers.clone(), notes), None, "{answers}");
+        }
+        let g = Given {
+            answers: json!({"Which color?": "Red"}).as_object().unwrap().clone(),
+            ..Given::default()
+        };
+        assert_eq!(output(&json!({}), &g), None);
+        let twice =
+            json!({"questions": [{"question": "Which color?"}, {"question": "Which color?"}]});
+        assert_eq!(output(&twice, &g), None);
+    }
+
+    #[test]
+    fn as_one_message_it_says_which_question_each_line_answers() {
+        let all = dialog();
+        let answers = [
+            a("Which color?", &["Red"], None, Some("darker")),
+            a("Which fruits?", &["Apple"], Some("a, b"), None),
+        ];
+        assert_eq!(
+            as_text(&all, &answers),
+            "Color: Red — darker\nFruits: Apple, \"a, b\""
+        );
+        assert_eq!(as_text(&all[..1], &answers[..1]), "Red — darker");
+        assert_eq!(as_text(&all, &answers[..1]), "Color: Red — darker");
+    }
+}

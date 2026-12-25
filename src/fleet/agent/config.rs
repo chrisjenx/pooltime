@@ -124,6 +124,9 @@ pub struct AgentConfig {
     /// the fleet server's TLS ([`super::inference`]).
     #[serde(default, skip_serializing_if = "InferenceConfig::is_default")]
     pub inference: InferenceConfig,
+    /// `[dialogs]`: answers to each question of a session's dialog ([`super::dialogs`]).
+    #[serde(default, skip_serializing_if = "DialogsConfig::is_default")]
+    pub dialogs: DialogsConfig,
     /// How often the agent looks for changes to report; not configurable (tests slow it down).
     #[serde(skip, default = "default_report_every")]
     pub report_every: std::time::Duration,
@@ -351,6 +354,27 @@ impl RespawnConfig {
     pub fn idle(&self) -> Option<std::time::Duration> {
         self.enabled
             .then(|| std::time::Duration::from_secs(self.idle_minutes.saturating_mul(60)))
+    }
+}
+
+/// `[dialogs]`: whether views can answer each question of a session's dialog, through the pooltime
+/// plugin's hook (`docs/fleet.md`, [`super::dialogs`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogsConfig {
+    /// Off: the hook ends at once, and an answer goes as one text.
+    pub answers: bool,
+}
+
+impl Default for DialogsConfig {
+    fn default() -> Self {
+        DialogsConfig { answers: true }
+    }
+}
+
+impl DialogsConfig {
+    fn is_default(&self) -> bool {
+        *self == DialogsConfig::default()
     }
 }
 
@@ -659,6 +683,7 @@ impl AgentConfig {
             secrets: SecretsConfig::default(),
             loaded_from: LoadedFrom::default(),
             inference: InferenceConfig::default(),
+            dialogs: DialogsConfig::default(),
             report_every: default_report_every(),
         }
     }

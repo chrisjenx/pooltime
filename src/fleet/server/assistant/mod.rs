@@ -965,6 +965,7 @@ impl Assistant {
                 server_capability::ASSISTANT_RULES,
                 server_capability::ASSISTANT_LOOKS,
                 server_capability::ASSISTANT_IMAGES,
+                server_capability::ASSISTANT_ANSWERS,
             ]
             .map(String::from),
         );
