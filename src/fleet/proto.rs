@@ -1872,17 +1872,13 @@ pub struct ItemBrief {
         deserialize_with = "steps_or_none"
     )]
     pub todo: Vec<TodoStep>,
-    /// What it names and the agent couldn't read (`issue #163`): steps may stand there. Set by the
-    /// agent.
+    /// Where those stand, as written: of each text with a step the lines around them too, so that the
+    /// owner reads what the steps are said to be. Set by the agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub todo_unread: Vec<String>,
-    /// Where there is, or may be, more to do than `todo` has. Set by the agent.
+    pub passages: Vec<TodoPassage>,
+    /// Every other place that may have steps, whether it does or not. Set by the agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub todo_more: Vec<TodoMore>,
-    /// Nothing the session said, nor anything it names, reads like a step, and all of that was read:
-    /// only then is it known that it didn't say what to do. Set by the agent.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub todo_none: bool,
+    pub also: Vec<TodoAlso>,
     /// The judge said that the answer can't be undone. Set by the server when it is tidied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub irreversible: bool,
@@ -1924,20 +1920,81 @@ pub struct TodoStep {
     pub link: Option<String>,
 }
 
-/// A text with more to do than is shown.
+/// The part of a text that has steps, or something the judge took for one: from its heading and the
+/// line that leads it in to the sentence after it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TodoMore {
+pub struct TodoPassage {
     /// As [`TodoStep::from`] and [`TodoStep::link`].
     pub from: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
-    /// How many steps of it are not shown: a check refused them, or they are too long or too many.
+    /// When it was written (Unix ms), where it is another message than the one that asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// How many lines the passage has: those of 1 to `of` that `lines` hasn't are left out.
+    pub of: u32,
+    /// How many more the text has outside of the passage.
     #[serde(skip_serializing_if = "is_zero")]
-    pub left: u32,
-    /// It says something else that may be a step: code can't tell.
+    pub rest: u32,
+    pub lines: Vec<TodoLine>,
+}
+
+/// A line of a [`TodoPassage`]: an item, a row, a line of code, or a sentence of a paragraph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoLine {
+    /// Its place in the passage, from 1.
+    pub n: u32,
+    /// As written, with its markdown and its mark (`- `, `2. `).
+    pub text: String,
+    /// How far in it begins.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub deep: u32,
+    /// Which step of [`ItemBrief::todo`] it is; none for what only stands around those.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    /// It says what the steps under it are: the line that leads them in, the head of their table, the
+    /// item they are in.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub maybe: bool,
+    pub over: bool,
+    /// It goes on in the paragraph of the line before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
+    /// A line of code: no markdown.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub code: bool,
+}
+
+/// A place that may have steps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TodoAlso {
+    /// `#163`, `docs/ops/shop.md`, `an earlier message`.
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// When a message was written (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// What of it the judge didn't have ([`TodoAlso::UNREAD`] and those after it).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub why: Vec<String>,
+}
+
+impl TodoAlso {
+    /// It couldn't be read.
+    pub const UNREAD: &'static str = "unread";
+    /// It was not looked at.
+    pub const SKIPPED: &'static str = "skipped";
+    /// Only its start was read.
+    pub const CUT: &'static str = "cut";
+    /// Only one section of it was read.
+    pub const SECTION: &'static str = "section";
+    /// It has more comments than the last ones.
+    pub const COMMENTS: &'static str = "comments";
+    /// Some of it is by someone who may not write to its repository.
+    pub const STRANGER: &'static str = "stranger";
 }
 
 /// One thing that is going on.
@@ -2099,12 +2156,21 @@ impl ItemBrief {
     /// The most facts that are kept.
     pub const FACTS: usize = 4;
     /// The longest step of what the owner is to do, and the most of them.
-    pub const STEP_MAX: usize = 280;
+    pub const STEP_MAX: usize = 600;
     pub const STEPS: usize = 24;
+    /// The most lines of all passages together, their most bytes, and the most other places.
+    pub const LINES: usize = 60;
+    pub const LINES_MAX: usize = 8 * 1024;
+    pub const ALSO: usize = 24;
 
     /// Whether it says nothing at all.
     pub fn is_empty(&self) -> bool {
         *self == ItemBrief::default()
+    }
+
+    /// Whether the steps it has not may stand somewhere: then to ask for them is no suggestion.
+    pub fn steps_elsewhere(&self) -> bool {
+        !self.also.is_empty() || !self.passages.is_empty()
     }
 
     /// Whether the judge wrote none of it (it may still have the session's own questions as
@@ -2247,12 +2313,13 @@ impl ItemBrief {
         let physical = of.ask_type == AskType::Physical;
         let job =
             (self.job).map(|j| of.held && of.stall != StallKind::Permission && (j || physical));
+        // Two of the same text are two steps: each has its own place.
         let mut todo = Vec::new();
+        let mut kept: Vec<Option<u32>> = Vec::new();
         for s in self.todo.into_iter().filter(|_| job == Some(true)) {
-            let Some(text) = line(Some(s.text), Self::STEP_MAX) else {
-                continue;
-            };
-            if todo.len() < Self::STEPS && !todo.iter().any(|t: &TodoStep| t.text == text) {
+            let text = line(Some(s.text), Self::STEP_MAX).filter(|_| todo.len() < Self::STEPS);
+            kept.push(text.as_ref().map(|_| todo.len() as u32));
+            if let Some(text) = text {
                 let from = cut(one_line(&s.from), 60);
                 todo.push(TodoStep {
                     text,
@@ -2261,6 +2328,25 @@ impl ItemBrief {
                 });
             }
         }
+        let mut room = Self::LINES;
+        let passages = self.passages.into_iter().filter(|_| job == Some(true));
+        let passages = passages.map(|mut p| {
+            p.from = cut(one_line(&p.from), 60);
+            p.lines.truncate(room);
+            room -= p.lines.len();
+            for l in &mut p.lines {
+                l.text.retain(|c| !c.is_control());
+                l.step = l.step.and_then(|n| *kept.get(n as usize)?);
+            }
+            p
+        });
+        let passages = passages.filter(|p| !p.lines.is_empty()).collect();
+        let also = self.also.into_iter().filter(|_| job == Some(true));
+        let also = also.take(Self::ALSO).map(|a| TodoAlso {
+            label: cut(one_line(&a.label), 60),
+            ..a
+        });
+        let also = also.collect();
         let kind = guess::barred_kind(of.ask_type, of.stall)
             .or_else(|| (!of.reversible).then_some("this can't be undone."))
             .map(str::to_owned);
@@ -2402,20 +2488,8 @@ impl ItemBrief {
             parts,
             look_first: look,
             job: job.filter(|j| *j),
-            todo_unread: (self.todo_unread.into_iter())
-                .filter(|_| job == Some(true))
-                .take(4)
-                .map(|t| cut(one_line(&t), 60))
-                .collect(),
-            todo_more: (self.todo_more.into_iter())
-                .filter(|_| job == Some(true))
-                .take(8)
-                .map(|m| TodoMore {
-                    from: cut(one_line(&m.from), 60),
-                    ..m
-                })
-                .collect(),
-            todo_none: self.todo_none && job == Some(true) && todo.is_empty(),
+            passages,
+            also,
             todo,
             irreversible: false,
         };
@@ -4053,6 +4127,52 @@ mod tests {
 
     fn list(of: &[&str]) -> Vec<String> {
         of.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// Two steps of the same words stay two, and each line of a passage keeps its own.
+    #[test]
+    fn steps_are_told_apart_by_their_place() {
+        let step = |t: &str| TodoStep {
+            text: t.into(),
+            from: "message".into(),
+            link: None,
+        };
+        let line = |n: u32, step: Option<u32>| TodoLine {
+            n,
+            text: format!("line {n}\u{1b}"),
+            step,
+            ..TodoLine::default()
+        };
+        let b = ItemBrief {
+            job: Some(true),
+            todo: ["Press Save", " ", "Reboot it", "Press Save"]
+                .map(step)
+                .into(),
+            passages: vec![TodoPassage {
+                from: "message".into(),
+                of: 90,
+                lines: (0..90).map(|n| line(n + 1, (n < 4).then_some(n))).collect(),
+                ..TodoPassage::default()
+            }],
+            also: vec![TodoAlso::default(); 30],
+            ..ItemBrief::default()
+        };
+        let t = b.clone().tidy(&held(&[], &[])).unwrap();
+        let said: Vec<&str> = t.todo.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(said, ["Press Save", "Reboot it", "Press Save"]);
+        let lines = &t.passages[0].lines;
+        let steps: Vec<_> = lines[..5].iter().map(|l| l.step).collect();
+        assert_eq!(steps, [Some(0), None, Some(1), Some(2), None]);
+        assert_eq!((lines.len(), lines[0].text.as_str()), (60, "line 1"));
+        assert_eq!(t.also.len(), ItemBrief::ALSO);
+        // No job: nothing of it.
+        let b = ItemBrief {
+            job: Some(false),
+            needs: Some("Pick one".into()),
+            ..b
+        };
+        let t = b.tidy(&held(&[], &[])).unwrap();
+        assert!(t.todo.is_empty() && !t.steps_elsewhere());
     }
 
     #[test]
