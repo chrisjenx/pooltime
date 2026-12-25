@@ -465,6 +465,14 @@ fn asked_by(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
     !asks.is_empty() && asks.iter().all(there)
 }
 
+/// What a question for a choice begins with.
+const CHOOSES: &[&str] = &["which", "what", "who", "where", "when", "how"];
+
+/// Whether a word says what a question is about.
+fn tells(word: &str) -> bool {
+    !word.is_empty() && !PLAIN.contains(&word) && !CHOOSES.contains(&word)
+}
+
 /// Whether all that a message asks which led straight into a dialog reads as that dialog's own
 /// question: each has at least half of its telling words in one question there, with its header and
 /// options, or only asks for a choice ([`only_chooses`]). In doubt it does
@@ -489,7 +497,6 @@ pub fn reads_as(message: &str, dialog: &[pooltime_plugin::Question]) -> bool {
 /// Whether a question with next to no telling words asks which, what or how, and not whether to act
 /// or about an act ("Which one do you prefer?", but not "Can I merge it?" or "When do I merge it?").
 fn only_chooses(question: &str) -> bool {
-    const ASKS: &[&str] = &["which", "what", "who", "where", "when", "how"];
     // What a yes-or-no question begins with.
     const WHETHER: &[&str] = &[
         "am", "are", "can", "could", "do", "does", "is", "may", "shall", "should", "will", "would",
@@ -498,20 +505,17 @@ fn only_chooses(question: &str) -> bool {
     const ACTS: &[&str] = &["i", "we", "to", "be"];
     let bare = words(&question.replace(':', " "));
     let all: Vec<&str> = bare.split(' ').collect();
-    let Some(asks) = all.iter().position(|w| ASKS.contains(w)) else {
+    let Some(asks) = all.iter().position(|w| CHOOSES.contains(w)) else {
         return false;
     };
-    let tells = |w: &&str| !PLAIN.contains(w);
     let first = !all[..asks].iter().any(|w| WHETHER.contains(w) || tells(w));
-    first && !(all.windows(2)).any(|p| ACTS.contains(&p[0]) && tells(&p[1]))
+    first && !(all.windows(2)).any(|p| ACTS.contains(&p[0]) && tells(p[1]))
 }
 
 /// The words of `text` that say what it is about, each once, a plural as its singular.
 fn telling(text: &str) -> BTreeSet<String> {
     let bare = words(&text.replace(':', " "));
-    let telling = bare
-        .split(' ')
-        .filter(|w| !w.is_empty() && !PLAIN.contains(w));
+    let telling = bare.split(' ').filter(|w| tells(w));
     let one = |w: &str| match w.strip_suffix('s') {
         Some(o) if o.len() > 2 && !o.ends_with('s') => o.to_owned(),
         _ => w.to_owned(),
@@ -2060,12 +2064,14 @@ mod tests {
             ("Which one do you prefer?", one, true),
             ("Which layout do you want?", one, true),
             ("Which style do you want?", one, true),
+            ("Where do you want the button?", one, true),
             ("Can I use rows?", one, true),
             // An act, whatever it begins with.
             ("Can I merge it for you?", one, false),
             ("Should I delete it?", one, false),
             ("Can I go on?", one, false),
             ("When should I merge it?", one, false),
+            ("Should this merge when you like?", one, false),
             ("Do you want to merge it when you can?", one, false),
             // Half of them there, and less than half.
             ("Which cart theme do you want?", one, true),
