@@ -195,17 +195,28 @@ fn a_step_is_the_sentence_its_source_says() {
         (
             "Set Sharing to Everyone. Don't do this yet.",
             "Set Sharing to Everyone",
-            None,
+            Some("Set Sharing to Everyone."),
         ),
         (
             "Don't do this yet. Set Sharing to Everyone.",
             "Set Sharing to Everyone",
-            None,
+            Some("Set Sharing to Everyone."),
         ),
         (
             "Set Sharing to Everyone.\n\nDon't do this yet.",
             "Set Sharing to Everyone",
-            None,
+            Some("Set Sharing to Everyone."),
+        ),
+        // A remark leads in the code under it, and a heading all of its part.
+        (
+            "```\n# Never run these\napp stop\napp delete all\n```",
+            "app delete all",
+            Some("Never run these: app delete all"),
+        ),
+        (
+            "# Don't do this yet. Sharing\nIt is new.\n\nSet Sharing to Everyone.",
+            "Set Sharing to Everyone",
+            Some("Don't do this yet: Set Sharing to Everyone."),
         ),
         (
             "Wrong:\n- Set Sharing to Everyone",
@@ -506,6 +517,84 @@ fn a_passage_has_what_turns_it_around() {
     ] {
         let got = quoted(&text, quotes);
         assert_eq!(drawn(&got), want, "{text}");
+    }
+}
+
+/// What stands right beside a step never drops it: it is in the passage to be read, on either side,
+/// also where there isn't room for all.
+#[test]
+fn a_step_stays_with_the_lines_beside_it() {
+    const RUN: &str = "Run node --version and paste it.";
+    const NOT: &str = "Do not run it inside a container.";
+    for (text, quote, want) in [
+        (
+            format!("Hello. {NOT} {RUN} Bye."),
+            RUN,
+            &[
+                "  Hello.",
+                "  Do not run it inside a container.",
+                "* Run node --version and paste it.",
+                "  Bye.",
+            ][..],
+        ),
+        (
+            format!("{RUN} {NOT}"),
+            RUN,
+            &[
+                "* Run node --version and paste it.",
+                "  Do not run it inside a container.",
+            ],
+        ),
+        (
+            "Don't do this yet.\n\nSet Sharing to Everyone.".into(),
+            "Set Sharing to Everyone",
+            &["  Don't do this yet.", "* Set Sharing to Everyone."],
+        ),
+        (
+            "- One\n- Two\n\nSet Sharing to Everyone.".into(),
+            "Set Sharing to Everyone",
+            &["  - Two", "* Set Sharing to Everyone."],
+        ),
+        // In what leads a list in it stands over the list.
+        (
+            format!("Hello. {NOT} Run these:\n- node --version"),
+            "node --version",
+            &[
+                "  Hello.",
+                ": Do not run it inside a container.",
+                ": Run these:",
+                "* - node --version",
+            ],
+        ),
+        (
+            "```\n# Never run these\napp stop\napp delete all\n```".into(),
+            "app delete all",
+            &[": # Never run these", "  app stop", "* app delete all"],
+        ),
+    ] {
+        let got = quoted(&text, &[quote]);
+        assert_eq!(
+            (got.todo.len(), drawn(&got)),
+            (1, want.iter().map(|l| (*l).to_owned()).collect()),
+            "{text}"
+        );
+    }
+    // Before what is only near a step, each has its two neighbours.
+    let items: String = (1..60)
+        .map(|n| format!("{n}. Set box {n} to {}\n", "on and ".repeat(20)))
+        .collect();
+    let got = quoted(
+        &items,
+        &[
+            "Set box 5 to on and on",
+            "Set box 30 to on and on",
+            "Set box 55 to on and on",
+        ],
+    );
+    let p = &got.passages[0];
+    assert!(p.lines.len() < p.of as usize);
+    for n in [4, 6, 29, 31, 54, 56] {
+        assert!(p.lines.iter().any(|l| l.n == n), "{n}");
     }
 }
 

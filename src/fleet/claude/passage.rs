@@ -176,7 +176,9 @@ impl Text {
             let end = all.end.saturating_sub(1);
             if b[over].titles() || b[over].kind == Kind::Para {
                 let from = if lead { all.start } else { end };
-                out.extend((from..all.end).map(|l| (l, lead && l == end)));
+                // Also what it says before not to do.
+                let says = |l: usize| lead && (l == end || forbids(&self.plain(l)));
+                out.extend((from..all.end).map(|l| (l, says(l))));
             }
         }
         let mut heads = (0..first).rev();
@@ -187,6 +189,9 @@ impl Text {
         }
         if let Some(after) = self.para(Some(last + 1)) {
             out.insert(self.of(after..after + 1).start, false);
+        }
+        if let Some(r) = self.remark_over(n) {
+            out.extend(self.of(r..r + 1).map(|l| (l, true)));
         }
         // The item it is in, and the head of its table.
         for i in parents(b, n) {
@@ -203,42 +208,41 @@ impl Text {
         out
     }
 
+    /// The remark over the line of code `n`.
+    fn remark_over(&self, n: usize) -> Option<usize> {
+        let kind = &self.blocks[n].kind;
+        let mut above = (0..n).rev().take_while(|b| self.blocks[*b].kind == *kind);
+        above.find(|b| self.blocks[*b].remark())
+    }
+
     /// What `lines` say, as their source has it, with what stands over them where that denies them.
-    /// None where that is too long to show, or where the sentence beside them says that they are not
-    /// to be done: a step that isn't marked is read in its place, one that is marked may be done.
+    /// What stands right beside them is not looked at: it is shown with them. None where that is too
+    /// long to show.
     fn says(&self, lines: &Range<usize>) -> Option<String> {
         let n = self.lines[lines.start].block;
-        let block = &self.blocks[n];
         let said: Vec<String> = lines.clone().map(|l| self.plain(l)).collect();
         let mut said = said.join(" ").trim().to_owned();
-        let same = |l: &usize| self.lines[*l].block == n;
-        let (first, last) = list(&self.blocks, n);
-        let beside = |b: Option<usize>| self.para(b).map(|b| self.of(b..b + 1));
-        let before = (lines.start.checked_sub(1).filter(same))
-            .or_else(|| beside(first.checked_sub(1))?.last());
-        let after = (Some(lines.end).filter(|l| *l < self.lines.len() && same(l)))
-            .or_else(|| beside(Some(last + 1))?.next());
-        // One with a colon leads something in.
-        let near = [before, after].into_iter().flatten();
-        let mut near = near.map(|l| self.plain(l)).filter(|s| !s.ends_with(':'));
-        if near.any(|s| forbids(&s)) {
-            return None;
+        let (first, _) = list(&self.blocks, n);
+        let mut told = |over: &str| said = format!("{}: {said}", over.trim_end_matches([':', '.']));
+        if let Some(r) = self.remark_over(n).map(|r| self.blocks[r].text.as_str()) {
+            let r = r.trim_start_matches(['#', '/', ' ']);
+            if denies(r) && !tells_to_do(r) {
+                told(r);
+            }
         }
-        // The remark over a line of code.
-        let above = self.blocks[..n].iter().rev();
-        let mut above = above.take_while(|b| block.code() && b.kind == block.kind);
-        if above.find(|b| b.remark()).is_some_and(|b| denies(&b.text)) {
-            return None;
-        }
-        for o in over(&self.blocks, n, first) {
-            let o = o.read();
+        for b in over(&self.blocks, n, first) {
+            let o = b.read();
             let mut all: Vec<&str> = sentences(&o).into_iter().map(|r| &o[r]).collect();
             let last = all.pop().unwrap_or_default();
-            if all.into_iter().any(forbids) {
-                return None;
-            }
             if denies(last) && !tells_to_do(last) {
-                said = format!("{}: {said}", last.trim_end_matches([':', '.']));
+                told(last);
+            }
+            // Of a paragraph those stand over the steps ([`Text::around`]).
+            if b.kind != Kind::Para || b.titles() {
+                all.into_iter()
+                    .rev()
+                    .filter(|s| forbids(s))
+                    .for_each(&mut told);
             }
         }
         (!said.is_empty() && said.chars().count() <= ItemBrief::STEP_MAX).then_some(said)
@@ -443,10 +447,17 @@ pub fn grounded(
             shown[*t].entry(l).or_insert(false);
         }
     }
-    after.retain(|t, l| *l < texts[*t].lines.len());
-    for (t, l) in &after {
-        shown[*t].entry(*l).or_insert(false);
+    // And right before and after each step: it may turn that around.
+    let mut beside: HashSet<(usize, usize)> = HashSet::new();
+    let marked = found.iter().map(|(t, l, _)| (t, l));
+    for (t, l) in marked.chain(extra.iter().map(|(t, l)| (t, l))) {
+        let next = Some(l.end).filter(|n| *n < texts[*t].lines.len());
+        for n in l.start.checked_sub(1).into_iter().chain(next) {
+            shown[*t].entry(n).or_insert(false);
+            beside.insert((*t, n));
+        }
     }
+    after.retain(|t, l| *l < texts[*t].lines.len());
 
     // One that was marked stays as open as it was.
     for (t, lines, open) in &kept_as {
@@ -460,7 +471,8 @@ pub fn grounded(
     for (t, lines, step) in &mut found {
         step.open = lines.clone().any(|l| opens.contains(&(*t, l)));
     }
-    let passages = passages(&texts, &shown, (&found, &extra), &after, said);
+    let near = (&after, &beside);
+    let passages = passages(&texts, &shown, (&found, &extra), near, said);
     // As its source has it: what is open is cut out after.
     let read = sources.read(&texts, named, &found);
     for (_, _, step) in &mut found {
@@ -609,12 +621,12 @@ fn whole(text: &str, value: &str) -> bool {
 }
 
 /// The passages of `texts` that have what is `shown` of them. Where that is too much, the steps and
-/// what says what they are stay, and then what is nearest to them.
+/// what says what they are stay, with the lines right beside them, and then what is nearest to them.
 fn passages(
     texts: &[Text],
     shown: &[BTreeMap<usize, bool>],
     (found, extra): (&[Found], &[(usize, Range<usize>)]),
-    after: &BTreeMap<usize, usize>,
+    (after, beside): (&BTreeMap<usize, usize>, &HashSet<(usize, usize)>),
     said: &[Said],
 ) -> Vec<TodoPassage> {
     let step = |t: usize, l: usize| {
@@ -631,7 +643,7 @@ fn passages(
             let far = near.iter().map(|n| n.abs_diff(*l)).min();
             let rank = match step(t, *l) {
                 Some(_) => 0,
-                None if extra(t, *l) || *over || after.get(&t) == Some(l) => 1,
+                None if extra(t, *l) || *over || beside.contains(&(t, *l)) => 1,
                 None => 2 + far.unwrap_or(*l),
             };
             all.push((rank, t, *l));
@@ -1387,7 +1399,7 @@ fn tells_to_do(text: &str) -> bool {
 }
 
 /// Whether `text` says that something is not so, or not to be done.
-fn denies(text: &str) -> bool {
+pub(crate) fn denies(text: &str) -> bool {
     let low = text.to_lowercase();
     let words = low.split(|c: char| !(c.is_alphanumeric() || c == '\''));
     let not = [
@@ -1853,11 +1865,13 @@ fn over(blocks: &[Block], n: usize, first: usize) -> Vec<&Block> {
     let me = &blocks[n];
     if !matches!(me.kind, Kind::Head(_)) {
         let lead = first.checked_sub(1).map(|i| &blocks[i]);
-        // "Never do the following." leads in, too.
+        // "Never do the following." leads a list in, too. Over a paragraph it only stands beside that.
         let bars = |b: &Block| {
             let said = b.read();
             let last = sentences(&said).pop().map(|r| said[r].to_owned());
-            b.leads() || last.is_some_and(|l| opens_with_no(&words(&l).join(" ")))
+            b.leads()
+                || me.kind != Kind::Para
+                    && last.is_some_and(|l| opens_with_no(&words(&l).join(" ")))
         };
         out.extend(lead.filter(|b| b.kind == Kind::Para && !b.titles() && bars(b)));
         // The nearest line in bold, which may stand in the list.

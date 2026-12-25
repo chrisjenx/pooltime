@@ -2690,7 +2690,7 @@ there before anything was read:
   more its text has. Each of `lines` is `{"n", "text", "deep", "step", "extra", "over", "after", "joined", "code"}`: `n` its place
   from 1 to `of` (one that isn't there was left out: 60 lines and 8 KB at most, the steps first), `text` with its
   markdown, `step` which of `todo` it is, `extra: true` a step for which `todo` has no room, `over: true` what says what the steps under it are (the line that leads
-  the list in, a table's head, the item they are in), `after: true` the line right after the last step, whatever it
+  the list in, a table's head, the item they are in), `after: true` the line right after the last step (the ones right before and after each step are there before any other), whatever it
   says (shown, dimmed, wherever that step is: it may turn the steps around), `joined: true` a further sentence of one paragraph, `code: true`
   no markdown. A line without `step` or `extra` is only there to read: a client never shows it as something to do, and
   one that shows fewer lines than `of` and `rest` together says so. `brief.also` names every other place that may have steps, whether it
@@ -3179,23 +3179,24 @@ and `not settled` for what is still open.
                → 13 of 19 lines as written · Also see: #57 (not looked at)
 ```
 
-- `▸` marks a step, and nothing else has it. Dimmed around them are the line that leads them in and the one right after
-  the last, which may turn them around, as may what stands between two steps: up to two lines of that are there, else
-  `… 3 lines`. `→ 13 of 19 lines as written`: the card has that much of the text, its other
+- `▸` marks a step, and nothing else has it. Dimmed around them are the line that leads them in and, wherever the steps
+  are from, the one right before and the one right after each step, which may turn it around; more between two steps is
+  `… 3 lines left out here`, which also stands in the place of a line that had no room in what was kept. Where a list is cut
+  for room, the last steps go before such a line does. `→ 13 of 19 lines as written`: the card has that much of the text, its other
   lines dimmed, and says what is left out (`… 2 lines left out here`, `+6 lines around this, not shown`). There an
   unsettled step says `not settled` before its own words.
 - Steps that stand in the message that asks are marked in it on the card, and `Your job` says `as marked above`. Lines are
   counted as written, each sentence as one, without blank ones, the marks around code and the rule under a table's head.
 - A job says `a job for you`; that a step is physical is no other mark on it.
 - A message that asks and has the steps in it is there once: the steps, with up to three more lines before what leads them
-  in. Else what it asks stays above the job, one line at least, unless fewer than three steps would fit under it. The
-  table's head goes first.
+  in. Else what it asks stays above the job, one line at least, unless fewer than three steps would fit under it. A
+  table's head goes first where it only names its columns (`Do not set` stays).
 - `Also see` names the other places that may have steps, as in the `Steps` row of [the card](#the-item-card).
 - Steps that don't fit beside the question are a tab of their own (`Ask  Job   Data form`), shown first: there `→` is the
   question, and again `→` the card. A list longer than the screen scrolls and says what is under it (`↓ 14 more
   steps`), with `Also see` in sight. Steps over the 24th are on the card alone (`+2 more steps on the card`). A card too small for all of it opens on the job: the session's message is above.
 - When a step changes, what the job is, where it is, what leads the steps in, a heading over them, or a line between or
-  after them, the first `enter` says `look again`.
+  right beside them, the first `enter` says `look again`.
 - `I found no steps` only means that: there may be some. To ask the session is then an option, and the pick only where
   the question points to no other place; `enter` sends that and the job stays here.
 
@@ -3550,15 +3551,16 @@ that profile, a failure for one; of the text and the last 5 comments only what p
 that repository wrote), and up to 3 `md` or `txt` documents of the session's repository (the section that is
 named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
 finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
-dropped, and so is one that is ticked off or struck out, or has "Don't do this yet" beside it; a "not" in what leads
-it in or in a heading over it is put before it. Markdown's marks go only where they stand in pairs around words:
+dropped, and so is one that is ticked off or struck out. A "Don't do this yet." beside it drops nothing: you read it right there. A "not" in what leads
+it in, in a heading over it or in the remark over its code is put before it. Markdown's marks go only where they stand in pairs around words:
 `*.example.com` and `__init__` stay as they are. For a profile without `store_text` nothing it names is read: only
 the message counts.
 
 Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
 written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
-decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
+decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right before and the one right after each, whatever they say; where such a line had no
+room in what was kept, `… 1 line left out here` stands in its place. It says
 `→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
 A line over the steps that says not to do them stands before each step too (`Never do these: Delete the bucket`); one

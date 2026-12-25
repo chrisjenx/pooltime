@@ -561,13 +561,19 @@ fn a_passage_is_whole_on_the_card_and_told_on_the_row() {
         let lines = lines_of(&app(with(5, 0)), w, h);
         let at = row_with(&lines, "Steps ");
         assert!(lines[at].contains("Where it stands:"), "{lines:?}");
-        assert!(lines[at + 1].contains("- Set Retention to 30 days"));
-        let row = &lines[at + 2];
+        // What is right beside the step is there, or that it isn't.
+        assert!(lines[at + 1].contains("All tests pass"), "{lines:?}");
+        assert!(!lines[at + 1].contains("- All"), "{lines:?}");
+        assert!(lines[at + 2].contains("- Set Retention to 30 days"));
+        assert!(
+            lines[at + 3].contains("… 1 line left out here"),
+            "{lines:?}"
+        );
+        let row = &lines[at + 4];
         assert!(
             row.contains("→ 4 of 5 lines as written · Also see: #170"),
             "{row}"
         );
-        assert!(!lines.join("\n").contains("All tests pass"));
     }
     let mut a = app(with(5, 9));
     press(&mut a, KeyCode::Right);
@@ -629,6 +635,110 @@ fn the_line_after_the_last_step_is_on_the_row() {
     let text = screen(&app(with(9)), 120, 40);
     assert!(!text.contains("Not before Monday"), "{text}");
     assert!(text.contains("+5 more") && text.contains("→ all 10 lines as written"));
+}
+
+/// A step never goes for what is said beside it: the row has the line right before it and the one right
+/// after, or says that there is one, also where it is cut to four steps.
+#[test]
+fn what_is_right_beside_a_step_is_on_the_row() {
+    use crate::fleet::claude::passage::{grounded, Said};
+    use crate::fleet::proto::TodoStep;
+    let with = |text: &str, quotes: &[&str], cut: &[u32]| {
+        let said = [Said {
+            text: text.into(),
+            ..Said::default()
+        }];
+        let step = |q: &&str| TodoStep {
+            text: (*q).into(),
+            from: "message".into(),
+            ..TodoStep::default()
+        };
+        let steps = quotes.iter().map(step).collect();
+        let mut got = grounded(steps, &said, &[], Vec::new(), &[]);
+        assert_eq!(got.todo.len(), quotes.len(), "{text}");
+        for p in &mut got.passages {
+            p.lines.retain(|l| !cut.contains(&l.n));
+        }
+        let mut v = job(json!(got.todo));
+        v["brief"]["passages"] = json!(got.passages);
+        v
+    };
+    // The rows from "Steps" on, without what is around them.
+    let rows = |v: &Value, w: u16, h: u16| -> Vec<String> {
+        let lines = lines_of(&app(v.clone()), w, h);
+        let at = row_with(&lines, "  Steps ");
+        let of = |l: &String| {
+            let l = l.replace("Steps", "").replace(['│', '┃', '|'], " ");
+            l.trim().to_owned()
+        };
+        lines[at..].iter().map(of).collect()
+    };
+    let not = "Do not run it inside a container.";
+    let run = "Run node --version now.";
+    let share = "Set Sharing to Everyone.";
+    for (text, quote, want) in [
+        (
+            format!("{not} {run}"),
+            run,
+            [not, "- Run node --version now.  its message"],
+        ),
+        (
+            format!("{run} {not}"),
+            run,
+            ["- Run node --version now.  its message", not],
+        ),
+        (
+            format!("{share} Or rather, don't."),
+            share,
+            [
+                "- Set Sharing to Everyone.  its message",
+                "Or rather, don't.",
+            ],
+        ),
+        (
+            format!("Don't do this yet.\n\n{share}"),
+            share,
+            [
+                "Don't do this yet.",
+                "- Set Sharing to Everyone.  its message",
+            ],
+        ),
+    ] {
+        let v = with(&text, &[quote], &[]);
+        for (w, h) in [(120, 40), (80, 24)] {
+            let got = rows(&v, w, h);
+            assert_eq!(got[..2], want, "{text}: {got:?}");
+            assert!(!got.join("\n").contains("as written"), "{got:?}");
+        }
+    }
+    // Of six steps four are on the row, each with what is beside it, once.
+    let steps: Vec<String> = (1..=6).map(|n| format!("Set box {n} to on.")).collect();
+    let quotes: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let [a, b, c, d, e, f] = &quotes[..] else {
+        panic!()
+    };
+    let text = format!("Don't do this yet. {a} {b} Or rather, don't. {c} {d} {not} {e} {f} Bye.");
+    let want = [
+        "Don't do this yet.",
+        "- Set box 1 to on.",
+        "- Set box 2 to on.",
+        "Or rather, don't.",
+        "- Set box 3 to on.",
+        "- Set box 4 to on.  its message · +2 more",
+        not,
+        "→ all 10 lines as written",
+    ];
+    for (w, h) in [(120, 40), (80, 24)] {
+        let got = rows(&with(&text, &quotes, &[]), w, h);
+        assert_eq!(got[..want.len()], want, "{got:?}");
+        // One that isn't here is told where it stands.
+        let got = rows(&with(&text, &quotes, &[1, 4, 7]), w, h);
+        let left = "… 1 line left out here";
+        let mut cut = want;
+        (cut[0], cut[3], cut[6]) = (left, left, left);
+        cut[7] = "→ 7 of 10 lines as written";
+        assert_eq!(got[..cut.len()], cut, "{got:?}");
+    }
 }
 
 /// What the message has besides the passage is counted too: it may say that none of it is to be done.

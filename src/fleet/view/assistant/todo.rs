@@ -285,6 +285,42 @@ pub(super) fn said_in(l: &TodoLine, text: &str) -> bool {
     text.starts_with(said.trim().trim_end_matches([':', '.']))
 }
 
+/// What is right before the step that `is`, or after it, in `p`, where that is no step: the line, or
+/// the places of those that aren't here; and the place it is told once by.
+pub(super) fn beside(
+    p: &TodoPassage,
+    is: impl Fn(&TodoLine) -> bool,
+    before: bool,
+) -> Option<(Result<&TodoLine, std::ops::Range<u32>>, u32)> {
+    let at = match before {
+        true => p.lines.iter().position(is)?,
+        false => p.lines.iter().rposition(is)?,
+    };
+    let n = p.lines[at].n;
+    let (next, gone) = match before {
+        true => {
+            let next = at.checked_sub(1).map(|at| &p.lines[at]);
+            (next, next.map_or(1, |l| l.n + 1)..n)
+        }
+        false => {
+            let next = p.lines.get(at + 1);
+            (next, n + 1..next.map_or(p.of + 1, |l| l.n))
+        }
+    };
+    if !gone.is_empty() {
+        let first = gone.start;
+        return Some((Err(gone), first));
+    }
+    let l = next.filter(|l| l.step.is_none() && !l.extra)?;
+    Some((Ok(l), l.n))
+}
+
+/// That `n` lines aren't here, where they stand.
+pub(super) fn left_out(n: u32, width: usize) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    cut_cols(&format!("… {n} line{s} left out here"), width)
+}
+
 /// The words of `l`: code has no markdown.
 fn words(l: &TodoLine, text: &str, linker: Linker) -> Vec<Word> {
     match l.code {
@@ -382,6 +418,8 @@ impl App {
         let extra = lines.filter(|l| l.extra).count();
         // What a step's passage says over it, once.
         let mut shown = Vec::new();
+        // The lines that are said not to be here.
+        let mut told = Vec::new();
         for (n, s) in steps.iter().enumerate().take(most) {
             let is = |l: &TodoLine| l.step == Some(n as u32);
             for (k, p) in passages.iter().enumerate() {
@@ -398,29 +436,51 @@ impl App {
                 }
                 shown.extend(p.lines.iter().filter(|l| is(l)).map(|l| (k, l.n)));
             }
-            let first = lead("- ");
+            // What is right beside a step may turn it around: before it, and under where it stands.
+            let mut beside = |out: &mut CardLines, before: bool, lead: Option<Vec<_>>| {
+                let mut lead = lead;
+                for (k, p) in passages.iter().enumerate() {
+                    let Some((said, l)) = beside(p, is, before) else {
+                        continue;
+                    };
+                    if shown.contains(&(k, l)) || told.contains(&(k, l)) {
+                        continue;
+                    }
+                    let next = vec![Span::raw(" ".repeat(f.text))];
+                    let first = lead.take().unwrap_or_else(|| next.clone());
+                    match said {
+                        Ok(l) => {
+                            // Another item has no dash here: each with one is a step.
+                            let said = words(l, &read(l, undashed(&l.text)), linker);
+                            out.wrapped_words(first, next, &said, text_w, None, grey);
+                            shown.push((k, l.n));
+                        }
+                        Err(gone) => {
+                            let mut l = first;
+                            l.push(Span::styled(left_out(gone.len() as u32, text_w), grey));
+                            out.push(Line::from(l));
+                            told.extend(gone.map(|n| (k, n)));
+                        }
+                    }
+                }
+                lead
+            };
+            let at = lead("");
+            let first = match beside(out, true, Some(at)) {
+                Some(mut unused) => {
+                    unused.truncate(1);
+                    unused.push(Span::styled("- ", grey));
+                    unused
+                }
+                None => lead("- "),
+            };
             let next = vec![Span::raw(" ".repeat(f.text + 2))];
             // A step has no markdown left: what looks like it is what it says.
             let said = linker.as_written(&s.text);
             out.wrapped_words(first, next, &said, text_w - 2, None, Style::new());
-            // The line after the last step of a passage may turn it around: under where it stands.
-            let mut after = |out: &mut CardLines| {
-                for (k, p) in passages.iter().enumerate() {
-                    let last = p.lines.iter().rposition(|l| l.step.is_some());
-                    let next = last.filter(|at| is(&p.lines[*at]));
-                    let next = next.and_then(|at| p.lines.get(at + 1)).filter(|l| l.after);
-                    if let Some(l) = next {
-                        let next = vec![Span::raw(" ".repeat(f.text))];
-                        // Another item has no dash here: each with one is a step.
-                        let said = words(l, &read(l, undashed(&l.text)), linker);
-                        out.wrapped_words(next.clone(), next, &said, text_w, None, grey);
-                        shown.push((k, l.n));
-                    }
-                }
-            };
             // Where it stands, once after the last of those from the same.
             if n + 1 < most.min(steps.len()) && place(n + 1) == place(n) {
-                after(out);
+                beside(out, false, None);
                 continue;
             }
             let named = s.link.as_deref().filter(|_| !s.from.is_empty());
@@ -456,7 +516,7 @@ impl App {
                     bold,
                 });
             }
-            after(out);
+            beside(out, false, None);
         }
         shown.sort_unstable();
         shown.dedup();
@@ -491,10 +551,8 @@ fn passage(
     put(out, vec![from], &mut *lead, opens, f);
     let mut left = |out: &mut CardLines, n: u32| {
         if n > 0 {
-            let s = if n == 1 { "" } else { "s" };
-            let said = cut_cols(&format!("… {n} line{s} left out here"), text_w);
             let mut l = lead("");
-            l.push(Span::styled(said, grey()));
+            l.push(Span::styled(left_out(n, text_w), grey()));
             out.push(Line::from(l));
         }
     };
