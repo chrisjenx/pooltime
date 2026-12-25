@@ -3,8 +3,11 @@
 //! never what a judge says is there. Never read here, only named; the session's agent looks
 //! whether each opens ([`crate::fleet::claude::shown`]).
 
+use std::net::Ipv4Addr;
+
 use pooltime_plugin::Shown;
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 
 /// Links kept of one message.
 pub const MAX_LOOKS: usize = 24;
@@ -36,7 +39,8 @@ pub struct Look {
     /// When the session wrote or made it, where that isn't in the question's own message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
-    /// `made` for a file only a tool wrote or sent; empty for one the session linked to.
+    /// `made` for a file only a tool wrote or sent, `built` for an issue whose address the session
+    /// never gave ([`BUILT`]); empty for one it linked to.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
     /// Why it does not open ([`Shown::wont`]).
@@ -55,6 +59,9 @@ impl Look {
     /// Whether it may be the `what` a judge says to look at. An issue or a pull request only
     /// where that names it, or one of its sort.
     pub fn may_be(&self, what: &str) -> bool {
+        if self.named_in(what) {
+            return true;
+        }
         if let Some(n) = Numbered::at(&self.target) {
             let said = words(what);
             let sort = if self.target.contains("/pull/") {
@@ -67,6 +74,29 @@ impl Look {
                 .any(|w| sort.contains(&w.as_str()) || *w == n.n.to_string());
         }
         Wants::of(what).fits(&self.label, &self.target)
+    }
+
+    /// Whether `what` has its file name, its address or its id: a name no other thing has by chance.
+    fn named_in(&self, what: &str) -> bool {
+        let what = what.to_lowercase();
+        [self.label.as_str(), name_of(&self.target), &self.target]
+            .iter()
+            .map(|n| n.to_lowercase())
+            .filter(|n| n.len() > 3 && !n.contains(' ') && n.contains(['.', '-', '/']))
+            .any(|n| {
+                what.match_indices(&n).any(|(at, _)| {
+                    let word = char::is_alphanumeric;
+                    !what[..at].ends_with(word) && !what[at + n.len()..].starts_with(word)
+                })
+            })
+    }
+
+    /// An issue of a tracker that nothing gives the address of: only named.
+    fn unaddressed(id: String) -> Look {
+        Look {
+            wont: Some(NO_ADDRESS.into()),
+            ..Look::new(id.clone(), id)
+        }
     }
 
     pub fn new(label: String, target: String) -> Look {
@@ -119,15 +149,45 @@ pub fn looks(text: &str, cwd: &str) -> Vec<Look> {
 /// may say something. A server of the session's own is none.
 pub fn pages(text: &str) -> Vec<Look> {
     links_of(text, |raw, _| {
-        (sound(raw) && !is_own_server(raw) && web(raw).is_some_and(|rest| address(raw, rest)))
-            .then(|| raw.to_owned())
+        let fine = sound(raw) && web(raw).is_some_and(|rest| address(raw, rest));
+        (fine && !is_own_server(raw))
+            .then(|| ascii_host(raw))
+            .flatten()
     })
 }
 
-/// Whether `target` is a server that the session runs, which opens on its machine only.
+/// Whether `target` is a server that the session runs, which opens on its machine only: one at any
+/// name or address of the machine itself, however a browser may be told it (`127.1`, `0x7f000001`).
 pub fn is_own_server(target: &str) -> bool {
-    let rest = target.strip_prefix("http://");
-    rest.is_some_and(|r| ["localhost", "127.0.0.1"].contains(&host_part(r)))
+    let own = |ip: Ipv4Addr| ip.is_loopback() || ip.is_unspecified();
+    let url = web(target).and_then(|_| Url::parse(target).ok());
+    match url.as_ref().and_then(Url::host) {
+        Some(Host::Ipv4(ip)) => own(ip),
+        Some(Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(own)
+        }
+        Some(Host::Domain(d)) => {
+            let d = d.trim_end_matches('.');
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+/// The web address `raw` with its host in the letters it is looked up by (`xn--…`): one of another
+/// alphabet may look like a host the owner knows. `None` where no browser opens it.
+fn ascii_host(raw: &str) -> Option<String> {
+    let host = web(raw).map(host_part).unwrap_or_default();
+    if host.is_ascii() {
+        return Some(raw.to_owned());
+    }
+    let url = Url::parse(raw).ok()?;
+    Some(raw.replacen(host, url.host_str()?, 1))
+}
+
+/// The web address `raw` as it is opened and shown ([`ascii_host`]).
+pub fn as_opened(raw: &str) -> String {
+    ascii_host(raw).unwrap_or_else(|| raw.to_owned())
 }
 
 /// The links of `text` that `to` has a target for, which gets what each says and whether a link
@@ -191,9 +251,12 @@ fn in_line(
             .iter()
             .any(|p| rest.starts_with(p));
         if fresh && bare {
-            let end = rest
+            // An address like `[::1]` has brackets of its own.
+            let host = web(rest).filter(|h| h.starts_with('['));
+            let from = host.map_or(0, |h| rest.len() - h.len() + host_part(h).len());
+            let end = rest[from..]
                 .find(|c: char| c.is_whitespace() || "()[]<>`'\"|,;*".contains(c))
-                .unwrap_or(rest.len());
+                .map_or(rest.len(), |end| from + end);
             add(
                 "",
                 rest[..end].trim_end_matches(['.', ':', '!', '?']),
@@ -265,7 +328,7 @@ fn target(raw: &str, cwd: &str, named: bool) -> Option<String> {
     // A server of the session's own opens on its machine only: the view says so.
     let own = raw.strip_prefix("http://").filter(|_| is_own_server(raw));
     if let Some(rest) = raw.strip_prefix("https://").or(own) {
-        return address(raw, rest).then(|| raw.to_owned());
+        return address(raw, rest).then(|| ascii_host(raw)).flatten();
     }
     // Another scheme (`mailto:`, `file:`), a drive, someone's home (`~name/`).
     let scheme = raw.split_once(':').is_some_and(|(s, _)| {
@@ -320,6 +383,9 @@ fn without_line(path: &str) -> &str {
 
 /// The host of an address without its scheme and port.
 fn host_part(rest: &str) -> &str {
+    if let Some(end) = rest.find(']').filter(|_| rest.starts_with('[')) {
+        return &rest[..=end];
+    }
     rest.split(['/', '?', '#', ':']).next().unwrap_or_default()
 }
 
@@ -902,6 +968,272 @@ pub fn numbers(text: &str, repo: &str, known: &[u64], looks: &mut Vec<Look>) {
     }
 }
 
+/// Why an issue of a tracker does not open ([`Look::wont`]).
+pub const NO_ADDRESS: &str = "no address";
+
+/// Names of standards and the like that look like a tracker's.
+const NO_TRACKER: &[&str] = &[
+    "AES", "ANSI", "ARM", "BASE", "COVID", "CVE", "CWE", "EC", "EN", "FIPS", "GMT", "GPT", "HTTP",
+    "IEC", "IEEE", "IPV", "ISO", "MD", "MP", "PEP", "RFC", "RSA", "SHA", "TLS", "UCS", "USB",
+    "UTC", "UTF",
+];
+
+/// The ids of a tracker's issues that `text` names ("ABC-1710"), each once. None in an address or
+/// a path, nor one that goes on ("ABC-1710-fix").
+fn tracker_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices('-') {
+        let key = text[..at].bytes().rev();
+        let key = key.take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        let start = at - key.count();
+        let digits = text[at + 1..].bytes().take_while(u8::is_ascii_digit);
+        let end = at + 1 + digits.count();
+        let (key, rest) = (&text[start..at], &text[end..]);
+        let part = |c: char| c.is_alphanumeric() || "-_/\\@#=&%+.~".contains(c);
+        let more = {
+            let mut after = rest.chars();
+            let (one, two) = (after.next(), after.next());
+            // A stop ends it, "ABC-1.5" goes on.
+            one.is_some_and(|c| match c {
+                '.' => two.is_some_and(char::is_alphanumeric),
+                c => c.is_alphanumeric() || "-_@=".contains(c),
+            })
+        };
+        let id = &text[start..end];
+        let fine = (2..=10).contains(&key.len())
+            && key.starts_with(|c: char| c.is_ascii_uppercase())
+            && (1..=6).contains(&(end - at - 1))
+            && !text[at + 1..].starts_with('0')
+            && !text[..start].ends_with(part)
+            && !more
+            && !NO_TRACKER.contains(&key);
+        if fine && !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
+}
+
+/// [`Look::from`] of an issue whose address was built from another one's.
+pub const BUILT: &str = "built";
+/// [`Shown::from`] of where a tracker's issues are, by its own tools or the owner: the label is their
+/// key ("ABC"), the target what comes before an issue's id.
+pub const TRACKER: &str = "tracker";
+/// The same, only by a text in the tracker (a description, a comment), which may be anyone's: it
+/// overrules nothing.
+pub const TRACKER_TEXT: &str = "tracker_text";
+/// And of an issue's address that the owner typed.
+pub const TRACKER_OWNER: &str = "tracker_owner";
+
+/// An issue's page on a known tracker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrackerPage {
+    pub key: String,
+    pub id: String,
+    /// What comes before the id.
+    pub base: String,
+    /// All of the address, in lower case.
+    pub whole: String,
+}
+
+/// The pages of a known tracker's issues that `text` has the address of. Only these two forms, whole and on these very hosts:
+/// `https://linear.app/<workspace>/issue/ABC-12` and `https://<site>.atlassian.net/browse/ABC-12`.
+pub fn tracker_pages(text: &str) -> Vec<TrackerPage> {
+    let mut out = Vec::new();
+    for (at, scheme) in text.match_indices("https://") {
+        // In another address, or in a word, it is that one's.
+        let inside = |c: char| c.is_alphanumeric() || "/=&?%:@#+~_-.".contains(c);
+        if text[..at].ends_with(inside) {
+            continue;
+        }
+        let Some(len) = tracker_base(&text[at + scheme.len()..]) else {
+            continue;
+        };
+        let id = at + scheme.len() + len;
+        let rest = &text[id..];
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+        let (issue, after) = rest.split_at(end.unwrap_or(rest.len()));
+        let issue = issue.to_ascii_uppercase();
+        let mut next = after.chars();
+        let whole = match (next.next(), next.next()) {
+            (None, _) => true,
+            (Some('.' | ':' | '!'), then) => !then.is_some_and(char::is_alphanumeric),
+            (Some(c), _) => c.is_whitespace() || "/?#\"'`()[]<>{},;|*\\".contains(c),
+        };
+        let key = issue.split('-').next().unwrap_or_default();
+        if whole && tracker_ids(&issue) == [issue.as_str()] {
+            let ends = |c: char| c.is_whitespace() || "\"'`()[]<>{},;|*\\".contains(c);
+            let all = text[at..].split(ends).next().unwrap_or_default();
+            out.push(TrackerPage {
+                key: key.to_owned(),
+                base: text[at..id].to_owned(),
+                whole: all.trim_end_matches(['.', ':', '!', '?']).to_lowercase(),
+                id: issue,
+            });
+        }
+    }
+    out
+}
+
+/// How long the part before an issue's id is in `rest`, an address without its scheme, where that
+/// is one of [`tracker_pages`].
+fn tracker_base(rest: &str) -> Option<usize> {
+    let name = |t: &str, more: &str| {
+        let n = t.bytes();
+        let n = n.take_while(|b| b.is_ascii_alphanumeric() || more.as_bytes().contains(b));
+        Some(n.count()).filter(|n| *n > 0)
+    };
+    if let Some(ws) = rest.strip_prefix("linear.app/") {
+        let ws = &ws[name(ws, "-_")?..];
+        return Some(rest.len() - ws.strip_prefix("/issue/")?.len());
+    }
+    let site = &rest[name(rest, "-")?..];
+    Some(rest.len() - site.strip_prefix(".atlassian.net/browse/")?.len())
+}
+
+/// Where the issues of `key` are by the sources we trust, each place once; by texts in the tracker
+/// only where nothing better says so.
+fn places<'a>(shown: &'a [Shown], key: &str) -> Vec<&'a str> {
+    let sure = places_by(shown, key, TRACKER);
+    if sure.is_empty() {
+        return places_by(shown, key, TRACKER_TEXT);
+    }
+    sure
+}
+
+fn places_by<'a>(shown: &'a [Shown], key: &str, from: &str) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for s in shown.iter().filter(|s| s.from == from && s.label == key) {
+        let base = s.target.strip_prefix("https://");
+        let whole = base.is_some_and(|b| tracker_base(b) == Some(b.len()));
+        if whole && !out.iter().any(|o| o.eq_ignore_ascii_case(&s.target)) {
+            out.push(&s.target);
+        }
+    }
+    out
+}
+
+/// Whose issues they are on the page `target` of one, as it is shown: `linear.app/acme`.
+pub fn workspace(target: &str) -> Option<String> {
+    let page = tracker_pages(target).pop()?;
+    let base = page.base.strip_prefix("https://")?;
+    let base = base
+        .strip_suffix("/issue/")
+        .or(base.strip_suffix("/browse/"));
+    base.map(str::to_owned)
+}
+
+/// The address of the issue `id` that the owner typed last.
+fn owners<'a>(shown: &'a [Shown], id: &str) -> Option<&'a str> {
+    let mut typed = shown.iter().filter(|s| s.from == TRACKER_OWNER);
+    let page = typed.rfind(|s| tracker_pages(&s.target).iter().any(|p| p.id == id));
+    page.map(|s| s.target.as_str())
+}
+
+/// The issue whose page `target` is, where the sources we trust have its tracker in another place, or
+/// in several others.
+fn misplaced(target: &str, shown: &[Shown]) -> Option<TrackerPage> {
+    let page = tracker_pages(target).pop()?;
+    let known = places(shown, &page.key);
+    let there = known.iter().any(|b| b.eq_ignore_ascii_case(&page.base));
+    (!there && !known.is_empty()).then_some(page)
+}
+
+/// The issue `id` where the owner said it is, else where a source we trust has the others of its key:
+/// `None` where none does, or they name more than one place. `given`: it takes the place of an address
+/// the session gave, so a text in the tracker is not enough.
+fn placed(id: &str, shown: &[Shown], given: bool) -> Option<Look> {
+    if let Some(page) = owners(shown, id) {
+        return Some(Look::new(id.to_owned(), page.to_owned()));
+    }
+    let key = id.split('-').next()?;
+    let places = match given {
+        true => places_by(shown, key, TRACKER),
+        false => places(shown, key),
+    };
+    match places.as_slice() {
+        [one] => Some(built(one, id)),
+        _ => None,
+    }
+}
+
+fn built(base: &str, id: &str) -> Look {
+    Look {
+        from: BUILT.into(),
+        ..Look::new(id.to_owned(), format!("{base}{id}"))
+    }
+}
+
+/// Put right each of `looks` that is an issue's page in another workspace than the sources we trust
+/// name (`shown`): a session may guess that. Where they name several, or only a text says so, it is a
+/// `maybe`.
+pub fn right_workspace(looks: &mut Vec<Look>, shown: &[Shown]) {
+    for l in looks.iter_mut() {
+        let Some(page) = misplaced(&l.target, shown) else {
+            continue;
+        };
+        let Some(right) = placed(&page.id, shown, true) else {
+            l.maybe = l.wont.is_none();
+            continue;
+        };
+        // A name that is the wrong address goes with it.
+        if names_an_address(&l.label) {
+            l.label = right.label;
+        }
+        (l.target, l.from, l.wont) = (right.target, right.from, right.wont);
+    }
+    once(looks);
+}
+
+/// Whether the web address `target` is the page of the issue `id`. A branch of that name on a code
+/// host is none.
+fn is_page_of(target: &str, id: &str) -> bool {
+    let host = host_of(target).map(|h| h.split('/').next().unwrap_or_default());
+    let fine = target.starts_with("https://")
+        && host.is_some_and(|h| !["github.com", "gitlab.com", "bitbucket.org"].contains(&h));
+    let parts = target.split(['/', '?', '#', '=', '&']).skip(3);
+    fine && parts.into_iter().any(|p| p.eq_ignore_ascii_case(id))
+}
+
+/// Add the issues of a tracker that `text` names and `looks` doesn't have: with the address that the
+/// owner typed of them, or the session gave, in `looks` or `shown`, else one built from where the
+/// others of their key are. With none they are only named, where the words of the `judge` name them,
+/// or name something to look at and a source we trust knows their key ([`TRACKER`]).
+pub fn trackers(text: &str, shown: &[Shown], judge: Option<&str>, looks: &mut Vec<Look>) {
+    let ids = tracker_ids(text).into_iter();
+    let has =
+        |l: &Look, id: &String| is_page_of(&l.target, id) || tracker_ids(&l.label).contains(id);
+    let new: Vec<String> = ids
+        .filter(|id| !looks.iter().any(|l| has(l, id)))
+        .take(MAX_NUMBERS)
+        .collect();
+    for id in new {
+        let said = |s: &&Shown| ["message", "dialog"].contains(&s.from.as_str());
+        let mut given = shown.iter().filter(said);
+        let given = given.rfind(|s| is_page_of(&s.target, &id));
+        let page = given.map(|s| Look {
+            maybe: misplaced(&s.target, shown).is_some(),
+            ..Look::new(id.clone(), s.target.clone())
+        });
+        let look = match page {
+            Some(l) if !l.maybe => Some(l),
+            page => placed(&id, shown, page.is_some()).or(page),
+        };
+        let key = id.split('-').next().unwrap_or_default();
+        let named = |what: &str| tracker_ids(what).contains(&id) || !places(shown, key).is_empty();
+        match look {
+            Some(l) => looks.push(l),
+            None if judge.is_some_and(named) => looks.push(Look::unaddressed(id)),
+            None => {}
+        }
+    }
+}
+
+/// Whether one of `looks` opens and may be meant, though nothing says so.
+pub fn maybe(looks: &[Look]) -> bool {
+    looks.iter().any(|l| l.maybe && l.wont.is_none())
+}
+
 /// Whether one of `looks` may be the `what` a judge says to look at, and opens as far as anyone
 /// looked.
 pub fn shows(looks: &[Look], what: &str) -> bool {
@@ -994,7 +1326,7 @@ impl Wants {
             // Its label says what a web page is; a server of the session's own shows what it made.
             let named = Wants::of(label);
             return (self.pull && pull)
-                || (self.picture && (named.picture || low.starts_with("http://")))
+                || (self.picture && (named.picture || is_own_server(target)))
                 || (self.paper && (named.paper || address.contains("/blob/")));
         }
         let page = ends(&[".html", ".htm", ".pdf"]);
@@ -1020,6 +1352,8 @@ pub struct Meant<'a> {
     pub what: &'a str,
     /// All the question says.
     pub question: &'a str,
+    /// How many of its own looks stand in the question itself, not only in its message.
+    pub inside: usize,
     /// A judge says so; else only its words read as if ([`speaks_of`]).
     pub judged: bool,
 }
@@ -1072,7 +1406,8 @@ fn of_kind(s: &Shown, kinds: &[String]) -> bool {
 /// something is `meant` and none of them is that, what came before it: linked to in a message,
 /// else made. `at`: when the question was put. Nothing is better than the wrong thing: what came
 /// before is taken only where it shares a telling word with the question, or where the question
-/// says its kind and it is the last of that kind; and it is a `maybe` where only that much fits.
+/// says its kind and it is the last of that kind; and it is a `maybe` where only that much fits. What
+/// the question or its message links to is one too, where nothing is what a judge names.
 pub fn find(
     asking: Vec<Look>,
     shown: &[Shown],
@@ -1090,7 +1425,8 @@ pub fn find(
         return own;
     };
     let wants = Wants::of(meant.what);
-    let opens = |l: &Look| l.wont.is_none() && wants.fits(&l.label, &l.target);
+    let fits = |l: &Look| wants.fits(&l.label, &l.target) || l.named_in(meant.what);
+    let opens = |l: &Look| l.wont.is_none() && fits(l);
     if own.iter().any(opens) {
         // What is meant first.
         own.sort_by_key(|l| !l.may_be(meant.what));
@@ -1196,10 +1532,21 @@ pub fn find(
     let gone = || {
         named(false)
             .or_else(|| last_of_kind(false))
-            .filter(|_| own.is_empty())
+            .filter(|_| own.iter().all(|l| l.wont.as_deref() == Some(NO_ADDRESS)))
     };
     let mut found = found.or_else(gone).unwrap_or_default();
     found.retain(|f| !own.iter().any(|o| o.target == f.target));
+    let sure = found.iter().any(|l| !l.maybe);
+    if meant.judged && !sure {
+        own.iter_mut().for_each(|l| l.maybe = l.wont.is_none());
+        // What the question itself links to is nearer than a weak match from before.
+        let rest = own.split_off(meant.inside.min(own.len()));
+        let (first, dead): (Vec<_>, Vec<_>) = own.into_iter().partition(|l| l.maybe);
+        found.splice(0..0, first);
+        own = rest;
+        own.sort_by_key(|l| !l.maybe);
+        own.extend(dead);
+    }
     found.extend(own);
     found.truncate(MAX_LOOKS);
     found
@@ -1523,6 +1870,49 @@ mod tests {
         );
     }
 
+    /// The session's own server by any of its names: to look at, and no page that may say something.
+    #[test]
+    fn a_server_of_the_sessions_own_has_many_names() {
+        for host in [
+            "localhost",
+            "LocalHost:3000",
+            "localhost.:80",
+            "app.localhost:3000",
+            "127.0.0.1",
+            "127.8.9.1:80",
+            "0.0.0.0:3000",
+            "[::1]:3000",
+            "[::1]",
+            "[::]:80",
+            "[0:0:0:0:0:0:0:1]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            for scheme in ["http", "https"] {
+                let url = format!("{scheme}://{host}/a");
+                assert!(is_own_server(&url), "{url}");
+                assert_eq!(pages(&format!("See {url} or [x]({url}).")), [], "{url}");
+                for text in [format!("See {url} now"), format!("[x]({url})")] {
+                    let got = looks(&text, "/w");
+                    assert_eq!(targets(&got), [url.as_str()], "{text}");
+                }
+            }
+        }
+        for host in [
+            "localhost.example",
+            "mylocalhost",
+            "127.0.0.1.example",
+            "128.0.0.1",
+            "192.0.2.7",
+            "[::2]",
+            "wiki.example",
+        ] {
+            let url = format!("http://{host}/a");
+            assert!(!is_own_server(&url), "{url}");
+            assert_eq!(looks(&format!("[x]({url})"), "/w"), [], "{url}");
+            assert_eq!(targets(&pages(&format!("See {url} now"))), [url.as_str()]);
+        }
+    }
+
     #[test]
     fn other_schemes_and_other_homes_are_no_looks() {
         for text in [
@@ -1614,6 +2004,7 @@ mod tests {
         Some(Meant {
             what,
             question,
+            inside: 0,
             judged: true,
         })
     }
@@ -1652,6 +2043,388 @@ mod tests {
             mine
         );
         assert_eq!(find(own.clone(), &all, at, None), own);
+    }
+
+    /// What a judge names isn't there by that name, but there are links: each may be it.
+    #[test]
+    fn links_that_nothing_matches_are_maybes() {
+        let at = Some(60 * MIN);
+        let own = || looks("[log](/w/log.md) https://example.com/x", "/w");
+        let maybes = |all: &[Look]| all.iter().map(|l| l.maybe).collect::<Vec<_>>();
+        let got = find(own(), &[], at, judged("the eight mocks", ""));
+        assert_eq!(targets(&got), ["/w/log.md", "https://example.com/x"]);
+        assert_eq!(maybes(&got), [true, true]);
+        assert!(maybe(&got) && owes(&got, "the eight mocks", false));
+        // One that is gone may not be it, and comes last.
+        let mut gone = shown("log", "/w/log.md", 60 * MIN, "message");
+        gone.wont = Some("gone".into());
+        let got = find(own(), &[gone], at, judged("the eight mocks", ""));
+        assert_eq!(targets(&got), ["https://example.com/x", "/w/log.md"]);
+        assert_eq!(maybes(&got), [true, false]);
+        // Only the words of the question say so: nothing was looked for in vain.
+        let words = judged("the eight mocks", "").map(|m| Meant { judged: false, ..m });
+        assert_eq!(find(own(), &[], at, words), own());
+        // What the question itself links to comes before a weak match, a sure one before that.
+        let weak = [shown("The cart", "/w/cart.png", 50 * MIN, "message")];
+        for (inside, want) in [
+            (1, ["/w/log.md", "/w/cart.png", "https://example.com/x"]),
+            (0, ["/w/cart.png", "/w/log.md", "https://example.com/x"]),
+        ] {
+            let meant = judged("the eight mocks", "").map(|m| Meant { inside, ..m });
+            let got = find(own(), &weak, at, meant);
+            assert_eq!(targets(&got), want);
+            assert_eq!(maybes(&got), [true; 3]);
+        }
+        let meant = judged("the cart mock", "Is the cart mock fine?");
+        let got = find(own(), &weak, at, meant.map(|m| Meant { inside: 1, ..m }));
+        assert_eq!(targets(&got)[0], "/w/cart.png");
+        assert_eq!(maybes(&got), [false; 3]);
+        // It is called by its name.
+        let got = find(own(), &[], at, judged("the mocks in log.md", ""));
+        assert_eq!(maybes(&got), [false; 2]);
+        assert!(shows(&got, "the mocks in log.md"));
+    }
+
+    #[test]
+    fn a_trackers_issues_are_links_only_with_their_address() {
+        for (text, want) in [
+            ("Sign off ABC-1710 (and AB2-7)?", &["ABC-1710", "AB2-7"][..]),
+            ("ABC-1710: fine? `ABC-9`, ABC-1710.", &["ABC-1710", "ABC-9"]),
+            ("**ABC-1**\u{2019}s mocks, ABC-3/ABC-4", &["ABC-1", "ABC-3"]),
+            ("UTF-8, SHA-256, ISO-8601, A-1, abc-12, ABC-012", &[]),
+            (
+                "ABC-12-fix ABC-1.5 x/ABC-12 ABC-12x XABCDEFGHIJ-1 ABC-1234567 -",
+                &[],
+            ),
+            ("https://t.example/issue/ABC-5 caf\u{e9}-1 \u{c9}ABC-1", &[]),
+        ] {
+            assert_eq!(tracker_ids(text), want, "{text}");
+        }
+        let page = "https://t.example/w/issue/ABC-1710/the-form";
+        let said = [
+            shown("t.example", page, 5, "message"),
+            shown("x", "https://t.example/w/issue/ABC-17", 6, "message"),
+            shown("made", "https://t.example/browse/ABC-2", 7, "made"),
+            shown(
+                "branch",
+                "https://github.com/o/shop/tree/ABC-3",
+                8,
+                "message",
+            ),
+            shown("plain", "http://t.example/browse/ABC-4", 9, "message"),
+        ];
+        let text = "Is ABC-1710 fine, and ABC-2, ABC-3, ABC-4?";
+        let mut got = Vec::new();
+        trackers(text, &said, None, &mut got);
+        assert_eq!(got, [Look::new("ABC-1710".into(), page.into())]);
+        // The others by their names, where the judge named them.
+        let judge = Some("the mocks in ABC-2, ABC-3 and ABC-4");
+        let mut got = Vec::new();
+        trackers(text, &said, judge, &mut got);
+        let wont: Vec<_> = got.iter().map(|l| (&*l.label, l.wont.as_deref())).collect();
+        let none = Some(NO_ADDRESS);
+        let want = [
+            ("ABC-1710", None),
+            ("ABC-2", none),
+            ("ABC-3", none),
+            ("ABC-4", none),
+        ];
+        assert_eq!(wont, want);
+        assert!(got[1].may_be("the mocks in ABC-2") && !shows(&got[1..], "ABC-2"));
+        assert!(!maybe(&got));
+        // One that is linked to is there already.
+        let mut got = looks(
+            &format!("[the form]({page}) [ABC-2](https://t.example/x)"),
+            "/w",
+        );
+        trackers("ABC-1710 ABC-2", &said, judge, &mut got);
+        assert_eq!(got.len(), 2);
+        // What only looks like an id is named by nobody: not by the judge, nor by a source we trust.
+        let two = ["a", "b"].map(|ws| {
+            let base = format!("https://linear.app/{ws}/issue/");
+            shown("ABC", &base, 0, "tracker")
+        });
+        let text = "PHASE-2, WCAG-21, GDPR-7, ES-2015 or ABC-9?";
+        for (judge, want) in [
+            (None, &[][..]),
+            (Some("the eight mocks"), &["ABC-9"]),
+            (Some("the mocks of GDPR-7"), &["GDPR-7", "ABC-9"]),
+        ] {
+            let mut got = Vec::new();
+            trackers(text, &two, judge, &mut got);
+            let got: Vec<_> = got.iter().map(|l| &*l.label).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    /// Any issue of its key says where a tracker's issues are: two places say nothing.
+    #[test]
+    fn a_trackers_address_is_built_from_another_issues() {
+        let known = |key: &str, base: &str| shown(key, base, 0, "tracker");
+        let linear = "https://linear.app/shop/issue/";
+        let jira = "https://shop.atlassian.net/browse/";
+        let of = |known: &[Shown], text: &str| {
+            let mut got = Vec::new();
+            trackers(text, known, None, &mut got);
+            let of = |l: Look| (l.label, l.target, l.from);
+            got.into_iter().map(of).collect::<Vec<_>>()
+        };
+        let built = |id: &str, base: &str| (id.to_owned(), format!("{base}{id}"), BUILT.to_owned());
+        let all = [known("ABC", linear), known("SHOP", jira)];
+        assert_eq!(
+            of(&all, "ABC-1710, SHOP-2 or AB-3?"),
+            [built("ABC-1710", linear), built("SHOP-2", jira)]
+        );
+        // Two workspaces: whose it is nobody knows, but where the session said so.
+        let two = [known("ABC", linear), known("ABC", jira)];
+        assert_eq!(of(&two, "ABC-1710?"), []);
+        let page = "https://linear.app/shop/issue/ABC-1710/the-form";
+        for known in [&two[..], &all] {
+            let given = [known, &[shown("form", page, 5, "message")]].concat();
+            let want = ("ABC-1710".to_owned(), page.to_owned(), String::new());
+            assert_eq!(of(&given, "ABC-1710?"), [want]);
+        }
+        // An agent's word is held to the same: nothing else is built on.
+        for base in [
+            "https://linear.app/shop/issue",
+            "https://evil.example/shop/issue/",
+            "http://linear.app/shop/issue/",
+            "https://linear.app/a/b/issue/",
+        ] {
+            assert_eq!(of(&[known("ABC", base)], "ABC-1710?"), [], "{base}");
+        }
+        assert_eq!(of(&[shown("ABC", linear, 0, "message")], "ABC-1710?"), []);
+    }
+
+    /// Only what a tracker's own tools gave back, or the owner typed, says which workspace it is; and
+    /// what the owner typed is never replaced.
+    #[test]
+    fn a_trusted_source_is_right_about_the_workspace() {
+        let base = |ws: &str| format!("https://linear.app/{ws}/issue/");
+        let trusted = |ws: &str| shown("ABC", &base(ws), 0, "tracker");
+        let text = |ws: &str| shown("ABC", &base(ws), 0, "tracker_text");
+        let page = |ws: &str| format!("{}ABC-1710/the-form", base(ws));
+        let short = |ws: &str| format!("{}ABC-1710", base(ws));
+        let given = |ws: &str| shown("form", &page(ws), 5, "message");
+        let typed = |ws: &str| shown("ABC", &short(ws), 0, "tracker_owner");
+        let none = Some(NO_ADDRESS);
+        for (known, want, maybe) in [
+            // Nothing is given of this issue.
+            (
+                vec![trusted("right")],
+                (&*short("right"), BUILT, None),
+                false,
+            ),
+            (vec![], ("ABC-1710", "", none), false),
+            (
+                vec![trusted("right"), trusted("other")],
+                ("ABC-1710", "", none),
+                false,
+            ),
+            // The session gave an address.
+            (vec![given("wrong")], (&page("wrong"), "", None), false),
+            (
+                vec![trusted("right"), given("wrong")],
+                (&short("right"), BUILT, None),
+                false,
+            ),
+            (
+                vec![trusted("right"), given("Right")],
+                (&page("Right"), "", None),
+                false,
+            ),
+            (
+                vec![trusted("right"), trusted("other"), given("other")],
+                (&page("other"), "", None),
+                false,
+            ),
+            (
+                vec![trusted("right"), trusted("other"), given("wrong")],
+                (&page("wrong"), "", None),
+                true,
+            ),
+            // Only a text in the tracker has another issue's: enough to build on, not to overrule.
+            (vec![text("right")], (&short("right"), BUILT, None), false),
+            (
+                vec![text("right"), given("wrong")],
+                (&page("wrong"), "", None),
+                true,
+            ),
+            (
+                vec![text("right"), given("right")],
+                (&page("right"), "", None),
+                false,
+            ),
+            (
+                vec![text("right"), text("other")],
+                ("ABC-1710", "", none),
+                false,
+            ),
+            (
+                vec![text("other"), trusted("right")],
+                (&short("right"), BUILT, None),
+                false,
+            ),
+            (
+                vec![text("wrong"), trusted("right"), given("wrong")],
+                (&short("right"), BUILT, None),
+                false,
+            ),
+            // The owner typed it.
+            (
+                vec![trusted("mine"), typed("mine")],
+                (&short("mine"), "", None),
+                false,
+            ),
+            (
+                vec![
+                    trusted("mine"),
+                    typed("mine"),
+                    trusted("right"),
+                    given("wrong"),
+                ],
+                (&short("mine"), "", None),
+                false,
+            ),
+        ] {
+            let mut got = Vec::new();
+            trackers("ABC-1710?", &known, Some("ABC-1710"), &mut got);
+            let l = &got[0];
+            let is = (&*l.target, &*l.from, l.wont.as_deref());
+            assert_eq!((got.len(), is, l.maybe), (1, want, maybe), "{known:?}");
+            // The same where the question itself has the address.
+            if let Some(g) = known.iter().find(|s| s.from == "message") {
+                let mut own = looks(&format!("[the form]({0}) or {0}", g.target), "/w");
+                right_workspace(&mut own, &known);
+                let is = (&*own[0].target, &*own[0].from, own[0].wont.as_deref());
+                assert_eq!((own.len(), is, own[0].maybe), (1, want, maybe), "{known:?}");
+                assert_eq!(own[0].label, "the form");
+                // Its name is no address that it doesn't open.
+                let mut own = looks(&g.target, "/w");
+                right_workspace(&mut own, &known);
+                assert_eq!(
+                    own[0].label.contains("wrong"),
+                    own[0].target.contains("wrong")
+                );
+            }
+        }
+        // Other links are left alone.
+        let mut own = looks("https://example.com/ABC-1710 /w/a.png", "/w");
+        let was = own.clone();
+        right_workspace(&mut own, &[trusted("right"), trusted("other")]);
+        assert_eq!(own, was);
+        let jira = "https://acme.atlassian.net/browse/ABC-1";
+        assert_eq!(workspace(jira).as_deref(), Some("acme.atlassian.net"));
+        assert_eq!(workspace(&page("acme")).as_deref(), Some("linear.app/acme"));
+        assert_eq!(workspace("https://example.com/ABC-1"), None);
+    }
+
+    /// A host is read as a browser does, and shown as what it is.
+    #[test]
+    fn a_host_is_what_a_browser_takes_it_for() {
+        let wide =
+            "http://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}:80/a";
+        for own in [
+            "http://127.1/a",
+            "http://2130706433:80/a",
+            "http://0x7f000001/a",
+            "http://0/a",
+            "http://0177.0.0.1/a",
+            "http://[::ffff:7f00:1]/a",
+            wide,
+        ] {
+            assert!(is_own_server(own), "{own}");
+            assert_eq!(pages(&format!("See {own} now")), [], "{own}");
+        }
+        assert!(!is_own_server("http://2130706434.example/a"));
+        // A letter of another alphabet: "\u{430}pple".
+        let text =
+            "See https://\u{430}pple.example/a?b=\u{e9} or [it](https://\u{430}pple.example/c).";
+        let got = looks(text, "/w");
+        let want = [
+            (
+                "xn--pple-43d.example/a?b=\u{e9}",
+                "https://xn--pple-43d.example/a?b=\u{e9}",
+            ),
+            ("it", "https://xn--pple-43d.example/c"),
+        ];
+        let got: Vec<_> = got.iter().map(|l| (&*l.label, &*l.target)).collect();
+        assert_eq!(got, want);
+        // What no browser opens is no link.
+        assert_eq!(looks("https://a\u{430}%zz.example/a", "/w"), []);
+    }
+
+    #[test]
+    fn only_an_issues_page_of_a_known_tracker_says_where_it_is() {
+        let linear = |ws: &str| format!("https://linear.app/{ws}/issue/");
+        let jira = "https://my-shop.atlassian.net/browse/".to_owned();
+        let tracker_bases = |text: &str| {
+            let of = |p: TrackerPage| (p.key, p.base);
+            tracker_pages(text).into_iter().map(of).collect::<Vec<_>>()
+        };
+        for (text, key, base) in [
+            (
+                "https://linear.app/shop/issue/ABC-12",
+                "ABC",
+                linear("shop"),
+            ),
+            (
+                "See (https://linear.app/my-shop/issue/ABC-12/the-form?a=b#c).",
+                "ABC",
+                linear("my-shop"),
+            ),
+            (
+                "{\"url\":\"https://linear.app/shop/issue/ab2-12\"}",
+                "AB2",
+                linear("shop"),
+            ),
+            (
+                "<https://linear.app/Shop/issue/ABC-12>",
+                "ABC",
+                linear("Shop"),
+            ),
+            (
+                "https://my-shop.atlassian.net/browse/ABC-12?focused=1",
+                "ABC",
+                jira.clone(),
+            ),
+            (
+                "https://my-shop.atlassian.net/browse/ABC-12.\nMore",
+                "ABC",
+                jira,
+            ),
+        ] {
+            assert_eq!(tracker_bases(text), [(key.to_owned(), base)], "{text}");
+        }
+        for text in [
+            "http://linear.app/shop/issue/ABC-12",
+            "https://linear.app.evil.example/shop/issue/ABC-12",
+            "https://evil.example/linear.app/shop/issue/ABC-12",
+            "https://evil.example/?to=https://linear.app/shop/issue/ABC-12",
+            "https://evil.example/https://linear.app/shop/issue/ABC-12",
+            "https://me@linear.app/shop/issue/ABC-12",
+            "https://linear.app:8443/shop/issue/ABC-12",
+            "https://linear.app/shop/issues/ABC-12",
+            "https://linear.app/shop/project/ABC-12",
+            "https://linear.app/shop/team/ABC-12/issue/ABC-12",
+            "https://linear.app/sh%2Fop/issue/ABC-12",
+            "https://linear.app//issue/ABC-12",
+            "https://linear.app/shop/issue/ABC-12x",
+            "https://linear.app/shop/issue/ABC-12-the-form",
+            "https://linear.app/shop/issue/ABC-1\u{2026}",
+            "https://linear.app/shop/issue/ABC-12@evil.example",
+            "https://linear.app/shop/issue/ABC-12.evil",
+            "https://linear.app/shop/issue/ABC-",
+            "https://linear.app/shop/issue/",
+            "https://atlassian.net/browse/ABC-12",
+            "https://a.b.atlassian.net/browse/ABC-12",
+            "https://shop.atlassian.net.evil.example/browse/ABC-12",
+            "https://me:pw@shop.atlassian.net/browse/ABC-12", // pooltime-allow-private: an invented sign-in in an address
+            "https://shop.atlassian.net/wiki/browse/ABC-12",
+            "https://shop.atlassian.net/issues/ABC-12",
+        ] {
+            assert_eq!(tracker_bases(text), [], "{text}");
+        }
     }
 
     #[test]
@@ -1825,6 +2598,7 @@ mod tests {
         let ask = |question: &str, all: &[Shown], at: u64| {
             let what = speaks_of(question);
             let meant = what.as_deref().map(|what| Meant {
+                inside: 0,
                 what,
                 question,
                 judged: false,

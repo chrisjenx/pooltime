@@ -73,6 +73,7 @@ fn wont(l: &Look) -> Option<&'static str> {
         "folder" => "a folder",
         "big" => "too big",
         "refused" => "not allowed",
+        looks::NO_ADDRESS => "no address",
         _ => "won't open",
     })
 }
@@ -215,10 +216,12 @@ impl App {
         i.looks.iter().any(|l| l.wont.is_none())
     }
 
-    /// Whether the server says that nothing it is told to look at was linked to.
+    /// Whether the server says that nothing it is told to look at was linked to, nor anything that may
+    /// be it.
     pub(super) fn gave_no_link(&self, i: &AItem, b: &Brief) -> bool {
         let told = |c: &String| c == server_capability::ASSISTANT_LOOKS;
-        let owes = |what: &str| looks::owes(&i.looks, what, self.page_pr(i, b).is_some());
+        let pull = || self.page_pr(i, b).is_some();
+        let owes = |what: &str| !looks::maybe(&i.looks) && looks::owes(&i.looks, what, pull());
         b.look_first.as_deref().is_some_and(owes) && self.snap.server_capabilities.iter().any(told)
     }
 
@@ -282,6 +285,11 @@ impl App {
                 .map(|w| format!(" ({w})"))
                 .or(failed.then(|| " (not opened)".to_owned()))
                 .or(l.unchecked.then(|| " (not checked)".to_owned()))
+                // The session never linked it.
+                .or((l.from == looks::BUILT).then(|| {
+                    let of = looks::workspace(&l.target);
+                    format!(" (built{})", of.map_or(String::new(), |w| format!(", {w}")))
+                }))
         };
         let origin = |l: &Look| {
             let how = if l.from == "made" { "made" } else { "from" };

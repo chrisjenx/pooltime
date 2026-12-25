@@ -340,8 +340,12 @@ impl App {
             },
             at: ask.at,
             why: ask.why,
-            option: ask.missing == [Missing::Steps]
-                && (i.brief.as_deref()).is_some_and(ItemBrief::steps_elsewhere),
+            // What may have it is named: to ask is one way, not the suggestion.
+            option: match ask.missing.as_slice() {
+                [Missing::Steps] => (i.brief.as_deref()).is_some_and(ItemBrief::steps_elsewhere),
+                [Missing::Link] => crate::fleet::looks::maybe(&i.looks),
+                _ => false,
+            },
         })
     }
 
@@ -568,6 +572,9 @@ impl App {
         let grey = Style::new().fg(GREY);
         let what = ask::short(&o.missing);
         match o.stage {
+            Stage::Offered if o.option && o.missing == [Missing::Link] => {
+                Span::styled("links that may be it", grey)
+            }
             Stage::Offered if o.option => Span::styled("I found no steps", grey),
             Stage::Offered => Span::styled(format!("I'd ask for {what}"), grey),
             Stage::Waiting => Span::styled(format!("asked for {what}"), grey),

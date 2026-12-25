@@ -109,6 +109,13 @@ impl Names {
         }
         let parts = Names::parts(at);
         let whole = parts.join("/");
+        // A page that is no file is known by whose it is.
+        if at.contains("://") && parts.last().is_some_and(|p| !p.contains('.')) {
+            return match parts[..] {
+                [host, .., last] if parts.len() > 2 => format!("{host}/…/{last}"),
+                _ => whole,
+            };
+        }
         // Its line in the file is no other file.
         let file = |p: &str| match p.rsplit_once(':') {
             Some((f, n)) if n.bytes().all(|b| b.is_ascii_digit()) => f.to_owned(),
@@ -138,8 +145,10 @@ impl Names {
 impl Linker<'_> {
     /// How the path or address `at` shows.
     fn named(&self, at: &str) -> String {
+        let issue = || looks::tracker_pages(at).pop().map(|p| p.id);
         match (self.names, Numbered::at(at)) {
             (None, _) => at.to_owned(),
+            (Some(_), None) if issue().is_some() => issue().unwrap_or_default(),
             (Some(_), Some(n)) => n.label(self.repo),
             (Some(names), None) => names.name(at),
         }
@@ -254,13 +263,14 @@ impl Linker<'_> {
     fn address(&self, addr: &str) -> Option<(To, String)> {
         let addr = addr.trim();
         if addr.starts_with("http://") || addr.starts_with("https://") {
+            let url = looks::as_opened(addr);
             return safe_url(addr).then(|| {
                 (
                     To {
-                        url: addr.to_owned(),
+                        url: url.clone(),
                         fg: None,
                     },
-                    addr.to_owned(),
+                    url,
                 )
             });
         }
@@ -294,12 +304,10 @@ impl Linker<'_> {
             w
         };
         if (core.starts_with("https://") || core.starts_with("http://")) && safe_url(core) {
+            let url = looks::as_opened(core);
             return around(Piece {
-                text: self.named(core),
-                to: Some(To {
-                    url: core.to_owned(),
-                    fg: None,
-                }),
+                text: self.named(&url),
+                to: Some(To { url, fg: None }),
             });
         }
         let number = core.strip_prefix('#').and_then(|n| n.parse::<u64>().ok());
@@ -1388,6 +1396,21 @@ mod tests {
     }
 
     #[test]
+    fn a_host_of_another_alphabet_shows_as_it_is_looked_up() {
+        let l = Linker::default();
+        let real = "https://xn--pple-43d.example/a";
+        let odd = "https://\u{430}pple.example/a";
+        for text in [odd.to_owned(), format!("[{odd}]({odd})")] {
+            let words = l.words(&text);
+            assert_eq!(
+                texts(&words[0]),
+                [(real.into(), Some(real.into()))],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn a_cut_wrap_ends_in_an_ellipsis() {
         let l = Linker::default();
         let words = l.words("one two three four five six");
@@ -1420,7 +1443,7 @@ mod tests {
     fn a_name_is_as_short_as_tells_it_apart() {
         let text = "Is ~/shop/docs/old/plan.md (or /tmp/x/new/plan.md:12) like \
                     https://shop.example/a/b.html?x=1#y, https://shop.example/, ~/shop/art/ and \
-                    https://github.com/acme/shop/issues/7, or dist/*.js, `cat ~/shop/a.md` and either/or?";
+                    https://github.com/acme/shop/issues/7, https://linear.app/acme/issue/ABC-12/the-guide, or dist/*.js, `cat ~/shop/a.md` and either/or?";
         let names = Names::of([text].into_iter());
         let l = Linker {
             names: Some(&names),
@@ -1429,7 +1452,7 @@ mod tests {
         };
         let shown =
             "Is old/plan.md (or new/plan.md:12) like b.html, https://shop.example/, art/ and \
-                     #7, or dist/*.js, `cat ~/shop/a.md` and either/or?";
+                     #7, ABC-12, or dist/*.js, `cat ~/shop/a.md` and either/or?";
         assert_eq!(as_written(&l.shown(text)), shown);
         // Where nothing opens a file it is no link.
         let links = l
@@ -1437,7 +1460,13 @@ mod tests {
             .into_iter()
             .flatten()
             .filter(|p| p.to.is_some());
-        assert_eq!(links.count(), 3);
+        assert_eq!(links.count(), 4);
+        let page = |at: &str| names.name(at);
+        assert_eq!(page("https://shop.example/log?a=1"), "shop.example/log");
+        assert_eq!(
+            page("http://localhost:3000/a/b/sizes/"),
+            "localhost:3000/…/sizes"
+        );
         // The same file twice, and a line of it, are one.
         let names = Names::of(["~/a/b.md and ~/a/b.md:3, a.b"].into_iter());
         assert_eq!(names.name("~/a/b.md:3"), "b.md:3");
