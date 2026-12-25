@@ -541,6 +541,62 @@ fn the_line_after_the_last_step_is_on_the_row() {
     assert!(text.contains("+5 more") && text.contains("→ all 10 lines as written"));
 }
 
+/// What the message has besides the passage is counted too: it may say that none of it is to be done.
+#[test]
+fn lines_outside_the_passage_are_counted_on_the_row() {
+    let mut v = job(json!([step("Set Retention to 30 days", true)]));
+    let line = json!({"n": 1, "text": "Set Retention to 30 days", "step": 0});
+    v["brief"]["passages"] = json!([{"from": "issue #163", "link": ISSUE, "of": 1, "rest": 2,
+        "lines": [line]}]);
+    for (w, h) in [(120, 40), (80, 24)] {
+        let text = screen(&app(v.clone()), w, h);
+        assert!(text.contains("→ 1 of 3 lines as written"), "{text}");
+    }
+    let mut a = app(v.clone());
+    press(&mut a, KeyCode::Right);
+    assert!(screen(&a, 120, 40).contains("+2 lines around this, not shown"));
+    // One whose lines had no room.
+    let all = v["brief"]["passages"].as_array_mut().unwrap();
+    all.push(json!({"from": "issue #170", "of": 7, "lines": []}));
+    let mut a = app(v);
+    assert!(screen(&a, 120, 40).contains("→ 1 of 10 lines as written"));
+    press(&mut a, KeyCode::Right);
+    assert!(screen(&a, 120, 40).contains("… 7 lines left out here"));
+}
+
+/// Steps over the most are marked on the card and counted on the row.
+#[test]
+fn steps_that_are_not_in_the_list_are_told() {
+    let mut v = job(json!([step("Set box 1 to on", true)]));
+    let lines = json!([{"n": 1, "text": "- Set box 1 to on", "step": 0},
+        {"n": 2, "text": "- Set box 2 to on", "extra": true},
+        {"n": 3, "text": "- Set box 3 to on", "extra": true}]);
+    v["brief"]["passages"] =
+        json!([{"from": "issue #163", "link": ISSUE, "of": 3, "lines": lines}]);
+    let mut a = app(v);
+    assert!(screen(&a, 120, 40).contains("Set box 1 to on  issue #163 · +2 more"));
+    press(&mut a, KeyCode::Right);
+    assert!(screen(&a, 120, 40).contains("▸ - Set box 3 to on"));
+}
+
+/// Which message a step is from, where another one than the asking one says it.
+#[test]
+fn a_step_of_an_earlier_message_says_which() {
+    let mut v = job(json!([{"do": "Press Save", "from": "an earlier message"},
+        {"do": "Reboot it", "from": "message"}]));
+    let line = |text: &str, n: u32| json!([{"n": 1, "text": text, "step": n}]);
+    v["brief"]["passages"] = json!([
+        {"from": "an earlier message", "at": NOW - 40 * MIN, "of": 1, "lines": line("Press Save", 0)},
+        {"from": "message", "of": 1, "lines": line("Reboot it", 1)}]);
+    let when = crate::fleet::view::assistant::clock(NOW - 40 * MIN);
+    let text = screen(&app(v), 120, 40);
+    assert!(
+        text.contains(&format!("Press Save  an earlier message, {when}")),
+        "{text}"
+    );
+    assert!(text.contains("Reboot it  its message"), "{text}");
+}
+
 /// Places that the question doesn't point to are named, and to ask it is still the suggestion.
 #[test]
 fn to_ask_is_the_pick_where_only_other_messages_have_a_list() {

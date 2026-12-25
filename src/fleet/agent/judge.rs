@@ -347,6 +347,10 @@ pub struct JudgeInput {
     pub question: Option<String>,
     /// The questions of the dialog it has open, as they are.
     pub dialog: Vec<pooltime_plugin::Question>,
+    /// When what asks was written, and when the owner last said something there, in whatever way (Unix
+    /// ms).
+    pub asked_at: Option<u64>,
+    pub heard_at: Option<u64>,
     /// A buried ask: the message that holds the question. `said` has [`ASK_STOOD_HERE`] in its
     /// place, or is all from after it.
     pub asks: Option<String>,
@@ -382,6 +386,8 @@ impl Default for JudgeInput {
             said_ats: Vec::new(),
             question: None,
             dialog: Vec::new(),
+            asked_at: None,
+            heard_at: None,
             asks: None,
             transcript_path: None,
             cwd: None,
@@ -430,10 +436,10 @@ impl JudgeInput {
             });
         };
         if let Some(q) = &self.question {
-            put(q, None, When::Asks, false);
+            put(q, self.asked_at, When::Asks, false);
         }
         if let Some(m) = &self.asks {
-            put(m, None, When::Asks, m.len() > MAX_ASK_BYTES);
+            put(m, self.asked_at, When::Asks, m.len() > MAX_ASK_BYTES);
         }
         let stood = self.said.iter().position(|m| m == ASK_STOOD_HERE);
         let mut room = said_room(self.asks.as_deref(), self.question.as_deref());
@@ -464,6 +470,14 @@ impl JudgeInput {
             first.again = self.asks.is_some();
         }
         out
+    }
+
+    /// What earlier looks marked, where the owner said nothing since it asked: that may turn it around.
+    fn marks(&self) -> &[TodoRead] {
+        match self.heard_at {
+            Some(at) if self.asked_at.is_none_or(|asked| at > asked) => &[],
+            _ => &self.marks,
+        }
     }
 
     /// Read the issues and documents it names. Its folder is one the run may read by now.
@@ -1291,9 +1305,12 @@ pub async fn judge(
     let schema = serde_json::to_string(&verdict_schema())?;
     let args = judge_args(&schema, model, &dirs, &judge_prompt(&input));
     let answer: Value = run_claude(cli, work_dir, &args, timeout).await?;
-    let mut verdict = settled(answer, &input)?;
+    // An odd text may take its time.
+    let transcript = input.transcript_path.clone();
+    let settle = tokio::task::spawn_blocking(move || settled(answer, &input));
+    let mut verdict = settle.await??;
     // What it quotes of the owner's is looked up here, where the transcript is.
-    let (said, transcript) = (verdict.grounds.take(), input.transcript_path.clone());
+    let said = verdict.grounds.take();
     verdict.grounds =
         tokio::task::spawn_blocking(move || super::grounds::check(said, transcript.as_deref()))
             .await?;
@@ -1309,10 +1326,7 @@ pub fn settled(mut answer: Value, input: &JudgeInput) -> Result<JudgeVerdict> {
     // Only steps that stand in what it was given.
     let todo = std::mem::take(&mut verdict.brief.todo);
     let also = input.also.clone();
-    let steps = passage::grounded(todo, &input.own_said(), &input.named, also, &input.marks);
-    if steps.kept {
-        verdict.brief.job = Some(true);
-    }
+    let steps = passage::grounded(todo, &input.own_said(), &input.named, also, input.marks());
     (verdict.brief.todo, verdict.brief.passages) = (steps.todo, steps.passages);
     (verdict.brief.also, verdict.brief.todo_read) = (steps.also, steps.read);
     let own = input.own_words();
@@ -1425,6 +1439,15 @@ pub async fn gather(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
     let (question, asks, said) = asked_of(&peek, stall);
+    // The message that asks, the dialog, or else the last message.
+    let asked_at = match (&asks, &peek.question) {
+        (Some(m), _) => asking_message(None, &peek, stall)
+            .filter(|(text, _)| text == m)
+            .and_then(|(_, at)| at),
+        (None, Some(q)) => q.at,
+        (None, None) => peek.said_at,
+    };
+    let heard_at = peek.last_user_at.max(peek.answered_at).max(peek.asked_at);
     let dialog = match peek.question {
         Some(q) if stall != StallKind::BuriedAsk => q.questions,
         _ => Vec::new(),
@@ -1445,6 +1468,8 @@ pub async fn gather(
         said_ats: peek.said_ats,
         question,
         dialog,
+        asked_at,
+        heard_at,
         asks,
         transcript_path,
         cwd,
@@ -1461,7 +1486,7 @@ pub async fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::proto::{ItemBrief, Verdict};
+    use crate::fleet::proto::{ItemBrief, TodoStep, Verdict};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -2696,6 +2721,48 @@ mod tests {
         assert_eq!((got.text.as_str(), got.cut), ("Do it.", true));
     }
 
+    /// Marks stay only where nobody said anything after what asks.
+    #[test]
+    fn what_the_owner_said_since_is_read_anew() {
+        let kept = |asked_at, heard_at| {
+            let input = JudgeInput {
+                marks: vec![TodoRead::default()],
+                asked_at,
+                heard_at,
+                ..JudgeInput::default()
+            };
+            !input.marks().is_empty()
+        };
+        assert!(kept(Some(5), Some(4)) && kept(Some(5), None) && kept(None, None));
+        assert!(!kept(Some(5), Some(6)) && !kept(None, Some(6)));
+    }
+
+    /// A step that was marked doesn't make a job of what the judge says is none.
+    #[tokio::test]
+    async fn a_kept_step_makes_no_job() {
+        let fake = Fake::new(
+            r#"{"structured_output":{"stall":"question","verdict":"hold","ask_type":"physical",
+            "reason":"r","confidence":"high","decision_key":"k","job":false,"todo":[]}}"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = JudgeInput {
+            said: vec!["Is it set? Press Save after.".into()],
+            ..JudgeInput::default()
+        };
+        let quote = TodoStep {
+            text: "Press Save after".into(),
+            ..TodoStep::default()
+        };
+        let first = passage::grounded(vec![quote], &input.own_said(), &[], Vec::new(), &[]);
+        input.marks = first.read.into_iter().collect();
+        let guard = Guard::new(None, dir.path().join("home"), []);
+        let work = work_dir(&dir.path().join("state"));
+        let cli = fake.cli();
+        let v = judge(&cli, &work, input, None, Duration::from_secs(30), &guard);
+        let brief = v.await.unwrap().brief;
+        assert_eq!((brief.job, brief.todo.len()), (Some(false), 1));
+    }
+
     /// The document its message names is read for the judge, and only what stands in it, or in the
     /// message, is a step.
     #[tokio::test]
@@ -2751,30 +2818,6 @@ mod tests {
         );
         let named = "### issue #163\n<<<session-text F00D\nSet it\n>>>session-text F00D";
         assert!(p.contains(named), "{p}");
-    }
-
-    /// A step that an earlier look marked stays, and with it that there is something to do, whatever
-    /// the judge says this time.
-    #[test]
-    fn a_kept_step_keeps_the_job() {
-        let answer = |job: bool, todo: Value| {
-            json!({"stall": "question", "verdict": "hold", "ask_type": "physical", "reason": "r",
-                "confidence": "high", "decision_key": "k", "job": job, "todo": todo})
-        };
-        let mut input = JudgeInput {
-            said: vec!["Is it set? Press Save after.".into()],
-            ..JudgeInput::default()
-        };
-        let quote = json!([{"quote": "Press Save after", "from": "message"}]);
-        let first = settled(answer(true, quote), &input).unwrap().brief;
-        input.marks = first.todo_read.clone().into_iter().collect();
-        let again = settled(answer(false, json!([])), &input).unwrap().brief;
-        assert_eq!((again.job, &again.todo), (Some(true), &first.todo));
-        assert_eq!(again.todo.len(), 1);
-        // Nothing is kept for another question.
-        input.said = vec!["Is it up? Press Save after.".into()];
-        let other = settled(answer(false, json!([])), &input).unwrap().brief;
-        assert_eq!((other.job, other.todo.len()), (Some(false), 0));
     }
 
     /// The facts come through, and are said in the summary for a server that doesn't know them.
