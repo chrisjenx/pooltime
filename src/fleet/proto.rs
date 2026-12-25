@@ -788,6 +788,9 @@ pub struct SessionInfo {
     /// it. Not sent.
     #[serde(skip)]
     pub pid: Option<u32>,
+    /// Its running shells, which the agent makes [`SessionInfo::shell_waits`] of. Not sent.
+    #[serde(skip)]
+    pub background: crate::fleet::claude::state::Background,
     /// Fields from a newer agent this build doesn't know; kept so a server passes them through.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -863,6 +866,7 @@ impl Default for SessionInfo {
             needs_you: None,
             shell_waits: Vec::new(),
             pid: None,
+            background: Default::default(),
             extra: serde_json::Map::new(),
         }
     }
@@ -946,10 +950,11 @@ pub enum FlagSource {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellWait {
+    /// The shell's id: the first one's, for a command started over soon after it ended.
     pub shell_id: String,
     /// As [`NeedsYou::what`].
     pub what: String,
-    /// Unix milliseconds the shell started.
+    /// Unix milliseconds that shell started.
     pub since: u64,
     /// The session has no running turn and no other pending work than this shell.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2872,6 +2877,10 @@ pub struct ReportAnswer {
     /// names with its port, `inference_url`). A profile using one of them moves to the relay.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inference_relay_urls: Vec<String>,
+    /// The machine's sessions tagged automated, whose shells it needn't check. Left out by
+    /// older servers, which ignore such a session's flag all the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automated: Vec<String>,
 }
 
 /// Which pooltime version a fleet's machines follow (`pooltime server update-policy`).
@@ -5414,6 +5423,7 @@ mod tests {
             update: None,
             inference_relay: false,
             inference_relay_urls: Vec::new(),
+            automated: Vec::new(),
             assistant: Some(MachineAssistant {
                 needs_you: BTreeMap::from([("claude-work".to_string(), 1)]),
                 paused: false,

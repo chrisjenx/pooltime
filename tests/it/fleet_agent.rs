@@ -620,6 +620,79 @@ async fn a_change_to_a_sessions_files_is_reported_at_once() {
     agent.stop().await;
 }
 
+/// The agent checks a shell that has run for ten minutes and reports it by itself; not one of a
+/// session tagged automated.
+#[tokio::test]
+async fn a_shell_that_waits_on_the_owner_flags_its_session() {
+    let ids = ["aaaa1111", "bbbb2222"].map(|j| (j, format!("{j}-0000-0000-0000-000000000001")));
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let db = dir.path().join("fleet.db");
+    let tags = server::automated::AutomatedStore::open(&db).unwrap();
+    tags.put(&ids[1].1, &Default::default()).unwrap();
+    let settings = Settings {
+        fleet_db: Some(db),
+        ..Settings::default()
+    };
+    let server = Server::start_with(dir, 0, settings);
+    let fleet = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    // Beside what the fake does: answer a check, and use the profile folder it is given.
+    let script = format!(
+        r#": > "$CLAUDE_CONFIG_DIR/.claude.json"
+if [ "$1" = -p ]; then
+  echo "check $*" | tr '\n' ' ' >> "$FAKE_DIR/checks.log"
+  echo '{{"structured_output":{{"waits_on_owner":true,"sure":true,"what":"Plug in your phone"}}}}'
+  exit
+fi
+{FAKE_CLAUDE}"#
+    );
+    std::fs::write(fake.dir.path().join("claude.sh"), script).unwrap();
+    let since = pooltime::util::now_ms() - 20 * 60_000;
+    let mut rows = Vec::new();
+    for (job, sid) in &ids {
+        rows.push(
+            json!({"id": job, "sessionId": sid, "name": job, "cwd": repo.path(),
+            "kind": "background", "state": "working", "status": "idle", "pid": 4343}),
+        );
+        let dir = fake.dir.path().join("config/jobs").join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = json!({"sessionId": sid, "state": "working", "tempo": "idle", "fan": [
+            {"id": format!("b-{job}"), "kind": "shell", "label": format!("./wait-{job}.sh"),
+             "startedAt": since}]});
+        std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    }
+    let listing = Value::Array(rows).to_string();
+    std::fs::write(fake.dir.path().join("agents.json"), listing).unwrap();
+
+    let mut cfg = join_and_configure(&server, "mini", &fake, fleet.path(), repo.path()).await;
+    cfg.report_every = Duration::from_millis(200);
+    let agent = spawn_agent(cfg, &fake);
+    let view = View::new(&server).await;
+    let flag = || async {
+        let snap = view.snapshot().await?;
+        let s = snap
+            .sessions
+            .into_iter()
+            .find(|s| s.info.session_id == ids[0].1)?;
+        s.info.needs_you
+    };
+    eventually("the flag", || async { flag().await.is_some() }).await;
+    let flag = flag().await.unwrap();
+    assert_eq!(
+        (flag.what.as_str(), flag.since),
+        ("Plug in your phone", since)
+    );
+    assert_eq!(flag.shell_id.as_deref(), Some("b-aaaa1111"));
+    assert!(flag.blocked, "it has nothing else to do");
+    // Time for the other one's check, if there were one.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let checks = std::fs::read_to_string(fake.dir.path().join("checks.log")).unwrap();
+    assert_eq!(checks.matches("check -p").count(), 1, "{checks}");
+    assert!(checks.contains("./wait-aaaa1111.sh"));
+    agent.stop().await;
+}
+
 #[tokio::test]
 async fn agent_reports_pins_prs_and_creation_time_and_serves_pin() {
     let server = Server::new();

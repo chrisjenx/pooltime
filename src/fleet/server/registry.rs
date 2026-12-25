@@ -529,6 +529,15 @@ impl Registry {
         self.automated.get(session_id)
     }
 
+    /// The sessions tagged automated that `machine` reported last.
+    pub fn automated_on(&self, machine: &str) -> Vec<String> {
+        let sessions = self.report_of(machine).map_or(&[][..], |r| &r.sessions);
+        let ids = sessions.iter().map(|s| &s.session_id);
+        ids.filter(|id| self.automated.contains_key(*id))
+            .cloned()
+            .collect()
+    }
+
     pub fn start_on(&self) -> StartOn {
         self.start_on
     }

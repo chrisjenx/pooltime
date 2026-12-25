@@ -22,6 +22,7 @@ pub mod refresh;
 pub mod refs;
 pub mod reply;
 pub mod rewind;
+pub mod shell_call;
 pub mod state;
 pub mod transcript;
 

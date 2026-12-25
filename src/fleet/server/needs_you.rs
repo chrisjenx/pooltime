@@ -158,7 +158,7 @@ impl NeedsYouStore {
 }
 
 /// `what` on one line of at most [`WHAT_MAX`] characters; `None` when nothing is left.
-pub(super) fn one_line(what: &str) -> Option<String> {
+pub(crate) fn one_line(what: &str) -> Option<String> {
     one_line_of(what, WHAT_MAX)
 }
 

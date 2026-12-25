@@ -298,7 +298,14 @@ fn entry(item: &Value, config_dir: &Path, pinned: &[String]) -> Option<Row> {
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok())
         .filter(|p| !crate::fleet::peers::entry::is_standin(&config_dir.join("sessions"), *p));
+    // A process that has ended leaves its shells in the job file.
+    let background = job
+        .as_ref()
+        .zip(status)
+        .map(|(j, s)| j.background(s))
+        .unwrap_or_default();
     let info = SessionInfo {
+        background,
         claude: super::refresh::info(config_dir, pid, &job_id),
         automated: None,
         needs_you: None,
@@ -396,6 +403,21 @@ mod tests {
         std::fs::create_dir_all(&job).unwrap();
         std::fs::write(job.join("state.json"), body).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_a_running_session_has_shells() {
+        let dir = config_with_job(
+            "aaaa1111",
+            r#"{"fan":[{"id":"b1","kind":"shell","label":"./wait.sh","startedAt":1}]}"#,
+        );
+        let shells = |more: &str| {
+            let json = format!(r#"[{{"id":"aaaa1111","sessionId":"s1"{more}}}]"#);
+            let rows = parse_agents(&json, dir.path()).unwrap();
+            rows[0].background.shells.len()
+        };
+        assert_eq!(shells(r#","status":"idle""#), 1);
+        assert_eq!(shells(""), 0, "its process has ended");
     }
 
     /// Terminal sessions aren't rows, but they are there: what they started isn't left behind.

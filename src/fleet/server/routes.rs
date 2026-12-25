@@ -635,6 +635,7 @@ async fn report(
     // Every report, even one listing none: a kept old copy no longer listed is gone.
     state.feed_moves(&p.name, moves);
     state.sample_weights(&p.name);
+    let automated = state.registry().automated_on(&p.name);
     // The report is recorded either way: an assistant answer that can't be made is left out.
     let mut answer = match &state.assistant {
         Some(a) => match assistant::report_answer(&state, a, p.name).await {
@@ -646,6 +647,7 @@ async fn report(
         },
         None => ReportAnswer::default(),
     };
+    answer.automated = automated;
     answer.update = Some(state.fleet_update());
     (answer.inference_relay, answer.inference_relay_urls) = state.inference_relay();
     Ok(Json(answer).into_response())
