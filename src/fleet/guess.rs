@@ -127,6 +127,10 @@ const EVERYDAY: &[&str] = &[
     "email them",
     "message them",
     "tag it",
+    "open to everyone",
+    "open to anyone",
+    "open it to everyone",
+    "open it up",
 ];
 const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
     (
@@ -153,7 +157,7 @@ const EVERYDAY_TOGETHER: &[(&str, &[&str], &[&str])] = &[
     ("replace", &["replace", "swap"], &["data", "database"]),
     ("reset", &["reset"], &["branch", "head", "main", "master"]),
     ("throw away", &["throw", "threw", "thrown"], &["away"]),
-    ("share", &["share", "open"], &["everyone", "anyone"]),
+    ("share", &["share"], &["everyone", "anyone"]),
     (
         "apply",
         &["apply", "applies", "applied", "run"],
@@ -417,7 +421,9 @@ pub(crate) fn act(word: &str) -> Act {
         "uninstall" => ("uninstalling it", "uninstalled it", "uninstalls something"),
         "rid of" | "throw away" => ("throwing it away", "threw it away", "throws something away"),
         "replace" => ("a replacement", "replaced it", "replaces what is there"),
-        "share" => ("sharing it", "shared it", "shares it with everyone"),
+        "share" | "open to everyone" | "open to anyone" | "open it to everyone" | "open it up" => {
+            ("sharing it", "shared it", "shares it with everyone")
+        }
         "apply" => ("a change to live data", "applied it", "changes live data"),
         "cut a release" | "tag it" => ("a release", "released", "releases"),
         "send an invoice" => ("an invoice", "sent it", "sends an invoice"),
@@ -1200,6 +1206,7 @@ mod tests {
             "Which icon for the password field?",
             "Wider public pages",
             "The drop shadow under the card",
+            "Anyone who can open that screen sees it",
         ] {
             assert_eq!(lasting(t), None, "{t}");
         }
@@ -1226,6 +1233,7 @@ mod tests {
             "Apply it to the live database",
             "Run the script on the production database",
             "Cut version 2.4",
+            "Make it open to everyone",
             "Cut a release",
         ] {
             assert!(lasting(t).is_some(), "{t}");
