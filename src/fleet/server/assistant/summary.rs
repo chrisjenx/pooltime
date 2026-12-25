@@ -807,6 +807,32 @@ fn denies(sentence: &str) -> bool {
     })
 }
 
+/// What `sentence` says before it ends in "and nothing waits", as a sentence: only where that is a
+/// clause of its own at its very end, and what comes before stands without it.
+fn before_denial(sentence: &str) -> Option<String> {
+    const LEANS: &[&str] = &[
+        "after", "although", "as", "because", "before", "both", "if", "now", "once", "since",
+        "though", "until", "when", "while", "with",
+    ];
+    let joins = ["; ", " and ", " but "].iter();
+    let at = joins.filter_map(|j| Some((sentence.rfind(j)?, j.len())));
+    let (at, join) = at.max()?;
+    let (head, tail) = (&sentence[..at], &sentence[at + join..]);
+    let first = |t: &str| {
+        t.split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let denial = ["nothing", "none", "no", "nobody"].contains(&first(tail).as_str());
+    let ends = !tail.contains([',', ';', ':', '(', ')']) && denies(tail);
+    let whole = head.split_whitespace().count() > 2
+        && !LEANS.contains(&first(head).as_str())
+        && !denies(head);
+    let head = head.trim_end_matches([',', ' ']);
+    (denial && ends && whole).then(|| format!("{head}."))
+}
+
 /// `s` without the sentences that say nothing waits on the owner, where something does
 /// (`waits`): a decision may be there only to be waved through, and still is one.
 pub(crate) fn no_denial(s: ProjectSummary, waits: bool) -> ProjectSummary {
@@ -815,11 +841,14 @@ pub(crate) fn no_denial(s: ProjectSummary, waits: bool) -> ProjectSummary {
     }
     let rid = |text: Option<String>| {
         let text = text?;
-        let kept: Vec<&str> = text
+        let kept = text
             .split_inclusive(". ")
             .map(str::trim)
-            .filter(|t| !denies(t))
-            .collect();
+            .filter_map(|t| match denies(t) {
+                true => before_denial(t),
+                false => Some(t.to_owned()),
+            });
+        let kept: Vec<String> = kept.collect();
         (!kept.is_empty()).then(|| kept.join(" "))
     };
     ProjectSummary {
@@ -969,7 +998,6 @@ mod tests {
             "No decisions wait on you.",
             "No decision is waiting for you.",
             "None of the designs need you.",
-            "The search is fixed, and nothing is waiting.",
             "Nothing for you to do.",
             "Nothing blocks you.",
             "Nothing is holding you up.",
@@ -980,6 +1008,35 @@ mod tests {
             let left = "The cart is built. The logo is drawn.";
             assert_eq!(said(&text, true).as_deref(), Some(left), "{no}");
             assert_eq!(said(&text, false), Some(text));
+        }
+        // What a sentence says before that stays.
+        for (text, left) in [
+            (
+                "The cart is built and nothing waits.",
+                Some("The cart is built."),
+            ),
+            (
+                "The search is fixed, and nothing is waiting.",
+                Some("The search is fixed."),
+            ),
+            (
+                "The cart is built; nothing needs you!",
+                Some("The cart is built."),
+            ),
+            (
+                "The logo is drawn and the cart is built, but nothing needs you. All pass.",
+                Some("The logo is drawn and the cart is built. All pass."),
+            ),
+            // Not where more follows, or nothing whole comes before.
+            ("The cart is built and nothing waits, so far.", None),
+            ("Now that the cart is built, nothing needs you.", None),
+            ("Once it is built and nothing waits.", None),
+            ("The cart is built, no input needed.", None),
+            ("As the cart is built, nothing waits.", None),
+            ("Today, nothing needs you.", None),
+            ("Nothing waits and nothing needs you.", None),
+        ] {
+            assert_eq!(said(text, true).as_deref(), left, "{text}");
         }
         // These are no denials.
         for yes in [

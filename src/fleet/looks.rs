@@ -3,6 +3,8 @@
 //! never what a judge says is there. Never read here, only named; the session's agent looks
 //! whether each opens ([`crate::fleet::claude::shown`]).
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use pooltime_plugin::Shown;
 use serde::{Deserialize, Serialize};
 
@@ -150,10 +152,22 @@ pub fn pages(text: &str) -> Vec<Look> {
     })
 }
 
-/// Whether `target` is a server that the session runs, which opens on its machine only.
+/// Whether `target` is a server that the session runs, which opens on its machine only: one at any
+/// name or address of the machine itself.
 pub fn is_own_server(target: &str) -> bool {
-    let rest = target.strip_prefix("http://");
-    rest.is_some_and(|r| ["localhost", "127.0.0.1"].contains(&host_part(r)))
+    let host = web(target).map(host_part).unwrap_or_default();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    let six = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    if let Some(ip) = six.and_then(|h| h.parse::<Ipv6Addr>().ok()) {
+        let four = ip.to_ipv4_mapped();
+        return ip.is_loopback()
+            || ip.is_unspecified()
+            || four.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    }
+    host == "localhost" || host.ends_with(".localhost")
 }
 
 /// The links of `text` that `to` has a target for, which gets what each says and whether a link
@@ -217,9 +231,12 @@ fn in_line(
             .iter()
             .any(|p| rest.starts_with(p));
         if fresh && bare {
-            let end = rest
+            // An address like `[::1]` has brackets of its own.
+            let host = web(rest).filter(|h| h.starts_with('['));
+            let from = host.map_or(0, |h| rest.len() - h.len() + host_part(h).len());
+            let end = rest[from..]
                 .find(|c: char| c.is_whitespace() || "()[]<>`'\"|,;*".contains(c))
-                .unwrap_or(rest.len());
+                .map_or(rest.len(), |end| from + end);
             add(
                 "",
                 rest[..end].trim_end_matches(['.', ':', '!', '?']),
@@ -346,6 +363,9 @@ fn without_line(path: &str) -> &str {
 
 /// The host of an address without its scheme and port.
 fn host_part(rest: &str) -> &str {
+    if let Some(end) = rest.find(']').filter(|_| rest.starts_with('[')) {
+        return &rest[..=end];
+    }
     rest.split(['/', '?', '#', ':']).next().unwrap_or_default()
 }
 
@@ -1105,7 +1125,7 @@ impl Wants {
             // Its label says what a web page is; a server of the session's own shows what it made.
             let named = Wants::of(label);
             return (self.pull && pull)
-                || (self.picture && (named.picture || low.starts_with("http://")))
+                || (self.picture && (named.picture || is_own_server(target)))
                 || (self.paper && (named.paper || address.contains("/blob/")));
         }
         let page = ends(&[".html", ".htm", ".pdf"]);
@@ -1647,6 +1667,49 @@ mod tests {
             looks("[x](a.png)", "").is_empty(),
             "no folder to put it after"
         );
+    }
+
+    /// The session's own server by any of its names: to look at, and no page that may say something.
+    #[test]
+    fn a_server_of_the_sessions_own_has_many_names() {
+        for host in [
+            "localhost",
+            "LocalHost:3000",
+            "localhost.:80",
+            "app.localhost:3000",
+            "127.0.0.1",
+            "127.8.9.1:80",
+            "0.0.0.0:3000",
+            "[::1]:3000",
+            "[::1]",
+            "[::]:80",
+            "[0:0:0:0:0:0:0:1]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            for scheme in ["http", "https"] {
+                let url = format!("{scheme}://{host}/a");
+                assert!(is_own_server(&url), "{url}");
+                assert_eq!(pages(&format!("See {url} or [x]({url}).")), [], "{url}");
+                for text in [format!("See {url} now"), format!("[x]({url})")] {
+                    let got = looks(&text, "/w");
+                    assert_eq!(targets(&got), [url.as_str()], "{text}");
+                }
+            }
+        }
+        for host in [
+            "localhost.example",
+            "mylocalhost",
+            "127.0.0.1.example",
+            "128.0.0.1",
+            "192.0.2.7",
+            "[::2]",
+            "wiki.example",
+        ] {
+            let url = format!("http://{host}/a");
+            assert!(!is_own_server(&url), "{url}");
+            assert_eq!(looks(&format!("[x]({url})"), "/w"), [], "{url}");
+            assert_eq!(targets(&pages(&format!("See {url} now"))), [url.as_str()]);
+        }
     }
 
     #[test]
