@@ -2630,8 +2630,7 @@ Code's own question dialog, a question each:
 | `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
 | `nothing_asked` | the assistant's: the session asked nothing | the assistant's |
 
-The server compares the words with what the session wrote, and says `my_options` or `my_wording` where the judge
-claimed more. An open dialog is never the judge's to word: only the picks are, and those only while the options
+The server compares the words with what the session wrote and goes by that, not by what the judge claims. An open dialog is never the judge's to word: only the picks are, and those only while the options
 are the ones it read.
 
 - `pick`: the options (from 0) the assistant would take, several only with `multi_select`; `basis`: what that

@@ -63,12 +63,13 @@ fn same(own: &[Question], judged: &[DialogQuestion]) -> bool {
 }
 
 /// The decision, each pick screened. Empty where a view has to make it: a question in the session's
-/// text that no judge read, or one from before dialogs, and a permission prompt.
+/// text that no judge read, or one from before dialogs, and a permission prompt. (A dialog of the
+/// session's that speaks of approving something is filed as such a prompt too, and is passed on.)
 pub fn made(of: &Of) -> Vec<DialogQuestion> {
-    if of.stall == StallKind::Permission {
+    let own = own(of.asked);
+    if of.stall == StallKind::Permission && own.is_empty() {
         return Vec::new();
     }
-    let own = own(of.asked);
     let judged = of.judged.map_or(&[][..], |(_, b)| &b.dialog);
     let mut dialog = if own.is_empty() {
         // One that couldn't be passed on whole is no text of the session's.

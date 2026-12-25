@@ -72,6 +72,7 @@ fn look(r: &Value) -> Result<Value> {
         "state": s.info.state,
         "needs": s.info.needs,
         "said": p.said,
+        "asks_in": kind.and_then(|k| Some(stall::asking_message(Some(&s), &p, k)?.0)),
         "question": judge::question_text(&p),
         "dialog": p.question.as_ref().map(|q| &q.questions),
         "own_question": kind.and_then(|k| run::own_question(&s, &p, k)),
@@ -133,7 +134,7 @@ fn read(r: &Value) -> Result<Value> {
         options: q.options.iter().map(option).collect(),
         more: 0,
     };
-    let message = input.said.last().cloned().unwrap_or_default();
+    let message = text(r, "asks_in");
     let asked = AskedOf {
         text: message.clone(),
         dialog: input.dialog.iter().map(question).collect(),

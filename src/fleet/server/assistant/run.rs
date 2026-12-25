@@ -5147,6 +5147,15 @@ mod tests {
             let q = dialog(dialog_item(needs, one(), v).await).remove(0);
             assert_eq!((q.question.as_str(), q.pick.len(), q.why), (Q, 0, None));
         }
+        // One that speaks of approving is filed as a permission prompt: still its dialog, and never
+        // a pick.
+        let approves = "answer: Which kettle goes first? (needs your approval)";
+        let guess = decides(Q, &LABELS, 1, "rule");
+        let i = dialog_item(approves, one(), Some(with(vec![guess]))).await;
+        assert_eq!(i.stall, StallKind::Permission);
+        let q = dialog(i).remove(0);
+        assert_eq!((q.question.as_str(), q.pick.len()), (Q, 0));
+        assert!(q.why.is_some());
         // What the session recommends is no reason of the owner's, and nor is a rule nobody found.
         let session = decides(Q, &LABELS, 0, "session");
         let q = dialog(dialog_item(needs, one(), Some(with(vec![session]))).await).remove(0);

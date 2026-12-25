@@ -235,7 +235,7 @@ class Run:
                     break
             if not verdict:
                 return failed
-            read = ask(self.helper, [{**request, "op": "read", "verdict": verdict}])[0]
+            read = ask(self.helper, [{**request, "op": "read", "verdict": verdict, "asks_in": case.get("asks_in")}])[0]
             if "error" in read:
                 return "the verdict could not be read"
             verdict, shown = read["verdict"], read["shown"]

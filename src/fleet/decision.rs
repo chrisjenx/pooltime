@@ -54,8 +54,8 @@ pub fn of_session(asked: &[Question], judged: &[DialogQuestion]) -> Vec<DialogQu
     asked.iter().enumerate().map(of).collect()
 }
 
-/// The dialog the judge made of what the session wrote (`message`). What it says are the session's
-/// words is only that where they stand there; its options are cut down to what can be sent.
+/// The dialog the judge made of what the session wrote (`message`). The words are the session's
+/// where they stand there, whatever the judge says; its options are cut down to what can be sent.
 pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion> {
     // Also as it was made to be shown: this runs where the session is, and on the server again.
     let there = [flat(message), flat(&guess::no_home_paths(message))];
@@ -87,12 +87,13 @@ pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion
         let its = stands(&q.question);
         q.whose = match q.whose {
             Whose::NothingAsked => Whose::NothingAsked,
+            // A bare "Yes" stands in many a message: that it is a list is the judge's to say.
             Whose::Its | Whose::ItsList
                 if its && !options.is_empty() && options.iter().all(|o| stands(&o.label)) =>
             {
                 Whose::ItsList
             }
-            Whose::Its | Whose::ItsList | Whose::MyOptions if its => Whose::MyOptions,
+            _ if its => Whose::MyOptions,
             _ => Whose::MyWording,
         };
         q.question = cut(one_line(&q.question), QUESTION);
@@ -168,6 +169,11 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
             q.pick.clear();
         }
         let mut no: Option<String> = None;
+        if of.stall == StallKind::Permission {
+            // Taken for a permission prompt: nothing is said on those.
+            q.pick.clear();
+            q.why = kind.map(capital);
+        }
         if !q.pick.is_empty() {
             let picked: Vec<&str> = q.pick.iter().map(|n| labels[*n]).collect();
             let reply = picked.join(", ");
@@ -231,7 +237,7 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
                 q.why = Some("This is yours to do.".into());
             } else if let Some(no) = no {
                 q.why = Some(capital(&no));
-            } else if had {
+            } else if had && of.stall != StallKind::Permission {
                 // What it says argues for a pick that is no option.
                 q.why = None;
             }
@@ -668,7 +674,8 @@ mod tests {
             (its, &["Searches", "Best sellers"], MyOptions, MyOptions),
             ("What should it show?", &list, ItsList, MyWording),
             ("What should it show?", &list, Its, MyWording),
-            (its, &list, MyWording, MyWording),
+            // It says so and copied the sentence all the same.
+            (its, &list, MyWording, MyOptions),
             ("Show the best sellers?", &list, NothingAsked, NothingAsked),
         ] {
             assert_eq!(
