@@ -2490,7 +2490,8 @@ those missing from a stall it holds for you, the assistant can ask the session f
   refused there too. An item refused for a dialog, or because the session was asked before, is no longer offered; after
   any other refusal it still is.
 
-The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
+The item stays under Needs you meanwhile. When the session asks again, in words or with nothing but a
+new dialog, its new question takes the item's place. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
 answer, or when the session stops without asking anything more, or on the same words.
 
@@ -2765,14 +2766,18 @@ are the ones it read.
   choosing it for you. The words of the question, the options and their descriptions decide, by what they do, as well as
   the judge: "Post it to the channel" or "Drop the old column" lasts, a word that is only the topic ("What colour
   for the price?", "Shows an error message") doesn't. What the assistant would send is held on either. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
-  of them last. Your own words count only where code found them in the session, typed by you.
+  of them last. `why` names an act only where the sentence that asks, the header or an option does: where only
+  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
 - On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and
   the session can be asked, the last option is the assistant's own (`means: "ask"`): it is no answer (the
   answer route refuses it) but the `ask` route.
 - It is left out where no judge read a question in text, for a permission prompt, and by an older server or agent.
-  `needs`, `parts`, `suggested_answers` and `recommend_*` still say the same as far as they can. Several
+  A dialog the session opened is never taken for a permission prompt, whatever its options are called ("Approve",
+  "Reject"): it is read and shown like any other. The assistant still never answers one that asks for approval.
+  `needs`, `parts`, `suggested_answers` and `recommend_*` still say the same as far as they can; `needs` and the
+  `ask` of a part are the sentence that asks, where a question is longer than 160 characters. Several
   picks to one question are only in `dialog`.
 - It stays on an answered item, with `answers` (also for what the assistant sent) saying what was answered.
 

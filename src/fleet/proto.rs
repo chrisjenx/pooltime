@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Care, Level};
+use crate::fleet::asking::asking;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -2539,6 +2540,8 @@ impl ItemBrief {
     pub const FACT_MAX: usize = 72;
     /// The most facts that are kept.
     pub const FACTS: usize = 4;
+    /// The longest of what the owner is asked, in one line.
+    pub const NEEDS_MAX: usize = 160;
     /// The longest step of what the owner is to do, and the most of them.
     pub const STEP_MAX: usize = 600;
     pub const STEPS: usize = 24;
@@ -2785,7 +2788,7 @@ impl ItemBrief {
             let pick = pick.filter(|n| *n < options.len());
             let mut part = BriefPart {
                 label: cut(one_line(&p.label), 40),
-                ask: cut(one_line(&p.ask), 160),
+                ask: cut(one_line(&asking(&p.ask).ask), Self::NEEDS_MAX),
                 options,
                 pick,
                 basis: None,
@@ -2877,7 +2880,7 @@ impl ItemBrief {
         let mut b = ItemBrief {
             summary: sentences(told.summary, 180),
             facts: told.facts,
-            needs: line(self.needs, 120),
+            needs: line(self.needs.map(|n| asking(&n).ask), Self::NEEDS_MAX),
             recommend_action: known(
                 self.recommend_action,
                 &["reply", "dismiss", "open", "wait", "none", Self::GUESS],
@@ -2945,25 +2948,41 @@ impl ItemBrief {
                 direction,
                 for_good: !of.reversible,
             };
+            // Said only of an act that is named where it is asked, or in an answer.
+            let asks: Vec<String> = (of.asked.iter().copied())
+                .chain(whole.iter().map(String::as_str))
+                .chain([needs.as_str()])
+                .map(|t| asking(t).ask)
+                .collect();
+            let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
+            let answers: Vec<&str> = of.suggested.iter().map(String::as_str).collect();
+            let named = || {
+                guess::barred(&guess::Asked {
+                    asked: &asks,
+                    around: &answers,
+                    ..asked
+                })
+            };
+            let judges = b.recommend_why.clone().unwrap_or_default();
             let why = if !b.is_guess() {
                 // Their answer to a like question is no ground for what can't be undone.
                 guess::needs_a_rule(&asked, false).then(|| {
-                    let named = guess::barred(&asked);
-                    named.unwrap_or_else(|| "this can't be undone.".to_owned())
+                    let for_good = (!of.reversible).then(|| "this can't be undone.".to_owned());
+                    named().or(for_good).unwrap_or(judges)
                 })
             } else if text.is_empty() {
                 // Not one of the answers: nothing to agree with, and the why is about it.
                 Some("none of the answers is backed by a rule or a past answer.".to_owned())
             } else {
                 kind.or_else(|| b.look_first.as_ref().map(|l| format!("look at {l} first.")))
-                    .or_else(|| guess::barred(&asked))
+                    .or_else(|| guess::barred(&asked).map(|_| named().unwrap_or(judges)))
             };
             match why {
                 Some(why) => {
                     b.recommend_action = Some("none".into());
                     b.recommend_reply = None;
                     b.recommend_basis = None;
-                    b.recommend_why = Some(why);
+                    b.recommend_why = Some(why).filter(|w| !w.is_empty());
                 }
                 None => b.mark_guess(),
             }
@@ -4684,6 +4703,51 @@ mod tests {
         };
         let t = b.tidy(&held(&[], &[])).unwrap();
         assert!(t.todo.is_empty() && !t.steps_elsewhere() && t.todo_read.is_none());
+    }
+
+    /// A long question is told by the sentence that asks, and barred by all of it; but why is never
+    /// an act that only the way to the question names.
+    #[test]
+    fn what_is_needed_is_the_sentence_that_asks() {
+        let before = "Background: the spring sale needs three small changes, and only one can go \
+                      first. All three are drafts: nothing is wired in, tested or deployed yet, \
+                      and each of them stands by itself.";
+        let of = |ask: &str| {
+            let all = format!("{before} {ask}");
+            let b = ItemBrief {
+                needs: Some(all.clone()),
+                recommend_action: Some("reply".into()),
+                recommend_reply: Some("The banner".into()),
+                recommend_basis: Some("guess".into()),
+                recommend_why: Some("It is seen by all.".into()),
+                ..ItemBrief::default()
+            };
+            let answers = list(&["The banner", "The guide"]);
+            b.tidy(&held(&answers, &[all.as_str()])).unwrap()
+        };
+        let t = of("Which one goes first?");
+        assert_eq!(t.needs.as_deref(), Some("Which one goes first?"));
+        assert_eq!(t.recommend_reply, None, "barred as before");
+        assert_eq!(t.recommend_why.as_deref(), Some("It is seen by all."));
+        let t = of("Which one should I deploy first?");
+        assert_eq!(t.recommend_reply, None);
+        assert_eq!(
+            t.recommend_why.as_deref(),
+            Some("this deploys, and that can't be undone.")
+        );
+        // Of several, too, and a sentence is not cut before its end.
+        let ask = "Which of the three changes for the spring sale should go first, so that the \
+                   other two can be built on what is there by the end of this very week?";
+        assert!((120..160).contains(&ask.chars().count()));
+        let mut b = ItemBrief {
+            needs: Some(ask.into()),
+            parts: two_parts("One?", "guess"),
+            ..ItemBrief::default()
+        };
+        b.parts[0].ask = format!("{before} {ask}");
+        let t = b.tidy(&held(&[], &[])).unwrap();
+        assert_eq!(t.needs.as_deref(), Some(ask));
+        assert_eq!(t.parts[0].ask, ask);
     }
 
     #[test]
