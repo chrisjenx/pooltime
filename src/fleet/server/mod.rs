@@ -2021,6 +2021,7 @@ mod tests {
             examples: Vec::new(),
             earlier: None,
             named: false,
+            marks: Vec::new(),
         };
         let (r, _) = tokio::join!(
             state.call("m1", judge, Duration::from_secs(5)),

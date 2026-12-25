@@ -111,8 +111,8 @@ fn also(title: &str, link: Option<String>, why: &str) -> TodoAlso {
     TodoAlso {
         label: label(title).to_owned(),
         link,
-        at: None,
         why: vec![why.to_owned()],
+        ..TodoAlso::default()
     }
 }
 
@@ -506,6 +506,30 @@ fn same_path(a: &str, b: &str) -> bool {
         p.split('#').next().unwrap_or(p).to_owned()
     };
     of(a) == of(b)
+}
+
+/// Whether `text` names the issue or document `a`.
+pub fn names_it(text: &str, a: &TodoAlso) -> bool {
+    let link = a.link.as_deref().unwrap_or_default();
+    if let Some((_, n)) = a.label.rsplit_once('#').filter(|_| !document(&a.label)) {
+        // As an address, of the issue or of its pull request; `#12` is not `#120`.
+        let ends =
+            |at: usize, s: &str| !text[at + s.len()..].starts_with(|c: char| c.is_ascii_digit());
+        let has = |s: &str| text.match_indices(s).any(|(at, s)| ends(at, s));
+        let repo = link.rsplitn(3, '/').nth(2).filter(|r| !r.is_empty());
+        let address = |kind| repo.is_some_and(|r| has(&format!("{r}/{kind}/{n}")));
+        return match a.label.starts_with('#') {
+            true => n.parse().is_ok_and(|n| bare(text).contains(&n)),
+            false => has(&a.label),
+        } || address("issues")
+            || address("pull");
+    }
+    paths_in_text(text).iter().any(|p| same_path(p, &a.label))
+}
+
+/// Whether `label` is an issue's or a document's, not a message's.
+pub fn is_named(label: &str) -> bool {
+    document(label) || label.contains('#')
 }
 
 /// The part of the markdown `doc` under a heading that `said` names.

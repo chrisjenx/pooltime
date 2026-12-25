@@ -2,6 +2,11 @@ use super::*;
 
 const LINK: &str = "https://github.com/o/shop/issues/163";
 
+/// What a first read makes of `steps`.
+fn grounded(steps: Vec<TodoStep>, said: &[Said], named: &[Named], also: Vec<TodoAlso>) -> Steps {
+    super::grounded(steps, said, named, also, &[])
+}
+
 fn step(quote: &str, from: &str) -> TodoStep {
     TodoStep {
         text: quote.into(),
@@ -707,7 +712,7 @@ fn a_steps_value_is_the_sources_and_a_place_is_named() {
             label: label.into(),
             target: target.into(),
         };
-        place(Some(p), own, &[])
+        super::place(Some(p), own, &[])
     };
     let there = at(
         "Store console › App content",
@@ -748,4 +753,263 @@ fn an_answer_to_pick_is_no_step() {
     let own = [asks, message("Now stop and remove it.")];
     let got = grounded(steps(), &own, &[], Vec::new());
     assert_eq!(todo(&got), ["Press Save first.", "Now stop and remove it."]);
+}
+
+/// The line right after the last step of a passage is flagged, whatever it says.
+#[test]
+fn the_line_after_the_last_step_is_told() {
+    let after = |text: &str, quotes: &[&str]| -> Vec<String> {
+        let got = quoted(text, quotes);
+        let lines = got.passages.into_iter().flat_map(|p| p.lines);
+        lines.filter(|l| l.after).map(|l| l.text).collect()
+    };
+    let list = "Do these:\n- Set A to 1\n- Set B to 2\n\nNot before Monday, though. Bye.";
+    for (text, quotes, want) in [
+        (
+            list,
+            &["Set A to 1", "Set B to 2"][..],
+            &["Not before Monday, though."][..],
+        ),
+        (list, &["Set A to 1"], &["- Set B to 2"]),
+        (
+            "Press Save now. Or rather, wait. Bye.",
+            &["Press Save now"],
+            &["Or rather, wait."],
+        ),
+        (
+            "Press Save now.\n\n## Later\n\nMore.",
+            &["Press Save now"],
+            &["## Later"],
+        ),
+        ("First this. Press Save now.", &["Press Save now"], &[]),
+    ] {
+        assert_eq!(after(text, quotes), want, "{text}");
+    }
+    // It stays where there isn't room for all.
+    let items: String = (1..40)
+        .map(|n| format!("{n}. Set box {n} to {}\n", "on and ".repeat(40)))
+        .collect();
+    let got = quoted(
+        &items,
+        &["Set box 3 to on and on", "Set box 30 to on and on"],
+    );
+    let n = got.passages[0].lines.iter().find(|l| l.after).map(|l| l.n);
+    assert_eq!(n, Some(31));
+}
+
+fn place(label: &str, why: &str) -> TodoAlso {
+    TodoAlso {
+        label: label.into(),
+        link: label.strip_prefix('#').map(|n| LINK.replace("163", n)),
+        why: vec![why.into()],
+        ..TodoAlso::default()
+    }
+}
+
+/// What the question names is first, then what its passages do, what wasn't read, and earlier
+/// messages with a list. What only other messages name is counted.
+#[test]
+fn other_places_come_by_how_near_they_are() {
+    let earlier = |text: &str| Said {
+        at: Some(77),
+        when: When::Earlier,
+        ..message(text)
+    };
+    let own = [
+        message("Set A to 1. It is in docs/shop.md and #12, like #163."),
+        earlier("- [ ] Check it\n- [ ] See #20 and #21"),
+        earlier("I closed #22, as docs/old.md says."),
+    ];
+    let named = [issue(&["Set B to 2, as in #40.", "Later: #41."], &[])];
+    let also = [
+        place("#20", TodoAlso::SKIPPED),
+        place("#21", TodoAlso::UNREAD),
+        place("#22", TodoAlso::SKIPPED),
+        place("docs/old.md", TodoAlso::UNREAD),
+        place("#41", TodoAlso::SKIPPED),
+        place("#40", TodoAlso::SKIPPED),
+        place("docs/shop.md", TodoAlso::UNREAD),
+        place("#12", TodoAlso::SKIPPED),
+        place("its messages before those", TodoAlso::SKIPPED),
+    ];
+    let quotes = vec![
+        step("Set A to 1", "message"),
+        step("Set B to 2", "issue #163"),
+    ];
+    let got = grounded(quotes, &own, &named, also.to_vec());
+    let want = [
+        "#163",
+        "docs/shop.md",
+        "#12",
+        "#40",
+        "#41",
+        "an earlier message",
+        "its messages before those",
+        "4 named in its other messages",
+    ];
+    assert_eq!(labels(&got), want);
+    let other: Vec<bool> = got.also.iter().map(|a| a.other).collect();
+    assert_eq!(other, [false, false, false, false, false, true, true, true]);
+    assert_eq!(got.also[7].more, 4);
+    // Too many: the count stays.
+    let many: Vec<_> = (100..140)
+        .map(|n| place(&format!("#{n}"), TodoAlso::SKIPPED))
+        .chain(also)
+        .collect();
+    let all: String = (100..140).map(|n| format!("#{n} ")).collect();
+    let own = [message(&all), own[1].clone(), own[2].clone()];
+    let got = grounded(Vec::new(), &own, &[], many);
+    assert_eq!(got.also.len(), ItemBrief::ALSO);
+    let last: Vec<&str> = labels(&got)[ItemBrief::ALSO - 2..].to_vec();
+    assert!(last[0].ends_with(" more"), "{last:?}");
+    assert!(
+        last[1].ends_with(" named in its other messages"),
+        "{last:?}"
+    );
+}
+
+/// Only places that the question, its passages or what wasn't read point to keep "ask it first" from
+/// being the suggestion.
+#[test]
+fn an_earlier_list_is_no_place_the_question_points_to() {
+    let brief = |s: Steps| ItemBrief {
+        passages: s.passages,
+        also: s.also,
+        ..ItemBrief::default()
+    };
+    let own = |asks: &str| {
+        let earlier = Said {
+            when: When::Earlier,
+            ..message("- Set A to 1\n- See #20")
+        };
+        [message(asks), earlier]
+    };
+    let also = || vec![place("#20", TodoAlso::SKIPPED)];
+    let got = grounded(Vec::new(), &own("Is it done?"), &[], also());
+    assert_eq!(got.also.len(), 2);
+    assert!(!brief(got).steps_elsewhere());
+    let got = grounded(Vec::new(), &own("Is #20 done?"), &[], also());
+    assert!(brief(got).steps_elsewhere());
+}
+
+/// Read again with nothing new, what was marked stays, whatever is quoted this time.
+#[test]
+fn marks_stay_while_the_question_and_its_sources_do() {
+    let own = [message(
+        "Do these, as #163 says:\n- Press Save\n- Reboot it\n- Press Save\n- Wait",
+    )];
+    let named = [issue(&["- Set A to 1\n- Set B to 2"], &[])];
+    let quote = |all: &[&str]| -> Vec<TodoStep> { all.iter().map(|q| step(q, "")).collect() };
+    let first = grounded(
+        quote(&["Reboot it", "Press Save", "Set A to 1"]),
+        &own,
+        &named,
+        Vec::new(),
+    );
+    let marks = ["Reboot it", "Press Save", "Set A to 1"];
+    assert_eq!(todo(&first), marks);
+    let was = [first.read.clone().unwrap()];
+    let again = |quotes: &[&str], own: &[Said], named: &[Named]| {
+        super::grounded(quote(quotes), own, named, Vec::new(), &was)
+    };
+    for quotes in [
+        &[][..],
+        &["Press Save"],
+        &["Set A to 1", "Reboot it"],
+        &["Not there"],
+    ] {
+        let got = again(quotes, &own, &named);
+        assert_eq!(todo(&got), marks, "{quotes:?}");
+        assert_eq!(got.passages, first.passages, "{quotes:?}");
+        assert_eq!(got.read, first.read, "{quotes:?}");
+        assert!(got.kept && !first.kept);
+    }
+    // One that is new comes too, but not one that isn't there.
+    let got = again(
+        &["Set B to 2", "Set C to 3", "Press Save", "Press Save"],
+        &own,
+        &named,
+    );
+    let more = [
+        "Press Save",
+        "Reboot it",
+        "Press Save",
+        "Set A to 1",
+        "Set B to 2",
+    ];
+    assert_eq!(todo(&got), more);
+    // Claude Code words what it needs anew each time; a newer message is no other question.
+    let told = |text: &str, again| Said {
+        again,
+        ..message(text)
+    };
+    let newer = Said {
+        when: When::Later,
+        ..message("Still waiting.")
+    };
+    let with = [own[0].clone(), told("the owner to press it", true), newer];
+    assert_eq!(todo(&again(&[], &with, &named)), marks);
+    // The same message twice: each has its own.
+    let twice = [own[0].clone(), message(&own[0].text)];
+    let quotes = quote(&["Reboot it", "Press Save", "Press Save", "Reboot it"]);
+    let first = grounded(quotes, &twice, &named, Vec::new());
+    let was = [first.read.clone().unwrap()];
+    let got = super::grounded(Vec::new(), &twice, &named, Vec::new(), &was);
+    assert_eq!((first.todo.len(), &got.todo), (4, &first.todo));
+    // Another question, an issue that says something else, or one that can't be read any more.
+    let with = [own[0].clone(), told("the owner to press it", false)];
+    assert!(again(&[], &with, &named).todo.is_empty());
+    let other = [issue(&["- Set A to 1\n- Set B to 3"], &[])];
+    assert!(again(&[], &own, &other).todo.is_empty());
+    assert!(again(&[], &own, &[]).todo.is_empty());
+    assert_eq!(again(&[], &own, &[]).read, None);
+}
+
+/// Where there are too many, those that were marked stay.
+#[test]
+fn a_new_step_never_takes_the_place_of_one_that_was_marked() {
+    let text: String = (1..40).map(|n| format!("- Set box {n} to on\n")).collect();
+    let own = [message(&text)];
+    let quote = |of: std::ops::Range<usize>| -> Vec<TodoStep> {
+        of.map(|n| step(&format!("Set box {n} to on"), "message"))
+            .collect()
+    };
+    let first = grounded(quote(10..34), &own, &[], Vec::new());
+    assert_eq!(first.todo.len(), ItemBrief::STEPS);
+    let was = [first.read.clone().unwrap()];
+    let got = super::grounded(quote(1..20), &own, &[], Vec::new(), &was);
+    assert_eq!(got.todo, first.todo);
+}
+
+/// A step that was marked keeps its value, and whether that is settled, whatever is quoted next.
+#[test]
+fn a_marked_step_stays_as_open_as_it_was() {
+    let own = [message(
+        "| Retention | 30 days |\n| Sharing | ask Kim |\n| Size | 5 |",
+    )];
+    let row = |quote: &str, open: bool| TodoStep {
+        open,
+        ..step(quote, "message")
+    };
+    let quotes = vec![
+        row("| Retention | 30 days |", false),
+        row("| Sharing | ask Kim |", true),
+    ];
+    let first = grounded(quotes, &own, &[], Vec::new());
+    let opens = |s: &Steps| s.todo.iter().map(|s| s.open).collect::<Vec<_>>();
+    assert_eq!(opens(&first), [false, true]);
+    assert_eq!(first.todo[0].value.as_deref(), Some("30 days"));
+    let was = [first.read.clone().unwrap()];
+    let turned = vec![
+        row("| Retention | 30 days |", true),
+        row("| Sharing | ask Kim |", false),
+    ];
+    for quotes in [Vec::new(), turned.clone()] {
+        let got = super::grounded(quotes, &own, &[], Vec::new(), &was);
+        assert_eq!((&got.todo, &got.read), (&first.todo, &first.read));
+    }
+    // One that comes new says so itself.
+    let quotes = [turned, vec![row("| Size | 5 |", true)]].concat();
+    let got = super::grounded(quotes, &own, &[], Vec::new(), &was);
+    assert_eq!(opens(&got), [false, true, true]);
 }

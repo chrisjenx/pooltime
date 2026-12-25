@@ -700,7 +700,8 @@
        },
        {
         "n": 13,
-        "text": "The rest of the form stays as it is."
+        "text": "The rest of the form stays as it is.",
+        "after": true
        }
       ]
      }
@@ -1323,7 +1324,8 @@
        },
        {
         "n": 13,
-        "text": "The rest of the form stays as it is."
+        "text": "The rest of the form stays as it is.",
+        "after": true
        }
       ]
      }
@@ -1663,7 +1665,8 @@
        },
        {
         "n": 6,
-        "text": "| Photos | asked the lawyer |"
+        "text": "| Photos | asked the lawyer |",
+        "after": true
        },
        {
         "n": 9,
@@ -1682,7 +1685,13 @@
      },
      {
       "label": "an earlier message",
-      "at": 1798116120000
+      "at": 1798116120000,
+      "other": true
+     },
+     {
+      "label": "4 named in its other messages",
+      "other": true,
+      "more": 4
      }
     ],
     "dialog": [

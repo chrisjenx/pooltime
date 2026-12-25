@@ -503,6 +503,61 @@ fn a_passage_is_whole_on_the_card_and_told_on_the_row() {
     assert!(!screen(&app(v), 80, 24).contains("as written"));
 }
 
+/// The line right after the last step is on the row, dimmed: it may turn the steps around.
+#[test]
+fn the_line_after_the_last_step_is_on_the_row() {
+    let with = |steps: usize| {
+        let name = |n: usize| format!("Set box {n} to on");
+        let all: Vec<Value> = (1..=steps).map(|n| step(&name(n), true)).collect();
+        let mut v = job(json!(all));
+        let line = |n: usize| json!({"n": n, "text": format!("- {}", name(n)), "step": n - 1});
+        let mut lines: Vec<Value> = (1..=steps).map(line).collect();
+        let last = "Not before Monday, though.";
+        lines.push(json!({"n": steps + 1, "text": last, "after": true}));
+        v["brief"]["passages"] = json!([{"from": "issue #163", "link": ISSUE, "of": steps + 1,
+            "lines": lines}]);
+        v
+    };
+    for (w, h) in [(120, 40), (80, 24)] {
+        let lines = lines_of(&app(with(2)), w, h);
+        let at = row_with(&lines, "To do");
+        assert!(lines[at + 1].contains("- Set box 2 to on  issue #163"));
+        assert!(
+            lines[at + 2].contains("Not before Monday, though."),
+            "{lines:?}"
+        );
+        // All of it is on the row.
+        assert!(!lines.join("\n").contains("as written"), "{lines:?}");
+    }
+    // Another item is told apart from the steps, not only by its colour.
+    let mut v = with(2);
+    v["brief"]["passages"][0]["lines"][2]["text"] = json!("- I'll set box 3");
+    let lines = lines_of(&app(v), 80, 24);
+    let at = row_with(&lines, "I'll set box 3");
+    assert!(!lines[at].contains("- I'll"), "{lines:?}");
+    // Behind a step that is only counted here it is told with the rest.
+    let text = screen(&app(with(9)), 120, 40);
+    assert!(!text.contains("Not before Monday"), "{text}");
+    assert!(text.contains("+5 more") && text.contains("→ all 10 lines as written"));
+}
+
+/// Places that the question doesn't point to are named, and to ask it is still the suggestion.
+#[test]
+fn to_ask_is_the_pick_where_only_other_messages_have_a_list() {
+    let with = |other: bool| {
+        let mut v = job(json!([]));
+        v["ask"] = json!({"missing": ["steps"], "state": "offered"});
+        v["brief"]["also"] = json!([
+            {"label": "an earlier message", "at": NOW - 40 * MIN, "other": other},
+            {"label": "7 named in its other messages", "other": true, "more": 7},
+        ]);
+        screen(&app(v), 120, 40)
+    };
+    assert!(with(true).contains("I'd do"), "{}", with(true));
+    assert!(!with(false).contains("I'd do"), "{}", with(false));
+    assert!(with(true).contains("7 named in its other messages"));
+}
+
 /// On this machine a file is given to the system, which would run a script.
 #[test]
 fn a_local_script_is_never_opened() {
