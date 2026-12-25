@@ -466,10 +466,21 @@ impl Fill {
 pub(super) struct Saw {
     of: Vec<DialogQuestion>,
     free: bool,
-    /// The session's message above them.
-    said: Option<String>,
+    /// The session's message above them: when it was written and, once it was fetched, its text.
+    said: Message,
     /// The steps of a job.
     steps: Vec<String>,
+}
+
+type Message = Option<(Option<u64>, Option<String>)>;
+
+/// Whether the message `is` says something else than `was`. One not fetched yet goes by its time.
+fn another_message(was: &Message, is: &Message) -> bool {
+    match (was, is) {
+        (Some((_, Some(was))), Some((_, Some(is)))) => was != is,
+        (Some((was, _)), Some((is, _))) => was != is,
+        _ => was.is_some() != is.is_some(),
+    }
 }
 
 /// `q` with only what decides an answer.
@@ -525,9 +536,21 @@ impl App {
         self.dialog_open(i).then(|| Saw {
             of: self.dialog_of(i).into_iter().map(deciding).collect(),
             free: self.dialog_free(i),
-            said: i.asked.as_deref().map(|a| a.text.trim().to_owned()),
+            said: i.asked.as_deref().map(|a| {
+                let text = (!a.short).then(|| a.text.trim().to_owned());
+                (a.at, text)
+            }),
             steps: job::deciding(i),
         })
+    }
+
+    /// The message of `i` came: that the owner saw the decision without it is no change.
+    pub(super) fn dialog_message_seen(&mut self, id: i64) {
+        let without = |s: &Saw| matches!(s.said, Some((_, None)));
+        if self.assistant.shown.get(&id).is_some_and(without) {
+            self.assistant.shown.remove(&id);
+            self.dialog_first_seen();
+        }
     }
 
     /// The cursor came to a decision: what it shows is what the owner sees. Not what changed since.
@@ -550,7 +573,7 @@ impl App {
         };
         let own = st.looked.get(&i.id).is_some_and(|l| l.at.is_some());
         was.of != is.of
-            || was.said != is.said
+            || another_message(&was.said, &is.said)
             || was.steps != is.steps
             || (is.free && !was.free && !own)
     }
@@ -779,7 +802,13 @@ impl App {
             });
         }
         if n < 2 {
-            return None;
+            // Several picks together are no one answer, which the line has else.
+            let s = f.of.first().filter(|s| s.q.multi_select)?;
+            let picks = s.marked().into_iter();
+            let picks = picks.filter_map(|n| s.q.options.get(n));
+            let picks: Vec<&str> = picks.map(|o| o.label.as_str()).collect();
+            let who = if is_guess(&s.q) { "guess" } else { "I'd say" };
+            return (!picks.is_empty()).then(|| format!("{who} \"{}\"", picks.join(", ")));
         }
         Some(match f.of.iter().filter(|s| !s.answered()).count() {
             0 => format!("{n} questions, all filled in"),

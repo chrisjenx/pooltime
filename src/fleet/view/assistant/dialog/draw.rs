@@ -113,7 +113,14 @@ fn context(i: &AItem, f: &Fill) -> (Vec<String>, usize) {
     let mut out: Vec<String> = Vec::new();
     for l in all.into_iter().filter(|l| !l.is_empty() && !linked(l)) {
         let l = undashed(l.trim_start_matches(['>', ' ']));
-        let mut text = guess::plain(&one_line(&plain(l)));
+        let row = l.strip_prefix('|').and_then(|l| l.strip_suffix('|'));
+        // A table is read cell by cell, without the line under its head.
+        let l = match row {
+            Some(r) if r.chars().all(|c| "|-: ".contains(c)) => continue,
+            Some(r) => r.split('|').map(plain).collect::<Vec<_>>().join(" · "),
+            None => plain(l),
+        };
+        let mut text = guess::plain(&one_line(&l));
         if lists.iter().any(|o| text.starts_with(o.as_str())) {
             continue;
         }
@@ -651,13 +658,21 @@ impl App {
             true => lead.push(Span::styled(head, grey)),
             false => lead.push(Span::styled(format!("{MARK} {head}"), mine())),
         }
+        // A sentence follows it.
+        let ends = why.is_empty() || why.ends_with(['.', '!', '?', '…']);
+        let stop = if ends { "" } else { "." };
         if s.q.lasting && !s.marked().is_empty() {
+            why.push_str(stop);
             why.push_str(" This one is yours to pick.");
         }
         if s.q.multi_select && !s.marked().is_empty() {
             let changes = box_changes(s);
             match fr.fit.why || changes.is_empty() {
-                true => why.push_str(&changes),
+                true if changes.is_empty() => {}
+                true => {
+                    why.push_str(if s.q.lasting { "" } else { stop });
+                    why.push_str(&changes);
+                }
                 false => why = changes.trim_start().to_owned(),
             }
         }
@@ -940,6 +955,10 @@ impl App {
         };
         if pieces.iter().any(|(_, sure)| *sure) {
             let mut does = vec![Span::styled("enter ", Style::new().fg(LAVENDER))];
+            // What it is marked as is nothing that `enter` does.
+            if pieces[0].0.starts_with("this decision ") {
+                does.push(Span::styled("to submit · ", grey));
+            }
             does.extend(act_spans(pieces));
             does.push(Span::styled(" · 5 seconds to take it back with u", grey));
             for l in wrap_spans(does, room) {

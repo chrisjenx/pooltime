@@ -39,6 +39,67 @@ fn refresh(a: &mut App, v: Vec<Value>) {
     load(a, overview(v, vec![], vec![]), vec![]);
 }
 
+/// `v` as a list has it: without the message, which only the item's own route has.
+fn listed(mut v: Value) -> Value {
+    v["asked"].as_object_mut().unwrap().remove("text");
+    v["asked"]["short"] = json!(true);
+    v
+}
+
+fn fetched(a: &mut App, v: Value) {
+    use crate::fleet::view::assistant::CardFetched;
+    let id = v["id"].as_i64().unwrap();
+    let item = Some(serde_json::from_value(v).unwrap());
+    a.assistant_card_loaded(CardFetched {
+        id,
+        item,
+        recent: vec![],
+    });
+}
+
+/// A list has no message: it comes with the item, stays through a refresh, and is no change.
+#[test]
+fn what_it_asks_comes_with_the_item() {
+    let all = samples("needs_you", &[4]).remove(0);
+    let said = "Coupon";
+    let mut a = by_hand(page_of(vec![listed(all.clone())]), WIDE);
+    assert!(!draw(&a, WIDE).contains("It asks "), "not here yet");
+    fetched(&mut a, all.clone());
+    let s = draw(&a, WIDE);
+    assert!(s.contains("It asks ") && s.contains(said), "{s}");
+    refresh(&mut a, vec![listed(all.clone())]);
+    assert_eq!(draw(&a, WIDE), s, "it stays");
+    // Another message is fetched anew; until it is here the old one doesn't stand for it.
+    std::thread::sleep(Duration::from_millis(260));
+    assert!(a.assistant_card_wanted().is_some());
+    assert!(a.assistant_card_wanted().is_none(), "once");
+    let mut other = all.clone();
+    other["asked"]["at"] = json!(all["asked"]["at"].as_u64().unwrap() + 1);
+    other["asked"]["text"] = json!("Something else came up. Turn it off for all?");
+    refresh(&mut a, vec![listed(other.clone())]);
+    assert!(a.assistant_card_wanted().is_some());
+    assert!(!draw(&a, WIDE).contains("Something else"));
+    fetched(&mut a, other);
+    assert!(draw(&a, WIDE).contains("Something else came up."));
+    keys(&mut a, WIDE, &[KeyCode::Enter]);
+    assert_eq!(
+        (went(&mut a), status(&a)),
+        (0, "what it asks changed: look again")
+    );
+}
+
+/// The message coming is no change to look at again.
+#[test]
+fn the_message_coming_changes_nothing() {
+    let all = samples("needs_you", &[4]).remove(0);
+    let mut a = by_hand(page_of(vec![listed(all.clone())]), WIDE);
+    keys(&mut a, WIDE, &[C2]);
+    fetched(&mut a, all);
+    draw(&a, WIDE);
+    keys(&mut a, WIDE, &[KeyCode::Enter]);
+    assert_eq!(went(&mut a), 1, "{}", status(&a));
+}
+
 fn is_answer(x: &Action) -> bool {
     matches!(
         x,
@@ -648,5 +709,57 @@ fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
     assert!(
         answers > 40 && back > 15 && closed > 40,
         "{answers} {back} {closed}"
+    );
+}
+
+/// What only marks a decision is not said as what `enter` does.
+#[test]
+fn a_mark_is_nothing_that_enter_does() {
+    let mut v = samples("needs_you", &[6]).remove(0);
+    v["always_ask"] = json!(true);
+    v["reason"] = json!("hard limit: physical step: It is yours.");
+    let mut a = by_hand(page_of(vec![v]), WIDE);
+    keys(&mut a, WIDE, &[C1]);
+    let s = draw(&a, WIDE);
+    assert!(
+        s.contains("enter to submit · this decision is marked \"physical step\""),
+        "{s}"
+    );
+}
+
+/// A pick of several is no missing suggestion on the line of a decision that isn't open, and a reason
+/// ends before what was changed of it.
+#[test]
+fn a_pick_of_several_is_said() {
+    let mut v = samples("needs_you", &[4]).remove(0);
+    let q = &mut v["brief"]["dialog"][0];
+    q["multi_select"] = json!(true);
+    q["pick"] = json!([0, 1]);
+    q["why"] = json!("You send both now");
+    let names: Vec<String> = (0..2)
+        .map(|n| q["options"][n]["label"].as_str().unwrap().to_owned())
+        .collect();
+    let mut a = by_hand(
+        page_of(vec![v.clone(), samples("needs_you", &[3]).remove(0)]),
+        WIDE,
+    );
+    go(&mut a, 3);
+    let s = draw(&a, WIDE);
+    assert!(s.contains(&format!("\"{}\"", names.join(", "))), "{s}");
+    go(&mut a, 4);
+    keys(&mut a, WIDE, &[KeyCode::Tab, C1]);
+    let s = draw(&a, WIDE);
+    assert!(s.contains("You send both now. You unticked 1."), "{s}");
+}
+
+/// A table in what it asks reads as its cells.
+#[test]
+fn a_table_in_what_it_asks_has_no_pipes() {
+    let mut v = samples("needs_you", &[4]).remove(0);
+    v["asked"]["text"] = json!("Two are left:\n\n| Rule | Cost |\n|---|:--|\n| *.a.example | 4 |");
+    let s = draw(&by_hand(page_of(vec![v]), WIDE), WIDE);
+    assert!(
+        s.contains("Two are left: Rule · Cost *.a.example · 4"),
+        "{s}"
     );
 }

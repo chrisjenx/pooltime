@@ -944,6 +944,8 @@ pub struct State {
     waits_on: HashMap<i64, &'static str>,
     /// What came of opening what there is to look at, by item, while the view runs.
     looked: HashMap<i64, looks::Looked>,
+    /// What was asked, whole: a list has only the short parts. By item, with its fingerprint.
+    whole: HashMap<i64, (String, Box<AskedOf>)>,
     /// The answers the last frame showed ([`gate::Frame`]).
     frame: std::cell::RefCell<Option<gate::Frame>>,
     /// The clock keys and footers read the time by in tests (a frame is drawn at a fixed time).
@@ -1196,6 +1198,35 @@ impl State {
         let moved = self.card.as_ref().is_none_or(|c| c.moved);
         let start = card.start.filter(|_| !moved && card.len() > rows);
         start.unwrap_or_else(|| self.card_scroll())
+    }
+
+    /// Put what was asked, as its item's own fetch brought it, where the list has only the short parts.
+    /// Another message under the cursor is fetched anew.
+    fn fill_asked(&mut self) {
+        let Some(ov) = self.overview.as_mut() else {
+            return;
+        };
+        self.whole.retain(|id, _| ov.items().any(|i| i.id == *id));
+        for i in ov.items_mut() {
+            let short = i.asked.as_mut().filter(|a| a.short);
+            let Some((asked, (print, whole))) = short.zip(self.whole.get(&i.id)) else {
+                continue;
+            };
+            if *print == i.fingerprint && whole.at == asked.at {
+                asked.text.clone_from(&whole.text);
+                asked.dialog.clone_from(&whole.dialog);
+                asked.short = false;
+            }
+        }
+        if let Some(c) = self
+            .card
+            .as_mut()
+            .filter(|c| c.requested && c.fetched.is_some())
+        {
+            let item = ov.items().find(|i| i.id == c.id);
+            let short = |i: &AItem| i.asked.as_deref().is_some_and(|a| a.short);
+            c.requested = !item.is_some_and(short);
+        }
     }
 
     /// The card's item as the lists have it now, with what the card's own fetch adds (the live
@@ -2020,6 +2051,15 @@ impl App {
                 i
             });
             card.recent = f.recent;
+            let whole = card.fetched.as_ref().and_then(|i| {
+                let asked = i.asked.clone().filter(|a| !a.short)?;
+                Some((i.fingerprint.clone(), asked))
+            });
+            if let Some(whole) = whole {
+                self.assistant.whole.insert(f.id, whole);
+                self.assistant.fill_asked();
+                self.dialog_message_seen(f.id);
+            }
         }
     }
 
@@ -2381,6 +2421,7 @@ impl App {
         }
         st.fetched = Some((f.version, f.profile, f.projects.is_some()));
         st.overview = Some(f.overview);
+        st.fill_asked();
         st.show_asks(f.seq);
         if let Some(projects) = f.projects {
             st.fetched_projects = projects;
