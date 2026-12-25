@@ -3198,7 +3198,16 @@ impl App {
             return one("reading it…".into());
         }
         let card = self.assistant.page.as_ref().and_then(|p| p.read.get(&i.id));
-        if let Some(h) = self.dialog_fill(i).and_then(|f| self.dialog_closed(i, &f)) {
+        let fill = self.dialog_fill(i);
+        // What its session was asked comes first.
+        let asked = self
+            .owed(i)
+            .filter(|o| fill.is_some() && !matches!(o.stage, Stage::Offered | Stage::Barred));
+        if let Some(o) = asked {
+            let h = self.owed_hint(&o);
+            return vec![Span::styled(clip(&h.content, max), h.style)];
+        }
+        if let Some(h) = fill.and_then(|f| self.dialog_closed(i, &f)) {
             return one(h);
         }
         let b = self.assistant_brief_of(i, card, now_ms);

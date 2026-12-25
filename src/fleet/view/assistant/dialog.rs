@@ -6,15 +6,18 @@
 //! [`ItemBrief::dialog`]: crate::fleet::proto::ItemBrief::dialog
 
 pub(super) mod draw;
+mod made;
 
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::asks::{Asks, Unit};
+use super::first::Stage;
 use super::reply::Reply;
 use super::sends::Words;
 use super::{brief, clock, item_peek, AItem, App, Field, State, SENT_KINDS};
+use crate::fleet::ask;
 use crate::fleet::dialog::{as_text, DialogAnswer};
 use crate::fleet::proto::{
     server_capability, DialogOption, DialogQuestion, OptionMeans, PickBasis,
@@ -44,12 +47,14 @@ fn stands(q: &DialogQuestion) -> bool {
 
 /// Whether the pick of `q` rests on nothing of the owner's. Asking the session is no guess.
 fn is_guess(q: &DialogQuestion) -> bool {
-    let asks = |n: &usize| {
-        let o = q.options.get(*n);
-        o.is_some_and(|o| o.means == Some(OptionMeans::Ask))
-    };
     let owners = matches!(q.basis, Some(PickBasis::Rule | PickBasis::Answer));
-    !owners && !q.pick.iter().any(asks)
+    !owners && !q.pick.iter().any(|n| asks(q, *n))
+}
+
+/// Whether option `n` of `q` has the session asked for what is missing.
+fn asks(q: &DialogQuestion, n: usize) -> bool {
+    let o = q.options.get(n);
+    o.is_some_and(|o| o.means == Some(OptionMeans::Ask))
 }
 
 /// What of a dialog is open.
@@ -82,7 +87,8 @@ impl Slot {
     /// `q` as it opens. `free`: the pointer may stand on the assistant's pick.
     fn new(q: &DialogQuestion, free: bool) -> Slot {
         let picks = |n: &usize| q.pick.contains(n) && may_stand(q, *n);
-        let free = free && stands(q);
+        // Asking for what there is to look at doesn't wait for a look.
+        let free = (free || q.pick.iter().any(|n| asks(q, *n))) && stands(q);
         let all = 0..q.options.len();
         Slot {
             at: match q.multi_select {
@@ -95,6 +101,11 @@ impl Slot {
             note: false,
             touched: false,
         }
+    }
+
+    /// `q` with nothing picked.
+    pub fn of(q: &DialogQuestion) -> Slot {
+        Slot::new(q, false)
     }
 
     /// The row of the owner's own words.
@@ -135,6 +146,16 @@ impl Slot {
     /// Whether the answer is the assistant's choice, no more and no less.
     pub fn as_marked(&self) -> bool {
         !self.q.pick.is_empty() && self.own_words().is_none() && self.picked() == self.marked()
+    }
+
+    /// What `tab` picks: the assistant's choice or, where it has none, what the session recommends.
+    pub fn leans(&self) -> Vec<usize> {
+        let marked = self.marked();
+        if !marked.is_empty() {
+            return marked;
+        }
+        let recommends = |n: &usize| self.q.options[*n].label.contains("(Recommended)");
+        (0..self.own()).filter(recommends).collect()
     }
 
     /// The options that are the assistant's choice.
@@ -307,10 +328,10 @@ impl Fill {
     /// one, at every question; the owner's words stay, unsent. Whether it has one there.
     fn as_marked(&mut self) -> bool {
         let mut any = false;
-        let open = |s: &Slot| !s.answered() && !s.marked().is_empty();
+        let open = |s: &Slot| !s.answered() && !s.leans().is_empty();
         let left = self.of.iter().any(open);
         for s in self.of.iter_mut().filter(|s| !left || open(s)) {
-            let marked = s.marked();
+            let marked = s.leans();
             let marked: Vec<usize> = (marked.into_iter())
                 .filter(|n| may_stand(&s.q, *n))
                 .collect();
@@ -401,8 +422,18 @@ impl App {
             && !SENT_KINDS.contains(&i.kind.as_str())
             && !st.taken(i.id)
             && !st.returned.get(&i.id).is_some_and(|r| r.more);
-        let brief = i.brief.as_deref().filter(|_| open);
-        let mut all = brief.map_or(Vec::new(), |b| b.dialog.clone());
+        if !open {
+            return Vec::new();
+        }
+        let mut all = match i.brief.as_deref() {
+            Some(b) if !b.dialog.is_empty() => b.dialog.clone(),
+            _ if self.dialog_makes(i) => {
+                let card = st.card.as_ref().filter(|c| c.id == i.id);
+                made::made(i, item_peek(i, card.and_then(|c| c.peek.as_ref())))
+            }
+            _ => Vec::new(),
+        };
+        self.dialog_owes(i, &mut all);
         let done = |o: &DialogOption| o.means == Some(OptionMeans::Done);
         for q in all.iter_mut().filter(|_| i.later.is_some()) {
             if q.options.iter().any(done) {
@@ -411,6 +442,52 @@ impl App {
             }
         }
         all
+    }
+
+    /// Whether `i` has a dialog made here: its server gives one where the assistant read it. A
+    /// permission prompt is answered in the session.
+    fn dialog_makes(&self, i: &AItem) -> bool {
+        let known = &self.snap.server_capabilities;
+        i.stall != "permission"
+            && known
+                .iter()
+                .any(|c| c == server_capability::ASSISTANT_DIALOG)
+    }
+
+    /// The option that asks the session for what `i` lacks, while that can be done, and only then.
+    fn dialog_owes(&self, i: &AItem, all: &mut [DialogQuestion]) {
+        let owed = self.owed(i);
+        let offered = owed.filter(|o| o.stage == Stage::Offered);
+        let asks = |o: &DialogOption| o.means == Some(OptionMeans::Ask);
+        let Some(o) = offered else {
+            // Asked already, or it can't be.
+            for q in all.iter_mut().filter(|q| q.options.iter().any(asks)) {
+                q.options.retain(|o| !asks(o));
+                let left = q.options.len();
+                if q.pick.iter().any(|n| *n >= left) {
+                    q.pick.clear();
+                    q.why = None;
+                }
+            }
+            return;
+        };
+        let [q] = all else {
+            return;
+        };
+        if q.multi_select || q.options.iter().any(asks) {
+            return;
+        }
+        let what = ask::listed(&o.missing);
+        q.options.push(DialogOption {
+            label: format!("Ask it for {what} first"),
+            description: Some("I send that; this stays here until it answers.".into()),
+            means: Some(OptionMeans::Ask),
+        });
+        if q.pick.is_empty() {
+            q.pick = vec![q.options.len() - 1];
+            q.basis = None;
+            q.why = Some(format!("It asks without {what}."));
+        }
     }
 
     /// The dialog of `i` with `questions` as it opens.

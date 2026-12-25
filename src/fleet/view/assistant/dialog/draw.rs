@@ -8,12 +8,14 @@ use unicode_width::UnicodeWidthStr;
 use super::super::asks::{cut_cols, NAME_MOST};
 use super::super::block::{act_spans, wrap_spans, Fit, Frame};
 use super::super::brief::{told, Brief};
+use super::super::first::Stage;
 use super::super::home::{clip, ends};
 use super::super::page::page_frame;
 use super::super::reply::CHANGED;
 use super::super::rich::{CardLines, CardLink, Linker};
 use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open};
 use super::{rests_on, Fill, Slot, Tab, MARK, OWN};
+use crate::config::Level;
 use crate::fleet::guess;
 use crate::fleet::proto::{DialogQuestion, ItemBrief, OptionMeans, TodoStep, Whose};
 use crate::fleet::view::model::pad;
@@ -96,6 +98,8 @@ fn whose_words(f: &Fill) -> &'static str {
     });
     match least {
         Some(Whose::Its) if mine => "its question, its options, one of mine",
+        // Only its sentence, and nothing to pick.
+        Some(Whose::Its) if f.of.iter().all(|s| s.q.options.is_empty()) => "its question",
         None | Some(Whose::Its) => "",
         Some(Whose::ItsList) => "its question and its list",
         Some(Whose::MyOptions) => "its question, my options",
@@ -355,6 +359,20 @@ impl App {
                 grey,
             );
         }
+        let owed = self.owed(i).filter(|o| o.stage != Stage::Offered);
+        if let Some(o) = owed.filter(|o| o.stage != Stage::Barred) {
+            let at =
+                o.at.map(|at| format!("at {} ", clock(at)))
+                    .unwrap_or_default();
+            let what = crate::fleet::ask::listed(&o.missing);
+            let (how, style) = match o.stage {
+                Stage::Answered => ("it answered: look at that first", Style::new().fg(AMBER)),
+                Stage::Unanswered => ("no answer", grey),
+                _ => ("waiting for that", grey),
+            };
+            let text = cut_cols(&format!("{at}for {what} · {how}"), text_w);
+            out.push(Line::from(vec![label("Asked"), Span::styled(text, style)]));
+        }
         for (l, text) in told(b)
             .into_iter()
             .filter(|(l, _)| *l == "Blocked" && fr.fit.facts > 0 && (job.is_none() || fr.full))
@@ -411,9 +429,12 @@ impl App {
         let whose = whose_words(f);
         let mut spans = vec![Span::raw(" ".repeat(fr.indent)), Span::styled("Ask", bold)];
         if !f.several() && !f.job {
-            let h = f.of.first().map(Slot::header).unwrap_or_default();
-            spans.push(Span::styled(" · ", grey));
-            spans.push(Span::styled(h, bold));
+            // One that was made here has none.
+            let named = f.of.first().filter(|s| !s.q.header.trim().is_empty());
+            if let Some(s) = named {
+                spans.push(Span::styled(" · ", grey));
+                spans.push(Span::styled(s.header(), bold));
+            }
         } else {
             let narrow = {
                 let tabs = f.of.iter().map(|s| s.header().width() + 5);
@@ -748,10 +769,20 @@ impl App {
         let first = i.brief.as_deref().and_then(|b| b.look_first.as_deref());
         // Once something was opened that reason is over.
         let looked = first.is_some() && self.has_looked(i);
+        let s = Slot::of(q);
         let why = match why.is_empty() || looked {
             false => why,
             true if first.is_some() && !looked => "Not until you've seen it.".into(),
             true if looked => "It is yours to judge.".into(),
+            true if self.ask_waits(i) => "Its session was asked for more first.".into(),
+            true if !s.leans().is_empty() => {
+                let which: Vec<String> = s.leans().iter().map(|n| (n + 1).to_string()).collect();
+                let which = which.join(" and ");
+                format!("It recommends {which}; I have nothing of yours on this.")
+            }
+            true if self.assistant_level_of(i) == Level::Watch => {
+                "I don't read questions at watch: l changes that.".into()
+            }
             true => "I have nothing of yours on this.".into(),
         };
         ("No pick", why)
@@ -1005,7 +1036,7 @@ impl App {
         } else if let Some(s) = f.slot() {
             if s.q.multi_select {
                 let n = span_of(own + 1);
-                if !s.answered() && !s.marked().is_empty() {
+                if !s.answered() && !s.leans().is_empty() {
                     let mine = match several {
                         true => "tab for all my picks",
                         false => "tab to tick mine",
@@ -1028,7 +1059,7 @@ impl App {
             } else if f.asks_first() {
                 vec![format!("enter to ask it · {} to pick", span_of(own + 1))]
             } else if !s.answered() {
-                let marked = s.marked();
+                let marked = s.leans();
                 match (s.at, marked.first()) {
                     (Some(_), _) => vec![format!("space to type · {} to pick", span_of(own + 1))],
                     (None, Some(_)) if several => {

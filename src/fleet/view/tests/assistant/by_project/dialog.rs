@@ -260,7 +260,9 @@ fn the_pointer_starts_where_the_owner_would_have_it() {
         // `tab` puts it on the mark.
         let mut a = sample(id);
         press(&mut a, KeyCode::Tab);
-        assert_eq!(pointer(&a), marked.first().copied(), "{id}");
+        // Else on what the session recommends.
+        let on = marked.first().copied().or((id == 9).then_some(2));
+        assert_eq!(pointer(&a), on, "{id}");
         assert_eq!(marks(&a), marked, "{id}");
     }
 }
@@ -956,4 +958,89 @@ fn answered_in_the_session_says_what() {
     load(&mut a, o, vec![]);
     let line = row(&a, "answered in the session");
     assert!(line.ends_with("\"under €20 only\""), "{line}");
+}
+
+/// A question nobody read has the session's own list, yes and no, or only the owner's words; and
+/// says why it was not read.
+#[test]
+fn a_question_nobody_read_is_a_dialog_too() {
+    let a = sample(8);
+    let rows = shape(&a, 120, 40);
+    assert_eq!(rows[0].trim(), "Ask · its question and its list");
+    row(&a, "Which of these should the search open with?");
+    row(&a, "1. A) the last five searches");
+    row(&a, "2. B) the best sellers");
+    row(&a, "Not read · Today's reads are used up. I read it at ");
+    assert_eq!((pointer(&a), marks(&a)), (None, vec![]));
+    let two = page_of(samples("needs_you", &[4, 8]));
+    assert!(screen(&two, 120, 40).contains("not read yet"));
+
+    let asks = |question: &str, level: &str| {
+        let mut v = samples("needs_you", &[8]);
+        v[0]["question"] = json!(question);
+        v[0]["level"] = json!(level);
+        v[0]["asked"] = json!({"at": NOW - 60_000, "text": format!("The footer is done.\n\n{question}"), "quote": question});
+        v[0].as_object_mut().unwrap().remove("unread");
+        page_of(v)
+    };
+    let mut a = asks("Shall I start on the header?", "shadow");
+    assert_eq!(
+        shape(&a, 120, 40)[0].trim(),
+        "Ask · its question, my options"
+    );
+    row(&a, "1. Yes, go ahead");
+    row(&a, "2. No, leave it");
+    row(&a, "It asks    The footer is done.");
+    ch(&mut a, '1');
+    later(&mut a, KeyCode::Enter);
+    let went = sent(&mut a);
+    assert_eq!(went[0].question, "Shall I start on the header?");
+    assert_eq!(went[0].picked, ["Yes, go ahead"]);
+
+    let mut a = asks("What should the header say?", "shadow");
+    assert_eq!(shape(&a, 120, 40)[0].trim(), "Ask · its question");
+    assert_eq!(hint(&a), "space to type your answer");
+    ch(&mut a, ' ');
+    type_text(&mut a, "Hello");
+    later(&mut a, KeyCode::Enter);
+    assert_eq!(sent(&mut a)[0].words.as_deref(), Some("Hello"));
+}
+
+/// While its session was asked for the steps nothing offers to ask again, and its row says so.
+#[test]
+fn what_was_asked_first_is_said_and_not_asked_twice() {
+    for (state, says) in [
+        ("waiting", "for the steps · waiting for that"),
+        (
+            "answered",
+            "for the steps · it answered: look at that first",
+        ),
+        ("unanswered", "for the steps · no answer"),
+    ] {
+        let mut v = samples("needs_you", &[7, 4]);
+        v[0]["ask"] = json!({"missing": ["steps"], "state": state, "at": NOW - 120_000});
+        let mut a = page_of(v);
+        go(&mut a, 7);
+        assert!(row(&a, "    Asked ").contains(says), "{state}");
+        let s = shape(&a, 120, 40).join("\n");
+        assert!(
+            !s.contains("Ask it first") && !s.contains('✦'),
+            "{state}: {s}"
+        );
+        assert_eq!(pointer(&a), None, "{state}");
+    }
+}
+
+/// What is missing can be asked for wherever the server offers it.
+#[test]
+fn a_question_without_its_link_offers_to_ask_for_it() {
+    let mut v = samples("needs_you", &[3]);
+    v[0]["looks"] = json!([]);
+    v[0]["ask"] = json!({"missing": ["link"], "state": "offered"});
+    let mut a = page_of(v);
+    row(&a, "❯ ✦ 3. Ask it for the link first");
+    row(&a, "✦ I'd say · It asks without the link.");
+    later(&mut a, KeyCode::Enter);
+    let all = held_out(&mut a);
+    assert!(matches!(&all[..], [Action::AssistantAsk(3)]), "{all:?}");
 }
