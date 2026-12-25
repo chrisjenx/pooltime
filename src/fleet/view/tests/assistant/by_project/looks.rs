@@ -299,7 +299,7 @@ fn a_job_shows_its_steps_above_done() {
     let a = app(job(steps));
     for (w, h) in [(120, 40), (80, 24)] {
         let lines = lines_of(&a, w, h);
-        let at = row_with(&lines, "To do");
+        let at = row_with(&lines, "Steps ");
         assert!(
             lines[at].contains("- Set Retention to 30 days"),
             "{lines:?}"
@@ -335,7 +335,7 @@ fn done_is_not_offered_without_saying_that_the_steps_are_missing() {
     let text = screen(&app(v.clone()), 80, 24);
     assert!(text.contains("the steps are not listed here"), "{text}");
     v["suggested_answers"] = json!(["Red", "Green"]);
-    assert!(!screen(&app(v), 80, 24).contains("To do"));
+    assert!(!screen(&app(v), 80, 24).contains("Steps "));
 }
 
 /// What else its message links to is told apart, and comes after.
@@ -426,7 +426,7 @@ fn no_steps_found_names_where_they_may_be() {
     for (w, h) in [(120, 40), (80, 24)] {
         let a = app(v.clone());
         let lines = lines_of(&a, w, h);
-        let at = row_with(&lines, "To do");
+        let at = row_with(&lines, "Steps ");
         let row = "I found no steps · Also see: #163 · couldn't read #170";
         assert!(lines[at].contains(row), "{lines:?}");
         let text = lines.join("\n");
@@ -445,6 +445,41 @@ fn no_steps_found_names_where_they_may_be() {
     let v = job(json!([]));
     let text = screen(&app(v), 80, 24);
     assert!(text.contains("I found no steps · → has what"), "{text}");
+}
+
+/// Code that looks like a link is no link, in a step and on the card.
+#[test]
+fn code_in_a_step_is_shown_as_written() {
+    let mut v = job(json!([
+        step("Run a[b](c) and [d](e)", true),
+        step("x [f](g)", true)
+    ]));
+    v["brief"]["passages"] = json!([{"from": "issue #163", "link": ISSUE, "of": 2, "rest": 0,
+    "lines": [
+        {"n": 1, "text": "- Run `a[b](c)` and `[d](e)`", "step": 0},
+        {"n": 2, "text": "x [f](g)", "step": 1, "code": true},
+    ]}]);
+    let mut a = app(v);
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("- Run a[b](c) and [d](e)"), "{text}");
+    assert!(text.contains("- x [f](g)"), "{text}");
+    press(&mut a, KeyCode::Right);
+    let text = screen(&a, 120, 40);
+    assert!(text.contains("▸ - Run a[b](c) and [d](e)"), "{text}");
+    assert!(text.contains("▸ x [f](g)"), "{text}");
+}
+
+/// A page without encryption opens from anywhere; a server of the session's own doesn't.
+#[test]
+fn a_page_without_encryption_opens() {
+    let mut v = job(json!([]));
+    let (page, own) = ("http://wiki.example/a", "http://localhost:3000/a");
+    v["looks"] = json!([{"label": "wiki", "target": page}, {"label": "mine", "target": own}]);
+    v["brief"]["also"] = json!([{"label": "wiki", "link": page}, {"label": "mine", "link": own}]);
+    let a = app(v);
+    let links = hits(&a, 40).links;
+    assert!(links.iter().any(|l| l.url == page));
+    assert!(!links.iter().any(|l| l.url == own));
 }
 
 /// The row has the steps with what leads them in, and says that there is more around them; the card
@@ -469,7 +504,7 @@ fn a_passage_is_whole_on_the_card_and_told_on_the_row() {
     };
     for (w, h) in [(120, 40), (80, 24)] {
         let lines = lines_of(&app(with(5, 0)), w, h);
-        let at = row_with(&lines, "To do");
+        let at = row_with(&lines, "Steps ");
         assert!(lines[at].contains("Where it stands:"), "{lines:?}");
         assert!(lines[at + 1].contains("- Set Retention to 30 days"));
         let row = &lines[at + 2];
@@ -482,7 +517,7 @@ fn a_passage_is_whole_on_the_card_and_told_on_the_row() {
     let mut a = app(with(5, 9));
     press(&mut a, KeyCode::Right);
     let lines = lines_of(&a, 120, 40);
-    let at = row_with(&lines, "To do");
+    let at = row_with(&lines, "Steps ");
     let want = [
         "issue #163",
         "  Where it stands:",
@@ -520,7 +555,7 @@ fn the_line_after_the_last_step_is_on_the_row() {
     };
     for (w, h) in [(120, 40), (80, 24)] {
         let lines = lines_of(&app(with(2)), w, h);
-        let at = row_with(&lines, "To do");
+        let at = row_with(&lines, "Steps ");
         assert!(lines[at + 1].contains("- Set box 2 to on  issue #163"));
         assert!(
             lines[at + 2].contains("Not before Monday, though."),

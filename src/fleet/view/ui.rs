@@ -16,7 +16,7 @@ use super::model::{
     ViewMode,
 };
 use super::wrapped::{self, Row};
-use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
+use crate::fleet::proto::{FlagSource, FleetSession, PrInfo, SessionState};
 use crate::util::human_bytes;
 
 pub const ORANGE: Color = Color::Rgb(215, 119, 87);
@@ -50,6 +50,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
 const INPUT_MAX_LINES: usize = 6;
 const PLACEHOLDER: &str = "describe a task for a new session";
 const ARMED: &str = "ctrl+x again to remove";
+const DISMISS: &str = "opt+d to dismiss";
+const TAKE_BACK: &str = "opt+d to take it back";
+/// What a flag dismissed a moment ago says, on its row or in the status line.
+pub(super) const DISMISSED: &str = "dismissed · opt+d to take it back";
 const SUGGESTIONS_SHOWN: usize = 12;
 /// The same, over what is written in the Assistant mode.
 const COMPLETIONS_SHOWN: usize = 8;
@@ -211,6 +215,34 @@ fn tail(text: &str, width: usize) -> String {
     format!("…{}", text.chars().skip(n - keep).collect::<String>())
 }
 
+/// What a row says of its session's flag, in `width` characters: under Needs input as the
+/// questions there, elsewhere led by what it is, in amber.
+fn flag_text(app: &App, s: &FleetSession, width: usize) -> Option<(String, Style)> {
+    use super::model::{fit_what, needs_input, plain, row_group, still_working, STILL_WORKING};
+    let flag = s.info.needs_you.as_ref()?;
+    if app.dismissed(s).is_some() {
+        return Some((DISMISSED.to_owned(), grey()));
+    }
+    let said = app.mode == ViewMode::State && row_group(s) == Group::NeedsInput;
+    let (lead, style) = if said {
+        ("", grey())
+    } else {
+        (super::model::NEEDS_YOU, Style::new().fg(AMBER))
+    };
+    let mut what = plain(&flag.what);
+    if needs_input(&s.info) {
+        let asks = summary(s);
+        if !asks.is_empty() {
+            what = format!("{what} · {asks}");
+        }
+    }
+    let (mut text, tail) = fit_what(lead, &what, still_working(&s.info), width);
+    if tail {
+        text.push_str(STILL_WORKING);
+    }
+    Some((text, style))
+}
+
 struct RowState<'a> {
     selected: bool,
     cursor: bool,
@@ -241,6 +273,8 @@ fn row(s: &FleetSession, st: &RowState, cols: &Cols, app: &App, now_ms: u64) -> 
             MoveTone::Quiet => grey(),
         };
         (text, style)
+    } else if let Some(flag) = flag_text(app, s, cols.summary) {
+        flag
     } else if let Some((note, amber)) = app.assistant_note(s, now_ms) {
         (
             note,
@@ -364,8 +398,10 @@ fn columns(app: &App, entries: &[Entry], width: usize, now_ms: u64) -> Cols {
             .iter()
             .filter(|s| super::model::group_of(&s.info) == Group::NeedsInput)
             .map(|s| {
-                app.assistant_note(s, now_ms)
-                    .map_or_else(|| summary(s), |(t, _)| t)
+                flag_text(app, s, usize::MAX)
+                    .map(|(t, _)| t)
+                    .or_else(|| app.assistant_note(s, now_ms).map(|(t, _)| t))
+                    .unwrap_or_else(|| summary(s))
                     .chars()
                     .count()
             })
@@ -629,13 +665,22 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
     if app.place_pick.is_some() {
         return "new sessions: ↑/↓ to choose · enter to set · esc to cancel".into();
     }
+    // What opt+d does here, where it does something.
+    let flag = app
+        .selected_session()
+        .filter(|s| s.info.needs_you.is_some());
+    let flag = flag.map(|s| match app.dismissed(s) {
+        Some(_) => TAKE_BACK,
+        None => DISMISS,
+    });
     if app.peek {
-        return if app.reply.is_empty() {
-            "enter to open · space to close · ctrl+x to remove"
+        let keys = if app.reply.is_empty() {
+            "enter to open · space to close"
         } else {
-            "enter to send · esc to close · ctrl+x to remove"
-        }
-        .into();
+            "enter to send · esc to close"
+        };
+        let flag = flag.map(|f| format!(" · {f}")).unwrap_or_default();
+        return format!("{keys}{flag} · ctrl+x to remove");
     }
     if app.finding {
         return "enter to open · esc to clear".into();
@@ -668,6 +713,14 @@ fn footer_text(app: &App, now: Instant, width: usize, head: Option<&Head>) -> St
         } else {
             format!("{fold} · ? for shortcuts")
         };
+    }
+    if let Some(f) = flag {
+        let rest = match width {
+            0..100 => "",
+            110.. if app.can_move() => " · ctrl+x to remove · ctrl+g to move",
+            _ => " · ctrl+x to remove",
+        };
+        return format!("enter to open · space to reply · {f}{rest} · ? for shortcuts");
     }
     if app.can_move() && width >= 90 {
         return "enter to open · space to reply · ctrl+x to remove · ctrl+g to move · ? for shortcuts"
@@ -789,6 +842,7 @@ fn help_cells(app: &App) -> Vec<&'static str> {
         (app.can_automate(), automated),
     ];
     cells.extend(extra.iter().filter(|(on, _)| *on).map(|(_, c)| *c));
+    cells.push(DISMISS);
     cells.resize(cells.len().next_multiple_of(4), "");
     if app.assistant_on() {
         cells.extend(["ctrl+n for the Assistant", "", "", ""]);
@@ -935,13 +989,31 @@ fn pr_line(pr: &PrInfo, width: usize) -> Line<'static> {
     ])
 }
 
-/// What the peek box shows above the reply line.
-fn peek_body(s: &FleetSession, width: usize) -> Vec<Line<'static>> {
+/// What the peek box shows above the reply line. `dismissed`: its flag is, and can be taken back.
+fn peek_body(s: &FleetSession, dismissed: bool, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(f) = &s.info.needs_you {
+        let text = format!(
+            "{}{}",
+            super::model::NEEDS_YOU,
+            super::model::plain(&f.what)
+        );
+        let style = if dismissed {
+            grey()
+        } else {
+            Style::new().fg(AMBER)
+        };
+        let said = super::assistant::wrap(&text, width);
+        lines.extend((said.into_iter()).map(|l| Line::from(Span::styled(l, style))));
+        if f.source == FlagSource::Shell {
+            lines.push(Line::styled("read from a waiting script", grey()));
+        }
+    }
     let text = match summary(s) {
         t if t.is_empty() => s.info.name.clone(),
         t => t,
     };
-    let mut lines = wrap_code(&text, width);
+    lines.extend(wrap_code(&text, width));
     for pr in &s.info.prs {
         lines.push(pr_line(pr, width));
     }
@@ -1546,7 +1618,10 @@ fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
     let width = area.width as usize;
     let peeking = app.selected_session().filter(|_| app.peek);
     let inner_w = peek_inner(area.width);
-    let peek_parts = peeking.map(|s| (peek_body(s, inner_w as usize), reply_lines(app, inner_w)));
+    let peek_parts = peeking.map(|s| {
+        let body = peek_body(s, app.dismissed(s).is_some(), inner_w as usize);
+        (body, reply_lines(app, inner_w))
+    });
     let input = input_lines(app, area.width);
     // The ctrl+g and ctrl+o pickers list where it goes in the completions' place.
     let place_choices = app.place_choices();

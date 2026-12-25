@@ -326,6 +326,17 @@ fn project_transcript(config_dir: &Path, id: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// What the session of `transcript` said last, redacted, oldest first: all since its owner's last
+/// message, or else its last message.
+pub(crate) fn last_said(transcript: &Path) -> Vec<String> {
+    let peek = read_tail(transcript).map(|t| parse(&t, 1));
+    let peek = peek.unwrap_or_default();
+    match peek.said.is_empty() {
+        true => peek.last_text.into_iter().collect(),
+        false => peek.said,
+    }
+}
+
 fn read_tail(path: &Path) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.seek(SeekFrom::End(0)).ok()?;

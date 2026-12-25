@@ -5,9 +5,11 @@ import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.CommandOutcome
 import dev.pooltime.core.proto.ErrorBody
+import dev.pooltime.core.proto.FlagSource
 import dev.pooltime.core.proto.FleetJson
 import dev.pooltime.core.proto.JoinCode
 import dev.pooltime.core.proto.JoinResponse
+import dev.pooltime.core.proto.NeedsYou
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.SessionStatus
 import dev.pooltime.core.proto.Snapshot
@@ -16,6 +18,7 @@ import dev.pooltime.core.vm.Started
 import dev.pooltime.core.vm.suggestionText
 import dev.pooltime.core.vm.weightLine
 import dev.pooltime.core.sessions.Group
+import dev.pooltime.core.sessions.flagLine
 import dev.pooltime.core.sessions.groupOf
 import dev.pooltime.core.sessions.OfflineMark
 import dev.pooltime.core.sessions.offlineMark
@@ -86,6 +89,16 @@ class ProtocolFixturesTest {
         assertEquals("feedback item", tagged.name)
         assertEquals("chat", tagged.automated?.waitingOn)
         assertEquals(null, tagged.automated?.kept)
+    }
+
+    @Test
+    fun snapshotFlagsParse() {
+        val flagged = snap.sessions.filter { it.needsYou != null }
+        assertEquals(listOf("device tests", "mock review"), flagged.map { it.name })
+        assertEquals(NeedsYou("Plug in your iPhone", blocked = false, FlagSource.Agent, since = 1796048576760), flagged[0].needsYou)
+        assertEquals(NeedsYou("Send feedback on the cart mock", blocked = true, FlagSource.Shell, "b1", since = 1796071376760), flagged[1].needsYou)
+        assertEquals("Plug in your iPhone · still working", flagLine(flagged[0], true)?.let { it.text + it.tail })
+        assertTrue(flagged.all { groupOf(it) == Group.NeedsInput })
     }
 
     @Test

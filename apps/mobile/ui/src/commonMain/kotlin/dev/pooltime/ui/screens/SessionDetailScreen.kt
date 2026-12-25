@@ -78,6 +78,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import dev.pooltime.core.sessions.profileLabelOf
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -85,7 +86,9 @@ import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.TabletopSplit
 import dev.pooltime.ui.components.imeVisible
 import dev.pooltime.ui.components.Gap
+import dev.pooltime.ui.components.DismissedFlag
 import dev.pooltime.ui.components.LinkBanner
+import dev.pooltime.ui.components.NeedsYouBar
 import dev.pooltime.ui.components.OfflineBanner
 import dev.pooltime.core.sessions.offlineMessage
 import androidx.compose.ui.platform.testTag
@@ -154,6 +157,8 @@ fun SessionDetailScreen(
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(vm) { vm.messages.collect { snackbar.showSnackbar(it) } }
     LaunchedEffect(vm) { vm.closed.collect { onBack() } }
+    val dismissed by vm.dismissed.collectAsStateWithLifecycle()
+    DismissedFlag(dismissed, vm.refusedDismissals, snackbar, onUndo = vm::undoDismiss, onLeave = vm::sendDismissed)
     // The live transcript follows the screen: paused in the background or under another screen.
     // No "waiting" notification for the session on screen.
     val waiting = org.koin.compose.koinInject<dev.pooltime.core.notify.WaitingNotifications>()
@@ -409,6 +414,13 @@ fun SessionDetailScreen(
                     expandedHeight = barHeight(lines = if (typing || s == null) 1 else 2, compact = typing),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
+                // What it needs you to do: also while it works, or its machine is away.
+                if (!typing && !ui.gone) s?.needsYou?.let { f ->
+                    NeedsYouBar(f, overCard = transcript.question != null || transcript.plan != null, onDismiss = {
+                        haptics.tap()
+                        vm.dismissFlag()
+                    })
+                }
                 // Offline says so itself; the transcript is not followed meanwhile.
                 if (offlineText != null) {
                     OfflineBanner(offlineText, Modifier.testTag(OFFLINE_BANNER))
@@ -448,7 +460,8 @@ fun SessionDetailScreen(
         if (transcript.unsupported) {
             // An agent without transcripts: the peek, as before.
             Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                SessionInfo(s, ui)
+                // The bar above has the flag.
+                SessionInfo(s, ui, flagCard = false)
                 Gap(12)
                 Text("Update pooltime on ${s.machine} to read this session's conversation here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -563,18 +576,10 @@ fun SessionDetailScreen(
 
 /** The peek: state, the question it waits on, what it does, PRs, and where it runs. */
 @Composable
-private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
+private fun SessionInfo(s: FleetSession, ui: SessionDetailUi, flagCard: Boolean = true) {
     Header(s)
-    if (s.state == SessionState.Blocked) {
-        Gap(16)
-        Card(colors = CardDefaults.cardColors(containerColor = stateColor(s).copy(alpha = 0.12f))) {
-            Column(Modifier.padding(16.dp).fillMaxWidth()) {
-                Text("Waiting for you", style = MaterialTheme.typography.labelLarge, color = stateColor(s), fontWeight = FontWeight.SemiBold)
-                Gap(6)
-                Text(s.needs ?: s.waitingFor ?: "This session needs input.", style = MaterialTheme.typography.bodyLarge)
-            }
-        }
-    }
+    if (flagCard) s.needsYou?.let { WaitCard("Needs you", it.what, stateColor(s)) }
+    if (s.state == SessionState.Blocked) WaitCard("Waiting for you", s.needs ?: s.waitingFor ?: "This session needs input.", stateColor(s))
     s.detail?.takeIf { it.isNotBlank() && it != s.needs }?.let {
         Gap(20)
         SectionLabel("Doing")
@@ -644,6 +649,19 @@ private fun SessionInfo(s: FleetSession, ui: SessionDetailUi) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+/** What a session waits on its owner for. */
+@Composable
+private fun WaitCard(title: String, text: String, color: Color) {
+    Gap(16)
+    Card(colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.12f))) {
+        Column(Modifier.padding(16.dp).fillMaxWidth()) {
+            Text(title, style = MaterialTheme.typography.labelLarge, color = color, fontWeight = FontWeight.SemiBold)
+            Gap(6)
+            Text(text, style = MaterialTheme.typography.bodyLarge)
+        }
     }
 }
 

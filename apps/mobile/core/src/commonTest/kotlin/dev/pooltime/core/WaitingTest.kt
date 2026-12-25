@@ -190,6 +190,24 @@ class WaitingNotificationsTest {
     }
 
     @Test
+    fun a_flag_keeps_its_notification_and_its_cue_says_what() = kotlinx.coroutines.test.runTest {
+        val (states, _, rw) = setup(foreground = true)
+        val (rec, w) = rw
+        val cues = mutableListOf<String>()
+        backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) { w.inApp.collect { cues += it.cue } }
+        val flag = dev.pooltime.core.proto.NeedsYou("Plug in your iPhone", since = 5)
+        states.value = live(s("a", SessionState.Working).copy(needsYou = flag), s("b", SessionState.Working), s("c", SessionState.Working))
+        testScheduler.runCurrent()
+        // Coming to the app clears the notifications of the others only.
+        assertEquals(listOf(setOf("a")), rec.kept)
+        states.value = live(s("a", SessionState.Working), s("b", SessionState.Working).copy(needsYou = flag), s("c", SessionState.Blocked))
+        testScheduler.runCurrent()
+        assertEquals(listOf("a"), rec.cleared)
+        assertEquals(listOf("fix b needs you: Plug in your iPhone", "fix c needs you"), cues)
+        assertEquals(emptyList(), rec.posted)
+    }
+
+    @Test
     fun no_local_notification_while_owner_active() = kotlinx.coroutines.test.runTest {
         val (states, _, rw) = setup(foreground = false)
         val (rec, _) = rw

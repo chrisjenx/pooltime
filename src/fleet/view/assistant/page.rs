@@ -15,23 +15,28 @@ use super::block::{act_spans, first_clause, needs_line, without_options, wrap_sp
 use super::brief::{Brief, Rec};
 use super::first::{asking_words, Stage};
 use super::home::{
-    clip, decisions, ends, first_sentence, project_name, real_risk, Drawn, Has, Key, WIDE,
+    clip, decisions, ends, first_sentence, project_name, real_risk, todo_order, wanted, Drawn, Has,
+    Key, WIDE,
 };
 use super::images::hidden_images;
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
 use super::rich::{steps_more, CardLines, Linker};
-use super::sends::{Answered, Way, Words, HOLD};
+use super::sends::{sends_in, Answered, Way, Words, HOLD};
 use super::{
     card_said, card_said_at, checks_short, clock, has_question, is_draft, item_peek, message_lines,
     one_line, option_label, pr_state, reviewable, row_parts, sent_and_open, AItem, Card, Confirm,
-    Open, Sel, State, AGREE_AFTER, CARD_RECENT, CARD_WIDTH, DISPLACED_FOR, OWN_MOVE_FOR,
+    Field, Open, Sel, State, AGREE_AFTER, CARD_RECENT, CARD_WIDTH, DISPLACED_FOR, OWN_MOVE_FOR,
     REPEAT_GAP, SENT_KINDS,
 };
 use crate::config::Level;
-use crate::fleet::proto::{FleetSession, PrInfo, SessionState};
+use crate::fleet::proto::{FlagSource, FleetSession, NeedsYou, PrInfo, SessionState};
 use crate::fleet::view::app::{Action, App};
-use crate::fleet::view::model::{age, needs_input, pad, row_age, state_group, summary, Group};
+use crate::fleet::view::flags::same_flag;
+use crate::fleet::view::model::{
+    age, fit_what, needs_input, pad, plain, still_working, summary, work_age, work_group, Group,
+    STILL_WORKING,
+};
 use crate::fleet::view::ui::{safe_url, AMBER, DARK_GREY, GREY, LAVENDER, RED};
 
 /// From this width the page keeps its left [`PAGE_WIDTH`] columns and shows what the open
@@ -48,6 +53,8 @@ const SHORT: usize = 22;
 const TALL: usize = 32;
 /// From this many lines a job has room for a row of what was said beside three of its steps.
 const ASKED: usize = 15;
+/// On fewer rows than this the to-dos are one line while the cursor is on something else.
+const ONE_TODO: usize = 14;
 /// How much of its project's name a page's heading keeps before the right side gives way.
 const NAME_LEAST: usize = 24;
 
@@ -93,6 +100,10 @@ pub(super) struct Page {
     pub project: String,
     /// The decisions in the order they show: fixed when the page opened, new ones last.
     pub order: Vec<i64>,
+    /// The to-dos in the order they show: fixed as the decisions', new ones last.
+    todos: Vec<Todo>,
+    /// How many to-dos the page has had: what the next one goes by.
+    todos_had: u64,
     /// Each decision's item as last listed: its line stays once it is answered.
     items: HashMap<i64, AItem>,
     pub cursor: Option<Sel>,
@@ -124,10 +135,38 @@ pub(super) struct Page {
     scroll: Option<usize>,
 }
 
+/// A to-do of a page: a flag one of its sessions has up. Its line stays once it is dismissed.
+#[derive(Clone, Debug)]
+struct Todo {
+    /// What the cursor knows it by.
+    n: u64,
+    session_id: String,
+    name: String,
+    flag: NeedsYou,
+    /// When its dismissal was sent (Unix ms).
+    sent: Option<u64>,
+}
+
+/// What a key that answers says on a to-do that is open.
+const NO_ANSWER: &str = "nothing to answer here: x dismisses it";
+
 impl Page {
     /// The first line of its open decision that shows, where the owner scrolled it.
     pub(super) fn scrolled(&self) -> Option<usize> {
         self.scroll
+    }
+
+    fn todo(&self, n: u64) -> Option<&Todo> {
+        self.todos.iter().find(|t| t.n == n)
+    }
+
+    /// The session whose row or to-do the cursor is on.
+    pub(super) fn session_here(&self) -> Option<&str> {
+        match self.cursor.as_ref()? {
+            Sel::Session(id) => Some(id),
+            Sel::Todo(n) => self.todo(*n).map(|t| t.session_id.as_str()),
+            _ => None,
+        }
     }
 
     pub(super) fn item_mut(&mut self, id: i64) -> Option<&mut AItem> {
@@ -364,6 +403,8 @@ impl App {
             profile: key.0,
             project: key.1,
             order,
+            todos: Vec::new(),
+            todos_had: 0,
             items,
             cursor: None,
             came: HashSet::new(),
@@ -425,6 +466,7 @@ impl App {
         let Some(key) = self.page_key_of() else {
             return;
         };
+        self.todos_sync(&key, now);
         let listed: Vec<AItem> = self
             .assistant_has()
             .get(&key)
@@ -543,6 +585,158 @@ impl App {
             self.page_advance(None, now);
             self.page_displaced(now);
         }
+    }
+
+    /// Follow the flags of the page's sessions: one that is settled goes, new ones are last.
+    fn todos_sync(&mut self, key: &Key, now: Instant) {
+        let mut up: Vec<FleetSession> = self
+            .assistant_has()
+            .get(key)
+            .map(|h| h.sessions.iter().map(|s| (*s).clone()).collect())
+            .unwrap_or_default();
+        up.retain(|s| s.info.needs_you.is_some());
+        up.sort_by(todo_order);
+        let mut up: Vec<(String, String, NeedsYou)> = up
+            .into_iter()
+            .filter_map(|s| Some((s.info.session_id, s.info.name, s.info.needs_you?)))
+            .collect();
+        let st = &mut self.assistant;
+        let Some(p) = st.page.as_mut() else {
+            return;
+        };
+        let at = match &p.cursor {
+            Some(Sel::Todo(n)) => p.todos.iter().position(|t| t.n == *n),
+            _ => None,
+        };
+        let was = at.map(|at| p.todos[at].clone());
+        p.todos.retain_mut(|t| {
+            let same =
+                |u: &(String, String, NeedsYou)| u.0 == t.session_id && same_flag(&u.2, &t.flag);
+            let Some(n) = up.iter().position(same) else {
+                return t.sent.is_some();
+            };
+            // Up still or again, whatever became of its dismissal.
+            (_, t.name, t.flag) = up.remove(n);
+            t.sent = None;
+            true
+        });
+        for (session_id, name, flag) in up {
+            p.todos_had += 1;
+            p.todos.push(Todo {
+                n: p.todos_had,
+                session_id,
+                name,
+                flag,
+                sent: None,
+            });
+        }
+        let gone = was.filter(|w| p.todo(w.n).is_none());
+        let (Some(gone), Some(at)) = (gone, at) else {
+            return;
+        };
+        let say = st.says.get(&gone.session_id);
+        if say.is_some_and(|id| {
+            st.field == Some(Field::Say(*id)) || st.replies.get(id).is_some_and(Reply::has_words)
+        }) {
+            // The owner's words are its session's: they go on at its row.
+            let sel = self.session_sel(&gone.session_id);
+            if let Some(p) = self.assistant.page.as_mut() {
+                p.cursor = Some(sel);
+            }
+            return;
+        }
+        let next = p.todos.get(at).or(p.todos.last()).map(|t| Sel::Todo(t.n));
+        if next.is_some() {
+            self.page_land(next, Some(now));
+            self.page_displaced(now);
+        }
+    }
+
+    /// The to-dos of the page that are not dismissed.
+    fn todos_open(&self) -> impl Iterator<Item = &Todo> {
+        let todos = self.assistant.page.iter().flat_map(|p| &p.todos);
+        todos.filter(|t| t.sent.is_none() && self.flag_held(&t.session_id, &t.flag).is_none())
+    }
+
+    /// The to-do under the page's cursor.
+    fn todo_here(&self) -> Option<&Todo> {
+        let p = self.assistant.page.as_ref()?;
+        match p.cursor {
+            Some(Sel::Todo(n)) => p.todo(n),
+            _ => None,
+        }
+    }
+
+    /// Whether that is one not dismissed yet.
+    fn todo_here_open(&self) -> bool {
+        let here = self.todo_here();
+        here.is_some_and(|t| self.todos_open().any(|o| o.n == t.n))
+    }
+
+    /// The to-do whose line stands for session `id`: an open one, else the one dismissed last.
+    fn todo_of(&self, id: &str) -> Option<&Todo> {
+        let mut open = self.todos_open();
+        let todos = || self.assistant.page.iter().flat_map(|p| &p.todos);
+        (open.find(|t| t.session_id == id)).or_else(|| todos().rev().find(|t| t.session_id == id))
+    }
+
+    /// Whether the owner's words to the session of `t` are on its line: where the cursor is, else
+    /// where the session has no other.
+    fn todo_has_words(&self, t: &Todo) -> bool {
+        match self.todo_here().filter(|on| on.session_id == t.session_id) {
+            Some(on) => on.n == t.n,
+            None => {
+                self.todo_of(&t.session_id).is_some_and(|on| on.n == t.n)
+                    && !self.has_row(&t.session_id)
+            }
+        }
+    }
+
+    /// Whether the page, or a card over it, shows the to-do `flag` makes.
+    pub(in crate::fleet::view) fn page_shows(&self, session_id: &str, flag: &NeedsYou) -> bool {
+        let of = |t: &Todo| t.session_id == session_id && same_flag(&t.flag, flag);
+        let page = self.assistant.page.as_ref();
+        page.is_some_and(|p| p.todos.iter().any(of))
+    }
+
+    /// The dismissal of `flag` was sent: its line says when.
+    pub(in crate::fleet::view) fn page_dismissed(&mut self, session_id: &str, flag: &NeedsYou) {
+        let at = self.wall_ms();
+        let todos = self.assistant.page.iter_mut().flat_map(|p| &mut p.todos);
+        for t in todos.filter(|t| t.session_id == session_id && same_flag(&t.flag, flag)) {
+            t.sent = Some(at);
+        }
+    }
+
+    /// `x` on a to-do: its flag is dismissed, in a moment.
+    fn todo_dismiss(&mut self, t: &Todo, now: Instant) {
+        self.help = false;
+        let held = self.flag_held(&t.session_id, &t.flag).is_some();
+        if held || t.sent.is_some() {
+            let more = if held { ": u takes it back" } else { "" };
+            self.set_status(format!("already dismissed{more}"), false, now);
+        } else {
+            self.hold_flag(&t.session_id, &t.flag, true, now);
+        }
+    }
+
+    /// The to-do of the page dismissed last, while that is held, and when it goes.
+    fn todo_held(&self) -> Option<(&Todo, Instant)> {
+        let todos = self.assistant.page.iter().flat_map(|p| &p.todos);
+        todos
+            .filter_map(|t| Some((t, self.flag_held(&t.session_id, &t.flag)?)))
+            .max_by_key(|(_, due)| *due)
+    }
+
+    /// The same, when that is what `u` takes back: no answer was held after it.
+    fn undo_todo(&self) -> Option<(&Todo, Instant)> {
+        let answer = self.assistant.held_until();
+        self.todo_held().filter(|(_, due)| Some(*due) > answer)
+    }
+
+    /// Whether `u` has something held to take back: an answer or a dismissal.
+    pub(super) fn page_holding(&self) -> bool {
+        self.assistant_holding() || self.todo_held().is_some()
     }
 
     // -- what is on it --
@@ -677,18 +871,30 @@ impl App {
         matches!(cursor, Some(Sel::Session(on)) if on == id)
     }
 
-    /// Where the row of session `s` is; `None` for one that has a line among the decisions or under
-    /// To check.
+    /// Where the row of session `s` is; `None` for one that has a line among the to-dos, the decisions,
+    /// the owner's jobs or under To check. One with a to-do that also asks something has its row for that, where no
+    /// decision has it.
     fn session_stay(&self, h: &Has, s: &FleetSession) -> Option<Stay> {
         let id = &s.info.session_id;
         let p = self.assistant.page.as_ref()?;
         let out = self.session_out(id);
-        if let Some(stay) = p.stays.get(id).filter(|_| out || self.page_on(id)) {
+        let asks = needs_input(&s.info);
+        // Its to-do has the owner's words too, unless they are at the row.
+        let todo = !self.page_on(id) && self.todo_of(id).is_some();
+        if let Some(stay) = p
+            .stays
+            .get(id)
+            .filter(|_| !todo && (out || self.page_on(id)))
+        {
             return Some(*stay);
         }
-        let place = (needs_input(&s.info), row_age(&s.info).unwrap_or(0));
+        let place = (asks, work_age(&s.info).unwrap_or(0));
         let stay = |section| Some(Stay { section, place });
-        let decides = h.decisions.iter().any(|i| i.session_id == *id);
+        // One that was put off has its line under Your jobs.
+        let decides = (h.decisions.iter().chain(&h.jobs)).any(|i| i.session_id == *id);
+        if todo && (!asks || decides) {
+            return None;
+        }
         if p.project.is_empty() {
             // All of them: each has its own level and care to set.
             return stay(Section::Working).filter(|_| out || !decides);
@@ -703,13 +909,40 @@ impl App {
             let check = h.to_check.iter().any(|i| mine(i));
             decides || check || lines.count() > 0
         };
-        if !out && has_line() {
+        if (!out || todo) && has_line() {
             return None;
         }
-        stay(match state_group(&s.info) {
+        // A flag that is up has its own line, or is being dismissed.
+        stay(match work_group(&s.info) {
             Group::Working => Section::Working,
             _ => Section::Other,
         })
+    }
+
+    /// Whether session `s` has a row on the page.
+    fn has_row(&self, id: &str) -> bool {
+        let all = self.assistant_has();
+        let h = self.page_key_of().and_then(|k| all.get(&k));
+        let s = h.and_then(|h| h.sessions.iter().find(|s| s.info.session_id == id));
+        s.zip(h)
+            .is_some_and(|(s, h)| self.session_stay(h, s).is_some())
+    }
+
+    /// Where the owner's words to session `id` are: its row, which stays and is in sight then, or its
+    /// to-do.
+    fn session_sel(&mut self, id: &str) -> Sel {
+        if let Some(t) = self.todo_of(id).filter(|_| !self.has_row(id)) {
+            return Sel::Todo(t.n);
+        }
+        self.page_stay(id);
+        if let Some(p) = self.assistant.page.as_mut() {
+            let other = match p.project.is_empty() {
+                true => Section::Working,
+                false => Section::Other,
+            };
+            p.open.insert(p.stays.get(id).map_or(other, |s| s.section));
+        }
+        Sel::Session(id.to_owned())
     }
 
     /// Keep the row of session `id` where it is now ([`Page::stays`]).
@@ -780,7 +1013,10 @@ impl App {
         let Some(p) = &self.assistant.page else {
             return Vec::new();
         };
-        let mut out: Vec<Sel> = p.order.iter().map(|id| Sel::Item(*id)).collect();
+        let todos = p.todos.iter().map(|t| Sel::Todo(t.n));
+        let mut out: Vec<Sel> = todos
+            .chain(p.order.iter().map(|id| Sel::Item(*id)))
+            .collect();
         for s in SECTIONS {
             let (rows, older) = self.page_rows(s);
             if rows.is_empty() {
@@ -1204,7 +1440,7 @@ impl App {
     fn page_deeper(&mut self, now: Instant) -> Action {
         match self.assistant.page.as_ref().and_then(|p| p.cursor.clone()) {
             Some(Sel::Section(s)) => self.page_toggle(s),
-            Some(Sel::Session(id)) => return self.open_session(&id, now),
+            Some(Sel::Session(_) | Sel::Todo(_)) => return self.open_here(now),
             Some(Sel::Item(id)) => {
                 if self.assistant.listed(id).is_none() || self.assistant.taken(id) {
                     self.set_status("nothing left to read here: o opens the session", false, now);
@@ -1222,6 +1458,15 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// Open the session whose row or to-do the cursor is on.
+    fn open_here(&mut self, now: Instant) -> Action {
+        let p = self.assistant.page.as_ref();
+        match p.and_then(|p| p.session_here()).map(str::to_owned) {
+            Some(id) => self.open_session(&id, now),
+            None => Action::None,
+        }
     }
 
     /// The full card closes: back on its decision.
@@ -1246,7 +1491,7 @@ impl App {
             'u' => return self.page_undo(now),
             'o' => {
                 let session = match cursor {
-                    Some(Sel::Session(id)) => Some(id),
+                    Some(Sel::Session(_) | Sel::Todo(_)) => return self.open_here(now),
                     Some(Sel::Item(id)) => self.page_item(id).map(|i| i.session_id),
                     _ => None,
                 };
@@ -1258,7 +1503,10 @@ impl App {
                     }
                 };
             }
-            'x' if self.clear_note(now) => {}
+            // As on a decision, words that don't go are cleared before its own `x`; a note that only
+            // waits is no reason to keep a to-do.
+            'x' if (!self.todo_here_open() || self.lost_here().is_some())
+                && self.clear_note(now) => {}
             ' ' | 'r' => {
                 if let Some(id) = self.lost_to_take() {
                     self.take_lost(id);
@@ -1281,6 +1529,11 @@ impl App {
                         Action::None
                     }
                 };
+            }
+            'x' if self.todo_here().is_some() => {
+                if let Some(t) = self.todo_here().cloned() {
+                    self.todo_dismiss(&t, now);
+                }
             }
             _ => {
                 let open = self.assistant.card.as_ref().is_some_and(|c| {
@@ -1327,6 +1580,7 @@ impl App {
             Some(Stand::Answered(a)) if a.way == Way::Sending => "the answer is on its way",
             Some(Stand::Answered(_) | Stand::Queued) => "answered: space says more",
             Some(_) => "this one is no longer open",
+            None if self.todo_here_open() && self.page_can_write() => NO_ANSWER,
             None if self.assistant.here().is_some() => "u takes the words back first",
             None => "pick a decision first",
         }
@@ -1399,9 +1653,13 @@ impl App {
         self.assistant.answered.iter().rev().find(held)
     }
 
-    /// `u` in a footer while an answer is held: with what that does, or its words, as its row may be
+    /// `u` in a footer while an answer or a dismissal is held: with what that does, or its words, as its row may be
     /// out of sight. `max`: how much of a name there is room for.
     fn undo_says(&self, max: usize) -> String {
+        if let Some((t, _)) = self.undo_todo() {
+            let what = cut_cols(&plain(&t.flag.what), max);
+            return format!("{TAKE}: dismisses \"{what}\"");
+        }
         let says = self.undo_of().map(|a| {
             let asks = a.words.asks();
             let words = || format!("\"{}\"", cut_cols(&one_line(&a.words.text), max));
@@ -1417,30 +1675,35 @@ impl App {
 
     /// How long it does, where that is known.
     fn undo_left(&self, now: Instant) -> String {
-        match self.undo_of().map(|a| &a.way) {
-            Some(Way::Held {
+        let answer = || match self.undo_of()?.way {
+            Way::Held {
                 due, waits: false, ..
-            }) => {
-                let left = due.saturating_duration_since(now).min(HOLD);
-                format!(" · {}s", left.as_millis().div_ceil(1000))
-            }
-            _ => String::new(),
-        }
+            } => Some(due),
+            _ => None,
+        };
+        let due = match self.undo_todo() {
+            Some((_, due)) => Some(due),
+            None => answer(),
+        };
+        due.map_or_else(String::new, |due| {
+            let left = due.saturating_duration_since(now).min(HOLD);
+            format!(" · {}s", left.as_millis().div_ceil(1000))
+        })
     }
 
-    /// `u`: the newest held answer back at its questions, else the last `x`, else undo a sent reply.
+    /// `u`: the newest held answer back at its questions or the newest held dismissal back on its
+    /// line, else the last `x`, else undo a sent reply.
     pub(super) fn page_undo(&mut self, now: Instant) -> Action {
+        if let Some(t) = self.undo_todo().map(|(t, _)| t.clone()) {
+            self.take_flag_back(&t.session_id, &t.flag);
+            self.page_land(Some(Sel::Todo(t.n)), None);
+            return Action::None;
+        }
         if self.assistant_holding() {
             if let Some(a) = self.assistant_take_back() {
                 let id = a.item.id;
                 let sel = if id < 0 {
-                    let sid = a.item.session_id.clone();
-                    self.page_stay(&sid);
-                    if let Some(p) = self.assistant.page.as_mut() {
-                        let at = p.stays.get(&sid).map_or(Section::Other, |s| s.section);
-                        p.open.insert(at);
-                    }
-                    Sel::Session(sid)
+                    self.session_sel(&a.item.session_id)
                 } else {
                     Sel::Item(id)
                 };
@@ -1506,6 +1769,10 @@ impl App {
     /// `tab`, on the page and on the card: take up answers that came back, else agree with what the
     /// open decision recommends. Never sends.
     pub(super) fn page_agree(&mut self, now: Instant) -> Action {
+        if self.todo_here_open() {
+            self.set_status(NO_ANSWER, false, now);
+            return Action::None;
+        }
         let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
             return Action::None;
         };
@@ -1631,6 +1898,10 @@ impl App {
 
     /// `enter` with nothing given: the next project where this one is done, else what does give.
     fn page_nothing(&mut self, now: Instant) {
+        if self.todo_here_open() {
+            self.set_status(NO_ANSWER, false, now);
+            return;
+        }
         if self.page_open_ids().is_empty() && !self.assistant.card_open() {
             // Leaving sends what is held at once: `enter` never does that.
             if self.assistant_holding() || self.page_guarded(now) {
@@ -1803,13 +2074,14 @@ impl App {
         // (the key, how soon it goes when there is no room: 0 stays)
         let mut keys: Vec<(String, u8)> = Vec::new();
         let mut add = |k: &str, drop: u8| keys.push((k.to_owned(), drop));
-        let holding = self.assistant_holding();
+        let holding = self.page_holding();
         let lost = self.lost_here().is_some();
         let takes = self.lost_to_take().is_some();
         let queued = (st.here()).is_some_and(|id| !lost && st.note_shows(id));
         // With something given `enter` is about that.
         let does = self.enter_does();
-        let next = self.page_next().filter(|_| does == Enter::Empty);
+        let next = self.page_next();
+        let next = next.filter(|_| does == Enter::Empty && !self.todo_here_open());
         // A dialog has its own keys under it, and `←` `→` switch its tabs first.
         let fill = self.dialog_here().map(|(_, f)| f);
         let dialog = fill.is_some();
@@ -1892,7 +2164,10 @@ impl App {
                     add("c care", 3);
                 }
             }
-            Some(Sel::Session(_)) => {
+            Some(Sel::Session(_) | Sel::Todo(_)) => {
+                if self.todo_here_open() && !lost {
+                    add("x dismiss", 0);
+                }
                 match st.here().filter(|_| st.reply().is_some()) {
                     Some(id) => {
                         add(&format!("enter send to {}", self.say_name(id)), 0);
@@ -1911,7 +2186,7 @@ impl App {
             }
             _ => add("↑↓ move", 0),
         }
-        if queued {
+        if queued && !self.todo_here_open() {
             add("x hide", 4);
         }
         if lost {
@@ -2084,7 +2359,7 @@ impl App {
                 if !given {
                     add("tab keep", 0);
                 }
-                if !self.assistant_holding() {
+                if !self.page_holding() {
                     add("u undo", 0);
                 }
                 add("w wrong", 0);
@@ -2125,7 +2400,7 @@ impl App {
                 }
             }
         }
-        if self.assistant_holding() {
+        if self.page_holding() {
             keys.push((TAKE.into(), 0));
         }
         keys.push(("← back".into(), 0));
@@ -2174,6 +2449,11 @@ impl App {
         for room in rooms(!wide, height < SHORT, given, dialog) {
             d = Drawn::default();
             self.page_head(&mut d, h, width, (room.form(), room.standing), now_ms);
+            // Where the page scrolls anyway, they leave the decisions more of it.
+            let tight = !room.around && room.one_line && room.standing == 0;
+            let at = (width, height, tight);
+            let listed = self.page_todos(&mut d, at, room.form(), now_ms, now);
+            self.decisions_head(&mut d, width, room.form(), listed);
             blocks = self.page_blocks(width, room, now_ms, now);
             let tall: usize = blocks
                 .iter()
@@ -2222,6 +2502,12 @@ impl App {
                 .pop()
                 .map_or(2, |r| r.form());
             self.page_head(&mut d, h, width, (last, 0), now_ms);
+            let listed = self.page_todos(&mut d, (width, height, true), last, now_ms, now);
+            self.decisions_head(&mut d, width, last, listed);
+        }
+        if blocks.is_empty() {
+            // To-dos alone, and no room for all that is above them.
+            return d;
         }
         // Whole decisions around the cursor, a row for what is below and one for what is above,
         // when there is any.
@@ -2330,8 +2616,7 @@ impl App {
         d
     }
 
-    /// The title, the facts (or the first `lines` of where the project stands) and the heading of
-    /// the decisions.
+    /// The title and the facts (or the first `lines` of where the project stands).
     fn page_head(
         &self,
         d: &mut Drawn,
@@ -2367,6 +2652,7 @@ impl App {
         let leaves = open.iter().filter_map(|id| self.assistant.listed(*id));
         let leaves = leaves.filter(|i| self.assistant_leaves(i)).count();
         let needs = open.len() - leaves;
+        let todos = self.todos_open().count();
         // Words that were queued and don't go need the owner too.
         let lost = self.page_lost();
         if needs == 0 && lost > 0 {
@@ -2381,13 +2667,16 @@ impl App {
                 n.push_str(" left");
             }
             left.extend([sep(), Span::styled(n, amber)]);
-        } else {
+        } else if todos == 0 {
             let t = if out > 0 {
                 "nothing left"
             } else {
                 "nothing needs you"
             };
             left.push(Span::styled(format!(" · {t}"), grey));
+        }
+        if todos > 0 {
+            left.extend([sep(), Span::styled(wanted(0, todos, ""), amber)]);
         }
         if answered > 0 {
             left.push(Span::styled(format!(" · {answered} answered"), grey));
@@ -2452,6 +2741,7 @@ impl App {
             .iter()
             .filter_map(|id| self.assistant.listed(*id))
             .map(|i| i.created_at)
+            .chain(self.todos_open().map(|t| t.flag.since))
             .min();
         if oldest.is_some() {
             right.push(format!("oldest {}", age(now_ms, oldest)));
@@ -2477,7 +2767,6 @@ impl App {
             ),
             None,
         );
-        let settled = open.is_empty() && lost == 0;
         let key = (p.profile.clone(), p.project.clone());
         // A narrow page has the facts: the sentence is on the first screen.
         let standing = self.standing_of(&key, h, now_ms).filter(|_| wide);
@@ -2495,10 +2784,27 @@ impl App {
                 d.line(Line::raw(""), None);
             }
         }
-        if p.order.is_empty() {
+    }
+
+    /// The heading of the decisions; under a list of to-dos (`listed`) there is always one.
+    fn decisions_head(&self, d: &mut Drawn, width: usize, form: u8, listed: bool) {
+        let Some(p) = &self.assistant.page else {
+            return;
+        };
+        if p.order.is_empty() || (form >= 2 && !listed) {
             return;
         }
-        let head = if settled && answered > 0 {
+        let grey = Style::new().fg(GREY);
+        let wide = width >= WIDE;
+        let edge = width.saturating_sub(1);
+        let settled = self.page_open_ids().is_empty() && self.page_lost() == 0;
+        // An ask that is held or on its way is off the list, but no answer.
+        let answered = p.order.iter().any(|id| match self.page_stand(*id) {
+            Stand::Answered(a) => a.words.reply.asking().is_none(),
+            Stand::Queued => true,
+            _ => false,
+        });
+        let head = if settled && answered {
             " Answered just now".to_owned()
         } else if form == 0 {
             " Decisions".to_owned()
@@ -2536,6 +2842,175 @@ impl App {
             ),
             None,
         );
+    }
+
+    /// The to-dos, above the decisions: a line each, and under the cursor what goes on. They don't
+    /// scroll with the decisions, so they take half the screen at most, and a quarter of a `tight`
+    /// one while the cursor is further down: a single line where that is only a few rows. Whether they
+    /// are a list.
+    fn page_todos(
+        &self,
+        d: &mut Drawn,
+        (width, height, tight): (usize, usize, bool),
+        form: u8,
+        now_ms: u64,
+        now: Instant,
+    ) -> bool {
+        let Some(p) = self.assistant.page.as_ref().filter(|p| !p.todos.is_empty()) else {
+            return false;
+        };
+        let grey = Style::new().fg(GREY);
+        let on = p.todos.iter().any(|t| p.cursor == Some(Sel::Todo(t.n)));
+        if tight && !on && height < ONE_TODO {
+            let (line, sel) = self.todos_line(&p.todos, width);
+            d.line(line, Some(sel));
+            return false;
+        }
+        if height > 3 {
+            d.line(Line::styled(" To do", grey), None);
+        }
+        let mut lines: Vec<CardLines> = (p.todos.iter())
+            .map(|t| self.todo_lines(t, width, form < 2, now_ms, now))
+            .collect();
+        let at = p
+            .todos
+            .iter()
+            .position(|t| p.cursor == Some(Sel::Todo(t.n)));
+        let part = if tight && at.is_none() { 4 } else { 2 };
+        let at = at.unwrap_or(0);
+        let tall = |b: &[CardLines]| b.iter().map(CardLines::len).sum::<usize>();
+        let most = (height / part).max(2);
+        // The one under the cursor has the owner's words: it may take what is left of the screen, but
+        // for the rows that say what else there is.
+        let left = height.saturating_sub(d.out.len() + 2).max(1);
+        if let Some(l) = lines.get_mut(at).filter(|l| l.len() > left) {
+            l.shorten(left);
+        }
+        let (mut from, mut to) = (0, lines.len());
+        if tall(&lines) > most {
+            // A row says how many more there are.
+            let room = most - 1;
+            while from < at && tall(&lines[from..=at]) > room {
+                from += 1;
+            }
+            to = at + 1;
+            while to < lines.len() && tall(&lines[from..=to]) <= room {
+                to += 1;
+            }
+        }
+        let more = lines.len() - (to - from);
+        for (t, l) in p.todos.iter().zip(lines).take(to).skip(from) {
+            d.block(l, Some(&Sel::Todo(t.n)));
+        }
+        if more > 0 {
+            d.line(Line::styled(format!("    {more} more"), grey), None);
+        }
+        if form == 0 {
+            d.line(Line::raw(""), None);
+        }
+        true
+    }
+
+    /// All `todos` on one line, and the one it is the row of: the first that is not dismissed.
+    fn todos_line(&self, todos: &[Todo], width: usize) -> (Line<'static>, Sel) {
+        let grey = Style::new().fg(GREY);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let open = self.todos_open().next();
+        let (t, style) = open.map_or((&todos[0], grey), |t| (t, bold));
+        let more = match todos.len() - 1 {
+            0 => String::new(),
+            n => format!(" · {n} more"),
+        };
+        let lead = " To do  ";
+        let room = width.saturating_sub(1 + lead.len() + more.chars().count());
+        let line = Line::from(vec![
+            Span::styled(lead, grey),
+            Span::styled(clip(&plain(&t.flag.what), room), style),
+            Span::styled(more, grey),
+        ]);
+        (line, Sel::Todo(t.n))
+    }
+
+    /// A to-do; `detail`: with what its session does under it, where the cursor is.
+    fn todo_lines(
+        &self,
+        t: &Todo,
+        width: usize,
+        detail: bool,
+        now_ms: u64,
+        now: Instant,
+    ) -> CardLines {
+        let grey = Style::new().fg(GREY);
+        let lavender = Style::new().fg(LAVENDER);
+        let wide = width >= WIDE;
+        let edge = width.saturating_sub(1);
+        let page = self.assistant.page.as_ref();
+        let selected = page.is_some_and(|p| p.cursor == Some(Sel::Todo(t.n)));
+        let s = self.assistant_session(&t.session_id);
+        let held = self.flag_held(&t.session_id, &t.flag);
+        let open = held.is_none() && t.sent.is_none();
+        let right = match (t.sent, held) {
+            (Some(at), _) => vec![Span::styled(format!("dismissed {}", clock(at)), grey)],
+            (None, Some(due)) => {
+                let said = format!("dismissed · {}", sends_in(due, now));
+                let key = self.undo_key_of(width);
+                // Where `esc` comes first only beside all of what it asks for.
+                let all = plain(&t.flag.what).width() + said.width() + key.width() + 4 <= edge;
+                let mut right = vec![Span::styled(said, grey)];
+                if !key.is_empty() && (all || self.undo_works()) {
+                    right.extend(undo_key(key));
+                }
+                right
+            }
+            (None, None) => {
+                let name = clip(&one_line(&t.name), if wide { 32 } else { 20 });
+                let when = age(now_ms, Some(t.flag.since));
+                vec![Span::styled(format!("{name} · {when}"), grey)]
+            }
+        };
+        let room = edge.saturating_sub(right.iter().map(Span::width).sum::<usize>() + 4);
+        let working = open && s.is_some_and(|s| still_working(&s.info));
+        let (what, tail) = fit_what("", &plain(&t.flag.what), working, room);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let left = vec![
+            Span::styled(if selected { "❯ " } else { "  " }, lavender),
+            // Bold is what waits for the owner.
+            Span::styled(what, if open { bold } else { grey }),
+            Span::styled(if tail { STILL_WORKING } else { "" }, grey),
+        ];
+        let mut out = CardLines::default();
+        out.push(ends(left, right, edge));
+        let mut fact = |label: &str, text: &str| {
+            let text = clip(text, edge.saturating_sub(INDENT + LABEL));
+            out.push(Line::from(vec![
+                Span::raw(" ".repeat(INDENT)),
+                Span::styled(pad(label, LABEL), grey),
+                Span::styled(text, grey),
+            ]));
+        };
+        if selected && open && detail {
+            let doing = s.map(|s| plain(&summary(s))).unwrap_or_default();
+            if !doing.is_empty() {
+                fact("Going on", &doing);
+            }
+            if t.flag.source == FlagSource::Shell {
+                fact("Read from", "a waiting script");
+            }
+        }
+        // The owner's words to its session.
+        let say = self.assistant.says.get(&t.session_id).copied();
+        if let Some(say) = say.filter(|_| self.todo_has_words(t)) {
+            let place = (INDENT, width, 0);
+            let (mut said, _) = self.said_rows(Some(say), selected, place, Vec::new(), now);
+            if let Some(first) = said.first_mut() {
+                first.spans.insert(0, Span::raw(" ".repeat(INDENT)));
+            }
+            out.lines.extend(said);
+            if selected {
+                self.words_under(&mut out, say, edge);
+            }
+        }
+        out
     }
 
     /// Whether every open decision is about to be read again, and the line over them says so.
@@ -2850,9 +3325,14 @@ impl App {
                 ..CardLines::default()
             },
         };
-        if self.page_open_ids().is_empty() && self.page_lost() == 0 {
+        let nothing = self.page_open_ids().is_empty() && self.page_lost() == 0;
+        if nothing && self.todos_open().next().is_none() {
             let short = p.project.rsplit('/').next().unwrap_or_default();
-            let what = if p.order.is_empty() { "" } else { "else " };
+            let what = if p.order.is_empty() && p.todos.is_empty() {
+                ""
+            } else {
+                "else "
+            };
             let place = if short.is_empty() {
                 "here".to_owned()
             } else {
@@ -3047,21 +3527,50 @@ impl App {
         now: Instant,
     ) -> CardLines {
         let edge = width.saturating_sub(1);
-        let grey = Style::new().fg(GREY);
-        let amber = Style::new().fg(AMBER);
-        let st = &self.assistant;
-        let say = st.says.get(id).copied();
         let s = self.assistant_session(id);
-        let sent = say.and_then(|say| st.answer_of(say));
-        let when = s.map(|s| age(now_ms, row_age(&s.info)));
+        let when = s.map(|s| age(now_ms, work_age(&s.info)));
         let when = when.unwrap_or_default();
-        let whole = edge.saturating_sub(SAID_AT + 2);
+        // They are at its to-do while the cursor is there.
+        let at_todo = self.todo_here().is_some_and(|t| t.session_id == id);
+        let say = self.assistant.says.get(id).copied().filter(|_| !at_todo);
+        let place = (SAID_AT, width, when.width());
+        let own = self.session_says(s);
+        let (mut said, aged) = self.said_rows(say, selected, place, own, now);
+        let first = match said.is_empty() {
+            true => Line::default(),
+            false => said.remove(0),
+        };
+        let left = session_line(&self.session_name(id), selected, first.spans).spans;
+        let when = if aged { when } else { String::new() };
+        let mut out = CardLines::default();
+        let when = vec![Span::styled(when, Style::new().fg(GREY))];
+        out.push(ends(left, when, edge));
+        out.lines.extend(said);
+        out
+    }
+
+    /// How the owner's words `say` to a session stand, else `own`, its own: the first line goes on
+    /// after what is before column `at`, the others are whole. Whether the first has room for
+    /// `when_w` columns at the right end of the page, which is `width` wide.
+    fn said_rows(
+        &self,
+        say: Option<i64>,
+        selected: bool,
+        (at, width, when_w): (usize, usize, usize),
+        own: Vec<Span<'static>>,
+        now: Instant,
+    ) -> (Vec<Line<'static>>, bool) {
+        let edge = width.saturating_sub(1);
+        let (grey, amber) = (Style::new().fg(GREY), Style::new().fg(AMBER));
+        let st = &self.assistant;
+        let sent = say.and_then(|say| st.answer_of(say));
+        let whole = edge.saturating_sub(at + 2);
         // Its notes come first; the row's own line is the first of all there is.
         let notes = say.map_or_else(Vec::new, |say| {
-            let room = whole.saturating_sub(if width >= WIDE { when.len() + 2 } else { 0 });
-            self.note_lines(say, selected, room, SAID_AT, edge)
+            let room = whole.saturating_sub(if width >= WIDE { when_w + 2 } else { 0 });
+            self.note_lines(say, selected, room, at, edge)
         });
-        let mut room = whole.saturating_sub(when.chars().count());
+        let mut room = whole.saturating_sub(when_w);
         let mut most = SAID_MOST;
         let mut under = Vec::new();
         let mut aged = true;
@@ -3116,7 +3625,7 @@ impl App {
                 }
                 (None, Some(r)) => vec![Span::styled(format!("{}, not sent", r.count()), amber)],
                 _ if !notes.is_empty() => Vec::new(),
-                _ => self.session_says(s),
+                _ => own,
             }
         };
         let mut lines = if said.is_empty() {
@@ -3139,21 +3648,15 @@ impl App {
         if !notes.is_empty() {
             aged = width >= WIDE;
         }
-        let mut notes = notes.into_iter();
-        let mut lines = lines.into_iter();
-        let first = notes.next().map(|l| l.spans).or_else(|| lines.next());
-        let mut out = CardLines::default();
-        let left = session_line(&self.session_name(id), selected, first.unwrap_or_default()).spans;
-        let when = if aged { when } else { String::new() };
-        out.push(ends(left, vec![Span::styled(when, grey)], edge));
-        out.lines.extend(notes);
-        for l in lines {
-            let mut spans = vec![Span::raw(" ".repeat(SAID_AT))];
-            spans.extend(l);
+        let mut out = notes;
+        for mut spans in lines {
+            if !out.is_empty() {
+                spans.insert(0, Span::raw(" ".repeat(at)));
+            }
             out.push(Line::from(spans));
         }
-        out.lines.extend(under);
-        out
+        out.extend(under);
+        (out, aged)
     }
 
     /// The notes of `id`, each with the machine that has it: the first line goes on after a title,
@@ -3237,7 +3740,7 @@ impl App {
             return vec![Span::styled(text, Style::new().fg(AMBER))];
         }
         let detail = last(&s.info.detail);
-        let ended = state_group(&s.info) == Group::Completed;
+        let ended = work_group(&s.info) == Group::Completed;
         match s.info.state {
             SessionState::Failed => vec![
                 Span::styled("failed", Style::new().fg(RED)),

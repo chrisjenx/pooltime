@@ -8,6 +8,7 @@ use crate::fleet::proto::StartOn;
 use crate::fleet::view;
 use crate::fleet::view::assistant::{self, Target};
 use crate::fleet::view::client::{Client, Field, ViewConfig};
+use crate::fleet::view::model::ProfileFilter;
 
 #[derive(Debug, Args)]
 pub struct ViewArgs {
@@ -342,9 +343,12 @@ async fn run_assistant(
             } else {
                 let overview: assistant::Overview = serde_json::from_value(overview)?;
                 let projects: Vec<assistant::ProjectRow> = serde_json::from_value(projects)?;
+                let shown = profile.map(str::to_owned);
+                let shown = shown.map_or(ProfileFilter::All, ProfileFilter::Only);
+                let snap = view::model::filter_snapshot(snap, &shown);
                 print!(
                     "{}",
-                    assistant::report(overview, projects, crate::util::now_ms())
+                    assistant::report(overview, projects, &snap, crate::util::now_ms())
                 );
             }
         }

@@ -696,6 +696,22 @@ impl Client {
         Ok((o.machine, o.result))
     }
 
+    /// Dismiss the flag of a session that began at `since`, if it still shows that one
+    /// ([`crate::fleet::proto::SessionInfo::needs_you`]).
+    pub async fn dismiss_flag(
+        &self,
+        session_id: &str,
+        since: Option<u64>,
+    ) -> anyhow::Result<(String, CommandResult)> {
+        let path = format!("/sessions/{session_id}/needs-you");
+        let mut body = json!({ "dismiss": true });
+        if let Some(since) = since {
+            body["since"] = json!(since);
+        }
+        let o = self.command(&path, Some(body)).await?;
+        Ok((o.machine, o.result))
+    }
+
     /// Rename a session on the machine that holds it.
     pub async fn rename(
         &self,

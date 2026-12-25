@@ -109,7 +109,7 @@ impl App {
         let url = |l: &Look| {
             if l.wont.is_some() {
                 None
-            } else if l.target.starts_with("http://") {
+            } else if looks::is_own_server(&l.target) {
                 // A server the session runs: only on its own machine.
                 (here && safe_url(&l.target)).then(|| l.target.clone())
             } else if is_web(&l.target) {

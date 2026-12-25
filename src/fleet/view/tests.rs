@@ -14,6 +14,8 @@ use crate::fleet::proto::{
     FleetSession, MachineInfo, PrInfo, Repo, SessionInfo, SessionState, SessionStatus, Snapshot,
 };
 
+mod flags;
+
 const NOW: u64 = 1_800_000_000_000;
 
 fn machine(name: &str, host: &str, online: bool) -> MachineInfo {
@@ -6364,6 +6366,7 @@ mod assistant {
 
         mod dialog;
         mod first;
+        mod flags_and_sessions;
         mod footer;
         mod gate;
         mod jobs;
@@ -6373,6 +6376,7 @@ mod assistant {
         mod replies;
         mod seen;
         mod sessions;
+        mod todos;
         mod two_keys;
         mod waits;
         mod writing;
@@ -12678,6 +12682,7 @@ mod assistant_settings {
 
     struct Server {
         _dir: tempfile::TempDir,
+        state: Arc<FleetState>,
         base: String,
         token: String,
         view: Client,
@@ -12763,6 +12768,7 @@ mod assistant_settings {
         assert!(resp.status().is_success(), "{}", resp.status());
         Server {
             _dir: dir,
+            state,
             view: at(base.clone(), view.clone()),
             token: view,
             base,
@@ -12903,6 +12909,57 @@ mod assistant_settings {
         perform(&mut app, &s, set).await;
         fetch(&mut app, &s).await;
         assert_eq!(row(&app, "o/homelab"), ["o/homelab", "shadow · relaxed"]);
+    }
+
+    /// What the event loop does with a dismissal, and what comes back of it.
+    async fn dismiss(s: &Server, action: Action) -> Option<super::super::Msg> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rt = tokio::runtime::Handle::current();
+        let sent = super::super::send_answer(&rt, &s.view, &tx, (action, Vec::new()));
+        // Quitting waits for it.
+        sent.expect("sent").await.unwrap();
+        rx.try_recv().ok()
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_flag_is_gone_from_the_server_and_a_refusal_is_said() {
+        let s = serve(&[("default", "s1", "o/homelab")]).await;
+        s.state.raise_flag("s1", "Plug in the disk", false).unwrap();
+        let mut app = App::new(Some("laptop".into()));
+        app.connected = true;
+        refresh(&mut app, &s).await;
+        let group = |app: &App| {
+            let text = super::screen(app, 100, 30);
+            ["Needs input", "Working"].map(|g| text.contains(g))
+        };
+        assert_eq!(group(&app), [true, false]);
+        let now = Instant::now();
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT), now);
+        let action = app.held_due(now, true).pop().unwrap();
+        let taken = |m| matches!(m, Some(super::super::Msg::Dismissed { error: None, .. }));
+        assert!(taken(dismiss(&s, action.clone()).await));
+        refresh(&mut app, &s).await;
+        assert_eq!(group(&app), [false, true]);
+        // One raised since is not the one it was for.
+        s.state.raise_flag("s1", "Add the key", false).unwrap();
+        assert!(taken(dismiss(&s, action.clone()).await));
+        refresh(&mut app, &s).await;
+        assert_eq!(group(&app), [true, false]);
+        let Action::DismissFlag(mut gone) = action else {
+            panic!("{action:?}")
+        };
+        gone.info.session_id = "s2".into();
+        match dismiss(&s, Action::DismissFlag(gone)).await {
+            Some(super::super::Msg::Dismissed {
+                session_id,
+                error: Some(why),
+                ..
+            }) => {
+                assert_eq!(session_id, "s2");
+                assert!(why.contains("no machine has that session"), "{why}");
+            }
+            _ => panic!("a refusal is said"),
+        }
     }
 
     #[tokio::test]

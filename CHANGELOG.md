@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.69.0](https://github.com/chrisjenx/pooltime/compare/v1.68.0...v1.69.0) (2026-12-25)
+
+
+### Features
+
+* **fleet:** sessions that need you while they work are listed and pushed ([#405](https://github.com/chrisjenx/pooltime/issues/405)) ([378838c](https://github.com/chrisjenx/pooltime/commit/378838cec0d24aba3868ce66c801c9a0a644487c))
+
 ## [1.68.0](https://github.com/chrisjenx/pooltime/compare/v1.67.0...v1.68.0) (2026-12-25)
 
 

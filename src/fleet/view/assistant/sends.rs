@@ -9,10 +9,11 @@ use super::reply::Reply;
 use super::{clock, item_label, AItem, App, Confirm, State, ViewMode, AGREE_AFTER};
 use crate::fleet::proto::FleetSession;
 use crate::fleet::view::app::{referenced, Action};
-use crate::fleet::view::model::{move_under_way, needs_input, state_group, Group};
+use crate::fleet::view::model::{move_under_way, needs_input, work_group, Group};
 
-/// How long an answer given on a project's page waits before it goes: `u` takes it back.
-pub(super) const HOLD: Duration = Duration::from_secs(5);
+/// How long an answer given on a project's page waits before it goes: `u` takes it back. A flag
+/// that is dismissed waits as long.
+pub(in crate::fleet::view) const HOLD: Duration = Duration::from_secs(5);
 
 /// The words of an answer, with the answers at their questions they are made from and what
 /// sending the ticked ones does ([`Reply::asks`]). Kept with the words wherever they go, so words
@@ -129,7 +130,7 @@ impl Note {
 
 /// Whether a session has a process: that has sent what was queued for it as it started.
 fn runs(s: &FleetSession) -> bool {
-    s.info.status.is_some() || state_group(&s.info) == Group::Working
+    s.info.status.is_some() || work_group(&s.info) == Group::Working
 }
 
 /// An answer that did not go through: its words, and why.
@@ -173,6 +174,12 @@ pub(super) fn did_not_go(n: usize, unsure: usize) -> String {
 pub const UNCONFIRMED: &str = "not confirmed: no answer from the fleet server";
 /// The reason of an answer to an item that has one.
 pub const ALREADY: &str = "already answered";
+
+/// What is held until `due` says of it: `sends in 3s`.
+pub(super) fn sends_in(due: Instant, now: Instant) -> String {
+    let left = due.saturating_duration_since(now).as_millis();
+    format!("sends in {}s", left.div_ceil(1000))
+}
 
 /// `the session has moved on` with the session's name in it.
 fn name_it(reason: &str, item: &AItem) -> String {
@@ -248,6 +255,16 @@ impl State {
     pub(super) fn listed(&self, id: i64) -> Option<&AItem> {
         let ov = self.overview.as_ref()?;
         ov.items().find(|i| i.id == id)
+    }
+
+    /// When the newest answer that is held goes.
+    pub(super) fn held_until(&self) -> Option<Instant> {
+        self.answered.iter().rev().find_map(|a| match a.way {
+            Way::Held {
+                due, now: false, ..
+            } => Some(due),
+            _ => None,
+        })
     }
 
     /// How many answers came back and wait on their decision.
@@ -1163,21 +1180,14 @@ impl App {
                 now: true, waits, ..
             } if !waits => ("sending…".into(), false),
             Way::Held { waits: true, .. } => ("waits for the move".into(), true),
-            Way::Held { due, .. } => {
-                let left = due
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .div_ceil(1000);
-                (format!("sends in {left}s"), true)
-            }
+            Way::Held { due, .. } => (sends_in(*due, now), true),
             Way::Sending => ("sending…".into(), false),
             Way::Sent { at, .. } => {
                 let mut t = format!("sent {}", clock(*at));
                 if !short {
-                    let again = self.assistant_session_of(&a.item).is_some_and(|s| {
-                        super::super::model::state_group(&s.info)
-                            == super::super::model::Group::Working
-                    });
+                    let again = self
+                        .assistant_session_of(&a.item)
+                        .is_some_and(|s| work_group(&s.info) == Group::Working);
                     t.push_str(if again {
                         " · working again"
                     } else {

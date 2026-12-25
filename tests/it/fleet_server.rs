@@ -184,7 +184,7 @@ impl Drop for Restarting {
 
 impl Fleet {
     /// A join code as `pooltime agent join` takes it (server URL and pin included).
-    fn join_code(&self, role: Role, name: &str) -> String {
+    pub(crate) fn join_code(&self, role: Role, name: &str) -> String {
         self.auth
             .auth
             .create_join_code(

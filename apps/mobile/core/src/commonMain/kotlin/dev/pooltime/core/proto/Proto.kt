@@ -3,6 +3,7 @@ package dev.pooltime.core.proto
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
@@ -170,6 +171,40 @@ data class Automated(
     val kept: String? = null,
 )
 
+/** Who says a session needs its owner ([NeedsYou.source]). */
+@Serializable(with = FlagSourceSerializer::class)
+enum class FlagSource(val wire: String) {
+    /** The session's agent said so. */
+    Agent("agent"),
+    /** A background shell of the session waits on the owner: pooltime's reading of its script. */
+    Shell("shell"),
+    /** One a newer server has that this build doesn't know: taken as the agent's. */
+    Unknown("unknown"),
+}
+
+object FlagSourceSerializer : KSerializer<FlagSource> {
+    override val descriptor = PrimitiveSerialDescriptor("FlagSource", PrimitiveKind.STRING)
+    override fun serialize(encoder: Encoder, value: FlagSource) = encoder.encodeString(value.wire)
+    override fun deserialize(decoder: Decoder): FlagSource {
+        val s = decoder.decodeString()
+        return FlagSource.entries.firstOrNull { it.wire == s } ?: FlagSource.Unknown
+    }
+}
+
+/** What a session needs its owner to do, which it may while it works ([FleetSession.needsYou]). */
+@Serializable
+data class NeedsYou(
+    /** One line that starts with a verb (`Plug in your iPhone`), at most 120 characters. */
+    val what: String = "",
+    /** The session has nothing else to do meanwhile. */
+    val blocked: Boolean = false,
+    val source: FlagSource = FlagSource.Unknown,
+    /** The shell that waits, when [source] is one. */
+    @SerialName("shell_id") val shellId: String? = null,
+    /** Unix ms. */
+    val since: Long = 0,
+)
+
 /** A session as the server lists it: the machine holding it plus `SessionInfo` (flattened). */
 @Serializable
 data class FleetSession(
@@ -228,6 +263,10 @@ data class FleetSession(
     val cleaned: String? = null,
     /** Its model and effort, and a change waiting or failed (agents with [Capability.SESSION_MODEL]); null from older agents. */
     @SerialName("model_info") val modelInfo: ModelInfo? = null,
+    /** What it needs its owner to do; null when nothing, and from older servers. */
+    @SerialName("needs_you") val needsYou: NeedsYou? = null,
+    /** The flag taken off [needsYou] because it was dismissed here, while the server still lists it. */
+    @Transient val dismissed: NeedsYou? = null,
 )
 
 /**

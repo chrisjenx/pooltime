@@ -37,7 +37,7 @@ const CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
 /// (an older agent or server).
 const ATTACH_WAIT: Duration = Duration::from_secs(30);
 /// How long a change the server has not confirmed yet overrides the snapshots.
-const GRACE: Duration = Duration::from_secs(5);
+pub(super) const GRACE: Duration = Duration::from_secs(5);
 /// How long a removed session stays hidden while the fleet catches up.
 const REMOVE_GRACE: Duration = Duration::from_secs(20);
 /// How long the cursor goes back to a session that briefly dropped out of the list.
@@ -116,6 +116,8 @@ pub enum Action {
     Rename(FleetSession, String),
     /// Tag the session automated (`true`) or untag it.
     Automated(FleetSession, bool),
+    /// The owner dismisses the flag the session shows ([`SessionInfo::needs_you`]).
+    DismissFlag(FleetSession),
     /// New `stateOrder` stamps, one per session.
     Reorder(Vec<(FleetSession, u64)>),
     /// Move a pinned session to this place among the pins.
@@ -384,7 +386,7 @@ impl Awaited {
 }
 
 /// Whether `at` was less than `window` before `now`.
-fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
+pub(super) fn within(at: Option<Instant>, now: Instant, window: Duration) -> bool {
     at.is_some_and(|at| now.duration_since(at) < window)
 }
 
@@ -420,7 +422,7 @@ struct FileLookups {
 
 /// Changes shown before the fleet reports them, each until a snapshot agrees or `GRACE` ends.
 #[derive(Default)]
-struct Pending {
+pub(super) struct Pending {
     pins: HashMap<String, (bool, Instant)>,
     /// The tag wanted, and the one it replaces (put back when the fleet refuses).
     automated: HashMap<String, (Option<Automated>, Instant)>,
@@ -429,7 +431,7 @@ struct Pending {
     orders: HashMap<String, (u64, Instant)>,
     pin_orders: HashMap<String, (u32, Instant)>,
     stopped: HashMap<String, Instant>,
-    removed: HashMap<String, Instant>,
+    pub(super) removed: HashMap<String, Instant>,
 }
 
 pub struct App {
@@ -512,7 +514,11 @@ pub struct App {
     /// latest: when the session's id leaves the list and the same job turns up under another id (an older agent changes a resumed
     /// session's id when it wakes up), the cursor follows it.
     selected_job: Option<SelectedJob>,
-    pending: Pending,
+    pub(super) pending: Pending,
+    /// The flags the owner dismissed, until the fleet lists them no more ([`super::flags`]).
+    pub(super) dismissals: Vec<super::flags::Dismissal>,
+    /// The dismissals the server has not answered, or refused.
+    pub(super) dismissing: Vec<super::flags::Dismissing>,
     /// This machine's name in the fleet, from its own agent config: never taken from a report.
     agent_machine: Option<String>,
     armed: Option<(Vec<String>, Instant)>,
@@ -595,6 +601,8 @@ impl App {
             displaced: None,
             selected_job: None,
             pending: Pending::default(),
+            dismissals: Vec::new(),
+            dismissing: Vec::new(),
             agent_machine,
             armed: None,
             esc_armed: None,
@@ -864,6 +872,7 @@ impl App {
             }
         }
         self.keep_starting(Instant::now());
+        self.flags_seen(Instant::now());
         self.apply_pending(Instant::now());
         self.select_pending(Instant::now());
         self.fix_selection();
@@ -1657,6 +1666,7 @@ impl App {
                 s.info.automated = had.clone();
             }
         }
+        self.flag_refused(session_id);
         self.fix_selection();
     }
 
@@ -1883,6 +1893,7 @@ impl App {
             KeyCode::Up | KeyCode::Down if self.arrow_in_text(key) => Action::None,
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => return None,
             KeyCode::Char('x' | 't') if ctrl => return None,
+            KeyCode::Char('d') if alt => return None,
             KeyCode::Char(c) if !ctrl && !alt => {
                 self.reply.insert(c);
                 Action::None
@@ -2267,6 +2278,10 @@ impl App {
             }
             KeyCode::Char('t') if ctrl => self.toggle_pin(now),
             KeyCode::Char('a') if alt => self.toggle_automated(now),
+            KeyCode::Char('d') if alt => {
+                self.toggle_dismissed(now);
+                Action::None
+            }
             KeyCode::Char('l') if ctrl => match self.selected_session().cloned() {
                 Some(s) if self.can_respawn() => Action::Respawn(s),
                 Some(_) => {
