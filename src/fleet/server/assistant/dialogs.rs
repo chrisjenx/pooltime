@@ -63,11 +63,10 @@ fn same(own: &[Question], judged: &[DialogQuestion]) -> bool {
 }
 
 /// The decision, each pick screened. Empty where a view has to make it: a question in the session's
-/// text that no judge read, or one from before dialogs, and a permission prompt. (A dialog of the
-/// session's that speaks of approving something is filed as such a prompt too, and is passed on.)
+/// text that no judge read, or one from before dialogs, and a permission prompt.
 pub fn made(of: &Of) -> Vec<DialogQuestion> {
     let own = own(of.asked);
-    if of.stall == StallKind::Permission && own.is_empty() {
+    if of.stall == StallKind::Permission {
         return Vec::new();
     }
     let judged = of.judged.map_or(&[][..], |(_, b)| &b.dialog);
@@ -91,13 +90,15 @@ pub fn made(of: &Of) -> Vec<DialogQuestion> {
         around.extend(b.facts.iter().map(|f| f.text.as_str()));
     }
     let tidied = |is: fn(&ItemBrief) -> bool| of.tidied.is_some_and(is);
+    let job = tidied(|b| b.job == Some(true));
+    decision::asked_after_all(&mut dialog, of.message, job);
     let about = About {
         ask_type: v.map_or(AskType::None, |v| v.ask_type),
         stall: of.stall,
         reversible: v.is_none_or(|v| v.reversible),
         cited: v.is_some_and(super::grounds::theirs),
         look: tidied(|b| b.look_first.is_some()),
-        job: tidied(|b| b.job == Some(true)),
+        job,
         around: &around,
     };
     decision::screen(&mut dialog, &about);

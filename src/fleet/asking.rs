@@ -14,7 +14,7 @@ const SHORT: [&str; 14] = [
 
 /// A question, in the words it is asked in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Asking {
+pub struct Asking {
     pub before: String,
     /// The sentence that asks, or all of it.
     pub ask: String,
@@ -24,7 +24,7 @@ pub(super) struct Asking {
 /// `question` with its last sentence that asks apart: none in quotes or code, and one of a list only
 /// where no other asks. It stays whole where it is short, where none asks, and where two sentences or
 /// more follow the last that does: those may ask, too.
-pub(super) fn asking(question: &str) -> Asking {
+pub fn asking(question: &str) -> Asking {
     let all = question.trim();
     let whole = || Asking {
         ask: all.to_owned(),
@@ -57,7 +57,7 @@ pub(super) fn asking(question: &str) -> Asking {
     // Of its list's item nothing is left but the mark.
     let line = before.rfind('\n').map_or(0, |n| n + 1);
     let mark = before[line..].trim_start();
-    let bare = !mark.is_empty() && super::list_mark(&format!("{mark} ")) > mark.len();
+    let bare = !mark.is_empty() && list_mark(&format!("{mark} ")) > mark.len();
     Asking {
         before: if bare { &before[..line] } else { before }
             .trim_end()
@@ -72,6 +72,21 @@ enum Kind {
     Prose,
     List,
     Quote,
+}
+
+/// The byte length of a list mark at the start of `line` with its space (`- `, `* `, `• `,
+/// `12. `), or 0.
+pub fn list_mark(line: &str) -> usize {
+    for m in ["- ", "* ", "• "] {
+        if line.starts_with(m) {
+            return m.len();
+        }
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if (1..=3).contains(&digits) && line[digits..].starts_with(". ") {
+        return digits + 2;
+    }
+    0
 }
 
 /// The paragraphs and the items of `text`: a sentence may go over several lines of one. Code is none.
@@ -93,7 +108,7 @@ fn units(text: &str) -> Vec<(Range<usize>, Kind)> {
         }
         let kind = match body {
             b if b.starts_with('>') => Kind::Quote,
-            b if super::list_mark(b) > 0 => Kind::List,
+            b if list_mark(b) > 0 => Kind::List,
             _ => Kind::Prose,
         };
         let alone = body.starts_with(['#', '|']);
@@ -161,10 +176,10 @@ fn is_closer(c: char) -> bool {
 }
 
 /// Where the sentences of `line` are, without the mark of a list.
-pub(super) fn sentences(line: &str) -> Vec<Range<usize>> {
+pub fn sentences(line: &str) -> Vec<Range<usize>> {
     let end = line.trim_end().len();
     let begins = line.len() - line.trim_start().len();
-    let mut start = begins + super::list_mark(&line[begins..]);
+    let mut start = begins + list_mark(&line[begins..]);
     let mut out = Vec::new();
     let mut code = false;
     let mut chars = line[..end].char_indices().peekable();

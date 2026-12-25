@@ -10,7 +10,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::asking::asking;
 use super::asks::{cut_cols, Asks, NAME_MIN, NAME_MOST};
 use super::block::{act_spans, first_clause, needs_line, without_options, wrap_spans, Fit, Frame};
 use super::brief::{Brief, Rec};
@@ -31,6 +30,7 @@ use super::{
     REPEAT_GAP, SENT_KINDS,
 };
 use crate::config::Level;
+use crate::fleet::asking::asking;
 use crate::fleet::proto::{FlagSource, FleetSession, NeedsYou, PrInfo, SessionState};
 use crate::fleet::view::app::{Action, App};
 use crate::fleet::view::flags::same_flag;

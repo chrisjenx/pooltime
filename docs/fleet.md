@@ -2490,7 +2490,8 @@ those missing from a stall it holds for you, the assistant can ask the session f
   refused there too. An item refused for a dialog, or because the session was asked before, is no longer offered; after
   any other refusal it still is.
 
-The item stays under Needs you meanwhile. When the session asks again, its new question takes the item's place. At
+The item stays under Needs you meanwhile. When the session asks again, in words or with nothing but a
+new dialog, its new question takes the item's place. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
 answer, or when the session stops without asking anything more, or on the same words.
 
@@ -2646,8 +2647,9 @@ there before anything was read:
   (`https://linear.app/<workspace>/issue/`, `https://<host>/browse/`) both are there as far as there is room, the session's first, each a `maybe`, and
   the row says whose each is (`ABC-1710 (linear.app/acme)`). No address is ever guessed or replaced: without one an issue is only named,
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
-  a link to a web page says where that is (`notes.md (example.com)`). A relative path is put
-  after the session's folder, and one in its home starts with `~/`. A label that is or names an address
+  a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
+  worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
+  look, and `gone` where it is in neither. One in the session's home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
 
@@ -2674,7 +2676,7 @@ there before anything was read:
   open of what the judge says to look at, the item's `ask` offers to ask the session for the `link` (a pull
   request counts only where it may be meant: it is not "the drawings"). A document that is
   not in the session's folder but on the repository's default branch is linked to on GitHub.
-- `brief.job` and `brief.todo`: the question wants you to do something yourself, and what exactly:
+- `brief.job` and `brief.todo`: the question wants you to do something yourself (not only to tell something: "What is in the way?" is no job), and what exactly:
   up to 24 `{"do", "value", "open", "note", "from", "link"}`, `from` being `message` (the one that
   asks), `an earlier message`, `a later message` or what the message names (`issue #163`, `docs/ops/shop.md`), and `link` where that opens. `do` is the source's own line; where that is a name and a value (a row of a table, `Retention: 30 days`), code cuts `value` out of it
   (`do` ends in it). `open` says that it is not settled: that part is then its `note`, and `do` begins with
@@ -2751,7 +2753,7 @@ Code's own question dialog, a question each:
 | `its_list` | a whole sentence of the session's, word for word | its list: every item, whole and in its order; what an item goes on with is in `description` |
 | `my_options` | a sentence of the session's, word for word | the assistant's |
 | `my_wording` | the assistant's: the session's can't be read alone | the assistant's |
-| `nothing_asked` | the assistant's: the session asked nothing | the assistant's |
+| `nothing_asked` | the assistant's: the session asked nothing, not even for something to be done | the assistant's |
 
 The server compares the words with what the session wrote and goes by that, not by what the judge claims. An open dialog is never the judge's to word: only the picks are, and those only while the options
 are the ones it read.
@@ -2765,14 +2767,18 @@ are the ones it read.
   choosing it for you. The words of the question, the options and their descriptions decide, by what they do, as well as
   the judge: "Post it to the channel" or "Drop the old column" lasts, a word that is only the topic ("What colour
   for the price?", "Shows an error message") doesn't. What the assistant would send is held on either. No option of such a question is ever a guess, not even the harmless one; where the judge says it can't be undone and not of which question, all
-  of them last. Your own words count only where code found them in the session, typed by you.
+  of them last. `why` names an act only where the sentence that asks, the header or an option does: where only
+  what leads up to the question names one ("nothing is deployed yet"), there is no pick either, and the judge's reason stays. Your own words count only where code found them in the session, typed by you.
 - With `look_first`, a question that asks for a sign-off has no pick. Others keep theirs; a view chooses none
   before you opened something.
 - On a job, an option `means` `done` or `later`, and `done` is never picked. Where nothing says the steps and
   the session can be asked, the last option is the assistant's own (`means: "ask"`): it is no answer (the
   answer route refuses it) but the `ask` route.
 - It is left out where no judge read a question in text, for a permission prompt, and by an older server or agent.
-  `needs`, `parts`, `suggested_answers` and `recommend_*` still say the same as far as they can. Several
+  A dialog the session opened is never taken for a permission prompt, whatever its options are called ("Approve",
+  "Reject"): it is read and shown like any other. The assistant still never answers one that asks for approval.
+  `needs`, `parts`, `suggested_answers` and `recommend_*` still say the same as far as they can; `needs` and the
+  `ask` of a part are the sentence that asks, where a question is longer than 160 characters. Several
   picks to one question are only in `dialog`.
 - It stays on an answered item, with `answers` (also for what the assistant sent) saying what was answered.
 
@@ -3553,7 +3559,11 @@ the rest dimmed. So "Already done:" over a list, or "Skip the second one for now
 decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
 `→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
-`Also see` names every other place that may have steps, without a guess whether it does: the issues and
+A line over the steps that says not to do them stands before each step too (`Never do these: Delete the bucket`); one
+that tells to do them and then how not to (`Run these in your own terminal, not in a container:`) stands over them once.
+
+`Also see` names every other place that may have steps, without a guess whether it does (the message that asks only
+where none of its steps are shown, or it was cut): the issues and
 documents that the message or its sources name, the web pages they link to (`http://` ones too, but no server the session runs itself), the session's other messages since you last wrote that have a
 list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
 `others' words not read`). What the question itself names comes first. What only the session's other messages name

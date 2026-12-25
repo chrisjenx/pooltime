@@ -1567,7 +1567,14 @@ async fn look(
     });
     let state_of = |i: &Item| i.ask.as_ref().map(|k| k.state);
     let waits = |i: &Item| state_of(i) == Some(AskState::Waiting);
-    if asked.is_some() && (job.scan || peek.said.is_empty()) {
+    // A dialog it opened since is what it says, also without a word beside it.
+    let opened = stall::open_dialog(&peek)
+        .map(|_| stall::fingerprint_for(&job.session, &peek, StallKind::Question));
+    let silent = |i: &Item| {
+        let new = opened.as_ref().is_some_and(|fp| *fp != i.fingerprint);
+        peek.said.is_empty() && !new
+    };
+    if asked.as_ref().is_some_and(|i| job.scan || silent(i)) {
         // It has the message and has said nothing since.
         return End::Retry(ASK_LOOK);
     }
@@ -2138,7 +2145,12 @@ pub(crate) fn looks_of(
             move |x: &&pooltime_plugin::Shown| x.from == from && when.is_some() && x.at == when;
         peek.shown.iter().filter(of).map(looks::plain)
     };
-    own.extend(there("dialog", opened.flatten()));
+    let add = |to: &mut Vec<Look>, mut found: Vec<Look>| {
+        looks::as_found(to, &found, cwd);
+        looks::not_gone(&mut found, to, cwd);
+        to.extend(found);
+    };
+    add(&mut own, there("dialog", opened.flatten()).collect());
     looks::once(&mut own);
     let before = said_before(peek, cwd, at);
     let shown = if peek.shown.is_empty() {
@@ -2147,7 +2159,7 @@ pub(crate) fn looks_of(
         &peek.shown
     };
     let mut linked = looks::looks(text, cwd);
-    linked.extend(there("message", at));
+    add(&mut linked, there("message", at).collect());
     // Issues of a tracker: named without an address only where there is something to look at.
     let ids = match asks {
         [] => near_question(text).to_owned(),
@@ -3029,6 +3041,13 @@ impl Recorder<'_> {
             // Its last words were read as a question by code alone: nothing is answered.
             earned.verdict = Verdict::Hold;
         }
+        if self.signs_off(&earned) {
+            // The session's dialog, and no permission prompt; but as much the owner's to answer.
+            earned.verdict = Verdict::Hold;
+            if earned.stall == StallKind::Permission {
+                earned.stall = self.stall;
+            }
+        }
         let v = &earned;
         let why = unfound.told(&v.reason);
         let own = self.own.as_deref();
@@ -3232,6 +3251,14 @@ impl Recorder<'_> {
         self.stall == StallKind::Question
             && self.job.session.info.state == SessionState::Done
             && named.trim().is_empty()
+    }
+
+    /// Whether the session's open dialog asks to approve something, by its words or the judge's.
+    fn signs_off(&self, v: &JudgeVerdict) -> bool {
+        let needs = self.job.session.info.needs.as_deref().unwrap_or_default();
+        self.stall != StallKind::Permission
+            && self.peek.is_some_and(|p| stall::open_dialog(p).is_some())
+            && (v.stall == StallKind::Permission || stall::speaks_of_approval(needs))
     }
 
     /// Whether the session can be asked for something as the answer to its open dialog, in words that
@@ -5282,15 +5309,19 @@ mod tests {
             let q = dialog(dialog_item(needs, one(), v).await).remove(0);
             assert_eq!((q.question.as_str(), q.pick.len(), q.why), (Q, 0, None));
         }
-        // One that speaks of approving is filed as a permission prompt: still its dialog, and never
-        // a pick.
+        // One that speaks of approving is no permission prompt, whatever the judge takes it for.
         let approves = "answer: Which kettle goes first? (needs your approval)";
-        let guess = decides(Q, &LABELS, 1, "rule");
-        let i = dialog_item(approves, one(), Some(with(vec![guess]))).await;
-        assert_eq!(i.stall, StallKind::Permission);
-        let q = dialog(i).remove(0);
-        assert_eq!((q.question.as_str(), q.pick.len()), (Q, 0));
-        assert!(q.why.is_some());
+        for says in [StallKind::Question, StallKind::Permission] {
+            let guess = decides(Q, &LABELS, 1, "guess");
+            let mut v = with(vec![guess]);
+            v.stall = says;
+            let i = dialog_item(approves, one(), Some(v)).await;
+            assert_eq!((i.stall, i.always_ask), (StallKind::Question, false));
+            assert!(!i.reason.contains("permission"), "{}", i.reason);
+            let q = dialog(i).remove(0);
+            assert_eq!((q.question.as_str(), q.pick.len()), (Q, 1));
+            assert_eq!(q.why.as_deref(), Some("As on the cart page."));
+        }
         // What the session recommends is no reason of the owner's, and nor is a rule nobody found.
         let session = decides(Q, &LABELS, 0, "session");
         let q = dialog(dialog_item(needs, one(), Some(with(vec![session]))).await).remove(0);
@@ -9138,6 +9169,91 @@ mod tests {
         assert_eq!(t.fake.judges().len(), 2);
     }
 
+    /// After the ask it may say nothing and only open a dialog: that is its next question.
+    #[tokio::test]
+    async fn an_asked_session_that_only_opens_a_dialog_has_asked_again() {
+        let dialog = |id: &str| Peek {
+            said: Vec::new(),
+            said_ats: Vec::new(),
+            last_text: None,
+            question: Some(pooltime_plugin::OpenQuestion {
+                tool_use_id: id.into(),
+                questions: vec![asks("Which region now?", "Region", &["North", "South"])],
+                ..Default::default()
+            }),
+            ..the_peek(REGION)
+        };
+        for l in [Level::Safe, Level::Autopilot] {
+            let mut t = Asking::new(l);
+            t.run().await;
+            let (first, ask) = t.item();
+            assert_eq!(ask, Some(AskState::Waiting));
+            t.working();
+            t.run().await;
+            t.shows(dialog("t2"));
+            let needs = "answer: Which region now? (North \u{b7} South)";
+            t.now(blocked("s1", "default", "o/shop", needs));
+            t.run().await;
+            t.run().await;
+            let (item, ask) = t.item();
+            assert_ne!(item.id, first.id, "{l:?}: the dialog takes its place");
+            assert_ne!(ask, Some(AskState::Waiting));
+            assert_eq!(item.fingerprint, stall::dialog_of("s1", "t2"));
+            assert_eq!(t.fake.judges().len(), 2, "{l:?}: it is judged");
+            assert_eq!(t.fake.replies().len(), 1, "{l:?}: asked once");
+        }
+    }
+
+    /// A dialog to approve something is the owner's to answer, as it was when it was taken for a
+    /// permission prompt.
+    #[tokio::test]
+    async fn a_reply_to_a_dialog_that_asks_for_approval_is_never_sent() {
+        const Q: &str = "Do the new badges look right?";
+        let peek = Peek {
+            question: Some(pooltime_plugin::OpenQuestion {
+                tool_use_id: "t".into(),
+                questions: vec![asks(Q, "Badges", &["Approve", "Reject"])],
+                ..Default::default()
+            }),
+            ..the_peek(&["Here they are."])
+        };
+        let approves = format!("answer: {Q} (Approve \u{b7} Reject)");
+        let plain = format!("answer: {Q} (Good \u{b7} Bad)");
+        for (needs, says) in [
+            (&approves, StallKind::Question),
+            (&approves, StallKind::Permission),
+            (&plain, StallKind::Permission),
+        ] {
+            for verdict_is in [Verdict::Reply, Verdict::Leave] {
+                let mut t = Asking::new(Level::Autopilot);
+                level(
+                    &t.state,
+                    "default",
+                    "o/shop",
+                    Level::Autopilot,
+                    Care::Relaxed,
+                );
+                t.desk.lock().unwrap().verdict = JudgeVerdict {
+                    stall: says,
+                    grounds: Some(a_rule()),
+                    rule_cited: true,
+                    ..verdict(verdict_is, Confidence::High, Some("Approve"))
+                };
+                t.shows(peek.clone());
+                t.now(blocked("s1", "default", "o/shop", needs));
+                t.run().await;
+                t.run().await;
+                assert!(t.fake.replies().is_empty(), "{needs} {says:?}");
+                let (item, _) = t.item();
+                assert_eq!(
+                    (item.kind, item.stall),
+                    (ItemKind::Held, StallKind::Question)
+                );
+                assert!(!item.reason.contains("permission"), "{}", item.reason);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_session_that_answers_without_asking_again_leaves_the_question_open() {
         let mut t = Asking::new(Level::Safe);
@@ -10457,6 +10573,75 @@ mod tests {
         };
         let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
         assert_eq!(looks, [look("the log", "/w/log.md")]);
+    }
+
+    /// A path in the words of a session at work in a worktree is one look, where its agent found
+    /// it, and gone where that says so.
+    #[test]
+    fn a_path_from_a_worktree_is_one_look() {
+        const REL: &str = "docs/badge/first.svg";
+        let tree = format!("/w/.claude/worktrees/badges/{REL}");
+        let root = format!("/w/{REL}");
+        let hub = format!("https://github.com/o/shop/blob/main/{REL}");
+        let mut s = done("s1", "o/shop");
+        s.cwd = "/w".into();
+        let s = crate::fleet::proto::FleetSession {
+            machine: "m1".into(),
+            info: s,
+            offline_since: None,
+            placement: None,
+        };
+        let shown = |target: &str, from: &str, wont: Option<&str>| pooltime_plugin::Shown {
+            label: "first.svg".into(),
+            target: target.into(),
+            from: from.into(),
+            at: Some(if from == "dialog" { 80 } else { 77 }),
+            wont: wont.map(str::to_owned),
+            ..Default::default()
+        };
+        let text = format!("Drawn: [first.svg]({REL}).");
+        let ask = format!("Do you sign off [first.svg]({REL})?");
+        for (found, wont) in [
+            (&tree, None),
+            (&tree, Some("gone")),
+            (&root, None),
+            (&hub, None),
+        ] {
+            for in_dialog in [false, true] {
+                let mut p = the_peek(&[if in_dialog { "Drawn." } else { &text }]);
+                (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+                let from = if in_dialog { "dialog" } else { "message" };
+                p.shown = vec![shown(found, from, wont)];
+                if in_dialog {
+                    p.question = Some(pooltime_plugin::OpenQuestion {
+                        at: Some(80),
+                        questions: vec![asks(&ask, "Badge", &["Approve", "Reject"])],
+                        ..Default::default()
+                    });
+                }
+                let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+                let got: Vec<_> = (looks.iter())
+                    .map(|l| (l.target.as_str(), l.wont.as_deref()))
+                    .collect();
+                assert_eq!(got, [(found.as_str(), wont)], "{from}");
+            }
+        }
+        // Both are given: both are there. And a folder it went into on the way says nothing of a
+        // file that isn't there.
+        let mut p = the_peek(&[&format!("[one](/w/{REL}) and [two]({tree})")]);
+        (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+        p.shown = vec![shown(&root, "message", None), shown(&tree, "message", None)];
+        assert_eq!(looks_of(&s, &p, StallKind::Question, None).0.len(), 2);
+        let mut p = the_peek(&[&text]);
+        (p.said_at, p.said_ats) = (Some(77), vec![Some(77)]);
+        p.shown = vec![shown(
+            "/w/docs/docs/badge/first.svg",
+            "message",
+            Some("gone"),
+        )];
+        let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
+        assert_eq!(looks.len(), 1);
+        assert_eq!(looks[0].target, root);
     }
 
     /// All that a dialog says is read for what there is to look at: each question, its options and

@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod ask;
+pub mod asking;
 pub mod attach;
 pub mod claude;
 pub mod decision;

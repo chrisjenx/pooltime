@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-mod asking;
 mod asks;
 mod block;
 mod brief;
@@ -41,6 +40,7 @@ use super::input::Input;
 use super::model::{age, pad, still_working, truncate, ProfileFilter, ViewMode, STILL_WORKING};
 use super::ui::{safe_url, tone_color, AMBER, DARK_GREY, GREEN, GREY, LAVENDER, RED};
 use crate::config::{Care, Level};
+use crate::fleet::asking::list_mark;
 use crate::fleet::guess;
 use crate::fleet::looks::Look;
 use crate::fleet::proto::{server_capability, ActivityKind, FleetSession, PrInfo, Snapshot};
@@ -4456,7 +4456,7 @@ fn message_len(text: &str) -> usize {
         }
         match code || list_mark(l) > 0 || l.starts_with('#') || table::cells(l).is_some() {
             true => usize::from(!l.is_empty() && (code || !table::is_rule(l))),
-            false => asking::sentences(l).len(),
+            false => crate::fleet::asking::sentences(l).len(),
         }
     });
     lines.sum()
@@ -4546,21 +4546,6 @@ fn message_lines(out: &mut CardLines, text: &str, room: usize, linker: Linker) {
             Style::new(),
         );
     }
-}
-
-/// The byte length of a list mark at the start of `line` with its space (`- `, `* `, `• `,
-/// `12. `), or 0.
-fn list_mark(line: &str) -> usize {
-    for m in ["- ", "* ", "• "] {
-        if line.starts_with(m) {
-            return m.len();
-        }
-    }
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    if (1..=3).contains(&digits) && line[digits..].starts_with(". ") {
-        return digits + 2;
-    }
-    0
 }
 
 /// What marks an item the owner always decides, and whether it is red: every hard limit the

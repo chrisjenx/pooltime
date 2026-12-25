@@ -4,6 +4,7 @@
 
 use pooltime_plugin::Question;
 
+use super::asking::asking;
 use super::claude::peek::HIDDEN;
 use super::guess;
 use super::proto::{
@@ -306,6 +307,21 @@ pub fn of_text(judged: Vec<DialogQuestion>, message: &str) -> Vec<DialogQuestion
     all
 }
 
+/// The judge says of a question in `dialog` that the session asks nothing: not where the sentence
+/// stands in its `message`, nor of a `job`, which it wants done. Only what a view is told: whether
+/// something is sent goes by the judge's own word.
+pub fn asked_after_all(dialog: &mut [DialogQuestion], message: &str, job: bool) {
+    let there = [message.to_owned(), guess::no_home_paths(message)];
+    let none = |q: &&mut DialogQuestion| q.whose == Whose::NothingAsked;
+    for q in dialog.iter_mut().filter(none) {
+        if there.iter().any(|m| has_sentence(m, &q.question)) {
+            q.whose = Whose::MyOptions;
+        } else if job {
+            q.whose = Whose::MyWording;
+        }
+    }
+}
+
 /// `text` without its markdown, on one line, to find it in another.
 fn flat(text: &str) -> String {
     let text = text.replace(['\u{2019}', '\u{2018}'], "'");
@@ -356,8 +372,15 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
         let does: Vec<&str> = (q.options.iter())
             .map(|o| o.description.as_deref().unwrap_or_default())
             .collect();
-        let texts = asked.iter().chain(&labels).chain(&does);
+        let answers: Vec<&str> = labels.iter().chain(&does).copied().collect();
+        let texts = asked.iter().chain(&answers);
         let named = texts.copied().find_map(guess::lasting);
+        // What bars a pick is read in all of it; what is said of it, only where it is asked: what
+        // leads up to the question may name an act that no answer does.
+        let ask = asking(&q.question).ask;
+        let asks = [ask.as_str(), q.header.as_str()];
+        let told = asks.iter().chain(&answers);
+        let told = told.copied().find_map(guess::lasting);
         let for_good = q.lasting || (unsaid && (!of.reversible || grave));
         q.lasting = named.is_some() || for_good;
 
@@ -372,7 +395,8 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
         if q.pick.iter().any(done) {
             q.pick.clear();
         }
-        let mut no: Option<String> = None;
+        // Whether it may not stand, and why: nothing where that would not be true.
+        let mut no: Option<Option<String>> = None;
         if of.stall == StallKind::Permission {
             // Taken for a permission prompt: nothing is said on those.
             q.pick.clear();
@@ -403,6 +427,12 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
                 direction,
                 for_good: false,
             };
+            let true_of = guess::Asked {
+                asked: &asks,
+                around: &answers,
+                ..a
+            };
+            let named_why = || guess::barred(&true_of).or_else(|| guess::barred(&b));
             let ruled = match rests.as_deref() {
                 Some("rule") => true,
                 Some("precedent") => of.cited,
@@ -417,17 +447,17 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
                 let more = guess::lasts_beside_a_merge(&does)
                     || (!guess::only_merges(&reply) && texts.any(guess::lasts_beside_a_merge));
                 if !ruled && (needs || claimed || more) {
-                    let no_ = guess::barred(&a).or_else(|| guess::barred(&b));
-                    no = Some(no_.unwrap_or_else(|| "this can't be undone.".into()));
+                    let for_good = || for_good.then(|| "this can't be undone.".into());
+                    no = Some(named_why().or_else(for_good));
                 }
             } else if rests.as_deref() == Some("session") {
-                no = Some(recommends(q));
+                no = Some(Some(recommends(q)));
             } else {
                 // For good with no act named: the judge's word is enough to bar a guess. An act in
                 // another option is, too: the harmless one is no guess beside it.
-                let mine = asked.iter().copied().chain([reply.as_str(), does.as_str()]);
+                let mine = asks.iter().copied().chain([reply.as_str(), does.as_str()]);
                 let mine = mine.into_iter().find_map(guess::lasting);
-                let lasts = || match (mine, named) {
+                let lasts = || match (mine, told) {
                     (Some(word), _) => Some(guess::why_lasting(word)),
                     _ if for_good => Some("this can't be undone.".to_owned()),
                     (None, Some(_)) => Some("another answer here can't be undone.".to_owned()),
@@ -446,12 +476,10 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
                     };
                     signs.then(|| "a sign-off is yours, once you have seen it.".to_owned())
                 };
-                no = kind
-                    .map(str::to_owned)
-                    .or_else(|| guess::barred(&a))
-                    .or_else(|| guess::barred(&b))
-                    .or_else(lasts)
-                    .or_else(look);
+                let kind = kind.map(str::to_owned);
+                let why = kind.or_else(named_why).or_else(lasts).or_else(look);
+                let bars = guess::barred(&a).is_some() || named.is_some();
+                no = (why.is_some() || bars).then_some(why);
             }
             q.basis = Some(match (ruled, rests.as_deref()) {
                 (true, Some("rule")) => PickBasis::Rule,
@@ -470,13 +498,25 @@ pub fn screen(dialog: &mut [DialogQuestion], of: &About) {
             if of.job && of.ask_type == AskType::Physical {
                 q.why = Some("This is yours to do.".into());
             } else if let Some(no) = no {
-                q.why = Some(capital(&no));
+                // With no true reason of its own, the judge's stays.
+                q.why = no.map(|no| capital(&no)).or(q.why.take());
             } else if had && of.stall != StallKind::Permission {
                 // What it says argues for a pick that is no option.
                 q.why = None;
             }
         }
     }
+}
+
+/// Whether an act that can't be undone is named in what leads up to the question `q`, and neither
+/// where it is asked nor in an answer.
+fn named_on_the_way(q: &DialogQuestion) -> bool {
+    let lasts = |t: &str| guess::lasting(t).is_some();
+    let does = |o: &DialogOption| lasts(&o.label) || o.description.as_deref().is_some_and(lasts);
+    lasts(&q.question)
+        && !lasts(&asking(&q.question).ask)
+        && !lasts(&q.header)
+        && !q.options.iter().any(does)
 }
 
 /// Why the session's own recommendation alone is no pick.
@@ -580,9 +620,13 @@ pub fn carry(dialog: &mut [DialogQuestion], b: &ItemBrief) {
         let reply = b.recommend_reply.as_deref().filter(|_| reply);
         if let Some(n) = reply.and_then(|r| place(q, r)) {
             let on = basis(b.recommend_basis.as_deref());
-            // It read no descriptions. What argues for that guess goes with it.
+            // It read no descriptions. What argues for that guess goes with it, but where only
+            // what leads up to the question names an act.
             if q.lasting && on == PickBasis::Guess {
-                q.why = Some("This can't be undone.".into());
+                q.why = match named_on_the_way(q) {
+                    true => b.recommend_why.clone(),
+                    false => Some("This can't be undone.".into()),
+                };
                 return;
             }
             (q.pick, q.basis) = (vec![n], Some(on));
@@ -615,7 +659,10 @@ pub fn agree(b: &mut ItemBrief) {
         if dropped(q) && matches!(action, Some("reply" | ItemBrief::GUESS)) {
             b.recommend_action = Some("none".into());
             (b.recommend_reply, b.recommend_basis) = (None, None);
-            b.recommend_why = Some("this can't be undone.".into());
+            b.recommend_why = match named_on_the_way(q) {
+                true => q.why.clone(),
+                false => Some("this can't be undone.".into()),
+            };
         }
         return;
     }
@@ -671,7 +718,7 @@ pub fn from_judge(v: &mut serde_json::Value) {
 /// `dialog`, where the judge left them out. `own`: the dialog is the session's.
 pub fn older(v: &mut JudgeVerdict, own: bool) {
     let dialog = &v.brief.dialog.clone();
-    if dialog.is_empty() || v.stall == StallKind::Permission {
+    if dialog.is_empty() || (v.stall == StallKind::Permission && !own) {
         return;
     }
     let one = |t: &str| guess::plain(t);
@@ -934,6 +981,66 @@ mod tests {
             assert_eq!(q.pick.is_empty(), rests == "guess");
             assert!(q.why.is_some());
         }
+    }
+
+    /// An act that only what leads up to the question names still bars a guess; but why is never
+    /// that the answer does it.
+    #[test]
+    fn an_act_told_on_the_way_to_the_question_is_no_reason() {
+        let before = "Background: the spring sale needs three small changes, and only one can go \
+                      first. All three are drafts: nothing is wired in, tested or deployed, and \
+                      the old banner was deleted last week. Each one stands by itself.";
+        let long = |rests: &str, ask: &str| {
+            q(
+                &format!("{before} {ask}"),
+                &["The banner", "The size guide"],
+                &[0],
+                rests,
+            )
+        };
+        for rests in ["guess", "habit"] {
+            let q = left(long(rests, "Which one goes first?"), FINE);
+            assert!(q.lasting && q.pick.is_empty(), "{rests}: barred as before");
+            assert_eq!(q.why.as_deref(), Some("As before."), "{rests}");
+        }
+        // The question itself, or an option, names it.
+        let named = left(long("guess", "Which one should I deploy first?"), FINE);
+        assert_eq!(
+            named.why.as_deref(),
+            Some("This deploys, and that can't be undone.")
+        );
+        let mut other = long("guess", "Which one goes first?");
+        other.options[1].description = Some("Deletes the old table.".into());
+        assert_eq!(
+            left(other, FINE).why.as_deref(),
+            Some("Another answer here can't be undone.")
+        );
+        // The judge says so itself.
+        let mut said = long("guess", "Which one goes first?");
+        said.lasting = true;
+        assert_eq!(
+            left(said, FINE).why.as_deref(),
+            Some("This can't be undone.")
+        );
+        // What says the same for an older view, or came from an older judge.
+        let mut b = ItemBrief {
+            recommend_action: Some("reply".into()),
+            recommend_reply: Some("The banner".into()),
+            recommend_basis: Some("guess".into()),
+            recommend_why: Some("It is seen by all.".into()),
+            ..ItemBrief::default()
+        };
+        let mut old = [long("guess", "Which one goes first?")];
+        (old[0].pick, old[0].why, old[0].lasting) = (Vec::new(), None, true);
+        carry(&mut old, &b);
+        assert!(old[0].pick.is_empty());
+        assert_eq!(old[0].why.as_deref(), Some("It is seen by all."));
+        b.dialog = vec![left(long("guess", "Which one goes first?"), FINE)];
+        agree(&mut b);
+        assert_eq!(
+            (b.recommend_reply, b.recommend_why.as_deref()),
+            (None, Some("As before."))
+        );
     }
 
     /// Whatever the judge says of it: an act in ordinary words lasts, in an option or in what is
@@ -1344,6 +1451,26 @@ mod tests {
         );
         let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!((labels, q.pick), (vec!["Best sellers"], vec![0]));
+    }
+
+    #[test]
+    fn what_a_session_asks_is_never_said_to_be_nothing() {
+        let message = "Please run `node --version` and paste it.\n\nWhat is in the way?";
+        use Whose::*;
+        for (question, said, job, whose) in [
+            ("What is in the way?", NothingAsked, false, MyOptions),
+            ("Did you run it?", NothingAsked, true, MyWording),
+            ("Did you run it?", NothingAsked, false, NothingAsked),
+            ("Did you run it?", MyWording, false, MyWording),
+            ("What is in the way?", ItsList, true, ItsList),
+        ] {
+            let mut all = [DialogQuestion {
+                whose: said,
+                ..q(question, &["Yes"], &[], "guess")
+            }];
+            asked_after_all(&mut all, message, job);
+            assert_eq!(all[0].whose, whose, "{question} {said:?} {job}");
+        }
     }
 
     #[test]

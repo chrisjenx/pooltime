@@ -4,11 +4,11 @@
 
 use std::ops::Range;
 
-use super::super::asking::{asking, sentences, Asking};
 use super::super::rich::{wrap, Linker, Piece};
 use super::super::todo::{command, commands, plain};
-use super::super::{code_rows, list_mark, message_len, one_line, table, AItem};
+use super::super::{code_rows, message_len, one_line, table, AItem};
 use super::{Fill, Slot};
+use crate::fleet::asking::{asking, list_mark, sentences, Asking};
 use crate::fleet::guess;
 use crate::fleet::proto::{DialogQuestion, Whose};
 

@@ -1440,7 +1440,7 @@ fn paragraphs(text: &str) -> Vec<String> {
             continue;
         }
         let t = t.trim_start_matches('#').trim().replace("**", "");
-        let t = &t[super::list_mark(&t)..];
+        let t = &t[crate::fleet::asking::list_mark(&t)..];
         if !cur.is_empty() {
             cur.push(' ');
         }
