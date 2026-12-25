@@ -734,9 +734,24 @@ async fn deliver_answer(
     // while it is in flight. A failed send only holds the assistant back for a while.
     let (before, at) = (a.owner_replied_at(&item.session_id), now_ms());
     a.owner_replied(&item.session_id, at);
+    // Before it goes: a look at the session meanwhile, or after it, doesn't list it once more.
+    let fp = item.fingerprint.clone();
+    let seen = db(&a, move |st| {
+        let seen = st.seen(&fp)?;
+        if !seen {
+            st.mark_seen(&fp, at)?;
+        }
+        Ok(seen)
+    })
+    .await?;
     let words = (text.clone(), images);
     let sent = send_reply(&state, &machine, &item.session_id, words, dialog).await;
     if let Err(e) = &sent {
+        if !seen && e.code() != Some(QUEUED) {
+            // Still open, to be read as before.
+            let fp = item.fingerprint.clone();
+            db(&a, move |st| st.forget_seen(&fp)).await?;
+        }
         if e.code() == Some(Refusal::MovedOn.as_str()) {
             // Nothing went there, and what is open now is not to wait for the owner to be quiet.
             a.take_back_reply(&item.session_id, at, before);
@@ -816,6 +831,7 @@ async fn record_answer(
     let now = now_ms();
     let entry = owner_entry(item, "answered", format!("You answered: {text}"), now);
     let owner_text = text.to_string();
+    let fp = item.fingerprint.clone();
     db(a, move |st| {
         let mut resolved = st.resolve_open(id, Resolution::Answered, now)?;
         if !resolved
@@ -828,6 +844,7 @@ async fn record_answer(
             resolved = true;
         }
         if resolved {
+            st.mark_seen(&fp, now)?;
             st.set_owner_text(id, &owner_text)?;
             if queued {
                 st.set_queued(id)?;
@@ -5267,6 +5284,39 @@ mod tests {
             // Forced, it goes to whatever is open.
             let want = (!force).then(|| "t1".to_owned());
             assert_eq!(named, Some(want));
+        }
+    }
+
+    /// One listed after a read that failed is not marked as seen: once answered, it is, or the next
+    /// look would list it again.
+    #[tokio::test]
+    async fn an_answered_question_is_not_listed_again() {
+        let queued = "the reply is queued but the session did not restart (x)";
+        for (answer, seen) in [
+            (ok(), true),
+            (CommandResult::err(queued), true),
+            (CommandResult::err("no"), false),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let state = fleet(d.path(), on());
+            report_default(&state, vec![blocked("s1", "default", "o/homelab")]);
+            let id = insert(&state, &item("default", "s1", ItemKind::Held, None, true));
+            let fp = stored(&state, id).fingerprint;
+            assert!(!a(&state).store().seen(&fp).unwrap());
+            let (st, print) = (state.clone(), fp.clone());
+            let _f = fake(&state, "m1", move |c| match c {
+                Command::Peek { .. } => peeked(the_peek()),
+                Command::Reply { .. } => {
+                    // Before it goes, so no look in between lists it.
+                    assert!(a(&st).store().seen(&print).unwrap());
+                    answer.clone()
+                }
+                _ => ok(),
+            });
+            let view = token(&state, Role::View, "phone");
+            let path = format!("/fleet/v1/assistant/items/{id}/answer");
+            send(&state, "POST", &path, &view, Some(json!({"text": "use B"}))).await;
+            assert_eq!(a(&state).store().seen(&fp).unwrap(), seen);
         }
     }
 

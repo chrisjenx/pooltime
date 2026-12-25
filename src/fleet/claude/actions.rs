@@ -1344,13 +1344,16 @@ esac
         let write = |text: String, needs: &str| {
             std::fs::write(&transcript, text).unwrap();
             let state = serde_json::json!({"sessionId": sid, "linkScanPath": transcript,
-                "needs": needs});
+                "state": if needs.is_empty() { "working" } else { "blocked" }, "needs": needs});
             std::fs::write(job.join("state.json"), state.to_string()).unwrap();
         };
         let queued = || {
             let text = std::fs::read_to_string(job.join("state.json")).unwrap();
             text.contains("queuedPrompt")
         };
+        let running = serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "ls"}}]}})
+        .to_string();
         for (text, needs, dialog, goes) in [
             (
                 dialogs(&["t1", "t2"], 1),
@@ -1370,6 +1373,15 @@ esac
             (dialogs(&["t1"], 1), "", Some(""), true),
             // The dialog was answered and none is open.
             (dialogs(&["t1"], 1), "", Some("t1"), false),
+            // A permission prompt takes any words too.
+            (
+                dialogs(&["t1"], 1),
+                "approve Bash: rm -rf build",
+                Some(""),
+                false,
+            ),
+            (dialogs(&["t1"], 1) + &running, "Bash", Some(""), false),
+            (dialogs(&["t1"], 1) + &running, "", None, true),
             // Forced, or from an older server.
             (dialogs(&["t1"], 0), "", None, true),
         ] {

@@ -2284,7 +2284,7 @@ daily_summary_cap = 20
 | `default_level` | `"watch"` | level of every project and session that has no setting of its own |
 | `default_care` | `"normal"` | care of every project and session that has no setting of its own |
 | `grace` | `"90s"` | how long a stall lasts before the assistant looks at it |
-| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing) |
+| `owner_quiet` | `"10m"` | how long you must have been quiet in a session before the assistant replies in it (its own replies are not you typing). While you type in the session itself nothing in it is read or listed either; after an answer from a view, what it asks next is listed, read and pushed at once, and only held where the assistant would have replied ("you just answered there") |
 | `allowance` | `0.15` | share of the pool's 7-day usage the assistant may spend (pooled profile), over all its runs on every machine. This is the real limit; the daily caps below only stop a runaway. A profile on its own account has no allowance, only the caps: set lower ones there if they matter |
 | `daily_judge_cap` | `500` | judge and compare runs per profile per day (UTC; the count survives a server restart). A stall that comes while the budget is used up is held for you with "couldn't judge", and judged as soon as the budget returns |
 | `daily_summary_cap` | `200` | project summaries per profile per day (UTC; the count survives a server restart), apart from `daily_judge_cap` and inside the same `allowance`. When it is used up, a project keeps its last lines, grey and dated for up to a day, then shows without them. `0`: none |
@@ -2500,13 +2500,18 @@ of a question in the text becomes the dialog's (its words, options and ready-mad
 the dialog asks that one question and nothing else: in the same words but for case, spaces,
 punctuation and markdown, or with the whole of the shorter question in the longer one, where that has
 at least four telling words. In doubt they are two items. A dialog goes as soon as it is over, and
-answering one does not hold back what the session asks next.
+answering one does not hold back what the session asks next. Only the questions of a dialog that got an
+answer count as answered: one you skipped stays open where the text asks it too.
+
+A message that leads straight into a dialog, with nothing between, is taken for that dialog's
+question in whatever words: while the dialog is open, and once all of it was answered, it is not listed
+by itself. An item that is listed already stays.
 
 An answer from an item goes only to the question it is for: when the session has said something else
 since it was last looked at, or asks something newer, the answer is refused ("moved on") unless you
 force it. With a dialog open, that is any answer but one to that dialog's own item. The session's
 machine looks once more right before it hands the words over, each time it tries, and refuses the same
-way when another dialog is open by then; one with an older pooltime does not.
+way when another dialog or a permission prompt is open by then; one with an older pooltime does not.
 
 **A finished session that asks you something** is a question like any other, whatever its form: a
 question in the last paragraph of its last message, also with a sentence after it ("Are these screens

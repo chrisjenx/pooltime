@@ -350,6 +350,29 @@ fn is_answered(peek: &Peek, at: Option<u64>) -> bool {
     matches!((at, peek.answered_at), (Some(at), Some(answer)) if at <= answer)
 }
 
+/// Whether the message written `at` is one whose question a dialog put right after it.
+fn is_dialogs(peek: &Peek, at: Option<u64>) -> bool {
+    at.is_some_and(|at| peek.asked_in_dialog.contains(&at))
+}
+
+/// `peek`, where the messages that led into a dialog still ask what they do when that is listed
+/// (one of `listed`, by fingerprint): such an item is not a dialog's for being followed by one.
+pub fn with_listed(s: &FleetSession, peek: &Peek, listed: &[&str]) -> Peek {
+    let mut p = peek.clone();
+    if p.asked_in_dialog.is_empty() {
+        return p;
+    }
+    let all = Peek {
+        asked_in_dialog: Vec::new(),
+        ..peek.clone()
+    };
+    let is = |a: &Asked| (listed.iter()).any(|print| has_print(&s.info.session_id, &all, a, print));
+    for a in questions(&all).into_iter().filter(is) {
+        p.asked_in_dialog.retain(|at| Some(*at) != a.known);
+    }
+    p
+}
+
 /// What the session said since the owner answered what it had asked by then, in a dialog.
 fn unanswered(peek: &Peek) -> &[String] {
     let last = (peek.said_ats.iter()).rposition(|at| is_answered(peek, *at));
@@ -379,11 +402,12 @@ pub fn questions(peek: &Peek) -> Vec<Asked<'_>> {
         }
     };
     let said = (from..peek.said.len())
-        .filter(|&i| asks(&peek.said[i]))
+        .filter(|&i| asks(&peek.said[i]) && !(timed && is_dialogs(peek, peek.said_ats[i])))
         .map(of);
     // From before all that is read of it.
     let before =
         (peek.asks.as_ref()).filter(|m| !peek.said.contains(&m.text) && !is_answered(peek, m.at));
+    let before = before.filter(|m| !is_dialogs(peek, m.at));
     let before = before.map(|m| Asked {
         text: &m.text,
         at: m.at,
@@ -475,14 +499,15 @@ pub fn open_dialog(peek: &Peek) -> Option<&OpenQuestion> {
 }
 
 /// The dialog an answer to what `peek` shows is for, for the session's agent to compare right
-/// before it is sent: the call's id, or nothing where none is open. `None`: that can't be told.
+/// before it is sent: the call's id, or nothing where no dialog or permission prompt is open.
+/// `None`: that can't be told, or it is for a permission prompt, which has no id.
 pub fn expects(s: &FleetSession, peek: &Peek) -> Option<String> {
     let needs = s.info.needs.as_deref().unwrap_or_default();
     match &peek.question {
         _ if !peek.transcript => None,
         Some(q) => Some(q.tool_use_id.clone()).filter(|id| !id.is_empty()),
-        // One it doesn't show yet.
-        None if needs.trim_start().starts_with("answer:") => None,
+        // A dialog it doesn't show yet, or a permission prompt.
+        None if prompts(needs) || awaits_approval(s, peek) => None,
         None => Some(String::new()),
     }
 }
@@ -514,6 +539,10 @@ fn dialog_print(sid: &str, q: &OpenQuestion) -> String {
 /// The question in the session's text that its open dialog asks too, and nothing else.
 pub fn joined(s: &FleetSession, peek: &Peek) -> Option<String> {
     let dialog = &open_dialog(peek)?.questions;
+    let peek = &Peek {
+        asked_in_dialog: Vec::new(),
+        ..peek.clone()
+    };
     let asked = questions(peek).pop()?;
     let same = dialog.len() == 1 && asked_by(asked.text, dialog);
     same.then(|| question_print(&s.info.session_id, peek, &asked))
@@ -528,12 +557,24 @@ pub fn renamed(s: &FleetSession, peek: &Peek) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether what a session `needs`, by Claude Code's word, is an answer to an open dialog or
+/// permission prompt.
+pub fn prompts(needs: &str) -> bool {
+    is_permission(Some(needs)) || needs.trim_start().starts_with("answer:")
+}
+
+/// A tool that still runs while the session waits: one that waits for approval.
+fn awaits_approval(s: &FleetSession, peek: &Peek) -> bool {
+    let last = peek.tools.last();
+    s.info.state == SessionState::Blocked && last.is_some_and(|t| t.status == ToolStatus::Running)
+}
+
 /// A dialog or a permission prompt is open, which any text counts as the answer to.
 fn prompt_open(s: &FleetSession, peek: &Peek) -> bool {
     let needs = s.info.needs.as_deref().unwrap_or_default();
     open_dialog(peek).is_some()
-        || (s.info.state == SessionState::Blocked
-            && (is_permission(Some(needs)) || needs.trim_start().starts_with("answer:")))
+        || awaits_approval(s, peek)
+        || (s.info.state == SessionState::Blocked && prompts(needs))
 }
 
 /// The message with the question the session stands on, where that is a question in its text: not
@@ -688,6 +729,7 @@ pub fn still_at(
     if let Some(q) = open_dialog(peek) {
         return dialog_print(&s.info.session_id, q) == print;
     }
+    let peek = &with_listed(s, peek, &[print]);
     if place(s, peek, kind) != was.unwrap_or(print) {
         return false;
     }
@@ -884,7 +926,8 @@ fn has_open_pr(s: &FleetSession) -> bool {
 /// The session's latest words: the last of `said`, else `last_text`. None that a dialog's answer
 /// came after.
 fn last_text(peek: &Peek) -> Option<&str> {
-    if !peek.said.is_empty() && unanswered(peek).is_empty() {
+    let last = peek.said_ats.last().copied().flatten();
+    if !peek.said.is_empty() && (unanswered(peek).is_empty() || is_dialogs(peek, last)) {
         return None;
     }
     peek.said
@@ -1992,6 +2035,42 @@ mod tests {
             ..one
         };
         assert!(open_dialog(&gone).is_none());
+    }
+
+    /// Words for a question in the text must not reach a permission prompt; words for the prompt
+    /// name no dialog, as it has no id.
+    #[test]
+    fn a_permission_prompt_is_no_place_for_an_answer_to_a_question() {
+        let kind = StallKind::BuriedAsk;
+        let ask = "Can you send the staging key?";
+        let text = Peek {
+            said_ats: vec![Some(1)],
+            ..peek(&[ask])
+        };
+        let running = Peek {
+            tools: vec![tool(ToolStatus::Running)],
+            ..text.clone()
+        };
+        let work = sess(Working, None);
+        let (print, at) = (
+            fingerprint_for(&work, &text, kind),
+            place(&work, &text, kind),
+        );
+        for (s, p, there) in [
+            (sess(Working, None), &running, true),
+            (sess(Blocked, Some("Bash")), &running, false),
+            (sess(Blocked, Some("approve Bash: ls")), &text, false),
+        ] {
+            assert_eq!(
+                still_at(&s, p, kind, &print, Some(&at)),
+                there,
+                "{:?}",
+                s.info
+            );
+            assert_eq!(expects(&s, p), there.then(String::new), "{:?}", s.info);
+        }
+        assert_eq!(expects(&sess(Blocked, Some("answer: Go on?")), &text), None);
+        assert_eq!(expects(&work, &Peek::default()), None);
     }
 
     #[test]

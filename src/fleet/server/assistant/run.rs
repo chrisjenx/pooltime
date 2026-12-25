@@ -1393,6 +1393,11 @@ async fn look(
     // For what is listed only: an answer in a dialog is no sign of the owner writing there.
     let wrote_since = |at: u64| wrote.max(peek.answered_at).is_some_and(|t| t > at);
     rec.rename(&peek).await;
+    let peek = {
+        let listed = rec.in_text().await;
+        let prints: Vec<&str> = listed.iter().map(|i| i.fingerprint.as_str()).collect();
+        stall::with_listed(&job.session, &peek, &prints)
+    };
     // The item its session was asked for something about, while the owner hasn't written since.
     let asked = rec.asked().await.filter(|i| {
         asked_stands(i, &job.session, replied) && i.asked_at().is_some_and(|at| !wrote_since(at))
@@ -1447,8 +1452,10 @@ async fn look(
     rec.moved_on_from(here.into_iter().flatten().collect(), kept)
         .await;
     let now = now_ms();
-    if !a.owner_quiet(typed, replied, now) {
-        let latest = typed.max(replied).unwrap_or(now);
+    // What they typed there, so a conversation is not read at every turn. An answer from a view
+    // holds back only what the assistant would send ([`Recorder::just_answered`]).
+    if !a.owner_quiet(typed, None, now) {
+        let latest = typed.unwrap_or(now);
         let wait = latest
             .saturating_add(ms(a.cfg.owner_quiet))
             .saturating_sub(now);
@@ -2599,6 +2606,19 @@ impl Recorder<'_> {
             ..Filed::new(kind, level, care, reason)
         };
         match action {
+            // What they said since this look began, it may not have seen.
+            Action::Send { .. } if self.answered_meanwhile() => {
+                return Decided::Done(self.moved_on().await);
+            }
+            Action::Send { .. } if self.just_answered() => {
+                let reply = v.reply.clone();
+                let filed = Filed {
+                    kind: ItemKind::Held,
+                    reply,
+                    ..filed(format!("you just answered there: {why}"))
+                };
+                self.judged(v, filed).await;
+            }
             Action::Send { text } => {
                 return Decided::Send(Box::new(ToSend {
                     level,
@@ -2661,6 +2681,18 @@ impl Recorder<'_> {
         Decided::Done(End::Settled)
     }
 
+    /// The owner wrote there from a view since this look began.
+    fn answered_meanwhile(&self) -> bool {
+        let at = self.a.owner_replied_at(self.job.sid());
+        at.is_some_and(|at| at >= self.started)
+    }
+
+    /// The owner wrote there from a view so lately that nothing is sent to it.
+    fn just_answered(&self) -> bool {
+        let at = self.a.owner_replied_at(self.job.sid());
+        !self.a.owner_quiet(None, at, now_ms())
+    }
+
     /// The third move, for a stall held for the owner as `f`: ask the session for what they need
     /// before they decide, with the fixed text of [`ask::message`]. Only at a level that sends,
     /// and never where the message could count as an answer, a second time for the question, or
@@ -2670,6 +2702,9 @@ impl Recorder<'_> {
     async fn ask_first(&self, v: &JudgeVerdict, f: &Filed) -> Option<End> {
         let text = ask::message(&v.missing)?;
         if !f.level.sends() || self.askable != Askable::Yes || !self.asks_owner(v) {
+            return None;
+        }
+        if self.just_answered() && !self.answered_meanwhile() {
             return None;
         }
         let sid = self.job.sid();
@@ -2832,6 +2867,10 @@ impl Recorder<'_> {
                 return End::Settled;
             }
         };
+        // Before that is decided again: held for being so late is not what they need.
+        if self.answered_meanwhile() {
+            return self.moved_on().await;
+        }
         let (level, care, kind, text) = match self.decide_now(v).await {
             Decided::Send(to) => (to.level, to.care, to.kind, to.text),
             Decided::Done(end) => return end,
@@ -6562,7 +6601,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_replied_recently_waits() {
+    async fn owner_replied_recently_holds_what_would_be_sent() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        let ask = || vec![blocked("s1", "default", "o/shop", "Which region?")];
+        report_default(&state, ask());
+        let reply = judged(verdict(Verdict::Reply, Confidence::High, Some("B")));
+        let f = fake(&state, "m1", answers(REGION, reply));
+        a(&state).owner_replied("s1", now_ms() - 9 * 60 * 1000);
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert_eq!((f.judges().len(), f.replies().len()), (1, 0));
+        let item = open(&state).remove(0);
+        assert_eq!(item.kind, ItemKind::Held);
+        // Theirs from then on, also once they have been quiet for long.
+        a(&state).owner_replied("s1", now_ms() - 11 * 60 * 1000);
+        let mut sup = Supervisor::new(a(&state).clone());
+        run(&mut sup, &state).await;
+        assert!(f.replies().is_empty());
+        // Quiet for longer than the period before it asked: it goes.
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet_in(d.path(), on());
+        level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
+        report_default(&state, ask());
+        let reply = judged(verdict(Verdict::Reply, Confidence::High, Some("B")));
+        let f = fake(&state, "m1", answers(REGION, reply));
+        a(&state).owner_replied("s1", now_ms() - 11 * 60 * 1000);
+        run(&mut Supervisor::new(a(&state).clone()), &state).await;
+        assert_eq!(f.replies().len(), 1);
+    }
+
+    /// Written from a view while the judge ran: what it says is dropped, and read anew.
+    #[tokio::test]
+    async fn an_owner_reply_while_the_judge_runs_drops_what_it_would_send() {
         let d = tempfile::tempdir().unwrap();
         let state = fleet_in(d.path(), on());
         level(&state, "default", "o/shop", Level::Autopilot, Care::Normal);
@@ -6570,34 +6642,20 @@ mod tests {
             &state,
             vec![blocked("s1", "default", "o/shop", "Which region?")],
         );
-        let f = fake(
-            &state,
-            "m1",
-            answers(
-                REGION,
-                judged(verdict(Verdict::Reply, Confidence::High, Some("B"))),
-            ),
-        );
-        a(&state).owner_replied("s1", now_ms());
-        let mut sup = Supervisor::new(a(&state).clone());
-        run(&mut sup, &state).await;
-        assert_eq!(f.peeks(), 1);
-        assert!(f.judges().is_empty());
+        let st = state.clone();
+        let f = fake(&state, "m1", move |c| match c {
+            Command::Peek { .. } => peeked(REGION),
+            Command::Judge { .. } => {
+                a(&st).owner_replied("s1", now_ms());
+                judged(verdict(Verdict::Reply, Confidence::High, Some("B")))
+            }
+            _ => ok(),
+        });
+        run(&mut Supervisor::new(a(&state).clone()), &state).await;
+        assert_eq!((f.peeks(), f.replies().len()), (1, 0));
         assert!(open(&state).is_empty());
-        let fp = stall::fingerprint(&fleet_session(&state, "s1"), &the_peek(REGION));
-        assert!(
-            !a(&state).store().seen(&fp).unwrap(),
-            "not marked while waiting"
-        );
-        // Nothing new is looked at until the quiet period is over.
-        run(&mut sup, &state).await;
-        assert_eq!(f.peeks(), 1);
-        // Quiet for longer than the period: it goes ahead.
-        a(&state).owner_replied("s1", now_ms() - 11 * 60 * 1000);
-        let mut sup = Supervisor::new(a(&state).clone());
-        run(&mut sup, &state).await;
-        assert_eq!(f.judges().len(), 1);
-        assert_eq!(f.replies().len(), 1);
+        let act = a(&state).store().activity(10, Some("s1"), None).unwrap();
+        assert!(act.iter().any(|e| e.kind == "moved_on"), "{act:?}");
     }
 
     #[tokio::test]
@@ -10091,6 +10149,18 @@ mod tests {
         state.bump();
     }
 
+    /// [`holds`], in a session the owner typed in just now: not read until they have been quiet.
+    fn holds_once_quiet() -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
+        let typed = Peek {
+            last_user_at: Some(now_ms()),
+            ..the_peek(REGION)
+        };
+        answers_peek(
+            typed,
+            judged(verdict(Verdict::Hold, Confidence::High, None)),
+        )
+    }
+
     fn holds() -> impl Fn(&Command) -> CommandResult + Send + Sync + 'static {
         answers(
             REGION,
@@ -10286,7 +10356,7 @@ mod tests {
         assert!(fcm.events().is_empty(), "{:?}", fcm.events());
     }
 
-    /// The assistant is waiting on a judge that never runs (the owner just replied from a view,
+    /// The assistant is waiting on a judge that never runs (the owner typed there just now,
     /// so it keeps quiet): the claim ends at its deadline and the generic push goes late, once.
     #[tokio::test]
     async fn a_judge_that_never_runs_lets_the_generic_push_go_late_once() {
@@ -10295,8 +10365,7 @@ mod tests {
         let ids = [SAFE];
         let (state, mut sup) = pushing_fleet(d.path(), &fcm, on(), &ids).await;
         a(&state).set_claim_slack(Duration::from_millis(1500));
-        let f = fake(&state, "m1", holds());
-        a(&state).owner_replied("s-safe", now_ms());
+        let f = fake(&state, "m1", holds_once_quiet());
         block(&state, &ids);
         run(&mut sup, &state).await;
         assert_eq!(f.peeks(), 1);
@@ -10325,8 +10394,7 @@ mod tests {
             let d = tempfile::tempdir().unwrap();
             let ids = [SAFE];
             let (state, mut sup) = pushing_fleet(d.path(), &fcm, on(), &ids).await;
-            let _f = fake(&state, "m1", holds());
-            a(&state).owner_replied("s-safe", now_ms());
+            let _f = fake(&state, "m1", holds_once_quiet());
             block(&state, &ids);
             run(&mut sup, &state).await;
             assert_eq!(a(&state).push_claim("s-safe"), Some(Claim::Active));
@@ -10459,8 +10527,7 @@ mod tests {
         };
         let (state, mut sup) = pushing_fleet(d.path(), &fcm, cfg, &ids).await;
         a(&state).set_claim_slack(Duration::from_millis(300));
-        let f = fake(&state, "m1", holds());
-        a(&state).owner_replied("s-safe", now_ms());
+        let f = fake(&state, "m1", holds_once_quiet());
         block(&state, &ids);
         run(&mut sup, &state).await;
         assert!(
@@ -10592,6 +10659,32 @@ mod tests {
                 {"type": "tool_use", "id": format!("q{}", self.dialogs), "name": "AskUserQuestion",
                  "input": input}]);
             self.row("assistant", ask)
+        }
+
+        /// Opens one dialog with several questions.
+        fn asks(&mut self, questions: &[&str]) -> &mut Self {
+            let one = |q: &&str| {
+                serde_json::json!({"question": q, "header": "Pick", "multiSelect": false,
+                    "options": [{"label": "A"}, {"label": "B"}]})
+            };
+            let all: Vec<serde_json::Value> = questions.iter().map(one).collect();
+            self.dialogs += 1;
+            let ask = serde_json::json!([
+                {"type": "tool_use", "id": format!("q{}", self.dialogs), "name": "AskUserQuestion",
+                 "input": {"questions": all}}]);
+            self.row("assistant", ask)
+        }
+
+        /// The newest dialog ends with these of its questions answered.
+        fn answered(&mut self, given: &[&str]) -> &mut Self {
+            self.ends("The user answered", false);
+            let given: serde_json::Map<String, serde_json::Value> = given
+                .iter()
+                .map(|q| ((*q).to_owned(), "Yes.".into()))
+                .collect();
+            let row = self.rows.last_mut().unwrap();
+            row["toolUseResult"] = serde_json::json!({"questions": [], "answers": given});
+            self
         }
 
         /// The newest dialog ends with `text` for its result.
@@ -11060,6 +11153,141 @@ mod tests {
                 let item = item.expect("still open");
                 assert!(stands_in(&t, item.id) && item.in_text);
                 assert_eq!(pushes, 1, "{text} {listed}");
+            }
+        }
+    }
+
+    /// Only what was answered is: a question that was skipped stays open.
+    #[tokio::test]
+    async fn a_dialog_answered_in_part_closes_only_what_was_answered() {
+        const LAYOUT: &str = "Which layout do you want?";
+        let both = ["Continue?", LAYOUT];
+        // `None`: the result doesn't say which.
+        for (given, open_after) in [
+            (Some(&both[..1]), true),
+            (Some(&both[1..]), false),
+            (Some(&both[..]), false),
+            (Some(&[][..]), true),
+            (None, true),
+        ] {
+            let mut t = Story::new().await;
+            t.told.says("Two are drawn. Which layout do you want?");
+            t.goes(SessionState::Working, None).await;
+            let id = open(&t.state)[0].id;
+            t.told.asks(&both);
+            t.goes(SessionState::Blocked, Some("answer: Continue? (A / B)"))
+                .await;
+            match given {
+                Some(g) => t.told.answered(g),
+                None => t.told.picks(),
+            };
+            t.told.says("Going on.");
+            t.goes(SessionState::Working, None).await;
+            let left = open(&t.state).into_iter().map(|i| i.id).next();
+            assert_eq!(left, open_after.then_some(id), "{given:?}");
+        }
+    }
+
+    /// The dialog right after a text that asks is that text's question, in whatever words: with all
+    /// of it answered, the text is no new question. One that is listed already stays.
+    #[tokio::test]
+    async fn a_text_that_leads_into_an_answered_dialog_is_not_asked_again() {
+        const TEXT: &str = "Two are drawn. Which one do you prefer?";
+        const DIALOG: &str = "Which layout should I use for the cart?";
+        const OLDER: &str = "Should I delete the old orders table?";
+        for watch in [false, true] {
+            for case in ["plain", "between", "skipped", "listed", "older"] {
+                let mut t = Story::new().await;
+                if watch {
+                    level(&t.state, "default", "o/shop", Level::Watch, Care::Normal);
+                }
+                if case == "older" {
+                    t.told.says(OLDER);
+                    t.goes(SessionState::Working, None).await;
+                }
+                t.told.says(TEXT);
+                if case == "listed" {
+                    t.goes(SessionState::Working, None).await;
+                }
+                let before = open(&t.state).first().map(|i| i.id);
+                if case == "between" {
+                    t.told.says("I looked at both once more.");
+                }
+                t.told.asks(&[DIALOG, "Dark or light?"]);
+                t.goes(
+                    SessionState::Blocked,
+                    Some("answer: Which layout should I use (A / B)"),
+                )
+                .await;
+                assert_eq!(
+                    open(&t.state).len(),
+                    1 + usize::from(before.is_some()),
+                    "{case}"
+                );
+                match case {
+                    "skipped" => t.told.answered(&[DIALOG]),
+                    _ => t.told.answered(&[DIALOG, "Dark or light?"]),
+                };
+                t.goes(SessionState::Working, None).await;
+                t.told.says("Building it.");
+                t.goes(SessionState::Working, None).await;
+                let left = open(&t.state);
+                let stays = case != "plain";
+                assert_eq!(left.len(), usize::from(stays), "{watch} {case}: {left:?}");
+                if before.is_some() {
+                    assert_eq!(left[0].id, before.unwrap(), "{watch} {case}");
+                    assert!(stands_in(&t, left[0].id), "and takes an answer");
+                }
+                if case == "plain" {
+                    t.told.says("Built and merged.");
+                    t.is(scheduled()).await;
+                    assert!(open(&t.state).is_empty(), "{watch}");
+                }
+            }
+        }
+    }
+
+    /// The owner just answered from a card: what the session asks next is read, listed and pushed
+    /// at once, and nothing goes into the session by itself, whatever would have been sent.
+    #[tokio::test]
+    async fn right_after_an_answer_from_a_card_all_is_held_and_nothing_is_sent() {
+        for (l, v) in [
+            (Level::Safe, cited()),
+            (
+                Level::Autopilot,
+                verdict(Verdict::Reply, Confidence::High, Some("Region B")),
+            ),
+            // One that lacks something, which the session would be asked for first.
+            (Level::Safe, owes()),
+            (Level::Autopilot, owes()),
+        ] {
+            for quiet in [false, true] {
+                let fcm = fake_fcm().await;
+                let mut t = Asking::at(l, |s, d| s.push = fcm.cfg(d));
+                register_phone(&t.state.auth);
+                t.desk.lock().unwrap().verdict = v.clone();
+                if quiet {
+                    a(&t.state).owner_replied("s1", now_ms() - 1000);
+                }
+                t.run().await;
+                assert_eq!(t.fake.judges().len(), 1, "{l:?} {quiet}");
+                let items = open(&t.state);
+                assert_eq!(items.len(), 1, "{l:?} {quiet}");
+                assert_eq!(t.fake.replies().len(), usize::from(!quiet), "{l:?}");
+                if quiet {
+                    let i = &items[0];
+                    assert_eq!((i.kind, i.level), (ItemKind::Held, l));
+                    fcm.wait_for(1).await;
+                    if v.verdict == Verdict::Reply {
+                        assert!(
+                            i.reason.starts_with("you just answered there"),
+                            "{}",
+                            i.reason
+                        );
+                    }
+                    t.run().await;
+                    assert!(t.fake.replies().is_empty());
+                }
             }
         }
     }
@@ -11562,8 +11790,7 @@ mod tests {
         })
         .await;
         a(&state).set_claim_slack(Duration::from_millis(300));
-        let f = fake(&state, "m1", holds());
-        a(&state).owner_replied("s-safe", now_ms());
+        let f = fake(&state, "m1", holds_once_quiet());
         block(&state, &ids);
         run(&mut sup, &state).await;
         // Past the deadline, no judge yet: nothing to send.
