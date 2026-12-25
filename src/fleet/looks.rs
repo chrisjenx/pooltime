@@ -112,6 +112,27 @@ fn is_made(s: &Shown) -> bool {
 /// pictures, and addresses and paths written out. Paths from the session's folder are put after
 /// `cwd`. Code blocks are not read.
 pub fn looks(text: &str, cwd: &str) -> Vec<Look> {
+    links_of(text, |raw, named| target(raw, cwd, named))
+}
+
+/// The web pages that `text` links to, as [`looks`] lists them, also those without encryption: they
+/// may say something. A server of the session's own is none.
+pub fn pages(text: &str) -> Vec<Look> {
+    links_of(text, |raw, _| {
+        (sound(raw) && !is_own_server(raw) && web(raw).is_some_and(|rest| address(raw, rest)))
+            .then(|| raw.to_owned())
+    })
+}
+
+/// Whether `target` is a server that the session runs, which opens on its machine only.
+pub fn is_own_server(target: &str) -> bool {
+    let rest = target.strip_prefix("http://");
+    rest.is_some_and(|r| ["localhost", "127.0.0.1"].contains(&host_part(r)))
+}
+
+/// The links of `text` that `to` has a target for, which gets what each says and whether a link
+/// names it.
+fn links_of(text: &str, to: impl Fn(&str, bool) -> Option<String>) -> Vec<Look> {
     let mut out: Vec<Look> = Vec::new();
     let mut code = false;
     let mut room = MAX_SCAN;
@@ -120,16 +141,21 @@ pub fn looks(text: &str, cwd: &str) -> Vec<Look> {
         if start.starts_with("```") || start.starts_with("~~~") {
             code = !code;
         } else if !code {
-            in_line(line, cwd, &mut room, &mut out);
+            in_line(line, &to, &mut room, &mut out);
         }
     }
     out.truncate(MAX_LOOKS);
     out
 }
 
-fn in_line(line: &str, cwd: &str, room: &mut usize, out: &mut Vec<Look>) {
+fn in_line(
+    line: &str,
+    to: &impl Fn(&str, bool) -> Option<String>,
+    room: &mut usize,
+    out: &mut Vec<Look>,
+) {
     let mut add = |label: &str, raw: &str, named: bool| {
-        let Some(target) = target(raw, cwd, named) else {
+        let Some(target) = to(raw, named) else {
             return;
         };
         if out.iter().any(|l| l.target == target) {
@@ -217,21 +243,29 @@ fn closing(text: &str, open: char, close: char, room: &mut usize) -> Option<usiz
     None
 }
 
+/// Whether an address may be `raw` at all.
+fn sound(raw: &str) -> bool {
+    let odd = |c: char| c.is_control() || unseen(c);
+    // A masked secret would not open.
+    !raw.is_empty() && raw.len() <= MAX_TARGET && !raw.chars().any(odd) && !raw.contains('•')
+}
+
+/// Whether the web address `raw`, `rest` without its scheme, names a host and no sign-in.
+fn address(raw: &str, rest: &str) -> bool {
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && !host.contains('@') && !raw.contains(char::is_whitespace)
+}
+
 /// `raw` as a [`Look::target`], when it is one the owner can open. `named`: it is a link's, so it
 /// may be a path from `cwd`.
 fn target(raw: &str, cwd: &str, named: bool) -> Option<String> {
-    let odd = |c: char| c.is_control() || unseen(c);
-    // A masked secret would not open.
-    if raw.is_empty() || raw.len() > MAX_TARGET || raw.chars().any(odd) || raw.contains('•') {
+    if !sound(raw) {
         return None;
     }
     // A server of the session's own opens on its machine only: the view says so.
-    let own = raw.strip_prefix("http://");
-    let own = own.filter(|r| ["localhost", "127.0.0.1"].contains(&host_part(r)));
+    let own = raw.strip_prefix("http://").filter(|_| is_own_server(raw));
     if let Some(rest) = raw.strip_prefix("https://").or(own) {
-        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        let fine = !host.is_empty() && !host.contains('@') && !raw.contains(char::is_whitespace);
-        return fine.then(|| raw.to_owned());
+        return address(raw, rest).then(|| raw.to_owned());
     }
     // Another scheme (`mailto:`, `file:`), a drive, someone's home (`~name/`).
     let scheme = raw.split_once(':').is_some_and(|(s, _)| {

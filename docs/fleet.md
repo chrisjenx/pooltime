@@ -3279,11 +3279,11 @@ the message counts.
 Only the quoted lines are steps, and never an answer that an open dialog offers. What the lines around them mean is yours to read: `→` has the passage as
 written, from its heading and the line that leads it in to the sentence after it and any short paragraphs right beside it, with the steps marked (`▸`) and
 the rest dimmed. So "Already done:" over a list, or "Skip the second one for now." under it, is there, and no code
-decides what it does to the list. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
+decides what it does to the list. A comment in HTML is hidden in an issue or a document, as GitHub does; in a message of the session it is there to read, as code always is. The row has up to 4 steps (`+10 more`) with the line that leads them in and, dimmed, the one right after the last, whatever it says. It says
 `→ all 7 lines as written` whenever the message has more than that, also outside the passage.
 
 `Also see` names every other place that may have steps, without a guess whether it does: the issues and
-documents that the message or its sources name, the web pages they link to, the session's other messages since you last wrote that have a
+documents that the message or its sources name, the web pages they link to (`http://` ones too, but no server the session runs itself), the session's other messages since you last wrote that have a
 list or an instruction, and what was not read (`couldn't read #163`, `docs/ops/shop.md (cut)`, `more comments`,
 `others' words not read`). What the question itself names comes first. What only the session's other messages name
 is counted at the end (`7 named in its other messages`). Without steps the row says `I found no steps`, never that there are none, and names

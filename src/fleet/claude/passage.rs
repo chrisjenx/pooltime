@@ -95,12 +95,13 @@ impl Text {
             When::Earlier => EARLIER,
             When::Later => LATER,
         };
-        Text::new(0, from.to_owned(), None, &said.text)
+        Text::new(0, from.to_owned(), None, &said.text, true)
     }
 
-    fn new(source: usize, from: String, link: Option<String>, text: &str) -> Text {
+    /// `comments`: those in HTML are there to read.
+    fn new(source: usize, from: String, link: Option<String>, text: &str, comments: bool) -> Text {
         let lined = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut blocks = blocks(&shown(&lined));
+        let mut blocks = blocks(&shown(&lined, comments));
         for b in &mut blocks {
             b.marks = Marks::of(if b.code() { "" } else { b.body() });
         }
@@ -329,7 +330,7 @@ pub fn grounded(
     let mut texts: Vec<Text> = said.iter().map(Text::of_message).collect();
     for (n, named) in named.iter().enumerate() {
         let (title, link) = (&named.title, &named.link);
-        let of = |t: &String| Text::new(n + 1, title.clone(), Some(link.clone()), t);
+        let of = |t: &String| Text::new(n + 1, title.clone(), Some(link.clone()), t, false);
         texts.extend(named.texts.iter().map(of));
     }
     let source = |from: &str| match from.trim() {
@@ -620,8 +621,7 @@ fn places(
 /// their numbers.
 fn web(said: &[Said], passages: &[TodoPassage]) -> Vec<(Option<Near>, TodoAlso)> {
     let of = |text: &str, near: Near| {
-        let pages = looks::looks(text, "").into_iter();
-        let pages = pages.filter(|l| l.target.starts_with("https://"));
+        let pages = looks::pages(text).into_iter();
         let pages = pages.filter(|l| looks::Numbered::at(&l.target).is_none());
         let page = move |l: looks::Look| TodoAlso {
             label: l.label,
@@ -1065,7 +1065,7 @@ fn struck_but(text: &str, code: &[bool]) -> Vec<Range<usize>> {
 }
 
 /// What of `text` is code in a line, with its marks: as many at its end as at its start.
-fn spans(text: &str) -> Vec<Range<usize>> {
+pub(crate) fn spans(text: &str) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
     for (at, _) in text.match_indices('`') {
         match runs.last_mut().filter(|r| r.end == at) {
@@ -1341,12 +1341,14 @@ fn sentences(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// `source` as GitHub shows it: without comments, and with what a tag strikes out in `~~`. Code stays
+/// `source` as it is shown: without comments (GitHub hides them, a session's message has them:
+/// `comments`), and with what a tag strikes out in `~~`. Code stays
 /// as it is, and so does a comment that is never closed.
-fn shown(source: &str) -> String {
+fn shown(source: &str, comments: bool) -> String {
     let mut out = String::new();
     let (mut fence, mut hidden, mut gone) = (None, false, false);
-    let closed = source.rfind("-->").unwrap_or(0);
+    // Up to here one may be hidden.
+    let closed = source.rfind("-->").filter(|_| !comments).unwrap_or(0);
     let mut start = 0;
     for line in source.lines() {
         let begins = start;

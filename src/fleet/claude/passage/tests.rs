@@ -211,10 +211,11 @@ fn a_step_is_the_sentence_its_source_says() {
             "Sharing | Everyone",
             Some("Sharing | Everyone | Off"),
         ),
+        // A comment in a message is there to read.
         (
             "Then <!-- Set Sharing to Everyone --> save.",
             "Set Sharing to Everyone",
-            None,
+            Some("Then <!-- Set Sharing to Everyone --> save."),
         ),
         (
             "Then <del>Set Sharing to Everyone</del> save.",
@@ -470,14 +471,14 @@ fn a_passage_has_what_turns_it_around() {
             &["Set A to 1 now"],
             &["  # Form", "... 4", "  It is red.", "* Set A to 1 now.", "  Thanks.", "  Bye."],
         ),
-        // Struck out by a tag, over lines; a comment is not shown, but in code it is.
+        // Struck out by a tag, over lines; a comment in a message is shown.
         (
             "- <del>Set A to 1 now\n- Set B to 2 now</del>\n- Set C to 3 now <!-- no -->\n- Drop `<!-- ads -->` there".into(),
             &["Set C to 3 now", "Set B to 2 now", "Drop <!-- ads --> there"],
             &[
                 "  - ~~Set A to 1 now~~",
                 "  - ~~Set B to 2 now~~",
-                "* - Set C to 3 now",
+                "* - Set C to 3 now <!-- no -->",
                 "* - Drop `<!-- ads -->` there",
             ],
         ),
@@ -1068,7 +1069,25 @@ fn what_is_there_is_read() {
     assert_eq!(todo(&got), ["Set B to 2"]);
     assert_eq!(got.passages[0].of, 4);
     let got = quoted("- Set A to 1 <!-- no --> now <!-- and", &["Set A to 1"]);
-    assert_eq!(todo(&got), ["Set A to 1 now <!-- and"]);
+    assert_eq!(todo(&got), ["Set A to 1 <!-- no --> now <!-- and"]);
+}
+
+/// GitHub hides the comments of an issue: they are no steps. A message has none that are hidden.
+#[test]
+fn comments_are_hidden_in_issues_only() {
+    let text = "<!--\n- Set A to 1\n-->\n- Set B to 2 <!-- or 3 -->\n- Drop `<!-- ads -->`";
+    let quotes = ["Set A to 1", "Set B to 2", "Drop <!-- ads -->"];
+    let got = quoted(text, &quotes);
+    let want = [
+        "Set A to 1 -->",
+        "Set B to 2 <!-- or 3 -->",
+        "Drop <!-- ads -->",
+    ];
+    assert_eq!(todo(&got), want);
+    let steps = quotes.iter().map(|q| step(q, "issue #163")).collect();
+    let named = [issue(&[text], &[])];
+    let got = grounded(steps, &[message("Is #163 done?")], &named, Vec::new());
+    assert_eq!(todo(&got), ["Set B to 2", "Drop <!-- ads -->"]);
 }
 
 /// A web page that the question links to may have the steps: nobody read it.
@@ -1085,6 +1104,17 @@ fn a_web_link_is_a_place_that_may_have_steps() {
         Some("https://example.com/guide")
     );
     assert_eq!(got.also[0].why, [TodoAlso::SKIPPED]);
+    // Also one without encryption, but no server of the session's own: that is there to look at.
+    let own = [message(
+        "Follow [the guide](http://wiki.example/guide), http://192.0.2.1:8080/b or \
+         http://localhost:3000/c. Not http://me:pw@example.com/d.",
+    )];
+    let got = grounded(Vec::new(), &own, &[], Vec::new());
+    assert_eq!(labels(&got), ["the guide", "192.0.2.1:8080/b"]);
+    assert_eq!(
+        got.also[0].link.as_deref(),
+        Some("http://wiki.example/guide")
+    );
     // One in an issue with steps, but not one that only another message has.
     let own = [
         message("Is #163 done?"),

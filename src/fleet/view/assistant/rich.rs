@@ -10,12 +10,15 @@
 //!
 //! [`App::link_target`]: crate::fleet::view::app::App::link_target
 
+use std::ops::Range;
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::super::links::{self, Target};
 use super::super::ui::{safe_url, tone_color};
+use crate::fleet::claude::passage::spans as code_spans;
 use crate::fleet::looks::{self, Look, Numbered};
 use crate::fleet::proto::PrInfo;
 
@@ -48,7 +51,7 @@ impl Piece {
 }
 
 /// A word: the pieces it is made of, with no space between them.
-type Word = Vec<Piece>;
+pub type Word = Vec<Piece>;
 
 /// What a session's text on the card links to: its files (none when the session isn't in the
 /// fleet or the link server couldn't start: then nothing is linked but web addresses and PRs)
@@ -68,6 +71,15 @@ impl Linker<'_> {
     /// their labels, linked to their address where it may be opened; bare web addresses, file
     /// paths and the session's PR numbers are linked.
     pub fn words(&self, text: &str) -> Vec<Word> {
+        self.linked(text, segments(text))
+    }
+
+    /// The same for text without markdown, such as code: what looks like a link stays as it is.
+    pub fn as_written(&self, text: &str) -> Vec<Word> {
+        self.linked(text, vec![(text.to_owned(), None)])
+    }
+
+    fn linked(&self, text: &str, segments: Vec<(String, Option<String>)>) -> Vec<Word> {
         let own = self.own_numbers(text);
         let mut words: Vec<Word> = Vec::new();
         let mut cur: Word = Vec::new();
@@ -94,7 +106,7 @@ impl Linker<'_> {
                 to: to.cloned(),
             }),
         };
-        for (seg, link) in segments(text) {
+        for (seg, link) in segments {
             let to = link.as_ref().and_then(|addr| self.address(addr));
             let shown = match (&to, &link) {
                 // A label that looks like an address of its own shows where it really goes.
@@ -246,14 +258,28 @@ impl Linker<'_> {
 }
 
 /// `text` cut into runs outside and inside markdown links (`[label](address)`): each run's text
-/// and, for a link's label, its address.
+/// and, for a link's label, its address. None is in code, nor is "f[0](1)" one.
 fn segments(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
+    // What of the text is code, a line at a time.
+    let mut code: Vec<Range<usize>> = Vec::new();
+    let mut begins = 0;
+    for line in text.split_inclusive('\n') {
+        let spans = code_spans(line).into_iter();
+        code.extend(spans.map(|r| begins + r.start..begins + r.end));
+        begins += line.len();
+    }
+    let mut code = code.into_iter().peekable();
     while let Some(open) = rest.find('[') {
+        let at = text.len() - rest.len() + open;
+        while code.next_if(|r| r.end <= at).is_some() {}
+        let in_code = code.peek().is_some_and(|r| r.contains(&at));
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let in_word = text[..at].ends_with(word);
         let after = &rest[open + 1..];
-        let found = after.find(']').and_then(|close| {
+        let found = after.find(']').filter(|_| !in_code).and_then(|close| {
             let label = &after[..close];
             let tail = after[close + 1..].strip_prefix('(')?;
             // One level of parentheses inside the address.
@@ -277,12 +303,12 @@ fn segments(text: &str) -> Vec<(String, Option<String>)> {
                 .strip_prefix('<')
                 .and_then(|a| a.strip_suffix('>'))
                 .unwrap_or(addr);
-            (!label.contains('[') && !addr.is_empty() && !addr.contains(char::is_whitespace)).then(
-                || {
-                    let used = open + 1 + close + 1 + 1 + end + 1;
-                    (label.to_owned(), addr.to_owned(), used)
-                },
-            )
+            let call = in_word && !addr.contains('/');
+            let fine = !label.contains('[') && !addr.contains(char::is_whitespace);
+            (fine && !call && !addr.is_empty()).then(|| {
+                let used = open + 1 + close + 1 + 1 + end + 1;
+                (label.to_owned(), addr.to_owned(), used)
+            })
         });
         match found {
             Some((label, addr, used)) => {
@@ -831,8 +857,20 @@ impl CardLines {
         max: Option<usize>,
         style: Style,
     ) {
-        let words = linker.words(text);
-        for (n, l) in wrap(&words, width, max).into_iter().enumerate() {
+        self.wrapped_words(first, next, &linker.words(text), width, max, style);
+    }
+
+    /// The same for words that are there already.
+    pub fn wrapped_words(
+        &mut self,
+        first: Vec<Span<'static>>,
+        next: Vec<Span<'static>>,
+        words: &[Word],
+        width: usize,
+        max: Option<usize>,
+        style: Style,
+    ) {
+        for (n, l) in wrap(words, width, max).into_iter().enumerate() {
             let lead = if n == 0 { first.clone() } else { next.clone() };
             self.rich(lead, l, style);
         }
@@ -1068,6 +1106,33 @@ mod tests {
             Some("https://github.com/o/r/pull/412".into())
         )));
         assert!(t.contains(&("#9".into(), None)));
+    }
+
+    #[test]
+    fn code_that_looks_like_a_link_stays_as_written() {
+        let l = Linker::default();
+        let read = |words: Vec<Word>| {
+            let words = words.iter().map(|w| w.iter().map(|p| &*p.text).collect());
+            words.collect::<Vec<String>>().join(" ")
+        };
+        for text in [
+            "Run `a[b](c)` and `[b](c)`",
+            "Run a[b](c) now",
+            "Call run_[0](1)",
+            "``x ` [b](c)``",
+        ] {
+            assert_eq!(read(l.words(text)), text);
+        }
+        for (text, want) in [
+            ("[`a.rs`](https://example.com/a) and [b](c)", "`a.rs` and b"),
+            ("see[the PR](https://example.com/9)", "seethe PR"),
+            ("完了[地図](docs/map.md)", "完了地図"),
+            // A lone mark opens no code.
+            ("it's ` so\n[b](c) ` d", "it's ` so b ` d"),
+        ] {
+            assert_eq!(read(l.words(text)), want, "{text}");
+        }
+        assert_eq!(read(l.as_written("x [b](c)")), "x [b](c)");
     }
 
     #[test]

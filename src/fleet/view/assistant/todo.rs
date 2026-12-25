@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use super::asks::cut_cols;
 use super::block::Frame;
 use super::brief::Brief;
-use super::rich::{CardLines, CardLink, Linker};
+use super::rich::{CardLines, CardLink, Linker, Word};
 use super::{AItem, App};
 use crate::fleet::ask::Missing;
 use crate::fleet::proto::{ItemBrief, TodoAlso, TodoLine, TodoPassage};
@@ -143,6 +143,14 @@ fn said_in(l: &TodoLine, text: &str) -> bool {
     text.starts_with(said.trim().trim_end_matches([':', '.']))
 }
 
+/// The words of `l`: code has no markdown.
+fn words(l: &TodoLine, text: &str, linker: Linker) -> Vec<Word> {
+    match l.code {
+        true => linker.as_written(text),
+        false => linker.words(text),
+    }
+}
+
 /// Where a step or a passage stands: what it names, or which message, with its time where that is known
 /// (none for the one that asks).
 fn stands(from: &str, link: Option<&str>, at: Option<u64>) -> String {
@@ -241,7 +249,8 @@ impl App {
                 for l in p.lines[..at].iter().filter(|l| l.over) {
                     if !shown.contains(&(k, l.n)) && l.step.is_none() && !said_in(l, &s.text) {
                         let next = vec![Span::raw(" ".repeat(f.text))];
-                        out.wrapped(lead(""), next, &l.text, linker, text_w, None, grey);
+                        let said = words(l, &l.text, linker);
+                        out.wrapped_words(lead(""), next, &said, text_w, None, grey);
                     }
                     shown.push((k, l.n));
                 }
@@ -249,7 +258,9 @@ impl App {
             }
             let first = lead("- ");
             let next = vec![Span::raw(" ".repeat(f.text + 2))];
-            out.wrapped(first, next, &s.text, linker, text_w - 2, None, Style::new());
+            // A step has no markdown left: what looks like it is what it says.
+            let said = linker.as_written(&s.text);
+            out.wrapped_words(first, next, &said, text_w - 2, None, Style::new());
             // The line after the last step of a passage may turn it around: under where it stands.
             let mut after = |out: &mut CardLines| {
                 for (k, p) in passages.iter().enumerate() {
@@ -263,7 +274,8 @@ impl App {
                             .iter()
                             .find_map(|m| l.text.strip_prefix(m));
                         let said = said.unwrap_or(&l.text);
-                        out.wrapped(next.clone(), next, said, linker, text_w, None, grey);
+                        let said = words(l, said, linker);
+                        out.wrapped_words(next.clone(), next, &said, text_w, None, grey);
                         shown.push((k, l.n));
                     }
                 }
@@ -358,7 +370,8 @@ fn passage(
         };
         let first = vec![Span::raw(pad.clone()), Span::styled(mark, grey())];
         let next = vec![Span::raw(format!("{pad}  "))];
-        out.wrapped(first, next, &l.text, linker, text_w - 2 - deep, None, style);
+        let said = words(l, &l.text, linker);
+        out.wrapped_words(first, next, &said, text_w - 2 - deep, None, style);
     }
     left(out, p.of.saturating_sub(at));
     if p.rest > 0 {
