@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod analytics;
 pub mod background;
+pub mod brew;
 pub mod claude_code;
 pub mod cli;
 pub mod compress;

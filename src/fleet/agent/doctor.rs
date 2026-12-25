@@ -596,13 +596,40 @@ pub fn local_checks(paths: &crate::config::Paths) -> Vec<Check> {
             lines.push(c);
         }
     }
+    if let Ok((exe, method @ crate::cli::update::Method::Homebrew { .. })) =
+        crate::cli::update::this_install()
+    {
+        let bin = crate::cli::update::installed_bin(&method, &exe);
+        let stuck = crate::brew::stuck(&crate::brew::ps(), crate::brew::STUCK_AFTER);
+        lines.extend(check_homebrew(&bin, bin.exists(), &stuck));
+    }
     lines
+}
+
+/// A Homebrew upgrade that hangs, and a command it took away: `None` when neither.
+pub fn check_homebrew(bin: &Path, there: bool, stuck: &[u32]) -> Option<Check> {
+    let pids: Vec<String> = stuck.iter().map(u32::to_string).collect();
+    let end = format!("kill -9 {}", pids.join(" "));
+    match (there, stuck.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(Check::warn(format!(
+            "a Homebrew upgrade of pooltime is stuck: {end}"
+        ))),
+        (false, true) => Some(Check::fail(format!(
+            "{} is missing (a Homebrew upgrade that didn't finish): brew link pooltime",
+            bin.display()
+        ))),
+        (false, false) => Some(Check::fail(format!(
+            "{} is missing and the Homebrew upgrade that took it is stuck: {end}; brew link pooltime",
+            bin.display()
+        ))),
+    }
 }
 
 /// The service check: installed and running is fine; installed but stopped is broken; not
 /// installed is worth a look (the agent may run in a terminal on purpose).
 pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Check {
-    use crate::fleet::service::Status;
+    use crate::fleet::service::{Status, Trouble};
     match status {
         Status::NotInstalled => Check::warn(
             "agent service not installed: nothing runs the agent after a restart (pooltime agent service install --headless)",
@@ -614,10 +641,29 @@ pub fn check_service(status: &crate::fleet::service::Status, log: &Path) -> Chec
         } => Check::ok(format!("agent service running ({kind})")),
         Status::Installed {
             kind,
+            trouble: Some(t),
+            ..
+        } => Check::fail(match t {
+            Trouble::Refused => format!(
+                "launchd refuses to start the agent service ({kind}): it still expects the binary \
+                 an update replaced (EX_CONFIG): pooltime agent restart"
+            ),
+            Trouble::Missing(p) => format!(
+                "the agent service ({kind}) can't start: {} is missing (with Homebrew: brew link \
+                 pooltime; else reinstall pooltime)",
+                p.display()
+            ),
+            Trouble::CantStart => format!(
+                "launchd can't start the agent service ({kind}, EX_CONFIG): pooltime agent restart"
+            ),
+        }),
+        Status::Installed {
+            kind,
             at,
             running: Some(false),
+            ..
         } => Check::fail(format!(
-            "agent service installed ({kind}, {}) but not running: see {}",
+            "agent service installed ({kind}, {}) but not running: pooltime agent restart, or see {}",
             at.display(),
             log.display()
         )),
@@ -669,8 +715,24 @@ mod tests {
             kind: "headless launchd daemon",
             at: "/Library/LaunchDaemons/dev.pooltime.fleet-agent.plist".into(),
             running,
+            trouble: None,
         };
         assert_eq!(check_service(&installed(Some(true)), log).mark, Mark::Ok);
+        let refused = check_service(
+            &Status::Installed {
+                kind: "login-session launchd agent",
+                at: "/x.plist".into(),
+                running: Some(false),
+                trouble: Some(crate::fleet::service::Trouble::Refused),
+            },
+            log,
+        );
+        assert_eq!(refused.mark, Mark::Fail);
+        assert!(refused.text.contains("EX_CONFIG"), "{refused}");
+        assert!(
+            refused.text.ends_with("pooltime agent restart"),
+            "{refused}"
+        );
         let stopped = check_service(&installed(Some(false)), log);
         assert_eq!(stopped.mark, Mark::Fail);
         assert!(stopped.text.contains("fleet-agent.log"), "{}", stopped.text);
@@ -682,6 +744,20 @@ mod tests {
         let two = check_processes(&[101, 103]).unwrap();
         assert_eq!(two.mark, Mark::Warn);
         assert!(two.text.contains("101, 103"), "{}", two.text);
+    }
+
+    #[test]
+    fn a_stuck_upgrade_and_a_missing_command_name_their_fix() {
+        let bin = Path::new("/opt/homebrew/bin/pooltime");
+        assert_eq!(check_homebrew(bin, true, &[]), None);
+        let c = check_homebrew(bin, true, &[7, 8]).unwrap();
+        assert_eq!(c.mark, Mark::Warn);
+        assert!(c.text.ends_with("kill -9 7 8"), "{c}");
+        let c = check_homebrew(bin, false, &[]).unwrap();
+        assert_eq!(c.mark, Mark::Fail);
+        assert!(c.text.ends_with(": brew link pooltime"), "{c}");
+        let c = check_homebrew(bin, false, &[7]).unwrap();
+        assert!(c.text.ends_with("kill -9 7; brew link pooltime"), "{c}");
     }
 
     fn exe(dir: &Path, name: &str) -> PathBuf {

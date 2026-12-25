@@ -3987,7 +3987,7 @@ pooltime fleet update --no-wait  # ask, and return without following the machine
   when the server and every machine are there. Machines that are offline, have auto-update off or
   run an agent too old to update itself are listed but not waited for. After 20 minutes it lists
   who is still behind and why, and exits 1. While a machine installs, its line says which step
-  runs (`running \`brew upgrade\` (up to 30 min)`): a Homebrew install can take that long.
+  runs (`running \`brew upgrade\` (up to 5 min)`).
 - **The server's self-update failed:** the server keeps running, and naming, its old version, so
   machines that follow it (the default) stay there too. The command says so and waits for them
   only up to that version: fix the server (the line says why it failed) and run it again.
@@ -4020,8 +4020,14 @@ whenever the server's target changes, and every hour:
 
 - **Behind the target** it installs the target the way pooltime was installed on that machine. It
   never goes back to an older version unless the server pins one.
-  - **Homebrew** (`chrisjenx/tap/pooltime`): `brew update`, then `brew upgrade
-    chrisjenx/tap/pooltime`, non-interactively. With `HOMEBREW_NO_AUTO_UPDATE` set in the agent's
+  - **Homebrew** (`chrisjenx/tap/pooltime`): `brew update`, `brew fetch` (the download, while the
+    old version still works), then `brew upgrade chrisjenx/tap/pooltime`, non-interactively. An
+    upgrade that takes over 5 minutes is stuck: brew and everything it started is ended. When an
+    upgrade fails or was killed and left no working `pooltime` command, the newest version in the
+    Cellar that runs is linked back, within a minute or so. (So to
+    remove pooltime for good, first `pooltime agent service uninstall`, then `brew uninstall --force
+    pooltime`: while the agent runs it puts the command back.) The version before stays in the Cellar for that until the next
+    upgrade. With `HOMEBREW_NO_AUTO_UPDATE` set in the agent's
     environment `brew update` is left out, and the agent reports the version Homebrew still offers.
     Homebrew installs only the tap's newest release: a machine can end up newer than the target,
     and a pin older than the installed version is reported, not installed.
@@ -4063,7 +4069,12 @@ A report answer the agent can't read changes nothing: it keeps the last target.
 
 ### Seeing where it stands
 
-- `pooltime agent doctor` on a machine: auto-update on or off, the machine's version against the
+- `pooltime agent restart` on a machine (also over `pooltime ssh`) restarts its agent, and is
+  the fix when macOS refuses to start it: launchd can hold a service to the exact binary it was
+  loaded with, and then refuses the one an update put there (`EX_CONFIG`, "needs LWCR update").
+  Don't use `launchctl kickstart -k` after an update: it doesn't load the service again.
+- `pooltime agent doctor` on a machine: whether the agent's service runs, or launchd refuses it; a
+  missing `pooltime` command or a stuck Homebrew upgrade; auto-update on or off, the machine's version against the
   fleet's target, why it can't update (needs root, Homebrew can't go back, a source build), and
   the last attempt with its result.
 - `pooltime server tokens` and `pooltime server update-policy` on the server: each machine's
