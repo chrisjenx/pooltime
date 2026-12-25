@@ -3253,11 +3253,13 @@ impl Recorder<'_> {
             && named.trim().is_empty()
     }
 
-    /// Whether the session's open dialog asks to approve something, by its words or the judge's.
+    /// Whether the session's open dialog asks to approve something, by its words or the judge's. By
+    /// Claude Code's word for it, too: its transcript may not have the dialog, or not be read.
     fn signs_off(&self, v: &JudgeVerdict) -> bool {
         let needs = self.job.session.info.needs.as_deref().unwrap_or_default();
         self.stall != StallKind::Permission
-            && self.peek.is_some_and(|p| stall::open_dialog(p).is_some())
+            && (stall::is_dialog(needs)
+                || self.peek.is_some_and(|p| stall::open_dialog(p).is_some()))
             && (v.stall == StallKind::Permission || stall::speaks_of_approval(needs))
     }
 
@@ -9209,7 +9211,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_to_a_dialog_that_asks_for_approval_is_never_sent() {
         const Q: &str = "Do the new badges look right?";
-        let peek = Peek {
+        let shown = Peek {
             question: Some(pooltime_plugin::OpenQuestion {
                 tool_use_id: "t".into(),
                 questions: vec![asks(Q, "Badges", &["Approve", "Reject"])],
@@ -9217,39 +9219,48 @@ mod tests {
             }),
             ..the_peek(&["Here they are."])
         };
+        // Claude Code writes an open dialog to the transcript only with the plugin.
+        let not_there = the_peek(&["Here they are."]);
+        let unread = Peek {
+            transcript: false,
+            ..not_there.clone()
+        };
         let approves = format!("answer: {Q} (Approve \u{b7} Reject)");
+        let approval =
+            "answer: Do I have your approval for the new badge? (Yes \u{b7} No)".to_owned();
         let plain = format!("answer: {Q} (Good \u{b7} Bad)");
         for (needs, says) in [
             (&approves, StallKind::Question),
             (&approves, StallKind::Permission),
+            (&approval, StallKind::Question),
             (&plain, StallKind::Permission),
         ] {
-            for verdict_is in [Verdict::Reply, Verdict::Leave] {
-                let mut t = Asking::new(Level::Autopilot);
-                level(
-                    &t.state,
-                    "default",
-                    "o/shop",
-                    Level::Autopilot,
-                    Care::Relaxed,
-                );
-                t.desk.lock().unwrap().verdict = JudgeVerdict {
-                    stall: says,
-                    grounds: Some(a_rule()),
-                    rule_cited: true,
-                    ..verdict(verdict_is, Confidence::High, Some("Approve"))
-                };
-                t.shows(peek.clone());
-                t.now(blocked("s1", "default", "o/shop", needs));
-                t.run().await;
-                t.run().await;
-                assert!(t.fake.replies().is_empty(), "{needs} {says:?}");
-                let (item, _) = t.item();
-                assert_eq!(
-                    (item.kind, item.stall),
-                    (ItemKind::Held, StallKind::Question)
-                );
-                assert!(!item.reason.contains("permission"), "{}", item.reason);
+            for peek in [&shown, &not_there, &unread] {
+                for l in [Level::Safe, Level::Autopilot] {
+                    for verdict_is in [Verdict::Reply, Verdict::Leave] {
+                        let mut t = Asking::new(l);
+                        level(&t.state, "default", "o/shop", l, Care::Relaxed);
+                        t.desk.lock().unwrap().verdict = JudgeVerdict {
+                            stall: says,
+                            grounds: Some(a_rule()),
+                            rule_cited: true,
+                            ..verdict(verdict_is, Confidence::High, Some("Approve"))
+                        };
+                        t.shows(peek.clone());
+                        t.now(blocked("s1", "default", "o/shop", needs));
+                        t.run().await;
+                        t.run().await;
+                        let case = format!("{needs} {says:?} {l:?} {}", peek.transcript);
+                        assert!(t.fake.replies().is_empty(), "{case}");
+                        let (item, _) = t.item();
+                        assert_eq!(
+                            (item.kind, item.stall),
+                            (ItemKind::Held, StallKind::Question),
+                            "{case}"
+                        );
+                        assert!(!item.reason.contains("permission"), "{}", item.reason);
+                    }
+                }
             }
         }
     }

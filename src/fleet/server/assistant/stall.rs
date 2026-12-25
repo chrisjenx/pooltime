@@ -1021,7 +1021,7 @@ fn activity_kind(s: &FleetSession) -> Option<ActivityKind> {
 
 /// How Claude Code puts an open `AskUserQuestion` dialog in what a session `needs`: the question
 /// and its options follow.
-fn is_dialog(needs: &str) -> bool {
+pub fn is_dialog(needs: &str) -> bool {
     needs.trim_start().starts_with("answer:")
 }
 
