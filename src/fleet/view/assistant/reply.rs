@@ -440,6 +440,12 @@ impl State {
             || self.fills.get(&id).is_some_and(|f| f.has_words())
     }
 
+    /// How many words of the owner's stay with `id` beside an answer that goes.
+    pub(super) fn words_left(&self, id: i64) -> usize {
+        let fill = self.fills.get(&id).map_or(0, |f| f.words().count());
+        self.replies.get(&id).map_or(0, Reply::words) + fill
+    }
+
     /// Whether the owner writes at `id`.
     pub(super) fn says_at(&self, id: i64) -> bool {
         self.field == Some(Field::Say(id))
@@ -494,6 +500,12 @@ impl State {
 
     /// Put `words` before what is being written.
     pub(super) fn write_before(&mut self, mut words: Vec<String>) {
+        if let Some(Field::Dialog(_)) = self.field {
+            let to = self.typing_mut();
+            words.extend((!to.text.trim().is_empty()).then(|| to.text.clone()));
+            to.set(&words.join("\n"));
+            return;
+        }
         let Some(Field::Say(id)) = self.field else {
             return;
         };
@@ -511,7 +523,6 @@ impl State {
     pub(super) fn stop_writing(&mut self) {
         let id = match self.field.take() {
             Some(Field::Say(id)) => id,
-            Some(Field::Dialog(id)) => return self.dialog_stop(id),
             _ => return,
         };
         if let Some(r) = self.replies.get_mut(&id) {
@@ -589,6 +600,7 @@ impl App {
     /// Keep the open decision's answers with its questions as they are asked now. When they are
     /// others, or its session stopped anew, its title says so and `enter` waits.
     pub(in crate::fleet::view) fn reply_fit(&mut self, now: Instant) {
+        self.dialog_first_seen();
         let Some(id) = self.assistant.card.as_ref().map(|c| c.id) else {
             return;
         };
@@ -763,6 +775,10 @@ impl App {
     /// `space`: write at the question the keys are on, or to the session under the cursor.
     pub(super) fn say_open(&mut self) {
         self.help = false;
+        // A question's words are written in its dialog, and nowhere out of sight.
+        if self.dialog_paste() {
+            return;
+        }
         if self.assistant.card.is_none() {
             self.say_item();
         }

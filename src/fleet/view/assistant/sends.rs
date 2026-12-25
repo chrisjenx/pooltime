@@ -161,6 +161,14 @@ impl Returned {
     }
 }
 
+/// How many answers came back, `unsure` of them without a word whether they arrived.
+pub(super) fn did_not_go(n: usize, unsure: usize) -> String {
+    match n == unsure {
+        true => format!("{n} not confirmed"),
+        false => format!("{n} not sent"),
+    }
+}
+
 /// The reason of an answer the server did not confirm in time.
 pub const UNCONFIRMED: &str = "not confirmed: no answer from the fleet server";
 /// The reason of an answer to an item that has one.
@@ -172,6 +180,13 @@ fn name_it(reason: &str, item: &AItem) -> String {
         Some(rest) if !item.name.is_empty() => format!("{} {rest}", item.name),
         _ => reason.to_owned(),
     }
+}
+
+/// `line` for the terminal the view closed in: nothing in a session's text or the owner's may
+/// control it, hide or turn around.
+fn printed(line: &str) -> String {
+    let shows = |c: &char| !c.is_control() && !crate::fleet::looks::unseen(*c);
+    line.chars().filter(shows).collect()
 }
 
 /// What a lost note says after its machine.
@@ -465,11 +480,7 @@ impl App {
                      server). It may have arrived: check the session before answering again."
                 ),
             };
-            // Session text: nothing in it may reach the terminal as a control.
-            format!("{l}{files}")
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
+            printed(&format!("{l}{files}"))
         };
         // As they are now, where they were taken up again.
         let up = |id: &i64| (st.replies.get(id)).filter(|r| r.answers() > 0);
@@ -482,8 +493,10 @@ impl App {
                 line(&r.item, &text, why)
             })
             .chain((st.fills.iter()).filter_map(|(id, f)| {
-                let words: Vec<&str> = f.of.iter().filter_map(|s| s.typed()).collect();
-                let own = !words.is_empty() && !st.returned.contains_key(id);
+                // What came back has a line of its own.
+                let back = st.returned.get(id).map_or("", |r| &r.words.text);
+                let words: Vec<&str> = f.words().filter(|w| !back.contains(w)).collect();
+                let own = !words.is_empty();
                 own.then(|| line(&f.item, &words.join(" "), Some("you had not sent it")))
             }))
             .chain((st.replies.iter()).filter_map(|(id, r)| {
@@ -502,7 +515,7 @@ impl App {
                         let files = super::images::files_of(&referenced(&i.text, images));
                         let project = &key.1;
                         let l = format!("pooltime: not started in {project}: \"{words}\".{files}");
-                        l.chars().filter(|c| !c.is_control()).collect()
+                        printed(&l)
                     }),
             )
             .chain(
@@ -531,7 +544,7 @@ impl App {
                          starts."
                     ),
                 };
-                l.chars().filter(|c| !c.is_control()).collect()
+                printed(&l)
             }))
             .chain(st.asks_unsent())
             .collect()
@@ -792,7 +805,7 @@ impl App {
         };
         if let Some(f) = r.words.fill.take() {
             r.taken_up = true;
-            self.dialog_back(*f);
+            self.dialog_back(*f, true);
         }
     }
 
@@ -823,7 +836,7 @@ impl App {
         });
         // The same words ("Continue?") may be asked about something else: what is done for sure has
         // to be in them.
-        let sure = |all: &[Act]| all.iter().any(|a| a.sure);
+        let sure = |all: &[Act]| all.iter().any(Act::is_named);
         let plain = asks.map_or(&[][..], |a| &a.acts);
         if own.is_some() && (sure(&acts) || !sure(plain)) {
             return None;
@@ -928,7 +941,20 @@ impl App {
                     return;
                 };
                 let st = &mut self.assistant;
-                st.fills.remove(&id);
+                // What was written there since is for its session, and its line stays open.
+                let writes = st.field == Some(super::Field::Dialog(id));
+                let sent = |w: &&str| !writes && r.words.text.contains(w);
+                let more: Vec<String> = (st.fills.remove(&id).iter())
+                    .flat_map(|f| f.words().filter(|w| !sent(w)).map(str::to_owned))
+                    .collect();
+                if writes || !more.is_empty() {
+                    let mut own = Reply::own((*r.item).clone(), &more.join("\n"));
+                    own.at = Some(0);
+                    st.replies.insert(id, own);
+                }
+                if writes {
+                    st.field = Some(super::Field::Say(id));
+                }
                 let same = (st.replies.get(&id)).is_some_and(|x| x.text() == r.words.text);
                 if st.says_at(id) {
                     // More words for its session from now on: seen first.
@@ -998,6 +1024,8 @@ impl App {
             .flat_map(|ov| ov.jobs.iter().map(|i| i.id))
             .collect();
         let gone = |id: &i64| !listed.contains(id) && !jobs.contains(id);
+        let out = |id: &i64| st.answered.iter().any(|a| a.item.id == *id);
+        (st.shown).retain(|id, _| !gone(id) || out(id) || st.returned.contains_key(id));
         let closed: Vec<i64> = (st.fills.iter())
             .filter(|(id, f)| here(&f.item) && gone(id) && writes != Some(**id))
             .map(|(id, _)| *id)
@@ -1006,7 +1034,7 @@ impl App {
             let Some(f) = st.fills.remove(&id) else {
                 continue;
             };
-            let words: Vec<&str> = f.of.iter().filter_map(|s| s.typed()).collect();
+            let words: Vec<&str> = f.words().collect();
             if !words.is_empty() && !st.returned.contains_key(&id) {
                 let r = Reply::own((*f.item).clone(), &words.join("\n"));
                 st.replies.entry(id).or_insert(r);

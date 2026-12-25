@@ -884,6 +884,10 @@ impl App {
             st.card = Some(card);
         }
         if let Some(id) = st.here() {
+            // Answers that wait there were given to what it showed then.
+            if !st.fills.get(&id).is_some_and(|f| f.kept()) {
+                st.shown.remove(&id);
+            }
             st.dialog_landed(id, landed.is_some());
         }
         if let (Some(id), true) = (st.here(), landed.is_some()) {
@@ -1417,7 +1421,7 @@ impl App {
                 // Every answer at its question, as it was. Before the cursor is there: what came back
                 // earlier, which these were made from, is not to be taken up beside them.
                 match a.words.fill {
-                    Some(f) => self.dialog_back(*f),
+                    Some(f) => self.dialog_back(*f, false),
                     None => self.assistant.put_back(id, a.words.reply),
                 }
                 self.page_land(Some(sel), None);
@@ -2200,7 +2204,7 @@ impl App {
         let (mut title, mut pinned) = (None, Vec::new());
         if let Some(b) = blocks.get_mut(at).filter(|b| b.out.len() >= room) {
             (title, pinned) = b.out.unpin(room);
-            let taken = pinned.len() + usize::from(title.is_some());
+            let taken = pinned.len() + title.as_ref().map_or(0, CardLines::len);
             room = room.saturating_sub(taken).max(1);
         }
         let tall = |b: &[Block]| b.iter().map(|b| b.out.len()).sum::<usize>();
@@ -2389,7 +2393,13 @@ impl App {
             .count()
             + lost;
         if back > 0 {
-            left.extend([sep(), Span::styled(format!("{back} not sent"), amber)]);
+            let returned = |id: &&i64| {
+                let r = self.assistant.returned.get(id);
+                r.is_some_and(|r| r.unconfirmed)
+            };
+            let unsure = p.order.iter().filter(returned).count();
+            let text = super::sends::did_not_go(back, unsure);
+            left.extend([sep(), Span::styled(text, amber)]);
         }
         if self.assistant_paused() {
             left.extend([sep(), Span::styled("paused", amber)]);
@@ -2572,6 +2582,10 @@ impl App {
             };
             let line = |rest: Vec<Span<'static>>| line_at(title_w, rest);
             let is_open = notes.is_empty() && matches!(stand, Stand::Open | Stand::Returned);
+            let kept = match self.assistant.words_left(*id) {
+                0 => String::new(),
+                n => format!(" · {n} kept, not sent"),
+            };
             let mut block = match stand {
                 Stand::Answered(a) if a.words.reply.asking().is_some() => {
                     let (tail, back) = self.answer_tail(a, width < WIDE, now);
@@ -2592,6 +2606,7 @@ impl App {
                             Span::styled(key, grey),
                         ]);
                     }
+                    rest.push(Span::styled(kept, Style::new().fg(AMBER)));
                     line(rest)
                 }
                 Stand::Answered(a) => {
@@ -2600,10 +2615,6 @@ impl App {
                         " · u undo"
                     } else {
                         " · u take it back"
-                    };
-                    let kept = match self.assistant.replies.get(id).map_or(0, Reply::words) {
-                        0 => String::new(),
-                        n => format!(" · {n} kept, not sent"),
                     };
                     let whole = option_label(&one_line(&a.words.text));
                     let (mut l, cut) = match a.words.asks().filter(|_| back) {

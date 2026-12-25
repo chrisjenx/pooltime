@@ -15,6 +15,7 @@ mod dialog;
 mod first;
 mod home;
 mod images;
+mod lenient;
 mod line;
 pub mod looks;
 mod page;
@@ -612,11 +613,16 @@ pub struct Budget {
 #[serde(default)]
 pub struct Overview {
     pub paused: bool,
+    #[serde(deserialize_with = "lenient::items")]
     pub needs_you: Vec<AItem>,
+    #[serde(deserialize_with = "lenient::items")]
     pub to_check: Vec<AItem>,
+    #[serde(deserialize_with = "lenient::items")]
     pub handled: Vec<AItem>,
     /// The jobs the owner put off, and what they answered in the session itself (a newer server).
+    #[serde(deserialize_with = "lenient::items")]
     pub jobs: Vec<AItem>,
+    #[serde(deserialize_with = "lenient::items")]
     pub answered: Vec<AItem>,
     pub judging: Vec<String>,
     pub budgets: Vec<Budget>,
@@ -909,6 +915,8 @@ pub struct State {
     /// `enter` just went on to the next question, or started new work: another is dropped until
     /// then, and says this.
     enter_after: Option<(Instant, &'static str)>,
+    /// What the owner last saw of each decision's dialog ([`dialog::Shown`]).
+    shown: HashMap<i64, dialog::Shown>,
     /// Until when an `enter` is the second press of one that took a completion.
     took: Option<Instant>,
     confirm: Option<Confirm>,
@@ -2601,6 +2609,10 @@ impl App {
             return;
         };
         let dialog = self.dialog_fill(&item);
+        if dialog.as_ref().is_some_and(|f| f.changed) {
+            self.dialog_look_again(&item, now);
+            return;
+        }
         let now_text = dialog.as_ref().map(dialog::Fill::text);
         if now_text.unwrap_or_else(|| self.assistant.reply_text()) != c.text {
             // `y` sends what stands above it, and nothing else. (A later stop of the session
@@ -3702,6 +3714,7 @@ impl App {
             }
         }
         out.keep = block.keep.map(|(from, end)| (from + at, end + at));
+        out.head = block.head.map(|(from, end)| (from + at, end + at));
         let pinned = std::mem::take(&mut block.pinned).into_iter();
         out.pinned = pinned.map(|(from, end)| (from + at, end + at)).collect();
         out.append(block);

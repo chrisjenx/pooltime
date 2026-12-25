@@ -355,7 +355,7 @@ fn name_of(target: &str) -> &str {
 }
 
 /// Characters that show nothing or turn the text around.
-fn unseen(c: char) -> bool {
+pub(in crate::fleet) fn unseen(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 

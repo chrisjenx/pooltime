@@ -32,6 +32,16 @@ pub(super) struct Asks {
     pub acts: Vec<Act>,
 }
 
+/// What an act that lasts is called where nothing has its name.
+const UNNAMED: &str = "something that lasts";
+
+impl Act {
+    /// It is said to be done, by its name.
+    pub(super) fn is_named(&self) -> bool {
+        self.sure && !self.text.ends_with(UNNAMED)
+    }
+}
+
 const LASTS: &str = "can't be undone";
 
 /// The least of a name that still tells it, and the most of one that is said.
@@ -39,6 +49,15 @@ pub(super) const NAME_MIN: usize = 8;
 pub(super) const NAME_MOST: usize = 40;
 
 impl Asks {
+    /// The same for an answer that does something lasting of no name, or (not `sure`) may do.
+    pub(super) fn lasting(mut self, sure: bool) -> Asks {
+        let does = if sure { "does" } else { "may do" };
+        let text = format!("{does} {UNNAMED}");
+        let (sure, lasts) = (true, false);
+        self.acts.push(Act { text, sure, lasts });
+        self
+    }
+
     /// What it does, a piece each, with whether it is amber: sure, or never to be undone. Names in
     /// quotes have `max` characters at most. `short`: the mark in its short form.
     pub(super) fn pieces(&self, max: usize, short: bool) -> Vec<(String, bool)> {
@@ -129,6 +148,15 @@ pub(super) struct Unit<'a> {
     pub reply: &'a str,
     /// The session's pull requests, and whether each is open.
     pub prs: &'a [(u64, bool)],
+}
+
+impl Unit<'_> {
+    /// Whether what it does for sure has a name.
+    pub(super) fn is_named(&self) -> bool {
+        named(std::slice::from_ref(self))
+            .iter()
+            .any(|(_, a)| a.sure)
+    }
 }
 
 /// What sending `units` does or names, in code's words, each with its word. A word that can be taken

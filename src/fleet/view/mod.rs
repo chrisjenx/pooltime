@@ -1015,8 +1015,7 @@ fn send_answer(
                 }
             };
             let msg = match c.assistant_answer(id, &text, &images, force).await {
-                Ok(v) if v["sent_as"] == "kept" => Msg::AssistantKept { id },
-                Ok(_) => Msg::AssistantSent { id },
+                Ok(v) => answer_went(id, 1, &v),
                 Err(e) => answer_failed(id, text, force, &e),
             };
             let _ = tx.send(msg);
@@ -1035,11 +1034,7 @@ fn send_answer(
                 }
             };
             let msg = match c.assistant_answers(id, &answers, &images, force).await {
-                Ok(v) if v["sent_as"] == "kept" => Msg::AssistantKept { id },
-                Ok(v) if answers.len() > 1 && v["sent_as"] == "message" => {
-                    Msg::AssistantSentAsOne { id }
-                }
-                Ok(_) => Msg::AssistantSent { id },
+                Ok(v) => answer_went(id, answers.len(), &v),
                 Err(e) => answer_failed(id, text, force, &e),
             };
             let _ = tx.send(msg);
@@ -1076,6 +1071,16 @@ fn send_answer(
         }),
         _ => return None,
     })
+}
+
+/// What the server's `v` says of answer `id`, given to `n` questions.
+fn answer_went(id: i64, n: usize, v: &serde_json::Value) -> Msg {
+    match v["sent_as"].as_str() {
+        // A bare "later" to a job that was put off already: nothing went.
+        Some("kept") => Msg::AssistantKept { id },
+        Some("message") if n > 1 => Msg::AssistantSentAsOne { id },
+        _ => Msg::AssistantSent { id },
+    }
 }
 
 /// The words `text` to a session that `machine` answered with `error`: it did not take them, or

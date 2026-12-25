@@ -6357,6 +6357,7 @@ mod assistant {
         mod looks;
         mod random;
         mod replies;
+        mod seen;
         mod sessions;
         mod two_keys;
         mod writing;

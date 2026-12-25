@@ -39,7 +39,7 @@ pub(in crate::fleet::view::assistant) fn typing_room(
 ) -> usize {
     let indent = if card { 1 } else { super::super::page::INDENT };
     let edge = width.saturating_sub(1);
-    let at = indent + label_at(&slot.q) + if slot.note { "Note: ".len() } else { 0 };
+    let at = indent + label_at(&slot.q) + if slot.is_note() { "Note: ".len() } else { 0 };
     edge.saturating_sub(at + 1).max(8)
 }
 
@@ -236,6 +236,7 @@ impl App {
             None if f.tab == Tab::Job => out.keep = Some((0, 1)),
             None => self.dialog_submit(&mut out, i, f, fr),
         }
+        self.dialog_aside(&mut out, f, fr);
         self.image_links(&mut out, from, i.id);
         let first = out.keep.map_or(from, |(at, _)| at);
         if fr.fit.gap {
@@ -652,7 +653,9 @@ impl App {
             true => "Is it done now?",
             false => s.q.question.as_str(),
         };
+        let from = out.len();
         out.wrapped(lead(), lead(), question, linker, room, None, Style::new());
+        out.head = Some((from, out.len()));
         let marked = s.marked();
         let at = fr.indent + label_at(&s.q);
         let room = fr.edge.saturating_sub(at).max(8);
@@ -711,7 +714,7 @@ impl App {
         let words = s.typed().is_some() || writing;
         let (mut row, style) = start(own, s.q.multi_select && s.own_words().is_some());
         let mut col = at;
-        if words && s.note {
+        if words && s.is_note() {
             row.push(Span::styled("Note: ", grey));
             col += "Note: ".len();
         }
@@ -956,6 +959,29 @@ impl App {
         Some(format!("{}.", said.join("; ")))
     }
 
+    /// The owner's words that go with nothing, and how to put them in.
+    fn dialog_aside(&self, out: &mut CardLines, f: &Fill, fr: &Frame) {
+        let Some(last) = f.aside.last() else {
+            return;
+        };
+        let room = fr.edge.saturating_sub(fr.indent).max(8);
+        let key = match f.slot() {
+            Some(_) if self.assistant.writing() => " · ctrl+y puts it in".to_owned(),
+            Some(s) if s.q.multi_select => format!(" · {} then ctrl+y puts it in", s.own() + 1),
+            Some(_) => " · space then ctrl+y puts it in".to_owned(),
+            None => String::new(),
+        };
+        let head = format!("{} kept, not sent: ", f.aside.len());
+        let left = room.saturating_sub(head.width() + key.width() + 2).max(8);
+        let words = cut_cols(&one_line(last), left);
+        out.push(Line::from(vec![
+            Span::raw(" ".repeat(fr.indent)),
+            Span::styled(head, Style::new().fg(AMBER)),
+            Span::raw(format!("\"{words}\"")),
+            Span::styled(key, Style::new().fg(GREY)),
+        ]));
+    }
+
     /// The keys, in the tool's words; or what `enter` does where that is more than an answer.
     fn dialog_hint(&self, out: &mut CardLines, i: &AItem, f: &Fill, fr: &Frame, waits: bool) {
         let grey = Style::new().fg(GREY);
@@ -980,15 +1006,20 @@ impl App {
         }
         let writing = st.dialog_writes().is_some_and(|(id, _)| id == i.id);
         let full = f.unanswered().is_none();
-        let note = f.slot().is_some_and(|s| s.note);
-        let sends = full && !f.asleep && !waits && f.tab != Tab::Job;
+        let several = f.several();
+        let note = f.slot().is_some_and(Slot::is_note);
+        let sends = full && !f.asleep && !waits && !f.changed && f.tab != Tab::Job;
         let asks = asks.filter(|_| sends);
-        let mut pieces = asks.map_or(Vec::new(), |a| a.pieces(NAME_MOST, false));
-        let lasts = |s: &Slot| s.q.lasting && s.picked().iter().any(|n| s.marked().contains(n));
-        let sure = pieces.iter().any(|(_, sure)| *sure);
-        if sends && !sure && f.of.iter().any(lasts) {
-            pieces.push(("does something that lasts".into(), true));
-        }
+        let pieces = asks.map_or(Vec::new(), |a| a.pieces(NAME_MOST, false));
+        let one = sends && several && !i.hook && self.dialog_by_question();
+        let one = one && f.of.iter().any(|s| s.q.whose == Whose::Its);
+        let one_message = |out: &mut CardLines| {
+            if one {
+                let text = "goes as one message: its dialog takes one answer from here";
+                let text = cut_cols(text, room);
+                out.push(Line::from(vec![lead(), Span::styled(text, grey)]));
+            }
+        };
         if pieces.iter().any(|(_, sure)| *sure) {
             let mut does = vec![Span::styled("enter ", Style::new().fg(LAVENDER))];
             does.extend(act_spans(pieces));
@@ -996,10 +1027,10 @@ impl App {
             for l in wrap_spans(does, room) {
                 out.push(Line::from([vec![lead()], l].concat()));
             }
+            one_message(out);
             return;
         }
         let own = f.slot().map_or(0, Slot::own);
-        let several = f.several();
         let moved =
             f.of.iter()
                 .any(|s| !s.marked().is_empty() && !s.as_marked());
@@ -1009,7 +1040,12 @@ impl App {
             (false, _) => "enter for the next question".to_owned(),
         };
         // What only comes up in the answer is said beside the key; the first that fits.
-        let ways: Vec<String> = if writing {
+        let unsure = (st.returned.get(&i.id)).is_some_and(|r| r.unconfirmed);
+        let ways: Vec<String> = if f.changed && writing {
+            vec!["it changed: look at it · enter sends nothing yet".into()]
+        } else if writing && f.asleep {
+            vec!["your answer came back: enter keeps your words, unsent".into()]
+        } else if writing {
             let what = match (full, note) {
                 (true, true) => "enter to submit with the note",
                 (true, false) => "enter to submit",
@@ -1025,6 +1061,13 @@ impl App {
                 true => "→ or enter for the question · v to open it".into(),
                 false => "→ or enter for the question".into(),
             }]
+        } else if f.asleep && unsure {
+            vec![
+                "it may have arrived: o opens the session · tab to send it again".into(),
+                "it may have arrived: o opens the session".into(),
+            ]
+        } else if f.changed && !f.asleep {
+            vec!["it changed: look again, then enter".into()]
         } else if f.asleep {
             vec!["tab for what you gave here · it was not sent".into()]
         } else if waits && full {
@@ -1065,7 +1108,14 @@ impl App {
                     format!("{n} to toggle · {enter}"),
                 ]
             } else if f.asks_first() {
-                vec![format!("enter to ask it · {} to pick", span_of(own + 1))]
+                let ask = format!("enter to ask it · {} to pick", span_of(own + 1));
+                match s.typed() {
+                    Some(_) => vec![
+                        format!("{ask} · your words are not sent"),
+                        "enter to ask it · your words are not sent".into(),
+                    ],
+                    None => vec![ask],
+                }
             } else if !s.answered() {
                 let marked = s.leans();
                 match (s.at, marked.first()) {
@@ -1094,6 +1144,15 @@ impl App {
                 vec![
                     format!("{enter} with your pick · tab for mine again"),
                     "enter to submit · tab for my pick again".into(),
+                ]
+            } else if s.note().is_some() {
+                vec![
+                    format!(
+                        "{enter} with the note · {} to pick · space to change it",
+                        span_of(own + 1)
+                    ),
+                    format!("{enter} with the note · {} to pick", span_of(own + 1)),
+                    "enter to submit with the note".into(),
                 ]
             } else {
                 vec![
@@ -1126,13 +1185,7 @@ impl App {
         let text = ways.iter().find(fits).or(ways.last());
         let text = text.map(|t| cut_cols(t, room)).unwrap_or_default();
         out.push(Line::from(vec![lead(), Span::styled(text, grey)]));
-        let one = several && full && !i.hook && self.dialog_by_question();
-        let its = f.of.iter().any(|s| s.q.whose == Whose::Its);
-        if one && its && f.tab == Tab::Submit {
-            let text = "goes as one message: its dialog takes one answer from here";
-            let text = cut_cols(text, room);
-            out.push(Line::from(vec![lead(), Span::styled(text, grey)]));
-        }
+        one_message(out);
     }
 }
 

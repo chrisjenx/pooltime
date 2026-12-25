@@ -611,6 +611,8 @@ pub struct CardLines {
     /// The lines that stay on screen under the rest, however long that is; what sending does, and
     /// "Send anyway?", are the last.
     pub pinned: Vec<(usize, usize)>,
+    /// The lines of the question that is answered: with the title, over the rest.
+    pub head: Option<(usize, usize)>,
     /// Where the cursor is (line, column), in what is being typed.
     pub cursor: Option<(usize, usize)>,
 }
@@ -649,6 +651,11 @@ impl CardLines {
             return (None, Vec::new());
         };
         let of = |pins: &[(usize, usize)]| pins.iter().map(|(a, b)| b - a).sum::<usize>();
+        // The question goes before some of the text does.
+        let asked = self.head.take().map_or(0..0, |(from, end)| from..end);
+        if !asked.is_empty() && 1 + asked.len() + of(&pins) + REST <= rows {
+            return self.unpin_asked(pins, asked);
+        }
         if 1 + of(&pins) + REST > rows {
             pins = vec![yn];
         }
@@ -675,24 +682,83 @@ impl CardLines {
         (title, out)
     }
 
+    /// The same where the lines of the question, `asked`, stay under the title.
+    fn unpin_asked(
+        &mut self,
+        pins: Vec<(usize, usize)>,
+        asked: std::ops::Range<usize>,
+    ) -> (Option<CardLines>, Vec<Line<'static>>) {
+        let mut out = Vec::new();
+        for (from, end) in pins.into_iter().rev() {
+            out.splice(0..0, self.lines.drain(from..end));
+        }
+        let up = 1 + asked.len();
+        let mut title = CardLines::default();
+        title.lines.extend(self.lines.drain(asked.clone()));
+        title.lines.insert(0, self.lines.remove(0));
+        for mut l in std::mem::take(&mut self.links) {
+            if l.line == 0 {
+                title.links.push(l);
+            } else if asked.contains(&l.line) {
+                l.line = l.line + 1 - asked.start;
+                title.links.push(l);
+            } else {
+                l.line -= if l.line < asked.start { 1 } else { up };
+                self.links.push(l);
+            }
+        }
+        let len = self.lines.len();
+        let moved = |n: usize| n.saturating_sub(if n < asked.end { 1 } else { up });
+        self.keep = (self.keep).map(|(from, end)| (moved(from).min(len), moved(end).min(len)));
+        self.cursor = self.cursor.map(|(line, col)| (moved(line), col));
+        (Some(title), out)
+    }
+
     /// Put the last pinned lines at the end of the screen that shows the lines `from..to`, where
-    /// they are not in it: over what is there, but never over what is being typed.
+    /// they are not in it, and the question above what is left: over what is there, but never over
+    /// what is being typed.
     pub fn pin_at(&mut self, from: usize, to: usize) {
         let Some((a, b)) = self.pinned.last().copied() else {
             return;
         };
-        let at = to.saturating_sub(b - a).max(from);
-        let typing = self.cursor.is_some_and(|(l, _)| (at..to).contains(&l));
-        if (a >= from && b <= to) || typing || to > self.lines.len() {
+        if to > self.lines.len() {
             return;
         }
-        let pinned = self.lines[a..b].to_vec();
-        for (n, line) in pinned.into_iter().enumerate() {
-            if at + n < to {
-                self.lines[at + n] = line;
+        // Before anything is drawn over them.
+        let question = self.head.map(|(q, end)| self.lines[q..end].to_vec());
+        let typed = self.cursor.map(|(l, _)| l);
+        let mut at = a.min(to);
+        if a < from || b > to {
+            at = to.saturating_sub(b - a).max(from);
+            if typed.is_some_and(|l| (at..to).contains(&l)) {
+                return;
             }
+            self.cover(at, self.lines[a..b].to_vec(), to);
         }
-        self.links.retain(|l| !(at..to).contains(&l.line));
+        let Some((q, end)) = self.head.filter(|(q, end)| *q < from || *end > at) else {
+            return;
+        };
+        let rows = end - q;
+        let on = if q < from {
+            from
+        } else {
+            at.saturating_sub(rows)
+        };
+        let covers = |l: usize| (on..on + rows).contains(&l);
+        // Something else is in sight too.
+        if at.saturating_sub(from) <= rows || typed.is_some_and(covers) {
+            return;
+        }
+        self.cover(on, question.unwrap_or_default(), at);
+    }
+
+    /// Draw `lines` over those from `at` on, up to `to`.
+    fn cover(&mut self, at: usize, lines: Vec<Line<'static>>, to: usize) {
+        let end = to.min(at + lines.len());
+        self.links.retain(|l| !(at..end).contains(&l.line));
+        for (n, line) in (at..end).zip(lines) {
+            self.lines[n] = line;
+        }
     }
 
     /// The lines to have in sight on a screen of `rows`: those of [`CardLines::keep`], but where

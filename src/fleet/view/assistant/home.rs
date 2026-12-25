@@ -90,6 +90,8 @@ pub(super) struct Has<'a> {
     pub row: Option<&'a ProjectRow>,
     /// Answers that came back and wait on their decision.
     pub not_sent: usize,
+    /// Those of them that may have arrived.
+    pub unsure: usize,
     /// Words of the owner's that were queued and don't go, but for those of an open decision.
     pub lost: usize,
     /// The sessions the owner just answered.
@@ -348,7 +350,9 @@ impl App {
         for r in self.assistant.returned.values() {
             let i = &r.item;
             if self.assistant_visible(&i.session_id, &i.profile) {
-                out.entry(key(i)).or_default().not_sent += 1;
+                let h = out.entry(key(i)).or_default();
+                h.not_sent += 1;
+                h.unsure += usize::from(r.unconfirmed);
             }
         }
         out
@@ -927,7 +931,8 @@ impl App {
                         name_style,
                     ),
                 ];
-                let not_sent = (h.not_sent > 0).then(|| format!("{} not sent", h.not_sent));
+                let not_sent =
+                    (h.not_sent > 0).then(|| super::sends::did_not_go(h.not_sent, h.unsure));
                 let wait = age(now_ms, h.oldest());
                 let end = if wide {
                     sessions_at

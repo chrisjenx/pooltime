@@ -118,18 +118,18 @@ fn shape(a: &App, w: u16, h: u16) -> Vec<String> {
     rows.filter(|l| !l.is_empty()).cloned().collect()
 }
 
-fn hint(a: &App) -> String {
+pub fn hint(a: &App) -> String {
     shape(a, 120, 40).pop().unwrap().trim().to_owned()
 }
 
 /// The row that starts with `text` at 120x40, without its indent.
-fn row(a: &App, text: &str) -> String {
+pub fn row(a: &App, text: &str) -> String {
     let lines = lines_of(a, 120, 40);
     lines[row_with(&lines, text)].trim().to_owned()
 }
 
 /// The option the pointer is on, by its number.
-fn pointer(a: &App) -> Option<usize> {
+pub fn pointer(a: &App) -> Option<usize> {
     let all = shape(a, 120, 40);
     let on = all.iter().find(|l| l.starts_with("    ❯"))?;
     on.split_once(". ")?
@@ -151,7 +151,7 @@ fn marks(a: &App) -> Vec<usize> {
 }
 
 /// The answers that go to the server once the hold is over.
-fn sent(a: &mut App) -> Vec<crate::fleet::dialog::DialogAnswer> {
+pub fn sent(a: &mut App) -> Vec<crate::fleet::dialog::DialogAnswer> {
     let mut all = held_out(a);
     all.retain(|x| !matches!(x, Action::AssistantSaw { .. }));
     match &all[..] {
@@ -161,7 +161,7 @@ fn sent(a: &mut App) -> Vec<crate::fleet::dialog::DialogAnswer> {
 }
 
 /// How many decisions have an answer on their line.
-fn held(a: &App) -> usize {
+pub fn held(a: &App) -> usize {
     screen(a, 120, 40).matches("you said \"").count()
 }
 
