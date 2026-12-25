@@ -903,6 +903,12 @@ pub struct NeedsYou {
     pub shell_id: Option<String>,
     /// Unix milliseconds.
     pub since: u64,
+    /// Its shell has ended ([`ShellWait::ended`]). Not sent.
+    #[serde(skip)]
+    pub ended: bool,
+    /// The owner was told of it, also before this server started, or needs no telling. Not sent.
+    #[serde(skip)]
+    pub told: bool,
 }
 
 /// `POST /fleet/v1/notify`: a session's agent has news for its owner (Claude Code's
@@ -959,6 +965,9 @@ pub struct ShellWait {
     /// The session has no running turn and no other pending work than this shell.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_work: bool,
+    /// The shell has ended. It is still told of for a while: started again, it is the same wait.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// The Claude Code a running session is on ([`SessionInfo::claude`]).

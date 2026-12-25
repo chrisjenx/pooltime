@@ -94,11 +94,13 @@ fn same_flag(a: &NeedsYou, b: &NeedsYou) -> bool {
 #[derive(Clone)]
 struct Known {
     flag: NeedsYou,
-    /// The owner was told of it: a push with it reached a device ([`Detector::told`]), or it
-    /// needs none (in a machine's first report, or on an automated session). Kept per flag, not per
-    /// device: a device that missed a shell's flag before the agent's covered it hears of it only
-    /// by a reminder.
+    /// The owner was told of it: a push with it reached a device ([`Detector::told`], also before
+    /// this server started), or it needs none (on an automated session, or a told flag covered
+    /// it). Kept per flag, not per device: a device that missed a shell's flag before the agent's
+    /// covered it hears of it only by a reminder.
     told: bool,
+    /// It was given out as news since it came up, or since its shell was started again.
+    given: bool,
 }
 
 #[derive(Clone)]
@@ -123,7 +125,8 @@ struct Seen {
 /// Turns the stream of snapshots into transitions. What the server knows is not persisted, so each
 /// machine's first report (after the server starts, or after the machine was gone for
 /// [`FORGET_AFTER`]) only sets that machine's baseline: restarting or upgrading the server, or a
-/// machine coming back, never announces sessions that were already waiting or finished.
+/// machine coming back, never announces sessions that were already waiting or finished. Which
+/// flags the owner was told of is kept, though: one they were not told of is news then too.
 #[derive(Default)]
 pub struct Detector {
     known: HashMap<String, Seen>,
@@ -171,26 +174,36 @@ impl Detector {
             let mut news = false;
             if let Some(f) = &s.info.needs_you {
                 flags = before.map(|b| b.flags.clone()).unwrap_or_default();
-                match flags.iter().position(|k| same_flag(&k.flag, f)) {
+                let mut k = match flags.iter().position(|k| same_flag(&k.flag, f)) {
                     Some(i) => {
-                        news = i + 1 < flags.len() && !flags[i].told;
+                        let covered = i + 1 < flags.len();
                         flags.truncate(i + 1);
+                        let k = flags.remove(i);
+                        Known {
+                            given: k.given && !covered,
+                            ..k
+                        }
                     }
                     None => {
                         new_flag = true;
-                        news = true;
                         flags.retain(|k| {
                             k.flag.source == FlagSource::Shell && f.source != FlagSource::Shell
                         });
-                        flags.push(Known {
+                        Known {
                             flag: f.clone(),
                             told: false,
-                        });
+                            given: false,
+                        }
                     }
-                }
-                if !known_machine || s.info.automated.is_some() {
+                };
+                if s.info.automated.is_some() {
                     flags.iter_mut().for_each(|k| k.told = true);
                 }
+                k.told |= f.told || s.info.automated.is_some();
+                // Nothing to do for the owner any more, unless the shell is started again.
+                news = !k.told && !k.given && !f.ended;
+                k.given = (k.given || news) && !f.ended;
+                flags.push(k);
             }
             // Counted afresh for a new flag, and after a question: its own reminders ran
             // meanwhile, and the flag's would all be overdue at once.
@@ -198,7 +211,7 @@ impl Detector {
                 before
                     .and_then(|b| b.blocks)
                     .filter(|_| !new_flag && !(waited && !waiting))
-                    .unwrap_or((now, !known_machine))
+                    .unwrap_or((now, !known_machine && !news))
             });
             let seen = Seen {
                 waiting,
@@ -236,6 +249,9 @@ impl Detector {
                 ));
             }
             if !known_machine {
+                if news {
+                    out.push(flag_transition(s, PushEvent::NeedsInput));
+                }
                 continue;
             }
             let asks = waiting && !waited;
@@ -254,7 +270,7 @@ impl Detector {
                 && before.is_some_and(|b| b.busy)
                 && !wakes_again(s)
                 // It would take the place of the flag's push on the phone.
-                && s.info.needs_you.is_none()
+                && s.info.needs_you.as_ref().is_none_or(|f| f.ended)
                 // Sessions chatting would buzz the phone each exchange; only a turn a peer
                 // started stays quiet.
                 && !before.is_some_and(|b| b.peer_turn)
@@ -920,6 +936,18 @@ mod tests {
         s
     }
 
+    /// `s`, whose flag's shell has ended.
+    fn ended(mut s: FleetSession) -> FleetSession {
+        s.info.needs_you.as_mut().unwrap().ended = true;
+        s
+    }
+
+    /// `s`, whose flag the owner was told of before this server started.
+    fn known(mut s: FleetSession) -> FleetSession {
+        s.info.needs_you.as_mut().unwrap().told = true;
+        s
+    }
+
     fn blocked(mut s: FleetSession) -> FleetSession {
         s.info.needs_you.as_mut().unwrap().blocked = true;
         s
@@ -973,14 +1001,57 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_in_a_machine_s_first_report_is_no_news() {
+    fn a_told_flag_in_a_machine_s_first_report_is_no_news() {
         let mut d = Detector::default();
         let now = Instant::now();
-        let up = snap(vec![blocked(flagged(working(), PHONE, 1))]);
+        let up = snap(vec![known(blocked(flagged(working(), PHONE, 1)))]);
         assert!(d.next(&up, now).is_empty());
         assert!(d.next(&up, now).is_empty());
         let (w, _) = &d.waits()[0];
         assert!(w.baseline, "nobody knows since when it blocks");
+    }
+
+    #[test]
+    fn a_flag_nobody_was_told_of_is_news_in_a_machine_s_first_report() {
+        let now = Instant::now();
+        // Of a question that stands beside it nobody knows whether it is new.
+        for state in [SessionState::Working, SessionState::Blocked] {
+            let mut d = Detector::default();
+            let up = snap(vec![blocked(flagged(sess("a", state), PHONE, 1))]);
+            assert_eq!(tells(&d.next(&up, now)), [(Some(PHONE), false)]);
+            assert!(d.next(&up, now).is_empty(), "once");
+            let (w, _) = d.waits().last().unwrap();
+            assert!(!w.baseline, "its reminders count from this push");
+        }
+    }
+
+    #[test]
+    fn a_flag_whose_shell_ended_is_no_news_until_it_is_started_again() {
+        let now = Instant::now();
+        let up = || shell_flagged(working(), PHONE, "b1");
+        let mut d = watching(now);
+        assert!(d.next(&snap(vec![ended(up())]), now).is_empty());
+        assert_eq!(
+            tells(&d.next(&snap(vec![up()]), now)),
+            [(Some(PHONE), false)]
+        );
+        // Its push never went: it is due again with the next shell.
+        assert!(d.next(&snap(vec![ended(up())]), now).is_empty());
+        assert_eq!(d.next(&snap(vec![up()]), now).len(), 1);
+        d.told("a", PHONE);
+        assert!(d.next(&snap(vec![ended(up())]), now).is_empty());
+        assert!(d.next(&snap(vec![up()]), now).is_empty());
+    }
+
+    #[test]
+    fn a_flag_whose_shell_ended_keeps_no_finish_back() {
+        let now = Instant::now();
+        let mut d = watching(now);
+        d.next(&snap(vec![shell_flagged(working(), PHONE, "b1")]), now);
+        let done = shell_flagged(sess("a", SessionState::Done), PHONE, "b1");
+        let t = d.next(&snap(vec![ended(done)]), now);
+        assert_eq!(events(&t), [("a", PushEvent::Finished)]);
+        assert_eq!(t[0].what, None);
     }
 
     #[test]
@@ -1031,11 +1102,10 @@ mod tests {
         assert_eq!(d.next(&agent(PHONE, 3), now).len(), 1);
         assert!(d.next(&shell("b1"), now).is_empty());
         assert!(d.next(&shell("b2"), now).is_empty());
-        // Nor what a machine's first report showed.
-        let mut d = Detector::default();
-        d.next(&shell("b1"), now);
-        assert_eq!(d.next(&agent(PHONE, 1), now).len(), 1);
-        assert!(d.next(&shell("b1"), now).is_empty());
+        // Nor one the server says needs no telling.
+        assert_eq!(d.next(&agent(PHONE, 4), now).len(), 1);
+        let covered = known(shell_flagged(working(), "Look at the page", "b3"));
+        assert!(d.next(&snap(vec![covered]), now).is_empty());
     }
 
     #[test]

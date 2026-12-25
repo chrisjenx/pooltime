@@ -1354,6 +1354,9 @@ pub fn spawn(state: &Arc<FleetState>) {
                     let gone = dispatcher.ended(&state, &snap, &needs);
                     for (id, what) in dispatcher.told.drain(..) {
                         detector.told(&id, &what);
+                        if let Err(e) = state.flag_told(&id, &what) {
+                            tracing::warn!("a told needs-you flag: {e:#}");
+                        }
                     }
                     if active && !was_active {
                         dispatcher.owe_finished(clear_devices(&state.auth));
@@ -1875,6 +1878,8 @@ struct Needs<'a> {
     owner: HashSet<&'a str>,
     /// What each flag says, by session: offline ones too.
     flags: HashMap<&'a str, &'a str>,
+    /// The sessions whose flag is of a shell that has ended.
+    ended: HashSet<&'a str>,
     /// The sessions of machines that are offline.
     away: HashSet<&'a str>,
 }
@@ -1892,6 +1897,9 @@ impl<'a> Needs<'a> {
             }
             if let Some(f) = &s.info.needs_you {
                 needs.flags.insert(&s.info.session_id, &f.what);
+                if f.ended {
+                    needs.ended.insert(&s.info.session_id);
+                }
             }
         }
         for s in &snap.sessions {
@@ -1911,7 +1919,8 @@ impl<'a> Needs<'a> {
 /// open (its session may have finished: a stall), a needs-input while its session waits. A
 /// session that is offline or missing from the snapshot (its machine may come back) is unknown.
 /// One that also tells of a flag tells of it no more once that is settled, and goes on as the
-/// flag's push when only the flag still stands.
+/// flag's push when only the flag still stands. A flag whose shell has ended is told of only if
+/// that is started again.
 fn still_waits(
     t: &mut Transition,
     needs: &Needs<'_>,
@@ -1921,7 +1930,9 @@ fn still_waits(
     let id = t.session_id.as_str();
     let live = live.contains(id);
     let listed = live || needs.away.contains(id);
-    if listed && t.what.as_deref() != needs.flags.get(id).copied() {
+    let ended = needs.ended.contains(id);
+    let settled = t.what.as_deref() != needs.flags.get(id).copied();
+    if listed && (settled || (ended && !t.flag_alone())) {
         t.what = None;
     }
     if t.event == PushEvent::Held && item_open(id) {
@@ -1930,7 +1941,7 @@ fn still_waits(
     if !t.asks && t.what.is_none() {
         return Still::Done;
     }
-    if !live {
+    if !live || ended && t.flag_alone() {
         return Still::Unknown;
     }
     if t.asks && needs.input.contains(id) {
@@ -3996,6 +4007,27 @@ mod tests {
             (Still::Waits, NeedsInput, plug)
         );
         assert_eq!(after("flag", Held, None).0, Still::Done);
+        // Its shell has ended: nothing to tell, unless it is started again.
+        let over = Needs {
+            input: ["both"].into(),
+            flags: [("both", PLUG), ("flag", PLUG)].into(),
+            ended: ["both", "flag"].into(),
+            ..Needs::default()
+        };
+        for (id, asks, still) in [
+            ("flag", false, Still::Unknown),
+            ("flag", true, Still::Done),
+            ("both", true, Still::Waits),
+        ] {
+            let mut t = Transition {
+                session_id: id.into(),
+                what: Some(PLUG.into()),
+                asks,
+                ..transition(NeedsInput, "fix-login")
+            };
+            assert_eq!(still_waits(&mut t, &over, &live, |_| false), still);
+            assert_eq!(t.what.is_none(), asks, "{id}");
+        }
         // Its machine is away: it goes once that is back.
         assert_eq!(after("away", NeedsInput, Some(PLUG)).0, Still::Unknown);
     }
@@ -4599,7 +4631,7 @@ mod tests {
             a_tick().await;
             assert_eq!(bodies(&fake), [MOCK], "{agent:?}");
         }
-        // The agent's goes first, with the shell's behind it.
+        // The agent's goes first, with the shell's behind it: that is told of with it.
         let fake = fake::fake_fcm().await;
         let d = tempfile::tempdir().unwrap();
         let state = flag_fleet(d.path(), &fake, false).await;
@@ -4609,20 +4641,120 @@ mod tests {
         state.raise_flag("s0", PLUG, false).unwrap();
         told(&fake, 1).await;
         state.settle_flag("s0").unwrap();
-        told(&fake, 2).await;
-        // Told of both now: the shell's showing again is no news.
-        state.raise_flag("s0", KEY, false).unwrap();
-        told(&fake, 3).await;
-        state.settle_flag("s0").unwrap();
         a_tick().await;
-        assert_eq!(
-            bodies(&fake),
-            [
-                "Needs you: Plug in your iPhone",
-                MOCK,
-                "Needs you: Add the API key"
-            ]
-        );
+        assert_eq!(bodies(&fake), ["Needs you: Plug in your iPhone"]);
+        assert!(state.snapshot().sessions[0].info.needs_you.is_some());
+    }
+
+    /// "s0" in `state`, its shell `b1` waiting for the phone in words of its own.
+    fn s0_poll(state: &FleetState, s: SessionState, ended: bool) {
+        let mut s = info("s0", s, "claude-work", "Work");
+        s.shell_waits = vec![crate::fleet::proto::ShellWait {
+            shell_id: "b1".into(),
+            what: "Connect the phone by cable".into(),
+            ended,
+            ..Default::default()
+        }];
+        report(state, vec![s]);
+    }
+
+    #[tokio::test]
+    async fn one_wait_in_two_wordings_pushes_once() {
+        for (dismissed, over) in [(false, true), (false, false), (true, true), (true, false)] {
+            let fake = fake::fake_fcm().await;
+            let d = tempfile::tempdir().unwrap();
+            let state = flag_fleet(d.path(), &fake, false).await;
+            state.raise_flag("s0", PLUG, false).unwrap();
+            told(&fake, 1).await;
+            s0_poll(&state, SessionState::Working, false);
+            a_look().await;
+            if over {
+                s0_poll(&state, SessionState::Working, true);
+                a_look().await;
+            }
+            match dismissed {
+                true => state.dismiss_flag("s0", None).unwrap(),
+                false => state.settle_flag("s0").unwrap(),
+            }
+            a_tick().await;
+            let listed = state.snapshot().sessions[0].info.needs_you.is_some();
+            assert_eq!(listed, !dismissed && !over);
+            // Started again, it is still the same wait.
+            s0_poll(&state, SessionState::Working, false);
+            a_tick().await;
+            let mut sent = bodies(&fake);
+            sent.retain(|b| b != "clear");
+            assert_eq!(
+                sent,
+                ["Needs you: Plug in your iPhone"],
+                "{dismissed} {over}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_started_over_pushes_once_and_its_end_lets_the_finish_go() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let state = flag_fleet(d.path(), &fake, false).await;
+        for ended in [false, true, false, true, false] {
+            s0_poll(&state, SessionState::Working, ended);
+            a_look().await;
+        }
+        let first = ["Needs you: Connect the phone by cable"];
+        assert_eq!(bodies(&fake), first);
+        s0_poll(&state, SessionState::Done, true);
+        told(&fake, 2).await;
+        assert_eq!(bodies(&fake), [first[0], "Finished"]);
+        // The flag goes: the finish stays on the phone.
+        s0(&state, SessionState::Done);
+        a_tick().await;
+        assert_eq!(bodies(&fake).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_flag_held_at_a_restart_goes_after_it_and_a_told_one_does_not() {
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let start = async |known: bool| {
+            let db = d.path().join("fleet.db");
+            let auth = FleetAuth::open(&db).unwrap();
+            if !known {
+                fake::register_phone_with(&auth, Some(&PushPrefs::default()));
+            }
+            let mut push = fake.cfg(d.path());
+            push.idle_after = Duration::from_secs(60);
+            push.include_names = true;
+            let settings = Settings {
+                push,
+                fleet_db: Some(db),
+                ..Settings::default()
+            };
+            let state = FleetState::new(auth, settings);
+            if known {
+                state.start_push();
+                a_look().await;
+            }
+            s0(&state, SessionState::Working);
+            if !known {
+                state.start_push();
+                a_look().await;
+            }
+            state
+        };
+        let state = start(false).await;
+        typing(&state);
+        state.raise_flag("s0", PLUG, false).unwrap();
+        a_tick().await;
+        assert!(bodies(&fake).is_empty(), "held");
+        drop(state);
+        for _ in 0..2 {
+            let state = start(true).await;
+            told(&fake, 1).await;
+            a_tick().await;
+            drop(state);
+        }
+        assert_eq!(bodies(&fake).len(), 1, "{:?}", bodies(&fake));
     }
 
     #[tokio::test]

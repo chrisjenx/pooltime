@@ -432,6 +432,7 @@ fn snapshot() -> Snapshot {
         source: FlagSource::Shell,
         shell_id: Some("b1".into()),
         since: T - 40 * MIN,
+        ..NeedsYou::default()
     });
 
     let mut offline = session(

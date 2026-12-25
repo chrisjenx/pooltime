@@ -1,8 +1,8 @@
 //! Flags of sessions that need their owner while they keep working
 //! ([`crate::fleet::proto::SessionInfo::needs_you`]). An agent raises its session's and settles
-//! it; both that and which shells' flags the owner dismissed are the server's, keyed by session id
-//! (which a move keeps). The shells that wait come with the machine's reports, and the registry
-//! merges the two when it lists a session.
+//! it; that, which shells' flags the owner dismissed and which flags they were told of are the
+//! server's, keyed by session id (which a move keeps). The shells that wait come with the machine's
+//! reports, and the registry merges the two when it lists a session.
 
 use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt;
@@ -22,7 +22,13 @@ const WHAT_MAX: usize = 120;
 /// How long what is known of a session no machine lists is kept.
 const KEEP: Duration = Duration::from_secs(90 * 24 * 3600);
 
-/// The agents' flags and the dismissed shells in `fleet.db`.
+/// The tables of `fleet.db` that say something of a session's flags.
+const TABLES: [&str; 3] = ["needs_you", "needs_you_dismissed", "needs_you_told"];
+
+/// The agent's flag among those the owner was told of, which are else named by their shell.
+pub(super) const AGENTS: &str = "";
+
+/// The agents' flags, the dismissed shells and what the owner was told of, in `fleet.db`.
 pub struct NeedsYouStore {
     conn: Mutex<Connection>,
 }
@@ -55,10 +61,16 @@ impl NeedsYouStore {
                  shell_id TEXT NOT NULL,
                  at INTEGER NOT NULL,
                  PRIMARY KEY (session_id, shell_id)
+             );
+             CREATE TABLE IF NOT EXISTS needs_you_told (
+                 session_id TEXT NOT NULL,
+                 shell_id TEXT NOT NULL,
+                 at INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, shell_id)
              );",
         )?;
         let cutoff = crate::util::now_ms().saturating_sub(KEEP.as_millis() as u64);
-        for table in ["needs_you", "needs_you_dismissed"] {
+        for table in TABLES {
             conn.execute(
                 &format!("DELETE FROM {table} WHERE at < ?1"),
                 [cutoff as i64],
@@ -82,8 +94,8 @@ impl NeedsYouStore {
                 what: r.get(1)?,
                 blocked: r.get(2)?,
                 source: FlagSource::Agent,
-                shell_id: None,
                 since: r.get::<_, i64>(3)? as u64,
+                ..NeedsYou::default()
             };
             Ok((r.get(0)?, flag))
         })?;
@@ -112,11 +124,45 @@ impl NeedsYouStore {
         Ok(())
     }
 
+    /// The owner was told of these flags of `id`: its shells', or [`AGENTS`].
+    pub fn tell(&self, id: &str, flags: &[String]) -> anyhow::Result<()> {
+        let conn = self.conn();
+        for f in flags {
+            conn.execute(
+                "INSERT OR REPLACE INTO needs_you_told (session_id, shell_id, at)
+                 VALUES (?1, ?2, ?3)",
+                params![id, f, crate::util::now_ms() as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `id`'s agent has another flag, or none: nobody was told of that one.
+    pub fn untell(&self, id: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "DELETE FROM needs_you_told WHERE session_id = ?1 AND shell_id = ?2",
+            [id, AGENTS],
+        )?;
+        Ok(())
+    }
+
+    /// The flags the owner was told of: session id, and shell id or [`AGENTS`].
+    pub fn told(&self) -> anyhow::Result<Vec<(String, String)>> {
+        self.pairs("SELECT session_id, shell_id FROM needs_you_told")
+    }
+
+    fn pairs(&self, sql: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut q = conn.prepare(sql)?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Forget all that is known of `id`.
     pub fn forget(&self, id: &str) -> anyhow::Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for table in ["needs_you", "needs_you_dismissed"] {
+        for table in TABLES {
             tx.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
         }
         tx.commit()?;
@@ -125,10 +171,7 @@ impl NeedsYouStore {
 
     /// The shells whose flags the owner dismissed: session id and shell id.
     pub fn dismissed(&self) -> anyhow::Result<Vec<(String, String)>> {
-        let conn = self.conn();
-        let mut q = conn.prepare("SELECT session_id, shell_id FROM needs_you_dismissed")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.pairs("SELECT session_id, shell_id FROM needs_you_dismissed")
     }
 
     pub fn dismiss(&self, id: &str, shell_id: &str) -> anyhow::Result<()> {
@@ -145,7 +188,7 @@ impl NeedsYouStore {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         for id in ids {
-            for table in ["needs_you", "needs_you_dismissed"] {
+            for table in TABLES {
                 tx.execute(
                     &format!("UPDATE {table} SET at = ?2 WHERE session_id = ?1"),
                     params![id, now_ms as i64],
@@ -185,8 +228,8 @@ impl FleetState {
                 what,
                 blocked,
                 source: FlagSource::Agent,
-                shell_id: None,
                 since,
+                ..NeedsYou::default()
             })
         })
     }
@@ -197,9 +240,10 @@ impl FleetState {
     }
 
     /// The owner dismisses the flag `session_id` shows now: the agent's, or else the shell's,
-    /// which doesn't come back for that shell. One behind it shows next. The session's machine
-    /// may be offline. `since`: when the flag it is for began; nothing changes unless that one
-    /// shows.
+    /// which doesn't come back for that shell. With the agent's go the shells' behind it: they
+    /// often say the same in other words, and the owner can't see that there are any. The
+    /// session's machine may be offline. `since`: when the flag it is for began; nothing changes
+    /// unless that one shows.
     pub fn dismiss_flag(&self, session_id: &str, since: Option<u64>) -> anyhow::Result<()> {
         let store = self.needs_you();
         let row = self
@@ -209,18 +253,42 @@ impl FleetState {
         if since.is_some() && flag.as_ref().map(|f| f.since) != since {
             return Ok(());
         }
-        let shell = flag
-            .filter(|f| f.source == FlagSource::Shell)
-            .and_then(|f| f.shell_id);
-        let Some(shell) = shell else {
-            return self.update_flag_locked(store.as_ref(), session_id, |_| None);
+        let Some(flag) = flag else {
+            return Ok(());
         };
-        if let Some(store) = store.as_ref() {
-            store.dismiss(session_id, &shell)?;
+        let shells = match flag.source {
+            FlagSource::Shell => flag.shell_id.into_iter().collect(),
+            _ => self.registry().waiting_shells(session_id),
+        };
+        for shell in &shells {
+            if let Some(store) = store.as_ref() {
+                store.dismiss(session_id, shell)?;
+            }
+            self.registry().dismiss_shell(session_id, shell);
         }
-        self.registry().dismiss_shell(session_id, &shell);
-        self.bump();
-        Ok(())
+        if flag.source == FlagSource::Shell {
+            self.bump();
+            return Ok(());
+        }
+        self.update_flag_locked(store.as_ref(), session_id, |_| None)
+    }
+
+    /// The owner was told of the flag `what` of `session_id`: it is not pushed again, also after
+    /// a restart.
+    pub(super) fn flag_told(&self, session_id: &str, what: &str) -> anyhow::Result<()> {
+        let store = self.needs_you();
+        let flags = self.registry().untold(session_id, what);
+        self.tell_locked(store.as_ref(), session_id, &flags)
+    }
+
+    fn tell_locked(
+        &self,
+        store: Option<&NeedsYouStore>,
+        session_id: &str,
+        flags: &[String],
+    ) -> anyhow::Result<()> {
+        self.registry().tell_flags(session_id, flags);
+        store.map_or(Ok(()), |s| s.tell(session_id, flags))
     }
 
     /// `session_id` was removed: its flag goes, and what the owner dismissed of it.
@@ -255,6 +323,22 @@ impl FleetState {
         let new = f(old.clone());
         if new == old {
             return Ok(());
+        }
+        let goes_on = |o: &NeedsYou| {
+            let same = |n: &NeedsYou| (&n.what, n.since) == (&o.what, o.since);
+            new.as_ref().is_some_and(same)
+        };
+        if !old.as_ref().is_some_and(goes_on) {
+            // Told of the old one, the owner was told of the shells' behind it: they often say
+            // the same in other words.
+            if self.registry().told_of(session_id, AGENTS) {
+                let behind = self.registry().waiting_shells(session_id);
+                self.tell_locked(store, session_id, &behind)?;
+            }
+            if let Some(store) = store {
+                store.untell(session_id)?;
+            }
+            self.registry().untell_agents(session_id);
         }
         if let Some(store) = store {
             match &new {
@@ -309,7 +393,7 @@ mod tests {
                         shell_id: (*id).into(),
                         what: format!("Look at {id}"),
                         since: 100 + i as u64,
-                        only_work: false,
+                        ..Default::default()
                     })
                     .collect(),
                 ..Default::default()
@@ -405,13 +489,15 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_acts_on_the_flag_that_shows() {
+    fn dismissing_the_agents_flag_takes_the_shells_behind_it_too() {
         let d = tempfile::tempdir().unwrap();
         let st = open(d.path());
         report(&st, &["b1"]);
         st.raise_flag("s1", "Add the key", false).unwrap();
         st.dismiss_flag("s1", None).unwrap();
-        assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+        assert_eq!(listed(&st), None);
+        report(&st, &["b1", "b2"]);
+        assert_eq!(what(&st).as_deref(), Some("Look at b2"), "a new one");
         st.dismiss_flag("s1", None).unwrap();
         assert_eq!(listed(&st), None);
         // The agent's is deleted, not dismissed for good: it may ask again.
@@ -442,6 +528,58 @@ mod tests {
     }
 
     #[test]
+    fn what_the_owner_was_told_of_outlasts_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let told = |st: &FleetState| listed(st).unwrap().told;
+        let st = open(d.path());
+        report(&st, &["b1"]);
+        assert!(!told(&st));
+        st.flag_told("s1", "Look at something else").unwrap();
+        assert!(!told(&st));
+        st.flag_told("s1", "Look at b1").unwrap();
+        assert!(told(&st));
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        assert!(!told(&st));
+        st.flag_told("s1", "Add the key").unwrap();
+        drop(st);
+        let st = open(d.path());
+        assert!(told(&st));
+        // The same one still, then another.
+        st.raise_flag("s1", "Add the key", true).unwrap();
+        assert!(told(&st));
+        st.raise_flag("s1", "Plug in your iPhone", false).unwrap();
+        assert!(!told(&st));
+        st.settle_flag("s1").unwrap();
+        report(&st, &["b1"]);
+        assert!(told(&st), "the shell's");
+        st.raise_flag("s1", "Plug in your iPhone", false).unwrap();
+        assert!(!told(&st), "raised afresh");
+    }
+
+    #[test]
+    fn a_told_flag_covers_the_shells_behind_it() {
+        let d = tempfile::tempdir().unwrap();
+        for (tell, next) in [(true, None), (false, None), (true, Some("Add the key"))] {
+            let st = open(d.path());
+            st.raise_flag("s1", "Plug in your iPhone", false).unwrap();
+            if tell {
+                st.flag_told("s1", "Plug in your iPhone").unwrap();
+            }
+            report(&st, &["b1"]);
+            if let Some(next) = next {
+                st.raise_flag("s1", next, false).unwrap();
+            }
+            st.settle_flag("s1").unwrap();
+            let left = listed(&st).unwrap();
+            assert_eq!((left.what.as_str(), left.told), ("Look at b1", tell));
+            // One that comes later is its own.
+            report(&st, &["b2"]);
+            assert!(!listed(&st).unwrap().told);
+            st.forget_flag("s1").unwrap();
+        }
+    }
+
+    #[test]
     fn needs_you_of_a_session_not_seen_for_90_days_is_forgotten() {
         let d = tempfile::tempdir().unwrap();
         let db = d.path().join("fleet.db");
@@ -449,6 +587,7 @@ mod tests {
         for id in ["old", "seen"] {
             store.put(id, &NeedsYou::default()).unwrap();
             store.dismiss(id, "b1").unwrap();
+            store.tell(id, &["b2".into()]).unwrap();
         }
         let long_ago = crate::util::now_ms() - KEEP.as_millis() as u64 - 1;
         store.set_seen(&["old", "seen"], long_ago).unwrap();
@@ -459,6 +598,10 @@ mod tests {
         assert_eq!(
             store.dismissed().unwrap(),
             [("seen".to_owned(), "b1".to_owned())]
+        );
+        assert_eq!(
+            store.told().unwrap(),
+            [("seen".to_owned(), "b2".to_owned())]
         );
     }
 
@@ -539,6 +682,9 @@ mod tests {
         );
         let status = post(&st, &view, "sessions/s1/needs-you", yes).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed_offline(&st), None, "the shell's behind it too");
+        report(&st, &["b2"]);
+        offline(&st);
         assert_eq!(
             listed_offline(&st).map(|f| f.source),
             Some(FlagSource::Shell)
@@ -550,7 +696,7 @@ mod tests {
         let status = post(&st, &view, "sessions/gone/needs-you", yes).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // The machine is back, the shell still waiting: it stays dismissed.
-        report(&st, &["b1"]);
+        report(&st, &["b1", "b2"]);
         assert_eq!(listed(&st), None);
     }
 
@@ -563,18 +709,18 @@ mod tests {
             let body = format!(r#"{{"dismiss": true, "since": {since}}}"#);
             post(&st, &view, "sessions/s1/needs-you", &body).await
         };
-        report(&st, &["b1"]);
         st.raise_flag("s1", "Add the key", false).unwrap();
         let agents = listed(&st).unwrap().since;
         let seen = *st.changed.borrow();
         assert_eq!(dismiss(agents - 1).await, StatusCode::OK);
         assert_eq!(what(&st).as_deref(), Some("Add the key"));
         assert_eq!(*st.changed.borrow(), seen, "nothing changed");
-        // Two views at once: the second doesn't take the script's behind it.
-        for _ in 0..2 {
-            assert_eq!(dismiss(agents).await, StatusCode::OK);
-            assert_eq!(what(&st).as_deref(), Some("Look at b1"));
-        }
+        assert_eq!(dismiss(agents).await, StatusCode::OK);
+        assert_eq!(listed(&st), None);
+        // Two views at once: the second doesn't take a script's that came up since.
+        report(&st, &["b1"]);
+        assert_eq!(dismiss(agents).await, StatusCode::OK);
+        assert_eq!(what(&st).as_deref(), Some("Look at b1"));
         assert_eq!(dismiss(100).await, StatusCode::OK);
         assert_eq!(listed(&st), None);
         assert_eq!(dismiss(100).await, StatusCode::OK, "none shows");

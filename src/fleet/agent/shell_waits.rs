@@ -354,8 +354,8 @@ impl State {
         }
     }
 
-    /// The waits of `session` on its owner. One whose shell has just ended is still among them:
-    /// if it is started again, the owner has been told already.
+    /// The waits of `session` on its owner. One whose shell has just ended, perhaps while it was
+    /// asked about, is still among them and says so: started again, it is the same wait.
     fn known(&self, session: &str, only_work: bool) -> Vec<ShellWait> {
         if self.automated.as_ref().is_some_and(|a| a.contains(session)) {
             return Vec::new();
@@ -367,6 +367,7 @@ impl State {
                 what: what.clone(),
                 since: w.since,
                 only_work: only_work && w.ended.is_none(),
+                ended: w.ended.is_some(),
             }),
             _ => None,
         })

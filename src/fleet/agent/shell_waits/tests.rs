@@ -133,6 +133,7 @@ fn wait(id: &str, since: u64) -> ShellWait {
         what: WHAT.into(),
         since,
         only_work: true,
+        ended: false,
     }
 }
 
@@ -266,10 +267,30 @@ async fn an_ended_shell_is_forgotten() {
     // It may be started again at once: until then the flag stays up, without being all it does.
     let held = r.look(&[], T0 + 12 * MIN);
     assert_eq!(held.len(), 1);
-    assert!(!held[0].only_work);
+    assert!(held[0].ended && !held[0].only_work);
     assert!(r.kept().contains("b1"));
     assert_eq!(r.look(&[], T0 + 14 * MIN + 1), []);
     assert!(!r.kept().contains("b1"), "{}", r.kept());
+}
+
+/// The yes that comes too late is of a wait that is over, unless its command runs again.
+#[tokio::test]
+async fn a_shell_that_ended_during_its_check_is_reported_as_ended() {
+    for looked in [true, false] {
+        let r = Rig::new();
+        let poll = "./wait.sh";
+        r.look(&[("b1", poll, T0)], T0 + 10 * MIN);
+        if looked {
+            assert_eq!(r.look(&[], T0 + 10 * MIN + 1), []);
+        }
+        r.done().await;
+        let known = r.look(&[], T0 + 10 * MIN + 2);
+        assert_eq!(known.len(), 1);
+        assert!(known[0].ended && !known[0].only_work);
+        let again = [("b2", poll, T0 + 11 * MIN)];
+        assert_eq!(r.look(&again, T0 + 11 * MIN), [wait("b1", T0)]);
+        assert_eq!(r.checks(), 1);
+    }
 }
 
 #[tokio::test]

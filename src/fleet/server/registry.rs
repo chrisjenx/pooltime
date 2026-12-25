@@ -22,12 +22,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify};
 
+use super::needs_you::AGENTS;
 use super::peers::Recent;
 use super::placement::{self, Candidate, PlacementError, Weights};
 use crate::fleet::proto::{
     capability, server_capability, Automated, Command, CommandResult, FlagSource, FleetSession,
-    MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, Snapshot,
-    StartOn,
+    MachineInfo, MachineReport, Moving, NeedsYou, Placement, QueuedCommand, SessionInfo, ShellWait,
+    Snapshot, StartOn,
 };
 
 /// Times one command is handed out to an agent that never acks it before the server stops
@@ -290,6 +291,11 @@ pub struct Registry {
     needs_you: HashMap<String, NeedsYou>,
     /// The shells whose flags the owner dismissed, by session id.
     dismissed_shells: HashMap<String, HashSet<String>>,
+    /// The flags the owner was told of, by session id: shell ids, and [`AGENTS`].
+    told_flags: HashMap<String, HashSet<String>>,
+    /// The shell whose flag a session showed at its machine's last report, by session id: only
+    /// that one's goes on showing once the shell has ended.
+    shown_shells: HashMap<String, String>,
     /// The fleet's order of pinned sessions ([`super::pin_order`]).
     pin_order: Vec<String>,
     /// Sessions' moves, by session id.
@@ -378,6 +384,8 @@ impl Registry {
             automated: HashMap::new(),
             needs_you: HashMap::new(),
             dismissed_shells: HashMap::new(),
+            told_flags: HashMap::new(),
+            shown_shells: HashMap::new(),
             pin_order: Vec::new(),
             moves: HashMap::new(),
             recent: Recent::default(),
@@ -475,11 +483,64 @@ impl Registry {
         self.version = self.version.wrapping_add(1);
     }
 
+    /// The owner was told of these flags of `session_id`: its shells', or [`AGENTS`].
+    pub fn tell_flags(&mut self, session_id: &str, flags: &[String]) {
+        if !flags.is_empty() {
+            let told = self.told_flags.entry(session_id.to_owned()).or_default();
+            told.extend(flags.iter().cloned());
+        }
+    }
+
+    /// `session_id`'s agent has another flag, or none.
+    pub fn untell_agents(&mut self, session_id: &str) {
+        if let Some(told) = self.told_flags.get_mut(session_id) {
+            told.remove(AGENTS);
+        }
+    }
+
+    /// Whether the owner was told of this flag of `session_id`.
+    pub fn told_of(&self, session_id: &str, flag: &str) -> bool {
+        self.told_flags
+            .get(session_id)
+            .is_some_and(|t| t.contains(flag))
+    }
+
+    /// The shell waits last reported of `session_id`.
+    fn waits_of(&self, session_id: &str) -> impl Iterator<Item = &ShellWait> {
+        let id = session_id.to_owned();
+        self.machines
+            .values()
+            .flat_map(|e| e.report.sessions.iter().chain(&e.carry))
+            .filter(move |s| s.session_id == id)
+            .flat_map(|s| &s.shell_waits)
+    }
+
+    /// The shells of `session_id` that wait on the owner, whether their flags show or not.
+    pub fn waiting_shells(&self, session_id: &str) -> Vec<String> {
+        let waits = self.waits_of(session_id);
+        waits.map(|w| w.shell_id.clone()).collect()
+    }
+
+    /// The flags of `session_id` that say `what`, of which the owner was not told yet.
+    pub fn untold(&self, session_id: &str, what: &str) -> Vec<String> {
+        let says = |w: &&ShellWait| super::needs_you::one_line(&w.what).as_deref() == Some(what);
+        let agents = self.needs_you(session_id).filter(|f| f.what == what);
+        let shells = self.waits_of(session_id).filter(says);
+        let flags = agents.map(|_| AGENTS.to_owned());
+        flags
+            .into_iter()
+            .chain(shells.map(|w| w.shell_id.clone()))
+            .filter(|f| !self.told_of(session_id, f))
+            .collect()
+    }
+
     /// `session_id` was removed: its flag and its dismissed shells go. So do the shell waits
     /// last reported of it, or a dismissed one would show until the next report.
     pub fn forget_needs_you(&mut self, session_id: &str) {
         self.needs_you.remove(session_id);
         self.dismissed_shells.remove(session_id);
+        self.told_flags.remove(session_id);
+        self.shown_shells.remove(session_id);
         for e in self.machines.values_mut() {
             for s in e.report.sessions.iter_mut().chain(&mut e.carry) {
                 if s.session_id == session_id {
@@ -491,28 +552,60 @@ impl Registry {
     }
 
     /// Make a reported session the one views see: with the server's tag and flag, and without
-    /// the shell waits the flag is made of. The agent's flag shows first, then the oldest wait
-    /// the owner didn't dismiss.
+    /// the shell waits the flag is made of.
     fn mark(&self, info: &mut SessionInfo) {
         let id = &info.session_id;
-        let dismissed = self.dismissed_shells.get(id);
         let waits = std::mem::take(&mut info.shell_waits);
         info.automated = self.automated(id).cloned();
-        info.needs_you = self.needs_you(id).cloned().or_else(|| {
-            waits
-                .into_iter()
-                .filter(|w| !dismissed.is_some_and(|d| d.contains(&w.shell_id)))
-                .filter_map(|w| {
-                    Some(NeedsYou {
-                        what: super::needs_you::one_line(&w.what)?,
-                        blocked: w.only_work,
-                        source: FlagSource::Shell,
-                        shell_id: Some(w.shell_id),
-                        since: w.since,
-                    })
+        info.needs_you = self.flag(id, &waits);
+    }
+
+    /// The flag `session_id` shows with these shell waits: its agent's, or else the oldest wait
+    /// the owner didn't dismiss. One whose shell has ended doesn't come up now, but stays if it
+    /// showed.
+    fn flag(&self, session_id: &str, waits: &[ShellWait]) -> Option<NeedsYou> {
+        if let Some(f) = self.needs_you(session_id) {
+            return Some(NeedsYou {
+                told: self.told_of(session_id, AGENTS),
+                ..f.clone()
+            });
+        }
+        let dismissed = self.dismissed_shells.get(session_id);
+        let shown = self.shown_shells.get(session_id);
+        waits
+            .iter()
+            .filter(|w| !dismissed.is_some_and(|d| d.contains(&w.shell_id)))
+            .filter(|w| !w.ended || shown == Some(&w.shell_id))
+            .filter_map(|w| {
+                Some(NeedsYou {
+                    what: super::needs_you::one_line(&w.what)?,
+                    blocked: w.only_work,
+                    source: FlagSource::Shell,
+                    shell_id: Some(w.shell_id.clone()),
+                    since: w.since,
+                    ended: w.ended,
+                    told: self.told_of(session_id, &w.shell_id),
                 })
-                .min_by(|a, b| (a.since, &a.shell_id).cmp(&(b.since, &b.shell_id)))
-        });
+            })
+            .min_by(|a, b| (a.since, &a.shell_id).cmp(&(b.since, &b.shell_id)))
+    }
+
+    /// Note which shells' flags the sessions `machine` just reported show.
+    fn note_shown(&mut self, machine: &str) {
+        let sessions = self.report_of(machine).map_or(&[][..], |r| &r.sessions);
+        let shown: Vec<(String, Option<String>)> = sessions
+            .iter()
+            .map(|s| &s.session_id)
+            .zip(sessions.iter().map(|s| &s.shell_waits))
+            .filter(|(id, waits)| !waits.is_empty() || self.shown_shells.contains_key(*id))
+            .map(|(id, waits)| (id.clone(), self.flag(id, waits).and_then(|f| f.shell_id)))
+            .collect();
+        for (id, shell) in shown {
+            match shell {
+                Some(shell) => self.shown_shells.insert(id, shell),
+                None => self.shown_shells.remove(&id),
+            };
+        }
     }
 
     /// The fleet's order of pinned sessions.
@@ -650,6 +743,7 @@ impl Registry {
                 self.machines.insert(name.to_string(), e);
             }
         }
+        self.note_shown(name);
         if let Some(e) = self.machines.get(name) {
             self.recent.note(name, &e.report.peers, now);
         }
@@ -1551,7 +1645,7 @@ fn plain_ref(s: &mut SessionInfo) {
 mod tests {
     use super::placement::Target;
     use super::*;
-    use crate::fleet::proto::{Automated, Repo, SessionInfo, ShellWait};
+    use crate::fleet::proto::{Automated, Repo, SessionInfo};
 
     fn report(sessions: &[&str]) -> MachineReport {
         MachineReport {
@@ -2105,7 +2199,7 @@ mod tests {
             shell_id: shell_id.into(),
             what: format!("Look at {shell_id}"),
             since,
-            only_work: false,
+            ..Default::default()
         }
     }
 
@@ -2132,6 +2226,7 @@ mod tests {
             source: FlagSource::Shell,
             shell_id: Some("b1".into()),
             since: 10,
+            ..Default::default()
         };
         assert_eq!(flag(&r, t0), Some(first.clone()));
         let json = r.snapshot_json(t0);
@@ -2181,6 +2276,35 @@ mod tests {
         assert_eq!(flag(&r, t0), Some(own));
         r.set_needs_you("s1", None);
         assert_eq!(flag(&r, t0).unwrap().source, FlagSource::Shell);
+    }
+
+    fn over(w: ShellWait) -> ShellWait {
+        ShellWait { ended: true, ..w }
+    }
+
+    #[test]
+    fn an_ended_shell_s_flag_stays_but_does_not_come_up() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(Duration::from_secs(15));
+        let shown = |r: &Registry| flag(r, t0).map(|f| (f.shell_id.unwrap_or_default(), f.ended));
+        let b1 = |ended| Some(("b1".to_owned(), ended));
+        // It ended before it was ever listed.
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(shown(&r), None);
+        // Started again, ended, and again: one flag all along.
+        for ended in [false, true, true, false, true] {
+            let w = wait("b1", 10);
+            let w = if ended { over(w) } else { w };
+            r.report("a", waiting(vec![w, over(wait("b0", 5))]), t0);
+            assert_eq!(shown(&r), b1(ended));
+        }
+        // Behind the agent's it stood there unseen, and ended so.
+        r.set_needs_you("s1", Some(NeedsYou::default()));
+        r.report("a", waiting(vec![wait("b1", 10)]), t0);
+        r.set_needs_you("s1", None);
+        assert_eq!(shown(&r), b1(false), "it still runs");
+        r.report("a", waiting(vec![over(wait("b1", 10))]), t0);
+        assert_eq!(shown(&r), None);
     }
 
     #[test]

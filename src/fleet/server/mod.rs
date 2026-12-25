@@ -514,6 +514,9 @@ impl FleetState {
                     for (id, shell) in store.dismissed()? {
                         registry.dismiss_shell(&id, &shell);
                     }
+                    for (id, flag) in store.told()? {
+                        registry.tell_flags(&id, &[flag]);
+                    }
                     Ok(store)
                 })
                 .map_err(|e| {
