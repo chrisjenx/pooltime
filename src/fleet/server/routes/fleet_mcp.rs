@@ -1110,7 +1110,7 @@ mod tests {
                         error: (!ok).then(|| "its worktree has commits on no remote".into()),
                         ..CommandResult::default()
                     };
-                    state.registry().complete(machine, &q.id, r, Instant::now());
+                    state.complete(machine, &q.id, r);
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -1123,6 +1123,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let state = fleet(d.path());
         let laptop = with_sessions(&state);
+        state.raise_flag("s-1111", "Add the key", false).unwrap();
         for (tool, arg, want) in [
             (
                 "fleet_stop",
@@ -1154,6 +1155,12 @@ mod tests {
             assert!(
                 result_text(&r).contains("on mini-1 (session s-1111)"),
                 "{r}"
+            );
+            let flagged = state.registry().needs_you("s-1111").is_some();
+            assert_eq!(
+                flagged,
+                tool == "fleet_stop",
+                "a removed session's flag goes"
             );
         }
     }

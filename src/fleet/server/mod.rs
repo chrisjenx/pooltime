@@ -1145,6 +1145,28 @@ impl FleetState {
         }
     }
 
+    /// Take `machine`'s answer to the queued command `id`; false when nobody waits for it. A new
+    /// session in it is listed at once (or a stopped one's early row goes): that wakes the views.
+    /// A removed session's needs-you flag goes, before whoever asked hears of it.
+    pub fn complete(&self, machine: &str, id: &str, result: CommandResult) -> bool {
+        let removed = self.registry().removing(machine, id);
+        if let Some(session_id) = removed.filter(|_| result.ok) {
+            if let Err(e) = self.forget_flag(&session_id) {
+                tracing::warn!("a removed session's needs-you flag: {e:#}");
+            }
+        }
+        let (done, changed) = {
+            let mut reg = self.registry();
+            let before = reg.version();
+            let done = reg.complete(machine, id, result, Instant::now());
+            (done, reg.version() != before)
+        };
+        if done && changed {
+            self.bump();
+        }
+        done
+    }
+
     /// The Claude Code profile ids `machine` last reported serving.
     /// Whether `machine`'s last report says it takes the fleet's Bitwarden login (a Mac, not
     /// light, not opted out). False before its first report, and from older agents.

@@ -178,6 +178,8 @@ struct Pending {
     starts: bool,
     /// The session a stop or remove ends: done, its row from a dispatch's answer goes.
     ends: Option<String>,
+    /// That session, for a remove.
+    removes: Option<String>,
 }
 
 /// Why a tunnel to a machine's port is refused.
@@ -470,6 +472,21 @@ impl Registry {
             .entry(session_id.to_owned())
             .or_default()
             .insert(shell_id.to_owned());
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// `session_id` was removed: its flag and its dismissed shells go. So do the shell waits
+    /// last reported of it, or a dismissed one would show until the next report.
+    pub fn forget_needs_you(&mut self, session_id: &str) {
+        self.needs_you.remove(session_id);
+        self.dismissed_shells.remove(session_id);
+        for e in self.machines.values_mut() {
+            for s in e.report.sessions.iter_mut().chain(&mut e.carry) {
+                if s.session_id == session_id {
+                    s.shell_waits.clear();
+                }
+            }
+        }
         self.version = self.version.wrapping_add(1);
     }
 
@@ -1002,6 +1019,12 @@ impl Registry {
         named(&self.sessions(now), &self.offline_sessions(now), id).cloned()
     }
 
+    /// The session `id` names among those listed, offline ones too.
+    pub fn listed(&self, id: &str, now: Instant) -> Option<FleetSession> {
+        self.session_named(id, now)
+            .or_else(|| named(&self.offline_sessions(now), &[], id).cloned())
+    }
+
     /// An SSH connection `id` is open (shown in snapshots until [`Registry::ssh_closed`]).
     pub fn ssh_opened(&mut self, id: &str, info: crate::fleet::proto::SshSessionInfo) {
         self.ssh_sessions.insert(id.to_owned(), info);
@@ -1290,6 +1313,10 @@ impl Registry {
             | Command::RemoveFinished { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
+        let removes = match &command {
+            Command::Stop { .. } => None,
+            _ => ends.clone(),
+        };
         e.queue.push_back(QueuedCommand {
             id: id.clone(),
             command,
@@ -1303,9 +1330,19 @@ impl Registry {
                 tx,
                 starts,
                 ends,
+                removes,
             },
         );
         Ok((id, rx))
+    }
+
+    /// The session the command `id` removes from `machine`, which nobody has answered yet. `None`
+    /// for one a move handed to another machine: only its old copy goes.
+    pub fn removing(&self, machine: &str, id: &str) -> Option<String> {
+        let p = self.pending.get(id).filter(|p| p.machine == machine)?;
+        let session = p.removes.as_ref()?;
+        let holder = self.moves.get(session).and_then(|m| m.holder.as_deref());
+        holder.is_none_or(|h| h == machine).then(|| session.clone())
     }
 
     /// Deliver an agent's result; false when the command is unknown, already answered or

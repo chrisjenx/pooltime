@@ -569,7 +569,7 @@ mod tests {
                 for q in cmds {
                     out.lock().unwrap().push(q.command.clone());
                     if let Some(r) = answer.clone() {
-                        st.registry().complete("m1", &q.id, r, Instant::now());
+                        st.complete("m1", &q.id, r);
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -615,6 +615,17 @@ mod tests {
         let mut w = watched(&st);
         assert_eq!(sweep_at(&mut w, &st, NOW, ok()).await, [remove()]);
         assert_eq!(tag_of(&st), None);
+    }
+
+    #[tokio::test]
+    async fn automated_sweep_removes_the_sessions_needs_you_flag_once_it_is_gone() {
+        for (answer, kept) in [(ok(), false), (Some(CommandResult::err("no")), true)] {
+            let (_d, st) = state(CAPS, vec![done()]);
+            st.raise_flag("s1", "Add the key", false).unwrap();
+            let mut w = watched(&st);
+            assert_eq!(sweep_at(&mut w, &st, NOW, answer).await, [remove()]);
+            assert_eq!(st.registry().needs_you("s1").is_some(), kept);
+        }
     }
 
     #[tokio::test]

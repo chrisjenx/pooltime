@@ -695,18 +695,7 @@ async fn command_result(
     Json(result): Json<CommandResult>,
 ) -> Result<StatusCode, ApiError> {
     let p = authorize(&state, &headers, Role::Machine)?;
-    // A new session in the answer is listed at once (or a stopped one's early row goes): wake
-    // the views.
-    let (done, changed) = {
-        let mut reg = state.registry();
-        let before = reg.version();
-        let done = reg.complete(&p.name, &id, result, Instant::now());
-        (done, reg.version() != before)
-    };
-    if done {
-        if changed {
-            state.bump();
-        }
+    if state.complete(&p.name, &id, result) {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(
@@ -1220,7 +1209,7 @@ fn tag_session(
 }
 
 /// `POST /fleet/v1/sessions/{id}/needs-you`: the owner dismisses the flag a session shows. The
-/// server's own; nothing goes to the session's machine.
+/// server's own; nothing goes to the session's machine, which may be offline.
 fn dismiss_flag(
     state: &FleetState,
     session_id: &str,
@@ -1234,20 +1223,17 @@ fn dismiss_flag(
             format!("this only takes {shape}"),
         ));
     }
-    let machine = {
-        let reg = state.registry();
-        let now = Instant::now();
-        reg.holder(session_id, now)
-            .ok_or_else(|| no_holder(&reg, session_id, now))?
-    };
-    state.dismiss_flag(session_id).map_err(|e| {
+    let row = state.registry().listed(session_id, Instant::now());
+    let row =
+        row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no machine has that session"))?;
+    state.dismiss_flag(&row.info.session_id).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("that couldn't be saved: {e:#}"),
         )
     })?;
     Ok(CommandOutcome {
-        machine,
+        machine: row.machine,
         result: crate::fleet::proto::CommandResult {
             ok: true,
             ..Default::default()

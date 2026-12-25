@@ -112,6 +112,17 @@ impl NeedsYouStore {
         Ok(())
     }
 
+    /// Forget all that is known of `id`.
+    pub fn forget(&self, id: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in ["needs_you", "needs_you_dismissed"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The shells whose flags the owner dismissed: session id and shell id.
     pub fn dismissed(&self) -> anyhow::Result<Vec<(String, String)>> {
         let conn = self.conn();
@@ -181,12 +192,13 @@ impl FleetState {
     }
 
     /// The owner dismisses the flag `session_id` shows now: the agent's, or else the shell's,
-    /// which doesn't come back for that shell. One behind it shows next.
+    /// which doesn't come back for that shell. One behind it shows next. The session's machine
+    /// may be offline.
     pub fn dismiss_flag(&self, session_id: &str) -> anyhow::Result<()> {
         let store = self.needs_you();
         let row = self
             .registry()
-            .session(session_id, std::time::Instant::now());
+            .listed(session_id, std::time::Instant::now());
         let shell = row
             .and_then(|s| s.info.needs_you)
             .filter(|f| f.source == FlagSource::Shell)
@@ -200,6 +212,14 @@ impl FleetState {
         self.registry().dismiss_shell(session_id, &shell);
         self.bump();
         Ok(())
+    }
+
+    /// `session_id` was removed: its flag goes, and what the owner dismissed of it.
+    pub(super) fn forget_flag(&self, session_id: &str) -> anyhow::Result<()> {
+        let store = self.needs_you();
+        self.registry().forget_needs_you(session_id);
+        self.bump();
+        store.as_ref().map_or(Ok(()), |s| s.forget(session_id))
     }
 
     /// The store of flags. Its lock is held over every change of one.
@@ -285,6 +305,7 @@ mod tests {
                     .collect(),
                 ..Default::default()
             }],
+            capabilities: vec!["remove".into()],
             ..Default::default()
         };
         state.registry().report("m1", r, Instant::now());
@@ -452,37 +473,187 @@ mod tests {
         assert!(cut.ends_with('…'));
     }
 
+    fn token(st: &FleetState, role: Role, name: &str) -> String {
+        let ttl = Duration::from_secs(60);
+        let url = "https://fleet.example";
+        let code = st
+            .auth
+            .create_join_code(role, name, ttl, url, CodeTrust::System)
+            .unwrap();
+        let code = JoinCode::decode(&code).unwrap().code;
+        st.auth.redeem(&code).unwrap().0
+    }
+
+    async fn post(st: &Arc<FleetState>, token: &str, path: &str, body: &str) -> StatusCode {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/fleet/v1/{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header(
+                crate::fleet::proto::VERSION_HEADER,
+                crate::fleet::proto::PROTOCOL_VERSION,
+            )
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        crate::fleet::server::router(st.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// `m1` goes offline.
+    fn offline(st: &FleetState) {
+        let known = st.registry().known(Instant::now());
+        st.registry().retain_machines(|_| false);
+        st.registry().restore(known, Instant::now());
+        assert!(st.snapshot().sessions.is_empty());
+    }
+
+    fn listed_offline(st: &FleetState) -> Option<NeedsYou> {
+        st.snapshot().offline_sessions[0].info.needs_you.clone()
+    }
+
+    #[tokio::test]
+    async fn an_offline_sessions_flags_are_dismissed_too() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        report(&st, &["b1"]);
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        offline(&st);
+        let view = token(&st, Role::View, "phone");
+        let yes = r#"{"dismiss": true}"#;
+        assert_eq!(
+            listed_offline(&st).map(|f| f.source),
+            Some(FlagSource::Agent)
+        );
+        let status = post(&st, &view, "sessions/s1/needs-you", yes).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed_offline(&st).map(|f| f.source),
+            Some(FlagSource::Shell)
+        );
+        // By another of its ids.
+        let status = post(&st, &view, "sessions/s1-now/needs-you", yes).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed_offline(&st), None);
+        let status = post(&st, &view, "sessions/gone/needs-you", yes).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The machine is back, the shell still waiting: it stays dismissed.
+        report(&st, &["b1"]);
+        assert_eq!(listed(&st), None);
+    }
+
+    /// Remove `s1` as a view does, `m1` answering `ok` or not.
+    async fn removed(st: &Arc<FleetState>, ok: bool) {
+        let (machine, view) = (
+            token(st, Role::Machine, "m1"),
+            token(st, Role::View, "phone"),
+        );
+        let answer = async {
+            let id = loop {
+                let next = st.registry().take_commands("m1").pop();
+                match next {
+                    Some(q) => break q.id,
+                    None => tokio::task::yield_now().await,
+                }
+            };
+            let body = format!(r#"{{"ok": {ok}}}"#);
+            post(st, &machine, &format!("commands/{id}/result"), &body).await
+        };
+        let (asked, answered) = tokio::join!(post(st, &view, "sessions/s1/remove", ""), answer);
+        assert_eq!((asked, answered), (StatusCode::OK, StatusCode::NO_CONTENT));
+    }
+
+    #[tokio::test]
+    async fn a_removed_session_loses_its_flag_and_its_dismissed_shells() {
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        report(&st, &["b1"]);
+        st.dismiss_flag("s1").unwrap();
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        removed(&st, false).await;
+        assert_eq!(what(&st).as_deref(), Some("Add the key"), "not removed");
+        st.raise_flag("s2", "Look at the mock", false).unwrap();
+        st.registry().dismiss_shell("s2", "b1");
+        removed(&st, true).await;
+        // Its last report still lists it: the shell dismissed before doesn't show again.
+        assert_eq!(listed(&st), None);
+        assert!(st.registry().needs_you("s2").is_some(), "another's stays");
+        // Should the id come back, it starts afresh.
+        report(&st, &["b1"]);
+        assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+        drop(st);
+        let st = open(d.path());
+        assert_eq!(listed(&st), None);
+        report(&st, &["b1"]);
+        assert_eq!(what(&st).as_deref(), Some("Look at b1"));
+    }
+
+    #[test]
+    fn a_moved_session_keeps_its_flag() {
+        use crate::fleet::proto::{Command, CommandResult};
+        use crate::fleet::server::registry::MoveOverlay;
+        let d = tempfile::tempdir().unwrap();
+        let st = open(d.path());
+        st.raise_flag("s1", "Add the key", false).unwrap();
+        let flag = listed(&st);
+        let on = |machine: &str, ids: &[&str]| {
+            let r = MachineReport {
+                capabilities: vec!["move".into(), "remove".into()],
+                sessions: ids
+                    .iter()
+                    .map(|id| SessionInfo {
+                        session_id: (*id).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            st.registry().report(machine, r, Instant::now());
+        };
+        on("m1", &["s1"]);
+        on("m2", &["s1"]);
+        let overlay = MoveOverlay {
+            holder: Some("m2".into()),
+            ..Default::default()
+        };
+        st.registry().set_moves([("s1".to_owned(), overlay)].into());
+        // The source ends its part and drops its copy, or is told to remove one left there.
+        for command in [
+            Command::MoveFinish {
+                move_id: "1".into(),
+            },
+            Command::Remove {
+                session_id: "s1".into(),
+            },
+        ] {
+            let queued = st.registry().enqueue("m1", command, Instant::now());
+            let (id, _rx) = queued.unwrap();
+            let ok = CommandResult {
+                ok: true,
+                ..Default::default()
+            };
+            assert!(st.complete("m1", &id, ok));
+        }
+        on("m1", &[]);
+        let row = st.snapshot().sessions.remove(0);
+        assert_eq!((row.machine.as_str(), row.info.needs_you), ("m2", flag));
+        let stored = NeedsYouStore::open(&d.path().join("fleet.db")).unwrap();
+        assert!(stored.all().unwrap().contains_key("s1"));
+    }
+
     #[tokio::test]
     async fn views_dismiss_needs_you_and_machines_cant_by_that_route() {
         let d = tempfile::tempdir().unwrap();
         let st = open(d.path());
-        let token = |role, name| {
-            let ttl = Duration::from_secs(60);
-            let url = "https://fleet.example";
-            let code = st
-                .auth
-                .create_join_code(role, name, ttl, url, CodeTrust::System)
-                .unwrap();
-            let code = JoinCode::decode(&code).unwrap().code;
-            st.auth.redeem(&code).unwrap().0
-        };
-        let (machine, view) = (token(Role::Machine, "m1"), token(Role::View, "phone"));
+        let (machine, view) = (
+            token(&st, Role::Machine, "m1"),
+            token(&st, Role::View, "phone"),
+        );
         let post = async |token: &str, id: &str, body: &str| {
-            let req = Request::builder()
-                .method("POST")
-                .uri(format!("/fleet/v1/sessions/{id}/needs-you"))
-                .header("authorization", format!("Bearer {token}"))
-                .header(
-                    crate::fleet::proto::VERSION_HEADER,
-                    crate::fleet::proto::PROTOCOL_VERSION,
-                )
-                .body(Body::from(body.to_owned()))
-                .unwrap();
-            crate::fleet::server::router(st.clone())
-                .oneshot(req)
-                .await
-                .unwrap()
-                .status()
+            post(&st, token, &format!("sessions/{id}/needs-you"), body).await
         };
         st.raise_flag("s1", "Add the key", false).unwrap();
         let yes = r#"{"dismiss": true}"#;
@@ -490,7 +661,7 @@ mod tests {
         for bad in ["{}", r#"{"dismiss": false}"#] {
             assert_eq!(post(&view, "s1", bad).await, StatusCode::BAD_REQUEST);
         }
-        assert_ne!(post(&view, "gone", yes).await, StatusCode::OK);
+        assert_eq!(post(&view, "gone", yes).await, StatusCode::NOT_FOUND);
         assert!(listed(&st).is_some());
         // By another of its ids: the flag is kept under the one it is reported by.
         assert_eq!(post(&view, "s1-now", yes).await, StatusCode::OK);
