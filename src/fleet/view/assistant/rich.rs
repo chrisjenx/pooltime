@@ -287,7 +287,8 @@ impl Linker<'_> {
     }
 
     /// Where the file that was `written` with a path from the session's folder is really, when `url` has it
-    /// in the checkout and the session works in a worktree of that: its agent found it there.
+    /// in the checkout and the session works in a worktree of that: its agent found that file there, or
+    /// others and none in the checkout.
     fn in_worktree(&self, written: &str, url: &str) -> Option<(String, String)> {
         let target = self.target?;
         if written.starts_with(['/', '~']) || written.starts_with("file:") {
@@ -295,17 +296,36 @@ impl Linker<'_> {
         }
         let folder = target.cwd.trim_end_matches('/');
         let named = format!("{}/", looks::from_home(folder, folder));
-        self.looks.iter().find_map(|l| {
-            let here =
-                looks::in_checkout(&l.target).filter(|_| l.wont.as_deref() != Some("gone"))?;
-            let rel = here.strip_prefix(&named)?;
+        // `url`, which is that of the file `rel` in the checkout, as that of `path`.
+        let as_file = |rel: &str, path: &str| {
             let there = target.url(format!("{folder}/{rel}").as_bytes(), None)?;
             // Only which line of it.
             let line = url.strip_prefix(&there)?;
             let is = line.is_empty() || line.starts_with("?line=");
-            let found = target.url(l.target.as_bytes(), None)?;
-            is.then(|| (found + line, l.target.clone()))
-        })
+            let found = target.url(path.as_bytes(), None)?;
+            is.then(|| (found + line, path.to_owned()))
+        };
+        // The files of the session's own folder, each with the worktree it is in.
+        let own = self.looks.iter().filter_map(|l| {
+            let gone = l.wont.as_deref() == Some("gone");
+            let here = looks::in_checkout(&l.target);
+            let rel = here.as_deref().unwrap_or(&l.target);
+            let rel = rel.strip_prefix(&named)?.to_owned();
+            let tree = l.target.strip_suffix(&rel).filter(|_| here.is_some());
+            Some((l, gone, tree, rel))
+        });
+        let mut trees = Vec::new();
+        for (l, gone, tree, rel) in own {
+            if let Some(is) = as_file(&rel, &l.target) {
+                return Some(is).filter(|_| !gone && tree.is_some());
+            }
+            trees.extend((!gone).then_some(tree));
+        }
+        let tree = trees.first().copied().flatten()?;
+        let one = trees.iter().all(|t| *t == Some(tree));
+        let (written, _) = written.rsplit_once(':').unwrap_or((written, ""));
+        let rel = written.trim_start_matches("./");
+        as_file(rel, &format!("{tree}{rel}")).filter(|_| one)
     }
 
     /// A word outside any markdown link: a web address, one of the session's PR numbers, or
@@ -1447,12 +1467,25 @@ mod tests {
                     }
                 )
             );
-            // One that is written whole, one it didn't find and one it didn't look for are what they say.
-            for path in ["docs/gone.svg", "docs/one.svg.bak/two.svg"] {
-                assert_eq!(to(path), format!("{before}{root}/{path}"));
-            }
+            // Nobody looked for this one, but it is where the others are.
+            let other = tree.replace("one.svg", "two.md");
+            assert_eq!(to("docs/two.md"), other);
+            assert_eq!(to("[it](./docs/two.md)"), other);
+            // One that isn't there, and one that is written whole, are what they say.
+            let gone = "docs/gone.svg";
+            assert_eq!(to(gone), format!("{before}{root}/{gone}"));
             let whole = format!("{root}/docs/one.svg");
             assert_eq!(to(&whole), format!("{before}{whole}"));
+            // With a file of the checkout among them nobody knows.
+            let mut mixed = looks.to_vec();
+            mixed.push(Look {
+                target: format!("{shown}/docs/three.md"),
+                ..Look::default()
+            });
+            let l = Linker { looks: &mixed, ..l };
+            let words = l.words("docs/two.md");
+            let url = words.iter().flatten().find_map(|p| p.to.as_ref());
+            assert_eq!(url.unwrap().url, format!("{before}{root}/docs/two.md"));
         }
     }
 
