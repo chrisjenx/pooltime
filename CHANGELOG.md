@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.72.0](https://github.com/chrisjenx/pooltime/compare/v1.71.0...v1.72.0) (2026-12-26)
+
+
+### Features
+
+* **assistant:** decisions look and work like Claude Code's question dialog, with what to look at and do ([#431](https://github.com/chrisjenx/pooltime/issues/431)) ([e67ad8e](https://github.com/chrisjenx/pooltime/commit/e67ad8e416dc7800d22f684876a72562edc2c551))
+
 ## [1.71.0](https://github.com/chrisjenx/pooltime/compare/v1.70.0...v1.71.0) (2026-12-26)
 
 
