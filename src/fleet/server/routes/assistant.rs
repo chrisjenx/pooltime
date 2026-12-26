@@ -1096,10 +1096,7 @@ async fn deliver_answer(
     // Marked before sending, so the loop's check before its own send sees the owner's reply
     // while it is in flight. A failed send only holds the assistant back for a while.
     let (before, at) = (a.owner_replied_at(&item.session_id), now_ms());
-    match item.asked.as_ref().is_some_and(|k| !k.dialog.is_empty()) {
-        true => a.owner_answered(&item.session_id, at, &item.fingerprint),
-        false => a.owner_replied(&item.session_id, at),
-    }
+    a.owner_answered(&item.session_id, at, &item.fingerprint);
     // Before it goes: a look at the session meanwhile, or after it, doesn't list it once more.
     let fp = item.fingerprint.clone();
     let seen = db(&a, move |st| {
@@ -5781,6 +5778,33 @@ mod tests {
             assert_eq!(got.as_u16(), status, "{first:?} / {then:?}");
             assert_eq!(f.replies().len(), usize::from(status == 200));
         }
+    }
+
+    /// What the owner answers in a dialog is no word of theirs on another question of its session.
+    #[tokio::test]
+    async fn an_answer_to_a_dialog_is_none_to_another_question() {
+        let d = tempfile::tempdir().unwrap();
+        let state = fleet(d.path(), on());
+        at_a_dialog(&state, false);
+        let id = insert_for(
+            &state,
+            &item("default", "s1", ItemKind::Held, None, true),
+            &two_questions(),
+        );
+        let _f = fake(&state, "m1", |c| match c {
+            Command::Peek { .. } => peeked(two_questions()),
+            _ => ok(),
+        });
+        let view = token(&state, Role::View, "phone");
+        let path = format!("/fleet/v1/assistant/items/{id}/answer");
+        let body = Some(json!({"answers": two_answers()}));
+        let (status, v) = send(&state, "POST", &path, &view, body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let at = a(&state).owner_replied_at("s1");
+        assert!(at.is_some());
+        let own = stored(&state, id).fingerprint;
+        assert_eq!(a(&state).owner_replied_on("s1", &own), at);
+        assert_eq!(a(&state).owner_replied_on("s1", "another question"), None);
     }
 
     /// Its machine looks once more right before it sends, for the dialog the server saw. Refused

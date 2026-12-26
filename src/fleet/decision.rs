@@ -1043,6 +1043,22 @@ mod tests {
                 "{ask}"
             );
         }
+        // Or what is said around it, where nothing stands before.
+        for (question, why) in [
+            (
+                "Shall I go ahead?",
+                "This deletes data, and that can't be undone.",
+            ),
+            ("Do the new badges look right?", "As before."),
+        ] {
+            let of = About {
+                around: &["This deletes the old table."],
+                ..FINE
+            };
+            let q = left(q(question, &["Yes", "No"], &[0], "guess"), of);
+            assert!(q.pick.is_empty());
+            assert_eq!(q.why.as_deref(), Some(why), "{question}");
+        }
         // The judge says so itself.
         let mut said = long("guess", "Which one goes first?");
         said.lasting = true;

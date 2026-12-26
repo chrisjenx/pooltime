@@ -86,7 +86,7 @@ struct Shared {
     judging: BTreeMap<String, Level>,
     /// When the owner last replied to a session from a view (Unix ms).
     owner_replied: HashMap<String, u64>,
-    /// Which of those was the answer to a dialog: when, and the dialog's fingerprint.
+    /// Which of those was the answer to an item: when, and the item's fingerprint.
     owner_answered: HashMap<String, (u64, String)>,
     /// When the assistant last sent a reply to a session (Unix ms).
     sent: HashMap<String, u64>,
@@ -468,22 +468,22 @@ impl Assistant {
             .insert(session_id.to_string(), at_ms);
     }
 
-    /// [`Assistant::owner_replied`], as the answer to the dialog with this fingerprint.
-    pub fn owner_answered(&self, session_id: &str, at_ms: u64, dialog: &str) {
+    /// [`Assistant::owner_replied`], as the answer to the item with the fingerprint `item`.
+    pub fn owner_answered(&self, session_id: &str, at_ms: u64, item: &str) {
         self.owner_replied(session_id, at_ms);
-        let answer = (at_ms, dialog.to_string());
+        let answer = (at_ms, item.to_string());
         self.shared()
             .owner_answered
             .insert(session_id.to_string(), answer);
     }
 
-    /// When the owner last replied to the session, but for an answer to another dialog than the
+    /// When the owner last replied to the session, but for an answer to another item than the
     /// question `about`: that says nothing of it.
     pub(crate) fn owner_replied_on(&self, session_id: &str, about: &str) -> Option<u64> {
         let sh = self.shared();
         let at = sh.owner_replied.get(session_id).copied();
         let other = sh.owner_answered.get(session_id);
-        at.filter(|at| !other.is_some_and(|(when, dialog)| when == at && dialog != about))
+        at.filter(|at| !other.is_some_and(|(when, item)| when == at && item != about))
     }
 
     /// What the open item `i` asks, in the words there are for it.

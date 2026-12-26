@@ -1537,7 +1537,7 @@ async fn look(
         place: String::new(),
         in_text: false,
         cut_short: false,
-        beside: None,
+        beside: Vec::new(),
         joined: None,
         asked: None,
         own: None,
@@ -1587,7 +1587,9 @@ async fn look(
         let new = opened.as_ref().is_some_and(|fp| *fp != i.fingerprint);
         peek.said.is_empty() && !new
     };
-    if asked.as_ref().is_some_and(|i| job.scan || silent(i)) {
+    // What it asks beside an open dialog is looked at as if at work, and is something it said.
+    let scan = job.scan && job.behind.is_none();
+    if asked.as_ref().is_some_and(|i| scan || silent(i)) {
         // It has the message and has said nothing since.
         return End::Retry(ASK_LOOK);
     }
@@ -1630,21 +1632,35 @@ async fn look(
     }
     // Where it stood before is over, whatever comes of this look.
     let kept = asked.as_ref().map(|i| i.id);
-    let mut beside = (job.behind.clone()).or_else(|| stall::beside(&job.session, &peek));
+    let beside = (job.behind.clone()).or_else(|| stall::beside(&job.session, &peek));
+    let mut beside: Vec<String> = beside.into_iter().collect();
     if let Some(i) = asked.as_ref().filter(|i| i.fingerprint != fp) {
-        // Nobody answered it: a dialog about something else doesn't take its place.
-        if stall::open_dialog(&peek).is_some_and(|q| !stall::is_about(&a.asks_of(i), &q.questions))
-        {
-            beside = Some(i.fingerprint.clone());
+        // Nobody answered it: a dialog about something else doesn't take its place, and nor does
+        // another question beside that.
+        let now = match stall::open_dialog(&peek) {
+            Some(q) => q.questions.clone(),
+            None if job.behind.is_some() => {
+                let text = stall::asking_message(Some(&job.session), &peek, stall);
+                let question = text.and_then(|(text, _)| stall::question_of(text));
+                let one = |question| pooltime_plugin::Question {
+                    question,
+                    ..Default::default()
+                };
+                question.map(one).into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+        if !now.is_empty() && !stall::is_about(&a.asks_of(i), &now) {
+            beside.push(i.fingerprint.clone());
             let mark = apart_mark(&i.fingerprint);
             if let Err(e) = db(&a, move |st| st.mark_seen(&mark, now_ms())).await {
                 tracing::warn!(error = %e, "assistant: fingerprint store failed");
             }
         }
     }
-    let here = [Some(fp.clone()), Some(place.clone()), beside.clone()];
-    rec.moved_on_from(here.into_iter().flatten().collect(), kept)
-        .await;
+    let mut here = vec![fp.clone(), place.clone()];
+    here.extend(beside.iter().cloned());
+    rec.moved_on_from(here, kept).await;
     let now = now_ms();
     // What they typed there, so a conversation is not read at every turn. An answer from a view
     // holds back only what the assistant would send ([`Recorder::just_answered`]).
@@ -2544,9 +2560,9 @@ struct Recorder<'a> {
     in_text: bool,
     /// An answer to it was cut short on its way ([`sending_mark`]): no other is sent.
     cut_short: bool,
-    /// The question that waits beside a dialog about something else: in its text, or one its session
+    /// The questions that wait beside a dialog about something else: in its text, and one its session
     /// was asked for something about.
-    beside: Option<String>,
+    beside: Vec<String>,
     /// The question in its text that its dialog asks too.
     joined: Option<String>,
     /// What it asked, as the owner reads it.
@@ -4138,7 +4154,7 @@ impl Recorder<'_> {
             }
             for old in st.open_items_for_session(&item.session_id)? {
                 // But for a question that waits beside a dialog about something else.
-                if about_a_stall(old.kind) && beside.as_ref() != Some(&old.fingerprint) {
+                if about_a_stall(old.kind) && !beside.contains(&old.fingerprint) {
                     if old.fingerprint == item.fingerprint {
                         // What was asked stays as it was, but for a dialog that asks it since.
                         let since = item.asked.as_ref().is_some_and(|a| !a.dialog.is_empty());
@@ -9299,6 +9315,50 @@ mod tests {
             t.working();
             t.run().await;
             assert!(open(&t.state).is_empty(), "{l:?}");
+        }
+    }
+
+    /// What it asks in its text beside that dialog is listed, too: in the first question's place where
+    /// it is about that.
+    #[tokio::test]
+    async fn a_new_question_beside_a_dialog_is_listed_after_the_ask() {
+        const Q: &str = "Who is told about the release?";
+        for (text, listed) in [
+            (
+                "The old table is still there. Should I delete it for you?",
+                3,
+            ),
+            ("Two are drawn now. Which region should I use then?", 2),
+        ] {
+            let mut t = Asking::new(Level::Safe);
+            t.run().await;
+            let (first, _) = t.item();
+            t.working();
+            t.run().await;
+            let mut peek = the_peek(&[text]);
+            peek.question = Some(pooltime_plugin::OpenQuestion {
+                tool_use_id: "t2".into(),
+                questions: vec![asks(Q, "Told", &["All", "Nobody"])],
+                ..Default::default()
+            });
+            t.shows(peek);
+            t.desk.lock().unwrap().verdict.missing = Vec::new();
+            let needs = format!("answer: {Q} (All \u{b7} Nobody)");
+            t.now(blocked("s1", "default", "o/shop", &needs));
+            for _ in 0..3 {
+                t.run().await;
+            }
+            let is = open(&t.state);
+            let of: Vec<_> = is
+                .iter()
+                .map(|i| (i.id, i.in_text, &i.fingerprint))
+                .collect();
+            assert_eq!(is.len(), listed, "{text}: {of:?}");
+            let dialog = stall::dialog_of("s1", "t2");
+            assert!(is.iter().any(|i| i.fingerprint == dialog), "{of:?}");
+            assert_eq!(is.iter().any(|i| i.id == first.id), listed == 3, "{of:?}");
+            assert!(is.iter().any(|i| i.in_text && i.id != first.id), "{of:?}");
+            assert_eq!(t.fake.replies().len(), 1, "only the ask");
         }
     }
 

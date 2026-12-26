@@ -2494,7 +2494,8 @@ those missing from a stall it holds for you, the assistant can ask the session f
 
 The item stays under Needs you meanwhile. When the session asks again, in words or with nothing but a
 new dialog, its new question takes the item's place. A dialog about something else doesn't: nobody has answered the
-first question then, so both are listed, and the answer to that dialog closes only its own. At
+first question then, so both are listed, and an answer to one from a view closes only that one. What the
+session asks in its text beside that dialog is listed too, in the first question's place if it is about that. At
 `safe` and `autopilot` your phone hears of it then, not when it was first held; or after 15 minutes without an
 answer, or when the session stops without asking anything more, or on the same words.
 
