@@ -317,7 +317,7 @@ impl Linker<'_> {
         let mut trees = Vec::new();
         for (l, gone, tree, rel) in own {
             if let Some(is) = as_file(&rel, &l.target) {
-                return Some(is).filter(|_| !gone && tree.is_some());
+                return (!gone && tree.is_some()).then_some(is);
             }
             trees.extend((!gone).then_some(tree));
         }
