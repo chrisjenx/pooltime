@@ -180,6 +180,7 @@ impl App {
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
             names: None,
+            of: Some(i),
         };
         let plain = linker;
         // What the dialog says itself has a long path on one row. The card has room for all of it.

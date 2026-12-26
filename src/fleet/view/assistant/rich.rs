@@ -19,6 +19,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::super::links::{self, Target};
 use super::super::ui::{safe_url, tone_color};
 use super::todo::{as_written, commands, is_coded};
+use super::{once, AItem};
 use crate::fleet::claude::passage::spans as code_spans;
 use crate::fleet::looks::{self, Look, Numbered};
 use crate::fleet::proto::PrInfo;
@@ -69,6 +70,9 @@ pub struct Linker<'a> {
     pub asked_in: bool,
     /// A path that is longer than its row is shortened among these; none: it goes over several rows.
     pub names: Option<&'a Names>,
+    /// The decision whose texts these are, where all the rest follows from it: they are read once for a
+    /// screen.
+    pub of: Option<&'a AItem>,
 }
 
 /// The paths of a text, to tell where two would read the same once they are shortened.
@@ -178,13 +182,17 @@ impl Linker<'_> {
     /// their labels, linked to their address where it may be opened; bare web addresses, file
     /// paths and the session's PR numbers are linked.
     pub fn words(&self, text: &str) -> Vec<Word> {
-        match self.names {
+        let read = || match self.names {
             // A command keeps what it names.
             Some(_) => {
                 let text = &commands(text);
                 self.linked(text, segments(text))
             }
             None => self.linked(text, segments(text)),
+        };
+        match self.of {
+            Some(i) => once::of_item("words", i, (self.names.is_some(), text), read),
+            None => read(),
         }
     }
 
@@ -1369,6 +1377,7 @@ mod tests {
             looks: &[],
             asked_in: false,
             names: None,
+            of: None,
         };
         let words = l.words(
             "see [the shot](file:///home/u/repo/a%20b.png) and [docs](https://example.com/x).",
@@ -1397,6 +1406,7 @@ mod tests {
             looks: &[],
             asked_in: false,
             names: None,
+            of: None,
         };
         let words = l.words("[shot.png](file:///home/u/repo/shot.png) and src/app.rs:12");
         let urls: Vec<String> = words
@@ -1585,6 +1595,7 @@ mod tests {
             looks: &[],
             asked_in: false,
             names: None,
+            of: None,
         };
         let words = l.words("see file:///home/u/a.txt now");
         assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
@@ -1651,6 +1662,7 @@ mod tests {
             looks: &[],
             asked_in: false,
             names: None,
+            of: None,
         };
         let words = l.words("(see https://example.com/a), #412. #9");
         let t: Vec<_> = words.iter().flat_map(|w| texts(w)).collect();

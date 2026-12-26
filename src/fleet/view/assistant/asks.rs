@@ -6,6 +6,7 @@
 
 use unicode_width::UnicodeWidthStr;
 
+use super::once::once;
 use super::one_line;
 use crate::fleet::asking::asking;
 use crate::fleet::guess::{self, act, words_at, CANT_UNDO};
@@ -327,7 +328,7 @@ pub(super) fn asks(
         return None;
     }
     let texts = (units.iter()).flat_map(|u| u.asked.iter().chain([&u.reply]));
-    let of = |t: &str| guess::hit(&no_nouns(t));
+    let of = |t: &str| once("hit", &[t], || guess::hit(&no_nouns(t)));
     let own = units.iter().find_map(|u| of(u.reply));
     let word = (texts.chain(&around).copied()).chain(held_for).find_map(of);
     let mut acts = named(units);
@@ -588,6 +589,10 @@ fn lasting(word: &str) -> bool {
 /// Every act `text` names, by its word: those that can't be taken back, a sign-off, and those of
 /// the keyword screen.
 fn acts(text: &str) -> Vec<&'static str> {
+    once("acts", &[text], || find_acts(text))
+}
+
+fn find_acts(text: &str) -> Vec<&'static str> {
     let text = &no_nouns(text);
     let mut out: Vec<&'static str> = guess::all_acts(text);
     if guess::signs_off(text) {
@@ -662,7 +667,7 @@ fn told<'a>(reply: &'a str, word: &'static str) -> Option<&'a str> {
 fn does(u: &Unit, word: &'static str) -> bool {
     // Not by what is only told on the way to it.
     let asks_to = |s: &&str| {
-        let s = &asking(s).ask;
+        let s = &once("asking", &[s], || asking(s)).ask;
         let words = words_at(s);
         let at = |n: usize| words[n].1.as_str();
         let clear = !(0..words.len()).any(|n| matches!(at(n), "or" | "not" | "don't"));

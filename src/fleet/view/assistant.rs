@@ -19,6 +19,7 @@ mod images;
 mod lenient;
 mod line;
 pub mod looks;
+pub(super) mod once;
 mod page;
 mod parts;
 mod reply;
@@ -2295,10 +2296,17 @@ impl App {
     /// The brief of item `i`: on its card (`card`) with what the session's peek and transcript
     /// say, else (a row) from the item and the snapshot alone.
     fn assistant_brief_of(&self, i: &AItem, card: Option<&Card>, now_ms: u64) -> Brief {
-        let mut b = self.assistant_brief_alone(i, card, now_ms);
-        self.look_lean(i, &mut b);
-        self.lay_owed(i, &mut b);
-        b
+        let what = if card.is_some() {
+            "brief on its card"
+        } else {
+            "brief"
+        };
+        once::of_item(what, i, now_ms, || {
+            let mut b = self.assistant_brief_alone(i, card, now_ms);
+            self.look_lean(i, &mut b);
+            self.lay_owed(i, &mut b);
+            b
+        })
     }
 
     /// The same as if its session owed nothing.
@@ -4013,6 +4021,7 @@ impl App {
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
             names: None,
+            of: None,
         };
         let text_w = cw.saturating_sub(LABEL_W + 1).max(8);
         let label = |l: &str| Span::styled(format!(" {}", pad(l, LABEL_W - 1)), grey);

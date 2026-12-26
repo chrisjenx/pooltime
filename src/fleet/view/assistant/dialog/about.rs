@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use super::super::once::once;
 use super::super::rich::{wrap, Linker, Piece};
 use super::super::todo::{command, commands, plain};
 use super::super::{code_rows, message_len, one_line, table, AItem};
@@ -196,9 +197,10 @@ fn shown(f: &Fill) -> Option<&Slot> {
 
 /// `q` as it is asked: one of a job that was put off is only asked for once more.
 pub(super) fn asked_as(i: &AItem, q: &DialogQuestion) -> Asking {
+    let read = |t: &str| once("asking", &[t], || asking(t));
     match i.later.is_some() {
-        true => asking("Is it done now?"),
-        false => asking(&q.question),
+        true => read("Is it done now?"),
+        false => read(&q.question),
     }
 }
 

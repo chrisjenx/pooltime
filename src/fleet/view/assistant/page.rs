@@ -19,6 +19,7 @@ use super::home::{
     Key, WIDE,
 };
 use super::images::hidden_images;
+use super::once::{self, once};
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
 use super::rich::{steps_more, CardLines, Linker};
@@ -2475,6 +2476,7 @@ impl App {
         now_ms: u64,
         now: Instant,
     ) -> Drawn {
+        let _still = once::still();
         let beside = width >= SIDE_FROM;
         let width = page_width(width);
         let mut d = Drawn::default();
@@ -4289,6 +4291,7 @@ impl App {
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
             names: None,
+            of: None,
         };
         let mut recent = CardLines::default();
         // Those lines are from where it is now.
@@ -4542,7 +4545,7 @@ fn row_line(i: &AItem, needs: String, room: usize) -> String {
         return clip(&needs, room);
     };
     let begins = needs.trim_end_matches(['…', '.', ' ']);
-    let ask = one_line(&asking(&q.question).ask);
+    let ask = one_line(&once("asking", &[&q.question], || asking(&q.question)).ask);
     if begins.is_empty() || ask.len() <= needs.len() || !ask.starts_with(begins) {
         return clip(&needs, room);
     }

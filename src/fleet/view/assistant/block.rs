@@ -172,6 +172,7 @@ impl App {
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
             names: None,
+            of: None,
         };
         let text_w = f.edge.saturating_sub(f.text).max(8);
         let label = |l: &str| {

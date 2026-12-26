@@ -11,8 +11,8 @@ use super::brief::Rec;
 use super::rich::CardLines;
 use super::sends::Way;
 use super::{
-    budget_text, clock, is_draft, one_line, option_label, risk_tag, suggestion_text, AItem, App,
-    Budget, Open, ProjectRow, Scope, Sel,
+    budget_text, clock, is_draft, once, one_line, option_label, risk_tag, suggestion_text, AItem,
+    App, Budget, Open, ProjectRow, Scope, Sel,
 };
 use crate::config::{Care, Level};
 use crate::fleet::proto::FleetSession;
@@ -324,7 +324,11 @@ impl App {
     /// Whether nothing is needed for item `i`: the assistant would leave it. Not one with an
     /// answer of the owner's that did not go.
     pub(super) fn assistant_leaves(&self, i: &AItem) -> bool {
-        let leaves = || self.assistant_brief_of(i, None, self.wall_ms()).rec;
+        let leaves = || {
+            once::of_item("rec", i, 0, || {
+                self.assistant_brief_of(i, None, self.wall_ms()).rec
+            })
+        };
         let back = self.assistant.returned.contains_key(&i.id) || self.assistant.note_lost(i.id);
         !back && matches!(leaves(), Rec::Leave(_))
     }

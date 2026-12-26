@@ -1689,6 +1689,7 @@ impl Hit {
 }
 
 fn model(app: &App, area: Rect, now: Instant, now_ms: u64) -> (Model, Hit) {
+    let _still = super::assistant::once::still();
     let width = area.width as usize;
     let peeking = app.selected_session().filter(|_| app.peek);
     let inner_w = peek_inner(area.width);
@@ -1910,6 +1911,7 @@ fn typed_at(frame: &mut Frame, at: Option<(usize, usize)>, area: Rect) {
 
 /// Draw the screen; returns where things went, for links, the mouse and page keys.
 pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
+    super::assistant::once::frame();
     let area = frame.area();
     let width = area.width as usize;
     // What `enter` does is said by what this very frame has in sight.

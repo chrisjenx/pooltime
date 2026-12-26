@@ -23,7 +23,7 @@ use super::reply::Reply;
 use super::rich::{Linker, Names};
 use super::sends::Words;
 use super::todo::as_written;
-use super::{brief, clock, item_peek, AItem, App, Field, Reads, State, SENT_KINDS};
+use super::{brief, clock, item_peek, once, AItem, App, Field, Reads, State, SENT_KINDS};
 use crate::fleet::ask;
 use crate::fleet::decision::named_on_the_way;
 use crate::fleet::dialog::{as_text, DialogAnswer};
@@ -52,6 +52,17 @@ pub(super) const GUESS_STANDS: bool = false;
 /// one place that decides it.
 fn stands(q: &DialogQuestion) -> bool {
     !q.lasting && (GUESS_STANDS || !is_guess(q))
+}
+
+/// [`named_on_the_way`].
+fn once_on_the_way(q: &DialogQuestion) -> bool {
+    let options = q.options.iter();
+    let options = options.flat_map(|o| [o.label.as_str(), o.description.as_deref().unwrap_or("")]);
+    let of: Vec<&str> = [q.header.as_str(), q.question.as_str()]
+        .into_iter()
+        .chain(options)
+        .collect();
+    once::once("on the way", &of, || named_on_the_way(q))
 }
 
 /// Whether the pick of `q` rests on nothing of the owner's. Asking the session is no guess.
@@ -791,6 +802,12 @@ impl App {
 
     /// The dialog of `i` as it stands; `None` for a decision that has none.
     pub(super) fn dialog_fill(&self, i: &AItem) -> Option<Fill> {
+        let _still = once::still();
+        let reads_on = self.assistant.reads_on.get();
+        once::of_item("fill", i, reads_on, || self.dialog_stands(i))
+    }
+
+    fn dialog_stands(&self, i: &AItem) -> Option<Fill> {
         let questions = self.dialog_of(i);
         if questions.is_empty() {
             return None;
@@ -887,7 +904,7 @@ impl App {
             let kept = [OptionMeans::Ask, OptionMeans::Later].map(Some);
             let mut on = s.picked().into_iter();
             // Told on the way to the question, it is only mentioned; but a yes may be to it.
-            let told = named_on_the_way(&s.q) && !guess::bare_yes(u.reply);
+            let told = once_on_the_way(&s.q) && !guess::bare_yes(u.reply);
             s.q.lasting
                 && !told
                 && on.any(|n| !kept.contains(&s.q.options[n].means))
