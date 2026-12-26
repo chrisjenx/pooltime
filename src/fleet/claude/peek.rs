@@ -5,7 +5,7 @@
 //! The transcript is Claude Code's internal JSONL; like `state.json` it is read defensively and
 //! a shape this code doesn't know yields an empty peek, not an error.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,7 @@ use pooltime_plugin::{
 use serde_json::Value;
 
 use super::ClaudeCli;
+use crate::fleet::looks::from_home;
 use crate::fleet::server::assistant::stall::{asks_apart, owner_questions, prompts, reads_as};
 
 /// How much of the transcript's end is read.
@@ -457,6 +458,10 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
     let mut said: Vec<String> = Vec::new();
     let mut said_ats: Vec<Option<u64>> = Vec::new();
     let mut asks: Option<AskingMessage> = None;
+    // The folder it was in for that, for each open dialog and for its last text.
+    let mut asks_in: Option<String> = None;
+    let mut dialogs_in: HashMap<String, Option<String>> = HashMap::new();
+    let mut last_in: Option<String> = None;
     let mut last_text: Option<String> = None;
     let mut last_user_at: Option<u64> = None;
     let mut asked_at: Option<u64> = None;
@@ -505,6 +510,11 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
             continue;
         };
         let assistant = kind == Some("assistant");
+        let folder = || {
+            let cwd = row.get("cwd").and_then(Value::as_str)?;
+            let cwd = cwd.trim_end_matches('/');
+            (!cwd.is_empty()).then(|| from_home(cwd, cwd))
+        };
         for c in content {
             match c.get("type").and_then(Value::as_str) {
                 Some("text") if assistant => {
@@ -512,12 +522,14 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     if !t.is_empty() {
                         let t = cut(&redact(t), MAX_TEXT);
                         last_text = Some(t.clone());
+                        last_in = folder();
                         let at = written_at(&row);
                         if !owner_questions(std::slice::from_ref(&t)).is_empty() {
                             asks = Some(AskingMessage {
                                 text: t.clone(),
                                 at,
                             });
+                            asks_in = folder();
                         }
                         lead = at.map(|at| (at, t.clone()));
                         said.push(t);
@@ -531,6 +543,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
                     let lead = lead.take();
                     if name == "AskUserQuestion" {
                         let at = written_at(&row);
+                        dialogs_in.insert(id.clone(), folder());
                         pending.push(Dialog::opened(id.clone(), input, at, lead));
                     }
                     let (name, summary) = summarize(name, input);
@@ -577,6 +590,11 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         .rev()
         .find(|d| !answered.contains(&d.id));
     asked_in_dialog.extend(question.as_ref().and_then(|d| d.lead));
+    let folder = match (&question, &asks) {
+        (Some(d), _) => dialogs_in.remove(&d.id).flatten(),
+        (None, Some(_)) => asks_in,
+        (None, None) => last_in,
+    };
     let question = question.map(|d| OpenQuestion {
         tool_use_id: d.id,
         questions: d.questions,
@@ -605,6 +623,7 @@ pub fn parse_live(text: &str, max_tools: usize, mut keep: impl FnMut(&str) -> bo
         asked_at,
         answered_at,
         asked_in_dialog,
+        folder,
         ..Peek::default()
     }
 }
@@ -864,6 +883,34 @@ mod tests {
             row["toolUseResult"] = json!({"questions": [], "answers": a});
         }
         line(row)
+    }
+
+    /// The folder is that of what it asks, not where it went since.
+    #[test]
+    fn a_peek_says_which_folder_its_paths_are_from() {
+        let tree = "/Users/me/git/shop/.claude/worktrees/x";
+        let row = |cwd: &str, content: Value| {
+            let row = json!({"type": "assistant", "cwd": cwd, "message": {"content": content}});
+            row.to_string()
+        };
+        let says = |t: &str| json!([{"type": "text", "text": t}]);
+        let ask = json!([{"type": "tool_use", "id": "q1", "name": "AskUserQuestion",
+            "input": {"questions": [{"question": "Which one?", "options": []}]}}]);
+        let mut rows = vec![row("/Users/me/git/shop", says("Started."))];
+        let folder = |rows: &[String]| parse(&rows.join("\n"), 5).folder;
+        assert_eq!(folder(&rows).as_deref(), Some("~/git/shop"));
+        rows.push(row(
+            tree,
+            says("Which layout should I use in docs/launch.md?"),
+        ));
+        rows.push(row("/srv/other/", says("Looked there.")));
+        let there = Some("~/git/shop/.claude/worktrees/x");
+        assert_eq!(folder(&rows).as_deref(), there);
+        rows.push(row("/srv/web/", ask));
+        assert_eq!(folder(&rows).as_deref(), Some("/srv/web"));
+        // An older Claude Code doesn't say.
+        let none = json!({"type": "assistant", "message": {"content": says("Hi")}});
+        assert_eq!(folder(&[none.to_string()]), None);
     }
 
     #[test]

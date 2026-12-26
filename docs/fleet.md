@@ -3279,8 +3279,8 @@ stand above the answers, each with where it says so (a link):
 They come from the session's message and what it names. The agent reads up to 3 issues or pull requests, of
 the session's own repository and of others you can write to (with `gh`, kept in memory for 30 minutes for
 that profile, a failure for one; of the text and the last 5 comments only what people with write access to
-that repository wrote), and up to 3 `md` or `txt` documents of the session's repository (the section that is
-named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
+that repository wrote), and up to 3 `md` or `txt` documents of the session's repository, from the worktree it was in when it asked, else from
+its checkout (the section that is named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
 finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
 dropped, and so is one that is ticked off or struck out. A "Don't do this yet." beside it drops nothing: you read it right there. A "not" in what leads
 it in, in a heading over it or in the remark over its code is put before it. Markdown's marks go only where they stand in pairs around words:

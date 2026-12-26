@@ -194,6 +194,9 @@ pub struct AskedOf {
     /// How many more it has.
     #[serde(skip_serializing_if = "is_none")]
     pub more: usize,
+    /// The folder its paths are from ([`pooltime_plugin::Peek::folder`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// A list has only the short parts: the text, descriptions and previews are on the item's own
     /// route.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

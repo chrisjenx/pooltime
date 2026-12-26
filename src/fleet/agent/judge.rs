@@ -329,6 +329,10 @@ pub struct JudgeInput {
     pub transcript_path: Option<PathBuf>,
     /// The session's folder, which the run may read.
     pub cwd: Option<PathBuf>,
+    /// The folder it was in when it asked ([`Peek::folder`]), and where the documents it names are
+    /// looked for ([`named::folders`]).
+    pub folder: Option<PathBuf>,
+    pub trees: Vec<PathBuf>,
     /// The session's project memory folders in its own profile.
     pub memory_dirs: Vec<PathBuf>,
     /// How the owner settled past like stalls (the server's record of this profile).
@@ -362,6 +366,8 @@ impl Default for JudgeInput {
             asks: None,
             transcript_path: None,
             cwd: None,
+            folder: None,
+            trees: Vec::new(),
             memory_dirs: Vec::new(),
             examples: Vec::new(),
             earlier: None,
@@ -456,6 +462,7 @@ impl JudgeInput {
         let gh = self.gh.take();
         let (text, project) = (self.own_words(), self.project.clone());
         let (cwd, config_dir) = (self.cwd.clone(), config_dir.to_owned());
+        let trees = std::mem::take(&mut self.trees);
         let transcript = self.transcript_path.clone();
         // What it names is told even where reading that takes too long.
         let names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -471,6 +478,7 @@ impl JudgeInput {
             let from = named::From {
                 repo: crate::fleet::looks::repo_of(&project),
                 cwd: cwd.as_deref(),
+                trees: &trees,
                 gh: gh.as_deref(),
                 signin: signin.as_ref(),
                 known: &known,
@@ -1263,6 +1271,14 @@ pub async fn judge(
     // A session started in the home folder (or the root, or around the agent's or a profile's
     // folder) would open all of it to the run: its folder is then neither readable nor named.
     input.cwd = input.cwd.filter(|d| d.is_dir() && guard.readable(d));
+    if let Some(cwd) = &input.cwd {
+        let home = crate::config::home_dir();
+        let guarded = |d: &Path| crate::fleet::claude::shown::guarded(d, home.as_deref());
+        input.trees = named::folders(input.folder.as_deref(), cwd);
+        // The same rules as for its own folder, and none that macOS asks someone about.
+        let fine = |d: &PathBuf| !guarded(d) && d.is_dir() && guard.readable(d);
+        input.trees.retain(fine);
+    }
     let mut dirs: Vec<PathBuf> = input.cwd.iter().cloned().collect();
     // The session's project folder in the profile holds its transcript and its memory.
     dirs.extend(
@@ -1376,6 +1392,9 @@ pub async fn gather(
     let peek = cli.peek(session_id, 1).await?;
     let transcript_path = cli.transcript_file(session_id, None).await.ok();
     let cwd = (!session.cwd.is_empty()).then(|| PathBuf::from(&session.cwd));
+    let home = crate::config::home_dir();
+    let folder = peek.folder.as_deref();
+    let folder = folder.map(|f| super::files::expand_tilde(f, home.as_deref()));
     let mut memory_dirs = Vec::new();
     for folder in [session.cwd.as_str(), session.project_dir.as_str()] {
         for d in memory_dirs_for(cli, Path::new(folder)) {
@@ -1418,6 +1437,8 @@ pub async fn gather(
         asks,
         transcript_path,
         cwd,
+        folder,
+        trees: Vec::new(),
         memory_dirs,
         examples: Vec::new(),
         earlier: None,
@@ -2698,6 +2719,40 @@ mod tests {
         );
         let named = "### issue #163\n<<<session-text F00D\nSet it\n>>>session-text F00D";
         assert!(p.contains(named), "{p}");
+    }
+
+    /// What it wrote in its worktree is read there, where the run may read that at all.
+    #[tokio::test]
+    async fn steps_come_from_a_document_of_the_sessions_worktree() {
+        let fake = Fake::new(
+            r#"{"structured_output":{"stall":"question","verdict":"hold","ask_type":"physical",
+            "reason":"r","confidence":"high","decision_key":"k","job":true,"todo":[
+              {"quote":"set it to 30 days","from":"docs/launch.md"}]}}"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap().join("shop");
+        let tree = cwd.join(".claude/worktrees/x");
+        std::fs::create_dir_all(tree.join("docs")).unwrap();
+        std::fs::write(tree.join("docs/launch.md"), "Retention: set it to 30 days.").unwrap();
+        for barred in [false, true] {
+            let input = JudgeInput {
+                said: vec!["Can you do docs/launch.md?".into()],
+                cwd: Some(cwd.clone()),
+                folder: Some(tree.clone()),
+                gh: Some(named::gh().to_owned()),
+                ..JudgeInput::default()
+            };
+            let protected = barred.then(|| tree.clone());
+            let guard = Guard::new(None, dir.path().join("home"), protected);
+            // Its own folder holds a guarded one then, and is not read either.
+            let work = work_dir(&dir.path().join("state"));
+            let (cli, wait) = (fake.cli(), Duration::from_secs(30));
+            let v = judge(&cli, &work, input, None, wait, &guard);
+            let brief = v.await.unwrap().brief;
+            let steps: Vec<_> = brief.todo.iter().map(|s| s.text.as_str()).collect();
+            let all = ["Retention: set it to 30 days."];
+            assert_eq!(steps, if barred { &[][..] } else { &all });
+        }
     }
 
     /// The facts come through, and are said in the summary for a server that doesn't know them.
