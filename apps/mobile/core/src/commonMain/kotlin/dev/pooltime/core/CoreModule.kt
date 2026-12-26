@@ -46,6 +46,7 @@ val coreModule: Module = module {
     single { SettingsRepository(get()) }
     single { dev.pooltime.core.repo.ProfileFilterStore(get(), get<ConnectionRepository>().credentials) }
     single { dev.pooltime.core.repo.PaneWidthStore(get()) }
+    single { dev.pooltime.core.repo.UpdateNoticeStore(get()) }
     single { dev.pooltime.core.notify.WaitingNotifications(get<SessionsRepository>(), get<dev.pooltime.core.repo.SettingsRepository>(), get(), get()) }
     single { dev.pooltime.core.chat.ChatRepository(get(), get(), get(), get()) }
     // Drafts are written on the main thread: small rows, and one thread owns the pending map.

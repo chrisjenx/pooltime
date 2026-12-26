@@ -8,7 +8,9 @@ import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.ServerCapability
 import dev.pooltime.core.repo.Dismissals
 import dev.pooltime.core.repo.Link
+import dev.pooltime.core.proto.UpdateProblem
 import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.repo.UpdateNoticeStore
 import dev.pooltime.core.sessions.ProfileCount
 import dev.pooltime.core.sessions.ProfileFilter
 import dev.pooltime.core.sessions.cycleFilter
@@ -79,6 +81,8 @@ data class SessionsUi(
     val modelPills: Map<String, String> = emptyMap(),
     /** The server keeps automated tags, so rows offer to set them. */
     val canAutomate: Boolean = false,
+    /** An update that failed, until dismissed on this device. */
+    val updateProblem: UpdateProblem? = null,
 )
 
 private val AUTOMATED_KEY = groupKey(Group.Automated)
@@ -93,7 +97,11 @@ private data class ListPrefs(
 /** What the user changes, applied at once even while the list is frozen: grouping, search, folds, profile. */
 private data class ListKey(val mode: ViewMode, val query: String, val collapsed: Set<String>, val filter: ProfileFilter)
 
-class SessionsViewModel(private val repo: SessionsRepository, private val profileFilter: ProfileFilterStore) : ViewModel() {
+class SessionsViewModel(
+    private val repo: SessionsRepository,
+    private val profileFilter: ProfileFilterStore,
+    private val updateNotice: UpdateNoticeStore,
+) : ViewModel() {
     private val prefs = MutableStateFlow(ListPrefs())
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
@@ -106,7 +114,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
     private var shown: List<Section> = emptyList()
     private var shownFor: ListKey? = null
 
-    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding, profileFilter.filter) { s, p, hold, chosen ->
+    val ui: StateFlow<SessionsUi> = combine(repo.state, prefs, holding, profileFilter.filter, updateNotice.dismissed) { s, p, hold, chosen, dismissed ->
         val all = s.snapshot
         val profiles = all?.let(::profileCounts).orEmpty()
         val filter = effectiveFilter(chosen, profiles)
@@ -141,6 +149,7 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             offline = offlineMarks(snap),
             modelPills = snap?.let { sn -> secs.flatMap { it.sessions }.mapNotNull { s -> modelPill(s, sn)?.let { s.sessionId to it } }.toMap() }.orEmpty(),
             canAutomate = ServerCapability.AUTOMATED in all?.serverCapabilities.orEmpty(),
+            updateProblem = all?.updateProblem?.takeIf { UpdateNoticeStore.id(it) != dismissed },
         )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, SessionsUi())
 
@@ -187,6 +196,8 @@ class SessionsViewModel(private val repo: SessionsRepository, private val profil
             }
         }
     }
+
+    fun dismissUpdate(p: UpdateProblem) = updateNotice.dismiss(p)
 
     fun setMode(m: ViewMode) = prefs.update { it.copy(mode = m) }
     fun setQuery(q: String) = prefs.update { it.copy(query = q) }

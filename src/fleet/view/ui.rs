@@ -557,7 +557,18 @@ fn list_view(app: &App, width: usize, now: Instant, now_ms: u64) -> ListView {
     let mut view = ListView::default();
     let armed = app.armed(now);
     let focus = list_has_focus(app);
-    for m in app.snap.machines.iter().filter(|m| !m.online) {
+    let problem = app.snap.update_problem.as_ref();
+    if let Some(p) = problem {
+        let text = super::model::update_banner(p, app.local_machine(), width.saturating_sub(2));
+        view.push(
+            Line::styled(format!("  {text}"), Style::new().fg(AMBER)),
+            None,
+        );
+    }
+    // The line above says that it is offline.
+    let said = |name: &str| problem.is_some_and(|p| p.offline && p.machine == name);
+    let offline = |m: &&crate::fleet::proto::MachineInfo| !m.online && !said(&m.name);
+    for m in app.snap.machines.iter().filter(offline) {
         let (text, look) = super::model::offline_banner(&m.name, app.local_machine());
         let style = if look { Style::new().fg(AMBER) } else { grey() };
         view.push(Line::styled(format!("  {text}"), style), None);

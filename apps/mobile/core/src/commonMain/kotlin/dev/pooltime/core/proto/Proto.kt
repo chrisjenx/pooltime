@@ -532,6 +532,19 @@ data class Snapshot(
     @SerialName("owner_active") val ownerActive: Boolean = false,
     /** Where a session that names no machine starts: `remote`, `local` or `any`; null from older servers (any machine). */
     @SerialName("start_on") val startOn: String? = null,
+    /** The update that failed, while it holds the other machines back; null from older servers. */
+    @SerialName("update_problem") val updateProblem: UpdateProblem? = null,
+)
+
+/** An update that failed on a machine (`proto::UpdateProblem`), in the server's words. */
+@Serializable
+data class UpdateProblem(
+    val machine: String = "",
+    val version: String = "",
+    /** It went away in its update and has not been back. */
+    val offline: Boolean = false,
+    val title: String = "",
+    val body: String = "",
 )
 
 /** Capability names a server lists in [Snapshot.serverCapabilities] (`proto::server_capability`). */

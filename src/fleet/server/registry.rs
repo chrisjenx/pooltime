@@ -858,6 +858,7 @@ impl Registry {
             owner_active: false,
             ssh_sessions: self.ssh_sessions.values().cloned().collect(),
             start_on: Some(self.start_on),
+            update_problem: None,
         }
     }
 

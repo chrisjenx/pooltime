@@ -5,6 +5,7 @@ import dev.pooltime.core.proto.Capability
 import dev.pooltime.core.proto.ProfileInfo
 import dev.pooltime.core.proto.Repo
 import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.repo.UpdateNoticeStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import dev.pooltime.core.proto.ActivityKind
 import dev.pooltime.core.proto.FleetJson
@@ -135,6 +136,7 @@ object FakeFleet {
         single { prefs }
         single { SettingsRepository(prefs) }
         single { PaneWidthStore(prefs) }
+        single { UpdateNoticeStore(prefs) }
         single { ProfileFilterStore(prefs, MutableStateFlow(null)) }
         single {
             val cache = MemoryFileCache().apply { write("snapshot.json", FleetJson.encodeToString(Snapshot.serializer(), snapshot)) }

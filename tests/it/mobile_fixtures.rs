@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use pooltime::fleet::proto::{
     capability, model_change, Activity, ActivityKind, CommandInfo, CommandResult, FlagSource,
     FleetSession, Load, MachineInfo, MachineRole, ModelInfo, NeedsYou, PendingModel, Placement,
-    PrBadge, PrInfo, ProfileInfo, Repo, Resources, SessionInfo, SessionState, SessionStatus,
-    Snapshot, WorktreeInfo,
+    PrBadge, PrInfo, ProfileInfo, Repo, Resources, RolloutStatus, SessionInfo, SessionState,
+    SessionStatus, Snapshot, UpdateProblem, WorktreeInfo,
 };
 use pooltime::fleet::server::auth::{JoinCode, Role};
 use serde::Serialize;
@@ -460,6 +460,16 @@ fn snapshot() -> Snapshot {
         ssh_sessions: vec![],
         // As an older server sends it.
         start_on: None,
+        update_problem: UpdateProblem::of(
+            &RolloutStatus {
+                target: "1.71.0".into(),
+                stopped: Some("mini-1".into()),
+                why: Some("1.71.0 did not work here: it exited; still on 1.70.0".into()),
+                ..RolloutStatus::default()
+            },
+            &[],
+            vec!["mini-2".into()],
+        ),
     }
 }
 

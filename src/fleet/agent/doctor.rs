@@ -73,6 +73,12 @@ pub struct Report {
 }
 
 impl Report {
+    /// What two checks say in the same words, once.
+    pub fn once(&mut self) {
+        let mut said = std::collections::HashSet::new();
+        self.lines.retain(|c| said.insert(c.text.clone()));
+    }
+
     /// Any `✗`.
     pub fn failed(&self) -> bool {
         self.lines.iter().any(|c| c.mark == Mark::Fail)
@@ -276,6 +282,23 @@ async fn whoami(cfg: &AgentConfig) -> Result<Whoami, Check> {
     ))
 }
 
+/// This machine's update to `version` failed: said the same whether the server or the launcher
+/// tells of it, and then only once ([`Report::once`]).
+fn check_failed_update(version: &str, current: &str, why: &str) -> Check {
+    let why = crate::fleet::proto::update_cause(version, why);
+    Check::warn(format!(
+        "update to {version} failed here, still on {current}: {why}; run pooltime fleet update to \
+         try again"
+    ))
+}
+
+/// The version and why, when what the server says this machine waits for is its own failure.
+fn own_failure(waits: Option<&str>) -> Option<(&str, &str)> {
+    waits?
+        .strip_prefix(crate::fleet::server::rollout::OWN_FAILURE)?
+        .split_once(" failed: ")
+}
+
 /// This machine's pooltime against the fleet's version: auto-update on or off, behind or not,
 /// why it can't update, and the last attempt.
 pub fn check_pooltime_update(
@@ -285,7 +308,6 @@ pub fn check_pooltime_update(
     last: Option<MachineUpdate>,
 ) -> Check {
     use super::update::{plan, target_of, Plan, Target};
-    use crate::fleet::server::rollout::OWN_FAILURE;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("own version");
     let last_words = last
         .as_ref()
@@ -340,10 +362,10 @@ pub fn check_pooltime_update(
     };
     match plan(method.unwrap_or(&unknown), &current, &target, pinned) {
         // This machine's own update is what failed.
-        Plan::Current if waits.is_some_and(|w| w.starts_with(OWN_FAILURE)) => Check::warn(format!(
-            "pooltime {current}: {}; pooltime fleet update tries it again{last_words}",
-            waits.unwrap_or_default()
-        )),
+        Plan::Current if own_failure(waits).is_some() => {
+            let (version, why) = own_failure(waits).unwrap_or_default();
+            check_failed_update(version, &current.to_string(), why)
+        }
         Plan::Current => Check::ok(format!(
             "pooltime {current} ({fleet_words}); auto-update on{last_words}"
         )),
@@ -668,11 +690,12 @@ fn check_launcher(
         ),
         (None, None) => format!("launcher: {} runs", slots.current),
     })];
-    lines.extend(slots.refused.iter().map(|(v, why)| {
-        Check::warn(format!(
-            "{v} did not work here: {why}; `pooltime fleet update` tries it again"
-        ))
-    }));
+    lines.extend(
+        slots
+            .refused
+            .iter()
+            .map(|(v, why)| check_failed_update(v, &slots.current, why)),
+    );
     lines
 }
 
@@ -837,7 +860,9 @@ mod tests {
         slots.refused.insert("1.71.0".into(), "it exited".into());
         let two = check_launcher(true, false, &slots, None);
         assert_eq!(two[1].mark, Mark::Warn);
-        assert!(two[1].text.contains("1.71.0 did not work"), "{}", two[1]);
+        // As the server's side of it says it, so that it shows once.
+        let why = "1.71.0 did not work here: it exited; still on 1.70.0";
+        assert_eq!(two[1], check_failed_update("1.71.0", "1.70.0", why));
         let root = check_launcher(false, true, &Slots::default(), None);
         assert!(root[0].text.ends_with("install --headless"), "{}", root[0]);
         let failed = adopt::Failed {
@@ -1141,7 +1166,8 @@ mod tests {
         };
         let c = check_pooltime_update(true, Some(&script), Some(&failed), None);
         assert_eq!(c.mark, Mark::Warn);
-        assert!(c.text.contains("failed: no; pooltime fleet update"), "{c}");
+        let says = format!("update to 9.9.9 failed here, still on {own}: no; run pooltime fleet");
+        assert!(c.text.starts_with(&says), "{c}");
         let c = check_pooltime_update(false, Some(&script), Some(&fleet(&own)), None);
         assert_eq!(c.mark, Mark::Warn);
         assert!(c.text.contains("auto-update off"), "{c}");

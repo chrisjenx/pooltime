@@ -700,5 +700,16 @@
       "degraded": false,
       "offline_since": 1796071976760
     }
-  ]
+  ],
+  "update_problem": {
+    "machine": "mini-1",
+    "version": "1.71.0",
+    "offline": false,
+    "waiting": [
+      "mini-2"
+    ],
+    "reason": "it exited",
+    "title": "mini-1: update to 1.71.0 failed",
+    "body": "1 other machine waits. Run pooltime fleet update to try again, or the next release tries by itself."
+  }
 }

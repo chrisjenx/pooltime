@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::fleet::proto::valid_github_project;
 use crate::fleet::proto::{
     ActivityKind, CommandInfo, FleetSession, MachineInfo, MachineLocation, MoveStep, Moving,
-    PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot,
+    PrInfo, SessionInfo, SessionState, SessionStatus, Snapshot, UpdateProblem,
 };
 use crate::fleet::server::push::watch::flag_blocks;
 
@@ -138,6 +138,53 @@ pub fn offline_banner(machine: &str, local: Option<&str>) -> (String, bool) {
     } else {
         (format!("{machine} offline"), false)
     }
+}
+
+/// What the list says above its rows about an update that failed, in `width` columns: what can go
+/// goes before the command does.
+pub fn update_banner(p: &UpdateProblem, local: Option<&str>, width: usize) -> String {
+    let len = |s: &str| s.chars().count();
+    if p.offline && local == Some(p.machine.as_str()) {
+        let end = format!(
+            "not connected since its update to {} · run pooltime agent doctor",
+            p.version
+        );
+        let long = format!("this machine's agent is {end}");
+        return if len(&long) <= width {
+            long
+        } else {
+            format!("agent {end}")
+        };
+    }
+    let line = |name: &str, still: bool, waits: bool, again: bool| {
+        let mut s = format!("{name}: {}", p.what());
+        if let Some(on) = p.still().filter(|_| still) {
+            s.push_str(&format!(", {on}"));
+        }
+        if let Some(w) = p.waits().filter(|_| waits) {
+            s.push_str(&format!(" · {w}"));
+        }
+        s.push_str(&format!(" · {}", p.todo()));
+        if again && !p.offline {
+            s.push_str(" to try again");
+        }
+        s
+    };
+    let shorter = [
+        (true, true, true),
+        (true, true, false),
+        (true, false, false),
+        (false, false, false),
+    ];
+    for (still, waits, again) in shorter {
+        let s = line(&p.machine, still, waits, again);
+        if len(&s) <= width {
+            return s;
+        }
+    }
+    let rest = len(&line("", false, false, false));
+    let name = truncate(&p.machine, width.saturating_sub(rest).max(1));
+    line(&name, false, false, false)
 }
 
 /// That `machine`, which `snap` has offline, is; of the view's own (`local`), that its agent is

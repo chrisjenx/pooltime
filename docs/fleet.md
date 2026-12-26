@@ -4439,8 +4439,15 @@ a bad release reaches one machine and not all of them. The server decides whose 
   its turn comes counts as failed.
 - The next one goes once the last has been online on the new version for a minute.
 - **The first failure stops it**: an update that fails, isn't done within an hour, or leaves the
-  machine offline for 10 minutes (it stays stopped when the machine comes back). The others stay on the version they run. It goes on with the next
-  release, or when you run `pooltime fleet update` again.
+  machine offline for 10 minutes. The others stay on the version they run. It goes on with the next
+  release, when you run `pooltime fleet update` again, or when the machine that failed has been online
+  on the new version for a minute after all (it was slow to come back, or you put it right).
+- **You are told what failed and what to do**, in the same words everywhere: `mini-2: update to 1.71.0
+  failed, still on 1.70.0` (try again with `pooltime fleet update`), or `mini-2: offline since its update
+  to 1.71.0` (look at that machine). The top of `pooltime view`'s list says it, its machines page says why
+  and which machines wait, the phone app shows it above the sessions until you dismiss it, and
+  `pooltime fleet update` and `pooltime agent doctor` say it too. With [push](push.md) on, your phone gets
+  one alert for each machine and version, held while you are at a view.
 
 A waiting machine's agent is told the version it already runs, so agents from before this wait too;
 `pooltime agent doctor` there says what it waits for. The state is in `rollout.json` in the server's
@@ -4572,8 +4579,8 @@ A report answer the agent can't read changes nothing: it keeps the last target.
   pooltime and Claude Code versions and its update state (`current`, `behind`, `deferred`,
   `failed`, `blocked`), from the server's `machine-versions.json`, so it works with the server
   stopped.
-- `pooltime view`'s machines page: each machine's versions, and an amber note when its update is
-  behind, waiting, failed or blocked.
+- `pooltime view`'s machines page: each machine's versions, an amber note when its update is
+  behind, waiting, failed or blocked, and which machines wait for one whose update failed.
 
 ### The server and its pool: `pooltime server self-update`
 

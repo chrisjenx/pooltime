@@ -280,7 +280,7 @@ pub struct Notice {
     /// With names, what happened ("Needs your input"); else the generic sentence.
     pub body: String,
     /// `data.event`: `needs_input`, `reminder`, `finished`, `held`, `news`, `moved`, `move_stuck`,
-    /// `move_failed`, `test` or `clear`.
+    /// `move_failed`, `update_failed`, `test` or `clear`.
     pub event: String,
     pub category: Category,
     pub session: Option<String>,
@@ -1781,7 +1781,47 @@ pub async fn moved(state: &FleetState, rec: &super::moves::MoveRecord) {
     );
 }
 
-/// A move push to every device that wants it: through the sender's backoff, not its limits.
+/// Tell the owner's phones of an update that failed, unless they are at a view (`None`: later).
+/// Whether it reached any.
+pub async fn update_failed(
+    state: &FleetState,
+    p: &crate::fleet::proto::UpdateProblem,
+) -> Option<bool> {
+    let sender = state.push.sender.as_ref()?;
+    let mut sender = sender.lock().await;
+    if state.owner_active() {
+        return None;
+    }
+    let notice = Notice {
+        title: p.title.clone(),
+        body: p.body.clone(),
+        event: "update_failed".into(),
+        category: Category::System,
+        session: None,
+        silent: false,
+        name: None,
+        profile: None,
+        clear: false,
+    };
+    let Sender {
+        limiter,
+        dispatcher,
+        ..
+    } = &mut *sender;
+    let tally = send_move(&state.auth, &notice, limiter, dispatcher).await;
+    if tally != Tally::default() {
+        tracing::info!(
+            sent = tally.sent,
+            dropped = tally.dropped,
+            failed = tally.failed,
+            skipped = tally.skipped,
+            "fleet push: failed update"
+        );
+    }
+    Some(tally.sent > 0)
+}
+
+/// A move or update push to every device that wants it: through the sender's backoff, not its limits.
 async fn send_move(
     auth: &FleetAuth,
     notice: &Notice,
@@ -2301,6 +2341,7 @@ mod tests {
             owner_active: false,
             ssh_sessions: Vec::new(),
             start_on: None,
+            update_problem: None,
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,
@@ -2727,6 +2768,7 @@ mod tests {
             owner_active: false,
             ssh_sessions: Vec::new(),
             start_on: None,
+            update_problem: None,
             machines: vec![],
             server_capabilities: vec![],
             assistant: None,
@@ -3407,6 +3449,62 @@ mod tests {
             fake.events(),
             [("needs_input".to_string(), "waits".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_update_is_told_once_and_not_while_at_a_view() {
+        use crate::fleet::proto::{MachineReport, MachineUpdate, UpdateState};
+        let fake = fake::fake_fcm().await;
+        let d = tempfile::tempdir().unwrap();
+        let mut state = quiet_fleet(d.path(), &fake);
+        let only = Arc::get_mut(&mut state).unwrap();
+        only.settings.first_turn_after = Duration::ZERO;
+        let says = |name: &str, attempt: u64, now: UpdateState| {
+            let r = MachineReport {
+                machine: name.into(),
+                pooltime_version: Some("1.20.0".into()),
+                update: Some(MachineUpdate {
+                    auto_update: true,
+                    state: now,
+                    attempt_ms: Some(attempt),
+                    detail: Some("/private/path is missing".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            state.registry().report(name, r, Instant::now());
+        };
+        says("mini-1", 1, UpdateState::Behind);
+        says("mini-2", 1, UpdateState::Behind);
+        let mut changed = state.changed.subscribe();
+        typing(&state);
+        state.start_push();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(state.rollout_status().turn.as_deref(), Some("mini-1"));
+        changed.borrow_and_update();
+        says("mini-1", 2, UpdateState::Failed);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(changed.has_changed().unwrap(), "views are told");
+        let json: Value = serde_json::from_str(&state.snapshot_json()).unwrap();
+        assert_eq!(json["update_problem"]["machine"], "mini-1");
+        assert_eq!(json["update_problem"]["waiting"], json!(["mini-2"]));
+        assert!(fake.messages().is_empty(), "held: {:?}", fake.events());
+        fake.wait_for(1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let sent = fake.messages();
+        assert_eq!(sent.len(), 1, "{:?}", fake.events());
+        let text = sent[0].to_string();
+        let v = env!("CARGO_PKG_VERSION");
+        assert!(
+            text.contains(&format!("mini-1: update to {v} failed")),
+            "{text}"
+        );
+        assert!(
+            text.contains("Still on 1.20.0. 1 other machine waits."),
+            "{text}"
+        );
+        assert!(text.contains("update_failed"), "{text}");
+        assert!(!text.contains("/private/path"), "{text}");
     }
 
     #[tokio::test]

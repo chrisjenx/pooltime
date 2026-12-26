@@ -465,6 +465,13 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
                 _ => "the fleet is up to date".to_owned(),
             };
             println!("{end}");
+            let next = st
+                .rollout
+                .as_ref()
+                .and_then(crate::cli::fleet_update::what_next);
+            if let Some(next) = next.filter(|_| machine_failed) {
+                println!("{next}");
+            }
             return Ok(i32::from(failed));
         }
         if moved.elapsed() >= GIVE_UP {
