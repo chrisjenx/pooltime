@@ -282,6 +282,7 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>)
         give(&|r| r.open.why = false);
         give(&|r| r.open.about = false);
         give(&|r| r.open.here = false);
+        give(&|r| r.open.asks = false);
         asked(&mut give);
         give(&|r| r.open.said = 1);
         give(&|r| r.open.said = least);
@@ -299,6 +300,7 @@ fn rooms(narrow: bool, short: bool, given: bool, dialog: Option<(usize, usize)>)
         // The question and all of its options are worth more than what each says of itself.
         give(&|r| r.open.about = false);
         give(&|r| r.open.here = false);
+        give(&|r| r.open.asks = false);
         asked(&mut give);
         return out;
     }

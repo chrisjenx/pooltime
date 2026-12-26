@@ -46,6 +46,8 @@ pub(super) struct Fit {
     pub about: bool,
     /// Then that one's, too.
     pub here: bool,
+    /// Before all of the answers go: what each question asks.
+    pub asks: bool,
     /// How many rows of a question, from its end, and of what follows it.
     pub ask: usize,
     pub after: usize,
@@ -62,6 +64,7 @@ impl Fit {
         told: true,
         about: true,
         here: true,
+        asks: true,
         ask: usize::MAX,
         after: usize::MAX,
     };
@@ -100,6 +103,7 @@ impl Fit {
         told: false,
         about: true,
         here: true,
+        asks: false,
         ask: usize::MAX,
         after: usize::MAX,
     };

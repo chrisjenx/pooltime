@@ -18,7 +18,7 @@ pub fn draw(a: &App, size: (u16, u16)) -> String {
 }
 
 /// The frame of the moment `t`.
-fn draw_at(a: &App, (w, h): (u16, u16), t: Instant) -> String {
+pub fn draw_at(a: &App, (w, h): (u16, u16), t: Instant) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     let drawn = term.draw(|f| drop(render(f, a, t, NOW))).unwrap();
     let rows = drawn.buffer.content.chunks(usize::from(w));

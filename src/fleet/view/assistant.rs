@@ -82,6 +82,15 @@ const OWN_MOVE_FOR: Duration = Duration::from_millis(600);
 /// A key ignored on the page is ignored this much longer: more than the time between a held
 /// key's repeats (30 to 90 ms), less than between two presses.
 const REPEAT_GAP: Duration = Duration::from_millis(150);
+
+/// What a letter is where it is no command, and at which item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Letters {
+    Text(i64),
+    /// To the y/n.
+    Answer(i64),
+}
+
 /// How long the cursor rests on a decision of the page before its session is read: walking down
 /// the list doesn't ask every machine.
 const REST: Duration = Duration::from_millis(250);
@@ -924,6 +933,12 @@ pub struct State {
     /// `enter` just went on to the next question, or started new work: another is dropped until
     /// then, and says this.
     enter_after: Option<(Instant, &'static str)>,
+    /// What letters were after the last key, or in the last frame.
+    letters: std::cell::Cell<Option<Letters>>,
+    /// They stopped being that by themselves: until when a letter does nothing.
+    hush: std::cell::Cell<Option<Instant>>,
+    /// The y/n was answered: until when `y` and `n` do nothing.
+    spent: Option<Instant>,
     /// What the owner last saw of each decision's dialog ([`dialog::Saw`]).
     shown: HashMap<i64, dialog::Saw>,
     /// Until when an `enter` is the second press of one that took a completion.
@@ -956,6 +971,8 @@ pub struct State {
     whole: HashMap<i64, (String, Box<AskedOf>)>,
     /// The answers the last frame showed ([`gate::Frame`]).
     frame: std::cell::RefCell<Option<gate::Frame>>,
+    /// `enter` reads on first: not all that it would send is in sight.
+    reads_on: std::cell::Cell<bool>,
     /// What of the questions of the decision under the cursor was on screen, by their number.
     read: std::cell::RefCell<HashMap<(i64, usize), gate::Read>>,
     /// The paths that were new when the owner looked at a changed decision again, by item.
@@ -2195,17 +2212,10 @@ impl App {
         }
     }
 
-    /// A page of the card: the rows its marks, and what stays in sight over the rest, leave. A
-    /// longer step would pass lines that never showed.
-    pub(super) fn card_page(&self, on: bool) -> isize {
-        let card = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
-        let stay = card.head.into_iter().chain(card.pinned.last().copied());
-        let stay: usize = stay.map(|(from, end)| end - from).sum();
-        let rows = (self.page + 1).saturating_sub(2 + stay).max(1);
-        let at = self.assistant.card_at(&card, self.page + 1);
-        match on {
-            true => card.page_on(at, at + rows) as isize,
-            false => rows as isize,
+    /// A page of the card, up or `down`.
+    fn card_page(&mut self, down: bool) {
+        if let Some(to) = self.card_on(down) {
+            self.card_to(to);
         }
     }
 
@@ -2727,6 +2737,65 @@ impl App {
     /// Keys in the Assistant mode. Bare letters are commands here (there is no new-session
     /// prompt); the input line only takes text while an answer or a "wrong" note is written.
     pub(super) fn assistant_key(&mut self, key: KeyEvent, now: Instant) -> Action {
+        self.keys_were_for(now);
+        let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+        let letter = match key.code {
+            KeyCode::Char(c) if plain => Some(c),
+            _ => None,
+        };
+        let asked = self.assistant.confirming();
+        if let Some(c) = letter.filter(|_| !asked) {
+            // Each one ignored puts the end off, so a key that is held never gets through.
+            let on = |t: Instant| (now < t).then(|| t.max(now + REPEAT_GAP));
+            if let Some(until) = self.assistant.hush.get().and_then(on) {
+                self.assistant.hush.set(Some(until));
+                self.set_status("that question closed: press again", false, now);
+                return Action::None;
+            }
+            self.assistant.spent = self.assistant.spent.and_then(on);
+            if self.assistant.spent.is_some() && matches!(c, 'y' | 'Y' | 'n' | 'N') {
+                return Action::None;
+            }
+        }
+        self.assistant.hush.set(None);
+        self.assistant.spent = None;
+        let did = self.assistant_key_does(key, now);
+        if asked && !self.assistant.confirming() {
+            self.assistant.spent = Some(now + DISPLACED_FOR);
+        }
+        did
+    }
+
+    /// The owner did something: what a letter is now is their own doing.
+    pub(super) fn assistant_letters(&self) {
+        self.assistant.letters.set(self.letters());
+    }
+
+    /// What a letter is now, where that is no command.
+    fn letters(&self) -> Option<Letters> {
+        let st = &self.assistant;
+        if let Some(c) = &st.confirm {
+            return Some(Letters::Answer(c.id));
+        }
+        match st.field {
+            Some(Field::Dialog(id) | Field::Say(id)) => Some(Letters::Text(id)),
+            Some(_) => None,
+            None => st.here().filter(|_| self.in_field()).map(Letters::Text),
+        }
+    }
+
+    /// Something closed by itself while letters were for it: the next one is no command on what is
+    /// there now.
+    fn keys_were_for(&self, now: Instant) {
+        let st = &self.assistant;
+        let is = self.letters();
+        let was = st.letters.replace(is);
+        if was.is_some() && was != is {
+            st.hush.set(Some(now + DISPLACED_FOR));
+        }
+    }
+
+    fn assistant_key_does(&mut self, key: KeyEvent, now: Instant) -> Action {
         // What the last setting or start did shows until the next key.
         self.assistant.said = None;
         self.reply_fit(now);
@@ -2907,9 +2976,16 @@ impl App {
     /// ctrl+c in the mode: cancel the y/n, else clear a note, else the words at the marked
     /// question or all that is given here. False when there is none of that.
     pub(super) fn assistant_interrupt(&mut self, now: Instant) -> bool {
+        let did = self.assistant_interrupts(now);
+        self.assistant_letters();
+        did
+    }
+
+    fn assistant_interrupts(&mut self, now: Instant) -> bool {
         self.reply_fit(now);
         let st = &mut self.assistant;
         if st.confirm.take().is_some() {
+            st.spent = Some(now + DISPLACED_FOR);
             self.set_status(NOTHING_SENT, false, now);
             return true;
         }
@@ -2984,8 +3060,8 @@ impl App {
                     return self.open_session(&i.session_id, now);
                 }
             }
-            KeyCode::PageUp => self.card_scroll(-self.card_page(false)),
-            KeyCode::PageDown => self.card_scroll(self.card_page(true)),
+            KeyCode::PageUp => self.card_page(false),
+            KeyCode::PageDown => self.card_page(true),
             KeyCode::Up if key.modifiers.is_empty() => self.card_scroll(-1),
             KeyCode::Down if key.modifiers.is_empty() => self.card_scroll(1),
             KeyCode::Tab => return self.page_agree(now),
@@ -3919,6 +3995,7 @@ impl App {
         out.keep = block.keep.map(|(from, end)| (from + at, end + at));
         out.head = block.head.map(|(from, end)| (from + at, end + at));
         out.asked = block.asked.map(|(from, end)| (from + at, end + at));
+        (out.reads, out.head_ends) = (block.reads, block.head_ends);
         let pinned = std::mem::take(&mut block.pinned).into_iter();
         out.pinned = pinned.map(|(from, end)| (from + at, end + at)).collect();
         let must = std::mem::take(&mut block.must).into_iter();

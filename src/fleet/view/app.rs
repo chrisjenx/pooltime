@@ -1684,6 +1684,9 @@ impl App {
     /// folds its group).
     pub fn handle_mouse(&mut self, kind: MouseEventKind, at: Pointer, now: Instant) -> Action {
         let action = self.mouse(kind, at, now);
+        if kind != MouseEventKind::Moved {
+            self.assistant_letters();
+        }
         self.opened_other(&action);
         action
     }
@@ -1749,6 +1752,7 @@ impl App {
         #[cfg(test)]
         self.draw_before(key, now);
         let action = self.key(key, now);
+        self.assistant_letters();
         self.opened_other(&action);
         #[cfg(test)]
         self.served();

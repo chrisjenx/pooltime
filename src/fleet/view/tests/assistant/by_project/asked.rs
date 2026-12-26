@@ -667,3 +667,51 @@ fn marks_hide_no_question() {
         }
     }
 }
+
+/// A line of the message that begins with an option's label is left out only when it says no more
+/// than the option does.
+#[test]
+fn a_condition_that_begins_with_an_option_is_said() {
+    let with = |line: &str, desc: &str| {
+        let mut v = samples("needs_you", &[8]).remove(0);
+        let ask = "What shall I do with the old table?";
+        v.as_object_mut().unwrap().remove("unread");
+        v["question"] = json!(ask);
+        v["asked"] = json!({"at": NOW - 60_000, "quote": ask, "text":
+            format!("The new table is filled.\n\n{line}\n\n{ask}\n\n- Drop it\n- Keep it")});
+        v["brief"]["dialog"] = json!([{"question": ask, "header": "Table", "multi_select": false,
+            "whose": "its_list", "options": [{"label": "Drop it", "description": desc},
+                {"label": "Keep it", "description": ""}]}]);
+        v
+    };
+    for size in [WIDE, SMALL] {
+        for line in [
+            "Drop it only if nobody reads it any more.",
+            "- Drop it, but only after Friday's backup",
+            "**Drop it** would also empty the live one.",
+            "1. Drop it: and tell the others",
+        ] {
+            let s = screen(&at(with(line, ""), size), size.0, size.1);
+            let said = line
+                .trim_start_matches(['-', '1', '.', ' '])
+                .replace("**", "");
+            assert!(s.contains(&said), "{line}: {s}");
+            // An option that says something else doesn't say it either.
+            let s = screen(&at(with(line, "The table goes."), size), size.0, size.1);
+            assert!(s.contains(&said), "{line}: {s}");
+        }
+        for (line, desc) in [
+            ("- Drop it", ""),
+            ("Drop it.", ""),
+            ("- **Drop it**: nobody reads it", "nobody reads it"),
+            (
+                "- Drop it - Nobody reads it.",
+                "Nobody reads it, as far as I see",
+            ),
+        ] {
+            let s = screen(&at(with(line, desc), size), size.0, size.1);
+            let times = s.matches("Drop it").count();
+            assert_eq!(times, 1, "{line}: {s}");
+        }
+    }
+}

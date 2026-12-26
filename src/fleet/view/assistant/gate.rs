@@ -2,6 +2,7 @@
 //! showed. Drawing notes what `enter` or `y` would send then ([`App::assistant_drew`]); whatever
 //! came since, a key, a refresh or an answer that came back, makes it another.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use ratatui::text::Line;
@@ -10,11 +11,14 @@ use super::block::Fit;
 use super::dialog::{Fill, Saw, Tab};
 use super::page::{page_frame, page_width};
 use super::reply::Given;
+use super::rich::{rows_noted, CardLines, Row};
 use super::{AItem, App};
 use crate::fleet::dialog::DialogAnswer;
 
 /// Said when nothing more of it can come in sight.
 const TOO_SMALL: &str = "the window is too small to show it all: not sent";
+
+const LOOK: &str = "not all of it was on screen: look again";
 
 /// How much of the owner's words a row of one line surely has.
 const ROW_HAS: usize = 8;
@@ -41,62 +45,91 @@ pub(super) struct Frame {
     told: bool,
     /// All of it was in sight.
     whole: bool,
-    /// The question that was not all on screen yet.
-    unread: Option<usize>,
+    /// What was not all on screen yet: a question, or the answers together.
+    unread: Option<Tab>,
 }
 
-/// What of a question was on screen: it goes once all of it was, however long it is.
-#[derive(Debug, Default)]
+/// What of a question was on screen, by the places of its rows: it goes once all of it was, however long it
+/// is.
+#[derive(Clone, Debug, Default)]
 pub(super) struct Read {
     text: String,
-    lines: Vec<String>,
-    had: std::collections::BTreeSet<usize>,
+    /// How its rows were cut: on the card or the page, at which width, and how many there are.
+    cut: (bool, usize, usize),
+    had: BTreeSet<usize>,
     whole: bool,
 }
 
+/// The place of the answers together beside those of the questions.
+const ANSWERS: usize = usize::MAX;
+
 impl Read {
-    /// `rows` are on screen, and `lines` are those of the question.
-    fn see(&mut self, text: String, lines: &[Line], rows: &[String]) {
-        let drawn: Vec<String> = lines.iter().map(|l| packed(&l.to_string())).collect();
+    /// `rows` are on screen.
+    fn see(&mut self, text: String, cut: (bool, usize, usize), rows: impl Iterator<Item = usize>) {
         if self.text != text {
             *self = Read {
                 text,
                 ..Read::default()
             };
         }
-        if self.lines != drawn {
-            (self.lines, self.had) = (drawn, Default::default());
+        if self.cut != cut {
+            (self.cut, self.had) = (cut, BTreeSet::new());
         }
-        // Each row is one of them at most, in the longest run that it is in: some lines are alike. One
-        // alone may stand in any row.
-        let mut free: Vec<Option<&String>> = rows.iter().map(Some).collect();
-        let least = self.lines.len().min(2);
-        loop {
-            let run = |r: usize, l: usize| {
-                let there = free[r..].iter().zip(&self.lines[l..]);
-                there
-                    .take_while(|(r, l)| r.is_some_and(|r| r.contains(l.as_str())))
-                    .count()
-            };
-            let all = (0..free.len()).flat_map(|r| (0..self.lines.len()).map(move |l| (r, l)));
-            let new = |l: usize, n: usize| (l..l + n).filter(|l| !self.had.contains(l)).count();
-            let best = all
-                .map(|(r, l)| (run(r, l), r, l))
-                .max_by_key(|(n, r, l)| (*n, new(*l, *n), std::cmp::Reverse((*l, *r))));
-            let Some((n, r, l)) = best.filter(|(n, ..)| *n >= least.max(1)) else {
-                break;
-            };
-            free[r..r + n].fill(None);
-            self.had.extend(l..l + n);
-        }
-        self.whole |= self.had.len() == lines.len();
+        self.had.extend(rows.filter(|n| *n < cut.2));
+        self.whole |= self.had.len() == cut.2;
     }
 
-    /// Where to read on: at the last line before the first that was not on screen.
+    /// The first row that was not on screen.
     fn next(&self) -> usize {
-        let next = (0..).find(|n| !self.had.contains(n));
-        next.unwrap_or_default().saturating_sub(1)
+        (0..).find(|n| !self.had.contains(n)).unwrap_or_default()
     }
+}
+
+/// What `rows` have of the kind that `of` takes.
+fn of_kind(rows: &[Row], of: fn(&Row) -> Option<usize>) -> BTreeSet<usize> {
+    rows.iter().filter_map(of).collect()
+}
+
+fn read(r: &Row) -> Option<usize> {
+    match r {
+        Row::Read(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn asks(r: &Row) -> Option<usize> {
+    match r {
+        Row::Asks(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// What a card has in sight, wherever it is scrolled to.
+pub(super) struct Sights<'a> {
+    card: &'a CardLines,
+    rows: usize,
+    most: usize,
+}
+
+impl Sights<'_> {
+    pub fn at(&self, scroll: usize) -> Vec<usize> {
+        crate::fleet::view::ui::card_sight(self.card, self.rows, scroll)
+    }
+
+    /// The furthest scroll, none past the line `upto`, with all of `lines` in sight.
+    pub fn last(&self, upto: usize, lines: &[usize]) -> Option<usize> {
+        let has = |n: &usize| {
+            let s = self.at(*n);
+            lines.iter().all(|l| s.contains(l))
+        };
+        (0..=upto.min(self.most)).rev().find(has)
+    }
+}
+
+/// How a screen has what an answer needs.
+struct There {
+    whole: bool,
+    unread: Option<Tab>,
 }
 
 /// `text` without what wrapping and columns put in it.
@@ -158,8 +191,10 @@ impl App {
         &self,
         width: usize,
         rows: &[String],
+        noted: &[Row],
         now: Instant,
     ) {
+        self.keys_were_for(now);
         let on = self.mode == super::ViewMode::Assistant;
         let goes = self.goes().filter(|_| on);
         let frame = goes.map(|goes| {
@@ -167,10 +202,16 @@ impl App {
             let (told, whole, unread) = match dialog {
                 Some((i, f)) => {
                     let told = !self.dialog_waits(now) && !f.asleep && !f.changed;
-                    let (whole, unread) = self.dialog_whole(&i, &f, width, rows, now);
-                    (told, whole, unread)
+                    let mut read = self.assistant.read.borrow_mut();
+                    let there = self.dialog_there(&i, &f, width, noted, now, &mut read);
+                    let whole = there.whole && !self.assistant.reads_on.get();
+                    (told, whole, there.unread)
                 }
-                None => (true, self.words_whole(width, rows, now), None),
+                None => {
+                    // What was read counts until the owner looks at something else.
+                    self.assistant.read.borrow_mut().clear();
+                    (true, self.words_whole(width, rows, now), None)
+                }
             };
             Frame {
                 goes,
@@ -214,54 +255,127 @@ impl App {
         }
     }
 
-    /// Whether all of question `n` of item `id`, `text`, was on screen.
-    pub(super) fn has_read(&self, id: i64, n: usize, text: &str) -> bool {
-        let read = self.assistant.read.borrow();
-        read.get(&(id, n))
-            .is_some_and(|r| r.whole && r.text == text)
+    /// `enter` reads on first, and says so.
+    pub(in crate::fleet::view) fn assistant_reads_on(&self, on: bool) {
+        self.assistant.reads_on.set(on);
     }
 
-    /// Whether all that counts for the answers `f` stands in `rows`, and the question that was not all
-    /// on screen yet.
-    fn dialog_whole(
+    /// Whether `enter` does what it says on a screen `width` wide that has `noted`.
+    pub(in crate::fleet::view) fn assistant_sends_from(
+        &self,
+        width: usize,
+        noted: &[Row],
+        now: Instant,
+    ) -> bool {
+        if self.mode != super::ViewMode::Assistant {
+            return true;
+        }
+        let Some((i, f)) = self.dialog_here() else {
+            return true;
+        };
+        let mut read = self.assistant.read.borrow().clone();
+        let there = self.dialog_there(&i, &f, width, noted, now, &mut read);
+        match f.tab {
+            Tab::Job => true,
+            // `enter` goes to the answers together, but where it was reading.
+            Tab::Question(_) if f.several() => {
+                !self.assistant.card_open() || there.unread != Some(f.tab)
+            }
+            _ => there.whole,
+        }
+    }
+
+    /// The decision's dialog with the least around it, or its card, on a screen of `width`.
+    /// `asks`: as [`Fit::asks`].
+    fn dialog_lines(
         &self,
         i: &AItem,
         f: &Fill,
         width: usize,
-        rows: &[String],
+        asks: bool,
         now: Instant,
-    ) -> (bool, Option<usize>) {
+    ) -> CardLines {
         let now_ms = self.wall_ms();
-        let block = if self.assistant.card_open() {
-            self.assistant_card_lines(width, rows.len().saturating_sub(1), now_ms)
-        } else {
-            let b = self.assistant_brief_of(i, None, now_ms);
-            let frame = page_frame(page_width(width), Fit::LEAST);
-            self.dialog_block(i, "", &b, f, Vec::new(), &frame, self.dialog_waits(now))
+        if self.assistant.card_open() {
+            return self.assistant_card_lines(width, self.page, now_ms);
+        }
+        let b = self.assistant_brief_of(i, None, now_ms);
+        let fit = Fit { asks, ..Fit::LEAST };
+        let frame = page_frame(page_width(width), fit);
+        self.dialog_block(i, "", &b, f, Vec::new(), &frame, self.dialog_waits(now))
+    }
+
+    /// Whether all that counts for the answers `f` is among `noted`, and what was not all on screen yet:
+    /// `read` has that.
+    fn dialog_there(
+        &self,
+        i: &AItem,
+        f: &Fill,
+        width: usize,
+        noted: &[Row],
+        now: Instant,
+        read_of: &mut std::collections::HashMap<(i64, usize), Read>,
+    ) -> There {
+        let card = self.assistant.card_open();
+        let told = of_kind(noted, asks);
+        let block = self.dialog_lines(i, f, width, !told.is_empty(), now);
+        let cut = (card, width, block.reads);
+        let rows = of_kind(noted, read);
+        read_of.retain(|(id, _), _| *id == i.id);
+        let asked = |n: usize| {
+            let one = Fill {
+                tab: Tab::Question(n),
+                ..f.clone()
+            };
+            self.dialog_asked(i, &one)
         };
-        let rows: Vec<String> = rows.iter().map(|r| packed(r)).collect();
-        let (from, end) = block.asked.unwrap_or_default();
-        // One that is looked at in passing is there with the answer.
-        let long = end - from > super::dialog::ASK_MOST || block.head != block.asked;
+        let long = |n: usize| self.dialog_is_long(i, f, n, width);
         let unread = match f.tab {
             Tab::Question(n) => {
-                let text = self.dialog_asked(i, f);
-                let mut read = self.assistant.read.borrow_mut();
-                read.retain(|(id, _), _| *id == i.id);
-                let read = read.entry((i.id, n)).or_default();
-                read.see(text, &block.lines[from..end], &rows);
-                (!read.whole && long).then_some(n)
+                let r = read_of.entry((i.id, n)).or_default();
+                r.see(asked(n), cut, rows.iter().copied());
+                (!r.whole).then_some(f.tab)
             }
             Tab::Submit => {
-                let frame = page_frame(page_width(width), Fit::LEAST);
-                self.dialog_unread(i, f, frame.edge.saturating_sub(frame.indent).max(8))
+                for n in told {
+                    // One row of a short one says what it is.
+                    if n < f.of.len() && !long(n) {
+                        let r = read_of.entry((i.id, n)).or_default();
+                        r.see(asked(n), (false, 0, 1), std::iter::once(0));
+                    }
+                }
+                let r = read_of.entry((i.id, ANSWERS)).or_default();
+                r.see(f.text(), cut, rows.iter().copied());
+                let all = r.whole;
+                let was = |n: &usize| {
+                    let r = read_of.get(&(i.id, *n));
+                    // The card has it with its answer, a screen at a time.
+                    r.is_some_and(|r| r.whole && r.text == asked(*n)) || (card && !long(*n))
+                };
+                let first = (0..f.of.len()).find(|n| !was(n)).map(Tab::Question);
+                first.or((!all).then_some(Tab::Submit))
             }
             Tab::Job => None,
         };
-        let head = block.head.filter(|_| !long).into_iter();
-        let mut must = (head.chain(block.must)).chain(block.pinned.last().copied());
-        let there = must.all(|(from, end)| stand(&block.lines[from..end], &rows));
-        (there && unread.is_none(), unread)
+        let there = self.needed(&block, f).iter().all(|r| noted.contains(r));
+        let some = block.reads == 0 || !rows.is_empty();
+        There {
+            whole: there && some && unread.is_none(),
+            unread,
+        }
+    }
+
+    /// What of `block` has to be in sight at once with a row of the question: what is picked and written,
+    /// and what `enter` does.
+    fn needed(&self, block: &CardLines, f: &Fill) -> Vec<Row> {
+        let all = block.lines.iter().flat_map(rows_noted);
+        all.filter(|r| match r {
+            // The answers together were read.
+            Row::Must(_) => f.tab != Tab::Submit,
+            Row::Does(_) => true,
+            _ => false,
+        })
+        .collect()
     }
 
     /// A frame was drawn: with all of it in sight the window is no longer too small.
@@ -271,6 +385,10 @@ impl App {
             drop(frame);
             self.status.take_if(|s| s.text == TOO_SMALL);
         }
+    }
+
+    pub(super) fn is_too_small(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.text == TOO_SMALL)
     }
 
     /// Whether what is about to go is what the last frame showed, all of it. If not it comes in
@@ -291,8 +409,11 @@ impl App {
             .borrow()
             .as_ref()
             .and_then(|f| f.unread);
-        if let Some(n) = unread.filter(|_| seen == Some(false)) {
-            return self.read_on(n, now);
+        if seen == Some(false) && self.dialog_here().is_some() {
+            return match unread {
+                Some(tab) => self.read_on(tab, now),
+                None => self.bring(now),
+            };
         }
         let at = |app: &App| {
             let page = app.assistant.page.as_ref().map(super::page::Page::scrolled);
@@ -305,7 +426,7 @@ impl App {
         self.part_seen();
         let (text, bad) = match seen {
             Some(_) if at(self) == was => (TOO_SMALL, true),
-            Some(_) => ("not all of it was on screen: look again", false),
+            Some(_) => (LOOK, false),
             None => ("it was not on screen like this yet: look again", false),
         };
         self.set_status(text, bad, now);
@@ -314,40 +435,227 @@ impl App {
 }
 
 impl App {
-    /// Question `n` was not all on screen: the card has it, from its first line that was not. Nothing
-    /// goes yet.
-    fn read_on(&mut self, n: usize, now: Instant) -> bool {
-        if let Some((_, mut f)) = self.dialog_here().filter(|(_, f)| f.several()) {
-            f.tab = Tab::Question(n);
+    /// What `tab` has was not all on screen: the card has it, a screen at a time from the last row that was.
+    /// Nothing goes yet.
+    pub(super) fn read_on(&mut self, tab: Tab, now: Instant) -> bool {
+        if let Some((_, mut f)) = self.dialog_here().filter(|(_, f)| f.tab != tab) {
+            f.tab = tab;
             self.dialog_put(f);
         }
-        if !self.assistant.card_open() {
+        let opens = !self.assistant.card_open();
+        if opens {
             self.page_deeper(now);
-            if let Some(c) = self.assistant.card.as_mut() {
-                c.to_ask = true;
-            }
-        } else {
-            let rows = self.page + 1;
-            let at = |app: &App| {
-                let card = app.assistant_card_lines(app.width as usize, app.page, app.wall_ms());
-                (app.assistant.card_at(&card, rows), card.asked)
-            };
-            let (was, asked) = at(self);
-            let id = self.assistant.card.as_ref().map(|c| c.id);
-            let read = self.assistant.read.borrow();
-            let next = id.and_then(|id| read.get(&(id, n)).map(Read::next));
-            drop(read);
-            let to = asked.map_or(0, |(from, _)| from) + next.unwrap_or_default();
-            self.card_scroll(to as isize - was as isize);
-            if was == at(self).0 {
-                self.set_status(TOO_SMALL, true, now);
-                return false;
+        }
+        let Some(to) = self.card_reads(tab) else {
+            return self.too_small(now);
+        };
+        self.card_to(to);
+        if let Some(c) = self.assistant.card.as_mut().filter(|_| opens) {
+            // Until it is scrolled it stays there, whatever comes above it.
+            if matches!(tab, Tab::Question(_)) {
+                (c.to_ask, c.moved) = (true, false);
             }
         }
-        let text = "all of its question: read it, then enter";
+        self.drop_notice();
+        let text = match tab {
+            Tab::Submit => "your answers: read on, then enter",
+            _ => "all of its question: read it, then enter",
+        };
         self.set_status(text, false, now);
         self.assistant.pause(now, text);
         false
+    }
+
+    /// Of several questions on the card, what `enter` at `tab` reads: that one, or the next long one that was
+    /// not read.
+    pub(super) fn next_unread(&self, tab: Tab) -> Option<Tab> {
+        if !self.assistant.card_open() {
+            return None;
+        }
+        let frame = self.assistant.frame.borrow();
+        if frame.as_ref().and_then(|f| f.unread) == Some(tab) {
+            return Some(tab);
+        }
+        let (i, f) = self.dialog_here()?;
+        let read = self.assistant.read.borrow();
+        let was = |n: usize| {
+            let one = Fill {
+                tab: Tab::Question(n),
+                ..f.clone()
+            };
+            let r = read.get(&(i.id, n));
+            r.is_some_and(|r| r.whole && r.text == self.dialog_asked(&i, &one))
+        };
+        let long = |n: usize| self.dialog_is_long(&i, &f, n, self.width as usize);
+        let next = (0..f.of.len()).find(|n| !was(*n) && long(*n));
+        next.map(Tab::Question)
+    }
+
+    /// All of it was read: what is picked and what `enter` does come in sight together.
+    fn bring(&mut self, now: Instant) -> bool {
+        let was = self
+            .assistant
+            .page
+            .as_ref()
+            .map(super::page::Page::scrolled);
+        if !self.assistant.card_open() {
+            self.part_seen();
+            if self
+                .assistant
+                .page
+                .as_ref()
+                .map(super::page::Page::scrolled)
+                != was
+            {
+                self.set_status(LOOK, false, now);
+                return false;
+            }
+            if self.assistant.confirming() {
+                return self.too_small(now);
+            }
+            let old = self.assistant.card.take();
+            self.page_deeper(now);
+            if let Some(to) = self.card_sends() {
+                self.card_to(to);
+                self.set_status(LOOK, false, now);
+                self.assistant.pause(now, LOOK);
+                return false;
+            }
+            self.assistant.card = old;
+            return self.too_small(now);
+        }
+        match self.card_sends().filter(|to| *to != self.card_scrolled()) {
+            Some(to) => {
+                self.card_to(to);
+                self.set_status(LOOK, false, now);
+                self.assistant.pause(now, LOOK);
+            }
+            None => return self.too_small(now),
+        }
+        false
+    }
+
+    fn too_small(&mut self, now: Instant) -> bool {
+        self.set_status(TOO_SMALL, true, now);
+        false
+    }
+
+    /// The card as it says what `enter` sends, not that it reads on.
+    fn card_ready(&self) -> CardLines {
+        let on = self.assistant.reads_on.replace(false);
+        let card = self.assistant_card_lines(self.width as usize, self.page, self.wall_ms());
+        self.assistant.reads_on.set(on);
+        card
+    }
+
+    fn card_scrolled(&self) -> usize {
+        self.assistant.card_at(&self.card_ready(), self.page + 1)
+    }
+
+    pub(super) fn card_to(&mut self, to: usize) {
+        self.card_scroll(to as isize - self.card_scrolled() as isize);
+    }
+
+    /// The places of the lines that `card` has in sight, scrolled to each of `at`, and how far it goes.
+    pub(super) fn card_sights<'a>(&self, card: &'a CardLines) -> Sights<'a> {
+        let rows = self.page + 1;
+        let most = match card.len() > rows {
+            true => card.len().saturating_sub(rows.saturating_sub(2)),
+            false => 0,
+        };
+        Sights { card, rows, most }
+    }
+
+    /// Where the card has the next rows that were not read, under the last that was.
+    fn card_reads(&self, tab: Tab) -> Option<usize> {
+        let id = self.assistant.card.as_ref()?.id;
+        let card = self.card_ready();
+        let cut = (true, self.width as usize, card.reads);
+        let n = match tab {
+            Tab::Question(n) => n,
+            _ => ANSWERS,
+        };
+        let next = self.assistant.read.borrow().get(&(id, n)).map_or(0, |r| {
+            if r.cut == cut {
+                r.next()
+            } else {
+                0
+            }
+        });
+        let place = |n: usize| {
+            let is = |l: &Line| rows_noted(l).any(|r| r == Row::Read(n));
+            card.lines.iter().position(is)
+        };
+        let at = place(next)?;
+        let before = next.checked_sub(1).and_then(place);
+        let sights = self.card_sights(&card);
+        let of = before.and_then(|before| sights.last(before, &[before, at]));
+        of.or_else(|| sights.last(at, &[at]))
+    }
+
+    /// Where the card has a row of the question with what is picked and what `enter` does, the nearest.
+    fn card_sends(&self) -> Option<usize> {
+        let (_, f) = self.dialog_here()?;
+        let card = self.card_ready();
+        let needed = self.needed(&card, &f);
+        let is = |l: &Line, r: &Row| rows_noted(l).any(|x| x == *r);
+        let places: Vec<usize> = (needed.iter())
+            .filter_map(|r| card.lines.iter().position(|l| is(l, r)))
+            .collect();
+        let asked: Vec<usize> = (0..card.len())
+            .filter(|n| rows_noted(&card.lines[*n]).any(|r| matches!(r, Row::Read(_))))
+            .collect();
+        let was = self.assistant.card_at(&card, self.page + 1);
+        let sights = self.card_sights(&card);
+        let fits = |n: usize| {
+            let s = sights.at(n);
+            let some = asked.is_empty() || asked.iter().any(|n| s.contains(n));
+            some && places.iter().all(|n| s.contains(n))
+        };
+        let mut all: Vec<usize> = (0..=sights.most).collect();
+        all.sort_by_key(|n| n.abs_diff(was));
+        all.into_iter().find(|n| fits(*n))
+    }
+
+    /// Where a card in hand goes on: the last line in sight stays as the first, and the first step that
+    /// was not in sight comes with what stands before it.
+    pub(super) fn card_on(&self, down: bool) -> Option<usize> {
+        let card = self.card_ready();
+        let was = self.assistant.card_at(&card, self.page + 1);
+        let sights = self.card_sights(&card);
+        let now = sights.at(was.min(sights.most));
+        // Those that stay over the rest are not where one reads.
+        let run = |mut all: Vec<usize>| {
+            let mut best: Vec<usize> = Vec::new();
+            while !all.is_empty() {
+                let n = (1..all.len()).find(|n| all[*n] != all[n - 1] + 1);
+                let rest = all.split_off(n.unwrap_or(all.len()));
+                if all.len() > best.len() {
+                    best = all;
+                }
+                all = rest;
+            }
+            best
+        };
+        let run = run(now);
+        let (first, last) = (*run.first()?, *run.last()?);
+        if !down {
+            let before = first.checked_sub(1)?;
+            let mut up = 0..was;
+            let has = |s: &[usize]| s.contains(&first) && s.contains(&before);
+            return up.find(|n| has(&sights.at(*n))).or(was.checked_sub(1));
+        }
+        let step = card
+            .together
+            .iter()
+            .filter(|t| t.step > last)
+            .min_by_key(|t| t.step);
+        let stay = step
+            .map_or(last, |t| t.from.min(last))
+            .max(first + 1)
+            .min(last);
+        let to = sights.last(stay, &[stay, last + 1]);
+        to.filter(|to| *to > was).or(Some(was + 1))
     }
 }
 

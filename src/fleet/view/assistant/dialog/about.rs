@@ -201,15 +201,36 @@ pub(super) fn asked_as(i: &AItem, q: &DialogQuestion) -> Asking {
     }
 }
 
+/// The words of `text`, without its list mark and what ends it.
+fn words_of(text: &str) -> String {
+    let words = guess::plain(&one_line(&plain(text)));
+    let words = words[list_mark(&words)..].trim();
+    words.trim_end_matches(['.', ':', ';', ',']).to_owned()
+}
+
+/// Whether the line `words` is the option `label`, with nothing that its description `more` hasn't.
+fn says_no_more(words: &str, label: &str, more: &str) -> bool {
+    let Some(rest) = words.strip_prefix(label).filter(|_| !label.is_empty()) else {
+        return false;
+    };
+    let said = rest.trim_start_matches([' ', ':', '-', '–', '—', '.']);
+    rest.is_empty() || (said.len() < rest.len() && more.contains(said))
+}
+
 /// What the page has above the question of `f`. `beside`: the message stands beside it.
 pub(super) fn about(i: &AItem, f: &Fill, beside: bool) -> About {
     let asked = i.asked.as_deref();
     let text = asked.map_or("", |a| a.text.as_str());
     let its = |s: &&Slot| matches!(s.q.whose, Whose::Its | Whose::ItsList | Whose::MyOptions);
-    let options: Vec<String> = (f.of.iter())
+    let options: Vec<(String, String)> = (f.of.iter())
         .filter(|s| s.q.whose == Whose::ItsList)
         .flat_map(|s| s.q.options.iter())
-        .map(|o| guess::plain(&one_line(&o.label)))
+        .map(|o| {
+            (
+                words_of(&o.label),
+                words_of(o.description.as_deref().unwrap_or("")),
+            )
+        })
         .collect();
     let questions: Vec<String> = (f.of.iter().filter(its))
         .map(|s| guess::plain(&one_line(&s.q.question)))
@@ -217,11 +238,14 @@ pub(super) fn about(i: &AItem, f: &Fill, beside: bool) -> About {
     let skip = &|l: &str| {
         let words = guess::plain(&one_line(&plain(l)));
         let words = words[list_mark(&words)..].trim();
+        let bare = words_of(l);
         // Only links, which have a row of their own.
         let l = l.trim_start_matches(['-', '*', ' ']);
         let link = l.starts_with('[') && l.ends_with(')');
         (link && i.looks.iter().any(|k| l.contains(&k.target)))
-            || options.iter().any(|o| words.starts_with(o.as_str()))
+            || options
+                .iter()
+                .any(|(label, more)| says_no_more(&bare, label, more))
             || questions.iter().any(|q| words == *q)
     };
     let slot = shown(f);

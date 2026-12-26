@@ -760,6 +760,59 @@ pub fn steps_more(n: usize) -> String {
     format!("↓ {n} more step{}", if n == 1 { "" } else { "s" })
 }
 
+/// What of a decision a line is, for whether that was on screen: it goes with the line, wherever that is
+/// drawn. Each has the count of the rows of its kind before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Row {
+    /// Of what is to be read before an answer goes.
+    Read(usize),
+    /// Of what is picked and written.
+    Must(usize),
+    /// Of what `enter` does.
+    Does(usize),
+    /// What question that is asks, in one row.
+    Asks(usize),
+    /// The line of that place, for where a screen has it.
+    Line(usize),
+}
+
+/// A span without a character, which draws nothing, has it in a colour that is not seen either.
+const ROW: std::ops::Range<u8> = 0xA0..0xA5;
+
+/// Say what `line` is.
+pub fn note_row(line: &mut Line, is: Row) {
+    let (kind, n) = match is {
+        Row::Read(n) => (0, n),
+        Row::Must(n) => (1, n),
+        Row::Does(n) => (2, n),
+        Row::Asks(n) => (3, n),
+        Row::Line(n) => (4, n),
+    };
+    let n = u16::try_from(n).unwrap_or(u16::MAX).to_be_bytes();
+    let colour = Color::Rgb(ROW.start + kind, n[0], n[1]);
+    let style = Style::new().underline_color(colour);
+    line.spans.push(Span::styled("", style));
+}
+
+/// What `line` is.
+pub fn rows_noted<'a>(line: &'a Line) -> impl Iterator<Item = Row> + 'a {
+    let spans = line.spans.iter().filter(|s| s.content.is_empty());
+    spans.filter_map(|s| {
+        let Some(Color::Rgb(kind, a, b)) = s.style.underline_color else {
+            return None;
+        };
+        let n = usize::from(u16::from_be_bytes([a, b]));
+        let kind = ROW.contains(&kind).then(|| kind - ROW.start)?;
+        Some(match kind {
+            0 => Row::Read(n),
+            1 => Row::Must(n),
+            2 => Row::Does(n),
+            3 => Row::Asks(n),
+            _ => Row::Line(n),
+        })
+    })
+}
+
 /// The lines of a step of a job, from `step` to `end`, with what stands right before it and right after it,
 /// which may turn it around: it is never shown without them at the end of a screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,8 +836,12 @@ pub struct CardLines {
     pub pinned: Vec<(usize, usize)>,
     /// The lines of the question that is answered: with the title, over the rest.
     pub head: Option<(usize, usize)>,
+    /// They are only the end of a long question: over the rest once that is scrolled past them.
+    pub head_ends: bool,
     /// The lines of the question and of what follows it.
     pub asked: Option<(usize, usize)>,
+    /// How many rows there are to be read before an answer goes, with those that are not here.
+    pub reads: usize,
     /// How many rows it has of what its question is about.
     pub about: usize,
     /// The first line of each step of a job.
@@ -830,6 +887,27 @@ impl CardLines {
             to
         } else {
             end
+        }
+    }
+
+    /// The same card with nothing on its lines but their place, to try it on a screen.
+    pub fn bare(&self) -> CardLines {
+        let line = |n| {
+            let mut l = Line::default();
+            note_row(&mut l, Row::Line(n));
+            l
+        };
+        CardLines {
+            lines: (0..self.lines.len()).map(line).collect(),
+            whole: self.whole.clone(),
+            pinned: self.pinned.clone(),
+            head: self.head,
+            head_ends: self.head_ends,
+            cursor: self.cursor,
+            steps: self.steps.clone(),
+            together: self.together.clone(),
+            start: self.start,
+            ..CardLines::default()
         }
     }
 
@@ -1015,7 +1093,9 @@ impl CardLines {
             }
             self.cover(at, self.part((a, b)), to);
         }
-        let Some((q, end)) = self.head.filter(|(q, end)| *q < from || *end > at) else {
+        let ends = self.head_ends;
+        let out = |(q, end): &(usize, usize)| *q < from || (*end > at && !ends);
+        let Some((q, end)) = self.head.filter(out) else {
             return at;
         };
         let rows = end - q;

@@ -33,8 +33,6 @@ use crate::fleet::view::app::Action;
 use crate::fleet::view::input::Input;
 use pooltime_plugin::Question;
 
-pub(super) use about::ASK_MOST;
-
 /// The assistant's own choice, wherever it shows.
 pub(super) const MARK: &str = "✦";
 /// The option that is a text field, after the others.
@@ -315,8 +313,12 @@ impl Fill {
 
     /// The pointer is on the text field and `esc` did not leave it: a letter is the next of the answer.
     pub fn in_field(&self) -> bool {
-        let on = self.slot().is_some_and(|s| s.at == Some(s.own()));
-        on && !(self.left || self.asleep || self.past)
+        self.on_own() && !(self.left || self.asleep)
+    }
+
+    /// The pointer is on the text field: a digit is text there, not a pick.
+    pub fn on_own(&self) -> bool {
+        !self.past && self.slot().is_some_and(|s| s.at == Some(s.own()))
     }
 
     pub fn slot_mut(&mut self) -> Option<&mut Slot> {
@@ -968,13 +970,14 @@ impl App {
         }
         let (i, mut f) = self.dialog_here()?;
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
-        if f.in_field() && plain {
-            let own = f.slot().map_or(0, Slot::own);
+        let typing = f.in_field();
+        // `30 days` is no pick of the third, whatever `esc` left.
+        if f.on_own() && plain {
             match key.code {
-                // The numbers of the options still pick them.
-                KeyCode::Char(c) if c != ' ' && !(own > 0 && c.is_ascii_digit()) => {
+                KeyCode::Char(c) if c != ' ' && (typing || c.is_ascii_digit()) => {
                     self.assistant.arrived = None;
                     f.given = true;
+                    f.asleep = false;
                     if let Some(s) = f.slot_mut() {
                         // After what is there already.
                         s.words.cursor = s.words.text.chars().count();
@@ -983,7 +986,7 @@ impl App {
                     self.dialog_write(i.id);
                     return Some(self.dialog_type(i.id, key, now));
                 }
-                KeyCode::Esc => {
+                KeyCode::Esc if typing => {
                     f.left = true;
                     self.dialog_put(f);
                     self.part_seen();
@@ -1081,7 +1084,9 @@ impl App {
                     }
                 } else {
                     let text = match f.slot().map_or(0, Slot::own) {
-                        0 => "I have no pick here: type your answer".to_owned(),
+                        n if n == 0 || f.on_own() => {
+                            "I have no pick here: type your answer".to_owned()
+                        }
                         n => format!("I have no pick here: 1-{n} picks, {} to type", n + 1),
                     };
                     self.set_status(text, false, now);
@@ -1203,22 +1208,20 @@ impl App {
         let Some((at, _)) = card.keep.filter(|_| card.len() > rows) else {
             return;
         };
-        let of = |r: Option<(usize, usize)>| r.map_or(0, |(from, end)| end - from);
-        let (asked, hint) = (of(card.head), of(card.pinned.last().copied()));
-        // The rows its marks, the question and the keys leave.
-        let left = rows.saturating_sub(2 + hint);
+        let sights = self.card_sights(&card);
         let scroll = self.assistant.card_at(&card, rows);
-        let sees = |scroll: usize| {
-            let from = if scroll == 0 { 0 } else { scroll + asked };
-            (from..scroll + left).contains(&at)
+        if sights.at(scroll).contains(&at) {
+            return;
+        }
+        // With what stands before it, where there is room.
+        let led: Vec<usize> = (at.saturating_sub(2)..=at).collect();
+        let to = match sights.at(0).contains(&at) {
+            true => Some(0),
+            false => (sights.last(led[0], &led)).or_else(|| sights.last(at, &[at])),
         };
-        let to = match (sees(scroll), sees(0)) {
-            (true, _) => return,
-            (_, true) => 0,
-            // With what stands before it, where there is room.
-            _ => at.saturating_sub(asked + left.saturating_sub(asked + 2).min(2)),
-        };
-        self.card_scroll(to as isize - scroll as isize);
+        if let Some(to) = to {
+            self.card_to(to);
+        }
     }
 
     /// Write at the open question: own words, or a note.
@@ -1268,7 +1271,7 @@ impl App {
     }
 
     /// Whether a letter is text where the cursor is, with nothing being written yet.
-    pub(super) fn in_field(&self) -> bool {
+    pub(in crate::fleet::view) fn in_field(&self) -> bool {
         let st = &self.assistant;
         !st.writing() && !st.confirming() && self.dialog_here().is_some_and(|(_, f)| f.in_field())
     }
@@ -1416,6 +1419,11 @@ impl App {
             return Action::None;
         }
         if f.several() && f.tab != Tab::Submit {
+            // On the card it reads on: this one, then the next that was not read.
+            if let Some(next) = self.next_unread(f.tab) {
+                self.read_on(next, now);
+                return Action::None;
+            }
             // All of them go: they are looked at together.
             f.tab = Tab::Submit;
             self.dialog_put(f);

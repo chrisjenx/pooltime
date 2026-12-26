@@ -6366,6 +6366,7 @@ mod assistant {
 
         mod asked;
         mod dialog;
+        mod enter;
         mod field;
         mod first;
         mod flags_and_sessions;

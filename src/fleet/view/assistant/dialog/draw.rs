@@ -10,11 +10,11 @@ use super::super::block::{act_spans, wrap_spans, Fit, Frame};
 use super::super::brief::{told, Brief};
 use super::super::first::Stage;
 use super::super::home::{clip, ends};
-use super::super::page::{page_frame, SIDE_FROM};
+use super::super::page::{page_frame, page_width, SIDE_FROM};
 use super::super::reply::CHANGED;
-use super::super::rich::{CardLines, Linker, Names};
+use super::super::rich::{note_row, CardLines, Linker, Names, Row};
 use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open, Reads};
-use super::about::{about, lines, About, Asks, Row, ASK_MOST};
+use super::about::{about, asked_as, lines, About, Asks, ASK_MOST};
 use super::job::{in_message, opens_at, passage};
 use super::{is_job, rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
@@ -104,7 +104,7 @@ fn asked_rows(out: &mut CardLines, ask: &Asks, fr: &Frame) {
     if ask.above > 0 {
         mark(out, format!("… {} before this", lines(ask.above)));
     }
-    let rows = |out: &mut CardLines, of: &[Row], style: Style| {
+    let rows = |out: &mut CardLines, of: &[super::about::Row], style: Style| {
         for (mark, words) in of {
             out.rich(
                 vec![lead(), Span::styled(mark.clone(), style)],
@@ -140,23 +140,21 @@ fn more_text(f: &Fill, of: usize) -> String {
 }
 
 impl App {
-    /// The first question of the answers `f` that has more to it than one looks at in passing, and that
-    /// was not all on screen.
-    pub(in crate::fleet::view::assistant) fn dialog_unread(
+    /// Whether question `n` of the answers `f` has more to it than one looks at in passing.
+    pub(in crate::fleet::view::assistant) fn dialog_is_long(
         &self,
         i: &AItem,
         f: &Fill,
-        room: usize,
-    ) -> Option<usize> {
-        let beside = self.width as usize >= SIDE_FROM;
-        (0..f.of.len()).find(|n| {
-            let one = Fill {
-                tab: Tab::Question(*n),
-                ..f.clone()
-            };
-            let about = about(i, &one, beside);
-            about.is_long(Linker::default(), room) && !self.has_read(i.id, *n, &about.asked())
-        })
+        n: usize,
+        width: usize,
+    ) -> bool {
+        let one = Fill {
+            tab: Tab::Question(n),
+            ..f.clone()
+        };
+        let frame = page_frame(page_width(width), Fit::LEAST);
+        let room = frame.edge.saturating_sub(frame.indent).max(8);
+        about(i, &one, self.width as usize >= SIDE_FROM).is_long(Linker::default(), room)
     }
 
     /// What the owner reads of the question that `f` of `i` shows before an answer to it goes.
@@ -220,12 +218,6 @@ impl App {
             // How much is missing stands beside it.
             (about.more, about.of) = (true, 0);
         }
-        // Then `enter` is a look at all of it.
-        let unread = match f.tab {
-            Tab::Question(n) => ask.cut() && !self.has_read(i.id, n, &about.asked()),
-            Tab::Submit => self.dialog_unread(i, f, room).is_some(),
-            Tab::Job => false,
-        };
         self.dialog_context(&mut out, i, b, f, (plain, linker), &about, fr);
         // With no row of it here that is said beside what is asked.
         let some = about.more || !about.is_empty();
@@ -292,9 +284,16 @@ impl App {
         if f.tab == Tab::Job {
             self.dialog_elsewhere(&mut out, i, f, fr);
         }
-        self.dialog_hint(&mut out, i, f, fr, (waits, unread));
+        self.dialog_hint(&mut out, i, f, fr, waits);
         out.pinned.push((hint, out.len()));
         out.keep = Some((first, out.len()));
+        let must = out.must.iter().flat_map(|(from, end)| *from..*end);
+        for (n, l) in must.collect::<Vec<_>>().into_iter().enumerate() {
+            note_row(&mut out.lines[l], Row::Must(n));
+        }
+        for (n, l) in out.lines[hint..].iter_mut().enumerate() {
+            note_row(l, Row::Does(n));
+        }
         out
     }
 
@@ -750,6 +749,9 @@ impl App {
         fr: &Frame,
     ) {
         let from = out.len();
+        // Those that are not here have their numbers too.
+        let first = ask.above;
+        out.reads = first + ask.ask.len() + ask.after.len() + ask.under;
         let only = Asks {
             above: ask.above,
             ask: ask.ask.clone(),
@@ -759,9 +761,16 @@ impl App {
             asked_rows(out, ask, fr);
             let under = ask.after.len() + usize::from(ask.under > 0);
             out.head = Some((from, out.len() - under));
+            let at = from + usize::from(ask.above > 0);
+            let here = ask.ask.len() + ask.after.len();
+            for (n, l) in out.lines[at..].iter_mut().take(here).enumerate() {
+                note_row(l, Row::Read(first + n));
+            }
         } else {
             asked_rows(out, &only, fr);
-            out.head = Some((from, out.len()));
+            // Of a long one its end is enough beside the options.
+            out.head_ends = out.len() - from > ASK_MOST;
+            out.head = Some((from.max(out.len().saturating_sub(ASK_MOST)), out.len()));
             // As the message above it is.
             let at = out.len();
             message_lines(out, &about.follows, fr.edge.saturating_sub(1), linker);
@@ -769,6 +778,10 @@ impl App {
                 s.style = s.style.fg(GREY);
             }
             out.plain_links(at);
+            out.reads = out.len() - from;
+            for (n, l) in out.lines[from..].iter_mut().enumerate() {
+                note_row(l, Row::Read(n));
+            }
         }
         out.asked = Some((from, out.len()));
     }
@@ -994,11 +1007,23 @@ impl App {
         let at = fr.indent + head + 2;
         let room = fr.edge.saturating_sub(at).max(8);
         let first = out.len();
-        for s in &f.of {
-            let from = out.len();
+        let mut read = 0;
+        for (n, s) in f.of.iter().enumerate() {
             let label = format!("{}:", cut_cols(&s.header(), head.saturating_sub(1)));
             let gap = " ".repeat((head + 2).saturating_sub(label.width()));
             let mut spans = vec![Span::raw(" ".repeat(fr.indent)), Span::raw(label + &gap)];
+            if fr.full || fr.fit.asks {
+                // What each is the answer to.
+                let asks = linker.shown(&one_line(&asked_as(i, &s.q).ask));
+                spans.push(Span::styled(cut_cols(&asks, room), grey));
+                let mut row = Line::from(spans);
+                note_row(&mut row, Row::Asks(n));
+                note_row(&mut row, Row::Read(read));
+                read += 1;
+                out.push(row);
+                spans = vec![Span::raw(" ".repeat(at))];
+            }
+            let from = out.len();
             let marked = s.marked();
             let picked = s.picked();
             if picked.iter().any(|n| marked.contains(n)) {
@@ -1038,7 +1063,10 @@ impl App {
                     Span::raw(note),
                 ]));
             }
-            out.must.push((from, out.len()));
+            for l in &mut out.lines[from..] {
+                note_row(l, Row::Read(read));
+                read += 1;
+            }
             if !fr.fit.why && s.as_marked() {
                 continue;
             }
@@ -1061,6 +1089,7 @@ impl App {
                 }
             }
         }
+        out.reads = read;
         if fr.fit.gap {
             out.push(Line::raw(""));
         }
@@ -1141,15 +1170,7 @@ impl App {
     }
 
     /// The keys, in the tool's words; or what `enter` does where that is more than an answer.
-    /// `unread`: `enter` has all of the question come first.
-    fn dialog_hint(
-        &self,
-        out: &mut CardLines,
-        i: &AItem,
-        f: &Fill,
-        fr: &Frame,
-        (waits, unread): (bool, bool),
-    ) {
+    fn dialog_hint(&self, out: &mut CardLines, i: &AItem, f: &Fill, fr: &Frame, waits: bool) {
         let grey = Style::new().fg(GREY);
         let amber = Style::new().fg(AMBER);
         let st = &self.assistant;
@@ -1177,13 +1198,20 @@ impl App {
         // Several go from where they are together.
         let here = f.tab != Tab::Job && (!several || f.tab == Tab::Submit);
         let sends = full && here && !f.asleep && !waits && !f.changed;
-        if sends && unread && !self.message_waits() {
+        let ready = full && f.tab != Tab::Job && !f.asleep && !waits && !f.changed;
+        if ready && st.reads_on.get() && !self.message_waits() {
             let own = f
                 .slot()
                 .map(|s| format!(" · {} to pick", span_of(s.own() + 1)));
-            let all = "enter for all of its question".to_owned();
+            // It was tried.
+            let all = match (self.is_too_small(), fr.full) {
+                (true, _) => "the window is too small to answer here".to_owned(),
+                (_, true) => "enter to read on".to_owned(),
+                _ => "enter for all of its question".to_owned(),
+            };
             let ways = [
-                own.filter(|_| !writing).map(|o| format!("{all}{o}")),
+                own.filter(|_| !writing && !f.in_field())
+                    .map(|o| format!("{all}{o}")),
                 Some(all),
             ];
             let text = ways.into_iter().flatten().find(|w| w.width() <= room);
@@ -1275,12 +1303,11 @@ impl App {
             ]
         } else if let Some(s) = f.slot() {
             if s.q.multi_select && f.in_field() && s.typed().is_none() {
-                let picks = format!("type your answer · {} to toggle", span_of(own));
-                vec![
-                    format!("{picks} · esc for other keys · {enter}"),
-                    format!("{picks} · esc for other keys"),
-                    "type your answer · esc for other keys".into(),
-                ]
+                let way = "type your answer · ↑ for the options";
+                vec![format!("{way} · {enter}"), way.into()]
+            } else if s.q.multi_select && f.on_own() {
+                let way = "space to go on writing · ↑ for the options";
+                vec![format!("{way} · {enter}"), way.into()]
             } else if s.q.multi_select {
                 let n = span_of(own + 1);
                 if !s.answered() && !s.leans().is_empty() {
@@ -1313,15 +1340,14 @@ impl App {
                     None => vec![ask],
                 }
             } else if f.in_field() {
-                let picks = (own > 0).then(|| format!(" · {} to pick", span_of(own)));
-                let picks = picks.unwrap_or_default();
+                let other = match own {
+                    0 => "esc for other keys",
+                    _ => "↑ for the options",
+                };
                 match s.typed() {
-                    None => vec![
-                        format!("type your answer{picks} · esc for other keys"),
-                        "type your answer · esc for other keys".into(),
-                    ],
+                    None => vec![format!("type your answer · {other}")],
                     Some(_) => vec![
-                        format!("{enter} · type to go on · esc for other keys"),
+                        format!("{enter} · type to go on · {other}"),
                         format!("{enter} · type to go on"),
                     ],
                 }
@@ -1329,6 +1355,9 @@ impl App {
                 let marked = s.leans();
                 match (s.at, marked.first()) {
                     _ if own == 0 => vec!["space to type your answer".into()],
+                    _ if f.on_own() => {
+                        vec!["space to type your answer · ↑ for the options".into()]
+                    }
                     (Some(_), _) => vec![format!("space to type · {} to pick", span_of(own + 1))],
                     (None, Some(_)) if several => {
                         let n = span_of(own + 1);
@@ -1351,6 +1380,11 @@ impl App {
                 }
             } else if s.at == Some(own) && own == 0 {
                 vec![format!("{enter} · space to go on writing"), enter.clone()]
+            } else if f.on_own() {
+                vec![
+                    format!("{enter} · space to go on writing · ↑ for the options"),
+                    format!("{enter} · ↑ for the options"),
+                ]
             } else if !s.marked().is_empty() && !s.as_marked() {
                 vec![
                     format!("{enter} with your pick · tab for mine again"),

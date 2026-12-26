@@ -165,6 +165,9 @@ fn own_words_become_the_note_of_the_pick() {
         let mut a = sample(4);
         ch(&mut a, '3');
         write(&mut a, "from May on");
+        if by != KeyCode::Tab {
+            press(&mut a, KeyCode::Up);
+        }
         press(&mut a, by);
         row(&a, "3. Note: from May on");
         enter(&mut a);
@@ -183,6 +186,7 @@ fn a_note_of_several_is_on_submit() {
     press(&mut a, KeyCode::Left);
     ch(&mut a, '4');
     write(&mut a, "only in the EU");
+    press(&mut a, KeyCode::Up);
     ch(&mut a, '1');
     press(&mut a, KeyCode::Tab);
     row(&a, "Note: only in the EU");
@@ -281,7 +285,7 @@ fn asking_first_keeps_the_owners_words() {
     );
     ch(&mut a, '5');
     write(&mut a, "all but location");
-    ch(&mut a, '4');
+    press(&mut a, KeyCode::Up);
     assert!(!screen(&a, 120, 40).contains("Note:"));
     assert!(hint(&a).contains("your words are not sent"), "{}", hint(&a));
     enter(&mut a);
@@ -465,8 +469,12 @@ fn enter_sends_only_what_is_in_sight() {
                 assert_eq!(went, usize::from(seen), "{w}x{h}, card {card}: {s}");
                 if !seen {
                     let said = &a.status.as_ref().unwrap().text;
-                    let all = "the window is too small to show it all: not sent";
-                    assert_eq!(said, all);
+                    let all = [
+                        "the window is too small to show it all: not sent",
+                        "all of its question: read it, then enter",
+                        "not all of it was on screen: look again",
+                    ];
+                    assert!(all.contains(&said.as_str()), "{said}");
                 }
             }
         }

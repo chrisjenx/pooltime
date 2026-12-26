@@ -96,10 +96,10 @@ fn words_that_were_not_drawn_never_go() {
     let without: Vec<String> = (rows.iter())
         .map(|r| r.replace("after lunch", ""))
         .collect();
-    a.assistant_drew(120, &without, Instant::now());
+    a.assistant_drew(120, &without, &[], Instant::now());
     later(&mut a, KeyCode::Enter);
     assert_eq!(went(&mut a), 0);
-    a.assistant_drew(120, &rows, Instant::now());
+    a.assistant_drew(120, &rows, &[], Instant::now());
     later(&mut a, KeyCode::Enter);
     assert_eq!(went(&mut a), 1, "{} {}", status(&a), draw(&a, WIDE));
 }
@@ -288,16 +288,16 @@ fn y_sends_only_what_it_said() {
 /// Nothing goes while the row that says what `enter` does is out of sight.
 #[test]
 fn the_row_of_enter_has_to_be_in_sight() {
+    use crate::fleet::view::assistant::rich::Row;
     let mut a = by_hand(page_of(samples("needs_you", &[4])), WIDE);
-    let s = draw(&a, WIDE);
-    let rows: Vec<String> = s.lines().map(str::to_owned).collect();
-    let hint = |r: &&String| !r.contains("enter to submit");
-    let without: Vec<String> = rows.iter().filter(hint).cloned().collect();
-    assert_eq!(without.len() + 1, rows.len());
-    a.assistant_drew(120, &without, Instant::now());
+    draw(&a, WIDE);
+    let mut rows: Vec<Row> = (0..40).map(Row::Read).collect();
+    rows.extend((0..9).map(Row::Must));
+    a.assistant_drew(120, &[], &rows, Instant::now());
     later(&mut a, KeyCode::Enter);
     assert_eq!(went(&mut a), 0);
-    a.assistant_drew(120, &rows, Instant::now());
+    rows.extend((0..9).map(Row::Does));
+    a.assistant_drew(120, &[], &rows, Instant::now());
     later(&mut a, KeyCode::Enter);
     assert_eq!(went(&mut a), 1);
 }

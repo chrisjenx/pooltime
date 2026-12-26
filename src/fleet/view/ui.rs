@@ -1115,9 +1115,16 @@ fn page_line(app: &App, width: u16) -> Option<(Vec<Line<'static>>, (usize, usize
             spans.push(Span::styled(truncate(hint, room), grey()));
         }
         None => {
+            // While a letter is text, so is this one.
+            let first = match app.assistant.writing() || app.in_field() {
+                true => "esc, then ",
+                false => "",
+            };
+            spans.push(Span::styled(first, grey()));
             spans.push(Span::styled("/", Style::new().fg(LAVENDER)));
             let hint = format!(" to start new work in {project}");
-            spans.push(Span::styled(truncate(&hint, room - 1), grey()));
+            let room = room.saturating_sub(1 + first.len());
+            spans.push(Span::styled(truncate(&hint, room), grey()));
         }
     }
     Some((vec![Line::from(spans)], (0, 2)))
@@ -1512,7 +1519,39 @@ fn card_drawn(
 ) {
     let rows = (area.height as usize).saturating_sub(1);
     let mut card = app.assistant_card_lines(area.width as usize, rows, now_ms);
-    let (total, scroll) = (card.lines.len(), app.assistant.card_at(&card, rows + 1));
+    let scroll = app.assistant.card_at(&card, rows + 1);
+    let (body, offset, marks) = card_placed(&mut card, area, scroll);
+    (card, body, offset, marks)
+}
+
+/// The places of the lines of `card` that a screen of `rows` rows has, scrolled to `scroll`.
+pub(super) fn card_sight(
+    card: &super::assistant::rich::CardLines,
+    rows: usize,
+    scroll: usize,
+) -> Vec<usize> {
+    use super::assistant::rich::{rows_noted, Row};
+    let mut card = card.bare();
+    let area = Rect::new(0, 0, 80, rows as u16);
+    let (body, offset, _) = card_placed(&mut card, area, scroll);
+    let lines = card.lines.iter().skip(offset).take(body.height as usize);
+    let noted = lines.flat_map(rows_noted);
+    noted
+        .filter_map(|r| match r {
+            Row::Line(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Put `card` on `area`, scrolled to `scroll`: where it goes, its first line there, and what is said of
+/// those above and below.
+fn card_placed(
+    card: &mut super::assistant::rich::CardLines,
+    area: Rect,
+    scroll: usize,
+) -> (Rect, usize, [Option<String>; 2]) {
+    let total = card.lines.len();
     let (body, offset, up, down) = card_window(area, total, scroll, &card.whole);
     let last = offset + body.height as usize;
     if let Some(l) = card.lines.get_mut(last.wrapping_sub(1)).filter(|_| down) {
@@ -1536,7 +1575,7 @@ fn card_drawn(
         0 => "↓ more".to_owned(),
         n => super::assistant::rich::steps_more(n),
     });
-    (card, body, offset, [up, down])
+    (body, offset, [up, down])
 }
 
 /// A card's links where they are on screen: its lines from `offset` on, in `body`.
@@ -1576,6 +1615,34 @@ struct Model {
     list: Option<List>,
     peek: Option<Peek>,
     input: (Vec<Line<'static>>, (usize, usize)),
+}
+
+impl Model {
+    /// What of the open decision is in sight.
+    fn noted(&self) -> Vec<super::assistant::rich::Row> {
+        let (lines, from, offset, rows) = match &self.assist {
+            Some(Assist::Card {
+                lines,
+                body,
+                offset,
+                ..
+            }) => (lines, body.y, *offset, body.height),
+            Some(Assist::Screen { lines, .. }) => {
+                (lines, self.areas.list.y, 0, self.areas.list.height)
+            }
+            None => return Vec::new(),
+        };
+        let at = self.suggestions_at;
+        let over = |y: u16| {
+            let some = self.over && !self.suggestions.is_empty();
+            some && (at.y..at.bottom()).contains(&y)
+        };
+        let lines = lines.iter().skip(offset).take(rows as usize);
+        let lines = (from..).zip(lines).filter(|(y, _)| !over(*y));
+        lines
+            .flat_map(|(_, l)| super::assistant::rich::rows_noted(l))
+            .collect()
+    }
 }
 
 /// What the last frame showed where: the links on screen, and the list rows for the mouse and
@@ -1842,7 +1909,14 @@ fn typed_at(frame: &mut Frame, at: Option<(usize, usize)>, area: Rect) {
 pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let area = frame.area();
     let width = area.width as usize;
-    let (m, hit) = model(app, area, now, now_ms);
+    // What `enter` does is said by what this very frame has in sight.
+    app.assistant_reads_on(false);
+    let (mut m, mut hit) = model(app, area, now, now_ms);
+    if !app.assistant_sends_from(width, &m.noted(), now) {
+        app.assistant_reads_on(true);
+        (m, hit) = model(app, area, now, now_ms);
+    }
+    let noted = m.noted();
     let a = &m.areas;
 
     draw_header(frame, app, a.head);
@@ -2028,7 +2102,7 @@ pub fn render(frame: &mut Frame, app: &App, now: Instant, now_ms: u64) -> Hit {
     let buf = frame.buffer_mut();
     let row = |y| (at.x..at.right()).map(|x| buf[(x, y)].symbol()).collect();
     let rows: Vec<String> = (at.y..at.bottom()).map(row).collect();
-    app.assistant_drew(width, &rows, now);
+    app.assistant_drew(width, &rows, &noted, now);
     hit
 }
 

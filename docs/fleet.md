@@ -3123,9 +3123,13 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   prose what stands around the question is shown the same way.
 - **What has no room gives way** in this order: the options' own words to a row each, then what leads up to the question,
   from its start (its last two rows stay), then the options' own words, and last what follows the question. What is
-  missing is said where it stood: `… 8 lines before this`, `… goes on: 3 more lines`. Where something of the
-  question itself, or of what follows it, is missing, the first `enter` sends nothing: it opens the card there. From
-  the card it goes once all of it was on screen. With several questions that holds for each before all answers go.
+  missing is said where it stood: `… 8 lines before this`, `… goes on: 3 more lines`.
+- **What was not all on screen is read before it goes.** Where something of the question itself, or of what follows it,
+  is missing, `enter` sends nothing: it opens the card there (`enter for all of its question`), and each further one goes
+  on by a screen, whose first row was the last one before (`enter to read on`). At the end it goes to the options, and
+  from there it sends. With several questions that holds for each: `enter` goes from `Submit` to the first one that was
+  not read, on through it, and back. The window is too small only where a row of the question, what is picked and what
+  `enter` does have no room together.
 - What a session wrote before it opened a dialog is mostly where it stands, so only the card has that (`→ all 8 lines`).
 - **An address always shows whole.** A path does where its row has the room; else its middle gives way
   (`config/…/settings.toml`), never its first folder or its name, and its link opens the whole. Two that would read
@@ -3150,19 +3154,24 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   option after you wrote your own words makes them its note, as in Claude Code. `r` is `space`. On an option other letters
   are commands, never an answer.
 - **On the text field you just type.** Where the pointer is on that last row, and a question without options opens there,
-  the first letter is the first of the answer, whatever it does elsewhere (`o`, `x`, `u`, `?`); the numbers of options
-  still pick. The hint says `type your answer · esc for other keys`: after `esc` letters are commands again. In an empty
-  field the arrows and `tab` do what they do elsewhere.
+  the first key is the first of the answer, whatever it does elsewhere (`o`, `x`, `u`, `?`), and so is a digit: `30 days`
+  picks nothing. The hint says `type your answer · ↑ for the options`, and numbers pick there; without options it says
+  `esc for other keys`: after `esc` letters are commands again, digits never are. In an empty field the arrows and `tab` do
+  what they do elsewhere.
+- **A letter meant for what is gone does nothing.** When a question closes by itself while you type, or are about to,
+  letters wait for a moment (`that question closed: press again`). After `Send anyway?` so do `y` and `n`, held or pressed
+  again.
 - **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
   `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
   words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its
   dialog again when it is asked again. Such a decision still has what it asked and its options, without numbers, with
   `✔` at what you gave.
 - **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You left out 1 and added 3.`).
-- **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
-  question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every answer with why,
-  and which are yours, and is the only tab `enter` sends from: elsewhere it goes there once each question has one. Without
-  [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as one message, and `Submit` says so.
+- **Several questions** are tabs, `Ask Guests ✔ Extras Submit`: `←` `→` switch, and an answer goes on to the next
+  question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every question, cut
+  to a row, and its answer with why, and which are yours, and is the only tab `enter` sends from: elsewhere it goes
+  there once each question has one. Without [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as
+  one message, and `Submit` says so.
 - `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
 
 **A job for you** has its steps above the question: what to set, where, each value as the session or its issue has it,

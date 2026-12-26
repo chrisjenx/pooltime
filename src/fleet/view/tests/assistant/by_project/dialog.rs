@@ -337,6 +337,7 @@ fn the_keys_of_one_question() {
     );
     press(&mut a, KeyCode::Down);
     assert_eq!(pointer(&a), Some(3), "its own words are a row too");
+    press(&mut a, KeyCode::Up);
     ch(&mut a, '1');
     assert_eq!(pointer(&a), Some(1));
     ch(&mut a, '9');
@@ -443,17 +444,21 @@ fn several_questions_are_tabs() {
     ch(&mut a, '1');
     press(&mut a, KeyCode::Tab);
     assert_eq!(tabs(&a), "Ask  Guests ✔   Extras ✔   Button ✔   Submit");
-    row(&a, "Guests:  Yes, with an email only (Recommended)");
+    row(
+        &a,
+        "Guests:  Should guests be able to check out without an account?",
+    );
+    row(&a, "         Yes, with an email only (Recommended)");
     row(
         &a,
         "Yours. ✦ I'd say \"Yes, and ask to sign up after paying\".",
     );
-    row(&a, "Extras:  ✦ Gift wrap, Gift note");
+    row(&a, "         ✦ Gift wrap, Gift note");
     row(&a, "My guess: the two that need no new work");
     row(&a, "❯ Submit answers");
     // Pressed again it is all the assistant's.
     press(&mut a, KeyCode::Tab);
-    row(&a, "Guests:  ✦ Yes, and ask to sign up after paying");
+    row(&a, "         ✦ Yes, and ask to sign up after paying");
     // A number opens a question to change it, and going on comes back.
     ch(&mut a, '2');
     ch(&mut a, '1');
@@ -464,7 +469,7 @@ fn several_questions_are_tabs() {
     );
     press(&mut a, KeyCode::Right);
     press(&mut a, KeyCode::Right);
-    row(&a, "Extras:  ✦ Gift note, Engraving");
+    row(&a, "         ✦ Gift note, Engraving");
     row(&a, "Engraving is yours; you left out ✦ Gift wrap.");
     later(&mut a, KeyCode::Enter);
     let went = sent(&mut a);
