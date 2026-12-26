@@ -17,6 +17,7 @@ pub mod inbox;
 pub mod inference;
 pub mod instance;
 pub mod judge;
+pub mod launched;
 pub mod ledger;
 pub mod mcp;
 pub mod mcp_login;
@@ -49,7 +50,7 @@ use anyhow::{bail, Context};
 use serde_json::Value;
 
 pub use config::AgentConfig;
-pub use runner::run;
+pub use runner::{run, run_launched};
 
 use super::join::redeem;
 use super::tls;

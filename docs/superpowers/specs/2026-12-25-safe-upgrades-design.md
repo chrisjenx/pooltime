@@ -78,7 +78,8 @@ An upgrade that goes wrong must leave a machine online on the version it had, by
   trial. The launcher starts the new worker on standby. It loads its config, signs in to the
   server, changes nothing, and says `ready`. The old worker lets relayed answers finish, stops its
   loops, gives up the instance lock and the relay port, and says `released`. The new one becomes
-  `active`. The old one stays parked until the trial ends.
+  `active`. The old version stays parked until the trial ends. (Built as: the old worker exits and
+  a fresh one of its version waits on standby, so that nothing it left running can act twice.)
 - **Trial:** passed once the server has accepted a report from the new worker. Failed when it exits,
   or has no accepted report after 3 minutes while the server answers. While the server does not
   answer, the clock stops. On failure the new worker is ended and the parked one is active again;

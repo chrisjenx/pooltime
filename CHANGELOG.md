@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.70.0](https://github.com/chrisjenx/pooltime/compare/v1.69.0...v1.70.0) (2026-12-25)
+
+
+### Features
+
+* **fleet:** a failed agent update goes back to the old version by itself ([#427](https://github.com/chrisjenx/pooltime/issues/427)) ([f2bd837](https://github.com/chrisjenx/pooltime/commit/f2bd837d1e3143db2a1807222c3dc1690892f8c6))
+* **fleet:** updates go one machine at a time and stop at the first failure ([#425](https://github.com/chrisjenx/pooltime/issues/425)) ([7944b83](https://github.com/chrisjenx/pooltime/commit/7944b8323fcdc85acfd054e475cdb22cc41a7cdc))
+
+
+### Bug Fixes
+
+* **fleet:** a failed Homebrew upgrade puts pooltime back, and agents restart safely ([#424](https://github.com/chrisjenx/pooltime/issues/424)) ([6acd8fd](https://github.com/chrisjenx/pooltime/commit/6acd8fd7859b7016f98b3405a50dc540cbdc4b8d))
+* **view:** the machine you are on is no longer called offline when its agent is away ([#420](https://github.com/chrisjenx/pooltime/issues/420)) ([437c536](https://github.com/chrisjenx/pooltime/commit/437c536195ff353dd429423f9aaeefb3b805b1fe))
+
 ## [1.69.0](https://github.com/chrisjenx/pooltime/compare/v1.68.0...v1.69.0) (2026-12-25)
 
 

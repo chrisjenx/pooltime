@@ -81,6 +81,9 @@ See [docs/architecture.md](docs/architecture.md) for the module map and request 
   alerts, account choice, model table.
 - `src/claude_code/`: Claude Code profile connect/disconnect, pins, status line, MCP registration.
 - `src/store/`: SQLite journal, timeline, usage history, retention.
+- `src/fleet/launcher/`: what the agent's service starts; two versions side by side, a trial, and
+  going back. `state.rs` decides (pure), its lines (`proto.rs`) must stay compatible: a launcher
+  outlives many releases.
 - `src/supervisor/`: `serve --supervise`, worker generations and seamless restarts (the
   service's main process); `src/server/handoff.rs` is a worker's side.
 - `src/mcp/`, `src/service/`, `src/import/`, `src/analytics/`.

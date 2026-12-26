@@ -1063,7 +1063,7 @@ impl<L: Launcher> Supervisor<L> {
 }
 
 /// Clear `FD_CLOEXEC` so `fd` survives the `exec` of a worker.
-fn inherit(fd: RawFd) -> std::io::Result<()> {
+pub(crate) fn inherit(fd: RawFd) -> std::io::Result<()> {
     // SAFETY: fcntl on an fd we own; async-signal-safe, so fine between fork and exec.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 {

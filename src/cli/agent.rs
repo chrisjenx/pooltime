@@ -30,7 +30,17 @@ pub enum AgentCmd {
     #[command(hide = true)]
     DialogHook,
     /// Run the agent in the foreground: report this machine and run the server's commands.
-    Run,
+    Run {
+        /// The launcher's socket (set by the launcher).
+        #[arg(long, value_name = "FD", hide = true)]
+        control_fd: Option<i32>,
+    },
+    /// Run the agent, and the version before it when a new one fails (what the service starts).
+    Launch {
+        /// Where pooltime is installed.
+        #[arg(long, value_name = "FILE")]
+        command: Option<PathBuf>,
+    },
     /// Restart the agent's service, also after an update or when launchd refuses to start it
     /// (`EX_CONFIG`). Works over `pooltime ssh` too: it finishes although the connection ends.
     Restart {
@@ -277,6 +287,12 @@ pub enum ServiceCmd {
         /// password). Without this, sudo is never run without a terminal to ask on.
         #[arg(long, conflicts_with = "print")]
         yes: bool,
+    },
+    /// Have the launcher run the installed service (the agent starts this itself, once).
+    #[command(hide = true)]
+    UseLauncher {
+        #[arg(long, value_name = "NAME", value_parser = service::parse_name)]
+        name: Option<String>,
     },
     /// Stop the service and remove it.
     Uninstall {
@@ -2191,7 +2207,23 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             );
             Ok(0)
         }
-        AgentCmd::Run => {
+        AgentCmd::Launch { command } => {
+            init_logging();
+            if let Err(e) = crate::fleet::service::private_logs(paths) {
+                tracing::warn!("could not make the logs private: {e}");
+            }
+            crate::fleet::launcher::run(&dir, command.as_deref(), Default::default()).await?;
+            Ok(0)
+        }
+        AgentCmd::Run {
+            control_fd: Some(fd),
+        } => {
+            // Before anything could open a descriptor of that number.
+            let launched = agent::launched::Launched::take(fd)?;
+            init_logging();
+            run_launched(&dir, launched).await
+        }
+        AgentCmd::Run { control_fd: None } => {
             init_logging();
             // Its log (stderr, which the service manager writes to a file) is the owner's alone.
             if let Err(e) = crate::fleet::service::private_logs(paths) {
@@ -2603,6 +2635,11 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             print!("{out}");
             Ok(i32::from(!ok))
         }
+        AgentCmd::Service(ServiceCmd::UseLauncher { name }) => {
+            let job = service::Job::named(service::Role::Agent, name);
+            crate::fleet::launcher::adopt::adopt(&job, paths)?;
+            Ok(0)
+        }
         AgentCmd::Service(ServiceCmd::Uninstall { name, print, yes }) => {
             let job = service::Job::named(service::Role::Agent, name);
             let opts = service::Options {
@@ -2705,6 +2742,47 @@ fn record_remote_profile(paths: &Paths, config_dir: &std::path::Path, base_url: 
     if let Err(e) = remote::record(paths, r) {
         eprintln!("warning: status line not pointed at the pool: {e:#}");
     }
+}
+
+/// The agent, started by the launcher: on standby until it is told to be the agent.
+async fn run_launched(
+    dir: &std::path::Path,
+    launched: std::sync::Arc<agent::launched::Launched>,
+) -> anyhow::Result<i32> {
+    use crate::fleet::launcher::NOT_ITS_FAULT;
+    let cfg = match AgentConfig::load(dir) {
+        Ok(c) => c,
+        // The agent can't run whatever its version; but a new one that can't read a config the
+        // old one runs with is no good.
+        Err(e) if launched.active_already().await => {
+            tracing::error!("{e:#}");
+            return Ok(NOT_ITS_FAULT);
+        }
+        Err(e) => return Err(e),
+    };
+    if !launched.stand_by(&cfg).await? {
+        return Ok(0);
+    }
+    // It may have changed since.
+    let (cfg, _instance) = match (AgentConfig::load(dir), agent::launched::lock(dir).await) {
+        (Ok(c), Ok(l)) => (c, l),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::error!("{e:#}");
+            return Ok(NOT_ITS_FAULT);
+        }
+    };
+    let cli = cfg.claude_cli();
+    let ends = {
+        let launched = launched.clone();
+        async move {
+            tokio::select! {
+                () = shutdown_signal() => {}
+                () = launched.gone() => tracing::warn!("the launcher is gone: stopping"),
+            }
+        }
+    };
+    agent::run_launched(cfg, cli, Some(launched), ends).await?;
+    Ok(0)
 }
 
 fn init_logging() {

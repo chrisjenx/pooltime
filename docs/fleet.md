@@ -4493,10 +4493,11 @@ whenever the server's target changes, and every hour:
     `pooltime.previous`.
   - **A binary this user can't write** (root-owned `/usr/local/bin`) is reported as "needs root";
     nothing runs `sudo`. Builds from source (`cargo install`, a `target/` build) never update.
-- **Then** a pool service on that machine moves onto the new binary without closing its port
-  (`pooltime update --service-only`), and the agent re-executes itself in place: the same process
-  id, so launchd or systemd see no restart. Sessions keep running: they belong to Claude Code's
-  own background supervisor, not to the agent.
+- **Then** the new version takes over beside the old one, and gives way to it when it doesn't work
+  ([below](#when-a-new-version-doesnt-work)). Sessions keep running: they belong to Claude Code's
+  own background supervisor, not to the agent. A pool service on that machine moves onto the new
+  binary, without closing its port (`pooltime update --service-only`), once the agent has passed its
+  trial.
 - **Not mid-turn.** While a session is running a turn, or the agent is running a command that
   changes sessions (a dispatch, reply, stop, rewind), the update waits and looks again every 5
   minutes. It looks again just before the restart too: a turn that started during the install
@@ -4517,6 +4518,42 @@ whenever the server's target changes, and every hour:
   staging files of an interrupted install are removed first, and a version already installed is
   not downloaded again (so `pooltime.previous` keeps the version before it).
 
+### When a new version doesn't work
+
+The agent's service starts a small launcher, `pooltime agent launch`, which runs the agent from a
+copy of its version and keeps the version before it:
+
+| In the agent's fleet dir | |
+|---|---|
+| `launcher/pooltime` | what launchd or systemd starts; an update never changes it |
+| `slots/<version>/pooltime` | the version that runs, and the one before it |
+| `slots.json` | which is which, and the versions that didn't work here, with why |
+
+- **The switch.** The new version starts on standby while the old one still works: it loads the
+  config and signs in to the fleet server, and changes nothing. One that can't within a minute never
+  takes over. Then the old agent exits and the new one is the agent, on trial, with the old version
+  on standby.
+- **The trial** ends with the first report the server accepts. If the new agent exits, or the server
+  takes no report from it for 3 minutes, the old version is the agent again. While the server
+  doesn't answer the old version either, those minutes don't count.
+- **Later**, a version that exits 5 times in a row, each time within a minute of its start, gives
+  way to the version before it. A config that can't be read, or a second agent, doesn't count.
+- **After going back** the `pooltime` command is put back on the version that runs, and the machine
+  reports the update as failed. It doesn't try that version again until `pooltime fleet update` is
+  run, or the fleet's target is another version. The command stays on the new version when a pool or a
+  fleet server on that machine already runs from it: its database may not open in an older one.
+- **A newer version you install by hand** is tried the same way when the service starts again
+  (`pooltime agent restart`), also with auto-update off.
+- **A service from before the launcher** (pooltime 1.69 or older) is moved onto it by its agent, 5
+  minutes after it started on a version that has the launcher, if auto-update is on. That is a
+  restart, so it waits for turns, copies and answers as an update does; when the server doesn't hear the agent within 3 minutes of it, the service is put back as
+  it was. A headless launchd daemon can only be changed by root: run `pooltime agent service install
+  --headless` on that machine once, at its own terminal or over plain `ssh`: a `pooltime ssh`
+  connection ends with the agent, halfway through. Until then its agent replaces itself in place, and can't go back.
+- **An agent run by hand** (`pooltime agent run`) has no launcher and replaces itself in place.
+- A version from before the launcher can't be run by it, so a fleet pinned to one shows such
+  machines as blocked.
+
 An older fleet server names no target: its agents follow the newest release instead, as before.
 A report answer the agent can't read changes nothing: it keeps the last target.
 
@@ -4526,7 +4563,8 @@ A report answer the agent can't read changes nothing: it keeps the last target.
   the fix when macOS refuses to start it: launchd can hold a service to the exact binary it was
   loaded with, and then refuses the one an update put there (`EX_CONFIG`, "needs LWCR update").
   Don't use `launchctl kickstart -k` after an update: it doesn't load the service again.
-- `pooltime agent doctor` on a machine: whether the agent's service runs, or launchd refuses it; a
+- `pooltime agent doctor` on a machine: whether the agent's service runs, or launchd refuses it;
+  whether the launcher runs it, and versions that didn't work here; a
   missing `pooltime` command or a stuck Homebrew upgrade; auto-update on or off, the machine's version against the
   fleet's target, why it can't update (needs root, Homebrew can't go back, a source build), and
   the last attempt with its result.
