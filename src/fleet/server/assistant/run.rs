@@ -2464,6 +2464,7 @@ pub(crate) fn asked_of(s: &FleetSession, peek: &Peek, stall: StallKind) -> Optio
                 text: cut_bytes(&home(&q), MAX_OPTION),
             })
             .collect(),
+        folder: peek.folder.clone(),
         short: false,
     })
 }
@@ -11063,6 +11064,17 @@ mod tests {
             );
             looks
         };
+        let folder = |folder: Option<&str>| {
+            let p = Peek {
+                folder: folder.map(str::to_owned),
+                ..p.clone()
+            };
+            let asked = asked_of(&s, &p, StallKind::Question).unwrap();
+            serde_json::to_value(asked).unwrap()["folder"].clone()
+        };
+        let tree = "/w/.claude/worktrees/x";
+        assert_eq!(folder(Some(tree)), tree);
+        assert!(folder(None).is_null(), "an older agent");
         let page = "https://t.example/w/issue/ABC-1710/form";
         let all = found(Some("the eight mocks, as in ABC-1711"));
         let mut targets: Vec<&str> = all.iter().map(|l| l.target.as_str()).collect();
@@ -13174,10 +13186,12 @@ mod tests {
                 }],
                 ..Default::default()
             }],
+            folder: Some("~/git/shop".into()),
             ..AskedOf::default()
         };
         let short = asked.shortened();
         assert!(short.short && short.text.is_empty());
+        assert_eq!(short.folder.as_deref(), Some("~/git/shop"));
         let o = &short.dialog[0].options[0];
         assert_eq!(
             (o.label.as_str(), &o.description, &o.preview),

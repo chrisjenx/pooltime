@@ -72,6 +72,8 @@ pub struct From<'a> {
     pub repo: &'a str,
     /// Its folder, where a judge may read it.
     pub cwd: Option<&'a Path>,
+    /// Where its documents are looked for, in this order ([`folders`]), before that folder.
+    pub trees: &'a [PathBuf],
     /// None to read nothing, only to say what it names.
     pub gh: Option<&'a Path>,
     pub signin: Option<&'a Secret>,
@@ -323,23 +325,46 @@ impl From<'_> {
         let cwd = self.cwd.filter(|d| !guarded(d))?;
         let path = path.strip_prefix("./").unwrap_or(path);
         let path = path.split('#').next()?;
-        let root = cwd.canonicalize().ok()?;
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let trees = self.trees.iter().map(PathBuf::as_path);
+        for d in trees.filter(|d| !guarded(d)).chain([cwd]) {
+            let Ok(root) = d.canonicalize() else {
+                continue;
+            };
+            if !roots.contains(&root) && one_repository(&root, cwd) {
+                roots.push(root);
+            }
+        }
         let rel = match Path::new(path) {
             p if p.is_absolute() && guarded(p) => return None,
-            p if p.is_absolute() => p.canonicalize().ok()?.strip_prefix(&root).ok()?.to_owned(),
+            p if p.is_absolute() => {
+                // Written whole it is that file; one that is gone from a worktree, the checkout's.
+                let p = p.canonicalize().unwrap_or_else(|_| p.to_owned());
+                let within = |r: &PathBuf| p.strip_prefix(r).ok().map(Path::to_owned);
+                let (n, rel) =
+                    (roots.iter().enumerate()).find_map(|(n, r)| Some((n, within(r)?)))?;
+                roots.drain(..n);
+                rel
+            }
             p => p.to_owned(),
         };
         if !(rel.components()).all(|c| matches!(c, Component::Normal(_))) {
             return None;
         }
         let title = rel.to_string_lossy().into_owned();
-        let there = root.join(&rel);
         // Kept in git or not, such a file is not read.
-        if guarded(&there) || crate::fleet::agent::files::sensitive(&there) {
+        let never = |r: &PathBuf| {
+            let there = r.join(&rel);
+            guarded(&there) || crate::fleet::agent::files::sensitive(&there)
+        };
+        if roots.iter().any(never) {
             return None;
         }
-        let (link, text) = match self.local(&root, &rel) {
-            Some(text) => (root.join(&rel).to_string_lossy().into_owned(), text),
+        // Only where it isn't there is it another's: an older one would say something else.
+        let there = roots.iter().map(|r| (r, r.join(&rel)));
+        let mut there = there.filter(|(_, p)| p.symlink_metadata().is_ok());
+        let (link, text) = match there.next() {
+            Some((root, path)) => (path.to_string_lossy().into_owned(), self.local(root, &rel)?),
             None => {
                 let (link, at) = on_github(cwd, &rel, self.repo)?;
                 (link, git_out(cwd, &["show", &format!("origin/HEAD:{at}")])?)
@@ -370,6 +395,37 @@ impl From<'_> {
             .flatten()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
     }
+}
+
+/// Where a session's documents are looked for, as its links are: from the folder `at` that it wrote
+/// their paths in, then in the checkout that is a worktree of, and the same for its folder `cwd`.
+pub fn folders(at: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
+    const TREES: &str = "/.claude/worktrees/";
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in at.into_iter().chain([cwd]) {
+        out.push(dir.to_owned());
+        let path = dir.to_string_lossy();
+        let Some((root, rest)) = path.split_once(TREES) else {
+            continue;
+        };
+        let (tree, inside) = rest.split_once('/').unwrap_or((rest, ""));
+        out.push(format!("{root}{TREES}{tree}").into());
+        out.push(Path::new(root).join(inside));
+        out.push(root.into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|d| seen.insert(d.clone()));
+    out
+}
+
+/// Whether `dir` is in the folder `cwd`, or of the same repository: a worktree of it, wherever that is.
+fn one_repository(dir: &Path, cwd: &Path) -> bool {
+    let git = |d: &Path| {
+        let git = git_out(d, &["rev-parse", "--git-common-dir"])?;
+        d.join(git.trim()).canonicalize().ok()
+    };
+    let within = cwd.canonicalize().is_ok_and(|c| dir.starts_with(c));
+    within || git(dir).is_some_and(|g| git(cwd) == Some(g))
 }
 
 /// Where `rel` (from `cwd`, else from the top of its repository) is on GitHub, when the default
@@ -673,6 +729,7 @@ mod tests {
         let from = |profile| From {
             repo: "o/shop",
             cwd: Some(&app),
+            trees: &[],
             gh: Some(&gh),
             signin: None,
             known: &[163],
@@ -715,6 +772,7 @@ mod tests {
             let from = From {
                 repo: "o/shop",
                 cwd: Some(&dir),
+                trees: &[],
                 gh: Some(&gh),
                 signin: None,
                 known: &[],
@@ -744,6 +802,7 @@ mod tests {
         let from = From {
             repo: "",
             cwd: Some(&app),
+            trees: &[],
             gh: Some(gh()),
             signin: None,
             known: &[163],
@@ -761,6 +820,79 @@ mod tests {
         std::fs::write(app.join("a.md"), format!("Use {token} to sign in")).unwrap();
         let got = from.read("See ./a.md").named;
         assert!(got[0].texts[0].starts_with("Use ") && !got[0].texts[0].contains(&token));
+    }
+
+    /// A session at work in a worktree names what it wrote there: that is read first, then the
+    /// checkout's, and never another repository's.
+    #[test]
+    fn a_document_is_read_in_the_worktree_first() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().canonicalize().unwrap();
+        let (app, other) = (dir.join("app"), dir.join("other"));
+        for repo in [&app, &other] {
+            std::fs::create_dir_all(repo.join("docs")).unwrap();
+            git(repo, &["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("docs/both.md"), "Of the checkout").unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-qm", "x"]);
+        }
+        let (inside, apart) = (app.join(".claude/worktrees/x"), dir.join("apart"));
+        for tree in [&inside, &apart] {
+            let at = tree.to_string_lossy();
+            git(&app, &["worktree", "add", "-q", "--detach", &at]);
+            std::fs::write(tree.join("docs/new.md"), "Press Save").unwrap();
+            std::fs::write(tree.join("docs/both.md"), "Of the worktree").unwrap();
+            std::fs::create_dir_all(tree.join("web")).unwrap();
+        }
+        std::fs::write(app.join("docs/old.md"), "Only in the checkout").unwrap();
+        std::fs::write(app.join("docs/long.md"), "Old").unwrap();
+        std::fs::write(app.join("docs/id_rsa.md"), "Old").unwrap();
+        std::fs::write(inside.join("docs/long.md"), vec![b'a'; 1 << 21]).unwrap();
+        std::fs::write(other.join("docs/theirs.md"), "Not ours").unwrap();
+        let read = |at: &Path, path: &str| {
+            let trees = folders(Some(at), &app);
+            let from = From {
+                repo: "",
+                cwd: Some(&app),
+                trees: &trees,
+                gh: Some(gh()),
+                signin: None,
+                known: &[],
+                profile: Path::new("/p"),
+            };
+            let got = from.read(&format!("See `{path}`")).named.pop()?;
+            assert!(got.title.starts_with("docs/"), "{got:?}");
+            Some((got.link, got.texts[0].clone()))
+        };
+        let is = |tree: &Path, path: &str, text: &str| {
+            let link = tree.join(path).to_string_lossy().into_owned();
+            Some((link, text.to_owned()))
+        };
+        for tree in [&inside, &apart] {
+            let new = is(tree, "docs/new.md", "Press Save");
+            assert_eq!(read(tree, "docs/new.md"), new);
+            assert_eq!(read(tree, &tree.join("docs/new.md").to_string_lossy()), new);
+            let both = is(tree, "docs/both.md", "Of the worktree");
+            assert_eq!(read(tree, "docs/both.md"), both);
+            let old = is(&app, "docs/old.md", "Only in the checkout");
+            assert_eq!(read(tree, "docs/old.md"), old);
+            // Written whole it is that very file.
+            let whole = app.join("docs/both.md");
+            let both = is(&app, "docs/both.md", "Of the checkout");
+            assert_eq!(read(tree, &whole.to_string_lossy()), both);
+        }
+        // From a folder in it, too; and a path that is gone there is the checkout's.
+        let new = is(&inside, "docs/new.md", "Press Save");
+        assert_eq!(read(&inside.join("web"), "docs/new.md"), new);
+        let gone = inside.join("docs/old.md");
+        let old = is(&app, "docs/old.md", "Only in the checkout");
+        assert_eq!(read(&inside, &gone.to_string_lossy()), old);
+        // The checkout's says something else than one that is too long to read.
+        assert_eq!(read(&inside, "docs/long.md"), None);
+        assert_eq!(read(&inside, "docs/id_rsa.md"), None);
+        assert_eq!(read(&other, "docs/theirs.md"), None);
+        let both = is(&app, "docs/both.md", "Of the checkout");
+        assert_eq!(read(&other, "docs/both.md"), both);
     }
 
     #[test]
@@ -784,6 +916,7 @@ mod tests {
         let from = From {
             repo: "o/shop",
             cwd: Some(&dir),
+            trees: &[],
             gh: Some(gh()),
             signin: None,
             known: &[163],
@@ -820,6 +953,7 @@ mod tests {
         let mut from = From {
             repo: "o/shop",
             cwd: Some(&dir),
+            trees: &[],
             gh: Some(&gh),
             signin: None,
             known: &[],
