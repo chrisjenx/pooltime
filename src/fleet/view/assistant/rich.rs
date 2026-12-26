@@ -282,7 +282,30 @@ impl Linker<'_> {
             });
         }
         let (url, path) = links::address(addr, self.target?)?;
+        let (url, path) = self.in_worktree(addr, &url).unwrap_or((url, path));
         Some((To { url, fg: None }, path))
+    }
+
+    /// Where the file that was `written` with a path from the session's folder is really, when `url` has it
+    /// in the checkout and the session works in a worktree of that: its agent found it there.
+    fn in_worktree(&self, written: &str, url: &str) -> Option<(String, String)> {
+        let target = self.target?;
+        if written.starts_with(['/', '~']) || written.starts_with("file:") {
+            return None;
+        }
+        let folder = target.cwd.trim_end_matches('/');
+        let named = format!("{}/", looks::from_home(folder, folder));
+        self.looks.iter().find_map(|l| {
+            let here =
+                looks::in_checkout(&l.target).filter(|_| l.wont.as_deref() != Some("gone"))?;
+            let rel = here.strip_prefix(&named)?;
+            let there = target.url(format!("{folder}/{rel}").as_bytes(), None)?;
+            // Only which line of it.
+            let line = url.strip_prefix(&there)?;
+            let is = line.is_empty() || line.starts_with("?line=");
+            let found = target.url(l.target.as_bytes(), None)?;
+            is.then(|| (found + line, l.target.clone()))
+        })
     }
 
     /// A word outside any markdown link: a web address, one of the session's PR numbers, or
@@ -356,9 +379,11 @@ impl Linker<'_> {
             return around(Piece { text, to });
         }
         let found = self.target.map_or(Vec::new(), |t| links::refs(word, t));
-        let mut found: Vec<_> = (found.into_iter())
-            .map(|(n, l, url)| (n, l, Some(url)))
-            .collect();
+        let there = |(n, l, url): (usize, usize, String)| {
+            let is = self.in_worktree(&word[n..n + l], &url);
+            (n, l, Some(is.map_or(url, |(url, _)| url)))
+        };
+        let mut found: Vec<_> = found.into_iter().map(there).collect();
         // One is shortened also where nothing opens it.
         if self.names.is_some() {
             for (start, len, _) in links::refs(word, &Target::local("/")) {
@@ -1358,6 +1383,77 @@ mod tests {
             ]
         );
         assert!(!words.iter().flatten().any(|p| p.text.contains("file://")));
+    }
+
+    /// A path from the session's folder is a file of the worktree it works in, where its agent found that.
+    #[test]
+    fn a_relative_path_opens_the_file_of_the_worktree() {
+        for (root, base, before) in [
+            ("/tmp/shop", None, "file://"),
+            (
+                "/tmp/shop",
+                Some("http://127.0.0.1:9/t".to_owned()),
+                "http://127.0.0.1:9/t",
+            ),
+            (
+                "/home/u/shop",
+                Some("http://127.0.0.1:9/t".to_owned()),
+                "http://127.0.0.1:9/t",
+            ),
+        ] {
+            let target = Target {
+                base,
+                cwd: root.into(),
+            };
+            let shown = looks::from_home(root, root);
+            let look = |path: &str, wont: Option<&str>| Look {
+                target: format!("{shown}/.claude/worktrees/badges/{path}"),
+                wont: wont.map(str::to_owned),
+                ..Look::default()
+            };
+            let looks = [
+                look("docs/one.svg", None),
+                look("docs/gone.svg", Some("gone")),
+            ];
+            let l = Linker {
+                target: Some(&target),
+                looks: &looks,
+                ..Linker::default()
+            };
+            let to = |text: &str| -> String {
+                let words = l.words(text);
+                let mut all = words.iter().flatten().filter_map(|p| p.to.as_ref());
+                all.next()
+                    .unwrap_or_else(|| panic!("{text} {root}"))
+                    .url
+                    .clone()
+            };
+            let tree = format!(
+                "{}.claude/worktrees/badges/docs/one.svg",
+                match shown.as_str() {
+                    "/tmp/shop" => format!("{before}/tmp/shop/"),
+                    _ => format!("{before}/~/shop/"),
+                }
+            );
+            assert_eq!(to("see docs/one.svg."), tree);
+            assert_eq!(to("[the badge](docs/one.svg)"), tree);
+            assert_eq!(
+                to("docs/one.svg:3"),
+                format!(
+                    "{tree}{}",
+                    match before {
+                        "file://" => "",
+                        _ => "?line=3#L3",
+                    }
+                )
+            );
+            // One that is written whole, one it didn't find and one it didn't look for are what they say.
+            for path in ["docs/gone.svg", "docs/one.svg.bak/two.svg"] {
+                assert_eq!(to(path), format!("{before}{root}/{path}"));
+            }
+            let whole = format!("{root}/docs/one.svg");
+            assert_eq!(to(&whole), format!("{before}{whole}"));
+        }
     }
 
     #[test]
