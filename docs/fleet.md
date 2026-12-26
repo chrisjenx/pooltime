@@ -3167,7 +3167,7 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   dialog again when it is asked again. Such a decision still has what it asked and its options, without numbers, with
   `✔` at what you gave.
 - **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You left out 1 and added 3.`).
-- **Several questions** are tabs, `Ask Guests ✔ Extras Submit`: `←` `→` switch, and an answer goes on to the next
+- **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
   question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every question, cut
   to a row, and its answer with why, and which are yours, and is the only tab `enter` sends from: elsewhere it goes
   there once each question has one. Without [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as
