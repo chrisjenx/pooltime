@@ -1360,7 +1360,7 @@ impl UpdateProblem {
         let offline = (r.away || gone) && !m.is_some_and(|m| m.online);
         let reason = match (gone, offline) {
             (true, true) => String::new(),
-            (true, false) => "it was offline for too long after its update".into(),
+            (true, false) => WAS_OFFLINE_AFTER_UPDATE.into(),
             _ => update_cause(&r.target, why),
         };
         let mut p = UpdateProblem {
@@ -1431,6 +1431,9 @@ impl UpdateProblem {
 
 /// [`RolloutStatus::why`] of a machine that did not come back from its update.
 pub const OFFLINE_SINCE_UPDATE: &str = "it has been offline since its update";
+
+/// The same once it is back on the old version.
+pub const WAS_OFFLINE_AFTER_UPDATE: &str = "it was offline for too long after its update";
 
 /// Why the update to `version` failed, without what is said around it: an agent's `1.71.0 did
 /// not work here: it exited; still on 1.70.0` is `it exited`.

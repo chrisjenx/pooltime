@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fleet::proto::{
     update_cause, MachineInfo, MachineLocation, RolloutStatus, UpdateProblem, UpdateState,
-    OFFLINE_SINCE_UPDATE,
+    OFFLINE_SINCE_UPDATE, WAS_OFFLINE_AFTER_UPDATE,
 };
 use crate::version::Version;
 
@@ -215,7 +215,11 @@ impl Rollout {
             // It works there after all (it was slow to come back, or was put right by hand).
             let m = machines.iter().find(|m| m.name == st.machine);
             if !m.is_some_and(|m| m.online && version(m).is_some() && !goal.wants(m)) {
-                st.up_ms = None;
+                // Up on the version, then gone: that is what is wrong with it now.
+                if st.up_ms.take().is_some() && !m.is_some_and(|m| m.online) {
+                    st.away = true;
+                    st.why = OFFLINE_SINCE_UPDATE.into();
+                }
                 return;
             }
             if !over(*st.up_ms.get_or_insert(now_ms), STEADY_FOR, now_ms) {
@@ -335,7 +339,11 @@ impl Rollout {
                 return Told::Wait(format!("{} updates first", st.machine));
             }
             return Told::Wait(if st.machine == m.name {
-                let why = update_cause(&s.target, &st.why);
+                let why = match &*st.why {
+                    // It hears this, so it is back.
+                    OFFLINE_SINCE_UPDATE => WAS_OFFLINE_AFTER_UPDATE.into(),
+                    why => update_cause(&s.target, why),
+                };
                 format!("{OWN_FAILURE}{} failed: {why}", s.target)
             } else {
                 format!("the update to {} failed on {}", s.target, st.machine)
@@ -949,6 +957,9 @@ mod tests {
         assert_eq!(p.still().as_deref(), Some("still on 1.0.0"));
         let why = "it was offline for too long after its update";
         assert_eq!(p.reason.as_deref(), Some(why));
+        let told = t.r.told(&t.goal, &t.list[1]);
+        let says = format!("its update to 2.0.0 failed: {why}");
+        assert_eq!(told, Told::Wait(says));
         // One that is off is not said to wait; and no release tries a pin again.
         t.at("a-laptop").online = false;
         t.goal.pinned = true;
@@ -969,6 +980,25 @@ mod tests {
         assert_eq!((st.stopped, st.turn.as_deref()), (None, Some("m1")));
         assert_eq!(t.after(1), ["a-laptop"]);
         assert_eq!(t.r.problem(&t.list), None);
+    }
+
+    #[test]
+    fn one_put_right_that_goes_away_again_is_offline_not_still_on_the_new_version() {
+        let mut t = T::new();
+        t.after(0);
+        t.update("m1", UpdateState::Failed, 2);
+        t.after(1);
+        t.arrives("m1");
+        t.after(0);
+        t.at("m1").online = false;
+        t.after(0);
+        let p = t.r.problem(&t.list).unwrap();
+        assert_eq!(p.title, "m1: offline since its update to 2.0.0");
+        assert_eq!((p.still(), p.reason), (None, None));
+        // The minute starts again.
+        t.at("m1").online = true;
+        assert!(t.after(5).is_empty());
+        assert_eq!(t.after(1), ["m2"]);
     }
 
     #[test]
