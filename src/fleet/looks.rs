@@ -182,7 +182,9 @@ pub fn as_found(looks: &mut [Look], found: &mut Vec<Look>, cwd: &str, repo: &str
         }
         // Its agent looked for that path from another folder: nobody knows whether it is here.
         let from_there = rel.map(|rel| format!("/{rel}"));
-        if from_there.is_some_and(|rel| found.iter().any(|f| f.target.ends_with(&rel))) {
+        let file = |f: &&Look| !f.target.contains("://");
+        let mut files = found.iter().filter(file);
+        if from_there.is_some_and(|rel| files.any(|f| f.target.ends_with(&rel))) {
             l.wont = Some("gone".into());
         }
         found.retain(|f| !gone(f) || !same(f));
@@ -1958,6 +1960,31 @@ mod tests {
             inside: 0,
             judged: true,
         })
+    }
+
+    /// On GitHub too a file is only the session's own in its repository.
+    #[test]
+    fn a_file_on_github_is_ours_only_in_the_sessions_repository() {
+        let of = |target: &str, repo: &str| {
+            let mut own = vec![Look::new("x".into(), "/w/docs/x.md".into())];
+            let mut found = vec![Look::new("x".into(), target.into())];
+            as_found(&mut own, &mut found, "/w", repo);
+            (own[0].target.clone(), own[0].wont.clone())
+        };
+        let ours = "https://github.com/o/shop/blob/main/docs/x.md";
+        assert_eq!(of(ours, "O/shop"), (ours.into(), None));
+        let here = ("/w/docs/x.md".to_owned(), None);
+        for (target, repo) in [
+            ("https://github.com/o/other/blob/main/docs/x.md", "o/shop"),
+            (
+                "https://github.com/o/shop-two/blob/main/docs/x.md",
+                "o/shop",
+            ),
+            ("https://shop.example/docs/x.md", "o/shop"),
+            (ours, ""),
+        ] {
+            assert_eq!(of(target, repo), here, "{target} {repo}");
+        }
     }
 
     #[test]

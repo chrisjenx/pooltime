@@ -102,12 +102,9 @@ impl Text {
     fn new(source: usize, from: String, link: Option<String>, text: &str, comments: bool) -> Text {
         let lined = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut blocks = blocks(&shown(&lined, comments));
-        // What shows nothing at all is no line; a picture is one.
-        let nothing = |t: &str| wordless(t) && !t.contains("![") && !t.contains("<img");
-        blocks.retain(|b| {
-            !matches!(b.kind, Kind::Para | Kind::Item | Kind::Cite) || !nothing(b.body())
-        });
         for b in &mut blocks {
+            let words = matches!(b.kind, Kind::Para | Kind::Item | Kind::Cite);
+            b.bare = words && wordless(b.body());
             b.marks = Marks::of(if b.code() { "" } else { b.body() });
         }
         let mut lines = Vec::new();
@@ -123,7 +120,6 @@ impl Text {
                 }),
                 _ => {
                     let all = sentences(body).into_iter();
-                    let all = all.filter(|r| !nothing(&body[r.clone()]));
                     lines.extend(all.map(|part| Line { block, part }));
                 }
             }
@@ -175,7 +171,8 @@ impl Text {
             last = list(b, n + 1).1;
         }
         let mut out: BTreeMap<usize, bool> = self.of(first..last + 1).map(|l| (l, false)).collect();
-        if let Some(over) = first.checked_sub(1) {
+        if let Some(over) = before(b, first) {
+            out.extend(self.of(over + 1..first).map(|l| (l, false)));
             let all = self.of(over..over + 1);
             // All of one that leads in; of another paragraph above one only the end.
             let lead = !single || b[over].titles() || b[over].leads();
@@ -204,7 +201,9 @@ impl Text {
                 out.entry(l).or_insert(false);
             }
         }
-        if let Some(after) = self.para(Some(last + 1)) {
+        let after = (last + 1..b.len()).find(|i| !b[*i].bare);
+        if let Some(after) = self.para(after) {
+            out.extend(self.of(last + 1..after).map(|l| (l, false)));
             out.insert(self.of(after..after + 1).start, false);
         }
         if let Some(r) = self.remark_over(n) {
@@ -1226,35 +1225,62 @@ fn emphasis(text: &str, skip: &[bool]) -> Vec<(usize, usize, usize)> {
 }
 
 /// Whether `text`, with its markdown, has no words: a mark or a tag alone, a space, a picture. A sign
-/// ("\u{274c}") says something.
+/// ("\u{274c}") says something, and so do a link in angle brackets and whatever is code.
 pub fn wordless(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    // `<br>`, `</details>`, `<img src="a.png">`, a comment. Not `<https://...>`, `<me@shop.example>`.
+    let tag = |t: &str| {
+        let name = t[1..].strip_prefix('/').unwrap_or(&t[1..]);
+        let rest = name.trim_start_matches(is_name);
+        t.starts_with("<!--")
+            || (name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && rest.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>'))
+    };
+    let entity = |t: &str| {
+        let end = t
+            .bytes()
+            .take(10)
+            .position(|b| b == b';')
+            .filter(|n| *n > 1)?;
+        let name = t[1..end].strip_prefix('#').unwrap_or(&t[1..end]);
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric())
+            .then_some(end + 1)
+    };
+    let mut code = spans(text).into_iter().peekable();
+    let (mut at, mut tags, mut pictures) = (0, true, true);
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        // Code in what was cut is part of that.
+        while code.next_if(|r| r.start < at).is_some() {}
+        if let Some(r) = code.next_if(|r| r.start == at) {
+            if text[r.clone()].contains(|c: char| c != '`' && !c.is_whitespace()) {
+                return false;
+            }
+            at = r.end;
+            continue;
+        }
         let cut = match c {
-            '!' if rest.starts_with("![") => rest.find("](").and_then(|at| {
-                let end = rest[at..].find(')')?;
-                Some(at + end + 1)
-            }),
-            '<' if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!".contains(c)) => {
-                rest.find('>').map(|n| n + 1)
+            '!' if pictures && rest.starts_with("![") => {
+                let end = rest
+                    .find("](")
+                    .and_then(|n| Some(n + rest[n..].find(')')? + 1));
+                pictures = end.is_some();
+                end
             }
-            '&' => {
-                let end = rest.find(';').filter(|n| (2..10).contains(n));
-                end.filter(|n| {
-                    rest[1..*n]
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '#')
-                })
-                .map(|n| n + 1)
+            '<' if tags && tag(rest) => {
+                let end = rest.find('>').map(|n| n + 1);
+                tags = end.is_some();
+                end
             }
+            '&' => entity(rest),
             _ => None,
         };
         let shows = c.is_ascii_alphanumeric() || !(c.is_ascii() || c.is_whitespace() || unseen(c));
-        match cut {
-            Some(n) => rest = &rest[n..],
-            None if shows => return false,
-            None => rest = &rest[c.len_utf8()..],
+        if cut.is_none() && shows {
+            return false;
         }
+        at += cut.unwrap_or(c.len_utf8());
     }
     true
 }
@@ -1720,6 +1746,8 @@ struct Block {
     deep: usize,
     /// Of [`Block::body`].
     marks: Marks,
+    /// It has no words ([`wordless`]): what stands before or after something is beyond it.
+    bare: bool,
 }
 
 impl Block {
@@ -1805,6 +1833,7 @@ fn blocks(source: &str) -> Vec<Block> {
                 }
                 _ if line.is_empty() => {}
                 _ => out.push(Block {
+                    bare: false,
                     kind,
                     text: line.to_owned(),
                     deep,
@@ -1835,6 +1864,7 @@ fn blocks(source: &str) -> Vec<Block> {
                 b.text.push_str(line);
             }
             _ => out.push(Block {
+                bare: false,
                 text: line.to_owned(),
                 kind,
                 deep,
@@ -1898,7 +1928,7 @@ fn list(blocks: &[Block], n: usize) -> (usize, usize) {
             if matches!(b.kind, Kind::Head(_)) {
                 return false;
             }
-            apart |= b.kind == Kind::Para && b.deep <= deep;
+            apart |= b.kind == Kind::Para && !b.bare && b.deep <= deep;
         }
         let same = |b: &&Block| b.kind == Kind::Item && b.deep == blocks[j].deep;
         let before = blocks[..=i].iter().rev().find(same);
@@ -1919,13 +1949,18 @@ fn list(blocks: &[Block], n: usize) -> (usize, usize) {
     (first, last + more.count())
 }
 
+/// The next block above `n` that has words.
+fn before(blocks: &[Block], n: usize) -> Option<usize> {
+    (0..n).rev().find(|i| !blocks[*i].bare)
+}
+
 /// What stands over block `n`, whose list begins at `first`, and says what it is, the nearest first:
 /// the items it is in, the line that leads it in, and its headings.
 fn over(blocks: &[Block], n: usize, first: usize) -> Vec<&Block> {
     let mut out: Vec<&Block> = parents(blocks, n).into_iter().map(|i| &blocks[i]).collect();
     let me = &blocks[n];
     if !matches!(me.kind, Kind::Head(_)) {
-        let lead = first.checked_sub(1).map(|i| &blocks[i]);
+        let lead = before(blocks, first).map(|i| &blocks[i]);
         // "Never do the following." leads a list in, too. Over a paragraph it only stands beside that.
         let bars = |b: &Block| {
             let said = b.read();
