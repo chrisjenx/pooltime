@@ -101,6 +101,96 @@ pub(super) fn dialog_is(config_dir: &Path, session_id: &str, job_id: &str, want:
     }
 }
 
+/// The question dialogs in a transcript's end.
+#[derive(Debug, Default)]
+pub struct DialogRows {
+    /// Those with no answer yet: their ids and questions, as the tool was called with.
+    pub open: Vec<(String, Value)>,
+    pub done: Vec<DialogDone>,
+}
+
+/// A dialog that is over.
+#[derive(Debug)]
+pub struct DialogDone {
+    pub id: String,
+    failed: bool,
+    /// What each question was answered, by its text.
+    answers: Option<serde_json::Map<String, Value>>,
+}
+
+impl DialogDone {
+    /// Whether it was `given` that answered it.
+    pub fn is(&self, given: &crate::fleet::dialog::Given) -> bool {
+        let trimmed = |m: &serde_json::Map<String, Value>| {
+            let said = |v: &Value| v.as_str().unwrap_or_default().trim().to_owned();
+            let all = m.iter().map(|(k, v)| (k.clone(), said(v)));
+            let all: std::collections::BTreeMap<_, _> =
+                all.filter(|(_, v)| !v.is_empty()).collect();
+            all
+        };
+        match &self.answers {
+            Some(a) => trimmed(a) == trimmed(&given.answers),
+            None => !self.failed,
+        }
+    }
+}
+
+/// The question dialogs of the live conversation in the transcript at `path`. A dialog the owner
+/// wrote after (the session was stopped at it, and goes on without it) is not open.
+pub fn dialogs(path: &Path) -> Option<DialogRows> {
+    let text = read_tail(path)?;
+    let live = super::chain::open(path).ok();
+    let mut out = DialogRows::default();
+    for line in text.lines() {
+        if !line.contains(crate::fleet::dialog::TOOL)
+            && !line.contains("\"tool_result\"")
+            && !line.contains("\"human\"")
+        {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let shown = |uuid: &str| live.as_ref().is_none_or(|ix| ix.get().shows(uuid));
+        if row.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || !(row.get("uuid").and_then(Value::as_str)).is_none_or(shown)
+        {
+            continue;
+        }
+        if row.pointer("/origin/kind").and_then(Value::as_str) == Some("human") {
+            out.open.clear();
+        }
+        let content = row.pointer("/message/content").and_then(Value::as_array);
+        for c in content.into_iter().flatten() {
+            let of = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
+            match of("type") {
+                "tool_use" if of("name") == crate::fleet::dialog::TOOL => {
+                    let questions = c.pointer("/input/questions").cloned();
+                    out.open
+                        .push((of("id").to_owned(), questions.unwrap_or_default()));
+                }
+                "tool_result" => {
+                    let id = of("tool_use_id");
+                    let Some(at) = out.open.iter().position(|(open, _)| open == id) else {
+                        continue;
+                    };
+                    out.open.remove(at);
+                    out.done.push(DialogDone {
+                        id: id.to_owned(),
+                        failed: c.get("is_error").and_then(Value::as_bool) == Some(true),
+                        answers: row
+                            .pointer("/toolUseResult/answers")
+                            .and_then(Value::as_object)
+                            .cloned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn read_state(config_dir: &Path, job_id: &str) -> Option<Value> {
     let job = super::jobfiles::job_path(config_dir, job_id)?;
     serde_json::from_str(&std::fs::read_to_string(job.join("state.json")).ok()?).ok()
@@ -227,6 +317,9 @@ fn read_tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// What a view is shown in place of a credential.
+pub const HIDDEN: &str = "•••";
+
 /// `s` with credentials masked ([`crate::redact`]).
 pub fn redact(s: &str) -> String {
     redact_prefix(s, usize::MAX)
@@ -235,7 +328,7 @@ pub fn redact(s: &str) -> String {
 /// The start of [`redact`]`(s)`: all of it when that is at most `max` bytes, else a prefix of it
 /// longer than `max` ([`crate::redact::redact_prefix`]).
 pub fn redact_prefix(s: &str, max: usize) -> String {
-    crate::redact::redact_prefix(s, "•••", max)
+    crate::redact::redact_prefix(s, HIDDEN, max)
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -306,6 +399,11 @@ pub fn local_images(text: &str, found: &mut Vec<String>) {
             found.push(p);
         }
     }
+}
+
+/// The questions of a dialog called with `input`, as views are shown them.
+pub fn questions(input: &Value) -> Vec<Question> {
+    parse_question(input)
 }
 
 fn parse_question(input: &Value) -> Vec<Question> {

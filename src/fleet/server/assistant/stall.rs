@@ -594,6 +594,15 @@ fn dialog_print(sid: &str, q: &OpenQuestion) -> String {
     hex::encode(h.finalize())
 }
 
+/// The fingerprint of the item about session `sid`'s dialog with this call `id`.
+pub fn dialog_of(sid: &str, id: &str) -> String {
+    let q = OpenQuestion {
+        tool_use_id: id.to_owned(),
+        ..OpenQuestion::default()
+    };
+    dialog_print(sid, &q)
+}
+
 /// The question in the session's text that its open dialog asks too, and nothing else.
 pub fn joined(s: &FleetSession, peek: &Peek) -> Option<String> {
     let dialog = &open_dialog(peek)?.questions;

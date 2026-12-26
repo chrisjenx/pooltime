@@ -4591,6 +4591,8 @@ mod tests {
             place: None,
             asked: None,
             queued: false,
+            answers: Vec::new(),
+            hook: false,
         }
     }
 

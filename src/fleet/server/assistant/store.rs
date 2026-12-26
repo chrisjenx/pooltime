@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::repo_project;
 use crate::config::{Care, Level};
 use crate::fleet::ask::{self, Askable, Missing, Refusal};
+use crate::fleet::dialog::DialogAnswer;
 use crate::fleet::grounds;
 use crate::fleet::looks::Look;
 use crate::fleet::proto::{
@@ -349,6 +350,15 @@ pub struct Item {
     /// that next starts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// What the owner answered to each question of its dialog, where they answered by question.
+    /// Text, kept as `owner_text` is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<DialogAnswer>,
+    /// Claude Code's hook waits beside its dialog now, so each question can get an answer of its
+    /// own ([`SessionInfo::dialog_hook`](crate::fleet::proto::SessionInfo::dialog_hook)). Said on
+    /// the way to a view, never stored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hook: bool,
 }
 
 impl Item {
@@ -554,7 +564,7 @@ const ITEM_COLS: &str = "id, profile, text_stored, session_id, machine, project,
     care, kind, stall, question, steps, suggested_answers, reply, reason, precedent, confidence, \
     always_ask, decision_key, fingerprint, created_at, resolved_at, resolution, owner_text, outcome, \
     safe_would_send, owner_always_ask, to_check, wrong_note, brief, \
-    judged_at, ask, looks, question_at, in_text, unread, place, asked, queued";
+    judged_at, ask, looks, question_at, in_text, unread, place, asked, queued, answers";
 
 /// The note of when deliveries began to be recorded without a gap.
 const DELIVERIES: &str = "deliveries_from";
@@ -668,6 +678,11 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
             .get::<_, Option<String>>(38)?
             .and_then(|s| serde_json::from_str(&s).ok()),
         queued: row.get(39)?,
+        answers: row
+            .get::<_, Option<String>>(40)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        hook: false,
     })
 }
 
@@ -853,6 +868,7 @@ impl AssistantStore {
             ("place", "TEXT"),
             ("asked", "TEXT"),
             ("queued", "INTEGER NOT NULL DEFAULT 0"),
+            ("answers", "TEXT"),
         ] {
             add_column(&conn, "assistant_items", col, decl)?;
         }
@@ -948,7 +964,7 @@ impl AssistantStore {
             &format!(
                 "INSERT INTO assistant_items ({}) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                 ?)",
+                 ?, ?)",
                 ITEM_COLS
             ),
             params![
@@ -1004,6 +1020,9 @@ impl AssistantStore {
                     .map(serde_json::to_string)
                     .transpose()?,
                 item.queued,
+                (keep && !item.answers.is_empty())
+                    .then(|| serde_json::to_string(&item.answers))
+                    .transpose()?,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1519,6 +1538,15 @@ impl AssistantStore {
         self.conn().execute(
             "UPDATE assistant_items SET owner_text = ?2 WHERE id = ?1 AND text_stored = 1",
             params![id, text],
+        )?;
+        Ok(())
+    }
+
+    /// What the owner answered, by question; kept only for a profile that stores text.
+    pub fn set_answers(&self, id: i64, answers: &[DialogAnswer]) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE assistant_items SET answers = ?2 WHERE id = ?1 AND text_stored = 1",
+            params![id, serde_json::to_string(answers)?],
         )?;
         Ok(())
     }
@@ -2333,6 +2361,8 @@ pub(crate) mod tests {
             place: None,
             asked: None,
             queued: false,
+            answers: Vec::new(),
+            hook: false,
         }
     }
 

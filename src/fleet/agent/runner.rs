@@ -604,6 +604,7 @@ pub async fn run_launched(
         _ = old_pins_loop(&profiles, &home, &pooltime_home) => {}
         _ = command_loop(&cfg, &profiles, &link, &resend, &refs, &ledger, &ports, &updates, &move_ctx, peers.as_ref()) => {}
         _ = peers_task => {}
+        _ = super::dialogs::listen(profiles.clone(), state_dir(&cfg), cfg.dialogs.answers, resend.clone()) => {}
         _ = resource_loop(&cfg, &profiles, &tracker, &updates) => {}
         // Writes only ever go to the default profile.
         _ = share_loop(&cfg, &profiles, Some(&link), &tracker, peers.as_ref()) => {}
@@ -1168,6 +1169,7 @@ async fn report_loop(
                     );
                 }
                 refs.apply(&mut sessions);
+                profiles.dialogs().mark(&mut sessions);
                 shell_checks.look(profiles, &mut sessions, complete, crate::util::now_ms());
                 if cfg.tunnel.enabled {
                     ports.fill(&mut sessions, &home).await;
@@ -1195,6 +1197,7 @@ async fn report_loop(
                 report.ssh_open = u32::try_from(updates.shells().open_count()).ok();
                 moves.sweep_kept();
                 report::add_moves(&mut report, moves.progress(), moves.any_unfinished());
+                report::add_dialogs(&mut report, profiles.dialogs().listening());
                 if let Some(m) = peers {
                     let part = peers_part(m, &by_id, &report.sessions).await;
                     report::add_peers(&mut report, &cfg.peers, part);
@@ -3243,6 +3246,7 @@ async fn execute(
         queued.command,
         Command::Dispatch { .. }
             | Command::Reply { .. }
+            | Command::Answer { .. }
             | Command::SetModel { .. }
             | Command::Respawn { .. }
             | Command::Rewind { dry_run: false, .. }
@@ -4061,6 +4065,30 @@ async fn handle(
                 .await?;
             Ok(done(session_id))
         }
+        Command::Answer {
+            session_id,
+            dialog,
+            answers,
+            images,
+        } => {
+            let path = cli.transcript_file(session_id, None).await?;
+            let dir = super::images::dir();
+            let hooks = profiles.dialogs();
+            let answer = hooks.answer(session_id, &path, dialog, answers, images, &dir);
+            let r = answer.await;
+            tracing::info!(
+                session = %session_id,
+                outcome = if r.ok { "ok" } else { r.error.as_deref().unwrap_or("failed") },
+                "answer to a dialog"
+            );
+            if r.ok {
+                crate::fleet::claude::model::note_reply(session_id);
+            }
+            Ok(CommandResult {
+                session_id: Some(session_id.clone()),
+                ..r
+            })
+        }
         Command::SetModel {
             session_id,
             model,
@@ -4401,6 +4429,7 @@ fn session_of_mut(command: &mut Command) -> Option<&mut String> {
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::Answer { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
@@ -4447,6 +4476,7 @@ fn session_of(command: &Command) -> Option<&str> {
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::Answer { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }
@@ -4522,6 +4552,7 @@ fn kind_of(command: &Command) -> &'static str {
         Command::Rename { .. } => "rename",
         Command::SetOrder { .. } => "set_order",
         Command::Reply { .. } => "reply",
+        Command::Answer { .. } => "answer",
         Command::SetModel { .. } => "set_model",
         Command::Respawn { .. } => "respawn",
         Command::MovePin { .. } => "move_pin",
@@ -4592,6 +4623,7 @@ fn target_of(command: &Command) -> &str {
         | Command::Rename { session_id, .. }
         | Command::SetOrder { session_id, .. }
         | Command::Reply { session_id, .. }
+        | Command::Answer { session_id, .. }
         | Command::SetModel { session_id, .. }
         | Command::Respawn { session_id }
         | Command::MovePin { session_id, .. }

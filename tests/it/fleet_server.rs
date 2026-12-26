@@ -4032,6 +4032,242 @@ async fn a_start_with_an_effort_goes_only_to_an_agent_that_takes_it() {
     assert_eq!(sent.await.unwrap()["machine"], "new");
 }
 
+// ---- Answers to a dialog, question by question, through the plugin's hook. ----
+
+/// The command Claude Code runs beside a question dialog, as the pooltime plugin has it.
+fn dialog_hook() -> String {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let hook = &v["hooks"]["PermissionRequest"][0];
+    assert_eq!(hook["matcher"], "AskUserQuestion");
+    hook["hooks"][0]["command"].as_str().unwrap().to_owned()
+}
+
+/// [`dialog_hook`] as Claude Code runs it, with `pooltime` found in `bin` and its home at `home`.
+fn run_dialog_hook(bin: &Path, home: &Path, input: &Value) -> std::process::Child {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", &dialog_hook()])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", home)
+        .env("POOLTIME_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = procs::spawn(&mut c);
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes());
+    child
+}
+
+#[test]
+fn the_dialog_hook_says_nothing_where_pooltime_is_missing_old_or_has_no_agent() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let pooltime = bin.join("pooltime");
+    let quiet = |what: &str| {
+        let out = run_dialog_hook(&bin, d.path(), &json!({}))
+            .wait_with_output()
+            .unwrap();
+        let said = (out.status.code(), out.stdout.len(), out.stderr.len());
+        assert_eq!(said, (Some(0), 0, 0), "{what}: {out:?}");
+    };
+    // One from before the hook: it knows no such command.
+    std::fs::write(
+        &pooltime,
+        "#!/bin/sh\necho 'unrecognized subcommand' >&2\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&pooltime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    quiet("old");
+    std::fs::remove_file(&pooltime).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), &pooltime).unwrap();
+    quiet("no agent");
+}
+
+/// Claude Code went away without a word to the hook, which waits on an agent that says nothing: it
+/// is not left behind.
+#[test]
+fn a_dialog_hook_ends_when_its_parent_is_gone() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::time::Instant;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("fleet")).unwrap();
+    let listener = UnixListener::bind(d.path().join("fleet/hook.sock")).unwrap();
+    let input = d.path().join("input");
+    std::fs::write(&input, "{}").unwrap();
+    // The parent: it starts the hook and stays until its own input closes.
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", "\"$0\" agent dialog-hook < \"$1\" & read -r x"])
+        .arg(env!("CARGO_BIN_EXE_pooltime"))
+        .arg(&input)
+        .env("HOME", d.path())
+        .env("POOLTIME_HOME", d.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut parent = procs::spawn(&mut c);
+    listener.set_nonblocking(true).unwrap();
+    let end = Instant::now() + E2E_WAIT;
+    let mut hook = loop {
+        match listener.accept() {
+            Ok((c, _)) => break c,
+            Err(_) => assert!(Instant::now() < end, "the hook never came"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    hook.set_nonblocking(false).unwrap();
+    hook.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut said = [0; 256];
+    assert!(hook.read(&mut said).unwrap() > 0, "it says what it is for");
+    let _ = parent.stdin.take().unwrap().write_all(b"\n");
+    parent.wait().unwrap();
+    // An error here is the time limit: the hook is still there. (It ends with this connection.)
+    assert_eq!(hook.read(&mut said).expect("the hook ends"), 0);
+}
+
+/// Claude Code 2.1.358 writes an open dialog's row to the transcript only where a `PreToolUse` hook
+/// matches the tool; without the row neither the agent nor the assistant sees the dialog.
+#[test]
+fn the_plugin_makes_claude_code_write_an_open_dialog_down() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/pooltime/hooks/hooks.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let hook = &v["hooks"]["PreToolUse"][0];
+    assert_eq!(hook["matcher"], "AskUserQuestion");
+    let command = hook["hooks"][0]["command"].as_str().unwrap();
+    let out = procs::output(Command::new("/bin/sh").args(["-c", command]).env_clear());
+    let said = (out.status.code(), out.stdout.len(), out.stderr.len());
+    assert_eq!(said, (Some(0), 0, 0), "it decides nothing: {out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dialogs_questions_are_answered_one_by_one_end_to_end() {
+    use std::io::Write;
+    let f = assistant_fleet(AssistantCfg::default(), PushCfg::default()).await;
+    let view = f.join(Role::View, "laptop").await;
+    let m = Machine::new(&[".claude-personal"]);
+    m.pooled(".claude-personal");
+    let repo = m.repo("o/shop-app");
+    m.session(".claude-personal", "aaaa1111", "cart", &repo, true);
+    let sid = session_id("aaaa1111");
+    let project = m.profile(".claude-personal").join("projects/shop");
+    std::fs::create_dir_all(&project).unwrap();
+    let transcript = project.join(format!("{sid}.jsonl"));
+    let questions = json!([
+        {"question": "Which color?", "header": "Color", "multiSelect": false,
+         "options": [{"label": "Red", "description": "warm"}, {"label": "Blue"}]},
+        {"question": "Which fruits?", "header": "Fruits", "multiSelect": true,
+         "options": [{"label": "Apple"}, {"label": "Plum"}]},
+        {"question": "Which size?", "header": "Size", "multiSelect": false,
+         "options": [{"label": "S"}, {"label": "M"}]},
+    ]);
+    let row = |v: Value| {
+        let mut file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(file, "{v}").unwrap();
+    };
+    row(json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "AskUserQuestion",
+         "input": {"questions": questions}}]}}));
+    let cfg = m.join(&f, "mini", &[".claude-personal"]).await;
+    let agent = crate::fleet_agent::spawn_agent_with(cfg, m.cli());
+    let socket = m.fleet_dir().join("hook.sock");
+    soon("the agent listening", async || socket.exists()).await;
+
+    let bin = m.root.path().join("tools");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pooltime"), bin.join("pooltime")).unwrap();
+    let input = json!({"session_id": sid, "transcript_path": transcript,
+        "hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
+        "tool_input": {"questions": questions}});
+    let hook = run_dialog_hook(&bin, m.root.path(), &input);
+
+    let mut id = 0;
+    soon("the item, with its hook waiting", async || {
+        let o = get_json(&f, "/fleet/v1/assistant", &view).await;
+        let i = &o["needs_you"][0];
+        id = i["id"].as_i64().unwrap_or_default();
+        i["hook"] == true
+    })
+    .await;
+    // Claude Code: what the hook prints is the dialog's answer.
+    let session = tokio::task::spawn_blocking({
+        let (questions, transcript) = (questions.clone(), transcript.clone());
+        move || {
+            let out = hook.wait_with_output().unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let given = v["hookSpecificOutput"]["decision"]["updatedInput"].clone();
+            let done = json!({"type": "user",
+                "toolUseResult": {"questions": questions, "answers": given["answers"]},
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "x"}]}});
+            let mut file = std::fs::File::options()
+                .append(true)
+                .open(transcript)
+                .unwrap();
+            writeln!(file, "{done}").unwrap();
+            given
+        }
+    });
+    let answers = json!([
+        {"question": "Which color?", "words": "dark green, please"},
+        {"question": "Which fruits?", "picked": ["Apple", "Plum"], "note": "ripe ones"},
+    ]);
+    let r = f
+        .req(
+            "POST",
+            &format!("/fleet/v1/assistant/items/{id}/answer"),
+            Some(&view),
+            Some(json!({"answers": answers})),
+        )
+        .await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["sent_as"], "answers", "{v}");
+    assert_eq!(v["resolution"], "answered");
+    assert_eq!(v["answers"], answers);
+    assert_eq!(
+        session.await.unwrap(),
+        json!({"questions": questions,
+            "answers": {"Which color?": "dark green, please", "Which fruits?": "Apple, Plum"},
+            "annotations": {"Which fruits?": {"notes": "ripe ones"}}})
+    );
+
+    // Answered in the session instead: the next dialog's hook ends by itself, saying nothing.
+    row(json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "toolu_2", "name": "AskUserQuestion",
+         "input": {"questions": questions}}]}}));
+    let hook = run_dialog_hook(&bin, m.root.path(), &input);
+    soon("the next dialog's hook waiting", async || {
+        let snap = get_json(&f, "/fleet/v1/sessions", &view).await;
+        snap["sessions"][0]["dialog_hook"] == "toolu_2"
+    })
+    .await;
+    row(
+        json!({"type": "user", "toolUseResult": {"answers": {"Which size?": "M"}},
+        "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_2", "content": "x"}]}}),
+    );
+    let out = tokio::task::spawn_blocking(move || hook.wait_with_output().unwrap());
+    let out = tokio::time::timeout(E2E_WAIT, out).await.unwrap().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    agent.stop().await;
+}
+
 #[tokio::test]
 async fn one_machine_at_a_time_is_sent_to_the_servers_version() {
     use pooltime::fleet::proto::{MachineLocation, MachineUpdate, UpdateState};

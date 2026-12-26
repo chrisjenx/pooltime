@@ -531,6 +531,9 @@ enabled = true                    # false: take no uploads (the app offers no Fi
 [attach]                          # see "Opening a session"
 enabled = true                    # false: not offered here; views then use ssh if the machine has a target
 
+[dialogs]                         # see "Each question of a dialog its own answer"
+answers = true                    # false: an answer from a view goes as one text, for all questions
+
 [shell]                           # see "SSH to any fleet machine"
 enabled = true                    # false: take no shells here and open none from here
 allow_from = []                   # who may open one here ("NAME", "view:NAME"); empty: every fleet machine
@@ -2673,7 +2676,67 @@ send them again. Moving such a session does not take the waiting words along unl
 first. With a dialog open, `text` becomes the answer to its first question, whatever it says, and the
 dialog closes with the others unanswered. So for one question send the option's label, several labels
 with `, ` between them, your own words, or both in one text; for several questions send one text with a
-line to each (`Header: answer`).
+line to each (`Header: answer`), or answer each question by itself, as follows.
+
+#### Each question of a dialog its own answer
+
+The pooltime plugin has a hook that Claude Code runs beside an open `AskUserQuestion` dialog. It
+waits for an answer from a view, while you can still answer the dialog in the session. The first
+answer counts. In place of `text`, the route above takes `answers` (`assistant_answers` in
+`server_capabilities`):
+
+```json
+{"answers": [
+  {"question": "Which color?", "words": "dark green"},
+  {"question": "Which fruits?", "picked": ["Apple", "Plum"], "note": "ripe ones"}
+]}
+```
+
+- `question` is the question's text and `picked` the labels, both as the item's `dialog` has them.
+  `words` is an answer in your own words, `note` a remark on the answer. A question takes one label
+  or your words; one with `multi_select` takes several labels, and words too. Leave a skipped
+  question out: the session is told only what you answered. Not with `text`.
+- An open item has `hook: true` while a hook waits beside its dialog, and the session has
+  `dialog_hook`, the dialog's id. Without a hook, `answers` are sent as one text, as above: the
+  first question gets all of it. The response's `sent_as` says which it was, `answers` or
+  `message`.
+- The item is closed as answered, with `answers` on it: kept only for a profile that stores text.
+  For any other they are on their way in memory only.
+
+| Refused with | When | The item |
+|---|---|---|
+| `400` | the answers don't fit the dialog: another question or label, two answers to one question, nothing in one | stays open |
+| `409`, `code: "moved_on"` | that dialog is not the one open now | stays open |
+| `409`, `code: "hidden_label"` | no hook waits, and a picked label has a hidden part (`•••`, as for a token): a message with it would not say which option. Pick it in the session, or answer in your own words | stays open |
+| `409`, `code: "answered_first"` | you answered in the session first; what you sent was not used | closes at the next look |
+| `504` | the answer was handed over, and the session did not show within 10 s that it took it: look there before you send again | stays open |
+
+The assistant's own answers don't go this way: what it may send, and when, is as before.
+
+**Pictures** (`images`) can't be handed over as pictures, as a dialog's answers are text. The
+machine saves each and puts its path in the words or the note that name it (`[Image #1]`), so the
+session can open it. An answer of labels alone has no place for one: add a note.
+
+**What it needs.** The pooltime plugin in the session's Claude Code profile, an agent that serves
+that profile, and a session in the fleet (a background one). In any other case the hook ends at
+once and says nothing, and the dialog is as without it. So it does when two questions, or two
+options of one, look the same because what differs is hidden. An agent brings the plugin up to date when
+it starts and once a day (see [Through the fleet server](#through-the-fleet-server)); a session
+that runs already keeps the hooks it started with until it is restarted or you type
+`/reload-plugins` there. When the agent restarts, its waiting hooks end, and the dialogs open then
+take one text.
+
+The plugin also has a `PreToolUse` hook for the tool that does nothing. Claude Code (2.1.358)
+writes an open dialog to the transcript only where such a hook matches; otherwise it does so once
+the dialog is answered, and until then neither the agent nor the assistant can see its questions.
+
+**Who can answer.** The hook reaches the agent over a socket in its fleet folder,
+`~/.pooltime/fleet/hook.sock`. Only your user can open the folder and the socket, and the agent
+turns away a caller of any other user. A path too long for a socket (over 103 bytes on a Mac) turns
+the feature off, with a warning in the agent's log.
+
+**Turning it off** on a machine: `[dialogs]` `answers = false` in its `agent.toml`, then restart
+the agent.
 
 **To check** lists what is for when you have a minute: loose ends that ask nothing (a finished
 session with a PR up for review), guesses an earlier version sent that you have not kept yet, and any
