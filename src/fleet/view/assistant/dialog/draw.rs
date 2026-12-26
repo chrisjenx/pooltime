@@ -10,11 +10,11 @@ use super::super::block::{act_spans, wrap_spans, Fit, Frame};
 use super::super::brief::{told, Brief};
 use super::super::first::Stage;
 use super::super::home::{clip, ends};
-use super::super::page::{page_frame, page_width, SIDE_FROM};
+use super::super::page::{page_frame, SIDE_FROM};
 use super::super::reply::CHANGED;
 use super::super::rich::{note_row, CardLines, Linker, Names, Row};
 use super::super::{clock, message_lines, one_line, wrap, AItem, App, Open, Reads};
-use super::about::{about, asked_as, lines, About, Asks, ASK_MOST};
+use super::about::{about, lines, About, Asks, ASK_MOST};
 use super::job::{in_message, opens_at, passage};
 use super::{is_job, rests_on, Fill, Slot, Tab, MARK, OWN};
 use crate::config::Level;
@@ -140,23 +140,6 @@ fn more_text(f: &Fill, of: usize) -> String {
 }
 
 impl App {
-    /// Whether question `n` of the answers `f` has more to it than one looks at in passing.
-    pub(in crate::fleet::view::assistant) fn dialog_is_long(
-        &self,
-        i: &AItem,
-        f: &Fill,
-        n: usize,
-        width: usize,
-    ) -> bool {
-        let one = Fill {
-            tab: Tab::Question(n),
-            ..f.clone()
-        };
-        let frame = page_frame(page_width(width), Fit::LEAST);
-        let room = frame.edge.saturating_sub(frame.indent).max(8);
-        about(i, &one, self.width as usize >= SIDE_FROM).is_long(Linker::default(), room)
-    }
-
     /// What the owner reads of the question that `f` of `i` shows before an answer to it goes.
     pub(in crate::fleet::view::assistant) fn dialog_asked(&self, i: &AItem, f: &Fill) -> String {
         about(i, f, self.width as usize >= SIDE_FROM).asked()
@@ -1007,21 +990,38 @@ impl App {
         let at = fr.indent + head + 2;
         let room = fr.edge.saturating_sub(at).max(8);
         let first = out.len();
+        let beside = self.width as usize >= SIDE_FROM;
         let mut read = 0;
         for (n, s) in f.of.iter().enumerate() {
             let label = format!("{}:", cut_cols(&s.header(), head.saturating_sub(1)));
             let gap = " ".repeat((head + 2).saturating_sub(label.width()));
             let mut spans = vec![Span::raw(" ".repeat(fr.indent)), Span::raw(label + &gap)];
-            if fr.full || fr.fit.asks {
-                // What each is the answer to.
-                let asks = linker.shown(&one_line(&asked_as(i, &s.q).ask));
-                spans.push(Span::styled(cut_cols(&asks, room), grey));
-                let mut row = Line::from(spans);
-                note_row(&mut row, Row::Asks(n));
-                note_row(&mut row, Row::Read(read));
-                read += 1;
-                out.push(row);
-                spans = vec![Span::raw(" ".repeat(at))];
+            if fr.full || fr.fit.asks > 0 {
+                // What each is the answer to, in as many rows as there is room for.
+                let one = Fill {
+                    tab: Tab::Question(n),
+                    ..f.clone()
+                };
+                let most = if fr.full { ASK_MOST } else { fr.fit.asks };
+                let (rows, whole) = about(i, &one, beside).in_short(linker, room, most);
+                let of = rows.len();
+                let from = out.len();
+                for (mark, words) in rows {
+                    spans.push(Span::styled(mark, grey));
+                    out.rich(spans, words, grey);
+                    spans = vec![Span::raw(" ".repeat(at))];
+                }
+                out.plain_links(from);
+                for (at, l) in out.lines[from..].iter_mut().enumerate() {
+                    if whole {
+                        note_row(l, Row::Asks { n, at, of });
+                    }
+                    // The page is no place to scroll to them.
+                    if fr.full {
+                        note_row(l, Row::Read(read));
+                        read += 1;
+                    }
+                }
             }
             let from = out.len();
             let marked = s.marked();

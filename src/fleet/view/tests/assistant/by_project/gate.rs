@@ -634,7 +634,7 @@ fn a_narrow_footer_names_a_long_act_first() {
 }
 
 /// Enough to find each of the ways that were found, in a few seconds.
-const SEEDS: u64 = 10;
+const SEEDS: u64 = 14;
 
 /// The next of a fixed run of numbers, below `n`.
 fn next(s: &mut u64, n: usize) -> usize {
@@ -658,6 +658,17 @@ fn some(s: &mut u64) -> Vec<Value> {
             3 => v["asked"]["text"] = json!("I deleted the staging shop."),
             _ => {}
         }
+        // Now and then a question ends with what it hangs on, in words of its own.
+        for q in v["brief"]["dialog"].as_array_mut().unwrap() {
+            if next(s, 3) == 0 {
+                let (a, b) = (next(s, 1 << 30), next(s, 1 << 30));
+                let ends = format!(
+                    "What came in since the copy of May is lost with z{a}z, and nobody at the shop can \
+                     bring that back once it is done, but for z{b}z."
+                );
+                q["question"] = json!(format!("{} {ends}", q["question"].as_str().unwrap()));
+            }
+        }
     }
     out
 }
@@ -670,7 +681,7 @@ fn packed(t: &str) -> String {
 /// showed, and no word the owner typed is ever gone.
 #[test]
 fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
-    let (mut answers, mut back, mut closed) = (0, 0, 0);
+    let (mut answers, mut back, mut closed, mut hung) = (0, 0, 0, 0);
     for seed in 1..=SEEDS {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let size = [WIDE, SMALL][seed as usize % 2];
@@ -678,7 +689,9 @@ fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
         let mut t = Instant::now() + Duration::from_secs(1000);
         let (mut typed, mut sent, mut log) = (0, String::new(), Vec::<String>::new());
         let mut last = draw_at(&a, size, t);
+        let (mut listed, mut seen) = (Vec::new(), String::new());
         for _ in 0..70 {
+            seen.push_str(&last);
             t += Duration::from_millis([90, 700, 2500][next(&mut s, 3)]);
             let writing = a.assistant.writing();
             let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
@@ -720,7 +733,8 @@ fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
                     closed += usize::from(all.len() < 5);
                     let ids: Vec<&Value> = all.iter().map(|v| &v["id"]).collect();
                     log.push(format!("refresh {ids:?}"));
-                    refresh(&mut a, all);
+                    refresh(&mut a, all.clone());
+                    listed = all;
                     if next(&mut s, 3) > 0 {
                         last = draw_at(&a, size, t);
                     }
@@ -735,6 +749,21 @@ fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
                 answers += 1;
                 let sends = matches!(k.code, KeyCode::Enter | KeyCode::Char('y'));
                 assert!(sends && k.modifiers.is_empty(), "{seed}: {log:?}");
+                // Every row of each of its questions was drawn before.
+                let of = listed.iter().filter(|v| v["id"] == json!(id));
+                for v in of {
+                    let all = v["brief"]["dialog"].to_string();
+                    let marks = all.split(|c: char| !c.is_ascii_alphanumeric());
+                    for m in marks.filter(|w| w.len() > 3 && w.starts_with('z') && w.ends_with('z'))
+                    {
+                        hung += 1;
+                        assert!(
+                            seen.contains(m),
+                            "{seed}: {id} {m} {log:?}\n{} {all}",
+                            &seen[seen.len().saturating_sub(9000)..]
+                        );
+                    }
+                }
                 let shown = packed(&last);
                 for line in text.lines() {
                     // A label may be cut in no place but where it wraps.
@@ -791,8 +820,8 @@ fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
         }
     }
     assert!(
-        answers > 40 && back > 15 && closed > 40,
-        "{answers} {back} {closed}"
+        answers > 40 && back > 15 && closed > 40 && hung > 10,
+        "{answers} {back} {closed} {hung}"
     );
 }
 

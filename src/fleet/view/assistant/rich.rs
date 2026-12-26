@@ -817,8 +817,8 @@ pub enum Row {
     Must(usize),
     /// Of what `enter` does.
     Does(usize),
-    /// What question that is asks, in one row.
-    Asks(usize),
+    /// Beside the answers together: row `at` of the `of` rows that question `n` has, all of which are there.
+    Asks { n: usize, at: usize, of: usize },
     /// The line of that place, for where a screen has it.
     Line(usize),
 }
@@ -832,7 +832,8 @@ pub fn note_row(line: &mut Line, is: Row) {
         Row::Read(n) => (0, n),
         Row::Must(n) => (1, n),
         Row::Does(n) => (2, n),
-        Row::Asks(n) => (3, n),
+        // No more than `ASK_MOST` rows.
+        Row::Asks { n, at, of } => (3, (n << 4) | ((at & 3) << 2) | (of & 3)),
         Row::Line(n) => (4, n),
     };
     let n = u16::try_from(n).unwrap_or(u16::MAX).to_be_bytes();
@@ -854,7 +855,11 @@ pub fn rows_noted<'a>(line: &'a Line) -> impl Iterator<Item = Row> + 'a {
             0 => Row::Read(n),
             1 => Row::Must(n),
             2 => Row::Does(n),
-            3 => Row::Asks(n),
+            3 => Row::Asks {
+                n: n >> 4,
+                at: (n >> 2) & 3,
+                of: n & 3,
+            },
             _ => Row::Line(n),
         })
     })

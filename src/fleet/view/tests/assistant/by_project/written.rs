@@ -328,8 +328,10 @@ fn a_short_screen_points_to_the_card() {
 #[test]
 fn of_several_each_is_read() {
     let mut v = samples("needs_you", &[1]).remove(0);
-    let more = "Say no if the flag is still on.";
+    // More rows than there are beside the answers.
+    let more = "Say no if the flag is still on.\n- one\n- two\n- three";
     let q = format!("{MORE} Do we ask at the end? {more}");
+    let more = "Say no if the flag is still on.";
     v["brief"]["dialog"][2]["question"] = json!(q);
     v["asked"]["dialog"][2]["question"] = json!(q);
     let mut a = by_hand(page_of(vec![v]), WIDE);

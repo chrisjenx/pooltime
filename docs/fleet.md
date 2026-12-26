@@ -3186,9 +3186,10 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   `✔` at what you gave.
 - **Pick any**: `space` or a number ticks a box. The row under them says what you changed (`You left out 1 and added 3.`).
 - **Several questions** are tabs, `Ask  Guests ✔   Extras   Submit`: `←` `→` switch, and an answer goes on to the next
-  question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every question, cut
-  to a row, and its answer with why, and which are yours, and is the only tab `enter` sends from: elsewhere it goes
-  there once each question has one. Without [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as
+  question without one. `tab` fills in the assistant's answers where you gave none. `Submit` lists every question, whole
+  where it has up to 3 rows with what follows it and there is room for them, and its answer with why, and which are yours, and is
+  the only tab `enter` sends from: elsewhere it goes there once each question has one. A question that is cut there (`…`)
+  and was not read on its own tab is read first: `enter` goes to it, on the card. Without [a hook that waits](#each-question-of-a-dialog-its-own-answer) they go as
   one message, and `Submit` says so.
 - `enter` does nothing for 600 ms after the cursor came to a decision by itself (`enter in a moment`).
 

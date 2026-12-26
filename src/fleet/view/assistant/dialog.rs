@@ -11,6 +11,8 @@ mod job;
 pub(super) use job::is_job;
 mod made;
 
+pub(super) use about::ASK_MOST;
+
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1423,13 +1425,17 @@ impl App {
         }
         if f.several() && f.tab != Tab::Submit {
             // On the card it reads on: this one, then the next that was not read.
-            if let Some(next) = self.next_unread(f.tab) {
-                self.read_on(next, now);
+            if self.reads_here(f.tab) {
+                self.read_on(f.tab, now);
                 return Action::None;
             }
             // All of them go: they are looked at together.
             f.tab = Tab::Submit;
             self.dialog_put(f);
+            if let Some(next) = self.next_unread() {
+                self.read_on(next, now);
+                return Action::None;
+            }
             self.part_seen();
             return Action::None;
         }

@@ -12,7 +12,8 @@ use crate::fleet::asking::{asking, list_mark, sentences, Asking};
 use crate::fleet::guess;
 use crate::fleet::proto::{DialogQuestion, Whose};
 
-/// A question of more rows than this is read before all of several answers go.
+/// A question of more rows than this, with what follows it, is not whole beside the answers together: it is
+/// read on its own tab.
 pub(in crate::fleet::view::assistant) const ASK_MOST: usize = 3;
 
 /// A line that the session wrote.
@@ -333,9 +334,24 @@ impl About {
             .join("\n")
     }
 
-    /// Whether it is more than one looks at in passing.
-    pub fn is_long(&self, linker: Linker, width: usize) -> bool {
-        !self.after.is_empty() || rows_of(&self.ask, linker, width).len() > ASK_MOST
+    /// The question and what follows it, where that is no more than `most` rows, else its first one. Whether
+    /// that is all.
+    pub fn in_short(&self, linker: Linker, width: usize, most: usize) -> (Vec<Row>, bool) {
+        let all = |width| {
+            let mut rows = rows_of(&self.ask, linker, width);
+            rows.extend(rows_of(&self.after, linker, width));
+            rows
+        };
+        let rows = all(width);
+        if rows.len() <= most {
+            return (rows, true);
+        }
+        let mut rows = all(width.saturating_sub(2));
+        rows.truncate(1);
+        if let Some((_, words)) = rows.last_mut() {
+            words.push(Piece::plain(" …"));
+        }
+        (rows, false)
     }
 
     /// The question in at most `ask` rows, of which its end stays, and what follows it in `after`.
