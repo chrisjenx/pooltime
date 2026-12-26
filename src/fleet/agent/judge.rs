@@ -2854,10 +2854,30 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap().join("shop");
-        let tree = cwd.join(".claude/worktrees/x");
-        std::fs::create_dir_all(tree.join("docs")).unwrap();
-        std::fs::write(tree.join("docs/launch.md"), "Retention: set it to 30 days.").unwrap();
-        for barred in [false, true] {
+        let (inside, apart) = (cwd.join(".claude/worktrees/x"), cwd.with_file_name("apart"));
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let all: Vec<&str> = id.iter().chain(args).copied().collect();
+            assert!(crate::fleet::git::git_out(&cwd, &all).is_some(), "{args:?}");
+        };
+        std::fs::create_dir_all(cwd.join("docs")).unwrap();
+        std::fs::write(cwd.join("docs/launch.md"), "Before: set it to 30 days.").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "x"]);
+        for tree in [&inside, &apart] {
+            git(&["worktree", "add", "-q", "--detach", &tree.to_string_lossy()]);
+            std::fs::write(tree.join("docs/launch.md"), "Retention: set it to 30 days.").unwrap();
+        }
+        const NEW: &[&str] = &["Retention: set it to 30 days."];
+        for (tree, barred, want) in [
+            (&inside, false, NEW),
+            // Its own folder holds a guarded one then, and is not read either.
+            (&inside, true, &[]),
+            (&apart, false, NEW),
+            // Only its own folder is read.
+            (&apart, true, &["Before: set it to 30 days."]),
+        ] {
             let input = JudgeInput {
                 said: vec!["Can you do docs/launch.md?".into()],
                 cwd: Some(cwd.clone()),
@@ -2867,14 +2887,12 @@ mod tests {
             };
             let protected = barred.then(|| tree.clone());
             let guard = Guard::new(None, dir.path().join("home"), protected);
-            // Its own folder holds a guarded one then, and is not read either.
             let work = work_dir(&dir.path().join("state"));
             let (cli, wait) = (fake.cli(), Duration::from_secs(30));
             let v = judge(&cli, &work, input, None, wait, &guard);
             let brief = v.await.unwrap().brief;
             let steps: Vec<_> = brief.todo.iter().map(|s| s.text.as_str()).collect();
-            let all = ["Retention: set it to 30 days."];
-            assert_eq!(steps, if barred { &[][..] } else { &all });
+            assert_eq!(steps, want, "{barred} {}", tree.display());
         }
     }
 
