@@ -2812,7 +2812,17 @@ question, so no view, log or file has a hash that a short line could be guessed 
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
 `server_capabilities`). An item is answered once: a repeated request is refused with `409` and sends
-nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open. A `502` with
+nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open; `"force": true` sends it
+anyway. It is not refused where all that happened since the question is what pooltime sent there for the session's other
+items, and what it said on that; it is when you wrote there yourself, the session asks something new, or a dialog or
+permission prompt is open.
+
+Unless the question is still the last the session said, your words go with it in front, forced or not:
+`You asked: "…"`, or `About what you asked of me before (…):` where those aren't its own words. The response then has
+that line as `in_front`; `owner_text` stays your words alone. The assistant's own replies are never sent to a session
+that went on.
+
+A `502` with
 `code: "queued"` ("the reply is queued ...") means that the session's machine has the words and could
 not start the session: they go when it next starts, and the item is answered (`queued: true`), so do not
 send them again. Moving such a session does not take the waiting words along unless it is asked to wrap up
@@ -3564,8 +3574,8 @@ stand above the answers, each with where it says so (a link):
 They come from the session's message and what it names. The agent reads up to 3 issues or pull requests, of
 the session's own repository and of others you can write to (with `gh`, kept in memory for 30 minutes for
 that profile, a failure for one; of the text and the last 5 comments only what people with write access to
-that repository wrote), and up to 3 `md` or `txt` documents of the session's repository (the section that is
-named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
+that repository wrote), and up to 3 `md` or `txt` documents of the session's repository, from the worktree it was in when it asked, else from
+its checkout (the section that is named, else the start), 8 KB of each at most, and gives them to the judge as data. The judge quotes, and code
 finds the whole sentence, item, row or line of code that has the quote word for word. One that isn't there is
 dropped, and so is one that is ticked off or struck out. A "Don't do this yet." beside it drops nothing: you read it right there. A "not" in what leads
 it in, in a heading over it or in the remark over its code is put before it. Markdown's marks go only where they stand in pairs around words:

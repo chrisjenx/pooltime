@@ -335,6 +335,11 @@ pub struct Peek {
     /// milliseconds).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked_in_dialog: Vec<u64>,
+    /// The folder the session was in when it asked what it asks (else for its last text): paths in
+    /// that are from there. It may be a worktree of the session's own folder, or a folder in that. From
+    /// `~/` in its own home. None from an older agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// Unix milliseconds of the assistant's last message asking the session for something.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked_at: Option<u64>,
@@ -858,6 +863,7 @@ mod tests {
                 lines: vec!["0a1b2c3d4e5f6071".into()],
             }),
             asked_in_dialog: Vec::new(),
+            folder: Some("~/shop".into()),
             asked_at: None,
             attached: true,
             suggested_reply: Some("yes".into()),

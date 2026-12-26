@@ -877,6 +877,28 @@ pub fn still_at(
     }
 }
 
+/// Whether the session said or did nothing to the owner since what the item with this stall, fingerprint
+/// and place asks: words of theirs with nothing else are to that.
+pub fn is_last_said(
+    s: &FleetSession,
+    peek: &Peek,
+    kind: StallKind,
+    print: &str,
+    was: Option<&str>,
+) -> bool {
+    if let Some(q) = open_dialog(peek) {
+        return dialog_print(&s.info.session_id, q) == print;
+    }
+    let peek = &with_listed(s, peek, &[print]);
+    let last = peek.said.last().map(String::as_str);
+    let is = |a: &Asked| Some(a.text) == last && has_print(&s.info.session_id, peek, a, print);
+    if questions(peek).last().is_some_and(is) || standing(s, peek).as_ref().is_some_and(is) {
+        return true;
+    }
+    // By all it said.
+    kind != StallKind::BuriedAsk && was.is_none_or(|w| w == print) && place(s, peek, kind) == print
+}
+
 /// A session that may go on from a question of its own: at work, or with a wake-up to come.
 pub fn goes_on(s: &FleetSession) -> bool {
     s.info.state == SessionState::Working

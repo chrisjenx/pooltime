@@ -1558,7 +1558,7 @@ async fn look(
     let replied = a.owner_replied_at(job.sid());
     let typed = owner_typed_at(&a, job.sid(), peek.last_user_at).await;
     let wrote = typed.max(replied);
-    let heard = rec.heard(&peek, typed).await;
+    let heard = heard(&a, job.sid(), &peek, typed).await;
     rec.rename(&peek).await;
     let peek = {
         let listed = rec.in_text().await;
@@ -1705,7 +1705,8 @@ async fn look(
     // job cut short (a restart while the judge runs) looks at it again; `busy` keeps a second
     // job off the session meanwhile.
     let mut marks = vec![fp.clone()];
-    if asked.as_ref().is_some_and(waits) {
+    // A dialog is told by its call: the same words in a new one ask again.
+    if asked.as_ref().is_some_and(waits) && opened.is_none() {
         marks.push(words_mark(&exact));
     }
     let (sid, older, print) = (job.sid().to_string(), place.clone(), fp.clone());
@@ -1928,6 +1929,72 @@ impl Heard<'_> {
     fn out_of_sight(&self, i: &Item, peek: &Peek) -> bool {
         peek.said.len() >= MAX_SAID || self.another(i) > Some(i.created_at)
     }
+}
+
+/// What the owner wrote in session `sid`, for each of its items: `typed` there, and from here.
+/// `peek` has the lines of their last message hashed with [`Assistant::salt`].
+async fn heard<'a>(a: &'a Arc<Assistant>, sid: &str, peek: &Peek, typed: Option<u64>) -> Heard<'a> {
+    let sid = sid.to_string();
+    let said = peek.owner_said.clone();
+    let said = said.filter(|s| {
+        // An older agent tells no lines: only words without a letter have none.
+        let known = !s.lines.is_empty() || crate::fleet::grounds::line_keys(&s.text).is_empty();
+        Some(s.at) == peek.last_user_at && known
+    });
+    let salt = a.salt.clone();
+    let read = db(a, move |st| {
+        let answer = match said {
+            Some(s) => st.answer_shown(&sid, s.at, (&s.lines, &salt), SENT_SLACK_MS)?,
+            None => None,
+        };
+        let mut apart = HashSet::new();
+        for i in st.open_items_for_session(&sid)? {
+            if st.seen(&apart_mark(&i.fingerprint))? {
+                apart.insert(i.fingerprint);
+            }
+        }
+        Ok((answer, st.answers_sent(&sid)?, apart))
+    });
+    let (answer, sent, apart) = read.await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "assistant: answers unreadable");
+        Default::default()
+    });
+    Heard {
+        a,
+        typed,
+        answered_at: peek.answered_at,
+        answer,
+        sent,
+        apart,
+    }
+}
+
+/// Whether all that happened in the session since it asked the open `item` is what went there from
+/// here for its other items, and what it said on that; and nothing is open there that would take
+/// words for its answer.
+pub(crate) async fn only_others_since(
+    a: &Arc<Assistant>,
+    s: &FleetSession,
+    peek: &Peek,
+    item: &Item,
+) -> bool {
+    if !peek.transcript || stall::prompt_open(s, peek) {
+        return false;
+    }
+    let sid = &s.info.session_id;
+    let typed = owner_typed_at(a, sid, peek.last_user_at).await;
+    let heard = heard(a, sid, peek, typed).await;
+    let since = item.asked_at().unwrap_or(item.created_at);
+    if heard.another(item) <= Some(item.created_at) || heard.wrote_since(item, since) {
+        return false;
+    }
+    // A question that is not listed yet may be this one in other words.
+    let of = sid.clone();
+    let open = db(a, move |st| st.open_items_for_session(&of)).await;
+    let mut open = open.unwrap_or_default().into_iter();
+    stall::questions(peek).is_empty()
+        || open
+            .any(|i| stall::asked_there(s, peek, &i.fingerprint).is_some_and(|(_, newest)| newest))
 }
 
 /// The mark of all a session had said when its item was filed (`exact`): only for telling that one
@@ -2463,6 +2530,7 @@ pub(crate) fn asked_of(s: &FleetSession, peek: &Peek, stall: StallKind) -> Optio
                 text: cut_bytes(&home(&q), MAX_OPTION),
             })
             .collect(),
+        folder: peek.folder.clone(),
         short: false,
     })
 }
@@ -3524,6 +3592,15 @@ impl Recorder<'_> {
             Err(CallError::Timeout) => Some("the reply may not have been delivered"),
             _ => Some("couldn't send the reply"),
         };
+        if failed.is_some()
+            && !matches!(&sent, Ok(r) if is_queued(r))
+            && !matches!(&sent, Err(CallError::Timeout))
+        {
+            let (of, fp) = (sid.to_string(), self.fp.clone());
+            if let Err(e) = db(self.a, move |st| st.forget_answer(&of, &fp, at)).await {
+                tracing::warn!(error = %e, "assistant: answer still noted");
+            }
+        }
         if let Some(reason) = failed {
             tracing::warn!(session = sid, "assistant: reply not confirmed; held");
             self.judged(v, tried(level, care, reason, text)).await;
@@ -3758,39 +3835,6 @@ impl Recorder<'_> {
         }
         self.a.changed();
         self.state.bump();
-    }
-
-    /// What the owner wrote in the session, for each of its items: `typed` there, and from here.
-    async fn heard(&self, peek: &Peek, typed: Option<u64>) -> Heard<'_> {
-        let sid = self.job.sid().to_string();
-        let said = peek.owner_said.clone();
-        let said = said.filter(|s| Some(s.at) == peek.last_user_at && !s.lines.is_empty());
-        let salt = self.a.salt.clone();
-        let read = db(self.a, move |st| {
-            let answer = match said {
-                Some(s) => st.answer_shown(&sid, s.at, (&s.lines, &salt), SENT_SLACK_MS)?,
-                None => None,
-            };
-            let mut apart = HashSet::new();
-            for i in st.open_items_for_session(&sid)? {
-                if st.seen(&apart_mark(&i.fingerprint))? {
-                    apart.insert(i.fingerprint);
-                }
-            }
-            Ok((answer, st.answers_sent(&sid)?, apart))
-        });
-        let (answer, sent, apart) = read.await.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "assistant: answers unreadable");
-            Default::default()
-        });
-        Heard {
-            a: self.a,
-            typed,
-            answered_at: peek.answered_at,
-            answer,
-            sent,
-            apart,
-        }
     }
 
     /// The session stopped on other words than its listed questions, but for the item `but`: whether
@@ -9373,6 +9417,47 @@ mod tests {
         }
     }
 
+    /// Asked through the dialog, a session often opens it again word for word: that is its question
+    /// now, and read at once, not taken for a stop on the same words.
+    #[tokio::test]
+    async fn the_same_dialog_opened_again_after_the_ask_is_judged_at_once() {
+        let mut t = Asking::new(Level::Safe);
+        let dialog = |id: &str| Peek {
+            question: Some(pooltime_plugin::OpenQuestion {
+                tool_use_id: id.into(),
+                questions: vec![asks("Which region?", "Region", &["North", "South"])],
+                ..Default::default()
+            }),
+            ..the_peek(REGION)
+        };
+        let blocked = || {
+            let needs = "answer: Which region? (North \u{b7} South)";
+            blocked("s1", "default", "o/shop", needs)
+        };
+        t.shows(dialog("t1"));
+        t.now(blocked());
+        t.run().await;
+        let (first, _) = t.item();
+        let runs = t.fake.judges().len();
+        let at = now_ms();
+        let st = a(&t.state).store();
+        let offered = SessionAsk::owed(vec![Missing::Picture], Askable::Yes);
+        st.set_ask(first.id, &offered).unwrap();
+        assert!(st.begin_ask(first.id, at, None).unwrap().is_some());
+        t.working();
+        t.run().await;
+        t.shows(Peek {
+            asked_at: Some(at),
+            ..dialog("t2")
+        });
+        t.now(blocked());
+        t.run().await;
+        let (item, ask) = t.item();
+        assert_eq!(item.fingerprint, stall::dialog_of("s1", "t2"));
+        assert_ne!(ask, Some(AskState::Answered));
+        assert_eq!(t.fake.judges().len(), runs + 1);
+    }
+
     /// A dialog about something else is no answer to the ask and none of the owner's to the question:
     /// both are listed, also once that dialog is answered.
     #[tokio::test]
@@ -11021,6 +11106,17 @@ mod tests {
             );
             looks
         };
+        let folder = |folder: Option<&str>| {
+            let p = Peek {
+                folder: folder.map(str::to_owned),
+                ..p.clone()
+            };
+            let asked = asked_of(&s, &p, StallKind::Question).unwrap();
+            serde_json::to_value(asked).unwrap()["folder"].clone()
+        };
+        let tree = "/w/.claude/worktrees/x";
+        assert_eq!(folder(Some(tree)), tree);
+        assert!(folder(None).is_null(), "an older agent");
         let page = "https://t.example/w/issue/ABC-1710/form";
         let all = found(Some("the eight mocks, as in ABC-1711"));
         let mut targets: Vec<&str> = all.iter().map(|l| l.target.as_str()).collect();
@@ -13132,10 +13228,12 @@ mod tests {
                 }],
                 ..Default::default()
             }],
+            folder: Some("~/git/shop".into()),
             ..AskedOf::default()
         };
         let short = asked.shortened();
         assert!(short.short && short.text.is_empty());
+        assert_eq!(short.folder.as_deref(), Some("~/git/shop"));
         let o = &short.dialog[0].options[0];
         assert_eq!(
             (o.label.as_str(), &o.description, &o.preview),
@@ -14118,6 +14216,65 @@ mod tests {
             t.told.says("I went with layout A.");
             t.goes(SessionState::Done, None).await;
             assert_eq!(t.ids(), [0; 0], "settled");
+        }
+    }
+
+    /// Such a question takes the owner's answer more easily, and none of the assistant's.
+    #[tokio::test]
+    async fn the_assistant_never_answers_a_question_left_by_an_answer_to_another() {
+        let (mut t, [first, table, told]) = Story::three().await;
+        level(
+            &t.state,
+            "default",
+            "o/shop",
+            Level::Autopilot,
+            Care::Normal,
+        );
+        let sure = verdict(Verdict::Reply, Confidence::High, Some("Use region B."));
+        *t.judge.lock().unwrap() = judged(JudgeVerdict {
+            earlier_stands: Some(true),
+            ..sure
+        });
+        t.answers(&told, None);
+        t.told.says("All of them are told.");
+        t.goes(SessionState::Done, None).await;
+        t.answers(&table, Some("Yes, delete it."));
+        t.told.says("Deleted.");
+        t.goes(SessionState::Working, None).await;
+        t.goes(SessionState::Done, None).await;
+        t.is(scheduled()).await;
+        assert_eq!(t.ids(), [first.id]);
+        let (s, p) = (fleet_session(&t.state, "s-safe"), t.told.peek());
+        let mut p = p;
+        let said = p.owner_said.as_mut().unwrap();
+        said.lines = grounds::salted(&said.lines, &a(&t.state).salt);
+        let left = open(&t.state).remove(0);
+        assert!(only_others_since(a(&t.state), &s, &p, &left).await);
+        assert_eq!(t.fake.replies().len(), 1, "only what it asked for at first");
+    }
+
+    /// Its own reply is noted with the item it is for, unless the machine refused it.
+    #[tokio::test]
+    async fn the_assistants_reply_is_noted_with_its_item() {
+        for (takes, noted) in [
+            (ok(), true),
+            (CommandResult::err("no"), false),
+            (CommandResult::err(crate::fleet::proto::MOVED_ON), false),
+        ] {
+            let mut t = Asking::new(Level::Autopilot);
+            {
+                let mut k = t.desk.lock().unwrap();
+                k.verdict = verdict(Verdict::Reply, Confidence::High, Some("Use region B."));
+                k.takes = takes;
+            }
+            t.run().await;
+            assert!(!t.fake.replies().is_empty());
+            let st = a(&t.state).store();
+            let sent = st.answers_sent("s1").unwrap();
+            assert_eq!(sent.len(), usize::from(noted), "{sent:?}");
+            let lines = grounds::salted(&grounds::line_keys("Use region B."), "x");
+            let shown = st.answer_shown("s1", now_ms(), (&lines, "x"), 0).unwrap();
+            assert_eq!(shown, sent.first().map(|(item, _)| item.clone()));
         }
     }
 

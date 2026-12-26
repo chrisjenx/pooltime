@@ -206,6 +206,9 @@ pub struct AskedOf {
     /// What it asked before it changed the question, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<SaidAt>,
+    /// The folder its paths are from ([`pooltime_plugin::Peek::folder`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// A list has only the short parts: the text, descriptions and previews are on the item's own
     /// route.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -599,6 +602,9 @@ const DELIVERIES: &str = "deliveries_from";
 
 /// A message that shows this close to a delivery may be it: queued, or by another clock.
 const DELIVERY_NEAR_MS: u64 = 10 * 60_000;
+
+/// The lines of an answer that has no letter or digit: an emoji.
+const BARE: &str = "*";
 
 /// When an item was judged ([`Item::judged_at`]): what its level's figures go by.
 const JUDGED: &str = "COALESCE(judged_at, created_at)";
@@ -2227,7 +2233,11 @@ impl AssistantStore {
     /// Session `sid` is sent `text` at `at`, as the answer to its item with the fingerprint `item`.
     /// Its words are not kept ([`Self::note_delivery`]); none for an answer that is no message.
     pub fn note_answer(&self, sid: &str, item: &str, text: &str, at: u64) -> anyhow::Result<()> {
-        let lines = grounds::line_keys(text).join(" ");
+        let lines = match grounds::line_keys(text).join(" ") {
+            // That something went is worth knowing by itself.
+            none if none.is_empty() && !text.trim().is_empty() => BARE.to_owned(),
+            lines => lines,
+        };
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
@@ -2288,6 +2298,9 @@ impl AssistantStore {
             return Ok(Some(item.clone()));
         }
         let is = |sent: &str| {
+            if sent == BARE || lines.is_empty() {
+                return sent == BARE && lines.is_empty();
+            }
             let sent: Vec<String> = sent.split(' ').map(str::to_owned).collect();
             // With pictures it says more than was typed.
             let sent = grounds::salted(&sent, salt);
@@ -2935,6 +2948,13 @@ pub(crate) mod tests {
         s.note_answer("s1", "c", "Yes.", 9100).unwrap();
         s.forget_answer("s1", "c", 9100).unwrap();
         assert_eq!(shown(9200, "yes"), None, "never went");
+        // One without a letter has no line to know it by, only that something went.
+        assert_eq!(shown(9300, "\u{1F44D}"), None);
+        s.note_answer("s1", "d", "\u{1F44D}", 9300).unwrap();
+        assert_eq!(shown(9301, "no"), None);
+        assert_eq!(shown(9301, "\u{1F44D}").as_deref(), Some("d"));
+        assert_eq!(shown(9302, "\u{1F44D}"), None);
+        s.forget_answer("s1", "d", 9300).unwrap();
         let sent = [("a".to_string(), 100), ("b".to_string(), 200)];
         assert_eq!(s.answers_sent("s1").unwrap(), sent);
         s.prune(150).unwrap();
