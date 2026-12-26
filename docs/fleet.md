@@ -2812,7 +2812,17 @@ question, so no view, log or file has a hash that a short line could be guessed 
 `POST /fleet/v1/assistant/items/{id}/answer` takes `images` beside `text`, as
 `POST /fleet/v1/sessions/{id}/reply` does and within the same limits (`assistant_images` in
 `server_capabilities`). An item is answered once: a repeated request is refused with `409` and sends
-nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open. A `502` with
+nothing. A `409` with `code: "moved_on"` sent nothing either and leaves the item open; `"force": true` sends it
+anyway. It is not refused where all that happened since the question is what pooltime sent there for the session's other
+items, and what it said on that; it is when you wrote there yourself, the session asks something new, or a dialog or
+permission prompt is open.
+
+Unless the question is still the last the session said, your words go with it in front, forced or not:
+`You asked: "…"`, or `About what you asked of me before (…):` where those aren't its own words. The response then has
+that line as `in_front`; `owner_text` stays your words alone. The assistant's own replies are never sent to a session
+that went on.
+
+A `502` with
 `code: "queued"` ("the reply is queued ...") means that the session's machine has the words and could
 not start the session: they go when it next starts, and the item is answered (`queued: true`), so do not
 send them again. Moving such a session does not take the waiting words along unless it is asked to wrap up
