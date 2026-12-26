@@ -577,10 +577,9 @@ fn next(s: &mut u64) -> u64 {
 
 /// Flags, questions, ends and keys at random: every session has its one line (two where it asks what
 /// no decision has, or its row is in use), no hold ends early, and `u` takes back the newest.
-#[test]
-fn every_session_has_its_line_whatever_happens() {
+fn every_session_has_its_line_whatever_happens(seeds: std::ops::RangeInclusive<u64>) {
     let (mut dismissed, mut gave, mut back) = (0, 0, 0);
-    for seed in 1..20u64 {
+    for seed in seeds {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let names = ["aa-one", "bb-two", "cc-three", "dd-four"];
         let mut a = page([&[done("ended", 1)], &names.map(busy)[..]].concat());
@@ -695,3 +694,7 @@ fn every_session_has_its_line_whatever_happens() {
         "{dismissed} {gave} {back}"
     );
 }
+
+in_parts!(every_session_has_its_line_whatever_happens:
+    from_1(1..=6), from_7(7..=12), from_13(13..=19),
+);

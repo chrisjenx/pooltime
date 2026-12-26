@@ -1048,8 +1048,7 @@ fn the_list_counts_no_decision_that_waits_for_its_session() {
 /// Keys, fetches, refusals and lost answers at random: an ask goes at most once for a question
 /// unless the server said it did not arrive, only while the last fetch offers it, only after an
 /// `enter` on its tick, and never beside an answer.
-#[test]
-fn an_ask_goes_once_and_only_as_it_was_ticked() {
+fn an_ask_goes_once_and_only_as_it_was_ticked(seeds: std::ops::RangeInclusive<u64>) {
     let next = |s: &mut u64| {
         *s ^= *s << 13;
         *s ^= *s >> 7;
@@ -1057,7 +1056,7 @@ fn an_ask_goes_once_and_only_as_it_was_ticked() {
         *s as usize
     };
     let (mut went, mut said, mut asked_first) = (0, 0, 0);
-    for seed in 1..120u64 {
+    for seed in seeds {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut item = header("offered");
         let mut a = paged(able(vec![item.clone(), second()]));
@@ -1171,7 +1170,11 @@ fn an_ask_goes_once_and_only_as_it_was_ticked() {
         }
     }
     assert!(
-        went > 15 && said > 20 && asked_first > 20,
+        went > 7 && said > 10 && asked_first > 10,
         "{went} {said} {asked_first}"
     );
 }
+
+in_parts!(an_ask_goes_once_and_only_as_it_was_ticked:
+    from_1(1..=60), from_61(61..=119),
+);

@@ -497,11 +497,16 @@ fn what_shows_for_one_frame_is_not_read() {
     }
 }
 
-#[test]
-fn enter_alone_gets_there() {
-    walk(&[60, 80], &[14, 24], &[1, 2, 3, 13], true);
-    walk(&[120], &[20], &[26], true);
+fn enter_alone_gets_there(w: u16, h: u16, lengths: &[usize]) {
+    walk(&[w], &[h], lengths, true);
 }
+
+in_parts!(enter_alone_gets_there:
+    short_at_60x14(60, 14, &[1, 2, 3]), long_at_60x14(60, 14, &[13]),
+    short_at_80x14(80, 14, &[1, 2, 3]), long_at_80x14(80, 14, &[13]),
+    at_60x24(60, 24, &[1, 2, 3, 13]), at_80x24(80, 24, &[1, 2, 3, 13]),
+    at_120x20(120, 20, &[26]),
+);
 
 /// Every size: by hand, as it takes minutes.
 #[test]

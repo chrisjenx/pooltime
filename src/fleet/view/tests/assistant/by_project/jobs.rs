@@ -505,37 +505,38 @@ fn no_steps_found_says_where_to_look() {
 
 /// Where the screen cuts the list it says how many steps are left; that, and where else to look, stay
 /// wherever it is scrolled to, and no step is passed over.
-#[test]
-fn a_cut_list_says_how_many_are_left() {
-    for (steps, size) in [(24, (80, 24)), (30, (120, 40)), (14, (80, 24))] {
-        for whole in [false, true] {
-            let mut a = match whole {
-                true => card(long(steps, 0), size),
-                false => on(long(steps, 0), size),
-            };
-            let mut seen = std::collections::BTreeSet::<usize>::new();
-            for n in 0..40 {
-                let text = screen(&a, size.0, size.1);
-                assert!(text.contains("Also see: #57"), "card: {whole}, {n}: {text}");
-                let has = (1..=steps).filter(|n| text.contains(&format!("▸ Box {n} ")));
-                let has: Vec<usize> = has.collect();
-                if let Some(last) = has.last().filter(|l| **l < steps) {
-                    let s = if steps - last == 1 { "" } else { "s" };
-                    let want = format!("↓ {} more step{s}", steps - last);
-                    assert!(text.contains(&want), "card: {whole}, {n}: {want} {text}");
-                } else if has.last() == Some(&steps) {
-                    assert!(!text.contains("more step"), "{text}");
-                }
-                seen.extend(has);
-                press(
-                    &mut a,
-                    [KeyCode::Down, KeyCode::PageDown][usize::from(whole)],
-                );
+fn a_cut_list_says_how_many_are_left(steps: usize, size: (u16, u16)) {
+    for whole in [false, true] {
+        let mut a = match whole {
+            true => card(long(steps, 0), size),
+            false => on(long(steps, 0), size),
+        };
+        let mut seen = std::collections::BTreeSet::<usize>::new();
+        for n in 0..40 {
+            let text = screen(&a, size.0, size.1);
+            assert!(text.contains("Also see: #57"), "card: {whole}, {n}: {text}");
+            let has = (1..=steps).filter(|n| text.contains(&format!("▸ Box {n} ")));
+            let has: Vec<usize> = has.collect();
+            if let Some(last) = has.last().filter(|l| **l < steps) {
+                let s = if steps - last == 1 { "" } else { "s" };
+                let want = format!("↓ {} more step{s}", steps - last);
+                assert!(text.contains(&want), "card: {whole}, {n}: {want} {text}");
+            } else if has.last() == Some(&steps) {
+                assert!(!text.contains("more step"), "{text}");
             }
-            assert_eq!(seen.len(), steps, "card: {whole}: {seen:?}");
+            seen.extend(has);
+            press(
+                &mut a,
+                [KeyCode::Down, KeyCode::PageDown][usize::from(whole)],
+            );
         }
+        assert_eq!(seen.len(), steps, "card: {whole}: {seen:?}");
     }
 }
+
+in_parts!(a_cut_list_says_how_many_are_left:
+    of_14(14, (80, 24)), of_24(24, (80, 24)), of_30(30, (120, 40)),
+);
 
 /// However small the screen, the card opens on the steps: from what leads them in, with what is
 /// above them told.
@@ -974,8 +975,10 @@ fn what_is_right_beside_a_step_is_on_the_page() {
 
 /// Six steps with a line between any two, cut to what fits: the last one there has what is right beside
 /// it, and the others are counted.
-#[test]
-fn a_cut_list_keeps_what_is_beside_its_last_step() {
+fn a_cut_list_keeps_what_is_beside_its_last_step(
+    whole: bool,
+    heights: std::ops::RangeInclusive<u16>,
+) {
     let steps: Vec<String> = (1..=6).map(|n| format!("Set box {n} to on.")).collect();
     let quotes: Vec<&str> = steps.iter().map(String::as_str).collect();
     let mut text = "Don't do this yet.".to_owned();
@@ -984,41 +987,45 @@ fn a_cut_list_keeps_what_is_beside_its_last_step() {
     }
     let v = from_issue(&text, &quotes, &[]);
     let mut least = 6;
-    // A lower one has no three rows for the steps.
-    for h in 15..=40 {
-        for whole in [false, true] {
-            let size = (80, h);
-            let mut a = match whole {
-                true => card(v.clone(), size),
-                false => on(v.clone(), size),
-            };
-            let mut seen = std::collections::BTreeSet::new();
-            for n in 0..14 {
-                let lines = lines_of(&a, size.0, size.1);
-                let text = lines.join("\n");
-                let has = (1..=6).filter(|n| text.contains(&format!("▸ Set box {n} to on.")));
-                let has: Vec<usize> = has.collect();
-                for k in &has {
-                    let after = format!("Only on day {k}, never before.");
-                    assert!(text.contains(&after), "{size:?} card {whole} {n}: {text}");
-                }
-                if let Some(last) = has.last().filter(|l| **l < 6) {
-                    let s = if *last == 5 { "" } else { "s" };
-                    let want = format!("↓ {} more step{s}", 6 - last);
-                    assert!(text.contains(&want), "{size:?} card {whole} {n}: {text}");
-                }
-                if n == 0 && !has.is_empty() {
-                    assert!(text.contains("Don't do this yet."), "{size:?}: {text}");
-                    least = least.min(has.len());
-                }
-                seen.extend(has);
-                press(&mut a, KeyCode::PageDown);
+    let cuts = heights.contains(&15);
+    for h in heights {
+        let size = (80, h);
+        let mut a = match whole {
+            true => card(v.clone(), size),
+            false => on(v.clone(), size),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for n in 0..14 {
+            let lines = lines_of(&a, size.0, size.1);
+            let text = lines.join("\n");
+            let has = (1..=6).filter(|n| text.contains(&format!("▸ Set box {n} to on.")));
+            let has: Vec<usize> = has.collect();
+            for k in &has {
+                let after = format!("Only on day {k}, never before.");
+                assert!(text.contains(&after), "{size:?} card {whole} {n}: {text}");
             }
-            assert_eq!(seen.len(), 6, "{size:?} card {whole}: {seen:?}");
+            if let Some(last) = has.last().filter(|l| **l < 6) {
+                let s = if *last == 5 { "" } else { "s" };
+                let want = format!("↓ {} more step{s}", 6 - last);
+                assert!(text.contains(&want), "{size:?} card {whole} {n}: {text}");
+            }
+            if n == 0 && !has.is_empty() {
+                assert!(text.contains("Don't do this yet."), "{size:?}: {text}");
+                least = least.min(has.len());
+            }
+            seen.extend(has);
+            press(&mut a, KeyCode::PageDown);
         }
+        assert_eq!(seen.len(), 6, "{size:?} card {whole}: {seen:?}");
     }
-    assert!(least < 4, "it was cut");
+    assert!(least < 4 || !cuts, "it was cut");
 }
+
+// A lower one has no three rows for the steps.
+in_parts!(a_cut_list_keeps_what_is_beside_its_last_step:
+    page_from_15(false, 15..=20), page_from_21(false, 21..=26), page_from_27(false, 27..=33),
+    page_from_34(false, 34..=40), card_from_15(true, 15..=27), card_from_28(true, 28..=40),
+);
 
 /// Among other decisions a cut list goes on with a page, too.
 #[test]

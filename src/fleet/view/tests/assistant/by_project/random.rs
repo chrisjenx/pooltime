@@ -198,10 +198,9 @@ fn the_footer_says_one_thing_of_enter() {
 
 /// Runs of `enter` between other keys at any pace, over two projects. `enter` never sends where the
 /// cursor came by itself until another key was pressed there, never sends two, and never ends a hold.
-#[test]
-fn no_enter_sends_what_the_owner_did_not_just_give_or_see() {
+fn no_enter_sends_what_the_owner_did_not_just_give_or_see(seeds: std::ops::RangeInclusive<u64>) {
     let (mut sent, mut stray, mut back) = (0, 0, 0);
-    for seed in 1..150u64 {
+    for seed in seeds {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut all = some(&mut s);
         for id in 4..=6 {
@@ -311,8 +310,9 @@ fn no_enter_sends_what_the_owner_did_not_just_give_or_see() {
             }
         }
     }
-    assert!(
-        sent > 60 && stray > 200 && back > 20,
-        "{sent} {stray} {back}"
-    );
+    assert!(sent > 12 && stray > 40 && back > 4, "{sent} {stray} {back}");
 }
+
+in_parts!(no_enter_sends_what_the_owner_did_not_just_give_or_see:
+    from_1(1..=30), from_31(31..=60), from_61(61..=90), from_91(91..=120), from_121(121..=149),
+);

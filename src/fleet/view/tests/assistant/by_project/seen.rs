@@ -441,45 +441,45 @@ fn send_anyway_is_for_what_was_seen() {
 
 /// However little room there is, the question and what `enter` does are in sight, or it sends
 /// nothing.
-#[test]
-fn enter_sends_only_what_is_in_sight() {
+fn enter_sends_only_what_is_in_sight(card: bool, w: u16) {
     let many = |q: &mut Value| {
         let all = (1..=14).map(|n| json!({"label": format!("Item {n}"), "description": "Long."}));
         q["options"] = all.collect();
         q["lasting"] = json!(true);
         q["question"] = json!("Close the books for May, for all of the shops there are?");
     };
-    for card in [false, true] {
-        for h in 8..=40 {
-            for w in [60, 80, 120] {
-                let mut v = with(4, many);
-                v.extend(samples("needs_you", &[14, 5]));
-                let mut a = page_of(v);
-                if card {
-                    press(&mut a, KeyCode::Right);
-                }
-                sized(&mut a, w, h);
-                ch(&mut a, '9');
-                let s: String = screen(&a, w, h).split_whitespace().collect();
-                let seen = s.contains("Closethebooks") && s.contains("shopsthereare?");
-                let seen = seen && s.contains("dosomethingthatlasts") && s.contains("9.Item9");
-                enter(&mut a);
-                assert!(seen || h < 20, "{w}x{h}, card {card}: {s}");
-                let went = goes(&mut a);
-                assert_eq!(went, usize::from(seen), "{w}x{h}, card {card}: {s}");
-                if !seen {
-                    let said = &a.status.as_ref().unwrap().text;
-                    let all = [
-                        "the window is too small to show it all: not sent",
-                        "all of its question: read it, then enter",
-                        "not all of it was on screen: look again",
-                    ];
-                    assert!(all.contains(&said.as_str()), "{said}");
-                }
-            }
+    for h in 8..=40 {
+        let mut v = with(4, many);
+        v.extend(samples("needs_you", &[14, 5]));
+        let mut a = page_of(v);
+        if card {
+            press(&mut a, KeyCode::Right);
+        }
+        sized(&mut a, w, h);
+        ch(&mut a, '9');
+        let s: String = screen(&a, w, h).split_whitespace().collect();
+        let seen = s.contains("Closethebooks") && s.contains("shopsthereare?");
+        let seen = seen && s.contains("dosomethingthatlasts") && s.contains("9.Item9");
+        enter(&mut a);
+        assert!(seen || h < 20, "{w}x{h}, card {card}: {s}");
+        let went = goes(&mut a);
+        assert_eq!(went, usize::from(seen), "{w}x{h}, card {card}: {s}");
+        if !seen {
+            let said = &a.status.as_ref().unwrap().text;
+            let all = [
+                "the window is too small to show it all: not sent",
+                "all of its question: read it, then enter",
+                "not all of it was on screen: look again",
+            ];
+            assert!(all.contains(&said.as_str()), "{said}");
         }
     }
 }
+
+in_parts!(enter_sends_only_what_is_in_sight:
+    page_60(false, 60), page_80(false, 80), page_120(false, 120),
+    card_60(true, 60), card_80(true, 80), card_120(true, 120),
+);
 
 /// That the window is too small is said only while it is.
 #[test]

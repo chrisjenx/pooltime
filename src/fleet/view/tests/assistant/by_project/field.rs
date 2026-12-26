@@ -38,26 +38,25 @@ fn answered(a: &mut App) -> String {
 }
 
 /// Whatever comes first is the first of the answer: a letter that is a command elsewhere, too.
-#[test]
-fn the_first_letter_is_the_first_of_the_answer() {
+fn the_first_letter_is_the_first_of_the_answer(card: bool) {
     let all = ('a'..='z').chain('A'..='Z').chain("?/1290-(\"é日".chars());
-    for card in [false, true] {
-        for c in all.clone() {
-            let mut a = by_hand(at(bare(), WIDE), WIDE);
-            if card {
-                keys(&mut a, WIDE, &[KeyCode::Right]);
-            }
-            let text = format!("{c}rom 1 March, ox?");
-            types(&mut a, &text);
-            assert_eq!(a.assistant.card_open(), card, "{c}");
-            assert!(!a.help, "{c}");
-            assert_eq!(answered(&mut a), text, "card {card}");
+    for c in all {
+        let mut a = by_hand(at(bare(), WIDE), WIDE);
+        if card {
+            keys(&mut a, WIDE, &[KeyCode::Right]);
         }
+        let text = format!("{c}rom 1 March, ox?");
+        types(&mut a, &text);
+        assert_eq!(a.assistant.card_open(), card, "{c}");
+        assert!(!a.help, "{c}");
+        assert_eq!(answered(&mut a), text, "card {card}");
     }
     let mut a = by_hand(at(bare(), WIDE), WIDE);
     types(&mut a, "From 1 March");
     assert_eq!(answered(&mut a), "From 1 March");
 }
+
+in_parts!(the_first_letter_is_the_first_of_the_answer: page(false), card(true));
 
 /// The hint says so, and no other key that would be text is offered.
 #[test]

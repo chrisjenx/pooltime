@@ -385,8 +385,7 @@ fn a_name_has_the_room_there_is() {
 }
 
 /// Whatever the size, what goes was asked in sight, with all that it is about or that there is more.
-#[test]
-fn nothing_is_left_out_unsaid() {
+fn nothing_is_left_out_unsaid(widths: [u16; 2]) {
     let list = "Three drawings are ready to look at:\n- ~/shop-app/docs/sizes/phone.png\n\
                 - ~/shop-app/docs/sizes/wide.png\n- ~/shop-app/docs/sizes/watch.png\n\
                 Does the first one go into the guide for good?";
@@ -403,7 +402,7 @@ fn nothing_is_left_out_unsaid() {
             "Does the first one go into the guide for good?",
         ),
     ] {
-        for (w, h) in [60, 80, 120, 170]
+        for (w, h) in widths
             .into_iter()
             .flat_map(|w| (14..60).step_by(3).map(move |h| (w, h)))
         {
@@ -429,6 +428,8 @@ fn nothing_is_left_out_unsaid() {
     }
     assert!(whole > 9 && cut > 9, "{whole} {cut}");
 }
+
+in_parts!(nothing_is_left_out_unsaid: narrow([60, 80]), wide([120, 170]));
 
 /// Once it closed what leads up to the question is still above it, and what was picked below.
 #[test]

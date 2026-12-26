@@ -633,9 +633,6 @@ fn a_narrow_footer_names_a_long_act_first() {
     );
 }
 
-/// Enough to find each of the ways that were found, in a few seconds.
-const SEEDS: u64 = 14;
-
 /// The next of a fixed run of numbers, below `n`.
 fn next(s: &mut u64, n: usize) -> usize {
     *s ^= *s << 13;
@@ -679,10 +676,11 @@ fn packed(t: &str) -> String {
 
 /// Keys, refreshes, refusals and closing decisions in any order: what goes is what the last frame
 /// showed, and no word the owner typed is ever gone.
-#[test]
-fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
+fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word(
+    seeds: std::ops::RangeInclusive<u64>,
+) {
     let (mut answers, mut back, mut closed, mut hung) = (0, 0, 0, 0);
-    for seed in 1..=SEEDS {
+    for seed in seeds {
         let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let size = [WIDE, SMALL][seed as usize % 2];
         let mut a = by_hand(page_of(samples("needs_you", &[1, 4, 5, 14])), size);
@@ -820,10 +818,14 @@ fn any_order_of_keys_sends_what_was_drawn_and_keeps_every_word() {
         }
     }
     assert!(
-        answers > 40 && back > 15 && closed > 40 && hung > 10,
+        answers > 20 && back > 7 && closed > 20 && hung > 5,
         "{answers} {back} {closed} {hung}"
     );
 }
+
+in_parts!(any_order_of_keys_sends_what_was_drawn_and_keeps_every_word:
+    from_1(1..=7), from_8(8..=14),
+);
 
 /// What only marks a decision is not said as what `enter` does.
 #[test]

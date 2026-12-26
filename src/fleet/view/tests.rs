@@ -6364,6 +6364,23 @@ mod assistant {
     mod by_project {
         use super::*;
 
+        /// A test of many cases as several with a share of them each, to run side by side: one that
+        /// takes a minute on a slow machine is stopped.
+        macro_rules! in_parts {
+            ($of:ident: $($part:ident $with:tt),+ $(,)?) => {
+                mod $of {
+                    #[allow(unused_imports)]
+                    use super::*;
+                    $(
+                        #[test]
+                        fn $part() {
+                            super::$of $with;
+                        }
+                    )+
+                }
+            };
+        }
+
         mod asked;
         mod dialog;
         mod enter;
@@ -8693,8 +8710,7 @@ mod assistant {
         /// of several. So is that it can't be undone. An item that is always the owner's says nothing by
         /// itself. An answer that says no or to keep something has the line too: it may be what lets
         /// it happen.
-        #[test]
-        fn every_act_is_said_whichever_way_it_is_answered() {
+        fn every_act_is_said_whichever_way_it_is_answered(share: usize) {
             use crate::fleet::guess::CANT_UNDO;
             use crate::fleet::server::assistant::rules::KEYWORD_SCREEN;
             let more = [
@@ -8712,7 +8728,7 @@ mod assistant {
                 "looks good",
             ];
             let all = CANT_UNDO.iter().chain(KEYWORD_SCREEN).chain(&more);
-            for word in all {
+            for word in all.skip(share).step_by(SHARES) {
                 let (ask, plain) = (format!("What about {word}?"), &|_: &mut Value| {});
                 assert_eq!(
                     asks_first("What now?", &format!("I say {word}"), plain),
@@ -8729,6 +8745,15 @@ mod assistant {
                     assert_eq!(asks_first(&ask, no, plain), [true; 4], "{word}: {no}");
                 }
             }
+        }
+
+        const SHARES: usize = 5;
+        in_parts!(every_act_is_said_whichever_way_it_is_answered:
+            from_1(0), from_2(1), from_3(2), from_4(3), from_5(4),
+        );
+
+        #[test]
+        fn a_decision_marked_for_good_says_so() {
             let plain = |_: &mut Value| {};
             assert_eq!(
                 asks_first("Which one?", "The small one", &plain),
