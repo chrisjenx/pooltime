@@ -907,8 +907,13 @@ impl App {
             Some(q) => format!("answers \"{q}\""),
             None => "goes to whatever it asks now".to_owned(),
         };
-        let (sure, lasts) = (true, false);
-        does.acts.insert(0, Act { text, sure, lasts });
+        let act = Act {
+            text,
+            sure: true,
+            asked: false,
+            lasts: false,
+        };
+        does.acts.insert(0, act);
         Some(does)
     }
 

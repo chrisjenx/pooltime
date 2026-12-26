@@ -4687,12 +4687,20 @@ mod tests {
         let act = |text: &str, lasts: bool| Act {
             text: text.into(),
             sure: true,
+            asked: false,
             lasts,
+        };
+        let named = |text: &str, asked: bool| Act {
+            sure: false,
+            asked,
+            ..act(text, false)
         };
         let long = "Quarterly backups of the old EU bucket";
         let all = [
             act("merges #5120", false),
-            act("mentions a migration", false),
+            named("dropping a database", true),
+            named("a migration", false),
+            named("a deploy", true),
             act(&format!("deletes \"{long}\""), true),
             act(&format!("turns \"{long}\" off for good"), true),
             act("takes out a subscription", true),

@@ -111,7 +111,12 @@ fn a_tick_and_enter_hold_an_answer_of_every_kind() {
         (plain(1), KeyCode::Tab, "West", ""),
         (plain(1), KeyCode::Char('2'), "East", ""),
         (merge(1), KeyCode::Char('1'), "Merge it", "merges #12"),
-        (merge(1), KeyCode::Char('2'), "Not yet", "mentions a merge"),
+        (
+            merge(1),
+            KeyCode::Char('2'),
+            "Not yet",
+            "its question mentions a merge",
+        ),
         (
             delete(1, "Old backups"),
             KeyCode::Char('1'),
@@ -129,9 +134,14 @@ fn a_tick_and_enter_hold_an_answer_of_every_kind() {
             post.clone(),
             KeyCode::Char('1'),
             "Yes",
-            "mentions a message",
+            "its question mentions a message",
         ),
-        (post, KeyCode::Char('2'), "No", "mentions a message"),
+        (
+            post,
+            KeyCode::Char('2'),
+            "No",
+            "its question mentions a message",
+        ),
         (guess, KeyCode::Tab, "The red kettle", ""),
         (
             yours,
@@ -210,7 +220,7 @@ fn no_screen_says_a_question_comes_first() {
 fn the_line_is_under_the_answers_in_its_colour() {
     for (v, key, says, color) in [
         (merge(1), '1', "merges #12", AMBER),
-        (merge(1), '2', "mentions a merge", GREY),
+        (merge(1), '2', "its question mentions a merge", GREY),
         (delete(1, "Old backups"), '1', "can't be undone", AMBER),
     ] {
         let mut a = paged(home(vec![v]));

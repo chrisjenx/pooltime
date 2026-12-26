@@ -855,7 +855,10 @@ impl App {
             .map(|s| {
                 let labels = s.picked().into_iter();
                 let labels = labels.map(|n| crate::fleet::guess::plain(&s.q.options[n].label));
-                (s, labels.collect::<Vec<_>>().join(", "))
+                let said = labels.collect::<Vec<_>>().join(", ");
+                // The owner's own words are what goes, else.
+                let own = s.own_words().filter(|_| said.is_empty());
+                (s, own.map_or(said, str::to_owned))
             })
             .filter(|(_, said)| !said.is_empty())
             .collect();

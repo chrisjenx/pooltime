@@ -955,7 +955,8 @@ impl App {
                 format!("It recommends {which}; I have nothing of yours on this.")
             }
             true if self.assistant_level_of(i) == Level::Watch => {
-                let key = if self.in_field() { "esc, then l" } else { "l" };
+                let text = self.in_field() || self.assistant.writing();
+                let key = if text { "esc, then l" } else { "l" };
                 format!("I don't read questions at watch: {key} changes that.")
             }
             true => "I have nothing of yours on this.".into(),

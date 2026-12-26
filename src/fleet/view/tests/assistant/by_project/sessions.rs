@@ -1057,7 +1057,7 @@ fn sending_anyway_says_what_gets_the_words() {
             "Cart",
             "Merge it",
             Some("answer: Shall I drop the old table?"),
-            "y answers \"Shall I drop the old table?\" with \"Merge it\" · mentions a drop one has",
+            "y answers \"Shall I drop the old table?\" with \"Merge it\" · its question mentions a drop one has",
         ),
         (
             merge,
@@ -1071,7 +1071,7 @@ fn sending_anyway_says_what_gets_the_words() {
             "Cart",
             "Yes",
             Some("approve Bash: rm -rf build"),
-            "y answers \"approve Bash: rm -rf build\" with \"Yes\" · mentions",
+            "y answers \"approve Bash: rm -rf build\" with \"Yes\" · its question mentions",
         ),
         // The same words may be another question's: what they are about is not in them.
         (

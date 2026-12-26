@@ -715,3 +715,25 @@ fn a_condition_that_begins_with_an_option_is_said() {
         }
     }
 }
+
+/// What only comes up says whose words it is in: those of the question, or what goes.
+#[test]
+fn a_mention_says_whose_it_is() {
+    let v = || {
+        asks(
+            "The orders are copied. Shall I drop the old one?",
+            &[("Yes", ""), ("No, keep it", "")],
+        )
+    };
+    for size in [WIDE, SMALL] {
+        let mut a = by_hand(at(v(), size), size);
+        let s = draw(&a, size);
+        assert!(s.contains("its question mentions a drop"), "{s}");
+        // The owner's own words.
+        keys(&mut a, size, &[KeyCode::Char('3')]);
+        type_text(&mut a, "drop it on Monday");
+        let s = draw(&a, size);
+        assert!(s.contains("mentions a drop"), "{s}");
+        assert!(!s.contains("its question mentions"), "{s}");
+    }
+}

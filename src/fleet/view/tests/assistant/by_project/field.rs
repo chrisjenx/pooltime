@@ -94,6 +94,9 @@ fn the_reason_names_no_letter_as_a_key() {
         "{}",
         draw(&a, WIDE)
     );
+    types(&mut a, "From");
+    let s = draw(&a, WIDE);
+    assert!(s.contains("at watch: esc, then l changes that"), "{s}");
     keys(&mut a, WIDE, &[KeyCode::Esc]);
     assert!(draw(&a, WIDE).contains("at watch: l changes that"));
 }

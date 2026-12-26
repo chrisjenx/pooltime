@@ -3304,8 +3304,9 @@ only once the server has confirmed it.
 The line is there for the suggested reply (`tab`), an answer picked by its number and a reply built from several
 questions, when what is asked or the answer names an act that can't be taken back, a sign-off or a word of the keyword
 screen, or the judge said that it can't be undone. It is amber for what the answer does for sure (`merges #12`,
-`signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named (`mentions a
-merge`). A number is
+`signs off "Mock v2"`, `can't be undone: deletes "Old backups"`) and grey where an act is only named: `mentions a
+merge` by the answer or your own words, `its question mentions a merge` by what is asked. The same act counts once, by its
+more exact name (`dropping a table`, not also `a drop`); the two weightiest are named, then how many more (`+1`). A number is
 named only when it is one of the session's open pull requests or is written `PR #12`: any other may be an issue's, and the
 line just says `merges`.
 Where the judge marked the decision with a risk (deletes data, spends money, goes public, contacts someone, a risky
@@ -3364,7 +3365,7 @@ An answer is never dropped quietly:
   counts them (`1 not sent`). When the session has
   moved on or could not be checked, `enter` there asks `Send anyway? y send · n cancel`; only `y`
   sends it. Sent that way the words answer whatever is open there, so the line above says what that is: `y`
-  `answers "Drop the old table?" with "Merge it"`, with the act that question names (`mentions a drop`), or
+  `answers "Drop the old table?" with "Merge it"`, with the act that question names (`its question mentions a drop`), or
   `sends "Merge it" to whatever it asks now` where the view doesn't know it. Only where the same question is
   still open does it say what the answer does (`merges #12`), and `It asks now: "Merge #12 now?"` under it.
 - One the server took but never answered for reads `not confirmed: no answer from the fleet server`,
@@ -3483,7 +3484,7 @@ to do. **Anything else the keyword screen names** (a message out, a post, a tag,
 price, going public): the suggestion stays. For both, [the line under the answers](#what-sending-does) says what sending
 does. Its words are the view's own, never the judge's. An act is named as done only when it is sure: for a plain yes
 to a question that asks to do it, or an answer that says only that ("Merge it", "Yes, merge #12", not "Merge later").
-Everything else that names one only `mentions a merge`. An answer `sends a message` when it
+Everything else that names one only `mentions a merge`, or `its question mentions a merge`. An answer `sends a message` when it
 is to email, notify, tell or reply to people, or to send or post a message (a mail, a newsletter, an invite, an
 announcement) to them, and it `goes to a client` when those are customers or clients; "Publish the post" only
 `mentions a message`. What the line says is settled when `tab` ticks

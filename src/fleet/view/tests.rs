@@ -3789,7 +3789,7 @@ mod assistant {
         assert!(!a.assistant.writing());
         assert_eq!(
             act_line(&a, 120, 34),
-            "mentions a deploy · mentions a delete · mentions a migration"
+            "its question mentions a delete and a deploy +1"
         );
         assert_eq!(
             send_held(&mut a),
@@ -8653,23 +8653,31 @@ mod assistant {
                 (
                     "Merge #12?",
                     "Wait for CI, then go ahead",
-                    "mentions a merge",
+                    "its question mentions a merge",
                 ),
-                ("Merge #12?", "No problem, do it", "mentions a merge"),
-                ("Merge #12?", "No", "mentions a merge"),
-                (review, "No, go ahead", "mentions a merge"),
-                (review, "No", "mentions a merge"),
-                (review, "Yes", "mentions a merge"),
-                ("Any objection to merging #12?", "No", "mentions a merge"),
+                (
+                    "Merge #12?",
+                    "No problem, do it",
+                    "its question mentions a merge",
+                ),
+                ("Merge #12?", "No", "its question mentions a merge"),
+                (review, "No, go ahead", "its question mentions a merge"),
+                (review, "No", "its question mentions a merge"),
+                (review, "Yes", "its question mentions a merge"),
+                (
+                    "Any objection to merging #12?",
+                    "No",
+                    "its question mentions a merge",
+                ),
                 (
                     "Should I keep the old table or delete it?",
                     "No, get rid of it",
-                    "mentions a delete",
+                    "its question mentions a delete",
                 ),
                 (
                     "Shall I carry on deleting the old photos?",
                     "Keep going",
-                    "mentions a delete",
+                    "its question mentions a delete",
                 ),
             ] {
                 assert_eq!(
@@ -8775,7 +8783,7 @@ mod assistant {
             };
             let merge = ("Merge PR #12", ["Yes, merge it", "No, hold it"]);
             let s = line("hard limit: direction", merge, ['1', '2']);
-            assert_eq!(s, "merges #12 · mentions a delete");
+            assert_eq!(s, "merges #12 · its question mentions a delete");
             let size = ("Page size", ["Small", "Large"]);
             let s = line("hard limit: destructive", size, ['1', '2']);
             assert_eq!(s, "this decision is marked \"deletes data\"");
@@ -8849,7 +8857,7 @@ mod assistant {
                     assert!(!text.contains("can't be undone"), "{text}");
                     later(&mut a, KeyCode::Tab);
                     let says = act_line(&a, 120, 40);
-                    assert!(says.starts_with("mentions a merge"), "{says}");
+                    assert!(says.contains("mentions a merge"), "{says}");
                 }
             }
         }
@@ -9006,7 +9014,9 @@ mod assistant {
                     for no in ["Not yet", "Another day", "Wait, I'll merge it"] {
                         for parts in [true, false] {
                             let line = foot(always, parts, label, no, 120);
-                            assert_eq!(line, "mentions a merge");
+                            let own = no.contains("merge");
+                            let whose = if own { "" } else { "its question " };
+                            assert_eq!(line, format!("{whose}mentions a merge"));
                         }
                     }
                 }
@@ -9091,14 +9101,14 @@ mod assistant {
                     assert_eq!(says, "can't be undone: deploys", "{yes}, card: {card}");
                     for no in ['2', '3', '4'] {
                         let says = send("Shall I deploy it now?", &all, no, card);
-                        assert_eq!(says, "mentions a deploy", "{no}, card: {card}");
+                        assert_eq!(says, "its question mentions a deploy", "{no}, card: {card}");
                     }
                 }
                 let fine = send("Is the blue one fine?", &["Yes", "No"], '1', card);
                 assert_eq!(fine, "");
                 // A word of the keyword screen in the question is enough.
                 let says = send("Which side is the price on?", &["Right", "Left"], '1', card);
-                assert_eq!(says, "mentions money");
+                assert_eq!(says, "its question mentions money");
             }
         }
 
@@ -9357,7 +9367,7 @@ mod assistant {
             assert_eq!(sent(&one), "can't be undone: deploys");
             let mut one = v.clone();
             one["brief"]["parts"][1]["ask"] = json!("Which size do I deploy?");
-            assert_eq!(sent(&one), "mentions a deploy");
+            assert_eq!(sent(&one), "its question mentions a deploy");
         }
 
         #[test]
@@ -11289,7 +11299,7 @@ mod assistant {
         assert_eq!(a.assistant.reply_text(), "Run it now");
         assert_eq!(
             act_line(&a, 140, 45),
-            "mentions a migration · marked \"deletes data\" · can't be undone: deploys"
+            "its question mentions a migration · marked \"deletes data\" · can't be undone: deploys"
         );
         assert_eq!(
             send_held(&mut a),
@@ -11629,7 +11639,7 @@ mod assistant {
         let (_, lean, _) = brief_rows(&a);
         assert!(lean.starts_with("say \"Yes, go ahead\""), "{lean}");
         tab(&mut a);
-        assert_eq!(act_line(&a, 140, 45), "mentions a message");
+        assert_eq!(act_line(&a, 140, 45), "its question mentions a message");
         assert_eq!(
             send_held(&mut a),
             Action::AssistantAnswer {
@@ -11656,10 +11666,7 @@ mod assistant {
         to_card(&mut a);
         tab(&mut a);
         assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
-        assert_eq!(
-            act_line(&a, 140, 45),
-            "mentions a deploy · mentions a purge"
-        );
+        assert_eq!(act_line(&a, 140, 45), "mentions a purge and a deploy");
         assert_eq!(
             send_held(&mut a),
             Action::AssistantAnswer {
@@ -11700,9 +11707,9 @@ mod assistant {
         );
         assert!(a.assistant.card_open());
         assert!(brief_rows(&a).1.starts_with("do Take it off the list."));
-        assert_eq!(act_line(&a, 140, 45), "mentions a message");
+        assert_eq!(act_line(&a, 140, 45), "its question mentions a message");
         assert_eq!(later(&mut a, KeyCode::Enter), Action::None);
-        assert!(screen(&a, 140, 45).contains("\" · mentions a message · sends in "));
+        assert!(screen(&a, 140, 45).contains("\" · its question mentions a message · sends in "));
     }
 
     #[test]
@@ -11722,10 +11729,7 @@ mod assistant {
         let mut a = card();
         ch(&mut a, '3');
         assert_eq!(a.assistant.reply_text(), "Deploy without the purge");
-        assert_eq!(
-            act_line(&a, 120, 34),
-            "mentions a deploy · mentions a purge"
-        );
+        assert_eq!(act_line(&a, 120, 34), "mentions a purge and a deploy");
         // The owner's own words go as they are.
         let mut a = card();
         ch(&mut a, ' ');
