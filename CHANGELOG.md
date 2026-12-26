@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.71.0](https://github.com/chrisjenx/pooltime/compare/v1.70.0...v1.71.0) (2026-12-26)
+
+
+### Features
+
+* **fleet:** a failed update says what happened and what to do, with one phone alert ([#432](https://github.com/chrisjenx/pooltime/issues/432)) ([a33b559](https://github.com/chrisjenx/pooltime/commit/a33b55999f7c81ae455fba7a915ecbe8811f6d0c))
+* **fleet:** each question of an open dialog can have its own answer ([#408](https://github.com/chrisjenx/pooltime/issues/408)) ([accf8ec](https://github.com/chrisjenx/pooltime/commit/accf8ec534890d3fbc91c86606bc14dfef1d685a))
+
 ## [1.70.0](https://github.com/chrisjenx/pooltime/compare/v1.69.0...v1.70.0) (2026-12-25)
 
 
