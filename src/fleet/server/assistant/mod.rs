@@ -86,8 +86,10 @@ struct Shared {
     judging: BTreeMap<String, Level>,
     /// When the owner last replied to a session from a view (Unix ms).
     owner_replied: HashMap<String, u64>,
-    /// Which of those was the answer to an item: when, and the item's fingerprint.
-    owner_answered: HashMap<String, (u64, String)>,
+    /// The last of those that was no answer to an item.
+    owner_wrote: HashMap<String, u64>,
+    /// When they last answered each item of a session from a view, by the item's fingerprint.
+    owner_answered: HashMap<String, HashMap<String, u64>>,
     /// When the assistant last sent a reply to a session (Unix ms).
     sent: HashMap<String, u64>,
     texts: HashMap<i64, ItemText>,
@@ -125,6 +127,9 @@ pub struct Assistant {
     /// Only its `owner_quiet` is used (the loop keeps the grace clocks).
     quiet: Gate,
     shared: Mutex<Shared>,
+    /// What the loop has the lines of the owner's messages hashed with: made at each start, kept
+    /// nowhere.
+    pub(crate) salt: String,
     /// A delivery could not be recorded ([`Assistant::recovered`]). [`LOST`] in the folder says so
     /// across a restart.
     deliveries_lost: AtomicBool,
@@ -287,6 +292,11 @@ impl Assistant {
             rules: Mutex::new(RulesSet::new(dir)),
             budgets: tokio::sync::Mutex::new(Budgets::with_counts(cfg, counts, summaries)),
             quiet: Gate::new(cfg.grace, cfg.owner_quiet),
+            salt: format!(
+                "{:016x}{:016x}",
+                rand::random::<u64>(),
+                rand::random::<u64>()
+            ),
             shared: Mutex::new(Shared {
                 claim_slack_ms: CLAIM_SLACK_MS,
                 standings,
@@ -463,27 +473,34 @@ impl Assistant {
     /// The owner replied to the session from a view at `at_ms`: the assistant keeps quiet there
     /// for the quiet period.
     pub fn owner_replied(&self, session_id: &str, at_ms: u64) {
-        self.shared()
-            .owner_replied
-            .insert(session_id.to_string(), at_ms);
+        let mut sh = self.shared();
+        sh.owner_replied.insert(session_id.to_string(), at_ms);
+        sh.owner_wrote.insert(session_id.to_string(), at_ms);
     }
 
     /// [`Assistant::owner_replied`], as the answer to the item with the fingerprint `item`.
     pub fn owner_answered(&self, session_id: &str, at_ms: u64, item: &str) {
-        self.owner_replied(session_id, at_ms);
-        let answer = (at_ms, item.to_string());
-        self.shared()
-            .owner_answered
-            .insert(session_id.to_string(), answer);
+        let mut sh = self.shared();
+        sh.owner_replied.insert(session_id.to_string(), at_ms);
+        let answers = sh.owner_answered.entry(session_id.to_string());
+        answers.or_default().insert(item.to_string(), at_ms);
     }
 
     /// When the owner last replied to the session, but for an answer to another item than the
     /// question `about`: that says nothing of it.
     pub(crate) fn owner_replied_on(&self, session_id: &str, about: &str) -> Option<u64> {
         let sh = self.shared();
-        let at = sh.owner_replied.get(session_id).copied();
-        let other = sh.owner_answered.get(session_id);
-        at.filter(|at| !other.is_some_and(|(when, item)| when == at && item != about))
+        let its = sh.owner_answered.get(session_id).and_then(|a| a.get(about));
+        its.max(sh.owner_wrote.get(session_id)).copied()
+    }
+
+    /// When the owner last answered another item of the session than `about`, from a view.
+    pub(crate) fn owner_answered_another(&self, session_id: &str, about: &str) -> Option<u64> {
+        let sh = self.shared();
+        let all = sh.owner_answered.get(session_id)?.iter();
+        all.filter(|(item, _)| *item != about)
+            .map(|(_, at)| *at)
+            .max()
     }
 
     /// What the open item `i` asks, in the words there are for it.
@@ -504,6 +521,9 @@ impl Assistant {
     /// The reply noted at `at_ms` was refused before it went anywhere: as it was `before`.
     pub(crate) fn take_back_reply(&self, session_id: &str, at_ms: u64, before: Option<u64>) {
         let mut sh = self.shared();
+        if let Some(answers) = sh.owner_answered.get_mut(session_id) {
+            answers.retain(|_, at| *at != at_ms);
+        }
         if sh.owner_replied.get(session_id) != Some(&at_ms) {
             return;
         }
@@ -874,6 +894,7 @@ impl Assistant {
     pub(crate) fn retain_sessions(&self, present: &BTreeSet<String>) {
         let mut sh = self.shared();
         sh.owner_replied.retain(|k, _| present.contains(k));
+        sh.owner_wrote.retain(|k, _| present.contains(k));
         sh.owner_answered.retain(|k, _| present.contains(k));
         sh.sent.retain(|k, _| present.contains(k));
         sh.push_claims.retain(present);
