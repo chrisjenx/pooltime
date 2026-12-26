@@ -428,6 +428,25 @@ fn one_row_that_was_not_on_screen_is_not_read() {
     }
 }
 
+/// The answers together are not read any more once a question reads otherwise, whatever was answered.
+#[test]
+fn answers_to_another_question_are_read_anew() {
+    const ANSWERS: usize = usize::MAX;
+    let v = dialog(Made::Condition, 2, 2, false);
+    let mut a = by_hand(at(v.clone(), (120, 40)), (120, 40));
+    keys(&mut a, (120, 40), &[KeyCode::Right]);
+    let (had, of) = a.assistant.rows_read(9, ANSWERS);
+    assert!(had == of && of > 4, "{had} of {of}");
+    let mut other = v;
+    for by in ["brief", "asked"] {
+        let q = &mut other[by]["dialog"][1]["question"];
+        *q = json!(q.as_str().unwrap().replace("part 2", "part 7"));
+    }
+    load(&mut a, overview(vec![other], vec![], vec![]), vec![]);
+    a.assistant_drew(120, &[], &[Row::Read(0)], Instant::now());
+    assert_eq!(a.assistant.rows_read(9, ANSWERS), (1, of));
+}
+
 /// What was read is forgotten once another decision is on screen.
 #[test]
 fn nothing_read_is_kept_for_another_decision() {

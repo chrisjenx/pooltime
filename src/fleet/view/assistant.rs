@@ -83,6 +83,10 @@ const OWN_MOVE_FOR: Duration = Duration::from_millis(600);
 /// key's repeats (30 to 90 ms), less than between two presses.
 const REPEAT_GAP: Duration = Duration::from_millis(150);
 
+/// Letters for a field that is gone are ignored until none came for this long: more than between two of a
+/// slow hand.
+const TYPING_GAP: Duration = Duration::from_millis(700);
+
 /// What a letter is where it is no command, and at which item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Letters {
@@ -935,7 +939,8 @@ pub struct State {
     enter_after: Option<(Instant, &'static str)>,
     /// What letters were after the last key, or in the last frame.
     letters: std::cell::Cell<Option<Letters>>,
-    /// They stopped being that by themselves: until when a letter does nothing, and what it says then.
+    /// They stopped being that by themselves: until when a letter does nothing, which each one puts off
+    /// ([`TYPING_GAP`]), and what it says then.
     hush: std::cell::Cell<Option<(Instant, &'static str)>>,
     /// The letter that answered the y/n, and until when it does nothing more, as it may still be held.
     spent: Option<(Instant, char)>,
@@ -2756,12 +2761,20 @@ impl App {
             _ => None,
         };
         let asked = self.assistant.confirming();
-        if let Some(c) = letter.filter(|_| !asked) {
-            // For a moment only, however much is typed on.
-            if let Some((_, why)) = self.assistant.hush.get().filter(|(t, _)| now < *t) {
+        // Not where words are being written: each goes into those.
+        let hush = self.assistant.hush.get().filter(|(t, _)| now < *t);
+        let hush = hush.filter(|_| !asked && !self.assistant.writing());
+        if let Some((until, why)) = hush {
+            // What one types goes on: the rest of it is meant for the same.
+            let types = letter.is_some() || matches!(key.code, KeyCode::Enter | KeyCode::Backspace);
+            if types {
+                let until = until.max(now + TYPING_GAP);
+                self.assistant.hush.set(Some((until, why)));
                 self.set_status(why, false, now);
                 return Action::None;
             }
+        }
+        if let Some(c) = letter.filter(|_| !asked) {
             // The same key only. Each one ignored puts the end off, so while it is held it never gets
             // through.
             let held = key.kind == KeyEventKind::Repeat;
@@ -2771,7 +2784,23 @@ impl App {
                 return Action::None;
             }
         }
-        self.assistant.hush.set(None);
+        let moves = matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Esc
+        );
+        if moves || hush.is_none() {
+            self.assistant.hush.set(None);
+        }
         self.assistant.spent = None;
         let did = self.assistant_key_does(key, now);
         if asked && !self.assistant.confirming() {
@@ -2826,14 +2855,10 @@ impl App {
         let Some(Letters::Text(id) | Letters::Answer(id)) = was.filter(|_| was != is) else {
             return;
         };
-        // What is being written goes on.
-        if st.writing() {
-            return;
-        }
         let open = st.here() == Some(id) && self.dialog_here().is_some();
         let why = match open {
-            true => "it changed: press again",
-            false => "that question closed: press again",
+            true => "it changed: letters wait until you pause",
+            false => "that question closed: letters wait until you pause",
         };
         st.hush.set(Some((now + DISPLACED_FOR, why)));
     }

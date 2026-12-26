@@ -445,42 +445,106 @@ fn a_change_while_writing_costs_no_letter() {
     assert!(s.contains("1 kept, not sent: \"one\""), "{s}");
 }
 
-/// The pause after a question closed or changed ends when it was to end, however much is typed on, and a paste
-/// ends it. It says which of the two it was.
-#[test]
-fn the_pause_is_short_and_says_why() {
+const CHANGED: &str = "it changed: letters wait until you pause";
+const CLOSED: &str = "that question closed: letters wait until you pause";
+
+/// The pointer was on the text field of a question that `closes`, or else has options now, right before `t`.
+fn field_gone(closes: bool) -> (App, Instant) {
     let next = super::dialog::samples("needs_you", &[4]).remove(0);
-    let pause = |closes: bool| {
-        let mut a = by_hand(super::dialog::page_of(vec![bare(), next.clone()]), WIDE);
-        super::dialog::go(&mut a, 9);
-        let t = Instant::now() + Duration::from_secs(300);
-        a.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), t);
-        draw_at(&a, WIDE, t);
-        // The field is not where the pointer is any more.
-        let is = match closes {
-            true => vec![next.clone()],
-            false => vec![asks(Q, &THREE), next.clone()],
-        };
-        refresh(&mut a, is);
-        draw_at(&a, WIDE, t);
-        (a, t)
+    let mut a = by_hand(super::dialog::page_of(vec![bare(), next.clone()]), WIDE);
+    super::dialog::go(&mut a, 9);
+    let t = Instant::now() + Duration::from_secs(300);
+    a.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), t);
+    draw_at(&a, WIDE, t);
+    let is = match closes {
+        true => vec![next],
+        false => vec![asks(Q, &THREE), next],
     };
+    refresh(&mut a, is);
+    draw_at(&a, WIDE, t);
+    (a, t)
+}
+
+/// A whole sentence and its `enter`, meant for a field that is gone, do nothing at all, at whatever pace.
+#[test]
+fn a_sentence_for_a_field_that_is_gone_does_nothing() {
+    let all = [
+        "the next six weeks, but not on Sundays",
+        "2 or 3 of them, x is fine too",
+        "ok",
+        "/plan it for Monday? yes! (or later)",
+        "You take over: look, book it, u know best",
+        "no, 1 March to 14 April; Kim has the list",
+    ];
     for closes in [false, true] {
-        let (mut a, t) = pause(closes);
-        let end = types_from(&mut a, "abc", t);
-        let why = match closes {
-            true => "that question closed: press again",
-            false => "it changed: press again",
-        };
-        assert_eq!(status(&a), why);
-        types_from(&mut a, "abcdefghijabcdefghij", end);
-        assert_ne!(status(&a), "", "{closes}");
-        let (mut a, t) = pause(closes);
-        let t = types_from(&mut a, "bbbbbbbbbbbbb", t);
-        assert!(!a.help);
-        types_from(&mut a, "?", t);
-        assert!(a.help, "{closes}: typed on, and still nothing");
-        let (mut a, t) = pause(closes);
+        for text in all {
+            for ms in [40, 120, 300, 650] {
+                let what = format!("{text:?}, closes {closes}, {ms} ms");
+                let (mut a, mut t) = field_gone(closes);
+                let page = |a: &App, t| {
+                    let s = draw_at(a, WIDE, t);
+                    s.lines().take(35).collect::<Vec<_>>().join("\n")
+                };
+                let was = (page(&a, t), a.assistant.card_id(), a.assistant.card_open());
+                let keys = text.chars().map(KeyCode::Char);
+                for k in keys.chain([KeyCode::Backspace, KeyCode::Enter, KeyCode::Enter]) {
+                    t += Duration::from_millis(ms);
+                    let shift = matches!(k, KeyCode::Char(c) if c.is_uppercase());
+                    let with = if shift {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    let did = a.handle_key(KeyEvent::new(k, with), t);
+                    assert_eq!(did, Action::None, "{what}: {k:?}");
+                    assert_eq!(
+                        status(&a),
+                        if closes { CLOSED } else { CHANGED },
+                        "{what}: {k:?}"
+                    );
+                    assert!(!a.help && !a.assistant.writing(), "{what}: {k:?}");
+                    assert!(a.assistant.held_text().is_none(), "{what}: {k:?}");
+                    assert_eq!(a.assistant_tick(t), [], "{what}: {k:?}");
+                }
+                let is = (page(&a, t), a.assistant.card_id(), a.assistant.card_open());
+                assert_eq!(was, is, "{what}");
+                // After a rest it is a key again.
+                t += Duration::from_millis(1500);
+                a.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE), t);
+                assert!(a.help, "{what}");
+            }
+        }
+    }
+}
+
+/// How long letters wait: 1.5 seconds from the change at the least, and 700 ms after the last. A paste and the
+/// keys that move end it.
+#[test]
+fn letters_wait_until_the_owner_pauses() {
+    let key = |a: &mut App, k, t| a.handle_key(KeyEvent::new(k, KeyModifiers::NONE), t);
+    let help = KeyCode::Char('?');
+    let ms = Duration::from_millis;
+    for closes in [false, true] {
+        for (last, then, is) in [
+            (100, 1450, false),
+            (100, 1550, true),
+            (1400, 2050, false),
+            (1400, 2150, true),
+        ] {
+            let (mut a, t) = field_gone(closes);
+            key(&mut a, KeyCode::Char('b'), t + ms(last));
+            key(&mut a, help, t + ms(then));
+            assert_eq!(a.help, is, "closes {closes}, {last}, {then}");
+        }
+        for k in [KeyCode::Down, KeyCode::Up, KeyCode::Tab, KeyCode::Esc] {
+            let (mut a, t) = field_gone(closes);
+            key(&mut a, KeyCode::Char('b'), t + ms(100));
+            key(&mut a, k, t + ms(200));
+            assert!(!a.help);
+            key(&mut a, help, t + ms(300));
+            assert!(a.help, "closes {closes}, {k:?}");
+        }
+        let (mut a, t) = field_gone(closes);
         let t = types_from(&mut a, "bb", t);
         a.paste("From 1 March", t);
         if closes {
@@ -492,6 +556,34 @@ fn the_pause_is_short_and_says_why() {
             let s = draw_at(&a, WIDE, t);
             assert!(s.contains("From 1 March on"), "{s}");
         }
+    }
+}
+
+/// Where the owner writes no letter waits, also when the question closes under their hands.
+#[test]
+fn no_letter_waits_in_an_open_field() {
+    let mut a = by_hand(at(bare(), WIDE), WIDE);
+    let t = types_from(&mut a, "we keep", Instant::now());
+    a.assistant.letters_wait(t + Duration::from_secs(60));
+    let t = types_from(&mut a, " xo it, no?", t);
+    let s = draw_at(&a, WIDE, t);
+    assert!(s.contains("we keep xo it, no?"), "{s}");
+    for ms in [40, 120, 300, 650] {
+        let (next, t) = (
+            super::dialog::samples("needs_you", &[4]).remove(0),
+            Instant::now(),
+        );
+        let mut a = by_hand(super::dialog::page_of(vec![bare(), next.clone()]), WIDE);
+        super::dialog::go(&mut a, 9);
+        let mut t = types_from(&mut a, "we keep", t);
+        refresh(&mut a, vec![next]);
+        for c in " xo it, no?".chars() {
+            t += Duration::from_millis(ms);
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t);
+            draw_at(&a, WIDE, t);
+        }
+        let s = draw_at(&a, WIDE, t);
+        assert!(s.contains("we keep xo it, no?"), "{ms}: {s}");
     }
 }
 
@@ -514,7 +606,7 @@ fn a_letter_after_a_question_closed_is_no_command() {
             let did = a.handle_key(key, t + Duration::from_millis(400));
             assert!(matches!(did, Action::None), "{c}: {did:?}");
             assert!(!a.help && !a.assistant.on_line(), "{c}");
-            assert_eq!(status(&a), "that question closed: press again", "{c}");
+            assert_eq!(status(&a), CLOSED, "{c}");
             if let Some(before) = before {
                 let after = draw_at(&a, WIDE, soon + Duration::from_millis(400));
                 let page = |s: &str| s.lines().take(35).collect::<Vec<_>>().join("\n");

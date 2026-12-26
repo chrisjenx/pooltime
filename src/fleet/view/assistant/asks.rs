@@ -208,6 +208,7 @@ impl Unit<'_> {
 fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
     let mut found: Vec<(&'static str, Act)> = Vec::new();
     for u in units {
+        let mut of_it: Vec<(&'static str, Act)> = Vec::new();
         let own = acts(u.reply).into_iter().map(|w| (w, false));
         let asked = u.asked.iter().flat_map(|t| acts(t)).map(|w| (w, true));
         for (word, asked) in own.chain(asked).collect::<Vec<_>>() {
@@ -226,6 +227,19 @@ fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
                 text,
                 sure,
             };
+            of_it.push((word, act));
+        }
+        // What it does for sure needs no mention: that of another question does.
+        let does: Vec<&'static str> = (of_it.iter())
+            .filter(|(_, a)| a.sure)
+            .map(|(w, _)| *w)
+            .collect();
+        let same = |w: &str| {
+            does.iter()
+                .any(|d| is_exacter(d, w) || mention(d) == mention(w))
+        };
+        of_it.retain(|(w, a)| a.sure || !same(w));
+        for (word, act) in of_it {
             match found.iter_mut().find(|(_, a)| a.text == act.text) {
                 // One question's, and the answer to another's.
                 Some((_, a)) => a.asked &= act.asked,
@@ -251,8 +265,7 @@ fn named(units: &[Unit]) -> Vec<(&'static str, Act)> {
         a.asked = !all.iter().any(own);
     }
     found.retain(|(w, a)| {
-        let same =
-            |(by, b): &(&str, Act)| is_exacter(by, w) || (b.sure && mention(by) == mention(w));
+        let same = |(by, b): &(&str, Act)| !b.sure && is_exacter(by, w);
         a.sure || !all.iter().any(same)
     });
     found.sort_by_key(|(w, a)| {
@@ -1114,6 +1127,38 @@ mod tests {
         let all = named(&all);
         assert_eq!(all.len(), 1);
         assert!(!all[0].1.asked);
+        // What one question does hides no act that another only names, by whatever word.
+        for (first, second, want) in [
+            (
+                "Delete the old rows?",
+                "Delete the live database?",
+                "its question mentions a delete · can't be undone: deletes data",
+            ),
+            (
+                "Run rm -rf old?",
+                "Delete the live database?",
+                "its question mentions deleting files",
+            ),
+            (
+                "Merge #12?",
+                "Merge #13 too?",
+                "merges · its question mentions a merge",
+            ),
+        ] {
+            for turned in [false, true] {
+                let mut all = vec![unit(first, "Yes"), unit(second, "Only on Friday")];
+                if turned {
+                    all.reverse();
+                }
+                let got = asks(&all, vec![], None, false, (None, false)).unwrap();
+                let got = got.pieces(NAME_MOST, false).into_iter().map(|(t, _)| t);
+                assert_eq!(
+                    got.collect::<Vec<_>>().join(" · "),
+                    want,
+                    "{first} {second}"
+                );
+            }
+        }
     }
 
     #[test]

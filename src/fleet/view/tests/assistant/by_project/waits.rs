@@ -285,6 +285,40 @@ fn y_sends_only_what_it_said() {
     assert_eq!(went(&mut a), 1, "{}", status(&a));
 }
 
+/// The answer to one question deletes something, and another asks about a second delete: both are said, before
+/// it goes and while it is held.
+#[test]
+fn a_second_delete_is_said_too() {
+    let mut v = samples("needs_you", &[9]).remove(0);
+    let q = |header: &str, question: &str, options: [&str; 2], pick: usize| {
+        let options = options.map(|l| json!({"label": l}));
+        json!({"question": question, "header": header, "multi_select": false, "whose": "its",
+            "options": options, "pick": [pick], "basis": "rule", "why": "Your rule"})
+    };
+    let all = json!([
+        q("H0", "Delete the old rows?", ["Yes", "No"], 0),
+        q(
+            "H1",
+            "Delete the live database?",
+            ["Only on Friday", "No"],
+            0
+        )
+    ]);
+    v.as_object_mut().unwrap().remove("unread");
+    v["asked"] = json!({"at": NOW - 60_000, "text": "It is done.", "dialog": all});
+    v["brief"]["dialog"] = all;
+    let mut a = by_hand(page_of(vec![v]), WIDE);
+    let both = |a: &App| {
+        let s = draw(a, WIDE);
+        assert!(s.contains("deletes \"H0\""), "{s}");
+        assert!(s.contains("its question mentions a delete"), "{s}");
+    };
+    both(&a);
+    keys(&mut a, WIDE, &[KeyCode::Enter]);
+    assert!(a.assistant.held_text().is_some());
+    both(&a);
+}
+
 /// Nothing goes while the row that says what `enter` does is out of sight.
 #[test]
 fn the_row_of_enter_has_to_be_in_sight() {

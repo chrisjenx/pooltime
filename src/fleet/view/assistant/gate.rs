@@ -713,6 +713,11 @@ impl super::State {
         self.frame.borrow().as_ref().is_some_and(|f| f.whole)
     }
 
+    /// Letters wait until `until`.
+    pub fn letters_wait(&self, until: Instant) {
+        self.hush.set(Some((until, "wait")));
+    }
+
     /// Nothing was read yet.
     pub fn forget_read(&self) {
         self.read.borrow_mut().clear();
