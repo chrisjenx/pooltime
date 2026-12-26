@@ -1331,6 +1331,9 @@ pub struct UpdateProblem {
     pub running: Option<String>,
     /// It went away in its update and has not been back.
     pub offline: bool,
+    /// The version is a pin: the next release doesn't try by itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// The machines that wait because of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<String>,
@@ -1352,18 +1355,24 @@ impl UpdateProblem {
         let machine = r.stopped.clone()?;
         let m = machines.iter().find(|m| m.name == machine);
         let why = r.why.as_deref().unwrap_or_default();
+        // Older servers don't say `away`.
+        let gone = why == OFFLINE_SINCE_UPDATE;
+        let offline = (r.away || gone) && !m.is_some_and(|m| m.online);
+        let reason = match (gone, offline) {
+            (true, true) => String::new(),
+            (true, false) => "it was offline for too long after its update".into(),
+            _ => update_cause(&r.target, why),
+        };
         let mut p = UpdateProblem {
             version: r.target.clone(),
             running: m.and_then(|m| m.pooltime_version.clone()),
-            offline: r.away && !m.is_some_and(|m| m.online),
+            offline,
+            pinned: r.pinned,
             waiting,
-            reason: Some(update_cause(&r.target, why)).filter(|w| !w.is_empty()),
+            reason: Some(reason).filter(|w| !w.is_empty()),
             machine,
             ..UpdateProblem::default()
         };
-        if p.offline && why == OFFLINE_SINCE_UPDATE {
-            p.reason = None;
-        }
         (p.title, p.body) = (p.title(), p.body());
         Some(p)
     }
@@ -1409,9 +1418,10 @@ impl UpdateProblem {
             out.push(format!("Still{}.", s.trim_start_matches("still")));
         }
         out.extend(self.waits().map(|w| format!("{w}.")));
-        out.push(match self.offline {
-            true => format!("Check that it is on, then {}.", self.todo()),
-            false => "Run pooltime fleet update to try again, or the next release tries by \
+        out.push(match (self.offline, self.pinned) {
+            (true, _) => format!("Check that it is on, then {}.", self.todo()),
+            (_, true) => "Run pooltime fleet update to try again.".into(),
+            _ => "Run pooltime fleet update to try again, or the next release tries by \
                       itself."
                 .into(),
         });
@@ -3092,6 +3102,9 @@ pub struct RolloutStatus {
     /// It failed by going away in its update.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub away: bool,
+    /// The target is a pin: a new release changes nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// Machines passed over, and why: they can't go there, or are tried again later.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub passed: BTreeMap<String, String>,

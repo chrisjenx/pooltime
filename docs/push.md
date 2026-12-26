@@ -212,7 +212,7 @@ out on it too.
 - **An update that failed** on a machine of the fleet ([one machine at a
   time](fleet.md#one-machine-first)) waits in the same way, then goes once for each machine and
   version: `mini-2: update to 1.71.0 failed`, with what to do. It names the machine and versions, not why
-  it failed, and goes to every device, whatever `events` says. When it is put right before you
+  it failed, and goes to every device, whatever `events` says; one that reached none is tried again. When it is put right before you
   leave the view, nothing is sent.
 - `pooltime server push-test` is never held. Views older than this feature report nothing: pushes
   go at once, as before (as they do right after a server restart, which forgets presence).

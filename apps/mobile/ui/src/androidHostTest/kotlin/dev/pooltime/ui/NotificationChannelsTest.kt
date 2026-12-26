@@ -138,6 +138,19 @@ class NotificationChannelsTest {
     }
 
     @Test
+    fun a_failed_update_shows_all_of_what_to_do() {
+        val body = "Still on 1.70.0. 2 other machines wait. Run pooltime fleet update to try again, or the next release tries by itself."
+        AndroidNotifier(app).remote(
+            mapOf("event" to "update_failed", "title" to "mini-2: update to 1.71.0 failed", "body" to body, "category" to "system", "channel" to "system"),
+        )
+        val shown = manager.activeNotifications.single()
+        assertEquals("update_failed", shown.tag)
+        assertEquals("system", shown.notification.channelId)
+        assertEquals(body, shown.notification.extras.getCharSequence("android.bigText").toString())
+        assertEquals(null, org.robolectric.Shadows.shadowOf(shown.notification.contentIntent).savedIntent.dataString)
+    }
+
+    @Test
     fun an_agents_news_shows_its_text_under_needs_you_and_opens_its_session() {
         val n = AndroidNotifier(app)
         n.remote(push("s1", "news", "device tests", "body" to "All 40 tests passed"))

@@ -264,6 +264,21 @@ impl Watch {
     }
 }
 
+/// What an update that stopped waits for.
+pub fn what_next(r: &RolloutStatus) -> Option<String> {
+    let release = match r.pinned {
+        true => "or another version is pinned",
+        false => "or a newer release comes out",
+    };
+    r.stopped.as_ref().map(|m| {
+        format!(
+            "nothing more happens until {m} runs {} after all, you run pooltime fleet update \
+             again, {release}",
+            r.target
+        )
+    })
+}
+
 /// The whole of what went wrong, on one line.
 fn problem_line(p: &UpdateProblem) -> String {
     let mut s = p.title();
@@ -455,7 +470,14 @@ mod tests {
         r.why = Some(crate::fleet::proto::OFFLINE_SINCE_UPDATE.into());
         let mut away = list[0].clone();
         away.online = false;
+        // As an older server says it.
+        r.away = false;
         let said = w.machines(Some(&t), &[away], Some(&r), Instant::now());
+        assert_eq!(
+            what_next(&r).unwrap(),
+            "nothing more happens until a runs 1.24.0 after all, you run pooltime fleet update \
+             again, or a newer release comes out"
+        );
         let line = "a: offline since its update to 1.24.0; check that it is on, then run \
                     pooltime agent doctor on it";
         assert_eq!(said[0].1, Machine::Failed(line.into()));

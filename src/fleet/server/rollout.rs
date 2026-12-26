@@ -330,6 +330,10 @@ impl Rollout {
             return Told::Go { hurry: None };
         }
         if let Some(st) = &s.stopped {
+            // It runs the version after all: the rest go on once it has stayed up.
+            if st.up_ms.is_some() {
+                return Told::Wait(format!("{} updates first", st.machine));
+            }
             return Told::Wait(if st.machine == m.name {
                 let why = update_cause(&s.target, &st.why);
                 format!("{OWN_FAILURE}{} failed: {why}", s.target)
@@ -355,12 +359,18 @@ impl Rollout {
     /// For `pooltime fleet update` and views.
     pub fn status(&self) -> RolloutStatus {
         let s = &self.state;
+        // One that runs the version after all is no failure while it is seen to stay up.
+        let (up, stopped) = match &s.stopped {
+            Some(x) if x.up_ms.is_some() => (Some(&x.machine), None),
+            x => (None, x.as_ref()),
+        };
         RolloutStatus {
             target: s.target.clone(),
-            turn: s.turn.as_ref().map(|t| t.machine.clone()),
-            stopped: s.stopped.as_ref().map(|x| x.machine.clone()),
-            why: s.stopped.as_ref().map(|x| x.why.clone()),
-            away: s.stopped.as_ref().is_some_and(|x| x.away),
+            turn: s.turn.as_ref().map(|t| &t.machine).or(up).cloned(),
+            stopped: stopped.map(|x| x.machine.clone()),
+            why: stopped.map(|x| x.why.clone()),
+            away: stopped.is_some_and(|x| x.away),
+            pinned: self.goal.as_ref().is_some_and(|g| g.pinned),
             passed: s
                 .passed
                 .iter()
@@ -373,9 +383,14 @@ impl Rollout {
     /// first step: a server that just started doesn't know where machines go.
     pub fn problem(&self, machines: &[MachineInfo]) -> Option<UpdateProblem> {
         let (goal, st) = (self.goal.as_ref()?, self.state.stopped.as_ref()?);
+        // Also before the next step sees it.
+        let m = machines.iter().find(|m| m.name == st.machine);
+        if m.is_some_and(|m| m.online && version(m).is_some() && !goal.wants(m)) {
+            return None;
+        }
         let waiting = machines
             .iter()
-            .filter(|m| m.name != st.machine && goal.wants(m))
+            .filter(|m| m.online && m.name != st.machine && goal.wants(m))
             .filter(|m| {
                 m.update
                     .as_ref()
@@ -883,11 +898,12 @@ mod tests {
         let mut t = T::new();
         t.after(0);
         t.update("m1", UpdateState::Failed, 2);
-        assert_eq!(t.r.problem(&t.list), None);
-        t.after(1);
         t.at("m1").update.as_mut().unwrap().detail =
             Some("2.0.0 did not work here: it exited; still on 1.0.0".into());
+        assert_eq!(t.r.problem(&t.list), None);
+        t.after(1);
         let p = t.r.problem(&t.list).unwrap();
+        assert_eq!(p.reason.as_deref(), Some("it exited"));
         assert_eq!(p.title, "m1: update to 2.0.0 failed");
         assert_eq!(
             p.body,
@@ -931,10 +947,43 @@ mod tests {
         let p = t.r.problem(&t.list).unwrap();
         assert_eq!(p.title, "m1: update to 2.0.0 failed");
         assert_eq!(p.still().as_deref(), Some("still on 1.0.0"));
+        let why = "it was offline for too long after its update";
+        assert_eq!(p.reason.as_deref(), Some(why));
+        // One that is off is not said to wait; and no release tries a pin again.
+        t.at("a-laptop").online = false;
+        t.goal.pinned = true;
+        t.after(0);
+        let p = t.r.problem(&t.list).unwrap();
+        assert_eq!(
+            p.body,
+            "Still on 1.0.0. Run pooltime fleet update to try again."
+        );
+        t.at("a-laptop").online = true;
+        t.goal.pinned = false;
+        // On the version: no failure any more, though the others still wait a minute.
         t.arrives("m1");
+        assert_eq!(t.r.problem(&t.list), None);
         assert!(t.after(0).is_empty());
+        assert_eq!(t.r.problem(&t.list), None);
+        let st = t.r.status();
+        assert_eq!((st.stopped, st.turn.as_deref()), (None, Some("m1")));
         assert_eq!(t.after(1), ["a-laptop"]);
         assert_eq!(t.r.problem(&t.list), None);
+    }
+
+    #[test]
+    fn who_was_told_survives_a_restart_and_older_state_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let old = r#"{"target":"2.0.0","stopped":{"machine":"m1","why":"no"},"tries":{}}"#;
+        std::fs::write(d.path().join(FILE), old).unwrap();
+        let mut t = T::new();
+        t.r = Rollout::open(Some(d.path()));
+        assert_eq!(t.r.problem(&t.list), None, "not before the first step");
+        t.after(0);
+        let p = t.r.problem(&t.list).unwrap();
+        assert_eq!(p.title, "m1: update to 2.0.0 failed");
+        t.r.set_told(&p);
+        assert!(Rollout::open(Some(d.path())).was_told(&p));
     }
 
     #[test]

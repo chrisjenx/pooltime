@@ -90,6 +90,8 @@ class AndroidNotifier(private val context: Context) : Notifier {
             .setSmallIcon(smallIcon)
             .setContentTitle(title)
             .setContentText(body)
+            // Unfolded it shows all of it: what to do comes last.
+            .setStyle(android.app.Notification.BigTextStyle().bigText(body))
             .apply { profile?.let(::setSubText) }
             .setCategory(if (category == NotifyCategory.System) android.app.Notification.CATEGORY_STATUS else android.app.Notification.CATEGORY_MESSAGE)
             .setContentIntent(pending)
