@@ -700,6 +700,15 @@ fn what_is_only_noted_did_not_go() {
     assert!(matches!(went("answers", 3), Msg::AssistantSent { .. }));
     assert!(matches!(went("message", 1), Msg::AssistantSent { .. }));
     assert!(matches!(went("message", 2), Msg::AssistantSentAsOne { .. }));
+    for (n, sent_as) in [(1, "message"), (2, "message"), (2, "answers")] {
+        let v = json!({"sent_as": sent_as, "in_front": "You asked: \"Now?\""});
+        let (Msg::AssistantSent { in_front, .. } | Msg::AssistantSentAsOne { in_front, .. }) =
+            answer_went(4, n, &v)
+        else {
+            panic!("it went");
+        };
+        assert_eq!(in_front.as_deref(), v["in_front"].as_str());
+    }
     let mut a = page_with(samples("needs_you", &[4]), vec![], vec![]);
     enter(&mut a);
     a.assistant_kept(4, Instant::now());

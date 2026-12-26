@@ -164,11 +164,10 @@ impl App {
 
         let open = self.assistant_open_of(i);
         let peek = card.and_then(|c| item_peek(i, c.peek.as_ref()));
-        let target = self
-            .assistant_session_of(i)
-            .and_then(|s| self.link_target(s));
+        let (target, asked_in) = self.item_target(i);
         let linker = Linker {
             target: target.as_ref(),
+            asked_in,
             prs: open.as_ref().map_or(&[], Open::prs),
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,

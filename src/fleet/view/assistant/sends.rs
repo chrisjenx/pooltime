@@ -72,12 +72,27 @@ pub(super) struct Answered {
     pub way: Way,
     /// The machine its session was on when it went.
     pub machine: Option<String>,
+    /// What went in front of the words, as the server has it: the question, for a session that went on
+    /// since.
+    pub in_front: Option<String>,
     /// The answer that was sent before these further words: its line is back when they are
     /// taken back.
     pub before: Option<Box<Answered>>,
     /// These words had come back before: taken back again, they are where they were.
     pub returned: Option<Box<Returned>>,
 }
+
+impl Answered {
+    /// Whether the session may need to be told what it is an answer to: it did something since, or the
+    /// answer goes past a refusal. The server decides, and says so once it went ([`Answered::in_front`]).
+    pub fn goes_named(&self) -> bool {
+        let asks = self.words.reply.asking().is_some();
+        !self.more && !asks && (self.force || self.item.since.is_some())
+    }
+}
+
+/// What a held row says where the answer may go with its question.
+pub(super) const WITH_ITS: &str = "with its question · ";
 
 /// Words that a machine has and could not wake their session for: they go when that next starts, so
 /// they are never sent again from here. Nothing that is written, sent or taken back beside a note
@@ -355,6 +370,7 @@ impl App {
                 waits: false,
             },
             machine: None,
+            in_front: None,
             before,
             returned,
         });
@@ -581,6 +597,14 @@ impl App {
             }))
             .chain(st.asks_unsent())
             .collect()
+    }
+
+    /// What the server put in front of the answer to item `id`, which it has.
+    pub fn assistant_sent_with(&mut self, id: i64, in_front: Option<String>) {
+        let mut all = self.assistant.answered.iter_mut();
+        if let Some(a) = all.find(|a| a.item.id == id) {
+            a.in_front = in_front;
+        }
     }
 
     /// The server has the answer to item `id`.
@@ -1014,6 +1038,7 @@ impl App {
                     more: r.more,
                     way: Way::Sending,
                     machine: None,
+                    in_front: None,
                     before: None,
                     returned: None,
                 });
@@ -1185,7 +1210,10 @@ impl App {
                 now: true, waits, ..
             } if !waits => ("sending…".into(), false),
             Way::Held { waits: true, .. } => ("waits for the move".into(), true),
-            Way::Held { due, .. } => (sends_in(*due, now), true),
+            Way::Held { due, .. } => {
+                let with = if a.goes_named() { WITH_ITS } else { "" };
+                (format!("{with}{}", sends_in(*due, now)), true)
+            }
             Way::Sending => ("sending…".into(), false),
             Way::Sent { at, .. } => {
                 let mut t = format!("sent {}", clock(*at));

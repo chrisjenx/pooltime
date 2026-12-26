@@ -22,7 +22,7 @@ use super::images::hidden_images;
 use super::parts::{self, Place};
 use super::reply::{Given, Reply, CHANGED};
 use super::rich::{steps_more, CardLines, Linker};
-use super::sends::{sends_in, Answered, Way, Words, HOLD};
+use super::sends::{sends_in, Answered, Way, Words, HOLD, WITH_ITS};
 use super::{
     card_said, card_said_at, checks_short, clock, has_question, is_draft, item_peek, message_lines,
     one_line, option_label, pr_state, reviewable, row_parts, sent_and_open, AItem, Card, Confirm,
@@ -3227,13 +3227,15 @@ impl App {
                     line(rest)
                 }
                 Stand::Answered(a) => {
-                    let (tail, back) = self.answer_tail(a, width < WIDE, now);
+                    let (mut tail, back) = self.answer_tail(a, width < WIDE, now);
                     let key = if width < WIDE {
                         " · u undo"
                     } else {
                         " · u take it back"
                     };
                     let whole = option_label(&one_line(&a.words.text));
+                    let front = a.in_front.as_deref().map(one_line).unwrap_or_default();
+                    let mut named = front.is_empty();
                     let (mut l, cut) = match a.words.asks().filter(|_| back) {
                         Some(asks) => {
                             let row = HeldRow {
@@ -3258,6 +3260,25 @@ impl App {
                                 false => self.undo_key_of(width),
                             };
                             let back = back && !key.is_empty() && (undo || fits(key));
+                            // The words come first.
+                            let least = "you said \"\" · ".width() + key.width() + kept.width();
+                            let least = least + whole.width().min(2 * NAME_MIN);
+                            let (mut room, mut title_w) = (room, title_w);
+                            if tail.starts_with(WITH_ITS) && tail.width() + least > room {
+                                tail = tail.replacen("sends in ", "in ", 1);
+                                let short = tail.replacen(WITH_ITS, "", 1);
+                                // The key line has the seconds, too.
+                                if tail.width() + least > room && back {
+                                    tail = WITH_ITS.trim_end_matches(" · ").to_owned();
+                                }
+                                // The title gives way, as far as it still tells what it is.
+                                let more = (tail.width() + least).saturating_sub(room);
+                                if title_w >= more + 2 * NAME_MIN || more == 0 {
+                                    (room, title_w) = (room + more, title_w - more);
+                                } else {
+                                    tail = short;
+                                }
+                            }
                             let after = 3
                                 + tail.width()
                                 + kept.width()
@@ -3271,8 +3292,16 @@ impl App {
                                 images = hidden_images(&whole, &words);
                             }
                             let cut = words != whole;
+                            // What went in front of them, where there is room for all of it.
+                            let left = max.saturating_sub(words.width() + images.width());
+                            named |= !cut && front.width() < left;
+                            let lead = match named && !front.is_empty() {
+                                true => format!("{front} "),
+                                false => String::new(),
+                            };
                             let mut rest = vec![
                                 Span::styled("you said \"", grey),
+                                Span::styled(lead, grey),
                                 Span::raw(words),
                                 Span::styled(format!("\"{images} · {tail}"), grey),
                             ];
@@ -3280,16 +3309,25 @@ impl App {
                                 rest.extend(undo_key(key));
                             }
                             rest.push(Span::styled(kept, Style::new().fg(AMBER)));
-                            (line(rest), cut)
+                            (line_at(title_w, rest), cut)
                         }
                     };
                     // Under the cursor, all of what was cut.
-                    if selected && cut {
+                    if selected && (cut || !named) {
+                        let wide = edge.saturating_sub(INDENT + LABEL).max(8);
+                        if !front.is_empty() {
+                            let said = pad("you said", LABEL);
+                            l.push(Line::from(vec![
+                                Span::styled(format!("{}{said}", " ".repeat(INDENT)), grey),
+                                Span::styled(clip_cols(&front, wide), grey),
+                            ]));
+                        }
                         let whole = crate::fleet::guess::plain(&a.words.text);
-                        let all = super::wrap(&whole, edge.saturating_sub(INDENT + LABEL).max(8));
+                        let all = super::wrap(&whole, wide);
                         let more = all.len() > 3;
                         for (n, t) in all.into_iter().take(3).enumerate() {
-                            let label = if n == 0 { "you said" } else { "" };
+                            let first = n == 0 && front.is_empty();
+                            let label = if first { "you said" } else { "" };
                             let dots = if n == 2 && more { "…" } else { "" };
                             l.push(Line::from(vec![
                                 Span::raw(" ".repeat(INDENT)),
@@ -4241,18 +4279,25 @@ impl App {
         let peek = item_peek(&i, card.peek.as_ref());
         let mut out = CardLines::default();
         let open = self.assistant_open_of(&i).unwrap_or_default();
-        let target = self
-            .assistant_session_of(&i)
-            .and_then(|s| self.link_target(s));
+        let (target, asked_in) = self.item_target(&i);
         let linker = Linker {
             target: target.as_ref(),
+            asked_in,
             prs: &open.prs,
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
             names: None,
         };
         let mut recent = CardLines::default();
-        self.card_recent(&mut recent, card, &i, width, linker, true);
+        // Those lines are from where it is now.
+        let now = self.assistant_session_of(&i);
+        let now = now.and_then(|s| self.link_target(s));
+        let linker_now = Linker {
+            target: now.as_ref(),
+            asked_in: false,
+            ..linker
+        };
+        self.card_recent(&mut recent, card, &i, width, linker_now, true);
         out.push(Line::styled(" The session said", bold));
         match card_said(card, &i, peek) {
             Some(text) => {
@@ -4447,6 +4492,7 @@ impl HeldRow<'_> {
         }
         // The title gives way, then the lesser of what it does.
         let short = short.replace("waits for the move", "moving");
+        let short = short.trim_start_matches(WITH_ITS);
         let after = format!("{short}{undo}");
         let most = width.saturating_sub(4);
         // On the narrowest screens the title goes further, then the warning, then all but the mark.
@@ -4463,7 +4509,7 @@ impl HeldRow<'_> {
         let at = forms.iter().position(fits).unwrap_or(forms.len() - 1);
         let (acts, _) = forms.into_iter().nth(at).unwrap_or_default();
         let title = most.saturating_sub(wide(&acts, &after)).min(title_w);
-        (title, spans(None, acts, &short, undo, ""), false)
+        (title, spans(None, acts, short, undo, ""), false)
     }
 }
 

@@ -2655,7 +2655,8 @@ there before anything was read:
   with `wont: "no address"`, where the judge names it. A label that looks like a file on
   a link to a web page says where that is (`notes.md (example.com)`). A relative path is from the folder the session worked in when it wrote it, its
   worktree for one that has its own; where the file isn't there but is in the checkout of that worktree, it is that one. It is one
-  look, and `gone` where it is in neither, or where the session looked from another folder and nobody checked this one. The same path in another repository is another look. One in the session's home starts with `~/`. A label that is or names an address
+  look, and `gone` where it is in neither, or where the session looked from another folder and nobody checked this one. The view's links
+  go by the same folder (`asked.folder`); for an item without it, from an older agent, by the session's own and what was found. The same path in another repository is another look. One in the session's home starts with `~/`. A label that is or names an address
   gives way to the name of the host it opens, and a host in another alphabet is shown as it is looked up (`xn--…`). Kept as the other text is, so not for a profile without `store_text`
   once the server has restarted.
 
@@ -3288,6 +3289,11 @@ answer is held for 5 seconds: `you said "Keep the short one" · sends in 4s · u
 and `sent 13:53`
 only once the server has confirmed it.
 
+An answer to a session that went on since it asked goes with its question in front (`You asked: "…"`). As only the server
+knows, the held line of one that did something since, or that goes past a refusal, says `with its question`. Once it went, the
+line has what was in front of your words, in grey (`you said "You asked: "Turn it off?" No, leave it"`). Where that doesn't fit it has
+only your words, and the rest is under it while the cursor is there.
+
 #### What sending does
 
 `enter` sends without asking. What the answer does is said before, on a line under the answers (in a dialog in place of the keys: `enter merges
@@ -3329,7 +3335,7 @@ is open, `u` is a letter or does something else: the held line says `esc, then u
 
 `Send anyway?` is the only question left, for an answer the server refused since the session has moved on or could not be
 checked. It is the last line of the decision, right under the answers as they go out, and no other key acts while it
-asks. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
+asks. It doesn't come where only your answers to the session's other items went there in between. Answers longer than the screen show from their first line under the decision's title, `↑` `↓` scroll them, and the
 question stays in sight. The rows around them say how much is cut (`↑ 9 lines`, `↓ 6 more lines`). Only lines you typed
 are ever cut when it comes: what is ticked further on, and a question that goes without an answer, stay above it.
 It is asked on the page, also when `enter` was pressed on the card. `n` or `esc`

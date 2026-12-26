@@ -2275,6 +2275,18 @@ impl App {
             .find(|s| s.info.session_id == i.session_id)
     }
 
+    /// Where what item `i` says links to ([`App::link_target`]): its paths are from the folder it was asked in, where that is known.
+    /// Whether it is.
+    fn item_target(&self, i: &AItem) -> (Option<super::links::Target>, bool) {
+        let s = self.assistant_session_of(i);
+        let target = s.and_then(|s| self.link_target(s));
+        let asked = i.asked.as_ref().and_then(|a| a.folder.clone());
+        match (target, asked.filter(|f| !f.is_empty())) {
+            (Some(t), Some(cwd)) => (Some(super::links::Target { cwd, ..t }), true),
+            (t, _) => (t, false),
+        }
+    }
+
     /// The brief of item `i`: on its card (`card`) with what the session's peek and transcript
     /// say, else (a row) from the item and the snapshot alone.
     fn assistant_brief_of(&self, i: &AItem, card: Option<&Card>, now_ms: u64) -> Brief {
@@ -3938,11 +3950,10 @@ impl App {
         let b = self.assistant_brief_of(&i, Some(card), now_ms);
         let peek = item_peek(&i, card.peek.as_ref());
         let said = card_said(card, &i, peek);
-        let target = self
-            .assistant_session_of(&i)
-            .and_then(|s| self.link_target(s));
+        let (target, asked_in) = self.item_target(&i);
         let linker = Linker {
             target: target.as_ref(),
+            asked_in,
             prs: &o.prs,
             repo: crate::fleet::looks::repo_of(&i.project),
             looks: &i.looks,
@@ -4140,7 +4151,15 @@ impl App {
             message_lines(&mut out, text, room, linker);
         }
         let gap = out.len() > more_at;
-        self.card_recent(&mut out, card, &i, cw, linker, gap);
+        // Those lines are from where it is now.
+        let now = self.assistant_session_of(&i);
+        let now = now.and_then(|s| self.link_target(s));
+        let linker_now = Linker {
+            target: now.as_ref(),
+            asked_in: false,
+            ..linker
+        };
+        self.card_recent(&mut out, card, &i, cw, linker_now, gap);
 
         // Each reason under its own label, a sentence to a line.
         let mut notes: Vec<(&str, String)> = Vec::new();

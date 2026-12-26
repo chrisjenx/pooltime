@@ -1166,12 +1166,17 @@ pub(super) fn link_path(uri: &[u8], cwd: &str) -> Option<(Vec<u8>, Option<u32>)>
         return None;
     } else if body.starts_with(b"/") || body.starts_with(b"~/") {
         decode(body)?
-    } else if cwd.starts_with('/') {
+    } else if is_folder(cwd) {
         [cwd.as_bytes(), b"/", &decode(body)?].concat()
     } else {
         return None;
     };
     Some((normalize(&path), line))
+}
+
+/// Whether paths can be from `cwd`: one that is whole, or in the home folder.
+fn is_folder(cwd: &str) -> bool {
+    cwd.starts_with('/') || cwd == "~" || cwd.starts_with("~/")
 }
 
 /// Whether `uri` starts with a scheme (`https:`, `mailto:`).
@@ -1317,7 +1322,7 @@ pub(super) fn file_ref(s: &[u8], cwd: &str) -> Option<Found> {
     let path = if absolute {
         p.to_vec()
     } else {
-        if !cwd.starts_with('/') || p.contains(&b':') || p.contains(&b'%') {
+        if !is_folder(cwd) || p.contains(&b':') || p.contains(&b'%') {
             return None;
         }
         [cwd.as_bytes(), b"/", p].concat()

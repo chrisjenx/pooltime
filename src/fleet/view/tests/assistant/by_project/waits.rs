@@ -301,3 +301,114 @@ fn the_row_of_enter_has_to_be_in_sight() {
     later(&mut a, KeyCode::Enter);
     assert_eq!(went(&mut a), 1);
 }
+
+/// A path in what it asks is from the folder it asked in, which a list has too: also where nothing of it was
+/// looked for.
+#[test]
+fn a_path_is_from_the_folder_it_was_asked_in() {
+    let to = |folder: Option<&str>, card: bool| {
+        let mut v = super::asked::asks("Is docs/launch.md fine now?", &super::asked::THREE);
+        v["asked"] = json!({"at": NOW - 60_000, "text": "Is docs/launch.md fine now?"});
+        if let Some(f) = folder {
+            v["asked"]["folder"] = json!(f);
+        }
+        let mut a = page_of(vec![v]);
+        for s in &mut a.snap.sessions {
+            s.info.cwd = "/home/u/shop-app".into();
+        }
+        let mut a = by_hand(a, WIDE);
+        if card {
+            keys(&mut a, WIDE, &[KeyCode::Right]);
+        }
+        let area = ratatui::layout::Rect::new(0, 0, WIDE.0, WIDE.1);
+        let hit = crate::fleet::view::ui::hit(&a, area, Instant::now(), NOW);
+        let l = hit.links.iter().find(|l| l.text.contains("docs/launch.md"));
+        let all = || hit.links.iter().map(|l| (&l.text, &l.url));
+        l.unwrap_or_else(|| panic!("{:?} {}", all().collect::<Vec<_>>(), draw(&a, WIDE)))
+            .url
+            .clone()
+    };
+    for card in [false, true] {
+        let tree = "~/git/shop-app/.claude/worktrees/launch";
+        let is = to(Some(tree), card);
+        assert!(is.ends_with(&format!("/{tree}/docs/launch.md")), "{is}");
+        let is = to(None, card);
+        assert!(!is.contains("worktrees"), "{is}");
+        assert_eq!(to(Some(""), card), is, "an older agent");
+    }
+}
+
+/// An answer to a session that did something since says that its question may go along; what went in front
+/// is before the words once the server said it.
+#[test]
+fn what_goes_in_front_of_an_answer_is_said() {
+    const HELD: &str = "with its question · sends in";
+    const FRONT: &str = "You asked: \"Turn it off?\"";
+    let given = |since: bool, size: (u16, u16)| {
+        let mut v = samples("needs_you", &[4]).remove(0);
+        if since {
+            v["since"] = json!({"said": 2});
+        }
+        let mut a = by_hand(
+            page_of(vec![v, samples("needs_you", &[14]).remove(0)]),
+            size,
+        );
+        go(&mut a, 4);
+        draw(&a, size);
+        keys(&mut a, size, &[KeyCode::Char('2'), KeyCode::Enter]);
+        a
+    };
+    for size in [WIDE, (80, 24)] {
+        let s = draw(&given(true, size), size);
+        let held = if size == WIDE {
+            HELD
+        } else {
+            "you said \"No, leave it\" · with its question · u undo"
+        };
+        assert!(s.contains(held), "{s}");
+        let s = draw(&given(false, size), size);
+        assert!(!s.contains("with its question"), "{s}");
+    }
+    // Past a refusal it may, too.
+    let mut a = given(false, WIDE);
+    assert_eq!(went(&mut a), 1);
+    let no = || "the session has moved on".to_owned();
+    a.assistant_conflict(4, "No, leave it".into(), no(), Instant::now());
+    go(&mut a, 4);
+    draw(&a, WIDE);
+    keys(
+        &mut a,
+        WIDE,
+        &[KeyCode::Tab, KeyCode::Enter, KeyCode::Char('y')],
+    );
+    let s = draw(&a, WIDE);
+    assert!(s.contains("with its question · in "), "{s}");
+
+    let sent = |front: Option<&str>, size| {
+        let mut a = given(true, size);
+        assert_eq!(went(&mut a), 1);
+        a.assistant_sent_with(4, front.map(str::to_owned));
+        a.assistant_sent(4, Instant::now());
+        a
+    };
+    let a = sent(Some(FRONT), (140, 40));
+    let s = draw(&a, (140, 40));
+    let row = format!("you said \"{FRONT} No, leave it\"");
+    assert!(s.contains(&row) && !s.contains("with its question"), "{s}");
+    // Only the owner's words where there is no room, with all of it under the cursor.
+    let mut a = sent(Some(FRONT), (80, 24));
+    let s = draw(&a, (80, 24));
+    assert!(
+        s.contains("you said \"No, leave it") && !s.contains("You asked"),
+        "{s}"
+    );
+    go(&mut a, 4);
+    let s = draw(&a, (80, 24));
+    let at = s
+        .lines()
+        .position(|l| l.contains(&format!("you said   {FRONT}")));
+    let next = s.lines().nth(at.unwrap_or_else(|| panic!("{s}")) + 1);
+    assert_eq!(next.unwrap().trim(), "No, leave it");
+    let s = draw(&sent(None, (140, 40)), (140, 40));
+    assert!(s.contains("you said \"No, leave it\""), "{s}");
+}

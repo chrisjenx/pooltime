@@ -65,6 +65,8 @@ pub struct Linker<'a> {
     pub repo: &'a str,
     /// Its issues and pull requests the server knows ([`crate::fleet::looks::numbered`]).
     pub looks: &'a [Look],
+    /// `target` has the folder the session was in when it asked: nothing about a path is guessed.
+    pub asked_in: bool,
     /// A path that is longer than its row is shortened among these; none: it goes over several rows.
     pub names: Option<&'a Names>,
 }
@@ -291,7 +293,7 @@ impl Linker<'_> {
     /// others and none in the checkout.
     fn in_worktree(&self, written: &str, url: &str) -> Option<(String, String)> {
         let target = self.target?;
-        if written.starts_with(['/', '~']) || written.starts_with("file:") {
+        if self.asked_in || written.starts_with(['/', '~']) || written.starts_with("file:") {
             return None;
         }
         let folder = target.cwd.trim_end_matches('/');
@@ -1360,6 +1362,7 @@ mod tests {
             prs: &[],
             repo: "",
             looks: &[],
+            asked_in: false,
             names: None,
         };
         let words = l.words(
@@ -1387,6 +1390,7 @@ mod tests {
             prs: &[],
             repo: "",
             looks: &[],
+            asked_in: false,
             names: None,
         };
         let words = l.words("[shot.png](file:///home/u/repo/shot.png) and src/app.rs:12");
@@ -1574,6 +1578,7 @@ mod tests {
             prs: &[],
             repo: "",
             looks: &[],
+            asked_in: false,
             names: None,
         };
         let words = l.words("see file:///home/u/a.txt now");
@@ -1639,6 +1644,7 @@ mod tests {
             prs: &prs,
             repo: "",
             looks: &[],
+            asked_in: false,
             names: None,
         };
         let words = l.words("(see https://example.com/a), #412. #9");
@@ -1734,6 +1740,7 @@ mod tests {
                     config/test/a/set.toml, dist/*.js, `cat ~/shop/a/b/c/d.md` and either/or?";
         let names = Names::of([text].into_iter(), vec!["art/a/b/c/new.png".into()]);
         let l = Linker {
+            asked_in: false,
             names: Some(&names),
             ..Linker::default()
         };

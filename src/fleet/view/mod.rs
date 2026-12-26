@@ -105,6 +105,8 @@ enum Msg {
     /// The server has the owner's answer to this item.
     AssistantSent {
         id: i64,
+        /// What it put in front of that.
+        in_front: Option<String>,
     },
     /// It said "later" once more of a job that was put off: that stays, and nothing was sent.
     AssistantKept {
@@ -113,6 +115,7 @@ enum Msg {
     /// The same, with its several answers in one message.
     AssistantSentAsOne {
         id: i64,
+        in_front: Option<String>,
     },
     /// What came of asking an item's session for what its question lacks.
     AssistantAsked {
@@ -1060,7 +1063,7 @@ fn send_answer(
                 }
             };
             let msg = match c.reply(&session_id, &text, &images).await {
-                Ok((_, r)) if r.ok => Msg::AssistantSent { id },
+                Ok((_, r)) if r.ok => Msg::AssistantSent { id, in_front: None },
                 Ok((m, r)) => say_refused(id, text, &m, r.error),
                 Err(e) => answer_failed(id, text, true, &e),
             };
@@ -1099,11 +1102,12 @@ fn send_answer(
 
 /// What the server's `v` says of answer `id`, given to `n` questions.
 fn answer_went(id: i64, n: usize, v: &serde_json::Value) -> Msg {
+    let in_front = v["in_front"].as_str().map(str::to_owned);
     match v["sent_as"].as_str() {
         // A bare "later" to a job that was put off already: nothing went.
         Some("kept") => Msg::AssistantKept { id },
-        Some("message") if n > 1 => Msg::AssistantSentAsOne { id },
-        _ => Msg::AssistantSent { id },
+        Some("message") if n > 1 => Msg::AssistantSentAsOne { id, in_front },
+        _ => Msg::AssistantSent { id, in_front },
     }
 }
 
@@ -1546,9 +1550,15 @@ fn drain(app: &mut App, places: &mut coalesce::Coalescer, rx: &Receiver<Msg>, no
             Msg::AssistantSettingFailed { scope, level, care } => {
                 app.assistant_setting_failed(&scope, level, care);
             }
-            Msg::AssistantSent { id } => app.assistant_sent(id, now),
+            Msg::AssistantSent { id, in_front } => {
+                app.assistant_sent_with(id, in_front);
+                app.assistant_sent(id, now);
+            }
             Msg::AssistantKept { id } => app.assistant_kept(id, now),
-            Msg::AssistantSentAsOne { id } => app.assistant_sent_as_one(id, now),
+            Msg::AssistantSentAsOne { id, in_front } => {
+                app.assistant_sent_with(id, in_front);
+                app.assistant_sent_as_one(id, now);
+            }
             Msg::AssistantAsked { id, end } => app.assistant_asked(id, end, now),
             Msg::AssistantRestore {
                 id,
