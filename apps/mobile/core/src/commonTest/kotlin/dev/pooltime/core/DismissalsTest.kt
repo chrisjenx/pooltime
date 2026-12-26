@@ -10,6 +10,7 @@ import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.proto.Snapshot
 import dev.pooltime.core.repo.ConnectionRepository
 import dev.pooltime.core.repo.ProfileFilterStore
+import dev.pooltime.core.repo.UpdateNoticeStore
 import dev.pooltime.core.repo.SessionsRepository
 import dev.pooltime.core.sessions.Group
 import dev.pooltime.core.store.CredentialStore
@@ -94,7 +95,7 @@ class DismissalsTest {
             "s1", repo, conn, DraftStore(testDriver(), scope.backgroundScope), compute = StandardTestDispatcher(scope.testScheduler),
         ).also { scope.runCurrent() }
 
-        fun list() = SessionsViewModel(repo, ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(null))).also { scope.runCurrent() }
+        fun list() = SessionsViewModel(repo, ProfileFilterStore(Preferences(MemoryStore()), MutableStateFlow(null)), UpdateNoticeStore(Preferences(MemoryStore()))).also { scope.runCurrent() }
     }
 
     private val call = """/fleet/v1/sessions/s1/needs-you {"dismiss":true,"since":5}"""

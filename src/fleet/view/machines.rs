@@ -10,7 +10,7 @@ use super::app::App;
 use super::model::{age, pad, state_group, truncate, Group};
 use super::ui::{grey, AMBER, DARK_GREY, GREEN, GREY};
 use crate::fleet::agent::usage::{DISPOSABLE, SIMULATOR};
-use crate::fleet::proto::{MachineInfo, UsageGroup};
+use crate::fleet::proto::{MachineInfo, UpdateProblem, UsageGroup};
 use crate::util::human_bytes;
 
 const INDENT: &str = "    ";
@@ -523,6 +523,47 @@ pub(super) fn machine_lines(app: &App, width: usize, now_ms: u64) -> Vec<Line<'s
     out.into_iter().map(|l| fit(l, width)).collect()
 }
 
+/// `update to 1.71.0 failed, still on 1.70.0`.
+fn failed_words(p: &UpdateProblem) -> String {
+    match p.still() {
+        Some(on) => format!("{}, {on}", p.what()),
+        None => p.what(),
+    }
+}
+
+/// Lines a failure's reason may take.
+const REASON_LINES: usize = 2;
+
+/// Under a machine whose update failed: why, and what is next.
+fn failed_lines(p: &UpdateProblem, local: bool, width: usize, out: &mut Vec<Line<'static>>) {
+    let room = width.saturating_sub(INDENT.len());
+    if let Some(why) = &p.reason {
+        let mut lines = super::assistant::wrap(why, room);
+        if lines.len() > REASON_LINES {
+            lines.truncate(REASON_LINES);
+            let last = lines.last_mut().expect("some");
+            *last = truncate(&format!("{last} …"), room);
+        }
+        let amber = Style::new().fg(AMBER);
+        out.extend(
+            lines
+                .into_iter()
+                .map(|l| Line::styled(format!("{INDENT}{l}"), amber)),
+        );
+    }
+    let next = match (p.offline, local) {
+        (true, true) => "run pooltime agent doctor".to_owned(),
+        (true, false) => format!("check that it is on, then {}", p.todo()),
+        (false, _) => format!("{} to try again", p.todo()),
+    };
+    // A command that is cut is no use; who waits says so itself.
+    let next = match p.waits().map(|w| format!("{w} · {next}")) {
+        Some(all) if all.chars().count() <= room => all,
+        _ => next,
+    };
+    out.push(Line::styled(format!("{INDENT}{next}"), grey()));
+}
+
 fn one_machine(
     app: &App,
     m: &MachineInfo,
@@ -543,15 +584,32 @@ fn one_machine(
             Style::new().add_modifier(Modifier::BOLD),
         ),
     ];
+    let amber = Style::new().fg(AMBER);
+    let problem = app.snap.update_problem.as_ref();
+    let failed = problem.filter(|p| p.machine == m.name);
+    let local = app.local_machine() == Some(m.name.as_str());
     if !m.online {
-        let local = app.local_machine() == Some(m.name.as_str());
-        let (text, style) = if local {
-            ("agent not connected", Style::new().fg(AMBER))
-        } else {
-            ("offline", grey())
+        let (text, style) = match failed {
+            Some(p) if p.offline && local => {
+                let v = &p.version;
+                (
+                    format!("agent not connected since its update to {v}"),
+                    amber,
+                )
+            }
+            Some(p) if p.offline => (p.what(), amber),
+            _ if local => ("agent not connected".to_owned(), amber),
+            _ => ("offline".to_owned(), grey()),
         };
         spans.push(Span::styled(text, style));
+        // It failed, and was turned off since.
+        if let Some(p) = failed.filter(|p| !p.offline) {
+            spans.push(Span::styled(format!(" · {}", failed_words(p)), amber));
+        }
         out.push(Line::from(spans));
+        if let Some(p) = failed {
+            failed_lines(p, local, width, out);
+        }
         return;
     }
     let s = strain(m);
@@ -562,18 +620,28 @@ fn one_machine(
         spans.push(Span::styled(text, amber_if(look)));
     }
     // Only an update that needs a look: behind, waiting, failed or blocked.
-    if let Some(u) = m.update.as_ref().filter(|u| {
+    if let Some(p) = failed {
+        spans.push(Span::styled(format!(" · {}", failed_words(p)), amber));
+    } else if let Some(p) = problem.filter(|p| p.waiting.contains(&m.name)) {
+        spans.push(Span::styled(
+            format!(" · waits for {} to update", p.machine),
+            grey(),
+        ));
+    } else if let Some(u) = m.update.as_ref().filter(|u| {
         use crate::fleet::proto::UpdateState as S;
         u.auto_update && matches!(u.state, S::Behind | S::Deferred | S::Failed | S::Blocked)
     }) {
         spans.push(Span::styled(
             format!(" · {}", crate::fleet::server::update::update_words(u)),
-            Style::new().fg(AMBER),
+            amber,
         ));
     }
     let versions: Vec<String> = [
         m.cc_version.as_ref().map(|v| format!("Claude Code {v}")),
-        m.pooltime_version.as_ref().map(|v| format!("pooltime {v}")),
+        m.pooltime_version
+            .as_ref()
+            .filter(|_| failed.is_none())
+            .map(|v| format!("pooltime {v}")),
     ]
     .into_iter()
     .flatten()
@@ -585,6 +653,9 @@ fn one_machine(
         spans.push(Span::styled(text, dark()));
     }
     out.push(Line::from(spans));
+    if let Some(p) = failed {
+        failed_lines(p, local, width, out);
+    }
     out.extend(usage_lines(app, m, &s, width));
     let count = |g: Group| {
         app.snap

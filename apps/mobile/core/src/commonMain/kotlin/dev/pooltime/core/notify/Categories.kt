@@ -10,7 +10,7 @@ enum class NotifyCategory(val key: String, val channel: String, val label: Strin
     NeedsInput("needs_input", "waiting", "Needs you", "A Claude Code session asks a question, waits for approval or needs something from you"),
     Reminder("reminder", "reminders", "Reminders", "A session still waits for you some minutes later"),
     Finished("finished", "finished", "Finished", "A session finished its work"),
-    System("system", "system", "System", "Test notifications and problems with notifications"),
+    System("system", "system", "System", "Updates that failed, moves that got stuck, and test notifications"),
     ;
 
     companion object {

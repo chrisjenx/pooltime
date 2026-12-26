@@ -802,6 +802,7 @@ fn profiled_fleet() -> Snapshot {
         owner_active: false,
         ssh_sessions: Vec::new(),
         start_on: None,
+        update_problem: None,
         machines: vec![laptop, machine("mini-1", "mini-1.local", true)],
         server_capabilities: vec![],
         assistant: None,
@@ -12380,6 +12381,118 @@ fn a_passing_pointer_is_not_input() {
         KeyModifiers::NONE
     ))));
     assert!(!super::is_input(&Event::FocusGained));
+}
+
+/// `mini-1`'s update to 1.71.0 failed (or it never came back), and two machines wait.
+fn with_failed_update(offline: bool) -> Snapshot {
+    use crate::fleet::proto::{RolloutStatus, UpdateProblem, OFFLINE_SINCE_UPDATE};
+    let mut snap = fleet();
+    snap.machines.push(machine("mini-2", "mini-2.local", true));
+    for m in &mut snap.machines {
+        m.pooltime_version = Some("1.70.0".into());
+        m.cc_version = Some("2.1.333".into());
+        m.load.cores = 10;
+    }
+    let m = snap.machines.iter_mut().find(|m| m.name == "mini-1");
+    m.unwrap().online = !offline;
+    let why = "1.71.0 did not work here: the fleet server took no report from it for 3 minutes; \
+               still on 1.70.0";
+    let r = RolloutStatus {
+        target: "1.71.0".into(),
+        stopped: Some("mini-1".into()),
+        why: Some(if offline { OFFLINE_SINCE_UPDATE } else { why }.into()),
+        away: offline,
+        ..Default::default()
+    };
+    let waiting = vec!["laptop".into(), "mini-2".into()];
+    snap.update_problem = UpdateProblem::of(&r, &snap.machines, waiting);
+    snap
+}
+
+fn machines_page(a: &App, width: usize) -> Vec<String> {
+    let lines = super::machines::machine_lines(a, width, NOW);
+    lines.iter().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn a_failed_update_is_said_once_with_what_to_do() {
+    let line = |a: &App, w: u16, has: &str| {
+        let s = screen(a, w, 30);
+        let l: Vec<&str> = s.lines().filter(|l| l.contains(has)).collect();
+        assert_eq!(l.len(), 1, "{s}");
+        l[0].trim().to_owned()
+    };
+    let mut a = app();
+    a.set_snapshot(with_failed_update(false));
+    assert_eq!(
+        line(&a, 120, "mini-1:"),
+        "mini-1: update to 1.71.0 failed, still on 1.70.0 · 2 other machines wait · run pooltime \
+         fleet update to try again"
+    );
+    assert_eq!(
+        line(&a, 80, "mini-1:"),
+        "mini-1: update to 1.71.0 failed, still on 1.70.0 · run pooltime fleet update"
+    );
+    assert_eq!(
+        line(&a, 62, "mini-1:"),
+        "mini-1: update to 1.71.0 failed · run pooltime fleet update"
+    );
+    assert!(line(&a, 60, "failed").contains("…: update to 1.71.0 failed · run"));
+    let page = machines_page(&a, 120).join("\n");
+    assert!(
+        page.contains("update to 1.71.0 failed, still on 1.70.0"),
+        "{page}"
+    );
+    let why = "    the fleet server took no report from it for 3 minutes\n    2 other machines \
+               wait · run pooltime fleet update to try again";
+    assert!(page.contains(why), "{page}");
+    assert_eq!(
+        page.matches("waits for mini-1 to update").count(),
+        2,
+        "{page}"
+    );
+    // It went away in its update: one line says both.
+    a.set_snapshot(with_failed_update(true));
+    for w in [80, 120] {
+        assert!(!screen(&a, w, 30).contains("mini-1 offline"));
+    }
+    assert_eq!(
+        line(&a, 80, "mini-1:"),
+        "mini-1: offline since its update to 1.71.0 · run pooltime agent doctor on it"
+    );
+    let page = machines_page(&a, 80).join("\n");
+    assert!(
+        page.contains("offline since its update to 1.71.0"),
+        "{page}"
+    );
+    let next = "check that it is on, then run pooltime agent doctor on it";
+    assert!(page.contains(next), "{page}");
+    // The view's own machine.
+    let mut own = App::new(Some("mini-1".into()));
+    own.connected = true;
+    own.set_snapshot(with_failed_update(true));
+    for w in [80, 120] {
+        let l = line(&own, w, "since its update");
+        assert!(l.ends_with("1.71.0 · run pooltime agent doctor"), "{l}");
+    }
+}
+
+/// The screens of a failed update as text, to look at: `cargo test failed_update_pictures --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn failed_update_pictures() {
+    for offline in [false, true] {
+        let mut a = app();
+        a.set_snapshot(with_failed_update(offline));
+        for w in [120, 80] {
+            println!("== list {offline} {w}\n{}", screen(&a, w, 16));
+            println!(
+                "== machines {offline} {w}\n{}",
+                machines_page(&a, w.into()).join("\n")
+            );
+        }
+    }
 }
 
 #[test]

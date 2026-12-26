@@ -2453,6 +2453,7 @@ pub async fn run(paths: &Paths, cmd: AgentCmd) -> anyhow::Result<i32> {
             };
             let mut report = agent::doctor::run(&cfg).await;
             report.lines.extend(agent::doctor::local_checks(paths));
+            report.once();
             report.lines.extend(sync_checks(&cfg, &dir));
             // `bw` runs (and may wait for another secrets command): off the async workers.
             report.lines.extend(

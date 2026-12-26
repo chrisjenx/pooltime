@@ -1313,6 +1313,141 @@ pub struct Snapshot {
     /// servers, which place it on any machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_on: Option<StartOn>,
+    /// The update that failed, while it holds the other machines back. Left out by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_problem: Option<UpdateProblem>,
+}
+
+/// An update that failed on a machine: the others wait for `pooltime fleet update` or another
+/// version (`fleet/server/rollout.rs`). Every screen, and the phone alert, words it from here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateProblem {
+    pub machine: String,
+    /// The version it did not get to.
+    pub version: String,
+    /// The version it last said it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<String>,
+    /// It went away in its update and has not been back.
+    pub offline: bool,
+    /// The version is a pin: the next release doesn't try by itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// The machines that wait because of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
+    /// What went wrong there, when it says more than the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// [`UpdateProblem::title`] and [`UpdateProblem::body`], for apps.
+    pub title: String,
+    pub body: String,
+}
+
+impl UpdateProblem {
+    /// The one `r` tells of, by what `machines` say of themselves; `None` while nothing failed.
+    pub fn of(
+        r: &RolloutStatus,
+        machines: &[MachineInfo],
+        waiting: Vec<String>,
+    ) -> Option<UpdateProblem> {
+        let machine = r.stopped.clone()?;
+        let m = machines.iter().find(|m| m.name == machine);
+        let why = r.why.as_deref().unwrap_or_default();
+        // Older servers don't say `away`.
+        let gone = why == OFFLINE_SINCE_UPDATE;
+        let offline = (r.away || gone) && !m.is_some_and(|m| m.online);
+        let reason = match (gone, offline) {
+            (true, true) => String::new(),
+            (true, false) => WAS_OFFLINE_AFTER_UPDATE.into(),
+            _ => update_cause(&r.target, why),
+        };
+        let mut p = UpdateProblem {
+            version: r.target.clone(),
+            running: m.and_then(|m| m.pooltime_version.clone()),
+            offline,
+            pinned: r.pinned,
+            waiting,
+            reason: Some(reason).filter(|w| !w.is_empty()),
+            machine,
+            ..UpdateProblem::default()
+        };
+        (p.title, p.body) = (p.title(), p.body());
+        Some(p)
+    }
+
+    /// `update to 1.71.0 failed` or `offline since its update to 1.71.0`.
+    pub fn what(&self) -> String {
+        match self.offline {
+            true => format!("offline since its update to {}", self.version),
+            false => format!("update to {} failed", self.version),
+        }
+    }
+
+    /// `still on 1.70.0`: not of one that is away, as nobody knows.
+    pub fn still(&self) -> Option<String> {
+        let v = self.running.as_ref().filter(|_| !self.offline)?;
+        Some(format!("still on {v}"))
+    }
+
+    /// `2 other machines wait`.
+    pub fn waits(&self) -> Option<String> {
+        match self.waiting.len() {
+            0 => None,
+            1 => Some("1 other machine waits".into()),
+            n => Some(format!("{n} other machines wait")),
+        }
+    }
+
+    /// The command that is next.
+    pub fn todo(&self) -> &'static str {
+        match self.offline {
+            true => "run pooltime agent doctor on it",
+            false => "run pooltime fleet update",
+        }
+    }
+
+    pub fn title(&self) -> String {
+        format!("{}: {}", self.machine, self.what())
+    }
+
+    pub fn body(&self) -> String {
+        let mut out = Vec::new();
+        if let Some(s) = self.still() {
+            out.push(format!("Still{}.", s.trim_start_matches("still")));
+        }
+        out.extend(self.waits().map(|w| format!("{w}.")));
+        out.push(match (self.offline, self.pinned) {
+            (true, _) => format!("Check that it is on, then {}.", self.todo()),
+            (_, true) => "Run pooltime fleet update to try again.".into(),
+            _ => "Run pooltime fleet update to try again, or the next release tries by \
+                      itself."
+                .into(),
+        });
+        out.join(" ")
+    }
+}
+
+/// [`RolloutStatus::why`] of a machine that did not come back from its update.
+pub const OFFLINE_SINCE_UPDATE: &str = "it has been offline since its update";
+
+/// The same once it is back on the old version.
+pub const WAS_OFFLINE_AFTER_UPDATE: &str = "it was offline for too long after its update";
+
+/// Why the update to `version` failed, without what is said around it: an agent's `1.71.0 did
+/// not work here: it exited; still on 1.70.0` is `it exited`.
+pub fn update_cause(version: &str, why: &str) -> String {
+    let bare = why
+        .strip_prefix(version)
+        .and_then(|w| w.strip_prefix(" did not work here: "))
+        .map(|w| w.rsplit_once("; still on ").map_or(w, |(w, _)| w));
+    let words: Vec<&str> = bare
+        .unwrap_or(why)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.join(" ")
 }
 
 /// Capability names a server lists in [`Snapshot::server_capabilities`].
@@ -2967,6 +3102,12 @@ pub struct RolloutStatus {
     pub stopped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// It failed by going away in its update.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
+    /// The target is a pin: a new release changes nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// Machines passed over, and why: they can't go there, or are tried again later.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub passed: BTreeMap<String, String>,

@@ -427,8 +427,14 @@ pub const JOIN_CODE_LIMIT: usize = 10;
 pub const JOIN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// A snapshot's JSON with the assistant's brief and `owner_active`: the registry's JSON it was
-/// made from, the brief's version, `owner_active`, and the result.
-type BriefedJson = (Arc<str>, u64, bool, Arc<str>);
+/// made from, the brief's version, `owner_active`, the failed update, and the result.
+type BriefedJson = (
+    Arc<str>,
+    u64,
+    bool,
+    Option<crate::fleet::proto::UpdateProblem>,
+    Arc<str>,
+);
 
 /// Why [`FleetState::call`] got no answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -733,6 +739,7 @@ impl FleetState {
     /// service account loaded. Needs a tokio runtime.
     pub fn start_push(self: &Arc<Self>) {
         self.start_presence_watch();
+        self.start_rollout_watch();
         push::spawn(self);
     }
 
@@ -1269,7 +1276,8 @@ impl FleetState {
             return me.map(|m| (m, rollout::Told::Wait(why.into()), None));
         };
         let now_ms = crate::util::now_ms();
-        let mut r = self.rollout.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = self.rollout();
+        let before = r.problem(&machines);
         r.step(
             &goal,
             &machines,
@@ -1278,6 +1286,9 @@ impl FleetState {
             self.started.elapsed() >= self.settings.first_turn_after,
             now_ms,
         );
+        if r.problem(&machines) != before {
+            self.bump();
+        }
         me.map(|m| {
             let told = r.told(&goal, &m);
             (m, told, Some(goal.version.clone()))
@@ -1313,10 +1324,49 @@ impl FleetState {
     /// Whose turn it is to update.
     pub fn rollout_status(&self) -> crate::fleet::proto::RolloutStatus {
         self.roll(None);
-        self.rollout
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status()
+        self.rollout().status()
+    }
+
+    fn rollout(&self) -> MutexGuard<'_, rollout::Rollout> {
+        self.rollout.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The update that failed, while it holds the others back.
+    pub fn update_problem(&self) -> Option<crate::fleet::proto::UpdateProblem> {
+        // The common case, without a list of every machine.
+        self.rollout().status().stopped?;
+        let machines = self.registry().machine_infos(Instant::now());
+        self.rollout().problem(&machines)
+    }
+
+    /// Move the rollout on now and then, also when no machine reports (the only one that did went
+    /// away in its update), and tell the owner's phone of a failure.
+    fn start_rollout_watch(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut again: Option<Instant> = None;
+            loop {
+                tokio::time::sleep(ROLLOUT_TICK).await;
+                let Some(state) = weak.upgrade() else { return };
+                state.roll(None);
+                // Machines get the time to report to a server that just started.
+                if state.started.elapsed() < state.settings.first_turn_after
+                    || again.is_some_and(|t| Instant::now() < t)
+                {
+                    continue;
+                }
+                let told = |p: &_| state.rollout().was_told(p);
+                let Some(p) = state.update_problem().filter(|p| !told(p)) else {
+                    continue;
+                };
+                // Held while the owner is at a view: asked again on the next tick.
+                match push::update_failed(&state, &p).await {
+                    Some(true) => state.rollout().set_told(&p),
+                    Some(false) => again = Some(Instant::now() + UPDATE_PUSH_AGAIN),
+                    None => {}
+                }
+            }
+        });
     }
 
     /// Whether machines' inference is relayed, and the URLs machines may know the pool by:
@@ -1366,6 +1416,7 @@ impl FleetState {
             a.annotate(&mut snap);
         }
         snap.owner_active = self.owner_active();
+        snap.update_problem = self.rollout().problem(&snap.machines);
         snap
     }
 
@@ -1373,7 +1424,8 @@ impl FleetState {
     pub fn snapshot_json(&self) -> Arc<str> {
         let base = self.registry().snapshot_json(Instant::now());
         let active = self.owner_active();
-        if self.assistant.is_none() && !active {
+        let problem = self.update_problem();
+        if self.assistant.is_none() && !active && problem.is_none() {
             return base;
         }
         let version = self.assistant.as_ref().map_or(0, |a| a.version());
@@ -1381,15 +1433,17 @@ impl FleetState {
             .assistant_json
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((from, v, was_active, json)) = &*cached {
-            if Arc::ptr_eq(from, &base) && *v == version && *was_active == active {
+        if let Some((from, v, was_active, was, json)) = &*cached {
+            if Arc::ptr_eq(from, &base) && *v == version && *was_active == active && *was == problem
+            {
                 return json.clone();
             }
         }
         let mut snap = self.snapshot();
         snap.owner_active = active;
+        snap.update_problem.clone_from(&problem);
         let json: Arc<str> = serde_json::to_string(&snap).unwrap_or_default().into();
-        *cached = Some((base, version, active, json.clone()));
+        *cached = Some((base, version, active, problem, json.clone()));
         json
     }
 }
@@ -1407,6 +1461,15 @@ pub struct Pool {
     /// `[fleet] pool_mcp = "full"`: `set_weight` too, not only the read-only tools.
     pub mcp_full: bool,
 }
+
+/// How often a server moves the rollout on by itself.
+const ROLLOUT_TICK: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
+/// A failed update's alert that reached no phone is tried again after this.
+const UPDATE_PUSH_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 const PORT_FILE: &str = "port";
 /// How often a running server looks for machines revoked by `pooltime server revoke`.
