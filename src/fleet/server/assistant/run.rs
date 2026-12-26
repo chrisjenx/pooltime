@@ -1705,7 +1705,8 @@ async fn look(
     // job cut short (a restart while the judge runs) looks at it again; `busy` keeps a second
     // job off the session meanwhile.
     let mut marks = vec![fp.clone()];
-    if asked.as_ref().is_some_and(waits) {
+    // A dialog is told by its call: the same words in a new one ask again.
+    if asked.as_ref().is_some_and(waits) && opened.is_none() {
         marks.push(words_mark(&exact));
     }
     let (sid, older, print) = (job.sid().to_string(), place.clone(), fp.clone());
@@ -9371,6 +9372,47 @@ mod tests {
             assert_eq!(t.fake.judges().len(), 2, "{l:?}: it is judged");
             assert_eq!(t.fake.replies().len(), 1, "{l:?}: asked once");
         }
+    }
+
+    /// Asked through the dialog, a session often opens it again word for word: that is its question
+    /// now, and read at once, not taken for a stop on the same words.
+    #[tokio::test]
+    async fn the_same_dialog_opened_again_after_the_ask_is_judged_at_once() {
+        let mut t = Asking::new(Level::Safe);
+        let dialog = |id: &str| Peek {
+            question: Some(pooltime_plugin::OpenQuestion {
+                tool_use_id: id.into(),
+                questions: vec![asks("Which region?", "Region", &["North", "South"])],
+                ..Default::default()
+            }),
+            ..the_peek(REGION)
+        };
+        let blocked = || {
+            let needs = "answer: Which region? (North \u{b7} South)";
+            blocked("s1", "default", "o/shop", needs)
+        };
+        t.shows(dialog("t1"));
+        t.now(blocked());
+        t.run().await;
+        let (first, _) = t.item();
+        let runs = t.fake.judges().len();
+        let at = now_ms();
+        let st = a(&t.state).store();
+        let offered = SessionAsk::owed(vec![Missing::Picture], Askable::Yes);
+        st.set_ask(first.id, &offered).unwrap();
+        assert!(st.begin_ask(first.id, at, None).unwrap().is_some());
+        t.working();
+        t.run().await;
+        t.shows(Peek {
+            asked_at: Some(at),
+            ..dialog("t2")
+        });
+        t.now(blocked());
+        t.run().await;
+        let (item, ask) = t.item();
+        assert_eq!(item.fingerprint, stall::dialog_of("s1", "t2"));
+        assert_ne!(ask, Some(AskState::Answered));
+        assert_eq!(t.fake.judges().len(), runs + 1);
     }
 
     /// A dialog about something else is no answer to the ask and none of the owner's to the question:
