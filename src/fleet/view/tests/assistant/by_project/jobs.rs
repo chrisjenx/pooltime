@@ -831,6 +831,51 @@ fn what_is_between_two_steps_is_on_the_page() {
     }
 }
 
+/// A line without words is no neighbour of a step, takes no row and is not told as left out: what
+/// is behind it counts.
+#[test]
+fn a_line_without_words_is_no_neighbour() {
+    let never = "only on staging, never on live";
+    let ten = "and after ten";
+    for bare in ["<br>", ">", "![](docs/shop.png)"] {
+        for size in SIZES {
+            for full in [false, true] {
+                let rows = |between: &[&str]| -> Vec<String> {
+                    let v = with_between(between);
+                    let a = if full { card(v, size) } else { on(v, size) };
+                    let lines = lines_of(&a, size.0, size.1);
+                    let from = row_with(&lines, "Turn on Backups");
+                    let end = row_with(&lines, "Press Save");
+                    let some = lines[from + 1..end].iter().map(|l| l.trim().to_owned());
+                    some.collect()
+                };
+                let none: [&str; 0] = [];
+                assert_eq!(rows(&[bare]), none, "{bare} {full}");
+                assert_eq!(rows(&[bare, bare]), none, "{bare} {full}");
+                assert_eq!(rows(&[bare, never, bare]), [never], "{bare} {full}");
+                assert_eq!(rows(&[never, bare, ten]), [never, ten], "{bare} {full}");
+                let three = [never, bare, "by hand", bare, ten];
+                assert_eq!(rows(&three), [never, "by hand", ten], "{bare} {full}");
+                // What says no more than words do.
+                assert_eq!(rows(&["<https://shop.example>"]).len(), 1);
+            }
+        }
+        // What it shows can be opened from the card.
+        let v = with_between(&["![the shop today](https://shop.example/a.png)"]);
+        assert!(screen(&card(v, SIZES[0]), SIZES[0].0, SIZES[0].1).contains("the shop today"));
+        // What leads them in, and what is right before the first or after the last.
+        let text =
+            format!("Don't do this yet.\n\n{bare}\n\nPress Save.\n\n{bare}\n\nOr rather, don't.");
+        let v = from_issue(&text, &["Press Save."], &[]);
+        for a in [on(v.clone(), SIZES[0]), card(v, SIZES[0])] {
+            let lines = lines_of(&a, SIZES[0].0, SIZES[0].1);
+            let at = row_with(&lines, "▸ Press Save");
+            assert_eq!(lines[at - 1].trim(), "Don't do this yet.", "{lines:#?}");
+            assert_eq!(lines[at + 1].trim(), "Or rather, don't.", "{lines:#?}");
+        }
+    }
+}
+
 /// A job of `steps` with `text` as its passage in an issue, a sentence a line, without the places `cut`: as the
 /// server makes it.
 fn from_issue(text: &str, steps: &[&str], cut: &[u32]) -> Value {

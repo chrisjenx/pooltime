@@ -17,7 +17,7 @@ use super::super::todo::{
 };
 use super::super::{code_rows, message_len, one_line, table, AItem, App};
 use super::{Fill, Tab};
-use crate::fleet::claude::passage::denies;
+use crate::fleet::claude::passage::{self as said_there, denies};
 use crate::fleet::proto::{ItemBrief, TodoLine, TodoPassage, TodoStep};
 use crate::fleet::view::model::pad;
 use crate::fleet::view::ui::{safe_url, AMBER, GREY};
@@ -70,6 +70,11 @@ fn from_where(b: &ItemBrief) -> String {
 fn cells(l: &TodoLine) -> Option<Vec<String>> {
     let row = table::cells(&l.text).filter(|_| !l.code)?;
     Some(row.iter().map(|c| read(l, c)).collect())
+}
+
+/// Whether `l` is no step and shows no words: `<br>`, a lone `>`, a picture.
+fn wordless(l: &TodoLine) -> bool {
+    !is_step(l) && !l.code && said_there::wordless(&l.text)
 }
 
 /// Whether `l` is the head of a table that says no more than what its columns are.
@@ -194,6 +199,8 @@ fn around(b: &ItemBrief, table: bool, led: bool) -> Around<'_> {
         let own = led && p.link.is_none() && p.at.is_none();
         let row = |n: u32, told, leads| Row { of, n, told, leads };
         let mut was: Option<(&TodoLine, usize)> = None;
+        // Nobody misses them.
+        has.extend(p.lines.iter().filter(|l| wordless(l)).map(|l| (of, l.n)));
         for (at, l) in p.lines.iter().enumerate().filter(|(_, l)| is_step(l)) {
             has.insert((of, l.n));
             let first = !p.lines[..at].iter().any(is_step);
@@ -203,9 +210,10 @@ fn around(b: &ItemBrief, table: bool, led: bool) -> Around<'_> {
             };
             let is = |l: &TodoLine| l.step == Some(n as u32);
             let mut before: Vec<Row> = Vec::new();
-            let mut far = p.lines[..at].iter().rev().filter(|l| !l.over);
-            let far = far.nth(LED).map_or(0, |l| l.n);
-            for l in p.lines[..at].iter().filter(|l| !is_step(l)) {
+            let mut far = p.lines[..at].iter().rev();
+            let far = far.by_ref().filter(|l| !l.over && !wordless(l)).nth(LED);
+            let far = far.map_or(0, |l| l.n);
+            for l in p.lines[..at].iter().filter(|l| !is_step(l) && !wordless(l)) {
                 let leads = l.over || (own && first && l.n > far);
                 if leads && told.insert((of, l.n)) {
                     if !table && names_columns(l) {
@@ -261,15 +269,23 @@ fn around(b: &ItemBrief, table: bool, led: bool) -> Around<'_> {
                     }
                 }
                 told.extend((from.n + 1..l.n).map(|n| (of, n)));
-                for r in &mut left {
-                    // That it is left out takes no less room.
-                    if let Told::Left(1, all) = &r.told {
-                        if let Some(l) = all.first() {
+                left.retain_mut(|r| {
+                    let Told::Left(n, all) = &r.told else {
+                        return true;
+                    };
+                    let mut some = all.iter().filter(|l| !wordless(l));
+                    let here = all.len() == *n as usize;
+                    match (here, some.next(), some.next()) {
+                        (true, None, _) => return false,
+                        // That it is left out takes no less room.
+                        (true, Some(l), None) => {
                             has.insert((of, l.n));
-                            r.told = Told::Line(l);
+                            (r.n, r.told) = (l.n, Told::Line(l));
                         }
+                        _ => {}
                     }
-                }
+                    true
+                });
                 before.extend(left);
                 before.sort_by_key(|r| r.n);
                 // Those left out in one place are told as one.
@@ -696,6 +712,16 @@ pub(super) fn passage(
     let (mut lead, mut at, mut n) = (None, 0, 0);
     while let Some(l) = p.lines.get(n) {
         left(out, l.n.saturating_sub(at + 1));
+        if wordless(l) {
+            (at, n) = (l.n, n + 1);
+            // A picture that says what it is can be opened. It comes between no step and what is beside it.
+            let named = l.text.split_once("![").and_then(|(_, t)| t.split_once(']'));
+            if named.is_some_and(|(t, _)| t.contains(char::is_alphanumeric)) {
+                let row = (String::new(), read(l, &l.text));
+                line(out, (l, false), row, linker, (text_w, from), &mut None);
+            }
+            continue;
+        }
         // The rows of one table together.
         let rows: Vec<Vec<String>> = p.lines[n..].iter().map_while(cells).collect();
         if let Some(columns) = table::columns(&rows, text_w) {
@@ -726,7 +752,9 @@ pub(super) fn passage(
             if !more.joined || is_step(more) || is_step(l) || more.n != at + 1 {
                 break;
             }
-            text = format!("{text} {}", plain(&more.text));
+            if !wordless(more) {
+                text = format!("{text} {}", plain(&more.text));
+            }
             (at, n) = (more.n, n + 1);
         }
         starts.borrow_mut().push((out.len(), is_step(l)));
