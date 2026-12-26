@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::fleet::proto::{
-    MachineInfo, RolloutStatus, SelfUpdateAttempt, ServerUpdate, Snapshot, UpdateState,
+    MachineInfo, RolloutStatus, SelfUpdateAttempt, ServerUpdate, Snapshot, UpdateProblem,
+    UpdateState,
 };
 use crate::version::Version;
 
@@ -263,6 +264,21 @@ impl Watch {
     }
 }
 
+/// The whole of what went wrong, on one line.
+fn problem_line(p: &UpdateProblem) -> String {
+    let mut s = p.title();
+    if let Some(still) = p.still() {
+        s.push_str(&format!(", {still}"));
+    }
+    if let Some(why) = &p.reason {
+        s.push_str(&format!(": {why}"));
+    }
+    if p.offline {
+        s.push_str(&format!("; check that it is on, then {}", p.todo()));
+    }
+    s
+}
+
 /// What `m`'s line says given whose turn it is: one still on its way waits for its turn, or stays
 /// where it is because the update stopped.
 fn in_turn(
@@ -277,14 +293,11 @@ fn in_turn(
         return said;
     };
     let (name, on) = (&m.name, m.pooltime_version.as_deref().unwrap_or("?"));
-    let why = r.why.as_deref().unwrap_or("");
     // Also one that is offline now: that is how it failed.
     if r.stopped.as_ref() == Some(name) && !matches!(said, Machine::Done(_)) {
-        return Machine::Failed(if m.online {
-            format!("{name}: update failed, still on {on}: {why}")
-        } else {
-            format!("{name}: update failed: {why}")
-        });
+        if let Some(p) = UpdateProblem::of(r, std::slice::from_ref(m), Vec::new()) {
+            return Machine::Failed(problem_line(&p));
+        }
     }
     // Away in its turn: it restarts, or the server will say that it failed.
     if !m.online && r.turn.as_ref() == Some(name) {
@@ -294,9 +307,7 @@ fn in_turn(
         return said;
     }
     if let Some(s) = &r.stopped {
-        return Machine::Skipped(format!(
-            "{name}: stays on {on}, because the update failed on {s}"
-        ));
+        return Machine::Skipped(format!("{name}: stays on {on}, waits for {s}"));
     }
     if let Some(why) = r.passed.get(name) {
         return Machine::Waiting(format!("{name}: {on}, tried again later: {why}"));
@@ -422,13 +433,13 @@ mod tests {
         assert_eq!(
             got,
             [
-                Machine::Failed("a: update failed, still on 1.23.0: no".into()),
-                Machine::Skipped("b: stays on 1.23.0, because the update failed on a".into()),
+                Machine::Failed("a: update to 1.24.0 failed, still on 1.23.0: no".into()),
+                Machine::Skipped("b: stays on 1.23.0, waits for a".into()),
             ]
         );
         // Passed over before it stopped: nobody tries it again now.
         r.passed.insert("b".into(), "no".into());
-        assert!(matches!(&lines(&r)[1], Machine::Skipped(l) if l.contains("failed on a")));
+        assert!(matches!(&lines(&r)[1], Machine::Skipped(l) if l.contains("waits for a")));
         r.passed.clear();
         // About the version before: it says nothing about this one yet.
         r.target = "1.23.0".into();
@@ -438,7 +449,16 @@ mod tests {
         let mut away = list[0].clone();
         away.online = false;
         let said = w.machines(Some(&t), &[away], Some(&r), Instant::now());
-        assert_eq!(said[0].1, Machine::Failed("a: update failed: no".into()));
+        let line = "a: update to 1.24.0 failed, still on 1.23.0: no";
+        assert_eq!(said[0].1, Machine::Failed(line.into()));
+        r.away = true;
+        r.why = Some(crate::fleet::proto::OFFLINE_SINCE_UPDATE.into());
+        let mut away = list[0].clone();
+        away.online = false;
+        let said = w.machines(Some(&t), &[away], Some(&r), Instant::now());
+        let line = "a: offline since its update to 1.24.0; check that it is on, then run \
+                    pooltime agent doctor on it";
+        assert_eq!(said[0].1, Machine::Failed(line.into()));
     }
 
     #[test]

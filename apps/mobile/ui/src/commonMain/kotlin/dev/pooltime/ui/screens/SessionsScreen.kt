@@ -114,6 +114,7 @@ import dev.pooltime.ui.components.CenteredMessage
 import dev.pooltime.ui.components.DismissedFlag
 import dev.pooltime.ui.components.FLAG_TEXT
 import dev.pooltime.ui.components.LinkBanner
+import dev.pooltime.ui.components.UpdateBar
 import dev.pooltime.ui.components.SessionColorBarWidth
 import dev.pooltime.ui.components.sessionColor
 import dev.pooltime.ui.components.sessionColorBar
@@ -196,6 +197,7 @@ fun SessionsScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 )
                 LinkBanner(ui.link, vm::reconnect)
+                ui.updateProblem?.let { UpdateBar(it, onDismiss = { vm.dismissUpdate(it) }) }
             }
         },
         floatingActionButton = {

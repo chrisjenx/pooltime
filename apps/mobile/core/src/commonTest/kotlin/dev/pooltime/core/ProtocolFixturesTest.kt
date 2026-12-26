@@ -38,6 +38,15 @@ class ProtocolFixturesTest {
     private val snap = FleetJson.decodeFromString(Snapshot.serializer(), Fixtures.snapshotJson)
 
     @Test
+    fun snapshotUpdateProblem() {
+        val p = snap.updateProblem!!
+        assertEquals("mini-1: update to 1.71.0 failed", p.title)
+        assertTrue(p.body.startsWith("1 other machine waits. Run pooltime fleet update"), p.body)
+        assertEquals("1.71.0", p.version)
+        assertTrue(!p.offline)
+    }
+
+    @Test
     fun snapshotMachines() {
         assertEquals(listOf("mini-1", "mini-2"), snap.machines.map { it.name })
         val m = snap.machines[0]

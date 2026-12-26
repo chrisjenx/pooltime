@@ -209,6 +209,11 @@ out on it too.
   that finished), and each finish or "Moved to" you did
   not see at a view (no input there since), and news in the same way. A session you answered meanwhile gets nothing. Only
   the first push of a catch-up sounds. A wait's reminders count from the catch-up.
+- **An update that failed** on a machine of the fleet ([one machine at a
+  time](fleet.md#one-machine-first)) waits in the same way, then goes once for each machine and
+  version: `mini-2: update to 1.71.0 failed`, with what to do. It names the machine and versions, not why
+  it failed, and goes to every device, whatever `events` says. When it is put right before you
+  leave the view, nothing is sent.
 - `pooltime server push-test` is never held. Views older than this feature report nothing: pushes
   go at once, as before (as they do right after a server restart, which forgets presence).
 - `idle_after = "0s"` turns this off.

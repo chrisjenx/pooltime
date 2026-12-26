@@ -465,6 +465,13 @@ async fn update(paths: &Paths, args: UpdateArgs) -> anyhow::Result<i32> {
                 _ => "the fleet is up to date".to_owned(),
             };
             println!("{end}");
+            let stopped = |r: &crate::fleet::proto::RolloutStatus| r.stopped.is_some();
+            if machine_failed && st.rollout.as_ref().is_some_and(stopped) {
+                println!(
+                    "nothing more happens until you run pooltime fleet update again or a newer \
+                     release comes out"
+                );
+            }
             return Ok(i32::from(failed));
         }
         if moved.elapsed() >= GIVE_UP {

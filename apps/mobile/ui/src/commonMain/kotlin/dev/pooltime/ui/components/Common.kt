@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dev.pooltime.core.proto.FleetSession
 import dev.pooltime.core.proto.PrInfo
+import dev.pooltime.core.proto.UpdateProblem
 import dev.pooltime.core.proto.SessionState
 import dev.pooltime.core.repo.Link
 import dev.pooltime.core.sessions.Group
@@ -272,6 +273,41 @@ fun LinkBanner(link: Link, onRetry: () -> Unit) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 3)
             TextButton(onClick = onRetry) { Text("Retry") }
+        }
+    }
+}
+
+/** Test tag: the bar of a failed update. */
+const val UPDATE_BAR = "update-bar"
+
+/**
+ * An update that failed on one of the machines, in the server's words: over the session list. Nothing
+ * here can run what it says, so it can be put away. Where a large font leaves few words to a line, the
+ * button goes under the text.
+ */
+@Composable
+fun UpdateBar(p: UpdateProblem, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
+    val color = LocalStatusColors.current.needsInput
+    val said = @Composable { m: Modifier ->
+        Column(m) {
+            Text(p.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(p.body, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    val dismiss = @Composable { m: Modifier -> TextButton(onClick = onDismiss, m) { Text("Dismiss", maxLines = 1) } }
+    Surface(color = color.copy(alpha = 0.12f), contentColor = color, modifier = modifier.fillMaxWidth().testTag(UPDATE_BAR)) {
+        BoxWithConstraints(Modifier.padding(start = Spacing.edge, end = Spacing.xs).padding(vertical = Spacing.xs)) {
+            if (maxWidth / LocalDensity.current.fontScale < 260.dp) {
+                Column {
+                    said(Modifier.fillMaxWidth().padding(end = Spacing.m))
+                    dismiss(Modifier.align(Alignment.End))
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    said(Modifier.weight(1f))
+                    dismiss(Modifier)
+                }
+            }
         }
     }
 }
