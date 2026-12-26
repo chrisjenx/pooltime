@@ -455,6 +455,10 @@ impl Fill {
             }
             if self.tab == Tab::Question(n) {
                 tab = Some(Tab::Question(at));
+                // The option that a note was for is gone: what is written goes on as an own answer.
+                if writing && s.at.is_none() {
+                    s.at = Some(s.own());
+                }
             }
         }
         new.aside = std::mem::take(&mut self.aside);
@@ -466,10 +470,14 @@ impl Fill {
             let Some(o) = o.filter(|o| at == Some(n) || o.typed().is_some()) else {
                 continue;
             };
-            let to = new.of.iter().position(|s| s.typed().is_none());
+            // Where each has words already, those of one are kept.
+            let free = new.of.iter().position(|s| s.typed().is_none());
+            let last = new.of.len().checked_sub(1);
+            let to = free.or(last.map(|l| n.min(l)));
             match to.filter(|_| at == Some(n)) {
                 Some(to) => {
                     let s = &mut new.of[to];
+                    new.aside.extend(s.typed().map(str::to_owned));
                     s.words = o.words;
                     s.at = s.at.or(Some(s.own()));
                     tab = Some(Tab::Question(to));

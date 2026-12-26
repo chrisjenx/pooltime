@@ -128,6 +128,7 @@ impl App {
 
     /// With nothing being written, start where the cursor is. Whether something is written now.
     pub(in crate::fleet::view) fn starts_writing(&mut self, now: Instant) -> bool {
+        self.letters_go();
         if self.assistant.pasting_starts() {
             self.reply_fit(now);
             if self.assistant.on_page() && !self.page_can_write() {

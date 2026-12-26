@@ -299,40 +299,198 @@ fn the_bar_says_what_the_slash_does() {
     assert!(line(&a).starts_with("❯ / to start"), "{}", line(&a));
 }
 
-/// `n` that is held, or pressed after `esc`, is no answer and no command: the y/n is what it was for.
+/// `a` with the y/n asked about its answer "ok".
+fn asked_anyway() -> App {
+    let mut a = by_hand(at(bare(), WIDE), WIDE);
+    types(&mut a, "ok");
+    assert_eq!(answered(&mut a), "ok");
+    a.assistant_conflict(9, "ok".into(), "it moved on".into(), Instant::now());
+    keys(&mut a, WIDE, &[KeyCode::Tab, KeyCode::Enter]);
+    assert!(a.assistant.confirming());
+    a
+}
+
+/// Letters of `text` at a hand's pace from `t` on, each with a frame after it.
+fn types_from(a: &mut App, text: &str, mut t: Instant) -> Instant {
+    for c in text.chars() {
+        t += Duration::from_millis(120);
+        a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t);
+        draw_at(a, WIDE, t);
+    }
+    t
+}
+
+/// `n` that is held is no word of the answer: only the y/n was asked.
 #[test]
-fn a_no_does_not_run_on_into_the_answer() {
-    for first in [KeyCode::Char('n'), KeyCode::Esc] {
-        for then in ['n', 'y', 'N'] {
-            let mut a = by_hand(at(bare(), WIDE), WIDE);
-            types(&mut a, "ok");
-            assert_eq!(answered(&mut a), "ok");
-            a.assistant_conflict(9, "ok".into(), "it moved on".into(), Instant::now());
-            keys(&mut a, WIDE, &[KeyCode::Tab, KeyCode::Enter]);
-            assert!(a.assistant.confirming());
-            let mut t = Instant::now() + Duration::from_secs(300);
-            let mut key = |a: &mut App, k: KeyCode, ms: u64| {
-                t += Duration::from_millis(ms);
-                a.handle_key(KeyEvent::new(k, KeyModifiers::NONE), t);
-                draw(a, WIDE);
-            };
-            key(&mut a, first, 0);
-            assert!(!a.assistant.confirming());
-            // Longer than any wait: it is held.
-            for n in 0..60 {
-                key(&mut a, KeyCode::Char(then), if n == 0 { 500 } else { 50 });
-            }
+fn a_no_that_is_held_does_not_run_on_into_the_answer() {
+    use crossterm::event::KeyEventKind;
+    for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+        let mut a = asked_anyway();
+        let mut t = Instant::now() + Duration::from_secs(300);
+        let n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        a.handle_key(n, t);
+        draw_at(&a, WIDE, t);
+        assert!(!a.assistant.confirming());
+        // Longer than any wait.
+        for k in 0..60 {
+            t += Duration::from_millis(if k == 0 { 500 } else { 50 });
+            a.handle_key(KeyEvent::new_with_kind(n.code, n.modifiers, kind), t);
+        }
+        assert!(!draw_at(&a, WIDE, t).contains("okn"), "{kind:?}");
+        assert!(!a.assistant.writing());
+        // Let go of, it is a letter again.
+        t += Duration::from_secs(1);
+        a.handle_key(n, t);
+        assert!(draw_at(&a, WIDE, t).contains("okn"), "{kind:?}");
+    }
+}
+
+/// What is typed right after the y/n is the answer's: only the same key may still be held, and not once the
+/// terminal said that it was let go of.
+#[test]
+fn words_right_after_a_no_lose_no_letter() {
+    let start = Instant::now() + Duration::from_secs(300);
+    let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    let mut a = asked_anyway();
+    a.handle_key(key(KeyCode::Char('n')), start);
+    a.assistant_key_up(key(KeyCode::Char('n')).code);
+    let t = types_from(&mut a, "no, not now", start);
+    let s = draw_at(&a, WIDE, t);
+    assert!(s.contains("okno, not now"), "{s}");
+    // Where nothing is known of that, the same letter waits for less than a second, and no other does.
+    let mut a = asked_anyway();
+    a.handle_key(key(KeyCode::Char('n')), start);
+    types_from(&mut a, "yes", start);
+    assert!(draw(&a, WIDE).contains("okyes"));
+    let mut a = asked_anyway();
+    a.handle_key(key(KeyCode::Char('n')), start);
+    types_from(&mut a, "no", start + Duration::from_millis(600));
+    assert!(draw(&a, WIDE).contains("okno"));
+    // `esc` is no letter.
+    let mut a = asked_anyway();
+    a.handle_key(key(KeyCode::Esc), start);
+    types_from(&mut a, "no", start);
+    assert!(draw(&a, WIDE).contains("okno"));
+}
+
+/// A change under the owner's hands costs no letter of what they write, whatever it is: it shows, and `enter`
+/// is a look first.
+#[test]
+fn a_change_while_writing_costs_no_letter() {
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut v = asks("Which goes first?", &THREE);
+        change(&mut v["brief"]["dialog"]);
+        v
+    };
+    let two = |v: &mut Value| {
+        let mut other = v[0].clone();
+        other["question"] = json!("And which goes last?");
+        other["header"] = json!("Last");
+        v.as_array_mut().unwrap().push(other);
+    };
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 5] = [
+        ("another question", |v| {
+            v[0]["question"] = json!("Which one stays?")
+        }),
+        ("no such option", |v| {
+            v[0]["options"] = json!([{"label": "None"}, {"label": "Both"}])
+        }),
+        ("only a field", |v| {
+            v[0]["options"] = json!([]);
+            v[0]["pick"] = json!([]);
+        }),
+        ("any of them", |v| v[0]["multi_select"] = json!(true)),
+        ("both", |v| {
+            v[0]["question"] = json!("Which one stays?");
+            v[0]["options"] = json!([{"label": "None"}]);
+            v[0]["pick"] = json!([]);
+        }),
+    ];
+    for (what, change) in changes {
+        for note in [false, true] {
+            let mut a = by_hand(at(with(&|_| ()), WIDE), WIDE);
+            let at = if note { ' ' } else { '4' };
+            keys(&mut a, WIDE, &[KeyCode::Char(at)]);
+            assert!(a.assistant.writing());
+            let t = types_from(&mut a, "we keep", Instant::now());
+            refresh(&mut a, vec![with(&change)]);
+            let t = types_from(&mut a, " xo it until June", t);
+            let s = draw_at(&a, WIDE, t);
             assert!(
-                !draw(&a, WIDE).contains(&format!("ok{then}")),
-                "{first:?} {then}"
+                s.contains("we keep xo it until June"),
+                "{what}, {note}: {s}"
             );
-            assert!(!a.assistant.writing());
-            // Let go of, it is a letter again; and so is another one at once.
-            key(&mut a, KeyCode::Char(then), 2000);
-            assert!(
-                draw(&a, WIDE).contains(&format!("ok{then}")),
-                "{first:?} {then}"
-            );
+            assert!(s.contains("it changed"), "{what}, {note}: {s}");
+            let t = t + Duration::from_secs(3);
+            a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t);
+            assert_eq!(went(&mut a), 0, "{what}, {note}");
+        }
+    }
+    // The question is gone, and there are words at each of the others: those that were there are kept.
+    let mut a = by_hand(at(with(&two), WIDE), WIDE);
+    keys(
+        &mut a,
+        WIDE,
+        &[KeyCode::Left, KeyCode::Left, KeyCode::Char('4')],
+    );
+    let t = types_from(&mut a, "one", Instant::now());
+    a.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), t);
+    keys(&mut a, WIDE, &[KeyCode::Right, KeyCode::Char('4')]);
+    let t = types_from(&mut a, "two", Instant::now());
+    refresh(&mut a, vec![with(&|_| ())]);
+    let t = types_from(&mut a, " or more", t);
+    let s = draw_at(&a, WIDE, t);
+    assert!(s.contains("two or more"), "{s}");
+    assert!(s.contains("1 kept, not sent: \"one\""), "{s}");
+}
+
+/// The pause after a question closed or changed ends when it was to end, however much is typed on, and a paste
+/// ends it. It says which of the two it was.
+#[test]
+fn the_pause_is_short_and_says_why() {
+    let next = super::dialog::samples("needs_you", &[4]).remove(0);
+    let pause = |closes: bool| {
+        let mut a = by_hand(super::dialog::page_of(vec![bare(), next.clone()]), WIDE);
+        super::dialog::go(&mut a, 9);
+        let t = Instant::now() + Duration::from_secs(300);
+        a.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), t);
+        draw_at(&a, WIDE, t);
+        // The field is not where the pointer is any more.
+        let is = match closes {
+            true => vec![next.clone()],
+            false => vec![asks(Q, &THREE), next.clone()],
+        };
+        refresh(&mut a, is);
+        draw_at(&a, WIDE, t);
+        (a, t)
+    };
+    for closes in [false, true] {
+        let (mut a, t) = pause(closes);
+        let end = types_from(&mut a, "abc", t);
+        let why = match closes {
+            true => "that question closed: press again",
+            false => "it changed: press again",
+        };
+        assert_eq!(status(&a), why);
+        types_from(&mut a, "abcdefghijabcdefghij", end);
+        assert_ne!(status(&a), "", "{closes}");
+        let (mut a, t) = pause(closes);
+        let t = types_from(&mut a, "bbbbbbbbbbbbb", t);
+        assert!(!a.help);
+        types_from(&mut a, "?", t);
+        assert!(a.help, "{closes}: typed on, and still nothing");
+        let (mut a, t) = pause(closes);
+        let t = types_from(&mut a, "bb", t);
+        a.paste("From 1 March", t);
+        if closes {
+            // There is nothing to write at: only the pause is over.
+            types_from(&mut a, "?", t);
+            assert!(a.help);
+        } else {
+            let t = types_from(&mut a, " on", t);
+            let s = draw_at(&a, WIDE, t);
+            assert!(s.contains("From 1 March on"), "{s}");
         }
     }
 }
@@ -356,7 +514,7 @@ fn a_letter_after_a_question_closed_is_no_command() {
             let did = a.handle_key(key, t + Duration::from_millis(400));
             assert!(matches!(did, Action::None), "{c}: {did:?}");
             assert!(!a.help && !a.assistant.on_line(), "{c}");
-            assert!(status(&a).contains("press again"), "{c}: {}", status(&a));
+            assert_eq!(status(&a), "that question closed: press again", "{c}");
             if let Some(before) = before {
                 let after = draw_at(&a, WIDE, soon + Duration::from_millis(400));
                 let page = |s: &str| s.lines().take(35).collect::<Vec<_>>().join("\n");

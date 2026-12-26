@@ -203,11 +203,31 @@ struct Screen;
 /// Whether the terminal takes the kitty keyboard protocol, so Shift+Enter can be told from Enter.
 static KEYS_ENHANCED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the terminal also says that a key is held, or let go of.
+static KEYS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Have the terminal say, when it can, whether a key is held or pressed anew, only while that counts
+/// ([`App::assistant_asks_held`]): nothing else that reads its keys expects it.
+fn tell_held(on: bool) {
+    if !KEYS_ENHANCED.load(Ordering::Relaxed) || KEYS_HELD.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+    let mut out = io::stdout();
+    let _ = if on {
+        execute!(out, PushKeyboardEnhancementFlags(flags))
+    } else {
+        execute!(out, PopKeyboardEnhancementFlags)
+    };
+}
+
 /// Ask the terminal to tell Shift+Enter from Enter (when it can), as Claude Code does.
 fn enhance_keys(on: bool) {
     if !KEYS_ENHANCED.load(Ordering::Relaxed) {
         return;
     }
+    tell_held(false);
     let mut out = io::stdout();
     let _ = if on {
         execute!(
@@ -516,6 +536,7 @@ fn ui_turns(
         app.set_machines_overflow(hit.machines_overflow);
         app.width = size.width;
         app.assistant_fits();
+        tell_held(app.assistant_asks_held(now));
         let mut action = Action::None;
         let mut wait = FRAME;
         // Whether an event since the frame may have moved what is on screen.
@@ -536,6 +557,10 @@ fn ui_turns(
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     moved = true;
                     app.handle_key(k, now)
+                }
+                Event::Key(k) => {
+                    app.assistant_key_up(k.code);
+                    Action::None
                 }
                 Event::Paste(text) => {
                     moved = true;

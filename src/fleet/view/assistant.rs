@@ -28,7 +28,7 @@ mod standing;
 mod table;
 mod todo;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use pooltime_plugin::Peek;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -935,10 +935,10 @@ pub struct State {
     enter_after: Option<(Instant, &'static str)>,
     /// What letters were after the last key, or in the last frame.
     letters: std::cell::Cell<Option<Letters>>,
-    /// They stopped being that by themselves: until when a letter does nothing.
-    hush: std::cell::Cell<Option<Instant>>,
-    /// The y/n was answered: until when `y` and `n` do nothing.
-    spent: Option<Instant>,
+    /// They stopped being that by themselves: until when a letter does nothing, and what it says then.
+    hush: std::cell::Cell<Option<(Instant, &'static str)>>,
+    /// The letter that answered the y/n, and until when it does nothing more, as it may still be held.
+    spent: Option<(Instant, char)>,
     /// What the owner last saw of each decision's dialog ([`dialog::Saw`]).
     shown: HashMap<i64, dialog::Saw>,
     /// Until when an `enter` is the second press of one that took a completion.
@@ -2757,15 +2757,17 @@ impl App {
         };
         let asked = self.assistant.confirming();
         if let Some(c) = letter.filter(|_| !asked) {
-            // Each one ignored puts the end off, so a key that is held never gets through.
-            let on = |t: Instant| (now < t).then(|| t.max(now + REPEAT_GAP));
-            if let Some(until) = self.assistant.hush.get().and_then(on) {
-                self.assistant.hush.set(Some(until));
-                self.set_status("that question closed: press again", false, now);
+            // For a moment only, however much is typed on.
+            if let Some((_, why)) = self.assistant.hush.get().filter(|(t, _)| now < *t) {
+                self.set_status(why, false, now);
                 return Action::None;
             }
-            self.assistant.spent = self.assistant.spent.and_then(on);
-            if self.assistant.spent.is_some() && matches!(c, 'y' | 'Y' | 'n' | 'N') {
+            // The same key only. Each one ignored puts the end off, so while it is held it never gets
+            // through.
+            let held = key.kind == KeyEventKind::Repeat;
+            let on = |(t, by): &(Instant, char)| *by == c && (held || now < *t);
+            if let Some((until, _)) = self.assistant.spent.filter(on) {
+                self.assistant.spent = Some((until.max(now + REPEAT_GAP), c));
                 return Action::None;
             }
         }
@@ -2773,9 +2775,28 @@ impl App {
         self.assistant.spent = None;
         let did = self.assistant_key_does(key, now);
         if asked && !self.assistant.confirming() {
-            self.assistant.spent = Some(now + DISPLACED_FOR);
+            self.assistant.spent = letter.map(|c| (now + OWN_MOVE_FOR, c));
         }
         did
+    }
+
+    /// The terminal says that `key` was let go of: the next one is another press.
+    pub(super) fn assistant_key_up(&mut self, key: KeyCode) {
+        self.assistant
+            .spent
+            .take_if(|(_, by)| key == KeyCode::Char(*by));
+    }
+
+    /// Whether it counts whether a key is held or pressed anew.
+    pub(super) fn assistant_asks_held(&self, now: Instant) -> bool {
+        let spent = self.assistant.spent.is_some_and(|(t, _)| now < t);
+        self.assistant.confirming() || spent
+    }
+
+    /// A paste is no key that was meant for something else: it ends what they wait for.
+    pub(super) fn letters_go(&mut self) {
+        self.assistant.hush.set(None);
+        self.assistant.spent = None;
     }
 
     /// The owner did something: what a letter is now is their own doing.
@@ -2802,9 +2823,19 @@ impl App {
         let st = &self.assistant;
         let is = self.letters();
         let was = st.letters.replace(is);
-        if was.is_some() && was != is {
-            st.hush.set(Some(now + DISPLACED_FOR));
+        let Some(Letters::Text(id) | Letters::Answer(id)) = was.filter(|_| was != is) else {
+            return;
+        };
+        // What is being written goes on.
+        if st.writing() {
+            return;
         }
+        let open = st.here() == Some(id) && self.dialog_here().is_some();
+        let why = match open {
+            true => "it changed: press again",
+            false => "that question closed: press again",
+        };
+        st.hush.set(Some((now + DISPLACED_FOR, why)));
     }
 
     fn assistant_key_does(&mut self, key: KeyEvent, now: Instant) -> Action {
@@ -2997,7 +3028,6 @@ impl App {
         self.reply_fit(now);
         let st = &mut self.assistant;
         if st.confirm.take().is_some() {
-            st.spent = Some(now + DISPLACED_FOR);
             self.set_status(NOTHING_SENT, false, now);
             return true;
         }

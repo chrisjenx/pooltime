@@ -3176,9 +3176,11 @@ why: `✦ I'd say`, `✦ My guess`, `No pick` or `Not read`.
   picks nothing. The hint says `type your answer · ↑ for the options`, and numbers pick there; without options it says
   `esc for other keys`: after `esc` letters are commands again, digits never are. In an empty field the arrows and `tab` do
   what they do elsewhere.
-- **A letter meant for what is gone does nothing.** When a question closes by itself while you type, or are about to,
-  letters wait for a moment (`that question closed: press again`). After `Send anyway?` so do `y` and `n`, held or pressed
-  again.
+- **A letter meant for what is gone does nothing.** When a question closes by itself, or changes so that the text field is
+  not where you are any more, while you are about to type, letters wait for 1.5 seconds (`that question closed: press again`,
+  `it changed: press again`), however many you type; a paste ends that. Once you write no letter is dropped: a change shows, and
+  the next `enter` is only a look. After `Send anyway?` the `y` or `n` that answered it does nothing while it is held. Where the
+  terminal doesn't tell a held key from another press, the same letter waits for 0.6 seconds.
 - **Words are never lost, nor sent with something else.** When the question they were for is another now, a row says
   `1 kept, not sent: "…"`: `space`, then `ctrl+y`, puts them in, `ctrl+c` clears them. Asking the session first takes no
   words: yours stay here. Those of a decision that closed stay on its row, beside an answer that came back, and are in its
