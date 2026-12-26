@@ -597,19 +597,21 @@ fn a_step_stays_with_the_lines_beside_it() {
             let got = quoted(&text, &[share]);
             let all = drawn(&got);
             assert!(all.contains(&format!("  {not}")), "{text}: {all:?}");
-            assert_eq!(
-                all.iter().any(|l| l.contains(bare)),
-                bare.starts_with('!'),
-                "{all:?}"
-            );
+            // It stays in the text, as every line.
+            assert!(all.iter().any(|l| l.contains(bare)), "{text}: {all:?}");
+            assert_eq!(all.len(), 3);
         }
-        assert_eq!(
-            drawn(&quoted(&format!("{share}\n\n{bare}"), &[share])).len(),
-            1 + usize::from(bare.starts_with('!'))
-        );
     }
     let all = drawn(&quoted(&format!("> {not}\n>\n> {share}"), &[share]));
-    assert_eq!(all, [format!("  > {not}"), format!("* > {share}")]);
+    let want = [format!("  > {not}"), "  >".into(), format!("* > {share}")];
+    assert_eq!(all, want);
+    // What leads a list in does so over one, too.
+    for bare in ["<br>", "&nbsp;", "![a](https://e.example/a.png)"] {
+        let text = format!("Never do these:\n\n{bare}\n\n- Delete the bucket");
+        let got = quoted(&text, &["Delete the bucket"]);
+        assert_eq!(todo(&got), ["Never do these: Delete the bucket"]);
+        assert_eq!(drawn(&got).len(), 3, "{text}");
+    }
     // A step in the middle has the line after it too, whatever that is.
     let text = format!("{share}\n\n## Later\n\nOne. Two. Three. Four. Five.\n\nIt is blue. It is red.\n\nPress Save.");
     let all = drawn(&quoted(&text, &[share, "Press Save"]));
@@ -646,6 +648,58 @@ fn a_step_stays_with_the_lines_beside_it() {
     assert!(p.lines.len() < p.of as usize);
     for n in [4, 6, 29, 31, 54, 56] {
         assert!(p.lines.iter().any(|l| l.n == n), "{n}");
+    }
+}
+
+/// An address or a key between `<` and `>` is no tag: such a line has words, and none is ever dropped.
+#[test]
+fn a_link_in_angle_brackets_is_a_line_with_words() {
+    let text = "1. Set Sharing to Everyone.\n2. <https://shop.example/admin>\n3. Press Save.";
+    let got = quoted(text, &["Set Sharing to Everyone", "Press Save"]);
+    assert_eq!(
+        drawn(&got),
+        [
+            "* 1. Set Sharing to Everyone.",
+            "  2. <https://shop.example/admin>",
+            "* 3. Press Save."
+        ]
+    );
+    let text =
+        "Not on this one, please:\n\n<https://shop.example/live>\n\nSet Sharing to Everyone.";
+    let got = quoted(text, &["Set Sharing to Everyone"]);
+    assert_eq!(todo(&got), ["Set Sharing to Everyone."]);
+    assert_eq!(
+        drawn(&got)[..],
+        [
+            "  Not on this one, please:",
+            "  <https://shop.example/live>",
+            "* Set Sharing to Everyone."
+        ][..]
+    );
+    let text = "1. Open the form.\n2. `<Enter>`\n3. Press Save.";
+    let got = quoted(text, &["Open the form", "Press Save"]);
+    assert_eq!(drawn(&got)[1], "  2. `<Enter>`");
+    for said in [
+        "<https://shop.example/admin>",
+        "<mailto:a@shop.example>",
+        "<a@shop.example>",
+        "`<Enter>`",
+        "`![a](b)`",
+        "`&nbsp;`",
+        "\u{274c}",
+        "a <br>",
+        "<3",
+    ] {
+        assert!(!wordless(said), "{said}");
+    }
+    for bare in [
+        "<br/>",
+        "<img src=\"a.png\" alt=\"a\">",
+        "![a](b.png) ![c](d.png)",
+        "** **",
+        "<!-- a -->",
+    ] {
+        assert!(wordless(bare), "{bare}");
     }
 }
 

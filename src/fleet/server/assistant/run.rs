@@ -9690,8 +9690,9 @@ mod tests {
                 let (looks, _) = looks_of(&s, &p, StallKind::Question, None);
                 let got: Vec<_> = looks.iter().map(|l| l.target.as_str()).collect();
                 assert_eq!(got, [root.as_str(), other.as_str()], "{wont:?}");
-                // Nobody looked for the one here.
-                assert_eq!(looks[0].wont.as_deref(), Some("gone"));
+                // Nobody looked for the one here, but a web page says nothing of that.
+                let gone = (!other.contains("://")).then_some("gone");
+                assert_eq!(looks[0].wont.as_deref(), gone);
             }
         }
         // Both are given: both are there. And a folder it went into on the way says nothing of a
